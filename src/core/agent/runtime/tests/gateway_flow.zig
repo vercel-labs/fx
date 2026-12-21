@@ -453,7 +453,7 @@ test "promoted steering remains model marked across the worker handoff" {
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var job = fixture.job();
-    job.delivery = .continuation;
+    job.continues_work = true;
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 

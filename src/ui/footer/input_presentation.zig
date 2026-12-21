@@ -55,21 +55,22 @@ const ComposedInputRows = struct {
     }
 };
 
+/// The footer rows of one queued message: dim, behind the `┋ ` rail. A queued
+/// message draws like this until a turn takes it, whatever the turn is doing.
 pub fn composeSteeringMessageRows(
     alloc: Allocator,
     message: []const u8,
     width: u16,
     row_limit: u16,
-    waits_for_boundary: bool,
 ) !ComposedInputRows {
     var composed: ComposedInputRows = .{};
     errdefer composed.deinit(alloc);
-    const layout = render_input.steering_message_layout(message, width, waits_for_boundary, row_limit);
+    const layout = render_input.steering_message_layout(message, width, row_limit);
     for (0..layout.row_count) |index| {
         var row: std.ArrayList(u8) = .empty;
         errdefer row.deinit(alloc);
-        try row.appendSlice(alloc, if (waits_for_boundary) ui_render.dim_style else ui_render.hint_style);
-        if (waits_for_boundary) try row_text.appendClipped(alloc, &row, "┋ ", width);
+        try row.appendSlice(alloc, ui_render.dim_style);
+        try row_text.appendClipped(alloc, &row, "┋ ", width);
         try appendMessageLayoutRow(alloc, &row, layout, index);
         try row.appendSlice(alloc, ui_render.reset_style);
         try composed.rows.append(alloc, row);
@@ -98,9 +99,9 @@ pub fn appendMessageLayoutRow(
 }
 
 test "steering rows use the dotted rail without an escape hint" {
-    var first = try composeSteeringMessageRows(std.testing.allocator, "First steer", 80, 2, true);
+    var first = try composeSteeringMessageRows(std.testing.allocator, "First steer", 80, 2);
     defer first.deinit(std.testing.allocator);
-    var second = try composeSteeringMessageRows(std.testing.allocator, "Second steer", 80, 2, true);
+    var second = try composeSteeringMessageRows(std.testing.allocator, "Second steer", 80, 2);
     defer second.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 1), first.rows.items.len);
@@ -113,7 +114,7 @@ test "steering rows use the dotted rail without an escape hint" {
 
 test "steering preview preserves the first two lines and hides the rest" {
     const alloc = std.testing.allocator;
-    var rows = try composeSteeringMessageRows(alloc, "what is this\r\nLockfile\tfailed\nHIDDEN_TAIL", 40, 2, true);
+    var rows = try composeSteeringMessageRows(alloc, "what is this\r\nLockfile\tfailed\nHIDDEN_TAIL", 40, 2);
     defer rows.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 2), rows.rows.items.len);
@@ -125,7 +126,7 @@ test "steering preview preserves the first two lines and hides the rest" {
 
 test "steering preview keeps the beginning of long paragraphs" {
     const message = "one two three four five six seven eight nine ten HIDDEN_END";
-    var rows = try composeSteeringMessageRows(std.testing.allocator, message, 18, 2, true);
+    var rows = try composeSteeringMessageRows(std.testing.allocator, message, 18, 2);
     defer rows.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 2), rows.rows.items.len);
@@ -143,21 +144,19 @@ test "steering preview layout and painted rows agree at narrow widths" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "", "first\nsecond\nthird", "alpha\tbeta", "界海語", "é\xff\x1b[2Jtail", "abc\n\ndef", "12\r\n34\r56", "\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f48b}\u{200d}\u{1f469}" }) |message| {
         for ([_]u16{ 0, 1, 2, 3, 5, 12, 31, 33, 80 }) |width| {
-            for ([_]bool{ false, true }) |waiting| {
-                for ([_]u16{ 0, 1, 2 }) |limit| {
-                    const layout = render_input.steering_message_layout(message, width, waiting, limit);
-                    var rows = try composeSteeringMessageRows(alloc, message, width, limit, waiting);
-                    defer rows.deinit(alloc);
-                    try std.testing.expectEqual(@as(usize, layout.row_count), rows.rows.items.len);
-                    try std.testing.expect(rows.rows.items.len <= limit);
-                    for (rows.rows.items) |row| {
-                        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
-                        try std.testing.expect(std.unicode.utf8ValidateSlice(row.items));
-                        try std.testing.expect(std.mem.find(u8, row.items, "\\x0a") == null);
-                        try std.testing.expect(std.mem.find(u8, row.items, "\\x0d") == null);
-                        try std.testing.expect(std.mem.find(u8, row.items, "\\x09") == null);
-                        try std.testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
-                    }
+            for ([_]u16{ 0, 1, 2 }) |limit| {
+                const layout = render_input.steering_message_layout(message, width, limit);
+                var rows = try composeSteeringMessageRows(alloc, message, width, limit);
+                defer rows.deinit(alloc);
+                try std.testing.expectEqual(@as(usize, layout.row_count), rows.rows.items.len);
+                try std.testing.expect(rows.rows.items.len <= limit);
+                for (rows.rows.items) |row| {
+                    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= width);
+                    try std.testing.expect(std.unicode.utf8ValidateSlice(row.items));
+                    try std.testing.expect(std.mem.find(u8, row.items, "\\x0a") == null);
+                    try std.testing.expect(std.mem.find(u8, row.items, "\\x0d") == null);
+                    try std.testing.expect(std.mem.find(u8, row.items, "\\x09") == null);
+                    try std.testing.expect(std.mem.find(u8, row.items, "\x1b[2J") == null);
                 }
             }
         }
@@ -165,7 +164,7 @@ test "steering preview layout and painted rows agree at narrow widths" {
 }
 
 test "steering preview truncates after the second wide glyph" {
-    var rows = try composeSteeringMessageRows(std.testing.allocator, "界海語", 5, 2, true);
+    var rows = try composeSteeringMessageRows(std.testing.allocator, "界海語", 5, 2);
     defer rows.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(usize, 2), rows.rows.items.len);
@@ -174,7 +173,7 @@ test "steering preview truncates after the second wide glyph" {
 }
 
 test "steering rows visibly escape terminal control bytes" {
-    var unsafe = try composeSteeringMessageRows(std.testing.allocator, "before\x1b[2Jafter", 80, 2, true);
+    var unsafe = try composeSteeringMessageRows(std.testing.allocator, "before\x1b[2Jafter", 80, 2);
     defer unsafe.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), unsafe.rows.items.len);
     try std.testing.expect(std.mem.find(u8, unsafe.rows.items[0].items, "┋ before\\x1b[2Jafter") != null);

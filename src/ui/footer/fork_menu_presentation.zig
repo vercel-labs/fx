@@ -110,7 +110,7 @@ fn trimTruncatedTail(layout: *MessageLayout) void {
 /// prompt with no text, such as an image-only one, shows `empty_prompt_label`.
 fn promptLayout(prompt: []const u8, text_width: u16, row_limit: u16) MessageLayout {
     const source = if (isBlankSlice(prompt)) empty_prompt_label else prompt;
-    var layout = render_input.steering_message_layout(source, text_width, false, row_limit);
+    var layout = render_input.messageRowsLayout(source, text_width, row_limit);
     trimTruncatedTail(&layout);
     return layout;
 }
@@ -209,7 +209,7 @@ const QuestionLayout = struct {
         const columns = Columns.of(projection.points.len, width);
         var q_buf: [64]u8 = undefined;
         const q_text = questionText(&q_buf, count);
-        const q_wrapped = render_input.steering_message_layout(q_text, columns.question_width, false, max_prompt_lines);
+        const q_wrapped = render_input.messageRowsLayout(q_text, columns.question_width, max_prompt_lines);
         const q_rows: u16 = @min(row_budget, q_wrapped.row_count);
         const rem = row_budget - q_rows;
 
@@ -349,7 +349,7 @@ fn composeQuestionRow(
     if (row_index >= layout.question_start and row_index < layout.question_start + layout.question_rows) {
         var q_buf: [64]u8 = undefined;
         const q_text = questionText(&q_buf, count);
-        var q_wrapped = render_input.steering_message_layout(q_text, layout.columns.question_width, false, layout.question_rows);
+        var q_wrapped = render_input.messageRowsLayout(q_text, layout.columns.question_width, layout.question_rows);
         trimTruncatedTail(&q_wrapped);
         const q_line = row_index - layout.question_start;
         if (q_line >= q_wrapped.row_count) return .empty;

@@ -302,30 +302,6 @@ const BeginPromptWithSkillBindings = struct {
     skill_display_spans: []SkillDisplaySpan = &.{},
 };
 
-pub const PromptDelivery = union(enum) {
-    ordinary,
-    active_turn: u64,
-    continuation,
-
-    pub fn activeTurnId(self: PromptDelivery) ?u64 {
-        return switch (self) {
-            .active_turn => |turn_id| turn_id,
-            .ordinary, .continuation => null,
-        };
-    }
-
-    pub fn isSteering(self: PromptDelivery) bool {
-        return switch (self) {
-            .ordinary => false,
-            .active_turn, .continuation => true,
-        };
-    }
-
-    pub fn isContinuation(self: PromptDelivery) bool {
-        return self == .continuation;
-    }
-};
-
 pub const SteeringBoundaryKind = enum {
     model,
     cancelled,
@@ -457,8 +433,20 @@ pub const QueuedPrompt = struct {
     /// Another agent's report or message, which `agent_frame.queue_cap`
     /// counts (messages only).
     mail: agent_frame.MailKind = .none,
-    /// Runtime-derived delivery state. The worker retains ownership in every state.
-    delivery: PromptDelivery = .ordinary,
+    /// The turn that ran when the prompt was queued, or 0 when none ran. Set
+    /// once, as it arrives. An image or `$skill` prompt ends only this turn
+    /// for its own (`handsOffTurn`); a later turn leaves it its place in the
+    /// queue.
+    queued_in_turn: u64 = 0,
+    /// Whether the prompt came as an update to a running turn's work: another
+    /// agent's mail, a parent's feedback, or a message sent while a turn ran
+    /// and took steering. When that turn ends before taking it, the turn it
+    /// starts continues the work: its message is framed as the update it is,
+    /// and the stopped turn's history reads as a steering continuation's
+    /// (`processQueuedPrompt`). A prompt sent with no turn running, or while
+    /// the person's cancel ends the turn, starts fresh. Set once, as it
+    /// arrives.
+    continues_work: bool = false,
     /// Steering that would have stopped the running turn as it came, but
     /// waits for the step's tool calls; it stops the turn once their phase
     /// ends (`endToolPhaseLocked`).
@@ -721,10 +709,15 @@ pub const CommandOutputChunk = struct {
     }
 };
 
+/// What the screen shows of the messages sent during a turn, from one
+/// decision: a message shows as a transcript card once a turn took it
+/// (`pending_feedback`, until the transcript paints it), and as a queued row
+/// while it waits (`messages`). Nothing else moves it between the two.
 pub const SteeringPresentationSnapshot = struct {
+    /// The messages that wait in the queue, oldest first.
     messages: [][]u8 = &.{},
+    /// The messages a turn took that the transcript has not painted yet.
     pending_feedback: [][]u8 = &.{},
-    waits_for_boundary: bool = false,
 
     pub fn deinit(self: *SteeringPresentationSnapshot, alloc: std.mem.Allocator) void {
         for (self.messages) |message| alloc.free(message);
@@ -1244,8 +1237,12 @@ pub const WorkerRuntime = struct {
     /// Allocated with `std.heap.c_allocator`, as the queue is.
     stopped_turns: std.ArrayList(StoppedTurn) = .empty,
     /// The prompt whose image or `$skill` ended the turn `handed_off_turn_id`
-    /// so it runs next (`handOffPromptTurnId`). Guarded by `worker_mutex`.
+    /// so it runs next (`handOffPromptTurnId`); 0 when the person removed it
+    /// before its turn began. Guarded by `worker_mutex`.
     hand_off_prompt_turn_id: u64 = 0,
+    /// Whether the prompt a hand-off ended a turn for has yet to start its
+    /// turn. The next turn's start checks that it is that prompt.
+    hand_off_prompt_waits: bool = false,
     /// Set when the user answers a request that waits for them; the request's
     /// recovery reads and clears it (`RequestRecovery.continue_flag`).
     recovery_continue_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1721,10 +1718,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.cancel_asks_nothing_turn_id = if (question == .none) self.active_turn_id else null;
 
-        const steering_pending = for (self.queued_prompts.items) |prompt| {
-            if (prompt.delivery.activeTurnId() == self.active_turn_id or
-                prompt.delivery.isContinuation()) break true;
-        } else false;
+        const steering_pending = self.queued_prompts.items.len > 0;
         debug_trace.logf("worker", "cancel requested processing={s} queued={d} steering_pending={s}", .{
             if (self.worker_processing) "true" else "false",
             self.queuedWorkCountLocked(),
@@ -1782,10 +1776,8 @@ pub const WorkerRuntime = struct {
             debug_trace.eventf("interrupt", "cancel_missed", .{ .turn_id = turn_id }, "running={d} reach={s}", .{ self.active_turn_id, @tagName(reach) });
             return false;
         }
-        // A steer waiting for the turn starts once it ends (`takeNextPromptLocked`).
-        const steering_pending = for (self.queued_prompts.items) |prompt| {
-            if (prompt.delivery.activeTurnId() == turn_id or prompt.delivery.isContinuation()) break true;
-        } else false;
+        // A message waiting for the turn starts once it ends (`takeNextPromptLocked`).
+        const steering_pending = self.queued_prompts.items.len > 0;
         debug_trace.logf("worker", "cancel requested processing=true queued={d} steering_pending={s}", .{ self.queuedWorkCountLocked(), if (steering_pending) "true" else "false" });
         debug_trace.eventf("interrupt", "cancel_requested", .{ .turn_id = turn_id }, "processing=true queued={d} steering_pending={s} reach={s} kept={s}", .{ self.queuedWorkCountLocked(), if (steering_pending) "true" else "false", @tagName(reach), @tagName(keep) });
         self.markExplicitCancellationLocked();
@@ -2227,27 +2219,29 @@ pub const WorkerRuntime = struct {
         try self.admitPrompt(alloc, prompt, true);
     }
 
-    /// Takes prompt ownership only on true. Does not cancel an in-flight operation
-    /// or fall back to the ordinary FIFO of an ephemeral direct worker. Refuses
-    /// while older work or a message for a later turn waits, so it never joins
-    /// the running turn past them.
+    /// Takes prompt ownership only on true: the running turn takes the
+    /// message at its next boundary. Does not cancel an in-flight operation or
+    /// fall back to the ordinary FIFO of an ephemeral direct worker. Refuses
+    /// when the running turn's next boundary would not take it: a message
+    /// ahead of it waits for a turn of its own, or the turn's final boundary
+    /// passed.
     pub fn admitActiveSteering(self: *WorkerRuntime, alloc: std.mem.Allocator, prompt: QueuedPrompt) !bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.worker_processing or self.active_turn_id == 0 or
-            self.direct_steering_closed or self.worker_stop_requested or
-            self.worker_cancel_requested.load(.seq_cst) or self.olderMailWaitsLocked()) return false;
+        if (self.direct_steering_closed or self.worker_stop_requested or
+            self.worker_cancel_requested.load(.seq_cst) or !self.nextBoundaryTakesLocked(prompt)) return false;
         var queued = prompt;
-        queued.delivery = .{ .active_turn = self.active_turn_id };
-        try self.enqueuePromptLocked(alloc, queued);
+        queued.queued_in_turn = self.active_turn_id;
+        queued.continues_work = true;
+        try self.enqueuePromptLocked(alloc, queued, .{ .joins_running_turn = true });
         self.requestToolYieldForLocked(queued);
         return true;
     }
 
     /// Asks a running shell command to return running, under its session,
-    /// when `queued` is steering that would otherwise wait behind it.
+    /// when `queued`, which the running turn's next boundary acts on, would
+    /// otherwise wait behind it.
     fn requestToolYieldForLocked(self: *WorkerRuntime, queued: QueuedPrompt) void {
-        if (queued.delivery.activeTurnId() != self.active_turn_id) return;
         if (!yieldsRunningTools(queued)) return;
         if (!self.hasActiveToolBoundaryLocked() or self.compactionInFlightLocked()) return;
         self.tool_yield_requested.store(true, .seq_cst);
@@ -2255,7 +2249,7 @@ pub const WorkerRuntime = struct {
     }
 
     /// Posts a message from another agent. It joins the running turn when
-    /// nothing older waits, and otherwise waits for the next turn, which
+    /// every message ahead of it joins too, and otherwise waits for the next turn, which
     /// takes it in when it starts; an idle worker starts that turn. It never
     /// interrupts the model. Another agent's message past
     /// `agent_frame.queue_cap` is refused with `error.QueueFull`; a report
@@ -2281,16 +2275,18 @@ pub const WorkerRuntime = struct {
         if (!reserved and queued.mail == .message and self.agentMessageCountLocked() >= agent_frame.queue_cap) {
             return error.QueueFull;
         }
-        const joins = self.worker_processing and self.active_turn_id != 0 and
-            !self.direct_steering_closed and !self.worker_cancel_requested.load(.seq_cst) and
-            !self.olderMailWaitsLocked();
-        queued.delivery = if (joins) .{ .active_turn = self.active_turn_id } else .continuation;
+        // Mail never cuts the model off: it joins at the turn's next boundary,
+        // or starts the next turn once this one ends.
+        const joins = self.nextBoundaryTakesLocked(queued) and !self.direct_steering_closed and
+            !self.explicitCancelLocked();
+        queued.queued_in_turn = if (self.worker_processing) self.active_turn_id else 0;
+        queued.continues_work = true;
         queued.agent_settings = self.agent_turn_settings;
-        try self.enqueuePromptLocked(alloc, queued);
+        try self.enqueuePromptLocked(alloc, queued, .{ .joins_running_turn = joins });
         // Under the lock, so the trace orders it against the turn's takes
         // (`tests/tla/drivers/subagent/main-mail.test.ts`).
         // Held mail keeps the running turn as its target, which takes it if the hold ends while the turn runs, but
-        // it joins nothing while a switch holds the worker (`joinsActiveTurnLocked`).
+        // it joins nothing while a switch holds the worker (`runningTurnTakesSteeringLocked`).
         const delivery = if (!joins) "waits" else if (self.switchHeldLocked()) "held" else "joined";
         debug_trace.eventf("worker", "mail_posted", .{ .turn_id = self.active_turn_id }, "worker={x} mail={s} delivery={s}", .{ @intFromPtr(self), @tagName(queued.mail), delivery });
     }
@@ -2302,12 +2298,7 @@ pub const WorkerRuntime = struct {
     pub fn queuedMailJoinsTurn(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        const joins = joins: {
-            for (self.queued_prompts.items) |prompt| {
-                if (self.joinsActiveTurnLocked(prompt)) break :joins true;
-            }
-            break :joins false;
-        };
+        const joins = self.joiningPrefixLocked() > 0 and self.runningTurnTakesSteeringLocked();
         debug_trace.eventf("worker", "mail_joins_checked", .{ .turn_id = self.active_turn_id }, "worker={x} joins={}", .{ @intFromPtr(self), joins });
         return joins;
     }
@@ -2320,19 +2311,28 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         var joining: std.EnumSet(MessageAuthor) = .empty;
         var waiting: std.EnumSet(MessageAuthor) = .empty;
-        for (self.queued_prompts.items) |prompt| {
+        const joined = if (self.runningTurnTakesSteeringLocked()) self.joiningPrefixLocked() else 0;
+        for (self.queued_prompts.items, 0..) |prompt, index| {
             waiting.insert(prompt.author);
-            if (self.joinsActiveTurnLocked(prompt)) joining.insert(prompt.author);
+            if (index < joined) joining.insert(prompt.author);
         }
         return if (joining.count() > 0) joining else waiting;
     }
 
-    /// Whether `prompt` joins the running turn at its next boundary. Nothing
-    /// does while a switch holds this worker, which keeps steering out of the
-    /// turn. The caller holds `worker_mutex`.
-    fn joinsActiveTurnLocked(self: *const WorkerRuntime, prompt: QueuedPrompt) bool {
-        if (!self.worker_processing or self.active_turn_id == 0 or self.switchHeldLocked()) return false;
-        return prompt.delivery.activeTurnId() == self.active_turn_id;
+    /// Whether the running turn takes steering at its next boundary: a turn
+    /// runs, no switch holds this worker, no final boundary closed the turn,
+    /// and the person's cancel is not ending it. The caller holds
+    /// `worker_mutex`.
+    fn runningTurnTakesSteeringLocked(self: *const WorkerRuntime) bool {
+        return self.worker_processing and self.active_turn_id != 0 and !self.switchHeldLocked() and
+            !self.direct_steering_closed and !self.explicitCancelLocked();
+    }
+
+    /// Whether a cancel that ends the running turn is under way, the person's
+    /// or a hand-off's, rather than a steer's cut, which the turn goes on
+    /// from. The caller holds `worker_mutex`.
+    fn explicitCancelLocked(self: *const WorkerRuntime) bool {
+        return self.worker_cancel_requested.load(.seq_cst) and self.steering_cancel_turn_id != self.active_turn_id;
     }
 
     /// Holds a place in this queue for another agent's message that is on
@@ -2634,8 +2634,8 @@ pub const WorkerRuntime = struct {
         /// The turn takes no more mail, because a final boundary closed it or it
         /// is not the running turn, so no mail can join it.
         closed,
-        /// Older work waits ahead of any new mail, so none can join this turn: it
-        /// goes to a later one, as mail posted behind that work already does.
+        /// A prompt that needs a turn of its own waits ahead of any new mail, so
+        /// none can join this turn: it goes to a later one, behind that prompt.
         behind,
     };
 
@@ -2670,14 +2670,14 @@ pub const WorkerRuntime = struct {
     /// The reason a wait for mail to join `turn_id` need not block, or null when
     /// it should: mail can still join, and none has yet. The checks are the
     /// terms of the rule in `postMailWith`, and a switch hold, under which no
-    /// mail joins (`joinsActiveTurnLocked`). The caller holds `worker_mutex`.
+    /// mail joins (`runningTurnTakesSteeringLocked`). The caller holds
+    /// `worker_mutex`.
     fn joinedMailWakeLocked(self: *const WorkerRuntime, turn_id: u64) ?JoinedMailWake {
         if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .interrupted;
         if (!self.worker_processing or self.active_turn_id != turn_id or self.direct_steering_closed) return .closed;
-        for (self.queued_prompts.items) |prompt| {
-            if (self.joinsActiveTurnLocked(prompt)) return .joined;
-        }
-        if (self.olderMailWaitsLocked()) return .behind;
+        const joining = self.joiningPrefixLocked();
+        if (joining > 0 and !self.switchHeldLocked()) return .joined;
+        if (joining < self.queued_prompts.items.len) return .behind;
         return null;
     }
 
@@ -2836,23 +2836,27 @@ pub const WorkerRuntime = struct {
             return error.RecoveryBusy;
         }
         queued.agent_settings = self.agent_turn_settings;
+        const turn_running = self.worker_processing and self.active_turn_id != 0;
+        queued.queued_in_turn = if (turn_running) self.active_turn_id else 0;
+        queued.continues_work = steer_if_active and turn_running and !self.explicitCancelLocked();
+        // Where the message goes is decided by the boundary that takes it
+        // (`takeSteeringBoundaryIntoInner`); here only how soon. A message
+        // that boundary acts on cuts the model off at once, or, while a tool
+        // or a compaction holds the turn, asks a running shell command to
+        // yield and waits for the tools phase to end. One behind a message
+        // that waits for a turn of its own waits too.
+        const acts_next = queued.continues_work and self.nextBoundaryActsOnLocked(queued);
         var interrupt_after_admission = false;
         var yields_running_tool = false;
-        const explicitly_cancelled = self.worker_cancel_requested.load(.seq_cst) and
-            self.steering_cancel_turn_id != self.active_turn_id;
-        const older_waits = self.olderMailWaitsLocked();
-        if (steer_if_active and self.worker_processing and self.active_turn_id != 0 and
-            !explicitly_cancelled and !older_waits)
-        {
-            queued.delivery = .{ .active_turn = self.active_turn_id };
+        if (acts_next) {
             interrupt_after_admission = !self.hasSteeringWaitBoundaryLocked();
             yields_running_tool = !interrupt_after_admission;
             queued.waits_for_tools = self.hasActiveToolBoundaryLocked();
-        } else if (steer_if_active and older_waits and sameTurnSteeringEligible(queued)) {
-            queued.delivery = .continuation;
+        } else if (queued.continues_work) {
             debug_trace.eventf("worker", "steering_behind_waiting", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} queue_depth={d}", .{ queued.turn_id, self.queuedWorkCountLocked() });
         }
-        self.enqueuePromptLocked(alloc, queued) catch |err| {
+        const joins_running_turn = acts_next and joinsRunningTurn(queued);
+        self.enqueuePromptLocked(alloc, queued, .{ .joins_running_turn = joins_running_turn, .opens_run = !queued.continues_work }) catch |err| {
             self.worker_mutex.unlock(io_mod.getIo());
             locked = false;
             withdrawUnadmittedInput(accepted_hooks, recorded_here);
@@ -2863,26 +2867,33 @@ pub const WorkerRuntime = struct {
         // tool as it was.
         if (yields_running_tool) self.requestToolYieldForLocked(queued);
         if (steer_if_active and self.worker_processing) {
-            debug_trace.eventf("worker", "steering_admission", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} targeted={} plain={} tool_boundary={} compaction_active={} interrupt_model={}", .{ queued.turn_id, queued.delivery.activeTurnId() == self.active_turn_id, sameTurnSteeringEligible(queued), self.hasActiveToolBoundaryLocked(), self.compactionInFlightLocked(), interrupt_after_admission });
+            debug_trace.eventf("worker", "steering_admission", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} targeted={} plain={} tool_boundary={} compaction_active={} interrupt_model={}", .{ queued.turn_id, acts_next, joinsRunningTurn(queued), self.hasActiveToolBoundaryLocked(), self.compactionInFlightLocked(), interrupt_after_admission });
         }
-        if (interrupt_after_admission) self.interruptForSteeringLocked(if (sameTurnSteeringEligible(queued)) null else queued.turn_id);
+        if (interrupt_after_admission) self.interruptForSteeringLocked();
     }
 
-    /// Stops the running turn for steering, as a steer does while the model
-    /// streams. Steering that joins goes out with the turn's next request;
-    /// with `hand_off_turn_id`, an image or `$skill` prompt, the turn ends so
-    /// that prompt runs next.
-    fn interruptForSteeringLocked(self: *WorkerRuntime, hand_off_turn_id: ?u64) void {
-        self.steering_cancel_turn_id = if (hand_off_turn_id == null) self.active_turn_id else null;
-        // The prompt the turn hands off to says it starts. A steer that joins
-        // goes out with the turn's first request, so the turn still waits to
-        // start.
-        if (hand_off_turn_id) |prompt_turn_id| {
-            self.handed_off_turn_id = self.active_turn_id;
-            self.hand_off_prompt_turn_id = prompt_turn_id;
-            self.turn_wait.end();
-        }
+    /// Cuts the running turn's model call off, as a steer does while the
+    /// model streams, so its next boundary comes now. That boundary decides
+    /// what happens: the messages that join go out with the turn's next
+    /// request, and an image or `$skill` prompt sent during the turn ends it
+    /// so that prompt runs next.
+    fn interruptForSteeringLocked(self: *WorkerRuntime) void {
+        self.steering_cancel_turn_id = self.active_turn_id;
         self.worker_cancel_requested.store(true, .seq_cst);
+    }
+
+    /// Settles the cut once a boundary took the messages at the head of the
+    /// queue. When an image or `$skill` prompt sent during turn `turn_id`
+    /// heads the queue now, the turn still owes it its end, so the cut stays,
+    /// or comes now: the turn's next check, before it sends another request,
+    /// ends it for that prompt, and no reply answers the text before it
+    /// alone. Otherwise a steering cut (`steering_cancel`) is spent.
+    fn settleSteeringCutLocked(self: *WorkerRuntime, turn_id: u64, steering_cancel: bool) void {
+        if (self.queued_prompts.items.len > 0 and handsOffTurn(self.queued_prompts.items[0], turn_id)) {
+            self.interruptForSteeringLocked();
+            return;
+        }
+        if (steering_cancel) self.spendSteeringCancelLocked();
     }
 
     /// The turn took what steering stopped it for, so it goes on.
@@ -2938,13 +2949,13 @@ pub const WorkerRuntime = struct {
         withdrawUnadmittedInput(hooks, input_id);
     }
 
-    /// Whether the steering preview shows `prompt` while it waits in the queue.
-    /// Every newly submitted user/parent prompt stays visible from admission
-    /// until its turn paints it: as steering while it can join the running
-    /// turn, or queued once it must wait for a turn of its own. Subagent
-    /// reports/messages (`author == .child`), already-presented turns, and
-    /// turns that resume a stopped one (`resumed`) are omitted so internal notes
-    /// and resumed turns are never shown as fresh user input or painted twice.
+    /// Whether the queue's rows show `prompt` while it waits. Every newly
+    /// submitted user/parent prompt shows as one queued row from admission
+    /// until a turn takes it or starts with it, which paints its card.
+    /// Subagent reports/messages (`author == .child`), already-presented
+    /// turns, and turns that resume a stopped one (`resumed`) are omitted so
+    /// internal notes and resumed turns are never shown as fresh user input or
+    /// painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
         if (prompt.author == .child) return false;
         if (prompt.user_prompt_already_presented or prompt.resumed.checkpoint != null) return false;
@@ -2971,17 +2982,64 @@ pub const WorkerRuntime = struct {
             prompt.skill_display_spans.len == 0;
     }
 
-    /// Whether a prompt waits that isn't the running turn's own: queued work,
-    /// or a message waiting for a later turn. A new message never joins the
-    /// running turn past one, so messages arrive in the order they were sent.
-    fn olderMailWaitsLocked(self: *const WorkerRuntime) bool {
-        for (self.queued_prompts.items) |prompt| {
-            if (prompt.delivery.activeTurnId() != self.active_turn_id) return true;
-        }
-        return false;
+    /// Whether `prompt` is a turn that continues one a previous fx process
+    /// stopped. It runs as that turn, so it never joins another turn and never
+    /// ends one: it waits for its place in the queue.
+    fn resumesStoppedTurn(prompt: QueuedPrompt) bool {
+        return prompt.resumed.checkpoint != null or prompt.resumed.request != null or prompt.resumed.stop != null;
     }
 
-    fn enqueuePromptLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, queued_value: QueuedPrompt) !void {
+    /// Whether a running turn can take `prompt` as a steering message: text,
+    /// with no image or `$skill`, and not a turn a restart resumes.
+    fn joinsRunningTurn(prompt: QueuedPrompt) bool {
+        return sameTurnSteeringEligible(prompt) and !resumesStoppedTurn(prompt);
+    }
+
+    /// Whether `prompt` ends turn `turn_id` at that turn's next boundary so it
+    /// runs next: an image or `$skill` prompt sent during that turn. One sent
+    /// before the turn began keeps its place behind the turn, as a resumed
+    /// turn does (`tests/tla/subagent/MainMail.tla` HandOffNext).
+    fn handsOffTurn(prompt: QueuedPrompt, turn_id: u64) bool {
+        return !joinsRunningTurn(prompt) and !resumesStoppedTurn(prompt) and prompt.queued_in_turn == turn_id;
+    }
+
+    /// How many prompts at the head of the queue a running turn takes at its
+    /// next boundary: every one up to the first that cannot join, so messages
+    /// reach the model in the order they were sent.
+    fn joiningPrefixLocked(self: *const WorkerRuntime) usize {
+        for (self.queued_prompts.items, 0..) |prompt, index| {
+            if (!joinsRunningTurn(prompt)) return index;
+        }
+        return self.queued_prompts.items.len;
+    }
+
+    /// Whether the running turn's next boundary would take `prompt` if it
+    /// were queued now: a turn runs, every prompt queued joins it, and so
+    /// would this one.
+    fn nextBoundaryTakesLocked(self: *const WorkerRuntime, prompt: QueuedPrompt) bool {
+        return self.worker_processing and self.active_turn_id != 0 and
+            self.joiningPrefixLocked() == self.queued_prompts.items.len and joinsRunningTurn(prompt);
+    }
+
+    /// Whether the running turn's next boundary acts on `prompt`, queued now
+    /// during the turn: takes it, or ends the turn for it.
+    fn nextBoundaryActsOnLocked(self: *const WorkerRuntime, prompt: QueuedPrompt) bool {
+        return self.worker_processing and self.active_turn_id != 0 and
+            self.joiningPrefixLocked() == self.queued_prompts.items.len and
+            (joinsRunningTurn(prompt) or handsOffTurn(prompt, self.active_turn_id));
+    }
+
+    /// What its admission knew of a prompt as it came, which only queueing it
+    /// reads.
+    const ArrivalFacts = struct {
+        /// The running turn's next boundary takes it.
+        joins_running_turn: bool = false,
+        /// A prompt that starts a run of its own: one the person or a parent
+        /// sent with no turn to join.
+        opens_run: bool = false,
+    };
+
+    fn enqueuePromptLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, queued_value: QueuedPrompt, arrival: ArrivalFacts) !void {
         // An agent that stops its turn for fx's restart takes no message from
         // another agent: nothing saves one across the restart, and fx would
         // exit without it, so its sender hears now. Every admission passes
@@ -3002,7 +3060,7 @@ pub const WorkerRuntime = struct {
         // Feedback the last turn left goes back to the host before a run's
         // prompt is queued, so that prompt heads the queue with its own
         // history.
-        if (self.hands_back_leftover_feedback and !queued.delivery.isSteering()) self.handBackLeftoverFeedbackLocked(alloc);
+        if (self.hands_back_leftover_feedback and arrival.opens_run) self.handBackLeftoverFeedbackLocked(alloc);
         try self.queued_prompts.ensureUnusedCapacity(alloc, 1);
         const supplied_history = queued.history;
         queued.history = &.{};
@@ -3016,7 +3074,7 @@ pub const WorkerRuntime = struct {
             // turn's finish gives it the turn (`propagateHistoryTurn`). Steering
             // that starts the queue after that finish, and before the loop
             // committed the turn, misses it.
-            self.queued_history_owed = if (queued.delivery.activeTurnId() == null) self.unacknowledged_finishes else 0;
+            self.queued_history_owed = if (arrival.joins_running_turn) 0 else self.unacknowledged_finishes;
         } else {
             types.freeHistoryTurnSlice(alloc, supplied_history);
         }
@@ -3040,13 +3098,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (!self.worker_processing or self.active_turn_id == 0 or self.worker_stop_requested or self.exit_queue_closed) return false;
-        var pending = false;
-        for (self.queued_prompts.items) |prompt| {
-            if (prompt.delivery.activeTurnId() != self.active_turn_id) continue;
-            if (!sameTurnSteeringEligible(prompt)) return false;
-            pending = true;
-        }
-        return pending;
+        return self.joiningPrefixLocked() > 0;
     }
 
     /// Classifies and drains steering at one observed agent boundary. Returned
@@ -3086,11 +3138,10 @@ pub const WorkerRuntime = struct {
         if (!self.worker_processing or self.active_turn_id != turn_id or self.exit_queue_closed) {
             return if (kind == .cancelled and cancel_requested) .interrupt else .none;
         }
-        // A cancel steering asked for, such as the one the tools phase's end asks for as a reply finishes, is spent
-        // at the boundary that settles what it asked for, as libfx's `releaseSteeringInterrupt` does. Any other
-        // cancel, such as the person's, ends the turn.
-        const steering_cancel = cancel_requested and
-            (self.steering_cancel_turn_id == turn_id or self.handed_off_turn_id == turn_id);
+        // A cut steering asked for, such as the one the tools phase's end asks for as a reply finishes, is spent at
+        // the boundary that settles what it asked for, as libfx's `releaseSteeringInterrupt` does. Any other cancel,
+        // such as the person's, ends the turn and takes nothing.
+        const steering_cancel = cancel_requested and self.steering_cancel_turn_id == turn_id;
 
         switch (kind) {
             .release => {
@@ -3100,37 +3151,59 @@ pub const WorkerRuntime = struct {
             // A switch that holds this worker counts its queued prompts later, so none goes into the running turn.
             .cancelled => {
                 if (!cancel_requested) return .none;
-                if (self.steering_cancel_turn_id != turn_id or self.switchHeldLocked()) return .interrupt;
+                if (!steering_cancel or self.switchHeldLocked()) return .interrupt;
                 const messages = try self.takeSteeringLocked(alloc, result_alloc, turn_id);
-                if (messages.len == 0) return .interrupt;
-                self.spendSteeringCancelLocked();
-                return .{ .continue_turn = messages };
+                if (messages.len > 0) {
+                    self.settleSteeringCutLocked(turn_id, true);
+                    return .{ .continue_turn = messages };
+                }
+                // The cut ends the turn for the image or `$skill` prompt it was sent for: the turn stops as a
+                // hand-off, and the prompt starts the next turn.
+                if (self.handOffHeadLocked(turn_id)) self.steering_cancel_turn_id = null;
+                return .interrupt;
             },
             .model, .finalizing => {
                 if (self.switchHeldLocked()) return .none;
                 if (cancel_requested and !steering_cancel) return .none;
-                for (self.queued_prompts.items) |prompt| {
-                    if (prompt.delivery.activeTurnId() == turn_id and !sameTurnSteeringEligible(prompt)) {
-                        self.handed_off_turn_id = turn_id;
-                        self.hand_off_prompt_turn_id = prompt.turn_id;
-                        self.clearToolYieldLocked();
-                        if (steering_cancel) self.spendSteeringCancelLocked();
-                        return .handoff;
-                    }
-                }
+                // Messages first, in order: the text ahead of an image or `$skill` prompt joins the turn now, and
+                // the turn's next check, before any request, ends the turn for that prompt.
                 const messages = try self.takeSteeringLocked(alloc, result_alloc, turn_id);
                 if (messages.len != 0) {
                     self.clearToolYieldLocked();
-                    if (steering_cancel) self.spendSteeringCancelLocked();
+                    self.settleSteeringCutLocked(turn_id, steering_cancel);
+                    debug_trace.eventf("worker", "steering_taken", .{ .turn_id = turn_id }, "worker={x} kind={s} count={d} closed={}", .{ @intFromPtr(self), @tagName(kind), messages.len, self.direct_steering_closed });
+                    return .{ .continue_turn = messages };
                 }
-                if (kind == .finalizing and messages.len == 0) self.direct_steering_closed = true;
-                debug_trace.eventf("worker", "steering_taken", .{ .turn_id = turn_id }, "worker={x} kind={s} count={d} closed={}", .{ @intFromPtr(self), @tagName(kind), messages.len, self.direct_steering_closed });
-                return if (messages.len == 0)
-                    .none
-                else
-                    .{ .continue_turn = messages };
+                if (self.handOffHeadLocked(turn_id)) {
+                    if (steering_cancel) self.spendSteeringCancelLocked();
+                    return .handoff;
+                }
+                if (kind == .finalizing) self.direct_steering_closed = true;
+                debug_trace.eventf("worker", "steering_taken", .{ .turn_id = turn_id }, "worker={x} kind={s} count=0 closed={}", .{ @intFromPtr(self), @tagName(kind), self.direct_steering_closed });
+                return .none;
             },
         }
+    }
+
+    /// Ends turn `turn_id` for the prompt at the head of the queue when that
+    /// prompt is an image or `$skill` sent during the turn, and records the
+    /// hand-off: the head is the prompt the next turn starts with, since
+    /// every message ahead of it was taken (`takeNextPromptLocked`). False,
+    /// changing nothing, when the head is not one.
+    fn handOffHeadLocked(self: *WorkerRuntime, turn_id: u64) bool {
+        if (self.queued_prompts.items.len == 0) return false;
+        const head = self.queued_prompts.items[0];
+        if (!handsOffTurn(head, turn_id)) return false;
+        self.handed_off_turn_id = turn_id;
+        self.hand_off_prompt_turn_id = head.turn_id;
+        self.hand_off_prompt_waits = true;
+        // The turn takes no more messages; the ones that come start the next turn behind the prompt.
+        self.direct_steering_closed = true;
+        self.clearToolYieldLocked();
+        // The prompt the turn hands off to says it starts.
+        self.turn_wait.end();
+        debug_trace.eventf("worker", "steering_handoff", .{ .turn_id = turn_id }, "worker={x} prompt_turn_id={d}", .{ @intFromPtr(self), head.turn_id });
+        return true;
     }
 
     /// Whether the user typed `prompt` on this agent's screen. Another
@@ -3276,13 +3349,10 @@ pub const WorkerRuntime = struct {
         return true;
     }
 
+    /// Takes the messages at the head of the queue that join the running
+    /// turn (`joiningPrefixLocked`), oldest first, each with its card.
     fn takeSteeringLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, result_alloc: std.mem.Allocator, turn_id: u64) ![]SteeringMessage {
-        var steering_count: usize = 0;
-        for (self.queued_prompts.items) |prompt| {
-            if (prompt.delivery.activeTurnId() != turn_id) continue;
-            if (!sameTurnSteeringEligible(prompt)) return &.{};
-            steering_count += 1;
-        }
+        const steering_count = self.joiningPrefixLocked();
         if (steering_count == 0) return &.{};
 
         const messages = try result_alloc.alloc(SteeringMessage, steering_count);
@@ -3297,8 +3367,7 @@ pub const WorkerRuntime = struct {
             for (events[0..event_count]) |event| freeWorkerEvent(alloc, event);
             alloc.free(events);
         }
-        for (self.queued_prompts.items) |prompt| {
-            if (prompt.delivery.activeTurnId() != turn_id) continue;
+        for (self.queued_prompts.items[0..steering_count]) |prompt| {
             messages[copied] = .{ .text = try result_alloc.dupe(u8, prompt.prompt), .author = prompt.author, .input_id = prompt.input_id };
             copied += 1;
             // Every steer the turn takes gets its card, a parent's too, so the screen shows what the model read.
@@ -3313,15 +3382,8 @@ pub const WorkerRuntime = struct {
         for (events[0..event_count]) |event| self.worker_events.appendAssumeCapacity(event);
         alloc.free(events);
 
-        // One stable pass takes this turn's prompts and keeps the rest in
-        // order, so a boundary costs the same however many wait.
-        var kept: usize = 0;
-        for (self.queued_prompts.items) |prompt| {
-            if (prompt.delivery.activeTurnId() != turn_id) {
-                self.queued_prompts.items[kept] = prompt;
-                kept += 1;
-                continue;
-            }
+        // The taken messages leave the head, and the rest keep their order.
+        for (self.queued_prompts.items[0..steering_count]) |prompt| {
             if (prompt.steering_receipt) |receipt| {
                 receipt.state.store(.applied, .seq_cst);
                 debug_trace.eventf("subagent", "feedback_applied", .{}, "operation={s}", .{receipt.operation_id});
@@ -3330,7 +3392,9 @@ pub const WorkerRuntime = struct {
             self.noteSteeringUnsentLocked(prompt);
             freeQueuedPrompt(alloc, prompt);
         }
-        self.queued_prompts.shrinkRetainingCapacity(kept);
+        const rest = self.queued_prompts.items.len - steering_count;
+        std.mem.copyForwards(QueuedPrompt, self.queued_prompts.items[0..rest], self.queued_prompts.items[steering_count..]);
+        self.queued_prompts.shrinkRetainingCapacity(rest);
         if (self.queued_prompts.items.len == 0) {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
             self.queued_history = &.{};
@@ -3503,7 +3567,8 @@ pub const WorkerRuntime = struct {
     }
 
     /// The prompt the gate holds while a finished turn's commit is
-    /// unacknowledged: the head of the queue when it is a continuation, or
+    /// unacknowledged: the head of the queue when it came as an update to a
+    /// turn's work and that turn finished without it (`continues_work`), or
     /// when the history it was queued with lacks a finished turn
     /// (`queued_history_owed`), and no compaction is queued. Null when the
     /// gate holds nothing.
@@ -3511,7 +3576,7 @@ pub const WorkerRuntime = struct {
         if (!self.commit_gate or self.unacknowledged_finishes == 0) return null;
         if (self.queued_context_compaction != null or self.queued_prompts.items.len == 0) return null;
         const head = &self.queued_prompts.items[0];
-        if (!head.delivery.isContinuation() and self.queued_history_owed == 0) return null;
+        if (!self.missedItsTurnLocked(head.*) and self.queued_history_owed == 0) return null;
         return head;
     }
 
@@ -3836,7 +3901,8 @@ pub const WorkerRuntime = struct {
         var removed = false;
         while (index < self.queued_prompts.items.len) {
             const prompt = self.queued_prompts.items[index];
-            if (!prompt.delivery.isSteering() or prompt.steering_receipt == null) {
+            // A receipt comes only with a parent's feedback (`admitActiveSteering`).
+            if (prompt.steering_receipt == null) {
                 index += 1;
                 continue;
             }
@@ -3897,18 +3963,16 @@ pub const WorkerRuntime = struct {
         return true;
     }
 
-    /// Removes the newest queued text-only steering prompt that still waits for
-    /// a tool or compaction boundary and returns an allocator-owned copy of its
-    /// text so the composer can restore it for editing. Returns null when
-    /// nothing is safely retractable: no active turn, no wait boundary (an
-    /// immediate steer is already committed to its interrupt), a cancel
-    /// already in flight, only handoff-class steers with images or skill
-    /// bindings, or only steers the user didn't write.
+    /// Removes the newest queued text-only prompt the user typed and returns
+    /// an allocator-owned copy of its text so the composer can restore it for
+    /// editing. Returns null when nothing is safely retractable: no active
+    /// turn, a cut or a cancel already in flight (an immediate steer is
+    /// already committed to its cut), only prompts with images or skill
+    /// bindings, or only messages the user didn't write.
     pub fn popQueuedSteerForEdit(self: *WorkerRuntime, alloc: std.mem.Allocator) !?[]u8 {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (!self.worker_processing or self.active_turn_id == 0) return null;
-        if (!self.hasSteeringWaitBoundaryLocked()) return null;
         if (self.worker_cancel_requested.load(.seq_cst)) return null;
 
         var retractable: ?usize = null;
@@ -3916,8 +3980,7 @@ pub const WorkerRuntime = struct {
         while (index > 0) {
             index -= 1;
             const prompt = self.queued_prompts.items[index];
-            if (prompt.delivery.activeTurnId() != self.active_turn_id) continue;
-            if (!sameTurnSteeringEligible(prompt)) continue;
+            if (!joinsRunningTurn(prompt)) continue;
             // A subagent's report or the parent's message isn't the user's to
             // edit, and taking it back would keep it from the turn.
             if (prompt.author != .user) continue;
@@ -3939,9 +4002,9 @@ pub const WorkerRuntime = struct {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
             self.queued_history = &.{};
         }
-        // A tool yield stands only for steering that still waits for the turn.
+        // A tool yield stands only for steering that still waits for this turn's tools.
         const yield_still_wanted = for (self.queued_prompts.items) |queued| {
-            if (queued.delivery.activeTurnId() == self.active_turn_id and yieldsRunningTools(queued)) break true;
+            if (self.waitsForThisTurnsToolsLocked(queued) and yieldsRunningTools(queued)) break true;
         } else false;
         if (!yield_still_wanted) self.clearToolYieldLocked();
         const turn_id = prompt.turn_id;
@@ -4017,7 +4080,8 @@ pub const WorkerRuntime = struct {
         var dropped = false;
         while (index < self.queued_prompts.items.len) {
             const prompt = self.queued_prompts.items[index];
-            if (!prompt.delivery.isSteering() or prompt.steering_receipt == null) {
+            // A receipt comes only with a parent's feedback (`admitActiveSteering`).
+            if (prompt.steering_receipt == null) {
                 index += 1;
                 continue;
             }
@@ -4166,15 +4230,18 @@ pub const WorkerRuntime = struct {
         // The last turn's final boundary closed it to messages; this one
         // starts open, as a direct turn does.
         self.direct_steering_closed = false;
-        // A turn takes in the messages waiting right behind it, in order, up
-        // to the first prompt that needs a turn of its own, so none passes it.
-        var absorbed: usize = 0;
-        for (self.queued_prompts.items) |*prompt| {
-            if (!prompt.delivery.isContinuation() or !sameTurnSteeringEligible(prompt.*)) break;
-            prompt.delivery = .{ .active_turn = job.turn_id };
-            absorbed += 1;
+        // The prompt a hand-off ended the last turn for is the head, since
+        // that boundary took every message ahead of it; it is not when the
+        // person removed it meanwhile, and then no prompt is named.
+        if (self.hand_off_prompt_waits) {
+            self.hand_off_prompt_waits = false;
+            if (job.turn_id != self.hand_off_prompt_turn_id) self.hand_off_prompt_turn_id = 0;
         }
-        if (absorbed > 0) debug_trace.eventf("worker", "continuations_absorbed", .{ .turn_id = job.turn_id }, "count={d}", .{absorbed});
+        // The turn takes the messages waiting right behind it at its first
+        // boundary, in order, up to the first prompt that needs a turn of its
+        // own, so none passes it.
+        const joining = self.joiningPrefixLocked();
+        if (joining > 0) debug_trace.eventf("worker", "continuations_absorbed", .{ .turn_id = job.turn_id }, "count={d}", .{joining});
         self.active_context_compaction = false;
         debug_trace.logf(
             "worker",
@@ -4194,17 +4261,15 @@ pub const WorkerRuntime = struct {
     pub fn finishProcessing(self: *WorkerRuntime) void {
         debug_trace.logf("worker", "finish processing queued={d}", .{self.queuedPromptCount()});
         self.worker_mutex.lockUncancelable(io_mod.getIo());
-        // Close steering admission without moving entries, preserving the exact
-        // order in which steering and ordinary prompts were submitted.
+        // The queue keeps every prompt in the order it was sent; the next turn
+        // starts from its head.
         const finished_turn_id = self.active_turn_id;
         self.finishCompactionActivityLocked(finished_turn_id);
         var deferred: usize = 0;
-        for (self.queued_prompts.items) |*prompt| {
-            if (prompt.delivery.activeTurnId() == finished_turn_id) {
-                prompt.delivery = .continuation;
-                deferred += 1;
-                debug_trace.eventf("worker", "steering_deferred_to_next_turn", .{ .turn_id = finished_turn_id }, "queued_turn_id={d} prompt_bytes={d}", .{ prompt.turn_id, prompt.prompt.len });
-            }
+        for (self.queued_prompts.items) |prompt| {
+            if (prompt.queued_in_turn != finished_turn_id or finished_turn_id == 0) continue;
+            deferred += 1;
+            debug_trace.eventf("worker", "steering_deferred_to_next_turn", .{ .turn_id = finished_turn_id }, "queued_turn_id={d} prompt_bytes={d}", .{ prompt.turn_id, prompt.prompt.len });
         }
         debug_trace.eventf("worker", "processing_finished", .{ .turn_id = finished_turn_id }, "worker={x} deferred={d}", .{ @intFromPtr(self), deferred });
         self.worker_processing = false;
@@ -4335,19 +4400,29 @@ pub const WorkerRuntime = struct {
     fn endToolPhaseLocked(self: *WorkerRuntime) void {
         if (self.tool_phase_step_id == null) return;
         self.tool_phase_step_id = null;
-        if (self.hasSteeringWaitBoundaryLocked() or self.worker_cancel_requested.load(.seq_cst)) return;
-        var waiting = false;
-        var hand_off_turn_id: ?u64 = null;
-        for (self.queued_prompts.items) |prompt| {
-            if (!prompt.waits_for_tools or !self.joinsActiveTurnLocked(prompt)) continue;
-            waiting = true;
-            if (hand_off_turn_id == null and !sameTurnSteeringEligible(prompt)) hand_off_turn_id = prompt.turn_id;
-        }
+        if (self.hasSteeringWaitBoundaryLocked() or self.worker_cancel_requested.load(.seq_cst) or self.switchHeldLocked()) return;
+        const waiting = for (self.queued_prompts.items) |prompt| {
+            if (self.waitsForThisTurnsToolsLocked(prompt)) break true;
+        } else false;
         if (!waiting) return;
         // No tool runs to yield for it now.
         self.clearToolYieldLocked();
-        debug_trace.eventf("worker", "steering_after_tools", .{ .turn_id = self.active_turn_id }, "hand_off={}", .{hand_off_turn_id != null});
-        self.interruptForSteeringLocked(hand_off_turn_id);
+        const hand_off = self.joiningPrefixLocked() == 0 and self.queued_prompts.items.len > 0 and
+            handsOffTurn(self.queued_prompts.items[0], self.active_turn_id);
+        debug_trace.eventf("worker", "steering_after_tools", .{ .turn_id = self.active_turn_id }, "hand_off={}", .{hand_off});
+        self.interruptForSteeringLocked();
+    }
+
+    /// Whether `prompt` came as an update to a turn's work and that turn
+    /// finished without taking it. The caller holds `worker_mutex`.
+    fn missedItsTurnLocked(self: *const WorkerRuntime, prompt: QueuedPrompt) bool {
+        return prompt.continues_work and !(self.worker_processing and prompt.queued_in_turn == self.active_turn_id);
+    }
+
+    /// Whether `prompt` came during the running turn and waits for its tools
+    /// phase to end (`waits_for_tools`). The caller holds `worker_mutex`.
+    fn waitsForThisTurnsToolsLocked(self: *const WorkerRuntime, prompt: QueuedPrompt) bool {
+        return prompt.waits_for_tools and self.active_turn_id != 0 and prompt.queued_in_turn == self.active_turn_id;
     }
 
     fn hasActiveToolBoundaryLocked(self: *const WorkerRuntime) bool {
@@ -4541,9 +4616,7 @@ pub const WorkerRuntime = struct {
         for (self.queued_prompts.items) |prompt| {
             if (previewsAsSteering(prompt)) steering_count += 1;
         }
-        var snapshot: SteeringPresentationSnapshot = .{
-            .waits_for_boundary = steering_count > 0 and self.hasSteeringWaitBoundaryLocked(),
-        };
+        var snapshot: SteeringPresentationSnapshot = .{};
         errdefer snapshot.deinit(alloc);
         snapshot.pending_feedback = pending: {
             var count: usize = 0;
@@ -8054,8 +8127,14 @@ test "a cancel that stops a turn before its first request clears its wait, and a
             .request => runtime.requestCancel(),
             .approval => runtime.cancelApprovalTurn(),
             .stop => runtime.requestStop(),
-            // An image ends the turn so that it can run next.
-            .hand_off => try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look", "model")),
+            // An image ends the turn so that it can run next, at the boundary that takes the steer ahead of it.
+            .hand_off => {
+                try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look", "model"));
+                try std.testing.expectEqual(wait.Name.starting_turn, runtime.turnWait().?.name);
+                try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, first.turn_id, .cancelled), &.{"steer"});
+                try std.testing.expect((try runtime.takeSteeringBoundary(alloc, first.turn_id, .cancelled)) == .interrupt);
+                try std.testing.expect(runtime.handedOff(first.turn_id));
+            },
         }
         try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
         runtime.finishProcessing();
@@ -9642,6 +9721,10 @@ test "subagent steering peek preserves the existing queue consumer" {
         var images: [1]types.ImageAttachment = undefined;
         runtime.queued_prompts.items[1].images = &images;
         defer runtime.queued_prompts.items[1].images = &.{};
+        // The first still joins: an image behind it does not hold it back.
+        try std.testing.expect(runtime.hasPendingPlainSteering());
+        runtime.queued_prompts.items[0].images = &images;
+        defer runtime.queued_prompts.items[0].images = &.{};
         try std.testing.expect(!runtime.hasPendingPlainSteering());
     }
     try std.testing.expectEqual(@as(usize, 2), runtime.queued_prompts.items.len);
@@ -9689,12 +9772,14 @@ test "interactive prompt during running manual compaction waits without cancelli
     // The compaction is a wait boundary: no cancel, no immediate interrupt.
     try std.testing.expect(!runtime.isCancelRequested());
     try std.testing.expectEqual(@as(?u64, null), runtime.steering_cancel_turn_id);
+    // It shows as a queued row: no turn took it.
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
-    try std.testing.expect(snapshot.waits_for_boundary);
+    try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.pending_feedback.len);
 
-    // A compaction work item never takes a steering boundary; finishing it
-    // promotes the waiting prompt to a continuation that runs next.
+    // A compaction work item never takes a steering boundary; once it
+    // finishes, the waiting prompt runs next and continues the work.
     runtime.settleCompactionActivity(taken.compact_context.operation_id.?, .{
         .outcome = .succeeded,
         .stage = .publication,
@@ -9705,7 +9790,7 @@ test "interactive prompt during running manual compaction waits without cancelli
         return error.TestExpectedNextPrompt;
     defer freeWorkItem(alloc, next);
     try std.testing.expect(next == .prompt);
-    try std.testing.expect(next.prompt.delivery.isContinuation());
+    try std.testing.expect(next.prompt.continues_work);
     try std.testing.expectEqualStrings("steer", next.prompt.prompt);
 }
 
@@ -9752,8 +9837,12 @@ test "a steer or a hand-off that interrupts the model is not a turn cancel; the 
         try std.testing.expect(runtime.isCancelRequested());
         try std.testing.expect(!runtime.cancellationStopsTurn());
         try std.testing.expect(!runtime.isTurnCancelRequested());
-        // An image ends the turn to run next, still without a cancel.
+        // An image ends the turn to run next, still without a cancel: the
+        // boundary takes the steer ahead of it, and the next one hands off.
         try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look", "model"));
+        try std.testing.expect(!runtime.isTurnCancelRequested());
+        try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 41, .cancelled), &.{"steer"});
+        try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 41, .cancelled)) == .interrupt);
         try std.testing.expectEqual(@as(u64, 41), runtime.handed_off_turn_id);
         try std.testing.expect(!runtime.isTurnCancelRequested());
         switch (cancel) {
@@ -9890,7 +9979,7 @@ test "interactive prompt after explicit cancellation starts a new visible turn" 
         try runtime.admitInteractivePrompt(alloc, prompt);
 
         try std.testing.expect(runtime.cancellationStopsTurn());
-        try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+        try std.testing.expect(!runtime.queued_prompts.items[0].continues_work);
         try std.testing.expect(try runtime.takeSteeringBoundary(alloc, 41, .cancelled) == .interrupt);
         try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
 
@@ -10403,7 +10492,7 @@ test "tool handoff phase holds steering only through its model step" {
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
-    try std.testing.expect(snapshot.waits_for_boundary);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.pending_feedback.len);
 
     const guidance = try expectContinuedSteering(
         try runtime.takeSteeringBoundary(alloc, 41, .model),
@@ -10510,7 +10599,7 @@ test "queued steer waiting at a tool boundary pops back for editing" {
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
     try std.testing.expectEqualStrings("first steer", snapshot.messages[0]);
-    try std.testing.expect(snapshot.waits_for_boundary);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.pending_feedback.len);
 
     const guidance = try expectContinuedSteering(
         try runtime.takeSteeringBoundary(alloc, 41, .model),
@@ -10611,7 +10700,7 @@ test "steer retraction takes back only the user's own steer" {
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
     try std.testing.expectEqualStrings("from main", snapshot.messages[0]);
-    try std.testing.expect(snapshot.waits_for_boundary);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.pending_feedback.len);
 }
 
 test "steer retraction requires an active processing turn" {
@@ -10664,7 +10753,15 @@ test "immediate steering is visible while the provider cutoff settles" {
     try std.testing.expectEqual(@as(usize, 2), snapshot.messages.len);
     try std.testing.expectEqualStrings("first", snapshot.messages[0]);
     try std.testing.expectEqualStrings("second", snapshot.messages[1]);
-    try std.testing.expect(!snapshot.waits_for_boundary);
+    // They show as queued rows until the cut-off boundary takes them, and as
+    // the turn's cards from then on.
+    try std.testing.expectEqual(@as(usize, 0), snapshot.pending_feedback.len);
+    const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
+    defer freeSteeringMessages(alloc, guidance);
+    var taken = try runtime.snapshotSteeringPresentation(alloc);
+    defer taken.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), taken.messages.len);
+    try std.testing.expectEqual(@as(usize, 2), taken.pending_feedback.len);
 }
 
 test "steering presentation survives queue to feedback transfer without duplicate input" {
@@ -10742,7 +10839,7 @@ test "tool-blocked steering snapshot owns visible messages in admission order" {
     try std.testing.expectEqual(@as(usize, 2), snapshot.messages.len);
     try std.testing.expectEqualStrings("first", snapshot.messages[0]);
     try std.testing.expectEqualStrings("second", snapshot.messages[1]);
-    try std.testing.expect(snapshot.waits_for_boundary);
+    try std.testing.expectEqual(@as(usize, 0), snapshot.pending_feedback.len);
 }
 
 test "the steering preview leaves out a subagent's mail and keeps the user's steer" {
@@ -10758,11 +10855,9 @@ test "the steering preview leaves out a subagent's mail and keeps the user's ste
         var snapshot = try runtime.snapshotSteeringPresentation(alloc);
         defer snapshot.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
-        try std.testing.expect(!snapshot.waits_for_boundary);
     }
 
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "a steer", "model"));
-    runtime.queued_prompts.items[1].delivery = .{ .active_turn = 9 };
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "a steer", "model"));
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
@@ -10788,15 +10883,14 @@ test "a subagent's mail that waits for the next turn stays out of the steering p
     // next one, which is steering the preview draws as well.
     try runtime.postMail(alloc, try makePrompt(alloc, "a report", "model"));
     runtime.queued_prompts.items[0].author = .child;
-    try std.testing.expect(runtime.queued_prompts.items[0].delivery.isContinuation());
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 9, .model)) == .none);
 
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
-    try std.testing.expect(!snapshot.waits_for_boundary);
 }
 
-test "late steering keeps admission order when demoted on finish" {
+test "late steering keeps admission order across the turn's finish" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -10811,9 +10905,9 @@ test "late steering keeps admission order when demoted on finish" {
     try std.testing.expectEqual(@as(u64, 0), runtime.active_turn_id);
     try std.testing.expectEqual(@as(usize, 2), runtime.queuedPromptCount());
     try std.testing.expectEqualStrings("steer first", runtime.queued_prompts.items[0].prompt);
-    try std.testing.expect(runtime.queued_prompts.items[0].delivery.isContinuation());
+    try std.testing.expect(runtime.queued_prompts.items[0].continues_work);
     try std.testing.expectEqualStrings("queue second", runtime.queued_prompts.items[1].prompt);
-    try std.testing.expect(!runtime.queued_prompts.items[1].delivery.isContinuation());
+    try std.testing.expect(!runtime.queued_prompts.items[1].continues_work);
 }
 
 test "promoted steering retargets remaining guidance without exposing a queue" {
@@ -10829,7 +10923,7 @@ test "promoted steering retargets remaining guidance without exposing a queue" {
 
     const promoted = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, promoted);
-    try std.testing.expect(promoted.delivery.isContinuation());
+    try std.testing.expect(promoted.continues_work);
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
@@ -10867,7 +10961,7 @@ test "promoted steering keeps rich trailing guidance for its own turn" {
 
     const promoted = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, promoted);
-    try std.testing.expect(promoted.delivery.isContinuation());
+    try std.testing.expect(promoted.continues_work);
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
@@ -10878,8 +10972,16 @@ test "promoted steering keeps rich trailing guidance for its own turn" {
     runtime.finishProcessing();
     const trailing = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, trailing);
-    try std.testing.expect(trailing.delivery.isContinuation());
+    try std.testing.expect(trailing.continues_work);
     try std.testing.expectEqualStrings("second with image", trailing.prompt);
+}
+
+/// A turn that continues one a previous fx process stopped: work that keeps a
+/// turn of its own.
+fn makeResumedPrompt(alloc: std.mem.Allocator, text: []const u8) !QueuedPrompt {
+    var prompt = try makePrompt(alloc, text, "model");
+    prompt.resumed.stop = .yielded;
+    return prompt;
 }
 
 test "a message behind waiting work rides into that work's turn instead of passing it" {
@@ -10889,10 +10991,10 @@ test "a message behind waiting work rides into that work's turn instead of passi
     runtime.worker_processing = true;
     runtime.active_turn_id = 9;
 
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "older work", "model"));
+    try runtime.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "older work"));
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "newer message", "model"));
     // It waits for the next turn and leaves the running one alone.
-    try std.testing.expect(runtime.queued_prompts.items[1].delivery.isContinuation());
+    try std.testing.expect(runtime.queued_prompts.items[1].continues_work);
     try std.testing.expect(!runtime.worker_cancel_requested.load(.seq_cst));
     try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 9, .model)) == .none);
 
@@ -10916,10 +11018,11 @@ test "a rich message behind waiting work keeps a turn of its own" {
     runtime.worker_processing = true;
     runtime.active_turn_id = 9;
 
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "older work", "model"));
+    try runtime.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "older work"));
     try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "newer with image", "model"));
-    try std.testing.expect(runtime.queued_prompts.items[1].delivery == .ordinary);
+    // It does not cut the running turn off: the work ahead of it waits for that turn to end.
     try std.testing.expect(!runtime.worker_cancel_requested.load(.seq_cst));
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 9, .model)) == .none);
 
     runtime.finishProcessing();
     const work = (try runtime.tryTakeNextPrompt(alloc)).?;
@@ -10941,14 +11044,13 @@ test "steered prompt stays visible through finishProcessing, next-turn claim, an
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "follow-up", "model"));
     runtime.finishProcessing();
 
-    // After finishProcessing demotes untaken steering to .continuation, the
-    // snapshot still lists it.
+    // Steering the turn did not take before it finished still shows as a
+    // queued row.
     {
         var snapshot = try runtime.snapshotSteeringPresentation(alloc);
         defer snapshot.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), snapshot.messages.len);
         try std.testing.expectEqualStrings("follow-up", snapshot.messages[0]);
-        try std.testing.expect(!snapshot.waits_for_boundary);
     }
 
     // Once tryTakeNextPrompt moves it from queued_prompts into a pending
@@ -10974,7 +11076,7 @@ test "steered prompt stays visible through finishProcessing, next-turn claim, an
     // An ordinary user prompt queued behind an explicit cancel stays visible too.
     runtime.requestInteractiveCancel(.ask);
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "after-cancel", "model"));
-    try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+    try std.testing.expect(!runtime.queued_prompts.items[0].continues_work);
     {
         var ordinary = try runtime.snapshotSteeringPresentation(alloc);
         defer ordinary.deinit(alloc);
@@ -10991,7 +11093,6 @@ test "snapshotSteeringPresentation hides queued recovery_resume note" {
 
     var prompt = try makePrompt(alloc, session_runtime.resumed_request_prompt, "model");
     prompt.author = .user;
-    prompt.delivery = .ordinary;
     prompt.resumed.checkpoint = null;
     prompt.user_prompt_already_presented = false;
     prompt.resumed.request = .{};
@@ -11000,7 +11101,6 @@ test "snapshotSteeringPresentation hides queued recovery_resume note" {
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
-    try std.testing.expect(!snapshot.waits_for_boundary);
     for (snapshot.messages) |message| {
         try std.testing.expect(std.mem.find(u8, message, "<session_resumed>") == null);
     }
@@ -11013,7 +11113,6 @@ test "snapshotSteeringPresentation hides a queued continued turn's prompt" {
 
     var prompt = try makePrompt(alloc, "continued-prompt", "model");
     prompt.author = .user;
-    prompt.delivery = .ordinary;
     prompt.resumed.checkpoint = null;
     prompt.user_prompt_already_presented = false;
     prompt.resumed.stop = .yielded;
@@ -11022,7 +11121,6 @@ test "snapshotSteeringPresentation hides a queued continued turn's prompt" {
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
     defer snapshot.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), snapshot.messages.len);
-    try std.testing.expect(!snapshot.waits_for_boundary);
 }
 
 test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-binding branches" {
@@ -11051,7 +11149,7 @@ test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-b
 
     try std.testing.expect(WorkerRuntime.previewsAsSteering(base));
     var steering = base;
-    steering.delivery = .{ .active_turn = 1 };
+    steering.continues_work = true;
     try std.testing.expect(WorkerRuntime.previewsAsSteering(steering));
 
     var child = base;
@@ -11112,7 +11210,8 @@ test "a turn takes in only the messages right behind it, so none passes older wo
     runtime.active_turn_id = 9;
 
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "first", "model"));
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "work", "model"));
+    // Work that waits for a turn of its own: a turn a restart stopped.
+    try runtime.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "work"));
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "third", "model"));
     runtime.finishProcessing();
 
@@ -11234,7 +11333,7 @@ test "a turn's typed lines survive failed allocations: a copy fails whole, and a
     try expectTyped(&.{ "first", "second" }, try runtime.typedThisTurn(arena_state.allocator()));
 }
 
-test "a parent's message joins the running turn only while nothing older waits" {
+test "a parent's message joins the running turn only while every message ahead of it joins too" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -11243,7 +11342,8 @@ test "a parent's message joins the running turn only while nothing older waits" 
 
     const early = try makePrompt(alloc, "early message", "model");
     try std.testing.expect(try runtime.admitActiveSteering(alloc, early));
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "work", "model"));
+    // Work that waits for a turn of its own: a turn a restart stopped.
+    try runtime.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "work"));
     const late = try makePrompt(alloc, "late message", "model");
     try std.testing.expect(!(try runtime.admitActiveSteering(alloc, late)));
     freeQueuedPrompt(alloc, late);
@@ -11260,7 +11360,6 @@ test "a subagent's message a boundary takes shows as the subagent's, not as the 
     try runtime.postMail(alloc, try makePrompt(alloc, "a report", "model"));
     runtime.queued_prompts.items[0].author = .child;
     try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "a steer", "model"));
-    runtime.queued_prompts.items[1].delivery = .{ .active_turn = 9 };
     const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 9, .model));
     defer freeSteeringMessages(alloc, guidance);
     try std.testing.expectEqual(types.MessageAuthor.child, guidance[0].author);
@@ -11268,16 +11367,16 @@ test "a subagent's message a boundary takes shows as the subagent's, not as the 
     try std.testing.expectEqualStrings("a steer", runtime.worker_events.pending()[1].append_user_feedback);
 }
 
-test "a boundary takes the turn's messages in one pass and keeps the rest in order" {
+test "a boundary takes the joining messages at the head in one pass and keeps the rest in order" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     runtime.active_turn_id = 9;
 
-    for ([_][]const u8{ "a", "x", "b", "y" }) |text| try runtime.enqueuePrompt(alloc, try makePrompt(alloc, text, "model"));
-    runtime.queued_prompts.items[0].delivery = .{ .active_turn = 9 };
-    runtime.queued_prompts.items[2].delivery = .{ .active_turn = 9 };
+    for ([_][]const u8{ "a", "b" }) |text| try runtime.enqueuePrompt(alloc, try makePrompt(alloc, text, "model"));
+    try runtime.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "x"));
+    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "y", "model"));
     const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 9, .model));
     defer {
         freeSteeringMessages(alloc, guidance);
@@ -11299,13 +11398,13 @@ test "an agent's posted message joins the running turn, waits behind older work,
 
     // It joins the running turn without interrupting the model.
     try runtime.postMail(alloc, try makePrompt(alloc, "joins", "model"));
-    try std.testing.expectEqual(@as(?u64, 9), runtime.queued_prompts.items[0].delivery.activeTurnId());
+    try std.testing.expectEqual(@as(usize, 1), runtime.joiningPrefixLocked());
     try std.testing.expect(!runtime.worker_cancel_requested.load(.seq_cst));
 
     // Behind older work, it waits for the next turn.
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "work", "model"));
+    try runtime.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "work"));
     try runtime.postMail(alloc, try makePrompt(alloc, "waits", "model"));
-    try std.testing.expect(runtime.queued_prompts.items[2].delivery.isContinuation());
+    try std.testing.expectEqual(@as(usize, 1), runtime.joiningPrefixLocked());
 
     // To an idle worker, it starts a turn of its own.
     var idle = WorkerRuntime{};
@@ -11314,7 +11413,7 @@ test "an agent's posted message joins the running turn, waits behind older work,
     const job = (try idle.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, job);
     try std.testing.expectEqualStrings("wakes", job.prompt);
-    try std.testing.expect(job.delivery.isContinuation());
+    try std.testing.expect(job.continues_work);
 }
 
 fn joinedMailBound(ms: i64) std.Io.Timeout {
@@ -11356,13 +11455,13 @@ test "mail posted behind older work between a look at the hand-off and the wait 
     defer runtime.deinit(alloc);
     runtime.worker_processing = true;
     runtime.active_turn_id = 9;
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "older work", "model"));
+    try runtime.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "older work"));
 
     // The caller looked at the hand-off and found mail there. The main loop then
     // posts it, and it queues behind the work and does not join. Its signal has
     // gone out before the wait begins, so the wait must see it in the state.
     try runtime.postMail(alloc, try makePrompt(alloc, "the report", "model"));
-    try std.testing.expect(runtime.queued_prompts.items[1].delivery.isContinuation());
+    try std.testing.expectEqual(@as(usize, 0), runtime.joiningPrefixLocked());
 
     // A bound far past the test's own limit, so only the state can end the wait early.
     const started = io_mod.milliTimestamp();
@@ -11374,7 +11473,7 @@ test "mail posted behind older work between a look at the hand-off and the wait 
     defer older_only.deinit(alloc);
     older_only.worker_processing = true;
     older_only.active_turn_id = 9;
-    try older_only.enqueuePrompt(alloc, try makePrompt(alloc, "older work", "model"));
+    try older_only.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "older work"));
     try std.testing.expectEqual(WorkerRuntime.JoinedMailWake.behind, older_only.waitForJoinedMail(9, joinedMailBound(1_500)));
 }
 
@@ -11427,11 +11526,11 @@ test "wait names the senders whose prompts join the running turn, or else every 
     runtime.worker_processing = true;
     runtime.active_turn_id = 9;
 
-    // A report joins the running turn; the user's prompt waits for the next.
+    // A report joins the running turn; the user's continued turn waits for the next.
     var report = try makePrompt(alloc, "report", "model");
     report.author = .child;
     try runtime.postMail(alloc, report);
-    try runtime.enqueuePrompt(alloc, try makePrompt(alloc, "next", "model"));
+    try runtime.enqueuePrompt(alloc, try makeResumedPrompt(alloc, "next"));
     try std.testing.expect(runtime.queuedMailJoinsTurn());
     const joining = runtime.queuedAuthors();
     try std.testing.expect(joining.contains(.child));
@@ -11464,7 +11563,8 @@ test "a posted message joins a turn the worker started after an earlier turn clo
     const second = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, second);
     try runtime.postMail(alloc, try makePrompt(alloc, "report", "model"));
-    try std.testing.expectEqual(@as(?u64, second.turn_id), runtime.queued_prompts.items[0].delivery.activeTurnId());
+    try std.testing.expectEqual(second.turn_id, runtime.queued_prompts.items[0].queued_in_turn);
+    try std.testing.expect(runtime.queuedMailJoinsTurn());
 }
 
 test "another agent's messages past the cap are refused, and reports never are" {
@@ -11557,6 +11657,9 @@ test "a turn ended for an image or $skill is a hand-off, and an explicit cancel 
     runtime.active_turn_id = 9;
 
     try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look at this", "model"));
+    // The boundary its cut brings ends the turn for it.
+    try std.testing.expect(!runtime.handedOff(9));
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 9, .cancelled)) == .interrupt);
     try std.testing.expect(runtime.handedOff(9));
     try std.testing.expect(!runtime.handedOff(8));
 
@@ -11632,7 +11735,15 @@ test "queue placement delivers each message once and in order on fuzzed sequence
 const PlacementLog = struct {
     accepted: [64]bool = @splat(false),
     delivered: [64]bool = @splat(false),
+    /// Whether each numbered message carries an image, which never joins a
+    /// running turn.
+    image: [64]bool = @splat(false),
+    /// The turn running when each numbered message was sent, 0 between turns.
+    sent_turn: [64]u64 = @splat(0),
     last: ?u32 = null,
+    /// The prompt a hand-off ended the last turn for, which must start the
+    /// next turn (`tests/tla/subagent/MainMail.tla` HandOffNext); 0 when none.
+    next_turn: u64 = 0,
 
     fn deliver(self: *PlacementLog, text: []const u8) !void {
         const n = try std.fmt.parseInt(u32, text[1..], 10);
@@ -11641,6 +11752,22 @@ const PlacementLog = struct {
         if (self.last) |last| try std.testing.expect(n > last);
         self.delivered[n] = true;
         self.last = n;
+    }
+
+    fn send(self: *PlacementLog, runtime: *const WorkerRuntime, n: u32, image: bool) void {
+        self.image[n] = image;
+        self.sent_turn[n] = if (runtime.worker_processing) runtime.active_turn_id else 0;
+    }
+
+    /// What a running turn's model boundary must do with the queue `head`
+    /// leads, from what the run knows of each message alone: take it when it
+    /// is text, end the turn for it when it is an image sent during this
+    /// turn, and wait otherwise (`tests/tla/subagent/MainMail.tla`
+    /// PromptBoundary).
+    fn expectedModelBoundary(self: *const PlacementLog, head: []const u8, turn_id: u64) !std.meta.Tag(SteeringBoundaryResult) {
+        const n = try std.fmt.parseInt(u32, head[1..], 10);
+        if (!self.image[n]) return .continue_turn;
+        return if (self.sent_turn[n] == turn_id) .handoff else .none;
     }
 
     fn expectAllDelivered(self: *const PlacementLog) !void {
@@ -11662,21 +11789,25 @@ fn fuzzQueuePlacement(_: void, smith: *std.testing.Smith) !void {
     while (steps < 48 and !smith.eos()) : (steps += 1) {
         switch (smith.valueRangeAtMost(u8, 0, 6)) {
             0, 1 => |kind| {
+                log.send(&runtime, sent, kind == 1);
                 try runtime.admitInteractivePrompt(alloc, try placementPrompt(alloc, sent, kind == 1));
                 log.accepted[sent] = true;
                 sent += 1;
             },
             2 => {
+                log.send(&runtime, sent, false);
                 try runtime.enqueuePrompt(alloc, try placementPrompt(alloc, sent, false));
                 log.accepted[sent] = true;
                 sent += 1;
             },
             3 => {
+                log.send(&runtime, sent, false);
                 const prompt = try placementPrompt(alloc, sent, false);
                 if (try runtime.admitActiveSteering(alloc, prompt)) log.accepted[sent] = true else freeQueuedPrompt(alloc, prompt);
                 sent += 1;
             },
             4 => {
+                log.send(&runtime, sent, false);
                 try runtime.postMail(alloc, try placementPrompt(alloc, sent, false));
                 log.accepted[sent] = true;
                 sent += 1;
@@ -11703,17 +11834,34 @@ fn placementPrompt(alloc: std.mem.Allocator, n: u32, image: bool) !QueuedPrompt 
 }
 
 /// The running turn reaches a boundary, which delivers its messages, or
-/// ends it for a handoff or an interrupt.
+/// ends it for a handoff or an interrupt. A step's start never leaves a
+/// waiting message that it could take or hand off to, and a cut's boundary
+/// with messages queued always takes some or ends the turn
+/// (`tests/tla/subagent/MainMail.tla` PromptBoundary).
 fn placementBoundary(alloc: std.mem.Allocator, runtime: *WorkerRuntime, log: *PlacementLog) !void {
     if (!runtime.worker_processing) return;
+    const turn_id = runtime.active_turn_id;
     const kind: SteeringBoundaryKind = if (runtime.worker_cancel_requested.load(.seq_cst)) .cancelled else .model;
-    switch (try runtime.takeSteeringBoundary(alloc, runtime.active_turn_id, kind)) {
+    const expected: ?std.meta.Tag(SteeringBoundaryResult) = if (runtime.queued_prompts.items.len == 0)
+        null
+    else if (kind == .model)
+        try log.expectedModelBoundary(runtime.queued_prompts.items[0].prompt, turn_id)
+    else
+        null;
+    const waiting = runtime.queued_prompts.items.len;
+    const result = try runtime.takeSteeringBoundary(alloc, turn_id, kind);
+    if (expected) |tag| try std.testing.expectEqual(tag, std.meta.activeTag(result));
+    if (kind == .cancelled and waiting > 0) try std.testing.expect(result != .none);
+    switch (result) {
         .continue_turn => |messages| {
             defer freeSteeringMessages(alloc, messages);
             for (messages) |message| try log.deliver(message.text);
         },
         .none => {},
-        .handoff, .interrupt => runtime.finishProcessing(),
+        .handoff, .interrupt => {
+            if (runtime.handedOff(turn_id)) log.next_turn = runtime.handOffPromptTurnId();
+            runtime.finishProcessing();
+        },
     }
 }
 
@@ -11722,6 +11870,8 @@ fn placementTurn(alloc: std.mem.Allocator, runtime: *WorkerRuntime, log: *Placem
     if (runtime.worker_processing) return runtime.finishProcessing();
     const job = (try runtime.tryTakeNextPrompt(alloc)) orelse return;
     defer freeQueuedPrompt(alloc, job);
+    if (log.next_turn != 0) try std.testing.expectEqual(log.next_turn, job.turn_id);
+    log.next_turn = 0;
     try log.deliver(job.prompt);
 }
 
@@ -11769,7 +11919,7 @@ test "idle interactive admission uses ordinary queue" {
 
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "next", "model"));
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
-    try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+    try std.testing.expect(!runtime.queued_prompts.items[0].continues_work);
 }
 
 test "request shutdown sets stop and cancel flags" {
@@ -11823,7 +11973,7 @@ test "takeEventBatch snapshots cancellation with detached events" {
     try std.testing.expectEqual(@as(usize, 0), runtime.worker_events.pending().len);
 }
 
-test "rich immediate steering revokes an earlier continuable cancellation" {
+test "an image behind a plain steer keeps the cut a steer's: the steer joins, then the turn ends for the image" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -11833,16 +11983,18 @@ test "rich immediate steering revokes an earlier continuable cancellation" {
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "plain steer", "model"));
     try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "rich steer", "model"));
     try std.testing.expect(runtime.isCancelRequested());
-    try std.testing.expect(runtime.cancellationStopsTurn());
-    try runtime.pushEvent(alloc, .{ .assistant_presentation = .{ .text = @constCast("must stay hidden") } });
+    try std.testing.expect(!runtime.cancellationStopsTurn());
 
-    var batch = runtime.takeEventBatch();
-    defer freeEventList(alloc, &batch.events);
-    try std.testing.expectEqual(@as(?u64, 41), batch.cancelled_turn_id);
-    try std.testing.expectEqual(@as(usize, 1), batch.events.items.len);
-    try std.testing.expect(
-        try runtime.takeSteeringBoundary(alloc, 41, .cancelled) == .interrupt,
-    );
+    // The cut's boundary takes the steer, and the cut stays for the image.
+    try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 41, .cancelled), &.{"plain steer"});
+    try std.testing.expect(runtime.isCancelRequested());
+    try std.testing.expect(!runtime.handedOff(41));
+    // The next check ends the turn for the image, which runs next.
+    try std.testing.expect(try runtime.takeSteeringBoundary(alloc, 41, .cancelled) == .interrupt);
+    try std.testing.expect(runtime.handedOff(41));
+    try std.testing.expect(runtime.cancellationStopsTurn());
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    try std.testing.expectEqualStrings("rich steer", runtime.queued_prompts.items[0].prompt);
 }
 
 test "plain input cannot make an earlier rich cancellation continuable" {
@@ -11855,16 +12007,18 @@ test "plain input cannot make an earlier rich cancellation continuable" {
     try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "rich steer", "model"));
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "plain next turn", "model"));
     try std.testing.expect(runtime.isCancelRequested());
-    try std.testing.expect(runtime.cancellationStopsTurn());
-    try std.testing.expectEqual(@as(?u64, null), runtime.steering_cancel_turn_id);
-    try std.testing.expectEqual(PromptDelivery.ordinary, runtime.queued_prompts.items[1].delivery);
 
-    var batch = runtime.takeEventBatch();
-    defer freeEventList(alloc, &batch.events);
-    try std.testing.expectEqual(@as(?u64, 41), batch.cancelled_turn_id);
+    // The cut-off boundary takes nothing past the image: the turn ends for it.
     try std.testing.expect(
         try runtime.takeSteeringBoundary(alloc, 41, .cancelled) == .interrupt,
     );
+    try std.testing.expect(runtime.handedOff(41));
+    try std.testing.expect(runtime.cancellationStopsTurn());
+    try std.testing.expectEqual(@as(?u64, null), runtime.steering_cancel_turn_id);
+    try std.testing.expectEqual(@as(usize, 2), runtime.queuedPromptCount());
+    var batch = runtime.takeEventBatch();
+    defer freeEventList(alloc, &batch.events);
+    try std.testing.expectEqual(@as(?u64, 41), batch.cancelled_turn_id);
 }
 
 test "takeEventBatch keeps the steering tail live before boundary adoption" {
@@ -14193,7 +14347,7 @@ test "approval cancellation leaves admitted steering available for the next turn
     const next = (try runtime.tryTakeNextPrompt(alloc)) orelse
         return error.TestExpectedSteeringContinuation;
     defer freeQueuedPrompt(alloc, next);
-    try std.testing.expect(next.delivery.isContinuation());
+    try std.testing.expect(next.continues_work);
     try std.testing.expectEqualStrings("continue with the correction", next.prompt);
 }
 
@@ -15148,7 +15302,7 @@ test "a subagent's worker hands back feedback its cancelled turn left and starts
     const job = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, job);
     try std.testing.expectEqualStrings("next run", job.prompt);
-    try std.testing.expect(!job.delivery.isSteering());
+    try std.testing.expect(!job.continues_work);
     try std.testing.expectEqual(@as(usize, 1), job.history.len);
     try std.testing.expectEqualStrings("current", job.history[0].interrupted.user.text);
 }
@@ -15382,7 +15536,7 @@ fn finishedTurnWithMissedMail(alloc: std.mem.Allocator, runtime: *WorkerRuntime)
     runtime.direct_steering_closed = true;
     try pushTestFinish(alloc, runtime);
     try runtime.postMail(alloc, try makePrompt(alloc, "a report", "model"));
-    try std.testing.expect(runtime.queued_prompts.items[0].delivery.isContinuation());
+    try std.testing.expect(runtime.queued_prompts.items[0].continues_work);
     runtime.finishProcessing();
 }
 
@@ -15522,7 +15676,7 @@ fn finishedTurnWithLateMail(alloc: std.mem.Allocator, runtime: *WorkerRuntime, l
     // A limit that counted from the push has run for `late_ms` by now.
     runtime.commit_gate_since_ms -= late_ms;
     try runtime.postMail(alloc, try makePrompt(alloc, "a late report", "model"));
-    try std.testing.expect(runtime.queued_prompts.items[0].delivery.isContinuation());
+    try std.testing.expect(runtime.queued_prompts.items[0].continues_work);
     runtime.finishProcessing();
 }
 
@@ -15655,7 +15809,7 @@ test "text a user typed while a turn ran, which missed the turn, waits for its c
 
     // The turn ended before it took the text in, so the text is a
     // continuation of it, and the gate holds it as it holds mail.
-    try std.testing.expect(runtime.queued_prompts.items[0].delivery.isContinuation());
+    try std.testing.expect(runtime.queued_prompts.items[0].continues_work);
     try std.testing.expectEqual(@as(u32, 1), runtime.unacknowledged_finishes);
     try std.testing.expect(runtime.commitGateWaitsForCommit());
     try std.testing.expect((try runtime.tryTakeNextWork(alloc)) == null);
@@ -16158,7 +16312,7 @@ test "steering that joins a running turn owes no finished turn and is not held" 
     try std.testing.expectEqual(@as(u32, 1), runtime.unacknowledged_finishes);
 
     try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "steer", "model")));
-    try std.testing.expectEqual(@as(?u64, 9), runtime.queued_prompts.items[0].delivery.activeTurnId());
+    try std.testing.expectEqual(@as(u64, 9), runtime.queued_prompts.items[0].queued_in_turn);
     try std.testing.expectEqual(@as(u32, 0), runtime.queued_history_owed);
     try std.testing.expect(!runtime.commitGateWaitsForCommit());
 }
@@ -17080,4 +17234,242 @@ test "a later turn began after an earlier turn, and after no turn never" {
     // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
     try std.testing.expect(!worker.laterTurnBegan(0));
     worker.finishProcessing();
+}
+
+/// A prompt that names a `$skill`, which needs a turn of its own as an image does.
+fn makeSkillPrompt(alloc: std.mem.Allocator, text: []const u8) !QueuedPrompt {
+    var prompt = try makePrompt(alloc, text, "model");
+    errdefer freeQueuedPrompt(alloc, prompt);
+    prompt.skill_bindings = try dupeSkillBindings(alloc, &[_]SkillBinding{.{
+        .name = @constCast("review"),
+        .path = @constCast("/tmp/.agents/skills/review"),
+    }});
+    prompt.skill_display_spans = try dupeSkillDisplaySpans(alloc, &[_]SkillDisplaySpan{.{
+        .raw_start = 0,
+        .raw_end = "$review".len,
+        .name = @constCast("review"),
+        .path = @constCast("/tmp/.agents/skills/review"),
+    }});
+    return prompt;
+}
+
+/// Starts turn `turn_id` from a prompt the person typed, as the worker loop does.
+fn startTestTurn(alloc: std.mem.Allocator, runtime: *WorkerRuntime, text: []const u8, turn_id: u64) !void {
+    var first = try makePrompt(alloc, text, "model");
+    first.turn_id = turn_id;
+    try runtime.admitInteractivePrompt(alloc, first);
+    const job = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedTurn;
+    freeWorkItem(alloc, job);
+    try std.testing.expectEqual(turn_id, runtime.active_turn_id);
+}
+
+fn expectSteeringTexts(alloc: std.mem.Allocator, result: SteeringBoundaryResult, expected: []const []const u8) !void {
+    const messages = try expectContinuedSteering(result);
+    defer freeSteeringMessages(alloc, messages);
+    try std.testing.expectEqual(expected.len, messages.len);
+    for (expected, messages) |want, got| try std.testing.expectEqualStrings(want, got.text);
+}
+
+fn makeOwnTurnPrompt(alloc: std.mem.Allocator, skill: bool, text: []const u8) !QueuedPrompt {
+    return if (skill) makeSkillPrompt(alloc, text) else makeImagePrompt(alloc, text, "model");
+}
+
+test "an image or $skill hand-off takes the message that joined ahead of it, then its own turn runs next" {
+    // `tests/tla/subagent/MainMail.tla` HandOffNext: a subagent's message
+    // joined turn 19, then the person's image or `$skill` prompt stopped it.
+    // The boundary used to end turn 19 without the message, the next turn
+    // began from it, and the stranded prompt then held every later message
+    // back for the whole turn.
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |skill| {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        try startTestTurn(alloc, &runtime, "make it a normal chat, not readonly", 19);
+
+        var mail = try makePrompt(alloc, "from agents: use the signed control", "model");
+        mail.author = .child;
+        mail.mail = .message;
+        mail.turn_id = 20;
+        try runtime.postMail(alloc, mail);
+        var own = try makeOwnTurnPrompt(alloc, skill, "errors in terminal");
+        own.turn_id = 21;
+        try runtime.admitInteractivePrompt(alloc, own);
+        // It cuts the reply off: no tool runs.
+        try std.testing.expect(runtime.isCancelRequested());
+
+        // The cut-off reply's boundary takes the message ahead of it ...
+        try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 19, .cancelled), &.{"from agents: use the signed control"});
+        // ... and the next step's start ends the turn for it, before a request goes out.
+        try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 19, .model)) == .handoff);
+        try std.testing.expect(runtime.handedOff(19));
+        runtime.finishProcessing();
+
+        const next = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedNextTurn;
+        defer freeWorkItem(alloc, next);
+        try std.testing.expectEqual(@as(u64, 21), next.prompt.turn_id);
+        // Subagent work reads the turn that runs next from here.
+        try std.testing.expectEqual(@as(u64, 21), runtime.handOffPromptTurnId());
+
+        // A message sent during that turn joins it at its next boundary.
+        var later = try makePrompt(alloc, "r u ok", "model");
+        later.turn_id = 25;
+        try runtime.admitInteractivePrompt(alloc, later);
+        try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 21, .cancelled), &.{"r u ok"});
+        runtime.finishProcessing();
+    }
+}
+
+test "a boundary takes the text ahead of an image or $skill prompt, then hands off to it, and text behind it joins its turn" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |skill| {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        try startTestTurn(alloc, &runtime, "run the tests", 30);
+        // A tool call holds the turn, so each message waits for its phase to end.
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 30, .step_id = 1, .phase = .running } });
+        var first = try makePrompt(alloc, "first text", "model");
+        first.turn_id = 31;
+        try runtime.admitInteractivePrompt(alloc, first);
+        var own = try makeOwnTurnPrompt(alloc, skill, "look at this");
+        own.turn_id = 32;
+        try runtime.admitInteractivePrompt(alloc, own);
+        var behind = try makePrompt(alloc, "text behind it", "model");
+        behind.turn_id = 33;
+        try runtime.admitInteractivePrompt(alloc, behind);
+
+        try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 30, .model), &.{"first text"});
+        try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 30, .model)) == .handoff);
+        runtime.finishProcessing();
+
+        const next = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedNextTurn;
+        defer freeWorkItem(alloc, next);
+        try std.testing.expectEqual(@as(u64, 32), next.prompt.turn_id);
+        try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 32, .model), &.{"text behind it"});
+        runtime.finishProcessing();
+    }
+}
+
+test "the turn after a hand-off names no prompt when the person removed the one it was for" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try startTestTurn(alloc, &runtime, "run the tests", 40);
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 40, .step_id = 1, .phase = .running } });
+    var own = try makeImagePrompt(alloc, "look at this", "model");
+    own.turn_id = 41;
+    try runtime.admitInteractivePrompt(alloc, own);
+    var mail = try makePrompt(alloc, "a report", "model");
+    mail.author = .child;
+    mail.mail = .report;
+    mail.turn_id = 42;
+    try runtime.postMail(alloc, mail);
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 40, .model)) == .handoff);
+    try std.testing.expectEqual(@as(u64, 41), runtime.handOffPromptTurnId());
+    runtime.finishProcessing();
+    try std.testing.expect(runtime.removeQueuedPrompt(alloc, 41, &.{}));
+
+    const next = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedNextTurn;
+    defer freeWorkItem(alloc, next);
+    try std.testing.expectEqual(@as(u64, 42), next.prompt.turn_id);
+    try std.testing.expectEqual(@as(u64, 0), runtime.handOffPromptTurnId());
+    runtime.finishProcessing();
+}
+
+test "a turn that a restart resumes never joins a running turn and never cuts it short" {
+    const alloc = std.testing.allocator;
+    for ([_]continuation.Stop{ .interrupted, .yielded }) |stop| {
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        try startTestTurn(alloc, &runtime, "run the tests", 50);
+        var resumed = try makePrompt(alloc, "the stopped turn's prompt", "model");
+        resumed.turn_id = 51;
+        resumed.resumed.stop = stop;
+        try runtime.enqueuePrompt(alloc, resumed);
+        var behind = try makePrompt(alloc, "typed after it", "model");
+        behind.turn_id = 52;
+        try runtime.admitInteractivePrompt(alloc, behind);
+
+        // Neither the resumed turn nor the message behind it goes into turn 50, and turn 50 is not ended for it.
+        try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 50, .model)) == .none);
+        try std.testing.expect(!runtime.handedOff(50));
+        try std.testing.expectEqual(@as(usize, 2), runtime.queuedPromptCount());
+        runtime.finishProcessing();
+        const next = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedNextTurn;
+        defer freeWorkItem(alloc, next);
+        try std.testing.expectEqual(@as(u64, 51), next.prompt.turn_id);
+        runtime.finishProcessing();
+    }
+}
+
+test "a message sent while the person's cancel ends the turn starts the next turn and never joins the stopped one" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try startTestTurn(alloc, &runtime, "run the tests", 60);
+    runtime.requestInteractiveCancel(.ask);
+    var after = try makePrompt(alloc, "typed after esc", "model");
+    after.turn_id = 61;
+    try runtime.admitInteractivePrompt(alloc, after);
+
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 60, .model)) == .none);
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 60, .finalizing)) == .none);
+    try std.testing.expect((try runtime.takeSteeringBoundary(alloc, 60, .cancelled)) == .interrupt);
+    try std.testing.expect(!runtime.handedOff(60));
+    try std.testing.expect(runtime.turnEndsByExplicitCancel(60));
+    runtime.finishProcessing();
+    var events = runtime.takeEvents();
+    defer freeEventList(alloc, &events);
+    for (events.items) |event| try std.testing.expect(event != .append_user_feedback);
+
+    const next = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedNextTurn;
+    defer freeWorkItem(alloc, next);
+    try std.testing.expectEqual(@as(u64, 61), next.prompt.turn_id);
+    runtime.finishProcessing();
+}
+
+test "a prompt the submit gate queues while another turn runs joins that turn at its next boundary" {
+    // The gate's prompt (`finalizePendingSubmission` -> `enqueuePrompt`) can
+    // reach the worker after a subagent's report started a turn. It joins
+    // that turn as any message sent during a turn does, instead of waiting
+    // for the turn to end.
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var report = try makePrompt(alloc, "a report", "model");
+    report.author = .child;
+    report.mail = .report;
+    report.turn_id = 70;
+    try runtime.postMail(alloc, report);
+    const job = (try runtime.tryTakeNextWork(alloc)) orelse return error.TestExpectedTurn;
+    freeWorkItem(alloc, job);
+    var gated = try makePrompt(alloc, "the gated prompt", "model");
+    gated.turn_id = 71;
+    try runtime.enqueuePrompt(alloc, gated);
+    try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 70, .model), &.{"the gated prompt"});
+    runtime.finishProcessing();
+}
+
+test "mail posted while a steer's cut is in flight joins the turn, and text sent after it joins too" {
+    // A steer cut the reply; a subagent's report came before the cut-off
+    // boundary. It used to wait for the next turn and hold back every later
+    // message for the rest of this one.
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try startTestTurn(alloc, &runtime, "run the tests", 80);
+    var steer = try makePrompt(alloc, "first steer", "model");
+    steer.turn_id = 81;
+    try runtime.admitInteractivePrompt(alloc, steer);
+    try std.testing.expect(runtime.isCancelRequested());
+    var report = try makePrompt(alloc, "a report", "model");
+    report.author = .child;
+    report.mail = .report;
+    report.turn_id = 82;
+    try runtime.postMail(alloc, report);
+    try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 80, .cancelled), &.{ "first steer", "a report" });
+    var later = try makePrompt(alloc, "later steer", "model");
+    later.turn_id = 83;
+    try runtime.admitInteractivePrompt(alloc, later);
+    try expectSteeringTexts(alloc, try runtime.takeSteeringBoundary(alloc, 80, .cancelled), &.{"later steer"});
+    runtime.finishProcessing();
 }
