@@ -354,7 +354,7 @@ tmuxTest("a process terminated by SIGTERM or SIGINT stops its idle kept-alive tm
 tmuxTest("shared tmux server keeps REPO_ROOT as its cwd after a session's temp workspace is deleted", async () => {
   const readProcessCwd = (pid: string): string => {
     if (process.platform === "linux") return readlinkSync(`/proc/${pid}/cwd`);
-    const out = execFileSync("lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"], { encoding: "utf8" });
+    const out = execFileSync("lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"], { encoding: "utf8", timeout: 10_000 });
     const line = out.split("\n").find((entry) => entry.startsWith("n"));
     if (!line) throw new Error(`could not read cwd for pid ${pid}: ${out}`);
     return line.slice(1);
