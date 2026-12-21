@@ -2312,34 +2312,48 @@ fn appendDocumentMovement(
     {
         return error.InvalidFrameScrollPlan;
     }
-    try bytes.writer.print(
-        "\x1b[{d};{d}H",
-        .{ document_append.start_row, start_col },
-    );
-    switch (document_append.clear) {
-        .remainder => {
-            // Ordinary appends replace everything after the transcript endpoint.
-            // Clear it before append rows can promote footer cells into scrollback.
-            try writeDocumentAppendClear(
-                &bytes.writer,
-                document_append.start_row,
-                start_col,
-                target_cols,
-                target_rows,
-            );
-        },
-        .rows => {
-            const clear_bottom = (try document_append.validatedClearBottom(target_rows)).?;
-            try writeBandClears(&bytes.writer, document_append.start_row, clear_bottom);
-            try bytes.writer.print(
-                "\x1b[{d};{d}H",
-                .{ document_append.start_row, start_col },
-            );
-        },
+    const rewrite_uncertain_prefix = start_col > 1 and
+        !document_append.start_pending_wrap and
+        document_append.clear == .remainder and
+        post_movement.hasUncertainWidthRow(document_append.start_row);
+    if (rewrite_uncertain_prefix) {
+        // A row with an uncertain-width cell (ZWJ emoji, variation selector,
+        // flag, or East Asian Ambiguous glyph) may end at a different column
+        // on the real terminal than in the shadow; erase and rewrite its
+        // prefix from column 1 so the appended bytes flow contiguously.
+        try bytes.writer.print("\x1b[{d};1H\x1b[0m\x1b[0J", .{document_append.start_row});
+    } else {
+        try bytes.writer.print(
+            "\x1b[{d};{d}H",
+            .{ document_append.start_row, start_col },
+        );
+        switch (document_append.clear) {
+            .remainder => {
+                // Ordinary appends replace everything after the transcript endpoint.
+                // Clear it before append rows can promote footer cells into scrollback.
+                try writeDocumentAppendClear(
+                    &bytes.writer,
+                    document_append.start_row,
+                    start_col,
+                    target_cols,
+                    target_rows,
+                );
+            },
+            .rows => {
+                const clear_bottom = (try document_append.validatedClearBottom(target_rows)).?;
+                try writeBandClears(&bytes.writer, document_append.start_row, clear_bottom);
+                try bytes.writer.print(
+                    "\x1b[{d};{d}H",
+                    .{ document_append.start_row, start_col },
+                );
+            },
+        }
     }
     const autowrap_was_enabled = post_movement.autowrap;
     if (!autowrap_was_enabled) try bytes.writer.writeAll("\x1b[?7h");
-    if (document_append.start_pending_wrap) {
+    if (rewrite_uncertain_prefix) {
+        try post_movement.writeRowPrefix(document_append.start_row, start_col - 1, &bytes.writer);
+    } else if (document_append.start_pending_wrap) {
         try post_movement.writePendingWrapRestore(document_append.start_row, &bytes.writer);
     }
     const document_start = bytes.written().len;
@@ -7142,4 +7156,101 @@ test "scroll diff: scroll combined with external clear or collapsed invalidation
     try std.testing.expect(result.is_committed());
     try std.testing.expect(result.full_repaint);
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[1;1H\x1b[2K") != null);
+}
+
+test "scroll diff: mid-row document append on an uncertain-width row rewrites from column 1" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 32;
+    const rows: u16 = 6;
+    const family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+    var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer previous.deinit();
+    previous.defer_sync_updates = false;
+    try previous.feed("\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3\x1b[4;1H  hi " ++ family ++ " te\x1b[5;1H> in\x1b[6;1Hhint");
+
+    const append: frame_scroll_plan.FrameDocumentAppend = .{
+        .bytes = "st wrap\r\n  next line",
+        .start_row = 4,
+        .start_col = 11,
+    };
+    var movement = try prepareTerminalMovement(alloc, &previous, append, 1, cols, rows);
+    defer movement.deinit(alloc);
+
+    // Must erase and rewrite row 4 from col 1 instead of jumping to col 11 past the ZWJ emoji.
+    try std.testing.expect(std.mem.find(u8, movement.bytes, "\x1b[4;1H\x1b[0m\x1b[0J") != null);
+    try std.testing.expect(std.mem.find(u8, movement.bytes, "\x1b[4;11H") == null);
+    try std.testing.expect(std.mem.find(u8, movement.bytes, family ++ " test wrap") != null);
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    try movement.post_movement.rowTextTrimmed(3, &row_text);
+    try std.testing.expectEqualStrings("  hi " ++ family ++ " test wrap", row_text.items);
+    row_text.clearRetainingCapacity();
+    try movement.post_movement.rowTextTrimmed(4, &row_text);
+    try std.testing.expectEqualStrings("  next line", row_text.items);
+
+    // Plain rows without uncertain-width cells still resume directly at start_col.
+    var plain_prev = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer plain_prev.deinit();
+    try plain_prev.feed("\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3\x1b[4;1H  hi plain te\x1b[5;1H> in\x1b[6;1Hhint");
+    const plain_append: frame_scroll_plan.FrameDocumentAppend = .{
+        .bytes = "st wrap\r\n  next line",
+        .start_row = 4,
+        .start_col = 14,
+    };
+    var plain_movement = try prepareTerminalMovement(alloc, &plain_prev, plain_append, 1, cols, rows);
+    defer plain_movement.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, plain_movement.bytes, "\x1b[4;14H") != null);
+}
+
+test "scroll diff: screen_recolor combined with scroll recolors every shifted visible row" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 16;
+    const rows: u16 = 6;
+    var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer previous.deinit();
+    previous.defer_sync_updates = false;
+    try previous.feed("\x1b[1;1H\x1b[38;5;250mrow1\x1b[2;1H\x1b[38;5;250mrow2\x1b[3;1H\x1b[38;5;250mrow3\x1b[4;1H\x1b[38;5;250mrow4\x1b[0m\x1b[5;1H> in\x1b[6;1Hhint");
+
+    var physical = try previous.clone(alloc);
+    defer physical.deinit();
+
+    var plan = scrollDiffTestPlan(cols, rows, 4);
+    try plan.invalidation.append(.{ .reason = .screen_recolor, .top = 1, .bottom = rows });
+    try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+
+    const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 1);
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, previous);
+    defer surface.deinit();
+    // New theme color 38;5;75 on every visible transcript row after scrolling 1 row.
+    _ = try surface.writeAnsiBand(1, 1, "\x1b[38;5;75mrow2\x1b[0m", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(2, 1, "\x1b[38;5;75mrow3\x1b[0m", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(3, 1, "\x1b[38;5;75mrow4\x1b[0m", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(4, 1, "\x1b[38;5;75mrow5\x1b[0m", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(5, 1, "> in", .footer, .same_owner);
+    _ = try surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+    surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+
+    var target = try surface.copyToTargetGrid(alloc);
+    defer target.deinit();
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    var metrics: Metrics = .{};
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = scroll_plan,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    try physical.feed(sink.bytes.items);
+    try expectGridsMatch(physical, target);
+    for (1..5) |r| {
+        const cell = physical.cellAt(@intCast(r), 1).?;
+        try std.testing.expectEqual(vt_emulator.Color{ .indexed = 75 }, cell.style.fg);
+    }
 }

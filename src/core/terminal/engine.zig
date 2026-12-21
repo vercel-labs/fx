@@ -2557,6 +2557,52 @@ pub const Grid = struct {
         if (!active_style.eql(.{})) try out.writeAll("\x1b[0m");
     }
 
+    /// Whether `row` contains any cell whose rendered column width terminals
+    /// can disagree on (ZWJ emoji, variation selectors, regional indicators,
+    /// East Asian Ambiguous characters, or a wide glyph ending at the margin).
+    pub fn hasUncertainWidthRow(self: Grid, row: u16) bool {
+        if (row == 0 or row > self.rows) return false;
+        return rowHasUncertainWidth(self, row);
+    }
+
+    /// Writes columns `1..end_col` of `row` contiguously from the current
+    /// cursor (expected at column 1 with default SGR), then resets any active
+    /// SGR and restores `self.current_style.hyperlink_id`.
+    pub fn writeRowPrefix(self: Grid, row: u16, end_col: u16, out: *std.Io.Writer) !void {
+        if (row == 0 or row > self.rows or end_col == 0) return;
+        const limit = @min(end_col, self.cols);
+        const base = self.rowBase(row);
+        var cur_style: Style = .{};
+        var cur_hyperlink: u32 = self.current_style.hyperlink_id;
+        var col: u16 = 1;
+        while (col <= limit) {
+            const cell = self.cells[base + col - 1];
+            if (cell.width == 0) {
+                col += 1;
+                continue;
+            }
+            if (!cell.style.eql(cur_style)) {
+                try emitSgrTransition(out, cell.style);
+                cur_style = cell.style;
+            }
+            if (cell.style.hyperlink_id != cur_hyperlink) {
+                try emitHyperlinkTransition(out, self, cur_hyperlink, cell.style.hyperlink_id);
+                cur_hyperlink = cell.style.hyperlink_id;
+            }
+            try emitCodepoint(out, cell.codepoint);
+            if (self.combiningSuffix(cell.combining_suffix_id)) |suffix| {
+                try out.writeAll(suffix);
+            }
+            col += cell.width;
+        }
+        if (!cur_style.eql(.{})) {
+            try out.writeAll("\x1b[0m");
+        }
+        if (cur_hyperlink != self.current_style.hyperlink_id) {
+            try emitHyperlinkTransition(out, self, cur_hyperlink, self.current_style.hyperlink_id);
+        }
+    }
+
     /// Re-emit the occupied margin glyph without advancing, restoring lazy wrap
     /// after cursor addressing. The caller enables autowrap and resumes source
     /// presentation after this sequence; no terminal state is mutated here.
@@ -2821,6 +2867,7 @@ pub const Grid = struct {
                 try out.writeAll("\x1b]8;;\x1b\\");
                 cur_hyperlink = 0;
             }
+            var erase_tail = false;
             if (rowHasUncertainWidth(prev, r) or rowHasUncertainWidth(next, r)) {
                 // A row with a cell whose width terminals disagree on is
                 // written whole: erased from its first column, then every cell
@@ -2837,6 +2884,30 @@ pub const Grid = struct {
                 last = lastWrittenColumn(next, r);
                 if (last == 0) continue;
             } else {
+                const target_last = lastWrittenColumn(next, r);
+                if (last > target_last) {
+                    // Trailing default-blank cells erase cleanly with EL 0 so
+                    // shortened or cleared rows never emit trailing literal
+                    // spaces or leave default-fg attributes on empty rows.
+                    if (target_last == 0) {
+                        if (!cur_style.eql(.{})) {
+                            try out.writeAll("\x1b[0m");
+                            cur_style = .{};
+                        }
+                        try out.print("\x1b[{d};1H\x1b[K", .{r});
+                        continue;
+                    }
+                    if (target_last < first) {
+                        if (!cur_style.eql(.{})) {
+                            try out.writeAll("\x1b[0m");
+                            cur_style = .{};
+                        }
+                        try out.print("\x1b[{d};{d}H\x1b[K", .{ r, first });
+                        continue;
+                    }
+                    erase_tail = true;
+                    last = target_last;
+                }
                 try out.print("\x1b[{d};{d}H", .{ r, first });
                 // Repainting one wide glyph across another can leave both
                 // cells blank on real terminals unless the old span is
@@ -2894,6 +2965,17 @@ pub const Grid = struct {
                 if (col <= last and disputed_width) {
                     try out.print("\x1b[{d}G", .{col});
                 }
+            }
+            if (erase_tail) {
+                if (cur_hyperlink != 0) {
+                    try out.writeAll("\x1b]8;;\x1b\\");
+                    cur_hyperlink = 0;
+                }
+                if (!cur_style.eql(.{})) {
+                    try out.writeAll("\x1b[0m");
+                    cur_style = .{};
+                }
+                try out.writeAll("\x1b[K");
             }
         }
 
@@ -5517,7 +5599,10 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
     try Grid.diffBand(prev, next, 1, 1, &diff.writer);
-    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;3H\x1b[4X") != null);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;3H\x1b[3X") != null);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[K") != null);
+    try prev.feed(diff.written());
+    try expectRow(prev, 1, "  日B");
 
     // A flag's width is one terminals disagree on, so its row is erased and
     // written whole instead (`uncertainWidthCell`).
@@ -6704,4 +6789,52 @@ test "rowsMatch is false for a row outside either grid, row 0 included" {
     try std.testing.expect(Grid.rowsMatch(a, b, 1));
     try std.testing.expect(!Grid.rowsMatch(a, b, 0));
     try std.testing.expect(!Grid.rowsMatch(a, b, 3));
+}
+
+test "diffBand positions cursor accurately after decomposed kana combining marks" {
+    var prev = try Grid.init(testing.allocator, 40, 1);
+    defer prev.deinit();
+    try prev.feed("か\u{3099}き\u{3099}く\u{3099}");
+    // Three two-cell kana with combining marks occupy columns 1..6; next col is 7.
+    try testing.expectEqual(@as(u16, 7), prev.cursor_col);
+    try testing.expectEqualStrings("\u{3099}", prev.combiningSuffix(prev.cellAt(1, 1).?.combining_suffix_id).?);
+
+    var next = try Grid.init(testing.allocator, 40, 1);
+    defer next.deinit();
+    try next.feed("か\u{3099}き\u{3099}く\u{3099}け\u{3099}こ\u{3099} and tail");
+
+    var diff: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diff.deinit();
+    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    // Must resume at column 7 right after く\u{3099}, never drifted to column 13.
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;7H") != null);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;13H") == null);
+
+    try prev.feed(diff.written());
+    try expectRow(prev, 1, "か\u{3099}き\u{3099}く\u{3099}け\u{3099}こ\u{3099} and tail");
+}
+
+test "diffBand erases trailing default-blank cells with EL instead of literal spaces" {
+    // Shortening a long line emits ESC[K rather than writing trailing space cells.
+    var prev = try Grid.init(testing.allocator, 30, 2);
+    defer prev.deinit();
+    try prev.feed("\x1b[1;1H  long previous content here!\x1b[2;1H\x1b[38;5;245mstyled row to clear\x1b[0m");
+
+    var next = try Grid.init(testing.allocator, 30, 2);
+    defer next.deinit();
+    try next.feed("\x1b[1;1H  short");
+
+    var diff: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diff.deinit();
+    try Grid.diffBand(prev, next, 1, 2, &diff.writer);
+
+    // Row 1 writes "short" then ESC[K (no run of 10+ trailing literal spaces).
+    try testing.expect(std.mem.find(u8, diff.written(), "short\x1b[K") != null);
+    try testing.expect(std.mem.find(u8, diff.written(), "          ") == null);
+    // Row 2 clears from col 1 with ESC[K rather than spaces.
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[2;1H\x1b[K") != null);
+
+    try prev.feed(diff.written());
+    try expectRow(prev, 1, "  short");
+    try expectRow(prev, 2, "");
 }
