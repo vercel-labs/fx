@@ -20181,3 +20181,148 @@ test "closing Ctrl+O after resize debounce settles and from launch row 1 restore
         try expectFullTranscriptCloseAfterResizeRestoresInlineView(case);
     }
 }
+
+test "mutated streaming tail on screen bottom reaches scrollback whole instead of truncated" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "prompt\n", .unknown_raw);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    // Feed real streaming markdown ending mid-token inside `[L00004`, which
+    // renders provisionally without `[` (`  L00004`) on the bottom row.
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.push(
+        alloc,
+        "[L00001] Line 00001 of a long streamed reply with steady text content and trailing tail.\n" ++
+            "[L00002] Line 00002 of a long streamed reply with steady text content and trailing tail.\n" ++
+            "[L00003] Line 00003 of a long streamed reply with steady text content and trailing tail.\n" ++
+            "[L00004",
+        &committed,
+    );
+    if (committed.items.len > 0) {
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+        committed.clearRetainingCapacity();
+    }
+    try applyProvisionalTail(&h, &processor);
+    try fillFrame(&h, &screen, &input, &approval);
+    const after_first = h.shell.transcriptCommitDiagnostic();
+    errdefer std.debug.print(
+        "after_first: visual={d} history={d} total={d} area={d}\n",
+        .{ after_first.visual_offset, after_first.history_visual_offset, after_first.total_visual_rows, h.shell.committed_frame_layout.transcript_area.height() },
+    );
+
+    // Complete L00004 and add enough lines so the next viewport top equals the
+    // previous total_visual_rows (`!history_beyond_screen`) while the tail row
+    // mutated from `  L00004` to `  [L00004] ...`.
+    var rest: std.ArrayList(u8) = .empty;
+    defer rest.deinit(alloc);
+    try rest.appendSlice(alloc, "] Line 00004 of a long streamed reply with steady text content and trailing tail.\n");
+    for (0..9) |offset| {
+        const i = 5 + offset;
+        var buf: [128]u8 = undefined;
+        try rest.appendSlice(alloc, try std.mem.print(
+            &buf,
+            "[L{d:0>5}] Line {d:0>5} of a long streamed reply with steady text content and trailing tail.\n",
+            .{ i, i },
+        ));
+    }
+    try rest.appendSlice(alloc, "[L00099] short tail");
+    try processor.push(alloc, rest.items, &committed);
+    if (committed.items.len > 0) {
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+        committed.clearRetainingCapacity();
+    }
+    try applyProvisionalTail(&h, &processor);
+    try fillFrame(&h, &screen, &input, &approval);
+    const after_second = h.shell.transcriptCommitDiagnostic();
+    errdefer std.debug.print(
+        "after_second: visual={d} history={d} total={d} append={d} scroll={d}\n",
+        .{ after_second.visual_offset, after_second.history_visual_offset, after_second.total_visual_rows, h.last_frame.document_append_bytes, h.last_frame.committed_scroll_rows },
+    );
+    try std.testing.expectEqual(after_first.total_visual_rows, after_second.visual_offset);
+    try h.shell.freezeAssistantTail(alloc, "done");
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 20) return error.TestFillNeverFinished;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    var rows = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &rows);
+    var found_complete = false;
+    for (rows.items) |row| {
+        if (std.mem.find(u8, row, "[L00004] Line 00004 of a long streamed reply") != null) {
+            found_complete = true;
+        }
+        try std.testing.expect(!std.mem.eql(u8, std.mem.trim(u8, row, " "), "L00004"));
+    }
+    try std.testing.expect(found_complete);
+}
+
+test "partial streaming prefix on screen bottom reaches scrollback whole when screen proof fails" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "prompt\n", .unknown_raw);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    // Fill the viewport and stop mid-line on the bottom row (`  partial`).
+    _ = try h.shell.streamAssistantChunk(
+        alloc,
+        &h.metrics,
+        "row 01\nrow 02\nrow 03\nrow 04\nrow 05\nrow 06\nrow 07\nrow 08\npartial",
+    );
+    try fillFrame(&h, &screen, &input, &approval);
+
+    // Simulate screen proof unavailability (e.g. shadow stale / feed budget /
+    // pending input) while extending the partial line and advancing past the
+    // viewport.
+    h.shell.render_requests.pending_shadow_stale_from = 1;
+    _ = try h.shell.streamAssistantChunk(
+        alloc,
+        &h.metrics,
+        " completed tail\nrow 10\nrow 11\nrow 12\nrow 13\nrow 14\nrow 15\nrow 16\nrow 17\nrow 18\nrow 19\nrow 20\n",
+    );
+    try fillFrame(&h, &screen, &input, &approval);
+    try h.shell.freezeAssistantTail(alloc, "done");
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 20) return error.TestFillNeverFinished;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    var rows = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &rows);
+    var found_complete = false;
+    for (rows.items) |row| {
+        if (std.mem.find(u8, row, "partial completed tail") != null) {
+            found_complete = true;
+        }
+        try std.testing.expect(!std.mem.eql(u8, std.mem.trim(u8, row, " "), "partial"));
+    }
+    try std.testing.expect(found_complete);
+}
