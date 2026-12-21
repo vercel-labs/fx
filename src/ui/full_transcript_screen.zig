@@ -4649,6 +4649,11 @@ fn buildProjectionWithResolver(
     };
 }
 
+const LiveTail = struct {
+    entries: []const transcript_blocks.TranscriptEntry = &.{},
+    last_line: transcript_blocks.LastLine = .closed,
+};
+
 /// Builds the projection and polls `checkpoint` as it goes, so the page
 /// worker's build stops at its next checkpoint once its page is no longer
 /// wanted (R2.1).
@@ -4663,6 +4668,32 @@ pub fn buildProjectionWithDiffResolverInterruptible(
     full_diff_resolver: ?FullDiffResolver,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
+    return buildProjectionWithDiffResolverAndTailInterruptible(
+        alloc,
+        entries,
+        details,
+        command_blocks,
+        styles,
+        cols,
+        anchor_entry_id,
+        full_diff_resolver,
+        .{},
+        checkpoint,
+    );
+}
+
+pub fn buildProjectionWithDiffResolverAndTailInterruptible(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    details: []const ToolDetailRecord,
+    command_blocks: []const command_output_runtime.CommandOutputBlock,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+    anchor_entry_id: ?u32,
+    full_diff_resolver: ?FullDiffResolver,
+    tail: LiveTail,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
     var group_projection = try tool_group_projection.buildExpandedStyledInterruptible(
         alloc,
         entries,
@@ -4671,7 +4702,7 @@ pub fn buildProjectionWithDiffResolverInterruptible(
         checkpoint,
     );
     defer group_projection.deinit(alloc);
-    return buildProjectionWithEntryActionsInterruptible(
+    return buildProjectionWithEntryActionsAndTailInterruptible(
         alloc,
         entries,
         details,
@@ -4681,11 +4712,12 @@ pub fn buildProjectionWithDiffResolverInterruptible(
         anchor_entry_id,
         full_diff_resolver,
         group_projection.entry_actions.items,
+        tail,
         checkpoint,
     );
 }
 
-pub fn buildProjectionWithEntryActionsInterruptible(
+fn buildProjectionWithEntryActionsInterruptible(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
     details: []const ToolDetailRecord,
@@ -4695,6 +4727,34 @@ pub fn buildProjectionWithEntryActionsInterruptible(
     anchor_entry_id: ?u32,
     full_diff_resolver: ?FullDiffResolver,
     entry_actions: []const transcript_blocks.EntryRenderAction,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
+    return buildProjectionWithEntryActionsAndTailInterruptible(
+        alloc,
+        entries,
+        details,
+        command_blocks,
+        styles,
+        cols,
+        anchor_entry_id,
+        full_diff_resolver,
+        entry_actions,
+        .{},
+        checkpoint,
+    );
+}
+
+pub fn buildProjectionWithEntryActionsAndTailInterruptible(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    details: []const ToolDetailRecord,
+    command_blocks: []const command_output_runtime.CommandOutputBlock,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+    anchor_entry_id: ?u32,
+    full_diff_resolver: ?FullDiffResolver,
+    entry_actions: []const transcript_blocks.EntryRenderAction,
+    tail: LiveTail,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
     std.debug.assert(entry_actions.len == entries.len);
@@ -4727,9 +4787,11 @@ pub fn buildProjectionWithEntryActionsInterruptible(
         .append_detail = ProjectionComposeContext.appendDetail,
         .attaches_below = ProjectionComposeContext.attachesBelow,
     };
-    try transcript_blocks.renderEntriesForFullPresentationInterruptible(
+    try transcript_blocks.renderEntriesWithTailForFullPresentationInterruptible(
         alloc,
         entries,
+        tail.entries,
+        tail.last_line,
         cols,
         builder.styles(),
         &sink,
