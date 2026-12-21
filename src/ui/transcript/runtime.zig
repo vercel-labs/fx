@@ -2560,6 +2560,38 @@ test "full transcript page load counts as focused work while the full transcript
     try std.testing.expect(runtime.fullTranscriptFocusedWorkActive());
 }
 
+test "tickFullTranscriptPageLoad reaps a completed cancelled page load and starts its replacement on the same tick" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    defer runtime.deinit(alloc);
+    for (0..3) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+
+    const old_request = runtime.desiredFullTranscriptPageRequest();
+    runtime.layout.cols = 60;
+    const new_request = runtime.desiredFullTranscriptPageRequest();
+    try std.testing.expect(!full_transcript_page.sameRequest(old_request, new_request));
+
+    const cancelled = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    cancelled.* = .{
+        .source = .{
+            .request = old_request,
+            .range = full_transcript_page.sourceRange(old_request, runtime.notebook.entries.items.len),
+            .styles = .{},
+        },
+    };
+    cancelled.cancel_requested.store(true, .release);
+    cancelled.done.store(true, .release);
+    runtime.full_transcript_page_load.task = cancelled;
+
+    const page_loaded = try runtime.tickFullTranscriptPageLoad(null, null);
+    try std.testing.expect(!page_loaded);
+    const replacement = runtime.full_transcript_page_load.task orelse return error.TestExpectedReplacementTask;
+    try std.testing.expect(!replacement.cancel_requested.load(.acquire));
+    try std.testing.expect(full_transcript_page.sameRequest(new_request, replacement.source.request));
+}
+
 test "a Ctrl+O open that waits for its page follows a resize and opens at the new width" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
@@ -16576,6 +16608,19 @@ pub const TranscriptRuntime = struct {
         full_diff_resolver: ?full_transcript_screen.FullDiffResolver,
     ) !void {
         try self.ensureFullTranscriptPageLoad(capability, full_diff_resolver);
+    }
+
+    /// Reaps any finished or cancelled page load first, then starts the
+    /// replacement load if one is still needed, so a superseded task starts
+    /// its replacement on the same tick.
+    pub fn tickFullTranscriptPageLoad(
+        self: *TranscriptRuntime,
+        capability: ?*session_child_store.SessionChildCapability,
+        full_diff_resolver: ?full_transcript_screen.FullDiffResolver,
+    ) !bool {
+        const page_loaded = try self.pollFullTranscriptPageLoad();
+        try self.prewarmFullTranscriptPage(capability, full_diff_resolver);
+        return page_loaded;
     }
 
     pub fn fullTranscriptPreparedForOpen(self: *const TranscriptRuntime) bool {
