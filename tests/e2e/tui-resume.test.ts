@@ -25,7 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
 import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
@@ -5728,7 +5728,7 @@ test.skipIf(!tmuxAvailable())(
 
     function expectDeferredPresentation(scrollback: string): void {
       // The failure control ran last, and the deferred call does not count.
-      expect(scrollback).toContain("● Ran commands, read a file ✗");
+      expect(scrollback).toContain("● Ran commands, read a file ✗ · 1 failed");
       expect(scrollback).not.toContain("command not run");
       expect(scrollback).not.toContain("1 deferred");
       // The hold for project instructions gets no row in the compact view.
@@ -16179,7 +16179,10 @@ test.skipIf(!tmuxAvailable())(
       const expectedRows = [
         "» session resumed: Plan the trip.",
         "┃ Plan the trip.",
-        "● Ran echo · 3 calls",
+        "● Ran commands",
+        "├ Ran echo step-1",
+        "├ Ran echo step-2",
+        "└ Ran echo step-3",
         "! fx stopped before this turn finished",
         "» session: Resuming the interrupted request",
         answer,
@@ -19379,8 +19382,8 @@ const RESTORE_SKILL = "s1r-skill";
 
 /// A fresh profile with `RESTORE_SKILL` installed, and a fake Gateway that
 /// answers each request with `respond`.
-function restoreSkillProfile(prefix: string, respond: (body: string) => Response | Promise<Response>) {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function restoreSkillProfile(respond: (body: string) => Response | Promise<Response>) {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillDir = join(home, ".fx", "skills", RESTORE_SKILL);
@@ -19410,7 +19413,7 @@ function fxCommandWithEnv(env: Record<string, string>, args: string[]): string {
 /// accepted and never delivered, and resumes it with `RESTORE_SKILL`
 /// installed, so the resume puts `prompt` back in the empty composer.
 async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: TmuxSession) => Promise<void>) {
-  const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-resume-restore-skill-", () => fakeGatewayFinalText("SEED_DONE"));
+  const { root, home, workspace, gateway, env } = restoreSkillProfile(() => fakeGatewayFinalText("SEED_DONE"));
   const stderrPath = join(root, "resume.stderr");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -19466,7 +19469,7 @@ test.skipIf(!tmuxAvailable())("a restored prompt that ends in a $ word opens tha
 async function withSavedDollarPrompt(args: (sessionId: string) => string[], drive: (terminal: TmuxSession, failedRequests: () => number) => Promise<void>) {
   let seeded = false;
   let failed = 0;
-  const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-dollar-prompt-back-", () => {
+  const { root, home, workspace, gateway, env } = restoreSkillProfile(() => {
     if (!seeded) return fakeGatewayFinalText("SEED_DONE");
     failed += 1;
     const body = failed === 1 ? "" : `data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`;

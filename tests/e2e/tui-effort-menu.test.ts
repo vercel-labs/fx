@@ -8,7 +8,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { keystrokeFrames, lastTranscriptRow, replayGrids } from "./info-panel";
 import { readTapeFrames } from "./render-lab/tape";
 import { createConfiguredProviderFixture as configuredProvider } from "./fixtures/chat-completions";
@@ -96,7 +96,7 @@ async function launch(options: {
   /// Changes to fx's environment, such as `FX_MODEL: undefined`.
   env?: Record<string, string | undefined>;
 } = {}): Promise<Shell> {
-  const root = options.reuse?.root ?? mkdtempSync(join(tmpdir(), "fx-effort-menu-"));
+  const root = options.reuse?.root ?? makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   if (!options.reuse) {

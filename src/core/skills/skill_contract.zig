@@ -60,6 +60,8 @@ pub const SkillDiagnostic = struct {
     source: SkillSource,
     scope: SkillDiagnosticScope,
     cause: SkillDiagnosticCause,
+    /// Optional static reason string (for example "permission denied"); borrowed, never owned.
+    reason: ?[]const u8 = null,
 };
 
 pub const PreparedSkill = struct {

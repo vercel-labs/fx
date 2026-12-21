@@ -367,8 +367,13 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
 /// sent again (`TransportFailure.ofError`). A proxy that rejects its
 /// credentials (407) is no network failure and rejects them again, so that
 /// review is not.
-fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
-    return permission_auto_classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
+fn fetchErrorOutcome(
+    err: anyerror,
+    delivery: gateway_client.DeliveryCertainty.State,
+    cancelled: bool,
+) permission_auto_classifier.TransportOutcome {
+    const cause = if (gateway_client.networkFailureEvidence(err, delivery)) |evidence| evidence.cause else null;
+    return permission_auto_classifier.TransportOutcome.ofSendError(err, cancelled, cause);
 }
 
 /// How a review whose answer is larger than `jev_answer_max_bytes` ends: fx
@@ -395,9 +400,10 @@ const FetchStatus = struct {
 /// One review request, run by `gateway_client.runBoundedHttpOperation`.
 const FetchOperation = struct {
     options: std.http.Client.FetchOptions,
+    delivery: *gateway_client.DeliveryCertainty,
 
     pub fn run(self: *FetchOperation) !FetchStatus {
-        const result = try gateway_client.fetchWholeBodyOnOpenJob(self.options);
+        const result = try gateway_client.fetchWholeBodyOnOpenJobWithDelivery(self.options, self.delivery);
         return .{ .status = result.status };
     }
 };
@@ -446,6 +452,7 @@ fn sendReview(
     var out: std.Io.Writer = .fixed(answer_buffer);
 
     debug_trace.logf("permission", "event=auto_review_typesafe_transport_start payload_bytes={d} via_gateway={}", .{ payload.len, config.via_gateway });
+    var delivery = gateway_client.DeliveryCertainty.init();
     var operation: FetchOperation = .{ .options = .{
         .location = .{ .url = config.endpoint },
         .method = .POST,
@@ -458,7 +465,7 @@ fn sendReview(
         .extra_headers = extra_buf[0..extra_len],
         .response_writer = &out,
         .redirect_behavior = .unhandled,
-    } };
+    }, .delivery = &delivery };
     // The deadline and the cancel flag end the wait at once, also while the
     // server holds the request or its lookup hangs (`RULES.md` R2.3, R2.4).
     const result = gateway_client.runBoundedHttpOperation(FetchStatus, alloc, cancel_flag, deadline, &operation) catch |err| {
@@ -467,7 +474,7 @@ fn sendReview(
         // with room left was the request's own.
         if (err == error.WriteFailed and out.end == answer_buffer.len) return answerTooLarge();
         if (err == error.HttpBodyCutOff) return answerCutOff();
-        const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
+        const outcome = fetchErrorOutcome(err, delivery.load(), cancel_flag.load(.seq_cst));
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
             @tagName(outcome),
             if (outcome == .failed) @tagName(outcome.failed.kind) else "none",
@@ -481,8 +488,12 @@ fn sendReview(
     const status_code: u16 = @backingInt(result.status);
     if (result.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
-        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone.
-        if (config.via_gateway) failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key);
+        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone
+        // and authenticates with static TYPESAFE_API_KEY, never the session's refreshable login.
+        if (config.via_gateway)
+            failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key)
+        else
+            failure.authentication_rejected = false;
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
         return .{ .failed = failure };
     }
@@ -808,16 +819,20 @@ test "a jev answer cut short of its Content-Length is a dropped send, not a deci
 
 test "a request that fails on a proxy's 407 is not sent again; network failures are" {
     const Kind = permission_auto_classifier.TransportFailure.Kind;
-    const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, false);
+    const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, .definitely_unsent, false);
     try std.testing.expectEqual(Kind.rejected, rejected.failed.kind);
     try std.testing.expect(!rejected.failed.temporary());
-    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ProxyConnectFailed, false).failed.kind);
-    try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionRefused, false).failed.kind);
-    try std.testing.expect(fetchErrorOutcome(error.ProxyAuthenticationRequired, true) == .cancelled);
+    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ProxyConnectFailed, .definitely_unsent, false).failed.kind);
+    try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionRefused, .definitely_unsent, false).failed.kind);
+    try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionTimedOut, .definitely_unsent, false).failed.kind);
+    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ConnectionTimedOut, .possibly_sent, false).failed.kind);
+    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.TlsConnectionTruncated, .possibly_sent, false).failed.kind);
+    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.TlsBadRecordMac, .possibly_sent, false).failed.kind);
+    try std.testing.expect(fetchErrorOutcome(error.ProxyAuthenticationRequired, .definitely_unsent, true) == .cancelled);
     // The transport hands a cancel on from the proxy tunnel as `Canceled`,
     // while its own paths spell it `Cancelled`. Both are a cancel.
-    try std.testing.expect(fetchErrorOutcome(error.Canceled, false) == .cancelled);
-    try std.testing.expect(fetchErrorOutcome(error.Cancelled, false) == .cancelled);
+    try std.testing.expect(fetchErrorOutcome(error.Canceled, .definitely_unsent, false) == .cancelled);
+    try std.testing.expect(fetchErrorOutcome(error.Cancelled, .definitely_unsent, false) == .cancelled);
 }
 
 test "the permission reviewer's request wipes its Authorization copy and its client's blocks" {
@@ -881,7 +896,16 @@ test "a review AI Gateway refuses keeps its reason, with the key masked" {
     const reason = refused.failed.gateway_reason.text();
     try std.testing.expect(std.mem.startsWith(u8, reason, "refused *********** x"));
     try std.testing.expect(std.mem.find(u8, reason, "SECRET_MARK") == null);
+    try std.testing.expect(refused.failed.authentication_rejected);
     try scan.expectWiped();
+
+    var direct = try FakeJevServer.init(.echoing_unauthorized);
+    defer direct.deinit();
+    try direct.start();
+    var direct_config = Config{ .api_key = "direct-typesafe-key", .endpoint = direct.url, .via_gateway = false };
+    const direct_refused = try sendReview(@ptrCast(&direct_config), std.testing.allocator, gateway_model_id, "{}", deadline, &cancel);
+    try std.testing.expectEqual(@as(u16, 401), direct_refused.failed.http_status);
+    try std.testing.expect(!direct_refused.failed.authentication_rejected);
 }
 
 test "a review that TypeSafe's own server refuses keeps no gateway reason" {
