@@ -24,7 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, plainEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   type FakeGatewayOptions,
@@ -65,8 +65,8 @@ const fileModesIgnored = ignoresFileModes();
 
 type Fixture = { root: string; home: string; workspace: string };
 
-function createFixture(prefix: string): Fixture {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function createFixture(_prefix: string): Fixture {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);

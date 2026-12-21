@@ -18,6 +18,7 @@ const permissions = @import("../permissions/permissions.zig");
 const tool_names = @import("../mcp/tool_names.zig");
 const control_names = @import("../tooling/control_names.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_json = @import("../session/session_json.zig");
@@ -4734,8 +4735,14 @@ pub const DoctorAreaUsageSnapshot = struct {
     /// The word that names no area, from the command line; null when no area
     /// was named at all.
     unknown: ?[]const u8 = null,
+    /// True when `unknown` was passed as a flag (such as `--install`) matching an area.
+    unknown_is_flag: bool = false,
     /// The area closest to `unknown`, if one is close.
     suggestion: ?doctor_runtime.Area = null,
+    /// Shared probe deadline in milliseconds.
+    deadline_ms: i64 = doctor_runtime.default_deadline_ms,
+    /// Configured MCP server count when the local MCP config was readable.
+    mcp_servers: ?usize = null,
 
     const Area = doctor_runtime.Area;
     const example = "fx doctor mcp sessions";
@@ -4751,13 +4758,15 @@ pub const DoctorAreaUsageSnapshot = struct {
     };
 
     pub fn code(self: DoctorAreaUsageSnapshot) []const u8 {
-        return if (self.unknown == null) "DoctorAreaMissing" else "DoctorAreaUnknown";
+        if (self.unknown == null) return "DoctorAreaMissing";
+        return if (self.unknown_is_flag) "DoctorAreaFlag" else "DoctorAreaUnknown";
     }
 
     fn writeProblem(self: DoctorAreaUsageSnapshot, w: *std.Io.Writer, alloc: Allocator, terminal_safe: bool) !void {
         const word = self.unknown orelse return w.writeAll("name what to check, or use --all");
-        try w.writeAll("unknown area ");
+        try w.writeAll(if (self.unknown_is_flag) "unknown flag " else "unknown area ");
         if (terminal_safe) try writeTerminalSafe(w, alloc, word) else try w.writeAll(word);
+        if (self.unknown_is_flag) try w.writeAll("; areas are not flags");
         if (self.suggestion) |area| try w.print(" (did you mean {s}?)", .{@tagName(area)});
     }
 
@@ -4777,6 +4786,10 @@ pub const DoctorAreaUsageSnapshot = struct {
             try w.splatByteAll(' ', summary_width - area.summary().len);
             try w.writeAll(area.reach().label());
             try w.writeByte('\n');
+        }
+        try w.print("\nChecks share a {d} s time limit (except --deep).", .{doctor_runtime.deadlineSeconds(self.deadline_ms)});
+        if (self.mcp_servers) |count| {
+            try w.print(" {d} MCP server{s} configured.", .{ count, if (count == 1) "" else "s" });
         }
         try w.writeAll("\nExample: " ++ example ++ "\n");
         return try out.toOwnedSlice();
@@ -4800,6 +4813,12 @@ pub const DoctorAreaUsageSnapshot = struct {
             try j.obj(Entry{ .name = @tagName(area), .summary = area.summary(), .reaches = @tagName(area.reach()) });
         }
         try j.endArray();
+        try j.key("deadline_ms");
+        try out.writer.print("{d}", .{self.deadline_ms});
+        if (self.mcp_servers) |count| {
+            try j.key("mcp_servers");
+            try out.writer.print("{d}", .{count});
+        }
         try j.endObj();
         return try out.toOwnedSlice();
     }
@@ -4807,17 +4826,25 @@ pub const DoctorAreaUsageSnapshot = struct {
 
 test "doctor's area usage error lists every area in text and JSON" {
     const alloc = std.testing.allocator;
-    const missing: DoctorAreaUsageSnapshot = .{};
+    const missing: DoctorAreaUsageSnapshot = .{ .mcp_servers = 13 };
     const text = try missing.renderText(alloc);
     defer alloc.free(text);
     try std.testing.expect(std.mem.startsWith(u8, text, "fx doctor: name what to check, or use --all\n\n  install    this fx and any other fx on PATH"));
     try std.testing.expect(std.mem.find(u8, text, "  mcp        MCP config, and each approved server's tools     starts servers\n") != null);
-    try std.testing.expect(std.mem.endsWith(u8, text, "\nExample: fx doctor mcp sessions\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text, "\nChecks share a 5 s time limit (except --deep). 13 MCP servers configured.\nExample: fx doctor mcp sessions\n"));
+
+    const missing_json = try missing.renderJson(alloc);
+    defer alloc.free(missing_json);
+    var parsed_missing = try std.json.parseFromSlice(std.json.Value, alloc, missing_json, .{});
+    defer parsed_missing.deinit();
+    try std.testing.expectEqual(@as(i64, 5_000), parsed_missing.value.object.get("deadline_ms").?.integer);
+    try std.testing.expectEqual(@as(i64, 13), parsed_missing.value.object.get("mcp_servers").?.integer);
 
     const unknown: DoctorAreaUsageSnapshot = .{ .unknown = "m\x1b[31mpc", .suggestion = .mcp };
     const unknown_text = try unknown.renderText(alloc);
     defer alloc.free(unknown_text);
     try std.testing.expect(std.mem.findScalar(u8, unknown_text, 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, unknown_text, "\nChecks share a 5 s time limit (except --deep).\nExample: fx doctor mcp sessions\n"));
     const json = try unknown.renderJson(alloc);
     defer alloc.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
@@ -4825,10 +4852,23 @@ test "doctor's area usage error lists every area in text and JSON" {
     const root = parsed.value.object;
     try std.testing.expectEqualStrings("DoctorAreaUnknown", root.get("code").?.string);
     try std.testing.expectEqualStrings("unknown area m\x1b[31mpc (did you mean mcp?)", root.get("error").?.string);
+    try std.testing.expect(root.get("mcp_servers") == null);
     const areas = root.get("areas").?.array.items;
     try std.testing.expectEqual(std.enums.values(doctor_runtime.Area).len, areas.len);
     try std.testing.expectEqualStrings("mcp", areas[3].object.get("name").?.string);
     try std.testing.expectEqualStrings("servers", areas[3].object.get("reaches").?.string);
+
+    const flag_err: DoctorAreaUsageSnapshot = .{ .unknown = "--mcps", .unknown_is_flag = true, .suggestion = .mcp, .mcp_servers = 1 };
+    const flag_text = try flag_err.renderText(alloc);
+    defer alloc.free(flag_text);
+    try std.testing.expect(std.mem.startsWith(u8, flag_text, "fx doctor: unknown flag --mcps; areas are not flags (did you mean mcp?)\n\n"));
+    try std.testing.expect(std.mem.endsWith(u8, flag_text, "\nChecks share a 5 s time limit (except --deep). 1 MCP server configured.\nExample: fx doctor mcp sessions\n"));
+    const flag_json = try flag_err.renderJson(alloc);
+    defer alloc.free(flag_json);
+    var parsed_flag = try std.json.parseFromSlice(std.json.Value, alloc, flag_json, .{});
+    defer parsed_flag.deinit();
+    try std.testing.expectEqualStrings("DoctorAreaFlag", parsed_flag.value.object.get("code").?.string);
+    try std.testing.expectEqualStrings("unknown flag --mcps; areas are not flags (did you mean mcp?)", parsed_flag.value.object.get("error").?.string);
 }
 
 pub const CreditsSnapshot = struct {
@@ -5308,7 +5348,7 @@ fn writeSessionHistoryTurnText(writer: *std.Io.Writer, alloc: Allocator, turn: t
             try writer.print("[compacted] removed_turns={d} compactions={d}\n", .{ entry.removed_turn_count, entry.compaction_count });
             var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
-            const rendered = compactor.modelText(arena_state.allocator(), entry.summary) catch null;
+            const rendered = compactor.modelText(arena_state.allocator(), entry.summary, toolbox.call_name) catch null;
             try writeTextBlock(writer, alloc, rendered orelse entry.summary);
         },
         .assistant => |entry| {

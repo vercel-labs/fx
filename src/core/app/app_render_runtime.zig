@@ -271,18 +271,23 @@ fn pendingCardLeadingAdvanceRows(cursor_col: u16) u16 {
     );
 }
 
+fn pendingPromptAwaitingPresentation(comptime App: type, app: *const App) bool {
+    if (comptime !agents.hasAgentField(App, "submission")) return false;
+    const pending = agents.screenAgentOf(app).submission.pending orelse return false;
+    return switch (pending.phase) {
+        .awaiting_frame, .awaiting_adoption => true,
+        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => false,
+    };
+}
+
 fn buildPendingCardProjection(
     comptime App: type,
     app: *App,
     presentation_shell: *const transcript_runtime.TranscriptRuntime,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !?PendingCardProjection {
-    if (comptime !agents.hasAgentField(App, "submission")) return null;
-    const pending = agents.screenAgentOf(app).submission.pending orelse return null;
-    switch (pending.phase) {
-        .awaiting_frame, .awaiting_adoption => {},
-        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => return null,
-    }
+    if (!pendingPromptAwaitingPresentation(App, app)) return null;
+    const pending = agents.screenAgentOf(app).submission.pending.?;
 
     const spans = pending.draft.skill_display_spans;
     const skill_tokens: []registered_entities.SkillTokenSpan = if (spans.len == 0)
@@ -1781,12 +1786,14 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal.alternate_frame_layout
             else
                 app.shell.committed_frame_layout;
-            var pending_card = if (!render_reconciliation.alternate_screen_owns_rendering)
+            const pending_prompt_awaiting_frame = presentation_commits_transcript and
+                pendingPromptAwaitingPresentation(App, app);
+            var pending_card = if (pending_prompt_awaiting_frame)
                 try buildPendingCardProjection(App, app, presentation_shell, checkpoint)
             else
                 null;
             const pending_submission_card = pending_card != null;
-            if (pending_card == null and !render_reconciliation.alternate_screen_owns_rendering) {
+            if (pending_card == null and !pending_prompt_awaiting_frame and presentation_commits_transcript) {
                 pending_card = try buildPendingSteeringCardProjection(app.alloc, presentation_shell, steering, checkpoint);
             }
             defer if (pending_card) |*card| card.deinit(app.alloc);
@@ -2243,10 +2250,6 @@ pub fn Runtime(comptime App: type) type {
                 )
             else
                 null;
-            // A band too short for the preview below the flow endpoint defers it
-            // the same way: adoption writes the real card.
-            const pending_preview_deferred = pending_submission_card and
-                prepared_transcript != null and pending_paint_ctx == null;
             if (pending_paint_ctx) |paint_ctx| switch (transcript_body) {
                 .paint => {},
                 .retain => |retained_source| {
@@ -2432,9 +2435,12 @@ pub fn Runtime(comptime App: type) type {
                     footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
-                // The committed pending UI permits adoption even when its preview
-                // would overwrite the flow endpoint. Adoption writes the real card.
-                .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
+                // Any committed inline frame permits adoption while a prompt
+                // awaits presentation, even when its preview cannot be painted
+                // (mid-line endpoint, short or empty transcript band, or width
+                // under 3 columns where the card rail and text do not fit).
+                // Adoption stores the canonical turn and wider frames render it.
+                .pending_prompt_presented = pending_prompt_awaiting_frame,
                 .approval_receipt = if (result.is_committed())
                     inlineApprovalReceipt(
                         visible_approval,
@@ -4320,6 +4326,104 @@ test "pending prompt projection waits for a paintable terminal width" {
     )).?;
     defer projection.deinit(alloc);
     try std.testing.expect(projection.paint_row_count > 0);
+}
+
+test "pending prompt commits at narrow widths and renders after resize" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 1, .rows = 24 },
+        .{ .cols = 2, .rows = 24 },
+        .{ .cols = 1, .rows = 5 },
+        .{ .cols = 2, .rows = 5 },
+        .{ .cols = 80, .rows = 5 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "pending-narrow-width.log", .{ .read = true });
+        defer file.close(std.testing.io);
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = .{
+                    .cols = case.cols,
+                    .rows = case.rows,
+                    .content_bottom = case.rows - 4,
+                    .divider_top_row = case.rows - 3,
+                    .input_row = case.rows - 2,
+                    .divider_bottom_row = case.rows - 1,
+                    .hint_row = case.rows,
+                },
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        var physical = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(first);
+        try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+        const prompt = "NARROW_PROMPT_TEXT";
+        app.agent().submission.pending = .{ .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        } };
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const pending_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(pending_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, pending_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        // Adoption stores the canonical UserTurn even when the card is hidden
+        // at 1-2 columns; a subsequent reply streams cleanly and resizing back
+        // to 80x24 restores both prompt and reply in the rendered view.
+        app.agent().submission.pending.?.phase = .adopted;
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        const reply = "NARROW_REPLY_TEXT";
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, reply, .unknown_raw);
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const reply_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(reply_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, reply_bytes);
+        // Once adopted, later frames do not fire notePendingFrameCommitted again.
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        try @import("../../ui/resize_runtime.zig").applyResizeWithLayout(&app.shell, &app.metrics, .{
+            .cols = 80,
+            .rows = 24,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        }, true);
+        try physical.resize(80, 24);
+        history.clearRetainingCapacity();
+        app.shell.render_requests.request(.resize);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const wide_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(wide_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, wide_bytes);
+        const restored = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(restored);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, prompt));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, reply));
+    }
 }
 
 test "pending steering cards preserve feedback order and tool waiting placement" {
@@ -7753,6 +7857,7 @@ const RewritePublicationCase = enum { command_retention, status_retention, statu
 
 const PublicationRetry = struct {
     accepted_bytes: ?usize = null,
+    observed_frame_bytes: ?*usize = null,
     mutate_before_frame: bool = false,
     mutate_before_retry: bool = false,
     resize_cols: ?u16 = null,
@@ -7986,10 +8091,13 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.layout.cols = cols;
         app.shell.render_requests.request(.resize);
     }
-    for (0..8) |_| {
+    for (0..8) |attempt| {
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(next);
+        if (attempt == 0) if (retry.observed_frame_bytes) |out_len| {
+            out_len.* = next.len;
+        };
         try feedRewritePublicationFrame(alloc, &physical, &exported, next);
         if (app.shell.transcript_commit_state == .stable and
             !app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending and
@@ -8074,8 +8182,11 @@ test "rewrite publication retains finalized rows across mutations before the nex
 }
 
 test "rewrite publication retries accepted prefixes without duplicating finalized rows" {
-    for ([_]usize{ 0, 1, 16, 64, 128, 256 }) |cut| {
-        errdefer std.debug.print("publication cut={d}\n", .{cut});
+    var frame_len: usize = 0;
+    try checkRewritePublicationRetry(.removed_conversation, .{ .observed_frame_bytes = &frame_len });
+    try std.testing.expect(frame_len > 128);
+    for ([_]usize{ 0, 1, 16, 64, 128, frame_len - 1 }) |cut| {
+        errdefer std.debug.print("publication cut={d} frame_len={d}\n", .{ cut, frame_len });
         try checkRewritePublicationRetry(.removed_conversation, .{ .accepted_bytes = cut, .mutate_before_retry = true, .drain = true });
     }
 }

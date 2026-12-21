@@ -49,6 +49,12 @@ pub const unavailable_search_output = "{\"tools\":[],\"count\":0,\"state\":\"una
 /// Why a subagent's lookup of an MCP tool, server or search finds nothing after
 /// the session's servers changed under it, in the words every such answer ends with.
 pub const servers_changed_reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
+
+/// What a subagent hears for an MCP tool its view of the session's servers no
+/// longer holds: the cause, not that the tool is missing. Owned by `arena`.
+pub fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), servers_changed_reason });
+}
 /// Checks a call's arguments for the tool alias `name` names; a list it
 /// reads stops when the cancel flag is set, with `error.Cancelled`.
 pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access, ?*std.atomic.Value(bool)) anyerror!ValidationResult;

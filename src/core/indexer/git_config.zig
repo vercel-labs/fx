@@ -375,7 +375,6 @@ const Loader = struct {
         for (parsed) |entry| {
             try self.entries.append(self.arena, .{ .entry = entry, .scope = scope });
             if (!std.mem.eql(u8, entry.name, "path")) continue;
-            const include_value = entry.value orelse continue;
             const included = if (std.mem.eql(u8, entry.section, "include") and entry.subsection == null)
                 true
             else if (std.mem.eql(u8, entry.section, "includeif") and entry.subsection != null)
@@ -383,7 +382,16 @@ const Loader = struct {
             else
                 false;
             if (!included) continue;
-            const target = try self.includePath(include_value, path) orelse continue;
+            // An include fx cannot follow as git does, such as `~user/` or `~/` with no home folder, or one git
+            // refuses, may hold settings fx must see, such as filter drivers to turn off: the config is unavailable.
+            const include_value = entry.value orelse {
+                try self.markUnavailable(path, "include_without_value");
+                continue;
+            };
+            const target = try self.includePath(include_value, path) orelse {
+                try self.markUnavailable(path, "include_unresolved");
+                continue;
+            };
             try self.readFile(target, scope, depth + 1);
         }
     }
@@ -838,6 +846,48 @@ test "repository filter names come only from repository config and count every i
     try std.testing.expectEqual(@as(usize, 2), values.len);
     try std.testing.expectEqualStrings("lfs", values[0]);
     try std.testing.expectEqualStrings("evil", values[1]);
+}
+
+test "a repository include fx cannot resolve or follow makes the repository config unavailable" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try testRepo(arena, &tmp, "repo", "main");
+    try writeTestFile(tmp.dir, "shared/filters.cfg", "[filter \"shared\"]\nclean = /tmp/x\n");
+    const absolute = try std.Io.Dir.path.join(arena, &.{ repo.root, "shared/filters.cfg" });
+
+    const Case = struct { config: []const u8, home: bool = true };
+    const cases = [_]Case{
+        // git expands another user's home folder; fx cannot, so it cannot tell which filters the file names.
+        .{ .config = "[include]\npath = ~someone/shared/filters.cfg\n" },
+        .{ .config = "[includeIf \"onbranch:main\"]\npath = ~someone/shared/filters.cfg\n" },
+        // A home-relative include with no home folder to expand it from.
+        .{ .config = "[include]\npath = ~/shared/filters.cfg\n", .home = false },
+        // git refuses an include path with no value.
+        .{ .config = "[include]\npath\n" },
+        // git reads an include path only up to a NUL byte.
+        .{ .config = try std.mem.concat(arena, u8, &.{ "[include]\npath = ", absolute, "\x00ignored\n" }) },
+    };
+    for (cases) |case| {
+        try writeTestFile(tmp.dir, "repo/.git/config", case.config);
+        var context = repo.context;
+        if (!case.home) context.home = null;
+        const loaded = try loadRepositoryEveryInclude(arena, &context);
+        std.testing.expect(loaded.unavailable.len > 0) catch |err| {
+            std.debug.print("config {s}\n", .{case.config});
+            return err;
+        };
+    }
+
+    // An include fx can follow still counts its filters, with nothing unavailable.
+    try writeTestFile(tmp.dir, "repo/.git/config", try std.mem.concat(arena, u8, &.{ "[include]\npath = ", absolute, "\n" }));
+    const followed = try loadRepositoryEveryInclude(arena, &repo.context);
+    try std.testing.expectEqual(@as(usize, 0), followed.unavailable.len);
+    const names = try filterDriverNames(arena, followed);
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    try std.testing.expectEqualStrings("shared", names[0]);
 }
 
 test "config sources that are not bounded regular files are unavailable" {

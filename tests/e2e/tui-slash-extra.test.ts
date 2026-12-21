@@ -15,6 +15,7 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   REPO_ROOT,
 } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
@@ -63,7 +64,7 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
   test(
     "invalid /skills create name reports an inline error and preserves the session",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-invalid-skill-name-"));
+      const root = makeSkillFixtureRoot();
       const home = join(root, "home");
       const stderrPath = join(root, "stderr.log");
       mkdirSync(home);
@@ -208,8 +209,8 @@ type LocalGitFixture = {
 
 /// A local git server on 127.0.0.1 with one skill repository, so no test
 /// clones from the network.
-function createLocalGitFixture(prefix: string): LocalGitFixture {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function createLocalGitFixture(_prefix: string): LocalGitFixture {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const work = join(root, "work");
   const repos = join(root, "repos");

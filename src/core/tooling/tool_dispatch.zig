@@ -410,6 +410,7 @@ pub const DispatchContext = struct {
     result_commit_sink: ?*?result_commit.Token = null,
     display_output_sink: ?*?[]u8 = null,
     status_detail_sink: ?*?[]u8 = null,
+    yielded_for_steering_sink: ?*bool = null,
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
@@ -1377,6 +1378,14 @@ pub fn reportCommandResultJson(ctx: DispatchContext, json: []const u8) void {
 pub fn reportResultCommit(ctx: DispatchContext, token: result_commit.Token) void {
     const sink = ctx.result_commit_sink orelse return;
     sink.* = token;
+}
+
+/// Records that the tool returned early for queued steering (with
+/// `steering_notice` committed in its result), so later unexecuted calls in the
+/// same tool batch are deferred until the model reads the steering.
+pub fn reportYieldedForSteering(ctx: DispatchContext) void {
+    const sink = ctx.yielded_for_steering_sink orelse return;
+    sink.* = true;
 }
 
 pub fn reportContextNotice(ctx: DispatchContext, notice: []const u8) error{OutOfMemory}!void {

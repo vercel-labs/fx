@@ -507,16 +507,23 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
         .events = .{ .context = &event_context, .emit_fn = ignore_event },
         .cancel_flag = cancel,
     });
-    return reviewSendOutcome(alloc, sent, cancel.load(.seq_cst));
+    return reviewSendOutcome(alloc, sent, delivery.load(), cancel.load(.seq_cst));
 }
 
-/// How a review send ends, from what its stream returned and whether the
-/// review was cancelled by then. It takes ownership of `sent`.
-fn reviewSendOutcome(alloc: Allocator, sent: anyerror!streams.Result, cancelled: bool) !classifier.TransportOutcome {
+/// How a review send ends, from what its stream returned, whether the request
+/// may have left, and whether the review was cancelled by then. Takes ownership
+/// of `sent`.
+fn reviewSendOutcome(
+    alloc: Allocator,
+    sent: anyerror!streams.Result,
+    delivery: streams.DeliveryCertainty.State,
+    cancelled: bool,
+) !classifier.TransportOutcome {
     var result = sent catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.RequiredToolMissing and !cancelled) return .{ .completion = .{ .completion = .{} } };
-        return classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
+        const cause = if (gateway_client.networkFailureEvidence(err, delivery)) |evidence| evidence.cause else null;
+        return classifier.TransportOutcome.ofSendError(err, cancelled, cause);
     };
     errdefer result.deinit(alloc);
     if (cancelled) {
@@ -553,6 +560,7 @@ test "a custom connection's review send ends like the other reviewers' sends" {
     const cases = [_]struct {
         name: []const u8,
         sent: anyerror!streams.Result,
+        delivery: streams.DeliveryCertainty.State = .definitely_unsent,
         cancelled: bool = false,
         outcome: Tag,
         kind: ?classifier.TransportFailure.Kind = null,
@@ -569,13 +577,15 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         .{ .name = "a reply cut at its limit", .sent = finished(.length), .outcome = .failed, .kind = .rejected },
         .{ .name = "a proxy that refuses the sign-in", .sent = error.ProxyAuthenticationRequired, .outcome = .failed, .kind = .rejected },
         .{ .name = "no connection", .sent = error.ConnectionRefused, .outcome = .failed, .kind = .offline },
+        .{ .name = "timeout after send", .sent = error.ConnectionTimedOut, .delivery = .possibly_sent, .outcome = .failed, .kind = .dropped },
+        .{ .name = "network down after send", .sent = error.NetworkDown, .delivery = .possibly_sent, .outcome = .failed, .kind = .dropped },
         .{ .name = "a rate limit", .sent = .{ .failed = .{ .kind = .rate_limited } }, .outcome = .failed, .kind = .rate_limited },
         .{ .name = "tool calls", .sent = finished(.tool_calls), .outcome = .completion },
         .{ .name = "no finish reason", .sent = finished(null), .outcome = .completion },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
-        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.cancelled);
+        var outcome = try reviewSendOutcome(std.testing.allocator, case.sent, case.delivery, case.cancelled);
         defer if (outcome == .completion) outcome.completion.deinit(std.testing.allocator);
         try std.testing.expectEqual(case.outcome, std.meta.activeTag(outcome));
         if (case.kind) |kind| try std.testing.expectEqual(kind, outcome.failed.kind);
