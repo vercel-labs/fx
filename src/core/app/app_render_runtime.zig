@@ -1393,12 +1393,16 @@ pub fn Runtime(comptime App: type) type {
         const max_exit_transcript_replay_ms: i64 = 250;
 
         /// Writes any transcript rows still owed to the primary screen or
-        /// scrollback before process exit hands the terminal back and prints
-        /// the resume hint (UI-7.1, R1.8). Leaves `Ctrl+O` through the same
-        /// `closeFullTranscript` + `flow_unwritten` / `historyCatchupPending`
-        /// replay that interactive close uses, bounded in frames and time so
-        /// exit stays instant on busy terminals (R2.5).
-        pub fn flushOwedTranscriptForExit(app: *App, agent: *AppAgent, handover_ms: i64) void {
+        /// scrollback before process exit takes owed notices, hands the
+        /// terminal back, and prints the resume hint (UI-7.1, R1.8). Leaves
+        /// `Ctrl+O` through the same `closeFullTranscript` + `flow_unwritten` /
+        /// `historyCatchupPending` replay that interactive close uses, routed
+        /// through the single `flush_frame` coordinator and bounded in frames
+        /// and time so exit stays instant on busy terminals (R2.5).
+        pub fn flushOwedTranscriptForExit(
+            app: *App,
+            flush_frame: *const fn (*App) anyerror!void,
+        ) void {
             if (comptime !@hasField(App, "terminal")) return;
             if (!app.shell.has_committed_frame and
                 !app.shell.footer_viewport.has_frame and
@@ -1428,7 +1432,9 @@ pub fn Runtime(comptime App: type) type {
                 ) catch return;
             } else if (app.terminal.alternate_screen_owner != .none) {
                 return;
-            } else if (!app.shell.flow_unwritten and !app.shell.historyCatchupPending()) {
+            } else if (app.shell.terminal_reset_pending or
+                (!app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
+            {
                 return;
             }
 
@@ -1436,10 +1442,7 @@ pub fn Runtime(comptime App: type) type {
             if (!app.shell.render_requests.hasPending()) {
                 app.shell.render_requests.request(.transcript);
             }
-            const replay_deadline_ms = @min(
-                handover_ms,
-                io_mod.awakeMilliTimestamp() + max_exit_transcript_replay_ms,
-            );
+            const replay_deadline_ms = io_mod.awakeMilliTimestamp() + max_exit_transcript_replay_ms;
             var frames: usize = 0;
             while (frames < max_exit_transcript_replay_frames) : (frames += 1) {
                 if (io_mod.awakeMilliTimestamp() >= replay_deadline_ms) break;
@@ -1461,7 +1464,7 @@ pub fn Runtime(comptime App: type) type {
 
                 // Best effort: a write failure or hangup during exit stops the
                 // flush immediately so terminal restore still runs (R2.5).
-                flushRequestedFrame(app, agent) catch break;
+                flush_frame(app) catch break;
 
                 if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) break;
                 const after_diag = app.shell.transcriptCommitDiagnostic();
