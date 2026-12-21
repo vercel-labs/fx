@@ -11065,22 +11065,6 @@ fn statusIndexLessThan(
     return if (context.by_entry_id) lhs_id < rhs_id else lhs < rhs;
 }
 
-fn hideAttachedRows(
-    entries: []const TranscriptEntry,
-    entry_actions: []transcript_blocks.EntryRenderAction,
-    status_index: usize,
-) void {
-    var index = status_index + 1;
-    while (index < entries.len) : (index += 1) {
-        if (toolStatusEntryId(entries[index]) != null) break;
-        if (isAttachedEntry(entries[index])) {
-            entry_actions[index] = .hide;
-            continue;
-        }
-        if (!isTransparentCompactEntry(entries[index])) break;
-    }
-}
-
 fn build(
     alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
@@ -11524,7 +11508,6 @@ fn joinWaitChain(
         if (!takes_row or projection.entry_actions.items[index] != .keep) break;
         if (!callIsAloneInGroup(entries, details, detail_indices, presentation_group_indices, presentation_groups, index)) break;
         projection.entry_actions.items[index] = .hide;
-        hideAttachedRows(entries, projection.entry_actions.items, index);
         try status_indices.append(alloc, index);
         observeTool(summary, detail);
         roster = waitRoster(try entryStatus(scratch, entry) orelse "");
@@ -11588,11 +11571,8 @@ fn fillProjection(
     try projection.entry_actions.appendNTimes(alloc, .keep, entries.len);
     if (mode == .compact) {
         for (entries, projection.entry_actions.items) |entry, *action| {
-            switch (entry) {
-                .raw_bytes => |raw| if (raw.class == .command_output) {
-                    action.* = .hide;
-                },
-                else => {},
+            if (isAttachedEntry(entry)) {
+                action.* = .hide;
             }
         }
     }
@@ -11742,11 +11722,6 @@ fn fillProjection(
             }
             for (group.status_indices.items) |status_index| {
                 projection.entry_actions.items[status_index] = .hide;
-                hideAttachedRows(
-                    entries,
-                    projection.entry_actions.items,
-                    status_index,
-                );
             }
             var group_indices: std.ArrayList(usize) = .empty;
             defer group_indices.deinit(alloc);
@@ -14410,7 +14385,7 @@ test "assistant prose splits tool groups and attached rows stay inside their gro
     try std.testing.expect(projection.entry_actions.items[4] == .override);
 }
 
-test "minimal hides command output separated from its tool status" {
+test "minimal hides command output and diff blocks separated from their tool status" {
     const alloc = std.testing.allocator;
     var entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{ .id = 1, .bytes = "command", .class = .tool_status } },
@@ -14430,7 +14405,7 @@ test "minimal hides command output separated from its tool status" {
     try std.testing.expect(projection.entry_actions.items[0] == .override);
     try std.testing.expect(projection.entry_actions.items[1] == .keep);
     try std.testing.expect(projection.entry_actions.items[2] == .hide);
-    try std.testing.expect(projection.entry_actions.items[3] == .keep);
+    try std.testing.expect(projection.entry_actions.items[3] == .hide);
 }
 
 test "one presentation group keeps sibling tools in creation order across assistant prose" {
@@ -21144,5 +21119,110 @@ test "lone normal calls stay headerless across frames while only a painted subag
         const f2 = try Frame.paint(alloc, &entries, &details, false);
         defer alloc.free(f2);
         try std.testing.expectEqual(@as(usize, 2), std.mem.countScalar(u8, std.mem.trim(u8, f2, "\n"), '\n') + 1);
+    }
+}
+
+test "UI-4.5: compact view hides diff_block and command_output across trailing whitespace, late prose, and omitted status" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const diff_a = "  │ 22 + ## Round 2 Check\n";
+    const diff_b = "  │  1 + # Verdict Ledger\n";
+
+    // 1. Pranit's exact shape: edit_file + subagent(close) + write_file + trailing " \n"
+    // whitespace assistant_turn + two diff_blocks. Neither diff_block may appear in compact view.
+    {
+        var entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● closed critic\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Edited court-fp.md +7\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Wrote court-verdict.md +88\n", .class = .tool_status } },
+            .{ .assistant_turn = .{ .id = 4, .segments = .{} } },
+            .{ .raw_bytes = .{ .id = 5, .bytes = diff_a, .class = .diff_block } },
+            .{ .raw_bytes = .{ .id = 6, .bytes = diff_b, .class = .diff_block } },
+        };
+        try entries[3].assistant_turn.segments.text.appendSlice(alloc, " \n");
+        defer entries[3].assistant_turn.segments.deinit(alloc);
+
+        var d1 = subagentDetailForTest(1, "{\"action\":\"close\",\"agent\":\"critic\"}", .completed);
+        d1.origin = .live;
+        d1.presentation_group_id = group_id;
+        const d2 = ToolDetailRecord{
+            .entry_id = 2,
+            .origin = .live,
+            .presentation_group_id = group_id,
+            .tool_name = @constCast("edit_file"),
+            .activity_kind = .write,
+            .arguments_json = @constCast("{\"path\":\"court-fp.md\"}"),
+            .outcome = .completed,
+        };
+        const d3 = ToolDetailRecord{
+            .entry_id = 3,
+            .origin = .live,
+            .presentation_group_id = group_id,
+            .tool_name = @constCast("write_file"),
+            .activity_kind = .write,
+            .arguments_json = @constCast("{\"path\":\"court-verdict.md\"}"),
+            .outcome = .completed,
+        };
+        const details = [_]ToolDetailRecord{ d1, d2, d3 };
+
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[4]);
+        try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[5]);
+        // Group header and +7 / +88 rows stay intact.
+        const group_bytes = projection.entry_actions.items[0].override.bytes;
+        try std.testing.expect(std.mem.find(u8, group_bytes, "Edited court-fp.md +7") != null);
+        try std.testing.expect(std.mem.find(u8, group_bytes, "Wrote court-verdict.md +88") != null);
+        // Compact visibility owner itself rejects both diff_block and command_output.
+        try std.testing.expect(!transcript_blocks.isEntryVisibleInCompactPresentation(entries[4]));
+        const cmd_out: TranscriptEntry = .{ .raw_bytes = .{ .id = 9, .bytes = "stdout\n", .class = .command_output } };
+        try std.testing.expect(!transcript_blocks.isEntryVisibleInCompactPresentation(cmd_out));
+        const rendered = try transcript_blocks.renderEntryToBlock(alloc, entries[4], 120, .{});
+        defer rendered.deinit(alloc);
+        try std.testing.expectEqualStrings("", rendered.bytes);
+    }
+
+    // 2. Late visible prose between tool_status and diff_block: diff_block stays hidden.
+    {
+        var entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Edited notes.md +3/-1\n", .class = .tool_status } },
+            .{ .assistant_turn = .{ .id = 2, .segments = .{} } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = diff_a, .class = .diff_block } },
+        };
+        try entries[1].assistant_turn.segments.text.appendSlice(alloc, "Late prose in same step.");
+        defer entries[1].assistant_turn.segments.deinit(alloc);
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .origin = .live,
+            .presentation_group_id = group_id,
+            .tool_name = @constCast("edit_file"),
+            .activity_kind = .write,
+            .arguments_json = @constCast("{\"path\":\"notes.md\"}"),
+            .outcome = .completed,
+        }};
+        var projection = try build(alloc, &entries, &details, 120);
+        defer projection.deinit(alloc);
+        try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[2]);
+    }
+
+    // 3. Omitted tool_status entry (omitted_entry_id): attached diff_block still hidden in compact mode.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 10, .bytes = "● Edited notes.md +3/-1\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 11, .bytes = diff_a, .class = .diff_block } },
+        };
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 10,
+            .origin = .live,
+            .presentation_group_id = group_id,
+            .tool_name = @constCast("edit_file"),
+            .activity_kind = .write,
+            .arguments_json = @constCast("{\"path\":\"notes.md\"}"),
+            .outcome = .completed,
+        }};
+        var projection = try buildStyledFocusedOmittingInterruptible(alloc, &entries, &details, 120, null, 10, false, false, .{}, .{}, null);
+        defer projection.deinit(alloc);
+        try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[0]);
+        try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[1]);
     }
 }

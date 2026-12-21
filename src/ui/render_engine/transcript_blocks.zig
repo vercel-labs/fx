@@ -327,6 +327,9 @@ fn blockKindForEntry(entry: TranscriptEntry) TranscriptBlockKind {
 pub fn isEntryVisibleInCompactPresentation(entry: TranscriptEntry) bool {
     return switch (entry) {
         .semantic_notice => |notice| !notice.inline_hidden and notice.visibility == .compact_and_full,
+        // Normal (compact) view never draws tool output or diff bodies (UI-4.3, UI-4.5, R1.8);
+        // both belong exclusively to Ctrl+O (`full_transcript_screen.zig`).
+        .raw_bytes => |raw| !raw.inline_hidden and raw.class != .command_output and raw.class != .diff_block,
         inline else => |payload| !payload.inline_hidden,
     };
 }
@@ -3684,9 +3687,6 @@ fn renderEntryToBlockForPresentationInterruptible(
         } else if (e.class == .tool_status and toolStatusNeedsPreview(e.bytes, cols)) blk: {
             const preview = try formatToolStatusPreview(alloc, e.bytes, cols);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, preview);
-        } else if (e.class == .diff_block and presentation == .compact) blk: {
-            const compact = try reflowDiffBlockInterruptible(alloc, e.bytes, cols, checkpoint);
-            break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
         } else if (try markUnfitCharactersInterruptible(alloc, e.bytes, cols, checkpoint)) |marked|
             try normalizeOwnedRenderedBlock(alloc, kind, marked)
         else
@@ -5445,10 +5445,18 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
         errdefer std.debug.print("{s}\n", .{case.name});
         var probe = Probe{};
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
-        if (renderEntryToBlockForPresentationInterruptible(alloc, case.entry, case.cols, .{}, .compact, &checkpoint)) |block| {
-            block.deinit(alloc);
-            return error.TestExpectedError;
-        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        if (case.entry == .raw_bytes and case.entry.raw_bytes.class == .diff_block) {
+            if (reflowDiffBlockInterruptible(alloc, case.entry.raw_bytes.bytes, case.cols, &checkpoint)) |bytes| {
+                alloc.free(bytes);
+                return error.TestExpectedError;
+            } else |err| try std.testing.expectEqual(error.InputPending, err);
+        } else {
+            const pres: TranscriptPresentation = if (case.entry == .raw_bytes and case.entry.raw_bytes.class == .command_output) .full else .compact;
+            if (renderEntryToBlockForPresentationInterruptible(alloc, case.entry, case.cols, .{}, pres, &checkpoint)) |block| {
+                block.deinit(alloc);
+                return error.TestExpectedError;
+            } else |err| try std.testing.expectEqual(error.InputPending, err);
+        }
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
 }
@@ -9603,7 +9611,12 @@ test "compact diff blocks reflow styled rows inside their gutters" {
     defer deinitTestEntries(&entries, alloc);
     try appendRawTestEntry(&entries, alloc, 17, source, .diff_block);
 
-    const narrow = try renderEntriesToBytes(alloc, entries.items, 48, .{});
+    // Compact mode hides diff blocks completely (UI-4.5); Ctrl+O reflows them via reflowDiffBlockInterruptible.
+    const compact = try renderEntriesToBytes(alloc, entries.items, 48, .{});
+    defer alloc.free(compact);
+    try std.testing.expectEqualStrings("", compact);
+
+    const narrow = try reflowDiffBlockInterruptible(alloc, source, 48, null);
     defer alloc.free(narrow);
     // The bar takes the gutter's color, and the text its own after the indent.
     try std.testing.expect(std.mem.find(u8, narrow, "\x1b[0m\n\x1b[38;5;245m  │     \x1b[0m\x1b[38;5;245m") != null);
@@ -10133,7 +10146,7 @@ test "renderEntriesToBytes normalizes leading assistant newline after tool statu
     try std.testing.expectEqualStrings("inspected\n\n  assistant paragraph", out);
 }
 
-test "renderEntriesToBytes keeps adjacent command output chunks contiguous" {
+test "renderEntriesToBytes hides command output in compact view and keeps adjacent raw chunks contiguous" {
     const alloc = std.testing.allocator;
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
@@ -10145,10 +10158,20 @@ test "renderEntriesToBytes keeps adjacent command output chunks contiguous" {
     const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
     defer alloc.free(out);
 
-    try std.testing.expectEqualStrings("one\ntwo\n\n  assistant after command", out);
+    try std.testing.expectEqualStrings("  assistant after command", out);
+
+    var raw_entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&raw_entries, alloc);
+    try appendRawTestEntry(&raw_entries, alloc, 1, "one\n", .unknown_raw);
+    try appendRawTestEntry(&raw_entries, alloc, 2, "two\n", .unknown_raw);
+    try appendAssistantTestEntry(&raw_entries, alloc, 3, "assistant after raw");
+
+    const raw_out = try renderEntriesToBytes(alloc, raw_entries.items, 80, .{});
+    defer alloc.free(raw_out);
+    try std.testing.expectEqualStrings("one\n\ntwo\n\n  assistant after raw", raw_out);
 }
 
-test "renderEntriesToFlowBytes preserves internal command output and assistant gaps" {
+test "renderEntriesToFlowBytes hides command output in compact view and preserves raw-to-assistant gaps" {
     const alloc = std.testing.allocator;
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
@@ -10160,8 +10183,19 @@ test "renderEntriesToFlowBytes preserves internal command output and assistant g
     const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
     defer alloc.free(flow.bytes);
 
-    try std.testing.expectEqualStrings("one\ntwo\n\n  assistant after command", flow.bytes);
+    try std.testing.expectEqualStrings("  assistant after command", flow.bytes);
     try std.testing.expectEqual(@as(u16, 0), flow.trailing_boundary_blank_rows);
+
+    var raw_entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&raw_entries, alloc);
+    try appendRawTestEntry(&raw_entries, alloc, 1, "one\n", .unknown_raw);
+    try appendRawTestEntry(&raw_entries, alloc, 2, "two\n", .unknown_raw);
+    try appendAssistantTestEntry(&raw_entries, alloc, 3, "assistant after raw");
+
+    const raw_flow = try renderEntriesToFlowBytes(alloc, raw_entries.items, 80, .{});
+    defer alloc.free(raw_flow.bytes);
+    try std.testing.expectEqualStrings("one\n\ntwo\n\n  assistant after raw", raw_flow.bytes);
+    try std.testing.expectEqual(@as(u16, 0), raw_flow.trailing_boundary_blank_rows);
 }
 
 test "preparation provenance preserves entry identity and block separators" {
