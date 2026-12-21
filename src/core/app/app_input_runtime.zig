@@ -1297,6 +1297,14 @@ pub fn Runtime(comptime App: type) type {
         /// arrow key, not Esc and text. A late drop that waited for the
         /// sequence at its delivery's end ends only after its event routes,
         /// so a decision's hold still covers an Esc in that delivery.
+        pub fn terminalActionTimeoutMs(app: *const App, escape_timeout_ms: i64) i64 {
+            const base_timeout_ms = app.terminal_input_runtime.terminalActionBaseTimeoutMs(escape_timeout_ms);
+            return app.input_runtime.late_paste.sequenceTimeoutMs(
+                app.terminal_input_runtime.pendingTerminalActionMayStartPaste(),
+                base_timeout_ms,
+            );
+        }
+
         pub fn routeQuietTerminalAction(
             app: *App,
             now: i64,
@@ -1304,15 +1312,31 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
-            const timeout_ms = app.input_runtime.late_paste.sequenceTimeoutMs(
-                app.terminal_input_runtime.pendingTerminalActionMayStartPaste(),
-                escape_timeout_ms,
-            );
+            const timeout_ms = terminalActionTimeoutMs(app, escape_timeout_ms);
             if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms)) return;
             if (terminalInputWaiting(app)) return;
             const ingress = app.terminal_input_runtime.flushTerminalAction(now, timeout_ms, terminalPasteActive(app));
+            if (ingress.event != null or ingress.replay_byte_after_routing != null) {
+                app.terminal_input_runtime.noteQuietInputFlushed();
+            }
             try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
             try settleLatePasteAtDeliveryEnd(app);
+        }
+
+        /// Immediately flushes a bare Escape that `theme_monitor` already held
+        /// through its own idle timeout before deferring, preventing a second
+        /// serial wait or collision with a following Escape key.
+        pub fn settleTimedOutBareEscape(
+            app: *App,
+            now: i64,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            if (terminalPasteActive(app)) return;
+            const ingress = app.terminal_input_runtime.flushPendingBareEscape(now);
+            if (ingress.event == null and ingress.replay_byte_after_routing == null) return;
+            app.terminal_input_runtime.noteQuietInputFlushed();
+            try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
         }
 
         /// When no terminal query that answers with a control string is in

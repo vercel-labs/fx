@@ -7,6 +7,11 @@ const shortcuts = @import("shortcuts.zig");
 const paste_framing = @import("../../core/input/paste_framing.zig");
 
 const mouse_report_escape_timeout_ms: i64 = 250;
+/// Maximum disambiguation window for a bare Escape byte (`stage == 1`).
+/// Keeps legacy Esc within one 60 fps frame (~12-15 ms) while still combining
+/// Alt+key or CSI sequences split across adjacent reads; multi-byte sequences
+/// (`stage >= 2`) keep the full caller `timeout_ms` (30 ms).
+pub const bare_escape_timeout_ms: i64 = 12;
 
 pub fn pasteByteIngress(byte: u8) input_action.TerminalInputIngress {
     return .{ .event = .{ .paste_byte = byte } };
@@ -310,6 +315,35 @@ pub const Decoder = struct {
         return ingress;
     }
 
+    /// Whether the pending sequence is a lone bare Escape byte (`stage == 1`).
+    pub fn isBareEscapePending(self: *const Decoder) bool {
+        return escape_parser.isBareEscapeStage(self.stage);
+    }
+
+    /// Milliseconds until `flushDue` becomes true for the currently pending
+    /// sequence, or null when nothing is waiting on a flush deadline.
+    pub fn nextFlushWakeMs(self: *const Decoder, now_ms: i64, timeout_ms: i64) ?i32 {
+        if (self.stage == 0) {
+            if (!self.late_marker.holds()) return null;
+            return clampWakeMs(self.late_marker.until_ms - now_ms);
+        }
+        if (escape_parser.isControlStringStage(self.stage)) {
+            return clampWakeMs(self.control_string_started_ms + timeout_ms - now_ms);
+        }
+        const effective_timeout_ms = if (escape_parser.isMouseReportPayloadStage(self.stage))
+            @max(timeout_ms, mouse_report_escape_timeout_ms)
+        else if (escape_parser.holdsPasteStartMarkerDigits(self.stage, self.param, self.param2))
+            @max(timeout_ms, paste_framing.paste_stall_ms)
+        else
+            timeout_ms;
+        return clampWakeMs(self.started_ms + effective_timeout_ms - now_ms);
+    }
+
+    fn clampWakeMs(remaining_ms: i64) i32 {
+        if (remaining_ms <= 0) return 0;
+        return @intCast(@min(remaining_ms, std.math.maxInt(i32)));
+    }
+
     /// Whether a sequence has waited past its timeout, so `flush` would act on it.
     pub fn flushDue(self: *const Decoder, now_ms: i64, timeout_ms: i64) bool {
         if (self.stage == 0) return self.late_marker.holds() and now_ms >= self.late_marker.until_ms;
@@ -326,6 +360,14 @@ pub const Decoder = struct {
         else
             timeout_ms;
         return now_ms - self.started_ms >= effective_timeout_ms;
+    }
+
+    /// Immediately flushes a bare Escape (`stage == 1`) whose disambiguation
+    /// window was already spent upstream (for example a lone `0x1b` deferred
+    /// after `theme_monitor`'s 75 ms idle timeout).
+    pub fn flushPendingBareEscape(self: *Decoder, now_ms: i64) input_action.TerminalInputIngress {
+        if (!escape_parser.isBareEscapeStage(self.stage)) return .{};
+        return self.flush(now_ms, 0, false);
     }
 
     /// Immediately flushes an unclosed control-string candidate at the end of a
@@ -1539,4 +1581,35 @@ test "unterminated replies and Alt introducer follow-ups never drop user typing"
         try std.testing.expect(!decoder.flushDue(t0 + 29, 30));
         try std.testing.expect(decoder.flushDue(t0 + 30, 30));
     }
+}
+
+test "bare Escape reports exact wake deadline and keeps multi-byte CSI on the full timeout" {
+    var decoder = Decoder{};
+    try std.testing.expect(!decoder.isBareEscapePending());
+    try std.testing.expect(decoder.nextFlushWakeMs(100, bare_escape_timeout_ms) == null);
+
+    // Lone ESC reports bare-escape state and exact remaining ms until bare_escape_timeout_ms.
+    _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false });
+    try std.testing.expect(decoder.isBareEscapePending());
+    try std.testing.expectEqual(@as(?i32, bare_escape_timeout_ms), decoder.nextFlushWakeMs(100, bare_escape_timeout_ms));
+    try std.testing.expectEqual(@as(?i32, 4), decoder.nextFlushWakeMs(100 + bare_escape_timeout_ms - 4, bare_escape_timeout_ms));
+    try std.testing.expectEqual(@as(?i32, 0), decoder.nextFlushWakeMs(100 + bare_escape_timeout_ms, bare_escape_timeout_ms));
+
+    // A split arrow sequence (`ESC`, then `[A` 5 ms later) still decodes cleanly as Up.
+    const bracket = decoder.feed('[', .{ .now_ms = 105, .paste_active = false, .cancel_pending = false });
+    try std.testing.expect(bracket.event == null);
+    try std.testing.expect(!decoder.isBareEscapePending());
+    try std.testing.expectEqual(@as(?i32, 30), decoder.nextFlushWakeMs(105, 30));
+    const up = decoder.feed('A', .{ .now_ms = 105, .paste_active = false, .cancel_pending = false });
+    try std.testing.expect(up.event != null);
+    try std.testing.expectEqual(input_action.Action.cursor_up, up.event.?.action.action);
+    try std.testing.expect(decoder.nextFlushWakeMs(105, 30) == null);
+
+    // A bare Escape that already waited upstream (e.g. theme_monitor idle timeout)
+    // flushes immediately via `flushPendingBareEscape` without colliding with a second Esc.
+    _ = decoder.feed(0x1b, .{ .now_ms = 200, .paste_active = false, .cancel_pending = false });
+    const immediate = decoder.flushPendingBareEscape(200);
+    try std.testing.expect(immediate.event != null);
+    try std.testing.expectEqual(input_action.Action.escape, immediate.event.?.action.action);
+    try std.testing.expect(!decoder.isBareEscapePending());
 }

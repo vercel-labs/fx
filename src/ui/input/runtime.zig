@@ -28,6 +28,7 @@ const visual_layout = @import("visual_layout.zig");
 const escape_parser = @import("escape_parser.zig");
 const shortcuts = @import("shortcuts.zig");
 const terminal_action_decoder = @import("terminal_action_decoder.zig");
+pub const bare_escape_timeout_ms = terminal_action_decoder.bare_escape_timeout_ms;
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const ImageBlocks = kill_ring.ImageBlocks;
@@ -639,6 +640,10 @@ pub const Runtime = struct {
     deferred_session_completed_end: usize = 0,
     native_clear_probe: native_clear_probe_runtime.Runtime = .{},
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
+    /// One-shot flag set when a quiet escape timeout flushes a user action
+    /// inside `collect_facts`, so `loopPollTimeoutMs` paints the resulting
+    /// frame immediately (`0 ms`) instead of sleeping another `active_ms` tick.
+    quiet_input_frame_due: bool = false,
 
     /// True while the terminal has shown paste-event support and fx has not
     /// turned paste events off after a denial.
@@ -750,8 +755,29 @@ pub const Runtime = struct {
         return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
     }
 
+    pub fn terminalActionBaseTimeoutMs(self: *const Runtime, escape_timeout_ms: i64) i64 {
+        return if (self.terminal_action_decoder.isBareEscapePending())
+            @min(escape_timeout_ms, bare_escape_timeout_ms)
+        else
+            escape_timeout_ms;
+    }
+
+    pub fn nextTerminalActionWakeMs(self: *const Runtime, now_ms: i64, timeout_ms: i64) ?i32 {
+        return self.terminal_action_decoder.nextFlushWakeMs(now_ms, timeout_ms);
+    }
+
     pub fn terminalActionFlushDue(self: *const Runtime, now_ms: i64, timeout_ms: i64) bool {
         return self.terminal_action_decoder.flushDue(now_ms, timeout_ms);
+    }
+
+    pub fn noteQuietInputFlushed(self: *Runtime) void {
+        self.quiet_input_frame_due = true;
+    }
+
+    pub fn takeQuietInputFrameDue(self: *Runtime) bool {
+        const due = self.quiet_input_frame_due;
+        self.quiet_input_frame_due = false;
+        return due;
     }
 
     pub fn flushTerminalAction(
@@ -770,6 +796,10 @@ pub const Runtime = struct {
     pub fn expectsControlStringReply(self: *const Runtime) bool {
         return self.terminal_theme_monitor.expectsControlStringReply() or
             self.terminal_clipboard_reader.pending();
+    }
+
+    pub fn flushPendingBareEscape(self: *Runtime, now_ms: i64) input_action.TerminalInputIngress {
+        return self.terminal_action_decoder.flushPendingBareEscape(now_ms);
     }
 
     pub fn flushPendingControlString(

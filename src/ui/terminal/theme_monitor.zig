@@ -317,6 +317,32 @@ pub const Monitor = struct {
         return self.enabled and self.query_state == .awaiting_background;
     }
 
+    /// Whether the monitor is actively waiting for a terminal reply that
+    /// starts with ESC (`0x1b`). When false, a lone `0x1b` left at the end of
+    /// a read delivery forwards immediately to the input decoder instead of
+    /// waiting out `response_idle_timeout_ms` before the decoder's own escape
+    /// disambiguation timer starts.
+    fn expectsEscapeReply(self: *const Monitor) bool {
+        if (!self.enabled) return false;
+        if (self.clipboard_reply_expected) return true;
+        return switch (self.query_state) {
+            .awaiting_response_fence, .awaiting_background, .awaiting_report => true,
+            .idle, .background_ready => false,
+        };
+    }
+
+    /// When the monitor holds only a lone `0x1b` at the end of a read delivery
+    /// and is not waiting on a terminal reply, release that byte immediately so
+    /// the input decoder runs its single escape disambiguation window.
+    pub fn settleLoneEscapeAtDeliveryEnd(self: *Monitor) bool {
+        if (!self.enabled or self.expectsEscapeReply()) return false;
+        if (self.candidate_len != 1 or self.candidate[0] != 0x1b) return false;
+        self.candidate_len = 0;
+        self.candidate_deadline_ms = 0;
+        self.candidate_holds_clipboard = false;
+        return true;
+    }
+
     /// The image query went out (`image_protocol.query`): its answer is
     /// taken until it comes.
     pub fn expectImageReply(self: *Monitor) void {
@@ -2024,4 +2050,42 @@ test "theme monitor never eats user typing at 100ms or later after an unterminat
             try std.testing.expectEqualStrings(typed, out[0..out_len]);
         }
     }
+}
+
+test "theme monitor settles a lone Escape immediately when idle but keeps holding during queries or multi-byte replies" {
+    var monitor = Monitor{};
+    monitor.start();
+
+    // Idle lone ESC settles at delivery end so it does not pay the 75 ms monitor timeout.
+    try std.testing.expect(monitor.feed(0x1b, 100) == .pending);
+    try std.testing.expect(!monitor.expectsEscapeReply());
+    try std.testing.expect(monitor.settleLoneEscapeAtDeliveryEnd());
+    try std.testing.expect(!monitor.hasPendingInput());
+
+    // Multi-byte candidates (e.g. `ESC ]`) are NOT settled by lone-ESC delivery end.
+    try std.testing.expect(monitor.feed(0x1b, 200) == .pending);
+    try std.testing.expect(monitor.feed(']', 200) == .pending);
+    try std.testing.expect(!monitor.settleLoneEscapeAtDeliveryEnd());
+    try std.testing.expect(monitor.hasPendingInput());
+    monitor.poll(200 + response_idle_timeout_ms);
+    while (monitor.takeDeferredByte() != null) {
+        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+    }
+
+    // Active clipboard or theme query keeps holding lone ESC until reply or timeout.
+    monitor.expectClipboardReply(true);
+    try std.testing.expect(monitor.expectsEscapeReply());
+    try std.testing.expect(monitor.feed(0x1b, 300) == .pending);
+    try std.testing.expect(!monitor.settleLoneEscapeAtDeliveryEnd());
+    try std.testing.expect(monitor.hasPendingInput());
+    monitor.expectClipboardReply(false);
+    try std.testing.expect(monitor.settleLoneEscapeAtDeliveryEnd());
+    try std.testing.expect(!monitor.hasPendingInput());
+
+    // Active theme background query also keeps holding lone ESC.
+    for (dark_response) |byte| _ = monitor.feed(byte, 400);
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(400).?);
+    try std.testing.expect(monitor.expectsEscapeReply());
+    try std.testing.expect(monitor.feed(0x1b, 401) == .pending);
+    try std.testing.expect(!monitor.settleLoneEscapeAtDeliveryEnd());
 }

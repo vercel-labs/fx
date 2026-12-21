@@ -2185,8 +2185,10 @@ const App = struct {
     fn loopTimeoutFacts(self: *App) loop_timeout.Facts {
         const render_pending = self.shell.render_requests.hasPending();
         const listing_pending = InputAppRuntime.fileListingHoldPending(self, app_permission_runtime.monotonicMillis());
+        const quiet_input_frame_due = self.terminal_input_runtime.takeQuietInputFrameDue();
         return .{
             .next_iteration_due = self.takeDrainContinuationDue() or
+                (render_pending and quiet_input_frame_due) or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
                 self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
                 (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
@@ -2213,6 +2215,10 @@ const App = struct {
                 SessionAppRuntime.draftWakeMs(self, io_mod.milliTimestamp())
             else
                 null,
+            .input_wake_ms = self.terminal_input_runtime.nextTerminalActionWakeMs(
+                io_mod.milliTimestamp(),
+                InputAppRuntime.terminalActionTimeoutMs(self, input_escape_timeout_ms),
+            ),
         };
     }
 
@@ -5474,10 +5480,24 @@ const App = struct {
                 .cursor_probe => {
                     if (try self.routeActivePasteTransportByte(byte)) return;
                     try self.handleCursorDeferredInputByte(byte);
+                    if (!self.terminal_input_runtime.terminal_cursor_probe.hasPendingInput()) {
+                        try InputAppRuntime.settleTimedOutBareEscape(
+                            self,
+                            io_mod.milliTimestamp(),
+                            input_limits,
+                            max_prompt_history,
+                        );
+                    }
                 },
                 .theme_monitor => {
                     try self.handleAfterThemeMonitorByte(byte);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
+                        try InputAppRuntime.settleTimedOutBareEscape(
+                            self,
+                            io_mod.milliTimestamp(),
+                            input_limits,
+                            max_prompt_history,
+                        );
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
                             self,
                             input_limits,
@@ -5527,6 +5547,9 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx));
         try self.terminal_input_runtime.markDeferredSessionDeliveryEpoch(self.alloc);
         defer self.terminal_input_runtime.noteDeliverySettled();
+        if (self.terminal_input_runtime.terminal_theme_monitor.settleLoneEscapeAtDeliveryEnd()) {
+            try self.handleAfterThemeMonitorByte(0x1b);
+        }
         try InputAppRuntime.settleLatePasteAtDeliveryEnd(self);
         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
             self,

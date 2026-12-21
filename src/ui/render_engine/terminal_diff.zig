@@ -90,6 +90,7 @@ pub const FrameTerminalTransition = union(enum) {
     none,
     restore_normal_screen: struct {
         mouse_tracking_active: bool,
+        kitty_keyboard_active: bool = false,
     },
 
     fn sequence(self: FrameTerminalTransition) []const u8 {
@@ -97,6 +98,7 @@ pub const FrameTerminalTransition = union(enum) {
             .none => "",
             .restore_normal_screen => |restore| ui_terminal.alternateScreenFrameRestoreSequence(
                 restore.mouse_tracking_active,
+                restore.kitty_keyboard_active,
             ),
         };
     }
@@ -1953,7 +1955,7 @@ test "normal-screen transition precedes document movement in the prepared shadow
     );
     defer movement.deinit(std.testing.allocator);
 
-    const restore = ui_terminal.alternateScreenFrameRestoreSequence(true);
+    const restore = ui_terminal.alternateScreenFrameRestoreSequence(true, false);
     try std.testing.expectEqualStrings(
         restore,
         movement.bytes[movement.segments.terminal_transition.start..movement.segments.terminal_transition.end],
@@ -3207,7 +3209,7 @@ test "normal-screen restore and inline repaint commit in one sink write" {
         const restore_start = std.mem.find(
             u8,
             sink.bytes.items,
-            ui_terminal.alternateScreenFrameRestoreSequence(true),
+            ui_terminal.alternateScreenFrameRestoreSequence(true, false),
         ) orelse return error.TestExpectedNormalScreenRestore;
         if (synchronized_update) {
             const sync_start = std.mem.find(u8, sink.bytes.items, "\x1b[?2026h") orelse
@@ -3294,7 +3296,7 @@ test "normal-screen restore preserves saved modes through reset replay" {
     const restore = std.mem.find(
         u8,
         sink.bytes.items,
-        ui_terminal.alternateScreenFrameRestoreSequence(true),
+        ui_terminal.alternateScreenFrameRestoreSequence(true, false),
     ) orelse return error.TestExpectedNormalScreenRestore;
     try std.testing.expect(sync_start < cursor_hide);
     try std.testing.expect(cursor_hide < reset_clear);
@@ -3362,7 +3364,7 @@ test "normal-screen restore partial write retries to the committed frame" {
     );
     defer movement.deinit(std.testing.allocator);
     const cut = "\x1b[?2026h".len + "\x1b[?25l".len +
-        ui_terminal.alternateScreenFrameRestoreSequence(true).len + 3;
+        ui_terminal.alternateScreenFrameRestoreSequence(true, false).len + 3;
     var failing_sink = TestSink{ .fail_after_prefix = cut };
     defer failing_sink.deinit(std.testing.allocator);
     const failed = try flush_test_frame(
