@@ -3474,6 +3474,10 @@ const StoryRow = struct {
     /// Whether the row's latest call is a message that makes its subagent
     /// (`messageStarts`).
     starts: bool = false,
+    /// Whether any call on this row is a subagent call capable of starting an
+    /// agent (`subagentCallCanStart`). Monotonic across a row's lifetime so
+    /// the group header never disappears if `starts` flips to false.
+    starts_capable: bool = false,
     /// The messages the group's waits took that this row counts
     /// (`countWaitMessages`).
     received_messages: usize = 0,
@@ -4072,6 +4076,23 @@ fn messageStarts(scratch: std.mem.Allocator, details: []const ToolDetailRecord, 
     const call = runningSubagentCall(scratch, try entryStatus(scratch, entry) orelse "", record) orelse return false;
     if (!std.mem.eql(u8, call.action, "message")) return false;
     return !subagentOpenBefore(scratch, details, record.entry_id, call.agent);
+}
+
+/// Whether a `subagent` call can start a subagent (a `message` call, a call
+/// marked `subagent_started`, or an in-flight named target before whole
+/// arguments arrive). Unlike `messageStarts`, this never flips from true to
+/// false across completion, failure, cancellation, or follow-up calls, while
+/// keeping `close`/`stop`/named-`wait`-only groups single-row.
+fn subagentCallCanStart(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) bool {
+    const record = detail orelse return false;
+    if (!std.mem.eql(u8, record.tool_name, "subagent") or record.subagent_report) return false;
+    if (record.subagent_started) return true;
+    if (record.arguments_json) |json| {
+        const action = storyArgString(scratch, record, "action") orelse
+            tooling_presentation.subagentStreamedAction(json) orelse return false;
+        return std.mem.eql(u8, action, "message");
+    }
+    return record.outcome == null and record.live_target != null;
 }
 
 /// Whether the transcript shows a subagent named `agent` open before the
@@ -7108,6 +7129,7 @@ fn collectStoryRows(
         };
         target.count += 1;
         if (preparing) target.preparing += 1;
+        if (subagentCallCanStart(scratch, detail)) target.starts_capable = true;
         try addCallNotices(scratch, target, detail);
         if (storyRowCallFailed(scratch, detail)) target.failures += 1;
         if (rechecksEndedCommand(scratch, target.detail, detail)) continue :calls;
@@ -8418,16 +8440,17 @@ fn writeGroupBlock(
     }
 
     // A group left with one row needs no summary above it: the row is the
-    // header, so nothing is said twice. A named subagent row keeps its header
-    // across streaming, completion, failure, and follow-up calls so an
-    // immediately following wait never shifts `Started <agent>` down (UI-9.1)
-    // and flipping `row.starts` from true to false never drops the header and
-    // shrinks the live group (`ToolRows.tla` LinesNeverShrink, UI-3.6).
-    // Collapsed groups also keep their header when the lone row lists names or
-    // combines commands.
+    // header, so nothing is said twice. A subagent row whose calls include a
+    // start-capable message (`starts_capable`) keeps its header across
+    // streaming, completion, failure, and follow-up calls so an immediately
+    // following wait never shifts `Started <agent>` down (UI-9.1) and flipping
+    // `row.starts` from true to false never drops the header and shrinks the
+    // live group (`ToolRows.tla` LinesNeverShrink, UI-3.6), while close/stop/
+    // named-wait-only groups stay single-row. Collapsed groups also keep their
+    // header when the lone row lists names or combines commands.
     const lone = if (rows.items.len == 1) &rows.items[0] else null;
     const single_row: ?*const StoryRow = if (lone) |row|
-        if (!focused_in_group and row.identity.kind != .subagent and (!collapse_tool_calls or (row.identity.kind != .commands and !rowListsNames(row)))) row else null
+        if (!focused_in_group and !row.starts_capable and (!collapse_tool_calls or (row.identity.kind != .commands and !rowListsNames(row)))) row else null
     else
         null;
     const single_text: ?StoryRowText = if (single_row) |row| try storyRowText(scratch, row, style, cols) else null;
@@ -20964,5 +20987,39 @@ test "compact tool group spec: named subagent row never shrinks from 2 lines to 
         const after = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(after);
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, std.mem.trim(u8, after, "\n"), "\n") + 1);
+    }
+}
+
+test "compact tool group spec: close, stop, and named-wait subagent groups stay single-row live and resumed" {
+    const alloc = std.testing.allocator;
+    // Close-only group (tui-host-switch): stays single-row `● Closed tester`.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● closed tester\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, "{\"request\":{\"action\":\"close\",\"agent\":\"tester\"}}", .completed),
+        };
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Closed tester");
+    }
+    // Stop-only group: stays single-row `● Stopped tester`.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● stopped tester\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, "{\"action\":\"stop\",\"agent\":\"tester\"}", .completed),
+        };
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Stopped tester");
+    }
+    // Named wait-only group: stays single-row `● Waited for tester`.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "waited for tester"),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, "{\"action\":\"wait\",\"agent\":\"tester\"}", .completed),
+        };
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Waited for tester");
     }
 }
