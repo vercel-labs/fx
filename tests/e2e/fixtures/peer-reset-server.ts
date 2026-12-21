@@ -77,6 +77,7 @@ try:
                 conn.setblocking(False)
                 pending_reset.add(conn)
                 continue
+            max_request_bytes = 1024 * 1024
             conn.settimeout(10.0)
             buf = b""
             while b"\\r\\n\\r\\n" not in buf:
@@ -84,10 +85,10 @@ try:
                 if not chunk:
                     break
                 buf += chunk
-                if len(buf) > 1024 * 1024:
+                if len(buf) > max_request_bytes:
                     emit({"event": "error", "message": "peer reset fixture request exceeded 1 MiB"})
                     break
-            if b"\\r\\n\\r\\n" not in buf:
+            if len(buf) > max_request_bytes or b"\\r\\n\\r\\n" not in buf:
                 conn.close()
                 continue
             header_end = buf.index(b"\\r\\n\\r\\n")
@@ -96,17 +97,23 @@ try:
             for line in headers.split("\\r\\n"):
                 if line.lower().startswith("content-length:"):
                     content_length = int(line.split(":", 1)[1].strip())
+                    if content_length < 0:
+                        raise ValueError(f"negative content-length: {content_length}")
                     break
             needed = header_end + 4 + content_length
+            if needed > max_request_bytes:
+                emit({"event": "error", "message": "peer reset fixture request exceeded 1 MiB"})
+                conn.close()
+                continue
             while len(buf) < needed:
                 chunk = conn.recv(65536)
                 if not chunk:
                     break
                 buf += chunk
-                if len(buf) > 1024 * 1024:
+                if len(buf) > max_request_bytes:
                     emit({"event": "error", "message": "peer reset fixture request exceeded 1 MiB"})
                     break
-            if len(buf) < needed:
+            if len(buf) > max_request_bytes or len(buf) < needed:
                 conn.close()
                 continue
             emit({"event": "request"})

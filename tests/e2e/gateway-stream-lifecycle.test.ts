@@ -11575,6 +11575,109 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 15_000);
 
+  test("peer reset fixture rejects negative Content-Length without answering", async () => {
+    const server = await startPeerResetServer([
+      {
+        kind: "response",
+        raw: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      },
+    ]);
+    try {
+      const received = execFileSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import socket, sys",
+            "c = socket.create_connection(('127.0.0.1', int(sys.argv[1])))",
+            "try:",
+            "    c.sendall(b'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: -5\\r\\n\\r\\n')",
+            "    chunks = []",
+            "    while True:",
+            "        data = c.recv(4096)",
+            "        if not data: break",
+            "        chunks.append(data)",
+            "    print(len(b''.join(chunks)))",
+            "finally:",
+            "    c.close()",
+          ].join("\n"),
+          String(server.port),
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      expect(received).toBe("0");
+      await server.stop();
+      expect(server.connections()).toBe(1);
+      expect(server.requests()).toBe(0);
+      expect(server.failure()?.message).toContain("negative content-length");
+    } finally {
+      await server.stop();
+    }
+  }, 15_000);
+
+  test("peer reset fixture rejects requests over 1 MiB without answering", async () => {
+    for (const kind of ["headers", "body"] as const) {
+      const server = await startPeerResetServer([
+        {
+          kind: "response",
+          raw: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        },
+      ]);
+      try {
+        const received = execFileSync(
+          "python3",
+          [
+            "-c",
+            [
+              "import socket, sys",
+              "port, kind = int(sys.argv[1]), sys.argv[2]",
+              "limit = 1024 * 1024",
+              "if kind == 'headers':",
+              "    prefix = b'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nX-Pad: '",
+              "    suffix = b'\\r\\n\\r\\n'",
+              "    raw = prefix + (b'a' * (limit - len(prefix) - len(suffix) + 1)) + suffix",
+              "else:",
+              "    header_tpl = 'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {}\\r\\n\\r\\n'",
+              "    body_len = limit - len(header_tpl.format(limit)) + 1",
+              "    head = header_tpl.format(body_len).encode()",
+              "    while len(head) + body_len <= limit:",
+              "        body_len += 1",
+              "        head = header_tpl.format(body_len).encode()",
+              "    raw = head + (b'x' * body_len)",
+              "c = socket.create_connection(('127.0.0.1', port))",
+              "try:",
+              "    try:",
+              "        c.sendall(raw)",
+              "    except OSError:",
+              "        pass",
+              "    chunks = []",
+              "    while True:",
+              "        try:",
+              "            data = c.recv(4096)",
+              "        except OSError:",
+              "            break",
+              "        if not data: break",
+              "        chunks.append(data)",
+              "    print(len(b''.join(chunks)))",
+              "finally:",
+              "    c.close()",
+            ].join("\n"),
+            String(server.port),
+            kind,
+          ],
+          { encoding: "utf8" },
+        ).trim();
+        expect(received).toBe("0");
+        await server.stop();
+        expect(server.connections()).toBe(1);
+        expect(server.requests()).toBe(0);
+        expect(server.failure()?.message).toContain("exceeded 1 MiB");
+      } finally {
+        await server.stop();
+      }
+    }
+  }, 15_000);
+
   test("default fx ask recovers after an immediate peer reset", async () => {
     const expectedOutput = "Recovered after immediate peer reset.";
     const responseBody = await fakeGatewayFinalText(expectedOutput).text();
