@@ -1,4 +1,5 @@
 const std = @import("std");
+const file_links = @import("../../file_links/file_links.zig");
 const builtin = @import("builtin");
 const display_width = @import("../../shared/display_width.zig");
 const Allocator = std.mem.Allocator;
@@ -107,6 +108,7 @@ const LinkAround = struct {
 };
 
 const InlineOptions = struct {
+    file_targets: ?*const file_links.Targets = null,
     suppress_bold: bool = false,
     /// The attributes the line is drawn in, such as a heading level's bold
     /// and underline. A close of a code span, a link, or a footnote marker
@@ -150,7 +152,9 @@ fn renderInline(
     if (scan.rule_fired or end_closes.items.len > 0 or finalRunLeftLiteral(tokens.items, scan.end)) options.mode.noteFired();
 
     const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
-    try emitTokens(alloc, text, tokens.items, matched, out, options, .{ 0, 0, 0 }, link_id);
+    var drawing = options;
+    if (footnotes) |context| drawing.file_targets = context.file_links;
+    try emitTokens(alloc, text, tokens.items, matched, out, drawing, .{ 0, 0, 0 }, link_id);
 }
 
 const label_scratch_bytes = 4096;
@@ -1467,6 +1471,36 @@ const InlineLink = struct {
     label_mode: enum { markdown, escaped, literal } = .escaped,
 };
 
+fn needsFileTarget(link: InlineLink) bool {
+    if (link.label_mode == .markdown) return !file_links.web(link.url) and !std.ascii.startsWithIgnoreCase(link.url, "mailto:");
+    return std.ascii.startsWithIgnoreCase(link.url, "file:");
+}
+
+/// Only the stream worker and session loaders resolve files. A closing byte
+/// can finish a destination that started in a previous chunk.
+pub fn prepareFileLinks(targets: *file_links.Targets, alloc: Allocator, root: []const u8, text: []const u8, start: usize) void {
+    if (root.len == 0 or std.mem.findAny(u8, text[start..], ")>") == null) return;
+    const window = ansi.max_link_url_bytes + 2;
+    var i = start -| window;
+    if (std.mem.findScalarLast(u8, text[i..start], '\n')) |lf| i += lf + 1;
+    while (std.mem.findAny(u8, text[i..], "]<")) |offset| {
+        i += offset;
+        const candidate = text[i..][0..@min(window + 2, text.len - i)];
+        if (std.mem.startsWith(u8, candidate, "](")) {
+            if (parseLinkDestination(candidate, 2)) |dest| {
+                if (i + dest.end > start and isValidLinkUrl(dest.url)) targets.prepare(alloc, root, dest.url);
+                i += dest.end;
+                continue;
+            }
+        } else if (std.ascii.startsWithIgnoreCase(candidate, "<file:")) {
+            if (parseAngleAutolink(candidate, 0)) |link| {
+                if (i + link.end > start) targets.prepare(alloc, root, link.url);
+            }
+        }
+        i += 1;
+    }
+}
+
 /// `outer_depth` is the styles open around the link.
 fn emitInlineLink(
     alloc: Allocator,
@@ -1481,9 +1515,24 @@ fn emitInlineLink(
     link_id.* +%= 1;
     var id_buf: [32]u8 = undefined;
     const open = try std.mem.print(&id_buf, "\x1b]8;id=fx-{d};", .{id});
+    var uri_buf: file_links.AddressBuffer = undefined;
+    var destination = link.url;
+    if (needsFileTarget(link)) {
+        const params = open["\x1b]8;".len .. open.len - 1];
+        const uri = if (around.options.file_targets) |targets| targets.get(link.url, params, &uri_buf) else null;
+        destination = uri orelse {
+            if (visible_prefix != null) try out.append(alloc, '!');
+            if (link.label_mode == .literal) return out.appendSlice(alloc, link.text);
+            try out.append(alloc, '[');
+            try out.appendSlice(alloc, link.text);
+            try out.appendSlice(alloc, "](");
+            try out.appendSlice(alloc, link.url);
+            return out.append(alloc, ')');
+        };
+    }
     try out.appendSlice(alloc, open);
     try out.appendSlice(alloc, link.destination_prefix);
-    try out.appendSlice(alloc, link.url);
+    try out.appendSlice(alloc, destination);
     try out.appendSlice(alloc, "\x1b\\");
     const link_style = shared_theme.current().link_style;
     try openLinkStyle(alloc, out, link_style);

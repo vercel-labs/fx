@@ -805,3 +805,80 @@ test("fx ask --json usage and saved set usage include automatic compaction token
     session.done(passed);
   }
 }, 180_000);
+
+// The project rules fx gathers again after its own summary are in the
+// request, so a nested folder whose AGENTS.md is byte-identical to the
+// workspace root's gets the short same-as reference after a compaction too:
+// in the turn the summary ran in and in later turns of the session.
+for (const compacts of [false, true]) test(`a nested folder with the root's AGENTS.md gets a same-as reference ${compacts ? "after" : "without"} a compaction`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-rules-reuse-")), home = join(root, "home"), cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  const rules = "# Rules\nROOT_RULE_SENTINEL\n";
+  for (const folder of ["tmp/wt-1", "tmp/wt-2"]) {
+    mkdirSync(join(cwd, folder), { recursive: true, mode: 0o700 });
+    writeFileSync(join(cwd, folder, "AGENTS.md"), rules);
+    writeFileSync(join(cwd, folder, "file.txt"), `hello from ${folder}\n`);
+  }
+  writeFileSync(join(cwd, "AGENTS.md"), rules);
+  const model = "fixture/compaction";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  let phase = "seed";
+  const bodies: string[] = [];
+  const gateway = startDynamicFakeGateway((raw: string) => {
+    const request = JSON.parse(raw);
+    if (request.tools?.length === 0 && request.toolChoice?.type === "none") return fakeGatewayFinalText("Turn 1\nIn between: none");
+    bodies.push(raw);
+    if (phase === "seed") return compacts ? finalTextWithoutUsage(`SEED_DONE\n${BIG_REPLY}`) : fakeGatewayFinalText("SEED_DONE");
+    if (request.prompt.at(-1)?.role !== "tool") return fakeGatewayToolCall(`read_${phase}`, "read_file", { path: `tmp/${phase}/file.txt` });
+    return fakeGatewayFinalText(`${phase.toUpperCase()}_DONE`);
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-rules-reuse", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  async function ask(args: string[], label: string) {
+    const out = join(root, `${label}.stdout`), err = join(root, `${label}.stderr`);
+    const child = bunSpawnFx(["ask", "--json", "--full-access", ...args], { cwd, env, stdin: "ignore", stdout: Bun.file(out), stderr: Bun.file(err) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    try { expect(await child.exited).toBe(0); } finally { clearTimeout(timer); }
+    return JSON.parse(readFileSync(out, "utf8"));
+  }
+  // The newest request's instructions and the tool result of `callId`, as
+  // the model got them.
+  function latest(callId: string) {
+    const prompt = JSON.parse(bodies.at(-1)!).prompt;
+    const parts = prompt.flatMap((message: any) => Array.isArray(message.content) ? message.content : []);
+    return {
+      instructions: prompt.filter((message: any) => message.role === "system").map((message: any) => JSON.stringify(message.content)).join("\n"),
+      result: JSON.stringify(parts.find((part: any) => part.type === "tool-result" && part.toolCallId === callId)?.output ?? null),
+    };
+  }
+  let passed = false;
+  try {
+    const seed = await ask(["Start the work."], "seed");
+    // The summary runs before this turn's first request.
+    phase = "wt-1";
+    expect((await ask(["--resume", seed.session_id, "Read the first worktree file."], "wt-1")).output).toBe("WT-1_DONE");
+    const first = latest("read_wt-1");
+    // A later turn of the compacted session.
+    phase = "wt-2";
+    expect((await ask(["--resume", seed.session_id, "Read the second worktree file."], "wt-2")).output).toBe("WT-2_DONE");
+    const second = latest("read_wt-2");
+    expect(endedLogLines(home, seed.session_id).filter((line: any) => line.kind === "compacted").length).toBe(compacts ? 1 : 0);
+    for (const [folder, { instructions, result }] of [["tmp/wt-1", first], ["tmp/wt-2", second]] as const) {
+      // The reference names rules the request's instructions carry.
+      expect(instructions).toContain("ROOT_RULE_SENTINEL");
+      expect(result).toContain(`hello from ${folder}`);
+      expect(result).toContain(`scoped-rules from=\\"${folder}/AGENTS.md\\" scope=\\"${folder}\\" same-as=\\"AGENTS.md\\"`);
+      expect(result).not.toContain("ROOT_RULE_SENTINEL");
+    }
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else { writeFileSync(join(root, "requests.json"), JSON.stringify(bodies.map((raw) => JSON.parse(raw)), null, 1)); console.error(`rules reuse evidence retained: ${root}`); }
+  }
+}, 120_000);
