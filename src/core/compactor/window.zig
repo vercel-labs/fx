@@ -277,9 +277,16 @@ const Recent = struct { cut: types.ContextHistoryCut, tokens: usize = 0 };
 /// Where the kept part starts: the newest complete execution steps within
 /// `target` tokens and `max_turns` turns. A newest step larger than `target`
 /// is not kept. Payloads are measured, never shortened.
+///
+/// With a nonzero `open_target`, the last of `history` is a turn in progress
+/// and its newest step holds results the model has not answered yet. That
+/// step stays within `open_target`, the room after compaction, even past
+/// `target`; summarized, its results would reach the model only as notes.
+/// The steps before it still need `target`.
 fn selectRecentContext(
     history: []const HistoryTurn,
     target: usize,
+    open_target: usize,
     input_capacity: ?usize,
     provider: ?model_provider.ProviderSelection,
     max_turns: usize,
@@ -351,7 +358,8 @@ fn selectRecentContext(
                 note_index -= 1;
                 cost +|= textTokens(execution.context_notes[note_index].text);
             }
-            if (!selected_any and cost > target) break :history_scan;
+            const unanswered = open_target > 0 and index + 1 == history.len and step_index + 1 == execution.tool_steps.len;
+            if (!selected_any and cost > (if (unanswered) @max(target, open_target) else target)) break :history_scan;
             if (input_capacity) |capacity| {
                 if (!selected_any and cost >= capacity) break :history_scan;
             }
@@ -398,7 +406,8 @@ pub const Window = struct {
     /// the rest of the turn in progress, which lives outside the history.
     kept: []HistoryTurn,
     cut: types.ContextHistoryCut,
-    /// Token budget of the part kept unchanged.
+    /// Token budget of the part kept unchanged. The newest step of a turn in
+    /// progress may use more, up to the room after compaction.
     kept_tokens: usize,
     /// Estimated tokens of the part kept unchanged.
     kept_used: usize = 0,
@@ -421,9 +430,10 @@ pub fn choose(
     route: model_provider.ProviderSelection,
     trace_ctx: debug_trace.TraceContext,
 ) !?Window {
-    var kept = percentOf(size.conversationTokens(), kept_percent);
+    const room = size.conversationTokens();
+    var kept = percentOf(room, kept_percent);
     while (true) {
-        const window = try split(arena, history, active, kept, size.usable_tokens, route);
+        const window = try split(arena, history, active, kept, room, size.usable_tokens, route);
         if (window.older.len > 0) return window;
         if (!size.required()) return null;
         if (kept == 0) {
@@ -444,18 +454,21 @@ pub fn chooseEverything(
     size: Size,
     route: model_provider.ProviderSelection,
 ) !?Window {
-    const window = try split(arena, history, active, 0, size.usable_tokens, route);
+    const window = try split(arena, history, active, 0, 0, size.usable_tokens, route);
     return if (window.older.len > 0) window else null;
 }
 
 /// Splits the context: the newest turns stay unchanged, at most
 /// `max_kept_turns` of them within `kept_tokens`; everything older is
-/// compacted. `kept_tokens == 0` keeps nothing.
+/// compacted. The newest step of the turn in progress, `active`, may use
+/// `room`, the room after compaction, instead (`selectRecentContext`).
+/// `kept_tokens == 0` keeps nothing.
 fn split(
     arena: Allocator,
     history: []const HistoryTurn,
     active: ?types.AssistantHistoryTurn,
     kept_tokens: usize,
+    room: usize,
     input_capacity: ?usize,
     route: model_provider.ProviderSelection,
 ) !Window {
@@ -465,7 +478,7 @@ fn split(
     const recent: Recent = if (kept_tokens == 0)
         .{ .cut = .{ .turns = history_range.rawHistoryTurnCount(combined.items) } }
     else
-        selectRecentContext(combined.items, kept_tokens, input_capacity, route, max_kept_turns);
+        selectRecentContext(combined.items, kept_tokens, if (active != null) room else 0, input_capacity, route, max_kept_turns);
     var cut = recent.cut;
     if (active) |turn| {
         // The unfinished turn lives outside `history`; compacting all of it
@@ -588,10 +601,10 @@ test "retained context budgets provider replay on completed exchanges" {
     // Counted for the model that wrote it, the replay makes the newest step
     // larger than the kept budget, so all of it is compacted.
     const same_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/model" };
-    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 5_990, 119_808, same_model, max_kept_turns).cut);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 5_990, 0, 119_808, same_model, max_kept_turns).cut);
     // Another model never receives it, so the steps are small and two stay.
     const other_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/other" };
-    const kept = selectRecentContext(&history, 5_990, 119_808, other_model, max_kept_turns);
+    const kept = selectRecentContext(&history, 5_990, 0, 119_808, other_model, max_kept_turns);
     try testing.expectEqual(@as(usize, 1), kept.cut.tool_steps);
     try testing.expect(kept.tokens > 0 and kept.tokens <= 5_990);
 }
@@ -604,7 +617,7 @@ test "retained context budgets replay on standalone assistant replies" {
     };
     const history = [_]HistoryTurn{ .{ .assistant = turn }, .{ .assistant = turn }, .{ .assistant = turn } };
     const same_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/model" };
-    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 5_990, 119_808, same_model, max_kept_turns).cut.turns);
+    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 5_990, 0, 119_808, same_model, max_kept_turns).cut.turns);
 }
 
 test "retained context keeps or compacts a parallel tool exchange whole without shortening results" {
@@ -627,11 +640,11 @@ test "retained context keeps or compacts a parallel tool exchange whole without 
     };
     // Room for both results keeps the current turn; the oldest turn is
     // always compacted.
-    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 100_000, null, selection, max_kept_turns).cut);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 100_000, 0, null, selection, max_kept_turns).cut);
     // Too little room for both compacts the exchange whole, never one result
     // of it, and so does a model that could not take it.
-    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 5000, null, selection, max_kept_turns));
-    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 100_000, 10_000, selection, max_kept_turns));
+    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 5000, 0, null, selection, max_kept_turns));
+    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 100_000, 0, 10_000, selection, max_kept_turns));
     try testing.expectEqualStrings(body, results[0].output);
     try testing.expectEqualStrings(body, results[1].output);
 }
@@ -640,8 +653,8 @@ test "retained context keeps at most the requested number of turns" {
     var history: [6]HistoryTurn = undefined;
     for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
     // The oldest turn is always compacted.
-    try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, 100_000, null, selection, 6).cut.turns);
-    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 100_000, null, selection, 4).cut.turns);
+    try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, 100_000, 0, null, selection, 6).cut.turns);
+    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 100_000, 0, null, selection, 4).cut.turns);
 }
 
 test "automatic compaction starts at the configured share of usable input" {
@@ -734,11 +747,11 @@ test "the window keeps the newest turns and compacts the rest" {
     var history: [7]HistoryTurn = undefined;
     history[0] = .{ .compacted_summary = .{ .summary = @constCast("earlier checkpoint"), .removed_turn_count = 3, .compaction_count = 1 } };
     for (history[1..]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
-    const window = try split(arena, &history, null, 100_000, null, selection);
+    const window = try split(arena, &history, null, 100_000, 0, null, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 2 }, window.cut);
     try testing.expectEqualStrings("earlier checkpoint", window.earlier.?);
     try testing.expectEqual(@as(usize, 4), window.retained_history.len);
-    const everything = try split(arena, &history, null, 0, null, selection);
+    const everything = try split(arena, &history, null, 0, 0, null, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 6 }, everything.cut);
     try testing.expectEqual(@as(usize, 0), everything.retained_history.len);
 }
@@ -761,11 +774,11 @@ test "the window ends an unfinished turn at its completed exchange" {
         .assistant = @constCast(""),
         .execution = .{ .tool_steps = @constCast(&steps) },
     };
-    const active = try split(arena_state.allocator(), &.{}, turn, 800, 4_000, selection);
+    const active = try split(arena_state.allocator(), &.{}, turn, 800, 100_000, 4_000, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 1 }, active.cut);
     try testing.expectEqual(@as(usize, 1), active.older.len);
     try testing.expectEqual(@as(usize, 0), active.retained_history.len);
-    const saved = try split(arena_state.allocator(), &.{.{ .assistant = turn }}, null, 800, 4_000, selection);
+    const saved = try split(arena_state.allocator(), &.{.{ .assistant = turn }}, null, 800, 0, 4_000, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, saved.cut);
     try testing.expectEqual(@as(usize, 0), saved.retained_history.len);
 }
@@ -790,7 +803,7 @@ test "what stays after the cut includes the rest of an unfinished turn" {
         .assistant = @constCast(""),
         .execution = .{ .tool_steps = @constCast(&steps) },
     };
-    const window = try split(arena_state.allocator(), &.{}, turn, 800, 4_000, selection);
+    const window = try split(arena_state.allocator(), &.{}, turn, 800, 800, 4_000, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 1 }, window.cut);
     // The unfinished turn is not in the history, so nothing of it is retained
     // there, but its newest call stays in the conversation.
@@ -799,6 +812,94 @@ test "what stays after the cut includes the rest of an unfinished turn" {
     const kept_steps = window.kept[0].assistant.execution.tool_steps;
     try testing.expectEqual(@as(usize, 1), kept_steps.len);
     try testing.expectEqualStrings("small-read", kept_steps[0].tool_calls[0].id);
+}
+
+/// A turn in progress of 13 steps that alternate a file read and a short
+/// shell command, the newest a read of `newest` bytes whose results the model
+/// has not answered yet. Arena-owned.
+fn openTurnOfReads(arena: Allocator, newest: usize) !types.AssistantHistoryTurn {
+    const read = text_utils.repeat("record 0: regular line of the data file\n", 375);
+    const steps = try arena.alloc(types.ToolExecutionStep, 13);
+    for (steps, 0..) |*step, index| {
+        const id = try arena.print("call-{d}", .{index});
+        const name: []const u8 = if (index % 2 == 0) "read_file" else "shell";
+        const body: []u8 = if (index + 1 == steps.len) newest_body: {
+            const bytes = try arena.alloc(u8, newest);
+            for (bytes, 0..) |*byte, at| byte.* = if (at % 6 == 5) ' ' else 'w';
+            break :newest_body bytes;
+        } else try arena.dupe(u8, if (index % 2 == 0) read else "data/f-01.txt 1B808");
+        const calls = try arena.alloc(types.ToolCall, 1);
+        calls[0] = .{ .id = id, .name = name, .arguments_json = "{}" };
+        const results = try arena.alloc(types.PersistedToolResult, 1);
+        results[0] = .{ .tool_call_id = id, .tool_name = @constCast(name), .status = .success, .output = body, .output_bytes = body.len, .stored_output_bytes = body.len };
+        step.* = .{ .tool_calls = calls, .tool_results = results };
+    }
+    return .{
+        .user = .{ .text = @constCast("Process the files in order, one per step.") },
+        .assistant = @constCast(""),
+        .execution = .{ .tool_steps = steps },
+    };
+}
+
+/// The sizes of a long turn on a model with 84,000 tokens of usable input at
+/// its second compaction: compacting at 67,200, a fixed part of 5,839, the
+/// provider counting a quarter more than fx. The kept share is about 3,500
+/// tokens; the conversation may use about 8,800 after compaction.
+const long_turn_size: Size = .{
+    .compact_at_tokens = 67_200,
+    .usable_tokens = 84_000,
+    .fixed_tokens = 5_839,
+    .request_tokens = 71_197,
+    .correction = .{ .estimated = 53_494, .measured = 66_650 },
+};
+
+test "the newest step of a turn in progress stays when it fits the room after compaction, though not the kept share" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const active = try openTurnOfReads(arena, 15_000);
+    const newest = executionStepTokens(active.execution.tool_steps[12], selection);
+    try testing.expect(newest > percentOf(long_turn_size.conversationTokens(), kept_percent));
+    try testing.expect(newest < long_turn_size.conversationTokens());
+    const window = (try choose(arena, &.{}, active, long_turn_size, selection, .{})).?;
+    // The steps before it are compacted, since the kept share is used up;
+    // the newest step stays word for word.
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 12 }, window.cut);
+    try testing.expect(window.splitsLastTurn());
+    const kept_steps = window.kept[0].assistant.execution.tool_steps;
+    try testing.expectEqual(@as(usize, 1), kept_steps.len);
+    try testing.expectEqualStrings("call-12", kept_steps[0].tool_calls[0].id);
+    try testing.expectEqual(@as(usize, 15_000), kept_steps[0].tool_results[0].output.len);
+    try testing.expect(window.kept_used >= newest and window.kept_used > window.kept_tokens);
+    // A provider's block still covers every finished step of the turn.
+    const provider = try atTurnStart(arena, &.{}, active, window);
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 13 }, provider.cut);
+    // So does a compaction that keeps nothing.
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 13 }, (try chooseEverything(arena, &.{}, active, long_turn_size, selection)).?.cut);
+}
+
+test "the newest step of a turn in progress past the room after compaction is compacted, as before" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const active = try openTurnOfReads(arena, 40_000);
+    try testing.expect(executionStepTokens(active.execution.tool_steps[12], selection) > long_turn_size.conversationTokens());
+    const window = (try choose(arena, &.{}, active, long_turn_size, selection, .{})).?;
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 13 }, window.cut);
+    try testing.expectEqual(@as(usize, 0), window.kept_used);
+    // Never shortened: the step is compacted whole.
+    try testing.expectEqual(@as(usize, 40_000), active.execution.tool_steps[12].tool_results[0].output.len);
+}
+
+test "only the newest step of a turn in progress gets the room after compaction, not a finished turn's" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const finished = try openTurnOfReads(arena, 15_000);
+    const history = [_]HistoryTurn{ .{ .assistant = .{ .user = .{ .text = @constCast("old request") }, .assistant = @constCast("old answer") } }, .{ .assistant = finished } };
+    const window = (try choose(arena, &history, null, long_turn_size, selection, .{})).?;
+    // Its answered newest step is over the kept share, so it is compacted.
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 2 }, window.cut);
 }
 
 test "nothing is compacted unless it is due or required" {

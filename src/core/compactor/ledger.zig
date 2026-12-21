@@ -46,6 +46,10 @@ pub const Asked = struct {
     turns: []const Heading = &.{},
     /// A turn still in progress follows them; its number is not used.
     open: ?Heading = null,
+    /// Tool calls of the turn in progress stay in the conversation after the
+    /// ones `open` lists. Without them, the model has not answered the
+    /// results of the last calls listed yet.
+    open_calls_stay: bool = false,
     /// The highest number of each kind of entry so far, in `entry_kinds`
     /// order; new entries are numbered above them.
     highest: [entry_kinds.len]usize = @splat(0),
@@ -83,10 +87,12 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
         try text.appendSlice(alloc, "\nUnder each heading:\n" ++ in_between_label ++
             " one to three sentences on what the assistant did before its final reply: what it looked at, what it found, what it changed or decided. Leave out what the final reply already says. Write \"none\" when there was nothing.\n" ++
             "Then one line for every tool call of the turn, starting with its ID like `T<number>:`, at most 15 words: why it was used and what it showed that matters. Calls with one purpose may share a line that starts `T<first>\u{2013}T<last>:`.\n");
-        if (asked.open != null) try text.appendSlice(alloc, if (asked.after_conversation)
+        if (asked.open != null) try text.appendSlice(alloc, if (!asked.after_conversation)
+            "For the turn in progress, give its notes so far.\n"
+        else if (asked.open_calls_stay)
             "For the turn in progress, give its notes so far, through the last tool call listed under its heading; the calls after it stay in the conversation.\n"
         else
-            "For the turn in progress, give its notes so far.\n");
+            "For the turn in progress, give its notes so far, through the last tool call listed under its heading. None of its calls stay in the conversation, and the assistant has not yet read the results of the last ones listed: note what they returned.\n");
         try text.append(alloc, '\n');
     } else {
         try text.appendSlice(alloc, "\n\n");

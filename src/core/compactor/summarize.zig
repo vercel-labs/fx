@@ -477,6 +477,14 @@ fn userMessages(alloc: Allocator, request: Request) Allocator.Error![]const []co
     return users.toOwnedSlice(alloc);
 }
 
+/// The rest of a turn in progress, first of `kept`, holds a tool call, so
+/// the model answered the last calls a compaction lists of that turn.
+fn openCallsStay(kept: []const Turn) bool {
+    if (kept.len == 0) return false;
+    for (kept[0].items) |item| if (item == .tool_call) return true;
+    return false;
+}
+
 /// Every text of the turns that stay after the compacted ones, for the checks
 /// to look for values in. Borrows the texts; `alloc` owns the list.
 fn keptTexts(alloc: Allocator, kept: []const Turn) Allocator.Error![]const []const u8 {
@@ -627,6 +635,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
         .saved = store != null and earlier.saved,
         .candidates = try ledger.candidates(scratch, try userMessagesByTurn(scratch, turns), earlier.entries),
         .fold = fold,
+        .open_calls_stay = open_index != null and openCallsStay(request.kept),
     };
     const highest = checkpoint.highestIds(earlier);
 
@@ -1226,6 +1235,8 @@ const Plan = struct {
     candidates: []const ledger.Candidate = &.{},
     /// The previous compaction, folded away by this request.
     fold: ?Fold = null,
+    /// Tool calls of the turn in progress stay in the conversation after it.
+    open_calls_stay: bool = false,
 
     fn hasOpenTurn(self: Plan) bool {
         return self.complete_end < self.turns.len;
@@ -1845,6 +1856,7 @@ fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), plan: Plan, after_co
     try ledger.writeRequest(alloc, text, .{
         .turns = try plan.headings(alloc, .{ .every_turn = after_conversation, .findable = after_conversation }),
         .open = try plan.openHeading(alloc, after_conversation),
+        .open_calls_stay = plan.open_calls_stay,
         .highest = checkpoint.highestIds(plan.earlier),
         .saved = plan.saved,
         .after_conversation = after_conversation,
@@ -2205,6 +2217,39 @@ test "a follow-up after the conversation lists only the skipped turns, findable"
     try testing.expect(std.mem.find(u8, follow_up, "each heading followed by its notes:\n\nTurn 1 (T1)\n\n") != null);
     try testing.expectEqualStrings("Ran make.", result.compacted.turns[0].work);
     try testing.expectEqualStrings("first build", result.compacted.turns[0].tools[0].why);
+}
+
+test "the notes request says whether calls of the turn in progress stay, and when none do, that the last results are not read yet" {
+    const open = [_]Turn{.{ .user = "process the files", .items = &.{
+        .{ .tool_call = .{ .id = "read-1", .name = "read_file", .arguments = "{\"path\":\"data/f-01.txt\"}" } },
+        .{ .tool_result = .{ .call_id = "read-1", .name = "read_file", .output = "checksum=1B808" } },
+    } }};
+    const stays = "through the last tool call listed under its heading; the calls after it stay in the conversation.\n";
+    const none_stay = "through the last tool call listed under its heading. None of its calls stay in the conversation, and the assistant has not yet read the results of the last ones listed: note what they returned.\n";
+    const reply = "Turn in progress\nIn between: Read the first file.\nT1: f-01 has checksum 1B808";
+
+    // The newest step stays after the compacted ones.
+    const rest = [_]Turn{.{ .user = "process the files", .items = &.{
+        .{ .tool_call = .{ .id = "read-2", .name = "read_file", .arguments = "{\"path\":\"data/f-02.txt\"}" } },
+        .{ .tool_result = .{ .call_id = "read-2", .name = "read_file", .output = "checksum=1D6F7" } },
+    } }};
+    var kept_model = FakeModel{ .reply = reply };
+    defer kept_model.deinit();
+    var kept = try compact(testing.allocator, .{ .model = "m", .turns = &open, .last_turn_open = true, .kept = &rest, .conversation_room = 100_000 }, kept_model.model(), null);
+    defer kept.deinit();
+    try testing.expectEqual(@as(usize, 1), kept_model.after_conversation_calls);
+    try testing.expect(std.mem.find(u8, kept_model.seen_user.items, stays) != null);
+    try testing.expect(std.mem.find(u8, kept_model.seen_user.items, none_stay) == null);
+
+    // Only the turn's first message stays: its last results are unanswered.
+    const first_only = [_]Turn{.{ .user = "process the files" }};
+    var bare_model = FakeModel{ .reply = reply };
+    defer bare_model.deinit();
+    var bare = try compact(testing.allocator, .{ .model = "m", .turns = &open, .last_turn_open = true, .kept = &first_only, .conversation_room = 100_000 }, bare_model.model(), null);
+    defer bare.deinit();
+    try testing.expectEqual(@as(usize, 1), bare_model.after_conversation_calls);
+    try testing.expect(std.mem.find(u8, bare_model.seen_user.items, none_stay) != null);
+    try testing.expect(std.mem.find(u8, bare_model.seen_user.items, stays) == null);
 }
 
 /// Thirty turns, each with one tool call whose output starts `OUT_<n>_`.
