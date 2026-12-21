@@ -104,8 +104,10 @@ const PendingRequest = struct {
     }
 };
 
-/// The exact call, with its three strings owned by `alloc` and the fields
-/// that borrow from the turn cleared: only the call itself outlives it.
+/// The exact call, with its strings owned by `alloc` and the fields that
+/// borrow from the turn cleared: only the call itself outlives it. A toolbox
+/// open or search keeps what it stands for (`ToolCall.toolbox_lookup`), so the
+/// parent's answer decides it by the rules for the tool it replaced.
 fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
     const id = try alloc.dupe(u8, call.id);
     errdefer alloc.free(id);
@@ -113,6 +115,7 @@ fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCa
     errdefer alloc.free(name);
     const arguments_json = try alloc.dupe(u8, call.arguments_json);
     errdefer alloc.free(arguments_json);
+    const toolbox_lookup = if (call.toolbox_lookup) |lookup| try dupeLookup(alloc, lookup) else null;
     return .{
         .id = id,
         .name = name,
@@ -121,13 +124,24 @@ fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCa
         .argument_diagnostic = call.argument_diagnostic,
         .final_identity = call.final_identity,
         .provenance = call.provenance,
+        .toolbox_lookup = toolbox_lookup,
     };
+}
+
+fn dupeLookup(alloc: Allocator, lookup: types.ToolboxLookup) Allocator.Error!types.ToolboxLookup {
+    const permission = try alloc.dupe(u8, lookup.permission);
+    errdefer alloc.free(permission);
+    return .{ .permission = permission, .target = try alloc.dupe(u8, lookup.target) };
 }
 
 fn freeCall(alloc: Allocator, call: *types.ToolCall) void {
     alloc.free(call.id);
     alloc.free(call.name);
     alloc.free(call.arguments_json);
+    if (call.toolbox_lookup) |lookup| {
+        alloc.free(lookup.permission);
+        alloc.free(lookup.target);
+    }
     call.* = undefined;
 }
 
@@ -791,6 +805,58 @@ test "firstPendingForChild finds only that child's waiting request" {
     try std.testing.expectEqualStrings("shell", pending.call.name);
     try std.testing.expectEqualStrings("{\"command\":\"ls b\"}", pending.call.arguments_json);
     try std.testing.expect((try registry.firstPendingForChild(alloc, "child-c")) == null);
+}
+
+test "a subagent's pending toolbox open keeps the tool it stands for" {
+    const alloc = std.testing.allocator;
+    var registry = Registry{ .alloc = alloc };
+    defer registry.deinit();
+    const Worker = struct {
+        fn submit(
+            _: *anyopaque,
+            _: u64,
+            _: permission_request.OwnedPermissionResponse,
+            _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            return .accepted;
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+    };
+    var context: u8 = 0;
+    const route = WorkerRoute{
+        .context = &context,
+        .submit_fn = Worker.submit,
+        .cancel_fn = Worker.cancel,
+        .pin_fn = Worker.pin,
+        .release_fn = Worker.release,
+    };
+    // The call's own strings and lookup live only for the registration, as a
+    // turn's do.
+    var lookup_permission = "skill".*;
+    var lookup_target = "workflow".*;
+    try registry.registerTool("request", "child", "root", "work", .{ .id = 1, .label = "open workflow" }, .{
+        .id = "call",
+        .name = "toolbox",
+        .arguments_json = "{\"open\":\"workflow\"}",
+        .toolbox_lookup = .{ .permission = &lookup_permission, .target = &lookup_target },
+    }, &.{}, route, 1);
+    @memset(&lookup_permission, 'x');
+    @memset(&lookup_target, 'x');
+
+    var pending = (try registry.firstPendingForChild(alloc, "child")) orelse return error.TestUnexpectedResult;
+    defer pending.deinit(alloc);
+    // The parent's answer decides the open by the rules for the tool it
+    // replaced, so the copy keeps what the open stands for.
+    const lookup = pending.call.toolbox_lookup orelse return error.TestExpectedToolboxLookup;
+    try std.testing.expectEqualStrings("skill", lookup.permission);
+    try std.testing.expectEqualStrings("workflow", lookup.target);
 }
 
 test "a request counts as noted only after its note, and the fallback refuses only noted ones" {

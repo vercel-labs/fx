@@ -36,6 +36,14 @@ pub fn reservedBaseRows(input_visible: bool, composer_top_chrome_rows: u16) u16 
     return if (input_visible) 2 +| composer_top_chrome_rows else 3;
 }
 
+/// Rows the picker block adds to the footer: a modal panel sits between the
+/// top and bottom dividers, while an inline picker below a visible input adds
+/// its own divider row only when it has rows to draw.
+pub fn pickerBlockRows(input_visible: bool, picker_rows: u16) u16 {
+    if (!input_visible) return picker_rows;
+    return if (picker_rows > 0) picker_rows +| 1 else 0;
+}
+
 /// Ctrl+O's footer is its keys alone, on the bottom row, under one blank
 /// row that sets them apart from the page.
 pub const transcript_viewer_rows: u16 = 1;
@@ -88,7 +96,7 @@ pub fn resolve(input: Input) FooterRows {
     }
     const input_base = top_divider + composer_top_chrome_rows + input.input_extra;
     const picker_divider = input_base + 1;
-    const bottom_divider = if (input.picker_rows > 0) picker_divider + 1 + input.picker_rows else picker_divider;
+    const bottom_divider = picker_divider + pickerBlockRows(true, input.picker_rows);
     const hint = bottom_divider + 1;
     return .{
         .top = outer_top,
@@ -313,4 +321,12 @@ test "footer rows reserve explicit multi-row banner" {
     try std.testing.expectEqual(@as(u16, 15), rows.input_base);
     try std.testing.expectEqual(@as(u16, 16), rows.bottom_divider);
     try std.testing.expectEqual(@as(u16, 17), rows.hint);
+}
+
+test "picker block rows add an inline divider only when picker rows are non-zero" {
+    try std.testing.expectEqual(@as(u16, 0), pickerBlockRows(true, 0));
+    try std.testing.expectEqual(@as(u16, 2), pickerBlockRows(true, 1));
+    try std.testing.expectEqual(@as(u16, 4), pickerBlockRows(true, 3));
+    try std.testing.expectEqual(@as(u16, 0), pickerBlockRows(false, 0));
+    try std.testing.expectEqual(@as(u16, 3), pickerBlockRows(false, 3));
 }
