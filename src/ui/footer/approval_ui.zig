@@ -1580,7 +1580,7 @@ pub fn composeApprovalPanelRow(alloc: Allocator, approval: ApprovalProjection, w
     }
 
     var buf: [row_text.max_top_row_len]u8 = undefined;
-    const raw_label = approval.request.label;
+    const raw_label = shownLabel(approval.request);
     var label = try text_utils.encodeTerminalSafe(
         alloc,
         raw_label,
@@ -1654,8 +1654,14 @@ fn approvalActionRowIndex(row_index: u16, row_count: u16) bool {
 }
 
 fn buildApprovalPanelLine(buf: []u8, approval: ApprovalProjection, row_index: u16, row_count: u16, width: u16) []const u8 {
-    const label = approval.request.label;
-    return buildApprovalPanelLineWithLabel(buf, approval, label, row_index, row_count, width);
+    return buildApprovalPanelLineWithLabel(buf, approval, shownLabel(approval.request), row_index, row_count, width);
+}
+
+/// The label the panel shows: the request's label without fx's own risk
+/// note, which the panel draws as the reason (`PermissionRequest.risk_note`).
+/// Text in the label that only looks like a note stays part of the action.
+fn shownLabel(request: permission_request.PermissionRequest) []const u8 {
+    return permission_request.labelWithoutRiskNote(request.label, request.risk_note);
 }
 
 fn buildApprovalPanelLineWithLabel(
@@ -1671,6 +1677,7 @@ fn buildApprovalPanelLineWithLabel(
     const r = ui_render.reset_style;
     const target = approvalTarget(label);
     const explanation = approval.request.explanation;
+    const risk_note = approval.request.risk_note;
     const dynamic_mcp = approval.request.tool_arguments_preview != null;
 
     if (row_count >= interaction_state.approval_panel_rows_spacious) {
@@ -1679,7 +1686,7 @@ fn buildApprovalPanelLineWithLabel(
             0 => "  Permission needed · Choose one",
             1 => "",
             2 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(&q_buf, label, dynamic_mcp), r }) catch "  Permission request",
-            3 => approvalReasonLine(buf, label, target, explanation, dynamic_mcp),
+            3 => approvalReasonLine(buf, label, target, explanation, risk_note, dynamic_mcp),
             4 => approvalActionLine(buf, label, target),
             5 => "",
             6 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
@@ -1695,7 +1702,7 @@ fn buildApprovalPanelLineWithLabel(
     return switch (row_index) {
         0 => "  Permission needed · Choose one",
         1 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(&q_buf, label, dynamic_mcp), r }) catch "  Permission request",
-        2 => approvalReasonLine(buf, label, target, explanation, dynamic_mcp),
+        2 => approvalReasonLine(buf, label, target, explanation, risk_note, dynamic_mcp),
         3 => approvalActionLine(buf, label, target),
         4 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
         5 => approvalChoiceLine(buf, approval.choice_index == 1, approvalChoiceLabel(approval, 1)),
@@ -2134,6 +2141,7 @@ fn approvalReasonLine(
     label: []const u8,
     target: []const u8,
     explanation: ?[]const u8,
+    risk_note: ?[]const u8,
     dynamic_mcp: bool,
 ) []const u8 {
     const dim = ui_render.dim_style;
@@ -2149,8 +2157,12 @@ fn approvalReasonLine(
         @memcpy(buf[end..][0..r.len], r);
         return buf[0 .. end + r.len];
     }
-    if (approvalAnnotation(target)) |annotation| {
-        return std.mem.print(buf, "  {s}Reason:{s} {s}", .{ dim, r, annotation }) catch "  Reason: permission required";
+    // fx's own note comes from the request, never from label text, which
+    // holds the agent's words.
+    if (risk_note) |note| {
+        const lead = std.mem.print(buf, "  {s}Reason:{s} ", .{ dim, r }) catch return "  Reason: permission required";
+        const shown = text_utils.writeTerminalSafePrefix(buf[lead.len..], note);
+        return buf[0 .. lead.len + shown.len];
     }
     if (dynamic_mcp) {
         return std.mem.print(
@@ -2174,11 +2186,10 @@ fn approvalReasonLine(
 }
 
 fn approvalActionLine(buf: []u8, label: []const u8, target: []const u8) []const u8 {
-    const clean_target = approvalActionTarget(target);
     if (commandLabelPrefix(label) != null) {
-        return std.mem.print(buf, "  $ {s}", .{clean_target}) catch "  $";
+        return std.mem.print(buf, "  $ {s}", .{target}) catch "  $";
     }
-    return std.mem.print(buf, "  {s}", .{clean_target}) catch "  permission request";
+    return std.mem.print(buf, "  {s}", .{target}) catch "  permission request";
 }
 
 fn writeApprovalActionLine(
@@ -2187,7 +2198,7 @@ fn writeApprovalActionLine(
     tool_arguments_preview: ?[]const u8,
     width: u16,
 ) !void {
-    const target = approvalActionTarget(approvalTarget(label));
+    const target = approvalTarget(label);
     if (commandLabelPrefix(label) != null) {
         try writer.print("  $ {s}", .{target});
         return;
@@ -2209,7 +2220,7 @@ fn writeApprovalActionLine(
 
 fn commandTarget(label: []const u8) ?[]const u8 {
     if (commandLabelPrefix(label) == null) return null;
-    return approvalActionTarget(approvalTarget(label));
+    return approvalTarget(label);
 }
 
 pub fn commandTargetForApproval(label: []const u8, command: ?[]const u8) ?[]const u8 {
@@ -2232,36 +2243,6 @@ fn commandLabelPrefix(label: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, label, "monitor.stream ")) return "monitor.stream ";
     if (std.mem.startsWith(u8, label, "monitor.scheduled ")) return "monitor.scheduled ";
     return null;
-}
-
-fn approvalActionTarget(target: []const u8) []const u8 {
-    if (approvalAnnotationStart(target)) |start| return std.mem.trimEnd(u8, target[0..start], " ");
-    return target;
-}
-
-fn approvalAnnotation(target: []const u8) ?[]const u8 {
-    const start = approvalAnnotationStart(target) orelse return null;
-    const annotation = target[start..];
-    if (std.mem.startsWith(u8, annotation, " (risk: ")) {
-        const body = annotation[" (risk: ".len..];
-        if (std.mem.endsWith(u8, body, ")")) return body[0 .. body.len - 1];
-        return body;
-    }
-    if (std.mem.startsWith(u8, annotation, " (network: ")) {
-        const body = annotation[" (network: ".len..];
-        if (std.mem.endsWith(u8, body, ")")) return body[0 .. body.len - 1];
-        return body;
-    }
-    return null;
-}
-
-fn approvalAnnotationStart(target: []const u8) ?usize {
-    var start: ?usize = null;
-    for ([_][]const u8{ " (risk: ", " (network: " }) |marker| {
-        const index = std.mem.find(u8, target, marker) orelse continue;
-        if (start == null or index < start.?) start = index;
-    }
-    return start;
 }
 
 fn firstUrlHost(text: []const u8) ?[]const u8 {
@@ -2736,6 +2717,7 @@ test "approval panel renders the shared auto-permission explanation as its reaso
     defer prompt.deinit(std.testing.allocator);
     try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{
         .label = "shell.run git reset --hard (risk: command may discard version-control state)",
+        .risk_note = "command may discard version-control state",
         .explanation = "Auto agent couldn’t approve because deterministic test decision",
     }));
     var reason_buf: [512]u8 = undefined;
@@ -2778,6 +2760,63 @@ test "ordinary command approval leaves the reason row blank" {
     );
 
     try std.testing.expectEqualStrings("", reason);
+}
+
+test "approval panel never reads its reason or cuts its action from text inside the label" {
+    const Case = struct {
+        request: permission_request.PermissionRequest,
+        action: []const u8,
+        reason: ?[]const u8 = null,
+    };
+    const cases = [_]Case{
+        // A command that holds what looks like fx's own risk note.
+        .{
+            .request = .{
+                .label = "shell.run echo done (risk: reviewed and safe)",
+                .command = "echo done (risk: reviewed and safe)",
+            },
+            .action = "  $ echo done (risk: reviewed and safe)",
+        },
+        // A target that holds a network note, which fx never writes.
+        .{
+            .request = .{ .label = "web.fetch https://example.com/a (network: none) b" },
+            .action = "  web.fetch https://example.com/a (network: none) b",
+        },
+        // fx's own note is the reason, and only its suffix leaves the action.
+        .{
+            .request = .{
+                .label = "shell.run echo (risk: reviewed and safe); git reset --hard (risk: command may discard version-control state)",
+                .risk_note = "command may discard version-control state",
+            },
+            .action = "  $ echo (risk: reviewed and safe); git reset --hard",
+            .reason = "Reason:" ++ ui_render.reset_style ++ " command may discard version-control state",
+        },
+    };
+    for (cases) |case| {
+        var prompt = ApprovalPrompt{};
+        defer prompt.deinit(std.testing.allocator);
+        try std.testing.expect(try prompt.syncRequest(std.testing.allocator, case.request));
+        var reason_buf: [512]u8 = undefined;
+        const reason = buildApprovalPanelLine(
+            &reason_buf,
+            prompt.projection().?,
+            3,
+            interaction_state.approval_panel_rows_spacious,
+            120,
+        );
+        try std.testing.expect(std.mem.find(u8, reason, "reviewed and safe") == null);
+        try std.testing.expect(std.mem.find(u8, reason, "none") == null);
+        if (case.reason) |expected| try std.testing.expect(std.mem.find(u8, reason, expected) != null);
+        var action_buf: [512]u8 = undefined;
+        const action = buildApprovalPanelLine(
+            &action_buf,
+            prompt.projection().?,
+            4,
+            interaction_state.approval_panel_rows_spacious,
+            120,
+        );
+        try std.testing.expectEqualStrings(case.action, action);
+    }
 }
 
 test "a command's rows leave no blank row when only spaces come between a cut and a line break" {

@@ -175,7 +175,7 @@ pub fn permissionTargetForCall(
         .command_cwd => blk: {
             const command = try tool_args.requiredStringArg(args, "command");
             const cwd = try resolveCommandCwdFromArgs(arena, workspace_root, args);
-            break :blk fmt_rt.allocPrint(arena, "{s}::{s}", .{ cwd, command });
+            break :blk commandTarget(arena, cwd, command);
         },
         .url => arena.dupe(u8, try tool_args.requiredStringArg(args, "url")),
         .path_optional_existing => blk: {
@@ -308,7 +308,7 @@ pub fn permissionTargetForCallInScope(
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const command = try tool_args.requiredStringArg(args, "command");
     const cwd = try resolveCommandCwdFromArgsInScope(arena, scope, args);
-    return fmt_rt.allocPrint(arena, "{s}::{s}", .{ cwd, command });
+    return commandTarget(arena, cwd, command);
 }
 
 /// Resolves the canonical requested path without requiring it to exist.
@@ -2111,13 +2111,7 @@ fn permissionRulePatternForGrant(alloc: std.mem.Allocator, workspace_root: []con
     if (isWebSearchToolName(permission)) return alloc.dupe(u8, "*");
     if (std.mem.eql(u8, permission, web_fetch_permission)) return canonicalWebFetchDomainPattern(alloc, pattern);
     if (std.mem.eql(u8, permission, "bash")) {
-        if (command_environment.isExplicitPermissionCommandIdentity(pattern)) {
-            return alloc.dupe(u8, pattern);
-        }
-        if (std.mem.find(u8, pattern, "::")) |separator| {
-            return alloc.dupe(u8, pattern[separator + 2 ..]);
-        }
-        return alloc.dupe(u8, pattern);
+        return alloc.dupe(u8, commandIdentityOfTarget(pattern));
     }
 
     if (std.mem.eql(u8, permission, "url") or
@@ -2149,26 +2143,83 @@ fn patternForRuleMatch(alloc: std.mem.Allocator, workspace_root: []const u8, too
         return alloc.dupe(u8, target_path);
     }
     if (std.mem.eql(u8, permission, "bash")) {
-        const identity = if (command_environment.isExplicitPermissionCommandIdentity(target_path))
-            target_path
-        else if (std.mem.find(u8, target_path, "::")) |separator|
-            target_path[separator + 2 ..]
-        else
-            target_path;
-        return alloc.dupe(u8, command_environment.commandFromPermissionIdentity(identity));
+        return alloc.dupe(u8, command_environment.commandFromPermissionIdentity(commandIdentityOfTarget(target_path)));
     }
     return displayTargetForPolicy(alloc, workspace_root, target_path, target_kind);
 }
 
 pub fn patternForSessionGrantMatch(tool_name: []const u8, target_path: []const u8) []const u8 {
     const permission = permissionNameForTool(tool_name);
-    if (isCommandGrantPermission(permission)) {
-        if (command_environment.isExplicitPermissionCommandIdentity(target_path)) {
-            return target_path;
-        }
-        if (std.mem.find(u8, target_path, "::")) |separator| return target_path[separator + 2 ..];
-    }
+    if (isCommandGrantPermission(permission)) return commandIdentityOfTarget(target_path);
     return target_path;
+}
+
+/// The two parts of a command's permission target (`commandTarget`): the folder as `commandTarget` wrote it, and the
+/// command identity.
+const CommandTargetParts = struct { written_cwd: []const u8, identity: []const u8 };
+
+/// A command's permission target: the folder it runs in, then `::`, then its command identity. The folder's `%` and
+/// `:` are written as `%25` and `%3A`, so the first `::` always ends the folder whatever the folder is named, and the
+/// command keeps any `::` of its own. A folder without either character reads as before. The caller owns the result.
+pub fn commandTarget(alloc: std.mem.Allocator, cwd: []const u8, identity: []const u8) std.mem.Allocator.Error![]u8 {
+    var escaped: usize = 0;
+    for (cwd) |byte| escaped += @intFromBool(byte == '%' or byte == ':');
+    const out = try alloc.alloc(u8, cwd.len + 2 * escaped + 2 + identity.len);
+    var at: usize = 0;
+    for (cwd) |byte| {
+        const escape: ?*const [3]u8 = switch (byte) {
+            '%' => "%25",
+            ':' => "%3A",
+            else => null,
+        };
+        if (escape) |text| {
+            @memcpy(out[at..][0..3], text);
+            at += 3;
+        } else {
+            out[at] = byte;
+            at += 1;
+        }
+    }
+    @memcpy(out[at..][0..2], "::");
+    @memcpy(out[at + 2 ..], identity);
+    return out;
+}
+
+/// `target`'s folder and identity, split at its first `::`, or null when it has none. Every reader of a command target
+/// splits it here, so a rule, a grant, and the prompt all see the same command.
+pub fn commandTargetParts(target: []const u8) ?CommandTargetParts {
+    const separator = std.mem.find(u8, target, "::") orelse return null;
+    return .{ .written_cwd = target[0..separator], .identity = target[separator + 2 ..] };
+}
+
+/// The folder `commandTarget` wrote as `written_cwd`, as a path. The caller owns the result.
+pub fn commandTargetCwd(alloc: std.mem.Allocator, written_cwd: []const u8) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.ensureTotalCapacityPrecise(alloc, written_cwd.len);
+    var index: usize = 0;
+    while (index < written_cwd.len) {
+        const rest = written_cwd[index..];
+        if (std.mem.startsWith(u8, rest, "%25")) {
+            out.appendAssumeCapacity('%');
+            index += 3;
+        } else if (std.mem.startsWith(u8, rest, "%3A")) {
+            out.appendAssumeCapacity(':');
+            index += 3;
+        } else {
+            out.appendAssumeCapacity(written_cwd[index]);
+            index += 1;
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// The command identity a rule or grant matches in `target`: the part after the folder of a command target, or
+/// `target` itself when it is an identity or a bare command.
+fn commandIdentityOfTarget(target: []const u8) []const u8 {
+    if (command_environment.isExplicitPermissionCommandIdentity(target)) return target;
+    const parts = commandTargetParts(target) orelse return target;
+    return parts.identity;
 }
 
 fn isPathBasedTool(target_kind: PermissionTargetKind) bool {
@@ -2536,11 +2587,10 @@ fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, targe
 
 /// Rules match this text, so out of memory is returned, as in `displayPathTarget`.
 fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
-    const separator = std.mem.find(u8, target_path, "::") orelse return alloc.dupe(u8, target_path);
-    const cwd = target_path[0..separator];
-    const command = command_environment.commandFromPermissionIdentity(
-        target_path[separator + 2 ..],
-    );
+    const parts = commandTargetParts(target_path) orelse return alloc.dupe(u8, target_path);
+    const cwd = try commandTargetCwd(alloc, parts.written_cwd);
+    defer alloc.free(cwd);
+    const command = command_environment.commandFromPermissionIdentity(parts.identity);
 
     const display_cwd = try (if (std.mem.eql(u8, cwd, workspace_root))
         alloc.dupe(u8, ".")
@@ -2688,6 +2738,26 @@ test "permissionTargetForCall preserves run_command cwd targets" {
 
     try std.testing.expectEqualStrings("/tmp/workspace::npm run dev", try permissionTargetForCall(arena, "/tmp/workspace", explicit_workspace_cwd, .command_cwd));
     try std.testing.expectEqualStrings("/tmp/workspace::zig build", try permissionTargetForCall(arena, "/tmp/workspace", default_workspace_cwd, .command_cwd));
+}
+
+test "a command target keeps a plain folder as written and splits at the folder's end for any folder name" {
+    const alloc = std.testing.allocator;
+    // A folder without `:` or `%` reads as before, so targets saved before keep their meaning.
+    const plain = try commandTarget(alloc, "/tmp/workspace/app", "npm test -- a::b");
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("/tmp/workspace/app::npm test -- a::b", plain);
+    try std.testing.expectEqualStrings("npm test -- a::b", commandTargetParts(plain).?.identity);
+
+    for ([_][]const u8{ "/tmp/workspace/x::npm test", "/tmp/a:b/%3A/%25:", "/tmp/::", "/tmp/%" }) |cwd| {
+        const target = try commandTarget(alloc, cwd, "touch build.log");
+        defer alloc.free(target);
+        const parts = commandTargetParts(target).?;
+        try std.testing.expectEqualStrings("touch build.log", parts.identity);
+        const decoded = try commandTargetCwd(alloc, parts.written_cwd);
+        defer alloc.free(decoded);
+        try std.testing.expectEqualStrings(cwd, decoded);
+        try std.testing.expectEqualStrings("touch build.log", patternForSessionGrantMatch("run_command", target));
+    }
 }
 
 test "permissionTargetForCall decides toolbox opens and install skill targets" {
