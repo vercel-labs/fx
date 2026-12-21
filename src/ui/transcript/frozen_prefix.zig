@@ -226,10 +226,11 @@ pub const FrozenPrefix = struct {
         const complete_end = last_newline + 1;
         const slot_end = if (self.lines(.prepared)) |slot_lines| slot_lines.complete_end else 0;
         if (complete_end <= slot_end or complete_end - slot_end < recent_lines_min_suffix_bytes) return;
+        const hash = bytesHash(bytes[0..complete_end]);
         if (self.recent_lines) |recent| {
             if (recent.cols == cols and
                 recent.lines.complete_end == complete_end and
-                bytesHash(bytes[0..complete_end]) == recent.prefix_hash)
+                hash == recent.prefix_hash)
             {
                 return;
             }
@@ -245,7 +246,7 @@ pub const FrozenPrefix = struct {
         }
         self.recent_lines = .{
             .cols = cols,
-            .prefix_hash = bytesHash(bytes[0..complete_end]),
+            .prefix_hash = hash,
             .alloc = alloc,
             .lines = .{
                 .complete_end = complete_end,

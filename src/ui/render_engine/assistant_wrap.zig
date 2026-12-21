@@ -217,6 +217,9 @@ const RowStarts = struct {
 /// How many steps the wrap's loop has taken in tests, so a test can pin how
 /// much work a wrap does without reading a clock (`RULES.md` R7.3).
 pub threadlocal var test_wrap_steps: usize = 0;
+/// How many output bytes the clean-checkpoint non-newline check has scanned in
+/// tests, so a test can verify each emitted byte is examined at most once.
+pub threadlocal var test_checkpoint_scan_bytes: usize = 0;
 /// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
 threadlocal var test_line_start_steps: usize = 0;
 /// How many tab spans `RowTabs.add` has started in tests.
@@ -336,6 +339,7 @@ fn wrapAssistantTextFromRow(
     var has_word_on_row = first_row_has_word;
     var row_has_content = false;
     var has_non_newline_output = had_non_newline_before;
+    var non_newline_checked: usize = 0;
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
     var drop_blank: BlankDrop = .{};
@@ -434,8 +438,14 @@ fn wrapAssistantTextFromRow(
             if (ch == '\n') {
                 try row_starts.add(alloc, i);
                 if (clean_checkpoint) |cp| {
-                    if (!has_non_newline_output and out.items.len > 0) {
-                        has_non_newline_output = std.mem.findNone(u8, out.items, "\n") != null;
+                    if (!has_non_newline_output) {
+                        const checked = @min(non_newline_checked, out.items.len);
+                        if (out.items.len > checked) {
+                            const unchecked = out.items[checked..];
+                            if (builtin.is_test) test_checkpoint_scan_bytes += unchecked.len;
+                            has_non_newline_output = std.mem.findNone(u8, unchecked, "\n") != null;
+                            non_newline_checked = out.items.len;
+                        }
                     }
                     if (!sgr.isActive() and hyperlink == null and has_non_newline_output) {
                         cp.* = .{ .source_end = i, .output_end = out.items.len };
@@ -1036,15 +1046,22 @@ pub const AssistantWrapCache = struct {
         cp: WrapCheckpoint,
     ) !void {
         const owned = try alloc.dupe(u8, wrapped);
+        const input_hash = std.hash.Wyhash.hash(0, text);
+        const cp_hash = if (cp.source_end == text.len)
+            input_hash
+        else if (cp.source_end > 0)
+            std.hash.Wyhash.hash(0, text[0..cp.source_end])
+        else
+            0;
         self.clear();
         self.* = .{
             .entry_id = entry_id,
             .cols = cols,
             .input_len = text.len,
-            .input_hash = std.hash.Wyhash.hash(0, text),
+            .input_hash = input_hash,
             .finalized_prefix_bytes = finalized_prefix_bytes,
             .checkpoint_source_end = cp.source_end,
-            .checkpoint_source_hash = if (cp.source_end > 0) std.hash.Wyhash.hash(0, text[0..cp.source_end]) else 0,
+            .checkpoint_source_hash = cp_hash,
             .checkpoint_output_end = cp.output_end,
             .wrapped_bytes = owned,
             .alloc = alloc,
