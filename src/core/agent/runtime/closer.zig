@@ -54,7 +54,7 @@ pub const Finish = std.posix.Sigaction.handler_fn;
 /// milliseconds. The app's own exit and every close share it: its SessionEnd
 /// hooks, its sign-out revocations, and this thread's save and stop
 /// (R2.5, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
-pub const exit_budget_ms: i64 = 2_000;
+const exit_budget_ms: i64 = 2_000;
 
 /// The end of the budget that no wait takes: the end deadline that every
 /// wait shares (`close_latch.endDeadline`) is this long before the budget
@@ -71,12 +71,12 @@ const stop_floor_ms: u32 = 100;
 
 /// The end of the waits that a cut's save and stop keep (`saveAndStop`):
 /// the closer cuts an exit still running this long before the deadline.
-pub const save_and_stop_reserve_ms: i64 = 250;
+const save_and_stop_reserve_ms: i64 = 250;
 
 /// The end of the waits that the host's exit keeps for its last steps after
 /// them: its waits end this long before the deadline (`exitHandoverMs`), and
 /// the steps after them, its own save and stop included, have until the cut.
-pub const exit_steps_reserve_ms: i64 = 500;
+const exit_steps_reserve_ms: i64 = 500;
 
 /// The most the host's exit waits for its servers to end after it sent them
 /// SIGTERM, before the stop kills what is left.

@@ -199,7 +199,7 @@ const AnswerDelivery = enum { inline_whole, stored_read_required };
 
 /// Pure delivery decision: an answer batch stays inline only when both its raw
 /// JSON and its terminal-safe rendered lists fit within `remaining_inline_budget`.
-pub fn planAnswerDelivery(
+fn planAnswerDelivery(
     raw_bytes: usize,
     rendered_bytes: usize,
     remaining_inline_budget: usize,
@@ -428,6 +428,27 @@ pub const PermissionRequestVerdict = union(enum) {
     cancelled,
 };
 
+/// Refreshed credential borrowed from the turn's owner for one replayed review.
+pub const RefreshedCredential = struct {
+    token: []const u8,
+    /// When non-null, replaces `ProviderInput.tenant` for the replayed review.
+    tenant: ?[]const u8 = null,
+};
+
+/// Renews a rejected OAuth/refreshable credential once on the turn thread,
+/// strictly before prompting a person or parent on an unavailable review.
+pub const CredentialRefresher = struct {
+    context: *anyopaque,
+    /// Returns the newly adopted credential when a different token is ready,
+    /// or `null` when renewal is inapplicable, unchanged, cancelled, or fails.
+    renew_fn: *const fn (
+        context: *anyopaque,
+        source: ?types.CredentialSource,
+        account_id: ?[]const u8,
+        rejected_token: []const u8,
+    ) error{OutOfMemory}!?RefreshedCredential,
+};
+
 /// Asks the user's hooks about one permission prompt before a person sees it.
 pub const PermissionRequestHook = struct {
     context: *anyopaque,
@@ -455,6 +476,9 @@ pub const ReviewTurnContext = struct {
     /// Where the review shows that it waits to try again, or null when no
     /// one sees it.
     wait_status: ?WaitStatus = null,
+    /// Optional one-shot renewal callback used on a refreshable 401 before
+    /// reporting the review unavailable or prompting a person/parent.
+    credential_refresher: ?CredentialRefresher = null,
     credential: types.CredentialLease = .{ .direct = .{} },
     /// Canonical root-user context for contextual security review. Assistant,
     /// tool, repository, attachment, and permission-feedback text never become
@@ -520,6 +544,8 @@ pub const AttemptLog = struct {
         http_status: u16 = 0,
         /// AI Gateway's reason for a refused send, or empty.
         gateway_reason: review_retry.GatewayReason = .{},
+        /// Mirrors `TransportFailure.authentication_rejected`.
+        authentication_rejected: bool = false,
     };
 
     items: [capacity]Attempt = undefined,
@@ -581,6 +607,7 @@ const SendReport = struct {
             .error_name = if (failure) |value| value.error_name else "",
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
+            .authentication_rejected = if (failure) |value| value.authentication_rejected else false,
         });
         if (!recording) return;
         review_record.append(.{
@@ -628,8 +655,8 @@ pub const TransportOutcome = union(enum) {
     /// fx's own paths spell a cancel `Cancelled` and the proxy tunnel spells
     /// it `Canceled`; either, or a cancel flag set by then, is a cancel and
     /// never a failure that the person is asked about
-    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` is
-    /// `gateway_client.networkFailureCause(err)`.
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` comes from
+    /// `gateway_client.networkFailureEvidence(err, delivery)`.
     pub fn ofSendError(err: anyerror, cancelled: bool, network: ?stream_provider.NetworkFailureCause) TransportOutcome {
         if (cancelled or err == error.Cancelled or err == error.Canceled) return .cancelled;
         return .{ .failed = TransportFailure.ofError(err, network) };
@@ -1398,7 +1425,7 @@ fn readsStillOffered(reads: *const StoredReads, remaining_ms: i64) bool {
 /// its input, and fx's own copy of each. The answers count as the user's
 /// words only once the reviewer was sent every byte (`answers`); a clear
 /// before that holds (`holdUnlessRead`).
-pub const StoredReads = struct {
+const StoredReads = struct {
     entries: []Entry = &.{},
     reader: ?StoredResults = null,
     offered: bool = false,

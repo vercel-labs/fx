@@ -237,11 +237,6 @@ pub fn endpointForRoute(alloc: Allocator, route: Route) ![]u8 {
     return selectEndpointForRoute(alloc, route, io_mod.getenv(base_url_env));
 }
 
-/// Caller owns the returned endpoint URL.
-pub fn interactionsEndpoint(alloc: Allocator) ![]u8 {
-    return endpointForRoute(alloc, .api_key);
-}
-
 pub const max_extra_headers = 2;
 
 /// Writes Google Gemini API key headers into `buf` and returns the used prefix.
@@ -761,14 +756,13 @@ pub fn streamPrepared(
     http_request.transfer_encoding = .{ .content_length = payload.len };
     var send_buffer: [send_buffer_bytes]u8 = undefined;
     if (!request.delivery.beginDelivery()) return error.Cancelled;
-    var body_writer = try http_request.sendBodyUnflushed(&send_buffer);
-    try body_writer.writer.writeAll(payload);
-    try body_writer.end();
-    if (http_request.connection) |connection| try connection.flush();
+    gateway_client.sendRequestBody(http_request, payload, &send_buffer) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "request_send_error", request.trace_ctx);
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
 
     if (watch.armHead()) |err| return err;
-    var response = http_request.receiveHead(&.{}) catch |err| return watch.failure(err);
+    var response = http_request.receiveHead(&.{}) catch |err|
+        return gateway_client.resolveTransportFailure(&watch, http_request, null, err, "receive_head_error", request.trace_ctx);
     request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
 
@@ -844,7 +838,7 @@ pub fn streamPrepared(
         request.events,
         request.cancel_flag,
         watch.progress(),
-    ) catch |err| return watch.failure(err);
+    ) catch |err| return gateway_client.resolveTransportFailure(&watch, http_request, &response, err, "sse_consume_error", request.trace_ctx);
     return finishConsumedStream(alloc, consumed, watch.finish(), request.credential.secret());
 }
 
@@ -925,6 +919,7 @@ const TestRequestState = struct {
 const TestResponseMode = union(enum) {
     ok_sse: []const u8,
     stalled_sse,
+    truncated_chunked_sse,
     http_error: struct {
         status_line: []const u8,
         retry_after: ?[]const u8 = null,
@@ -1039,6 +1034,13 @@ const TestResponseFixture = struct {
                 try writer.interface.flush();
                 self.reached_stage.store(true, .seq_cst);
                 self.stage_reached_event.set(io_mod.getIo());
+                return;
+            },
+            .truncated_chunked_sse => {
+                try writer.interface.writeAll(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"a\":",
+                );
+                try writer.interface.flush();
                 return;
             },
             .stalled_sse => {
@@ -2206,6 +2208,12 @@ test "Google Gemini plan request goes to createPerUserQuota with Bearer and no A
 const plan_allowance_429_body =
     \\{"error":{"code":"too_many_requests","message":"You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key (https://aistudio.google.com/apikey) or wait for it to reset."}}
 ;
+
+test "Google Gemini unwraps truncated chunked SSE to HttpChunkTruncated" {
+    const run = try TestServerRun.start(std.testing.allocator, .truncated_chunked_sse);
+    defer run.deinit();
+    try std.testing.expectError(error.HttpChunkTruncated, run.stream("ya29.plan-access-token", .google_subscription));
+}
 
 test "after the plan's monthly allowance 429, every request fx sends on its own fails with the allowance message and sends nothing" {
     const alloc = std.testing.allocator;

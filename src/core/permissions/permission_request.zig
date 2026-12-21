@@ -357,16 +357,29 @@ pub const OwnedPermissionResponse = struct {
     allocator: Allocator,
     decision: types.ToolPermissionDecision,
     feedback: ?[]u8 = null,
+    /// Optional explicit denial reason when `decision == .deny` (for example,
+    /// `.parent_denied` or `.parent_unanswered`). Null defaults to `.user_denied`.
+    denial_reason: ?types.ToolPermissionDenialReason = null,
 
     pub fn init(
         alloc: Allocator,
         decision: types.ToolPermissionDecision,
         feedback: ?[]u8,
     ) OwnedPermissionResponse {
+        return initWithReason(alloc, decision, feedback, null);
+    }
+
+    pub fn initWithReason(
+        alloc: Allocator,
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]u8,
+        denial_reason: ?types.ToolPermissionDenialReason,
+    ) OwnedPermissionResponse {
         return .{
             .allocator = alloc,
             .decision = decision,
             .feedback = feedback,
+            .denial_reason = denial_reason,
         };
     }
 

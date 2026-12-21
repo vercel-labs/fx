@@ -1,4 +1,12 @@
-"""Verify a signed external PGSO dry run without running or signing its candidate."""
+"""Verify a signed external PGSO handoff without running or signing its candidate.
+
+Two modes exist. A dry run (`--mode dry-run`) is the rehearsal. A release
+(`--mode release`) is the production handoff, which the production workflow
+verifies with the signers file it writes from the production environment. The
+signed payload names its mode, so a handoff of one mode never verifies as the
+other. Both modes stage files only; the receipt is never eligible for signing
+here.
+"""
 
 from __future__ import annotations
 
@@ -24,7 +32,7 @@ from scripts.pgso.runner import entry_text, json_result, show
 DEFAULT_CORPUS = distributed.DEFAULT_CORPUS
 SIGNATURE_NAMESPACE = "fx-release-handoff"
 EXTERNAL_TARGETS = ("aarch64-macos", "x86_64-linux")
-ALLOWED_MODES = ("dry-run",)
+ALLOWED_MODES = ("dry-run", "release")
 EXPECTED_LINUX_UNIT_SHARDS = (1, 2, 3, 4, 5)
 MAX_HANDOFF_BYTES = 64 * 1024
 MAX_SIG_BYTES = 64 * 1024
@@ -297,8 +305,8 @@ def verify_target_bundle(
     *, input_dir: Path, run_id: int, run_attempt: int, commit_sha: str, target: str, mode: str,
     allowed_signers: Path, corpus_path: Path = DEFAULT_CORPUS, ssh_keygen: str = "ssh-keygen",
 ) -> VerifiedTarget:
-    _require(mode in ALLOWED_MODES, "unsupported mode: only dry-run is allowed")
-    _require(run_attempt == 1, "run_attempt must be 1; dispatch a new dry run")
+    _require(mode in ALLOWED_MODES, f"unsupported mode: {mode}")
+    _require(run_attempt == 1, "run_attempt must be 1; dispatch a new run")
     _require(target in EXTERNAL_TARGETS, "unsupported external target")
     _require(isinstance(commit_sha, str) and re.fullmatch(r"[0-9a-f]{40}", commit_sha), "invalid commit_sha")
     expected = {
@@ -307,7 +315,7 @@ def verify_target_bundle(
         "github_run_attempt": _integer(run_attempt, "run_attempt", 1),
         "commit_sha": commit_sha,
         "target": target,
-        "mode": "dry-run",
+        "mode": mode,
     }
     try:
         _check_layout(input_dir, _FILES)
@@ -375,7 +383,7 @@ def import_one(
             )
             os.replace(staging, output)
     except (model.PgsoError, OSError) as error:
-        raise ReleaseHandoffError(f"could not stage dry run: {error}") from error
+        raise ReleaseHandoffError(f"could not stage {mode} handoff: {error}") from error
     return verified.receipt
 
 
@@ -393,7 +401,7 @@ def _commit_sha_arg(text: str) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m scripts.release_handoff", description=__doc__)
-    one = parser.add_subparsers(required=True).add_parser("import-one", help="verify and stage one external dry run")
+    one = parser.add_subparsers(required=True).add_parser("import-one", help="verify and stage one external handoff: a dry run or a release")
     one.add_argument("--input-dir", required=True, type=Path)
     one.add_argument("--output-dir", required=True, type=Path)
     one.add_argument("--run-id", required=True, type=_positive_int)
@@ -401,7 +409,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     one.add_argument("--commit", required=True, type=_commit_sha_arg, dest="commit_sha")
     one.add_argument("--target", required=True, choices=EXTERNAL_TARGETS)
     one.add_argument("--mode", required=True, choices=ALLOWED_MODES)
-    one.add_argument("--allowed-signers", required=True, type=Path)
+    one.add_argument("--allowed-signers", required=True, type=Path,
+                     help="signer policy file; release mode trusts only the file the production workflow wrote")
     one.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, dest="corpus_path")
     one.add_argument("--ssh-keygen", default="ssh-keygen")
     one.add_argument("--json", action="store_true")
@@ -415,7 +424,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if as_json:
         show(sys.stdout, json_result(receipt, indent=2, sort_keys=True))
     else:
-        show(sys.stdout, f"Verified dry run for {receipt['target']}. Not eligible for signing.\n")
+        label = "release" if receipt["mode"] == "release" else "dry-run"
+        show(sys.stdout, f"Verified {label} handoff for {receipt['target']}. Not eligible for signing.\n")
     return 0
 
 

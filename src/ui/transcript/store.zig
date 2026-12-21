@@ -1530,7 +1530,6 @@ fn rebuildCommandOutputTranscriptCache(
 const StatusReposition = enum {
     none,
     end,
-    before_trailing_pending_tools,
 };
 
 pub fn replacePinnedToolStatusAtomic(
@@ -1562,26 +1561,6 @@ pub fn replacePinnedToolStatusAtEndAtomic(
         entry_id,
         new_bytes,
         .end,
-        .preserve_same_epoch,
-        .{},
-    );
-}
-
-/// Moves a provisional tool status emitted before streamed prose to sit after
-/// that prose (and its model-call line) while staying ahead of any later
-/// trailing pending local tools from the same step.
-pub fn replacePinnedToolStatusAfterProseAtomic(
-    self: anytype,
-    alloc: Allocator,
-    entry_id: u32,
-    new_bytes: []const u8,
-) !bool {
-    return replacePinnedToolStatusAtomicInternal(
-        self,
-        alloc,
-        entry_id,
-        new_bytes,
-        .before_trailing_pending_tools,
         .preserve_same_epoch,
         .{},
     );
@@ -1640,13 +1619,6 @@ fn replacePinnedToolStatusAtomicInternal(
     const target_index: usize = switch (reposition_mode) {
         .none => entry_index,
         .end => self.notebook.entries.items.len - 1,
-        .before_trailing_pending_tools => blk: {
-            const pending_start = pendingLocalToolStart(
-                self,
-                self.notebook.entries.items,
-            ) orelse self.notebook.entries.items.len;
-            break :blk if (pending_start > entry_index + 1) pending_start - 1 else entry_index;
-        },
     };
     const reposition = target_index > entry_index;
 

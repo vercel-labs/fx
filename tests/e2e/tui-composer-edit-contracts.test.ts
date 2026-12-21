@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -110,7 +110,7 @@ async function startFx(
   /// The model's first reply, which the test holds, so its turn runs.
   heldReply?: ReturnType<typeof heldFakeGatewayFinalText>,
 ): Promise<TmuxSession> {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-edit-contracts-")));
+  root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
@@ -1258,6 +1258,34 @@ tmuxTest(
     const pane = await active.waitForText("The composer changed during the copy, so the selection was not cut.", TIMEOUT);
     expect(pane).toContain("cut under the transcript");
     expect(await waitUntil(() => newSessionDraft() === "cut under the transcript")).toBe(true);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Cmd+X keeps the text when the full transcript opens and closes before its copy lands",
+  async () => {
+    const active = await startFx(false);
+    await active.sendLiteralText("cut after transcript closes");
+    await active.waitForText("cut after transcript closes", TIMEOUT);
+
+    await active.sendHexBytes(CMD_A);
+    holdFakeCopies();
+    await active.sendHexBytes(CMD_X);
+    expect(await waitUntil(() => fakeCopyStarts() === 1)).toBe(true);
+    // Open and close the full transcript while the copy is still held, so the
+    // composer is visible again before the copy lands.
+    await active.sendKeys("C-o");
+    await active.waitForPane((current) => !current.includes("cut after transcript closes"), TIMEOUT);
+    await active.sendKeys("C-o");
+    await active.waitForText("cut after transcript closes", TIMEOUT);
+    releaseFakeCopies();
+    expect(await waitUntil(() => fakeCopies() === "cut after transcript closes\n")).toBe(true);
+
+    const pane = await active.waitForText("The composer changed during the copy, so the selection was not cut.", TIMEOUT);
+    expect(pane).toContain("cut after transcript closes");
+    expect(await waitUntil(() => newSessionDraft() === "cut after transcript closes")).toBe(true);
     expectCleanRuntime(active);
   },
   TIMEOUT,

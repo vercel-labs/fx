@@ -92,7 +92,7 @@ pub const ToolRules = struct {
     repair_fn: ?*const fn (context: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 = null,
 };
 
-pub const Repaired = struct {
+const Repaired = struct {
     arguments_json: []const u8,
     applied: []const Applied,
 };

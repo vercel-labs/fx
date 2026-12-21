@@ -1330,17 +1330,6 @@ fn prepareTranscriptSourceInternal(
             try takeProjectionOmittingEntryFromMemo(self, alloc, focused_entry_id, omitted_entry_id.?, checkpoint)
         else
             try takeProjection(self, alloc, focused_entry_id, checkpoint);
-        if (comptime @hasDecl(@TypeOf(self.*), "sealFullToolGroup")) {
-            if (focused_entry_id == null and omitted_entry_id == null) {
-                if (liveToolRows(self)) |capacity| {
-                    if (self.sealFullToolGroup(projection.?.actions(), capacity)) {
-                        projection.?.deinit(alloc);
-                        projection = null;
-                        projection = try takeProjection(self, alloc, null, checkpoint);
-                    }
-                }
-            }
-        }
     }
     const entry_actions: []const transcript_blocks.EntryRenderAction = if (projection) |*value| value.actions() else &.{};
 
@@ -1729,7 +1718,7 @@ pub var override_blocks_rendered_for_test: usize = 0;
 /// Whether every projection a preparation takes from the notebook's memo is
 /// also built in full and compared: in every test build, where a mismatch
 /// fails the test, and never in a release.
-pub const projection_oracle = builtin.is_test;
+const projection_oracle = builtin.is_test;
 
 fn checkPreparedAgainstFull(
     self: anytype,

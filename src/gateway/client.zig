@@ -34,6 +34,7 @@ const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const durable_model = @import("../core/shared/durable_model.zig");
 const served_model = @import("../core/config/served_model.zig");
+const token_pass = @import("../core/gateway/token_pass.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
@@ -53,14 +54,21 @@ pub fn networkFailureEvidence(
     err: anyerror,
     delivery: DeliveryCertainty.State,
 ) ?agent_stream_provider.NetworkFailureEvidence {
-    const cause = networkFailureCause(err) orelse return null;
+    const raw = networkFailureCause(err) orelse return null;
+    // `isConnectivityFailure` holds only before a request leaves; a dead-peer
+    // timeout or link drop after `beginDelivery` stays `.transport_interrupted`
+    // so retry backoff and `unreachable_text` treat it as a dropped stream.
+    const cause: agent_stream_provider.NetworkFailureCause = if (raw == .connectivity_lost and delivery != .definitely_unsent)
+        .transport_interrupted
+    else
+        raw;
     return .{ .cause = cause, .delivery = delivery };
 }
 
 /// How a send that ended on `err` failed on the network, or null when `err`
 /// is no network failure. The main chat and the safety review both class
 /// errors through it.
-pub fn networkFailureCause(err: anyerror) ?agent_stream_provider.NetworkFailureCause {
+fn networkFailureCause(err: anyerror) ?agent_stream_provider.NetworkFailureCause {
     return if (err == error.StreamStalled)
         .stream_stalled
     else if (isConnectivityFailure(err))
@@ -116,13 +124,25 @@ fn isRetryableAgentNetworkError(err: anyerror) bool {
         err == error.WouldBlock or
         err == error.WriteFailed or
         err == error.ReadFailed or
+        err == error.HttpChunkTruncated or
+        err == error.TlsAlert or
+        err == error.TlsBadLength or
+        err == error.TlsBadRecordMac or
+        err == error.TlsConnectionTruncated or
+        err == error.TlsDecodeError or
+        err == error.TlsRecordOverflow or
+        err == error.TlsUnexpectedMessage or
+        err == error.TlsIllegalParameter or
+        err == error.TlsSequenceOverflow or
         isRetryableGatewayError(err);
 }
 
-/// A stream event that was not JSON at all: the server answered, so this is
-/// not a lost connection, but the reply was damaged on the way.
+/// A reply damaged on the way (malformed HTTP chunk framing or a stream event
+/// that was not JSON at all): the server answered, so this is not a lost
+/// connection.
 fn isUnreadableReply(err: anyerror) bool {
-    return err == error.MalformedGatewaySseEvent or
+    return err == error.HttpChunkInvalid or
+        err == error.MalformedGatewaySseEvent or
         err == error.MalformedOpenAICodexSseEvent or
         err == error.MalformedXaiGrokSseEvent or
         err == error.MalformedChatCompletionsChunk or
@@ -147,6 +167,102 @@ fn connectedIoFailureWithWatch(
     return if (watch) |state| state.finish_error(mapped) else mapped;
 }
 
+/// Only call immediately after `error.ReadFailed` from `req.receiveHead` or
+/// `response.reader` (with `bodyErr() == null` and any decompressor error
+/// already ruled out); Zig 0.17.1 `Connection.getReadError` unwraps `.?`.
+fn connectionReadError(conn: *const std.http.Client.Connection) ?anyerror {
+    if (conn.protocol == .tls) return conn.getReadError();
+    return conn.stream_reader.err;
+}
+
+/// Checks `SO_ERROR` for `ECONNRESET` after a write returned `EPIPE`
+/// (`error.SocketUnconnected`). On BSD/macOS, `send()` checks `SS_CANTSENDMORE`
+/// before consuming `so_error`, so a peer TCP RST that arrived before `send()`
+/// returns `EPIPE` while leaving `ECONNRESET` pending on the socket.
+fn pendingSocketResetError(fd: std.Io.net.Socket.Handle) ?anyerror {
+    if (builtin.target.os.tag == .windows) return null;
+    var value: c_int = 0;
+    var length: std.posix.socklen_t = @sizeOf(c_int);
+    if (std.posix.errno(std.posix.system.getsockopt(
+        fd,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.ERROR,
+        @ptrCast(&value),
+        &length,
+    )) != .SUCCESS or value == 0) return null;
+    const Backing = @typeInfo(std.posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, value) orelse return null;
+    const sock_err: std.posix.E = @fromBackingInt(backing);
+    return switch (sock_err) {
+        .CONNRESET => error.ConnectionResetByPeer,
+        else => null,
+    };
+}
+
+fn connectionWriteError(conn: *const std.http.Client.Connection) ?anyerror {
+    const err = conn.stream_writer.err orelse return null;
+    if (err == error.SocketUnconnected) {
+        if (pendingSocketResetError(conn.stream_writer.stream.socket.handle)) |reset_err| {
+            return reset_err;
+        }
+    }
+    return err;
+}
+
+/// Extracts the underlying socket, TLS-record, or chunk-framing error after
+/// `ReadFailed` / `WriteFailed`. Pass `response` only for body reads so a
+/// `WriteFailed` from a downstream callback never inspects `stream_writer.err`.
+fn transportErrorDetail(
+    req: *const std.http.Client.Request,
+    response: ?*const std.http.Client.Response,
+    err: anyerror,
+) ?anyerror {
+    if (response) |resp| {
+        if (err != error.ReadFailed) return null;
+        const resolved = bodyReadError(resp);
+        return if (resolved == error.ReadFailed) null else resolved;
+    }
+    const conn = req.connection orelse return null;
+    return switch (err) {
+        error.ReadFailed => connectionReadError(conn),
+        error.WriteFailed => connectionWriteError(conn),
+        else => null,
+    };
+}
+
+/// Logs `socket_err=` for a provider adapter's failed send, head read, or
+/// stream body read, applies `watch.failure(err)`, and unwraps classified
+/// underlying errors.
+pub fn resolveTransportFailure(
+    watch: *ConnectionWatch,
+    req: *const std.http.Client.Request,
+    response: ?*const std.http.Client.Response,
+    err: anyerror,
+    event: []const u8,
+    trace_ctx: debug_trace.TraceContext,
+) anyerror {
+    const detail = transportErrorDetail(req, response, err);
+    if (err != error.OutOfMemory) {
+        debug_trace.eventfDynamic("gateway", event, trace_ctx, "err={s} socket_err={s}", .{
+            @errorName(err),
+            errorNameOrNone(detail),
+        });
+    }
+    return unwrapTransportError(watch.failure(err), detail);
+}
+
+/// Unwraps Zig's generic `ReadFailed` / `WriteFailed` to the underlying socket
+/// or body-framing error once watch overrides, stale-connection checks, and
+/// transport-owned retries have inspected the raw error. Leaves `Canceled`
+/// (single-L `std.Io.Cancelable`) and unclassified errors wrapped so
+/// cancellation and retryability contracts cannot regress.
+fn unwrapTransportError(reported: anyerror, detail: ?anyerror) anyerror {
+    if (reported != error.ReadFailed and reported != error.WriteFailed) return reported;
+    const cause = detail orelse return reported;
+    if (cause == error.Canceled) return reported;
+    return if (networkFailureCause(cause) != null) cause else reported;
+}
+
 test "connected request failures prefer cancellation" {
     try std.testing.expectEqual(
         error.Cancelled,
@@ -156,6 +272,194 @@ test "connected request failures prefer cancellation" {
         error.WriteFailed,
         connectedIoFailure(false, error.WriteFailed),
     );
+}
+
+test "unwrapTransportError exposes classified causes without overriding watch or dropping retries" {
+    try std.testing.expectEqual(error.ConnectionResetByPeer, unwrapTransportError(error.ReadFailed, error.ConnectionResetByPeer));
+    try std.testing.expectEqual(error.SocketUnconnected, unwrapTransportError(error.WriteFailed, error.SocketUnconnected));
+    try std.testing.expectEqual(error.ConnectionTimedOut, unwrapTransportError(error.ReadFailed, error.ConnectionTimedOut));
+    try std.testing.expectEqual(error.HttpChunkTruncated, unwrapTransportError(error.ReadFailed, error.HttpChunkTruncated));
+    try std.testing.expectEqual(error.HttpChunkInvalid, unwrapTransportError(error.ReadFailed, error.HttpChunkInvalid));
+    try std.testing.expectEqual(error.Unexpected, unwrapTransportError(error.ReadFailed, error.Unexpected));
+    try std.testing.expectEqual(error.ReadFailed, unwrapTransportError(error.ReadFailed, null));
+    try std.testing.expectEqual(error.ReadFailed, unwrapTransportError(error.ReadFailed, error.Canceled));
+    try std.testing.expectEqual(error.ReadFailed, unwrapTransportError(error.ReadFailed, error.SystemResources));
+    try std.testing.expectEqual(error.WriteFailed, unwrapTransportError(error.WriteFailed, error.AccessDenied));
+    try std.testing.expectEqual(error.ReadFailed, unwrapTransportError(error.ReadFailed, error.HttpHeadersOversize));
+    // Watch overrides win over any underlying socket error.
+    try std.testing.expectEqual(error.Cancelled, unwrapTransportError(error.Cancelled, error.ConnectionResetByPeer));
+    try std.testing.expectEqual(error.StreamStalled, unwrapTransportError(error.StreamStalled, error.ConnectionResetByPeer));
+    try std.testing.expectEqual(error.Timeout, unwrapTransportError(error.Timeout, error.ConnectionTimedOut));
+    try std.testing.expectEqual(error.LocalAddressGone, unwrapTransportError(error.LocalAddressGone, error.SocketUnconnected));
+}
+
+test "transportErrorDetail promotes SocketUnconnected to ConnectionResetByPeer when SO_ERROR is ECONNRESET" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    const listen_addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const addr = server.socket.address;
+
+    // 1. Peer closes with SO_LINGER(1, 0) TCP RST while client writer holds
+    // SocketUnconnected (matching BSD/macOS send() returning EPIPE before
+    // consuming SO_ERROR = ECONNRESET).
+    {
+        var client_stream = try addr.connect(io, .{ .mode = .stream });
+        defer client_stream.close(io);
+        var server_stream = try server.accept(io);
+        const reset_on_close: std.posix.linger = .{ .onoff = 1, .linger = 0 };
+        try std.posix.setsockopt(
+            server_stream.socket.handle,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.LINGER,
+            std.mem.asBytes(&reset_on_close),
+        );
+        server_stream.close(io);
+
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = client_stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 2_000));
+
+        var conn: std.http.Client.Connection = undefined;
+        conn.protocol = .plain;
+        conn.stream_writer.stream = client_stream;
+        conn.stream_writer.err = error.SocketUnconnected;
+        var req: std.http.Client.Request = undefined;
+        req.connection = &conn;
+
+        try std.testing.expectEqual(
+            @as(?anyerror, error.ConnectionResetByPeer),
+            transportErrorDetail(&req, null, error.WriteFailed),
+        );
+    }
+
+    // 2. Plain close (TCP FIN, SO_ERROR == 0) keeps SocketUnconnected so
+    // callers still report "Connection closed".
+    {
+        var client_stream = try addr.connect(io, .{ .mode = .stream });
+        defer client_stream.close(io);
+        var server_stream = try server.accept(io);
+        server_stream.close(io);
+
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = client_stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 2_000));
+
+        var conn: std.http.Client.Connection = undefined;
+        conn.protocol = .plain;
+        conn.stream_writer.stream = client_stream;
+        conn.stream_writer.err = error.SocketUnconnected;
+        var req: std.http.Client.Request = undefined;
+        req.connection = &conn;
+
+        try std.testing.expectEqual(
+            @as(?anyerror, error.SocketUnconnected),
+            transportErrorDetail(&req, null, error.WriteFailed),
+        );
+    }
+
+    // 3. Cancellation on the writer is never overwritten by a pending RST.
+    {
+        var client_stream = try addr.connect(io, .{ .mode = .stream });
+        defer client_stream.close(io);
+        var server_stream = try server.accept(io);
+        const reset_on_close: std.posix.linger = .{ .onoff = 1, .linger = 0 };
+        try std.posix.setsockopt(
+            server_stream.socket.handle,
+            std.posix.SOL.SOCKET,
+            std.posix.SO.LINGER,
+            std.mem.asBytes(&reset_on_close),
+        );
+        server_stream.close(io);
+
+        var pfd = [_]std.posix.pollfd{.{
+            .fd = client_stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&pfd, 2_000));
+
+        var conn: std.http.Client.Connection = undefined;
+        conn.protocol = .plain;
+        conn.stream_writer.stream = client_stream;
+        conn.stream_writer.err = error.Canceled;
+        var req: std.http.Client.Request = undefined;
+        req.connection = &conn;
+
+        try std.testing.expectEqual(
+            @as(?anyerror, error.Canceled),
+            transportErrorDetail(&req, null, error.WriteFailed),
+        );
+    }
+}
+
+test "all TLS ReadError variants unwrap as retryable agent errors without altering gateway or stale-pool retries" {
+    const tls_errors = [_]std.crypto.tls.Client.ReadError{
+        error.TlsAlert,
+        error.TlsBadLength,
+        error.TlsBadRecordMac,
+        error.TlsConnectionTruncated,
+        error.TlsDecodeError,
+        error.TlsRecordOverflow,
+        error.TlsUnexpectedMessage,
+        error.TlsIllegalParameter,
+        error.TlsSequenceOverflow,
+    };
+    try std.testing.expectEqual(@as(usize, tls_errors.len), @typeInfo(std.crypto.tls.Client.ReadError).error_set.error_names.?.len);
+    inline for (tls_errors) |tls_err| {
+        try std.testing.expectEqual(@as(anyerror, tls_err), unwrapTransportError(error.ReadFailed, tls_err));
+        const evidence = networkFailureEvidence(tls_err, .possibly_sent) orelse return error.TestExpectedNetworkFailureEvidence;
+        try std.testing.expectEqual(agent_stream_provider.NetworkFailureCause.transport_interrupted, evidence.cause);
+        try std.testing.expect(!isRetryableGatewayError(tls_err));
+        try std.testing.expect(!isStaleConnectionFailure(.{
+            .stage = .head,
+            .reused = true,
+            .transport_error = error.ReadFailed,
+            .reported_error = error.ReadFailed,
+            .socket_error = tls_err,
+        }));
+    }
+}
+
+test "fetchWholeBodyOnOpenJobWithDelivery marks delivery possibly_sent only after open" {
+    var unsent = DeliveryCertainty.init();
+    const refused = fetchWholeBodyOnOpenJobWithDelivery(.{
+        .location = .{ .url = "http://127.0.0.1:1/v1/review" },
+        .method = .POST,
+        .payload = "{}",
+        .redirect_behavior = .unhandled,
+    }, &unsent);
+    try std.testing.expect(std.meta.isError(refused));
+    try std.testing.expectEqual(DeliveryCertainty.State.definitely_unsent, unsent.load());
+
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    var server_finished = false;
+    errdefer if (!server_finished) server.abandon();
+    const url = try server.url(alloc, "/v1/review");
+    defer alloc.free(url);
+
+    var delivery = DeliveryCertainty.init();
+    var out_buf: [16]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    const result = try fetchWholeBodyOnOpenJobWithDelivery(.{
+        .location = .{ .url = url },
+        .method = .POST,
+        .payload = "{}",
+        .response_writer = &out,
+        .redirect_behavior = .unhandled,
+    }, &delivery);
+    try server.finish();
+    server_finished = true;
+    try std.testing.expectEqual(std.http.Status.ok, result.status);
+    try std.testing.expectEqual(DeliveryCertainty.State.possibly_sent, delivery.load());
 }
 
 test "isRetryableGatewayError matches active retryable transport errors" {
@@ -191,6 +495,8 @@ test "native network failure evidence covers setup send read and resume failures
         .{ .err = error.HttpConnectionClosing },
         .{ .err = error.WriteFailed },
         .{ .err = error.ReadFailed },
+        .{ .err = error.HttpChunkTruncated },
+        .{ .err = error.HttpChunkInvalid, .cause = .unreadable_reply },
         .{ .err = error.StreamStalled, .cause = .stream_stalled },
         .{ .err = error.LocalAddressGone },
         .{ .err = error.SocketUnconnected },
@@ -199,14 +505,28 @@ test "native network failure evidence covers setup send read and resume failures
 
     for (cases) |case| {
         errdefer std.debug.print("failed case: {t}\n", .{case.err});
-        const evidence = networkFailureEvidence(
+        const unsent = networkFailureEvidence(
+            case.err,
+            .definitely_unsent,
+        ) orelse return error.TestExpectedNetworkFailureEvidence;
+        try std.testing.expectEqual(case.cause, unsent.cause);
+        try std.testing.expectEqual(
+            DeliveryCertainty.State.definitely_unsent,
+            unsent.delivery,
+        );
+
+        const expected_after_send: agent_stream_provider.NetworkFailureCause = if (case.cause == .connectivity_lost)
+            .transport_interrupted
+        else
+            case.cause;
+        const after_send = networkFailureEvidence(
             case.err,
             .possibly_sent,
         ) orelse return error.TestExpectedNetworkFailureEvidence;
-        try std.testing.expectEqual(case.cause, evidence.cause);
+        try std.testing.expectEqual(expected_after_send, after_send.cause);
         try std.testing.expectEqual(
             DeliveryCertainty.State.possibly_sent,
-            evidence.delivery,
+            after_send.delivery,
         );
     }
 
@@ -1110,11 +1430,11 @@ fn markPooledConnectionClosing(req: *std.http.Client.Request, request: StreamReq
 }
 
 /// Writes the request head and body and flushes them to the connection.
-fn sendGatewayRequestBody(req: *std.http.Client.Request, payload: []const u8, send_buf: []u8) std.Io.Writer.Error!void {
+pub fn sendRequestBody(req: *std.http.Client.Request, payload: []const u8, send_buf: []u8) std.Io.Writer.Error!void {
     var body_writer = try req.sendBodyUnflushed(send_buf);
     try body_writer.writer.writeAll(payload);
     try body_writer.end();
-    try req.connection.?.flush();
+    if (req.connection) |conn| try conn.flush();
 }
 
 /// Closes the origin's other idle connections, which the server may have
@@ -1130,6 +1450,10 @@ fn prepareFreshConnectionRetry(
     traceReusedConnectionFailure("stale_connection_retry", trace_ctx, attempt, evidence, closed);
 }
 
+fn errorNameOrNone(err: ?anyerror) []const u8 {
+    return if (err) |cause| @errorName(cause) else "none";
+}
+
 /// Records what a failure on a reused connection looked like, whether it was
 /// resent or reported, so a "Network interrupted" report can be explained
 /// from the trace.
@@ -1140,7 +1464,7 @@ fn traceReusedConnectionFailure(
     evidence: StaleConnectionEvidence,
     idle_closed: usize,
 ) void {
-    const socket_err = if (evidence.socket_error) |cause| @errorName(cause) else "none";
+    const socket_err = errorNameOrNone(evidence.socket_error);
     switch (evidence.stage) {
         .send => debug_trace.eventfDynamic("gateway", event, trace_ctx, "attempt={d} stage=send err={s} socket_err={s} idle_closed={d}", .{
             attempt + 1,
@@ -2438,8 +2762,13 @@ fn streamGatewayCompletionCoreWithOptions(
             if (!delivery.beginDelivery()) return error.Cancelled;
         }
         request_body_possibly_sent = true;
-        sendGatewayRequestBody(req, payload, &send_buf) catch |err| {
-            debug_trace.eventf("gateway", "request_send_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
+        sendRequestBody(req, payload, &send_buf) catch |err| {
+            const socket_error = transportErrorDetail(req, null, err);
+            debug_trace.eventf("gateway", "request_send_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
+                attempt + 1,
+                @errorName(err),
+                errorNameOrNone(socket_error),
+            });
             markPooledConnectionClosing(req, request);
             const reported = connectedIoFailureWithWatch(
                 active_connected_watch,
@@ -2451,7 +2780,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 .reused = reused_connection,
                 .transport_error = err,
                 .reported_error = reported,
-                .socket_error = req.connection.?.stream_writer.err,
+                .socket_error = socket_error,
             };
             if (!stale_retry_used and isStaleConnectionFailure(evidence)) {
                 stale_retry_used = true;
@@ -2462,7 +2791,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 continue;
             }
             if (reused_connection) traceReusedConnectionFailure("reused_connection_failure", trace_ctx, attempt, evidence, 0);
-            return @as(anyerror!StreamResult, reported);
+            return @as(anyerror!StreamResult, unwrapTransportError(reported, socket_error));
         };
         debug_trace.eventf("gateway", "after_request_send", trace_ctx, "attempt={d} payload_bytes={d}", .{ attempt + 1, payload.len });
         debug_trace.eventf("gateway", "after_send", trace_ctx, "attempt={d} payload_bytes={d}", .{ attempt + 1, payload.len });
@@ -2478,7 +2807,12 @@ fn streamGatewayCompletionCoreWithOptions(
         }
         debug_trace.eventf("gateway", "before_receive_head", trace_ctx, "attempt={d}", .{attempt + 1});
         var response = req.receiveHead(&.{}) catch |err| {
-            debug_trace.eventf("gateway", "receive_head_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
+            const socket_error = transportErrorDetail(req, null, err);
+            debug_trace.eventf("gateway", "receive_head_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
+                attempt + 1,
+                @errorName(err),
+                errorNameOrNone(socket_error),
+            });
             const mapped = connectedIoFailureWithWatch(
                 active_connected_watch,
                 cancel_flag.load(.seq_cst),
@@ -2493,7 +2827,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 .reused = reused_connection,
                 .transport_error = err,
                 .reported_error = mapped,
-                .socket_error = conn.stream_reader.err,
+                .socket_error = socket_error,
                 // TLS keeps an incomplete record undecrypted in the socket
                 // buffer. Plain HTTP reads the socket buffer directly.
                 .received_bytes = req.reader.in.buffered().len +
@@ -2520,7 +2854,7 @@ fn streamGatewayCompletionCoreWithOptions(
                 try sleepGatewayRetry((attempt + 1) * 150 * std.time.ns_per_ms, cancel_flag);
                 continue;
             }
-            return @as(anyerror!StreamResult, mapped);
+            return @as(anyerror!StreamResult, unwrapTransportError(mapped, socket_error));
         };
         if (request.delivery) |delivery| delivery.confirmDelivery();
         if (active_connected_watch) |watch| {
@@ -2602,12 +2936,18 @@ fn streamGatewayCompletionCoreWithOptions(
             request.api_key,
             model,
         ) catch |err| {
-            debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s}", .{ attempt + 1, @errorName(err) });
-            return @as(anyerror!StreamResult, connectedIoFailureWithWatch(
+            const body_error = transportErrorDetail(req, &response, err);
+            debug_trace.eventf("gateway", "sse_consume_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
+                attempt + 1,
+                @errorName(err),
+                errorNameOrNone(body_error),
+            });
+            const reported = connectedIoFailureWithWatch(
                 active_connected_watch,
                 cancel_flag.load(.seq_cst),
                 err,
-            ));
+            );
+            return @as(anyerror!StreamResult, unwrapTransportError(reported, body_error));
         };
         if (request.shared_pool != null) {
             // SSE consumption stops at the terminal event, which can leave
@@ -3223,7 +3563,9 @@ const GatewayCancelWatcher = struct {
             if (deadline) |limit| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
-                    stream.shutdown(io_mod.getIo(), .both) catch {};
+                    if (connected_watch == null or connected_watch.?.win(.timed_out)) {
+                        stream.shutdown(io_mod.getIo(), .both) catch {};
+                    }
                     return;
                 }
             }
@@ -3339,10 +3681,12 @@ pub fn openRequestOnJob(
 /// connection, such as one its deadline cancelled, leaves `bodyErr()` null, so
 /// it must not be unwrapped as `std.http.Client.fetch` does
 /// (https://codeberg.org/ziglang/zig/issues/36296).
+/// Only call after `error.ReadFailed` from `response.reader` (and after any
+/// decompressor error has been checked).
 fn bodyReadError(response: *const std.http.Client.Response) anyerror {
     if (response.bodyErr()) |err| return err;
     if (response.request.connection) |connection| {
-        if (connection.stream_reader.err) |err| return err;
+        if (connectionReadError(connection)) |err| return err;
     }
     return error.ReadFailed;
 }
@@ -3364,9 +3708,27 @@ const OAuthFetchResult = struct {
 /// followed: `options.redirect_behavior` must be `.unhandled`, and the
 /// caller gets the 3xx status. A plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
 pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
+    return fetchWholeBodyOnOpenJobCore(options, null);
+}
+
+/// Like `fetchWholeBodyOnOpenJob`, claiming `delivery.beginDelivery()` once
+/// the connection opens and before the first request byte is written (returning
+/// `error.Cancelled` if its gate refuses).
+pub fn fetchWholeBodyOnOpenJobWithDelivery(
+    options: std.http.Client.FetchOptions,
+    delivery: *DeliveryCertainty,
+) !std.http.Client.FetchResult {
+    return fetchWholeBodyOnOpenJobCore(options, delivery);
+}
+
+fn fetchWholeBodyOnOpenJobCore(
+    options: std.http.Client.FetchOptions,
+    delivery: ?*DeliveryCertainty,
+) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
     defer opened.deinit();
+    if (delivery) |state| if (!state.beginDelivery()) return error.Cancelled;
     return fetchOnRequest(&opened.request, options, true);
 }
 
@@ -3761,6 +4123,27 @@ test "cancelling a request wins over its body stall window" {
     const body = try readWatchedBody(&server, 30);
     try std.testing.expectEqual(@as(?anyerror, error.Cancelled), body.err);
     try std.testing.expect(body.elapsed_ms < 2_000);
+}
+
+test "connection watch deadline wins Timeout over a failed read" {
+    var server: SilentBodyServer = .{ .server = undefined, .events = 0, .gap_ms = 0, .close = false };
+    try server.start();
+    defer server.stop();
+    const zio = io_mod.getIo();
+    const address = std.Io.net.IpAddress{ .ip4 = .loopback(server.server.socket.address.getPort()) };
+    var stream = try address.connect(zio, .{ .mode = .stream });
+    defer stream.close(zio);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var watch: ConnectionWatch = .init(.{ .patient = true, .stall_timeout_ms = std.math.maxInt(i64) });
+    const deadline = std.Io.Clock.Timestamp.fromNow(zio, .{ .clock = .awake, .raw = .fromMilliseconds(20) });
+    try watch.start(&cancel, deadline, stream);
+    defer watch.stop();
+
+    var buf: [16]u8 = undefined;
+    var reader = stream.reader(zio, &buf);
+    const err = if (reader.interface.takeByte()) |_| error.TestUnexpectedByte else |read_err| watch.failure(read_err);
+    try std.testing.expectEqual(error.Timeout, err);
 }
 
 test "the local address watch keeps a live connection's own address" {
@@ -5693,6 +6076,34 @@ fn parseSseResolvedProvider(alloc: std.mem.Allocator, root: std.json.Value) ?[]c
     return alloc.dupe(u8, provider_value.string) catch null;
 }
 
+/// Whether finish routing says AI Gateway skipped Token Pass because the
+/// team's Token Pass is used up for now, so another provider served the
+/// request on AI Gateway credit. A request Token Pass served names it as the
+/// final provider. Display-only, like `parseSseResolvedProvider`: absent or
+/// malformed routing reads as false.
+fn parseSseTokenPassUsedUp(root: std.json.Value) bool {
+    if (root != .object) return false;
+    const provider_metadata = root.object.get("providerMetadata") orelse return false;
+    if (provider_metadata != .object) return false;
+    const gateway = provider_metadata.object.get("gateway") orelse return false;
+    if (gateway != .object) return false;
+    const routing = gateway.object.get("routing") orelse return false;
+    if (routing != .object) return false;
+    if (routing.object.get("finalProvider")) |final_provider| {
+        if (final_provider == .string and token_pass.isTokenPassProvider(final_provider.string)) return false;
+    }
+    const skipped = routing.object.get("skippedProviderAttempts") orelse return false;
+    if (skipped != .array) return false;
+    for (skipped.array.items) |attempt| {
+        if (attempt != .object) continue;
+        const provider = attempt.object.get("provider") orelse continue;
+        const reason = attempt.object.get("reason") orelse continue;
+        if (provider != .string or reason != .string) continue;
+        if (token_pass.skippedAsUsedUp(provider.string, reason.string)) return true;
+    }
+    return false;
+}
+
 fn parseSseRoutedModel(alloc: std.mem.Allocator, root: std.json.Value, requested_model: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
     const requested = requested_model orelse return null;
     if (!vercel_model_policy.namesAlias(requested)) return null;
@@ -5951,6 +6362,7 @@ fn consumeSseStreamTracedWithEarly(
     var finish_raw: types.ProviderFinishRaw = .{};
     var finish_usage: types.Usage = .{};
     var finish_service_tier: ?types.ProviderServiceTier = null;
+    var finish_token_pass_used_up = false;
     var finish_debit: gateway_charge.Debit = .absent;
     var generation_metadata_invalid = false;
     var provider_result_identity_failure: ?types.ProviderResultIdentityFailure = null;
@@ -6430,6 +6842,7 @@ fn consumeSseStreamTracedWithEarly(
             scope.finish_resolved_provider = parseSseResolvedProvider(alloc, root);
             scope.finish_routed_model = try parseSseRoutedModel(alloc, root, requested_model);
             finish_service_tier = parseSseServiceTier(root);
+            finish_token_pass_used_up = parseSseTokenPassUsedUp(root);
             if (comptime experiment_build.included) {
                 finish_debit = gateway_charge.read(root);
                 if (finish_debit == .malformed) debug_trace.logf("sse", "finish gateway_cost=malformed", .{});
@@ -6486,6 +6899,7 @@ fn consumeSseStreamTracedWithEarly(
     completion.routed_model = scope.finish_routed_model;
     scope.finish_routed_model = null;
     completion.service_tier = finish_service_tier;
+    completion.token_pass_used_up = finish_token_pass_used_up;
     completion.generation_metadata_invalid = generation_metadata_invalid;
     completion.finish_reason = finish_reason_holder;
     completion.finish_reason_raw = finish_raw;
@@ -6714,6 +7128,106 @@ test "consumeSseStream captures the resolved routing provider" {
     var second_completion = try consumeSseStream(alloc, &second_reader, undefined, Noop.chunk, null, &cancel_flag);
     defer deinitGatewayCompletion(alloc, &second_completion);
     try std.testing.expect(second_completion.resolved_provider == null);
+}
+
+test "a finish's routing says the Token Pass was used up only for a skipped token-pass attempt with the used-up reason" {
+    const alloc = std.testing.allocator;
+    const used_up_attempt = "{\"credentialType\":\"system\",\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}";
+    const Case = struct { name: []const u8, metadata: []const u8, expected: bool };
+    const cases = [_]Case{
+        .{ .name = "skipped used-up pass", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"originalModelId\":\"deepseek/deepseek-v4.1-flash\",\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "after another skipped attempt", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"baseten\",\"reason\":\"rate_limited\"}," ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "no final provider named", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "served by the pass", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"token-pass\"}}}" },
+        .{ .name = "final provider token-pass despite the skip", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"Token-Pass\",\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "no skipped attempts", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\"}}}" },
+        .{ .name = "empty skipped attempts", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[]}}}" },
+        .{ .name = "token-pass skipped for another reason", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"token-pass\",\"reason\":\"model_not_featured\"}]}}}" },
+        .{ .name = "another provider skipped as used up", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"provider\":\"baseten\",\"reason\":\"token_pass_exhausted\"}]}}}" },
+        .{ .name = "no routing", .expected = false, .metadata = "{\"gateway\":{\"generationId\":\"gen_01ARZ3NDEKTSV4RRFFQ69G5FAV\"}}" },
+        .{ .name = "routing is not an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":[" ++ used_up_attempt ++ "]}}" },
+        .{ .name = "skipped attempts is an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":" ++ used_up_attempt ++ "}}}" },
+        .{ .name = "skipped attempts is a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":\"token_pass_exhausted\"}}}" },
+        .{ .name = "an attempt that is not an object", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[\"token-pass\",null,7]}}}" },
+        .{ .name = "a provider that is not a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":[\"token-pass\"],\"reason\":\"token_pass_exhausted\"}]}}}" },
+        .{ .name = "a reason that is not a string", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":\"token-pass\",\"reason\":1}]}}}" },
+        .{ .name = "an attempt with no reason", .expected = false, .metadata = "{\"gateway\":{\"routing\":{\"skippedProviderAttempts\":[{\"provider\":\"token-pass\"}]}}}" },
+        .{ .name = "a final provider that is not a string", .expected = true, .metadata = "{\"gateway\":{\"routing\":{\"finalProvider\":7,\"skippedProviderAttempts\":[" ++ used_up_attempt ++ "]}}}" },
+        .{ .name = "gateway is not an object", .expected = false, .metadata = "{\"gateway\":\"token_pass_exhausted\"}" },
+        .{ .name = "metadata is not an object", .expected = false, .metadata = "null" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        const finish = try alloc.print("{{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"providerMetadata\":{s}}}", .{case.metadata});
+        defer alloc.free(finish);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, finish, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(case.expected, parseSseTokenPassUsedUp(parsed.value));
+    }
+    // A finish with no provider metadata at all, or not an object.
+    var bare = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"finish\"}", .{});
+    defer bare.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(bare.value));
+    var scalar = try std.json.parseFromSlice(std.json.Value, alloc, "\"finish\"", .{});
+    defer scalar.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(scalar.value));
+}
+
+test "a finish's routing reads oversized attempts as not the used-up pass, and finds the used-up one behind many others" {
+    const alloc = std.testing.allocator;
+    const long_word: [64 * 1024]u8 = @splat('x');
+    var many: std.ArrayList(u8) = .empty;
+    defer many.deinit(alloc);
+    try many.appendSlice(alloc, "{\"providerMetadata\":{\"gateway\":{\"routing\":{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[");
+    for (0..10_000) |_| try many.appendSlice(alloc, "{\"provider\":\"baseten\",\"reason\":\"rate_limited\"},");
+    // Oversized texts: the provider and reason must match exactly.
+    try many.print(alloc, "{{\"provider\":\"token-pass{s}\",\"reason\":\"token_pass_exhausted\"}},", .{&long_word});
+    try many.print(alloc, "{{\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted{s}\"}}", .{&long_word});
+    const without_end = many.items.len;
+    try many.appendSlice(alloc, "]}}}}");
+    var without = try std.json.parseFromSlice(std.json.Value, alloc, many.items, .{});
+    defer without.deinit();
+    try std.testing.expect(!parseSseTokenPassUsedUp(without.value));
+
+    many.shrinkRetainingCapacity(without_end);
+    try many.appendSlice(alloc, ",{\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}]}}}}");
+    var with = try std.json.parseFromSlice(std.json.Value, alloc, many.items, .{});
+    defer with.deinit();
+    try std.testing.expect(parseSseTokenPassUsedUp(with.value));
+}
+
+test "consumeSseStream marks a reply AI Gateway credit paid for because the Token Pass is used up" {
+    const alloc = std.testing.allocator;
+    const Noop = struct {
+        fn chunk(_: *anyopaque, _: []const u8) void {}
+    };
+    const Case = struct { routing: []const u8, expected: bool };
+    const cases = [_]Case{
+        .{ .routing = "{\"finalProvider\":\"deepseek\",\"skippedProviderAttempts\":[{\"credentialType\":\"system\",\"provider\":\"token-pass\",\"reason\":\"token_pass_exhausted\"}]}", .expected = true },
+        .{ .routing = "{\"finalProvider\":\"token-pass\"}", .expected = false },
+        .{ .routing = "{\"finalProvider\":\"deepseek\"}", .expected = false },
+    };
+    for (cases) |case| {
+        const payload = try alloc.print(
+            "data: {{\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}}\n\n" ++
+                "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"stop\"}},\"providerMetadata\":{{\"gateway\":{{\"routing\":{s}}}}}}}\n\n",
+            .{case.routing},
+        );
+        defer alloc.free(payload);
+        var reader = std.Io.Reader.fixed(payload);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqual(case.expected, completion.token_pass_used_up);
+        try std.testing.expectEqual(types.ProviderFinishReason.stop, completion.finish_reason.?);
+    }
+
+    // A stream that ends without a finish says nothing about Token Pass.
+    var reader = std.Io.Reader.fixed("data: {\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}\n\n");
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var completion = try consumeSseStream(alloc, &reader, undefined, Noop.chunk, null, &cancel_flag);
+    defer deinitGatewayCompletion(alloc, &completion);
+    try std.testing.expect(!completion.token_pass_used_up);
 }
 
 test "a reply to an alias keeps the model the gateway routed it to, and every other reply keeps none" {
@@ -11243,6 +11757,7 @@ const LoopbackGatewayMode = enum {
     keep_alive_partial_head_reset_on_reuse,
     reset_mid_request,
     reset_after_head_read,
+    truncated_chunked_sse,
     slow_terminal_chunk,
     never_terminating_body,
     priced_finish_open_body,
@@ -11677,6 +12192,14 @@ const LoopbackGatewayFixture = struct {
                     std.mem.asBytes(&rst),
                 );
                 self.markStage();
+            },
+            .truncated_chunked_sse => {
+                try readLoopbackGatewayRequest(zio, stream, self);
+                try writeLoopbackGatewayBytes(
+                    zio,
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n20\r\ndata: {\"a\":",
+                );
             },
             .slow_terminal_chunk => {
                 try readLoopbackGatewayRequest(zio, stream, self);
@@ -12477,7 +13000,7 @@ test "a pooled connection reset after the response starts is reported, not resen
         var r = ok_result;
         r.deinit(std.testing.allocator);
         return error.TestExpectedResetFailure;
-    } else |err| try std.testing.expectEqual(error.ReadFailed, err);
+    } else |err| try std.testing.expectEqual(error.ConnectionResetByPeer, err);
     try std.testing.expect(elapsed_ms < 2_500);
     harness.fixture.deinit();
     if (harness.fixture.failure) |err| return err;
@@ -12573,23 +13096,163 @@ test "never-terminating body completes within the drain budget instead of hangin
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
 }
 
+test "transport-owned retry does not resend a receiveHead reset unwrapped from ReadFailed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "head-reset.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "gateway");
+
+    var harness = try ConnectionSetupHarness.init(.keep_alive_partial_head_reset_on_reuse, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(alloc);
+    defer _ = pool.deinit();
+
+    var first = try pooledLoopbackCall(&pool, harness.url);
+    defer first.deinit(alloc);
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const second = streamGatewayCompletionBounded(
+        alloc,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .provider_attempt_owner = .transport,
+            .retry_count = 2,
+            .chat_url = harness.url,
+            .payload = "{}",
+            .shared_pool = &pool,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        testAwakeDeadlineAfter(3_000),
+        &cancel_flag,
+    );
+    if (second) |ok_result| {
+        var r = ok_result;
+        r.deinit(alloc);
+        return error.TestExpectedResetFailure;
+    } else |err| try std.testing.expectEqual(error.ConnectionResetByPeer, err);
+    debug_trace.shutdown();
+    harness.fixture.deinit();
+    if (harness.fixture.failure) |err| return err;
+    try std.testing.expectEqual(@as(usize, 2), harness.fixture.requests_served.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), harness.fixture.accepted_count.load(.seq_cst));
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=receive_head_error") != null);
+    var head_lines = std.mem.splitScalar(u8, trace, '\n');
+    var saw_head_socket_err = false;
+    while (head_lines.next()) |line| {
+        if (std.mem.find(u8, line, "event=receive_head_error") != null and
+            std.mem.find(u8, line, "err=ReadFailed socket_err=ConnectionResetByPeer") != null)
+        {
+            saw_head_socket_err = true;
+        }
+    }
+    try std.testing.expect(saw_head_socket_err);
+}
+
+test "truncated chunked SSE stream unwraps HttpChunkTruncated and logs socket_err" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "chunk-truncated.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "gateway");
+
+    var harness = try ConnectionSetupHarness.init(.truncated_chunked_sse, false);
+    defer harness.deinit();
+    try harness.start();
+
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var callback_ctx: u8 = 0;
+    const result = streamGatewayCompletionCoreWithOptions(
+        alloc,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = harness.url,
+            .payload = "{}",
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &cancel_flag,
+        null,
+        false,
+        .{},
+    );
+    if (result) |ok_result| {
+        var r = ok_result;
+        r.deinit(alloc);
+        return error.TestExpectedTruncatedChunk;
+    } else |err| try std.testing.expectEqual(error.HttpChunkTruncated, err);
+    debug_trace.shutdown();
+    harness.fixture.deinit();
+    if (harness.fixture.failure) |err| return err;
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    var sse_lines = std.mem.splitScalar(u8, trace, '\n');
+    var saw_sse_socket_err = false;
+    while (sse_lines.next()) |line| {
+        if (std.mem.find(u8, line, "event=sse_consume_error") != null and
+            std.mem.find(u8, line, "err=ReadFailed socket_err=HttpChunkTruncated") != null)
+        {
+            saw_sse_socket_err = true;
+        }
+    }
+    try std.testing.expect(saw_sse_socket_err);
+}
+
 test "mid-send failure never returns the connection to the pool" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "mid-send.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "gateway");
+
     var harness = try ConnectionSetupHarness.init(.reset_after_head_read, false);
     defer harness.deinit();
     try harness.start();
 
     var pool: http_pool.HttpPool = undefined;
-    pool.init(std.testing.allocator);
+    pool.init(alloc);
     defer _ = pool.deinit();
 
-    const payload = try std.testing.allocator.alloc(u8, 16 * 1024 * 1024);
-    defer std.testing.allocator.free(payload);
+    const payload = try alloc.alloc(u8, 16 * 1024 * 1024);
+    defer alloc.free(payload);
     @memset(payload, 'x');
 
     var cancel_flag = std.atomic.Value(bool).init(false);
     var callback_ctx: u8 = 0;
     const result = streamGatewayCompletionCoreWithOptions(
-        std.testing.allocator,
+        alloc,
         .{
             .api_key = "test-key",
             .model = "test/model",
@@ -12606,12 +13269,29 @@ test "mid-send failure never returns the connection to the pool" {
         false,
         .{},
     );
-    if (result) |ok_result| {
+    const send_err: anyerror = if (result) |ok_result| {
         var r = ok_result;
-        r.deinit(std.testing.allocator);
+        r.deinit(alloc);
         return error.TestExpectedSendFailure;
-    } else |_| {}
+    } else |err| err;
+    try std.testing.expect(send_err == error.ConnectionResetByPeer or send_err == error.SocketUnconnected);
+    debug_trace.shutdown();
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    var expected_buf: [64]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "err=WriteFailed socket_err={s}", .{@errorName(send_err)});
+    var send_lines = std.mem.splitScalar(u8, trace, '\n');
+    var saw_send_socket_err = false;
+    while (send_lines.next()) |line| {
+        if (std.mem.find(u8, line, "event=request_send_error") != null and
+            std.mem.find(u8, line, expected) != null)
+        {
+            saw_send_socket_err = true;
+        }
+    }
+    try std.testing.expect(saw_send_socket_err);
 }
 
 test "gateway setup trace distinguishes attempt limits from retries used" {
@@ -12942,6 +13622,7 @@ test "agent-owned provider attempts return immediate peer resets without transpo
         success.deinit(std.testing.allocator);
         return error.TestExpectedPeerReset;
     } else |err| {
+        try std.testing.expectEqual(error.ConnectionResetByPeer, err);
         const evidence = networkFailureEvidence(
             err,
             delivery.load(),

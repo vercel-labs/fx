@@ -1026,11 +1026,11 @@ fn shutdownInteractiveShellWithOptions(
     uninstall_close_handlers: bool,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
-    _ = writeLifecycleTerminalBytes(
+    restoreTerminalModesOnLeave(
         shell,
         metrics,
         exitRestoreSequence(records, io_mod.getenv("TMUX"), terminal_progress.supported()),
-    ) catch {};
+    );
     if (records == .keep_root) status_record_kept.store(true, .release);
     terminal_title.clear();
     record_tape.shutdown();
@@ -1454,11 +1454,11 @@ fn suspendTerminalForJobControl(
     metrics: *Metrics,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
-    _ = writeLifecycleTerminalBytes(
+    restoreTerminalModesOnLeave(
         shell,
         metrics,
         normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
-    ) catch {};
+    );
     finishLeavingInteractiveMode(terminal, shell, metrics);
 }
 
@@ -1749,7 +1749,7 @@ pub fn closeFullTranscript(
     switch (primary_restore) {
         .changed => {},
         .exact => shell.retainRestoredPrimaryTranscript(),
-        .resized => shell.repaintRestoredPrimaryTranscriptAfterResize(),
+        .resized => try shell.repaintRestoredPrimaryTranscriptAfterResize(metrics),
     }
 }
 
@@ -1837,6 +1837,9 @@ fn setAlternateScreenOwner(
     shell: *TranscriptRuntime,
     owner: shell_runtime.AlternateScreenOwner,
 ) void {
+    if (owner != .none and terminal.alternate_screen_owner != owner) {
+        terminal.alternate_screens_opened +%= 1;
+    }
     terminal.alternate_screen_owner = owner;
     terminal.alternate_frame_layout = .{};
     shell.screenChanged();
@@ -1872,6 +1875,30 @@ fn setAlternateScreenMouseTracking(
     terminal.alternate_mouse_tracking_active = false;
 }
 
+fn restoreTerminalModesOnLeave(
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    restore_sequence: []const u8,
+) void {
+    // When the primary screen's row layout is stale or a reset has not painted
+    // yet, `emitShutdownCleanupAndResume` erases from the terminal's restored
+    // primary cursor instead of a guessed row. Preserve that cursor across
+    // `restore_sequence`, whose DECOM reset (`\x1b[?6l`) homes the cursor to
+    // row 1, col 1.
+    const preserve_cursor = (shell.has_committed_frame or shell.footer_viewport.has_frame) and
+        !primaryScreenCleanupAnchorValid(shell);
+    if (preserve_cursor) {
+        // Best effort: the terminal can close while fx returns it to the shell.
+        _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b7") catch {};
+    }
+    // Best effort: the terminal can close while fx returns it to the shell.
+    _ = writeLifecycleTerminalBytes(shell, metrics, restore_sequence) catch {};
+    if (preserve_cursor) {
+        // Best effort: the terminal can close while fx returns it to the shell.
+        _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b8") catch {};
+    }
+}
+
 fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) void {
     if (shell.sync_updates_enabled) {
         _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
@@ -1887,6 +1914,16 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
         return;
     }
 
+    if (!primaryScreenCleanupAnchorValid(shell)) {
+        // The primary screen was resized or queued for a reset that never
+        // committed (for example exiting or suspending from a resized full
+        // transcript or approval screen). Erase from the terminal's own
+        // restored primary cursor row instead of row 1 or a stale footer row.
+        // Best effort: the terminal can close while fx returns it to the shell.
+        _ = writeLifecycleTerminalBytes(shell, metrics, "\r\x1b[J\x1b[?25h") catch {};
+        return;
+    }
+
     var cursor_buf: [32]u8 = undefined;
     if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
         _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
@@ -1897,9 +1934,28 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     _ = writeLifecycleTerminalBytes(shell, metrics, bytes) catch {};
 }
 
+/// Whether `shell` still holds a committed primary-screen footer anchor that
+/// matches the terminal's current geometry. When a reset is pending (which
+/// reanchors `cursor_row` to 1 and clears `footer_viewport.has_frame` for the
+/// next frame) or a resize has not yet repainted the primary screen, those
+/// fields do not describe the physical primary screen.
+fn primaryScreenCleanupAnchorValid(shell: *const TranscriptRuntime) bool {
+    if (shell.terminal_reset_pending or !shell_runtime.resizeLifecycleIdle(shell)) return false;
+    if (shell.resize_history_row_delta != null) return false;
+    const committed = shell.committed_frame_layout;
+    if (committed.terminal_rows != 0 and committed.terminal_cols != 0) {
+        if (committed.terminal_rows != shell.layout.rows or
+            committed.terminal_cols != shell.layout.cols)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// Writes `bytes` whole after the bytes the terminal still owes, so they never
 /// go out ahead of a cut frame's cleanup (`TranscriptRuntime.writeTerminalBytes`).
-pub fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
+fn writeLifecycleTerminalBytes(shell: *TranscriptRuntime, metrics: *Metrics, bytes: []const u8) !void {
     try shell.writeTerminalBytes(metrics, bytes);
     feedLifecycleShadow(shell, bytes);
 }
@@ -3141,6 +3197,293 @@ test "shutdown cleanup before first frame leaves existing screen untouched" {
     try std.testing.expect(std.mem.find(u8, bytes, "\x1b[J") == null);
     try std.testing.expect(std.mem.findScalar(u8, bytes, '\n') == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\x1b[?25h") != null);
+}
+
+fn layoutForShutdownTest(cols: u16, rows: u16) types.Layout {
+    const hint_row = rows;
+    const divider_bottom_row = if (rows > 1) rows - 1 else 1;
+    const input_row = if (rows > 2) rows - 2 else 1;
+    const divider_top_row = if (rows > 3) rows - 3 else 1;
+    const content_bottom = if (divider_top_row > 1) divider_top_row - 1 else 1;
+    return .{
+        .rows = rows,
+        .cols = cols,
+        .content_bottom = content_bottom,
+        .divider_top_row = divider_top_row,
+        .input_row = input_row,
+        .divider_bottom_row = divider_bottom_row,
+        .hint_row = hint_row,
+    };
+}
+
+fn seedPrimaryScreenForLeaveTest(
+    alloc: Allocator,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    footer_top: u16,
+) !void {
+    try shell.enableShadowVt(alloc);
+    try writeLifecycleTerminalBytes(
+        shell,
+        metrics,
+        "\x1b[?2004h\x1b[?1004h" ++
+            "\x1b[1;1H$ echo before-fx" ++
+            "\x1b[2;1Hbefore-fx" ++
+            "\x1b[4;1HCONVERSATION_LINE_ONE" ++
+            "\x1b[5;1HCONVERSATION_SENTINEL" ++
+            "\x1b[8;1H┃ " ++
+            "\x1b[10;1Hauto · test-model" ++
+            "\x1b[8;3H",
+    );
+    shell.has_committed_frame = true;
+    shell.committed_frame_layout = .{
+        .terminal_rows = shell.layout.rows,
+        .terminal_cols = shell.layout.cols,
+    };
+    shell.cursor_row = 6;
+    shell.cursor_col = 1;
+    shell.footer_viewport.has_frame = true;
+    shell.footer_viewport.geometry = .{
+        .top = footer_top,
+        .top_divider = footer_top,
+        .input_base = 8,
+        .bottom_divider = 9,
+        .hint = 10,
+    };
+}
+
+test "shutdown from resized full transcript after debounce keeps primary conversation and restores modes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "shutdown_resized_ctrlo_settled.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .sync_updates_enabled = false,
+        .layout = layoutForShutdownTest(80, 24),
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    try seedPrimaryScreenForLeaveTest(alloc, &shell, &metrics, 7);
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try writeLifecycleTerminalBytes(&shell, &metrics, "\x1b[2J\x1b[1;1HFull transcript view");
+
+    const next_layout = layoutForShutdownTest(54, 12);
+    try shell.shadow_vt.?.resize(next_layout.cols, next_layout.rows);
+    try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, false);
+    try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, true);
+    try std.testing.expect(shell.terminal_reset_pending);
+    try std.testing.expect(!shell.footer_viewport.has_frame);
+    try std.testing.expectEqual(@as(u16, 1), shell.cursor_row);
+
+    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    try writeLifecycleTerminalBytes(&shell, &metrics, "Resume this session with:\r\nfx --resume test-session\r\n");
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[?1049l") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[1;1H\x1b[J") == null);
+    try std.testing.expect(!terminal.fullTranscriptScreenActive());
+    try std.testing.expect(shell.shadow_vt.?.saved_normal_screen == null);
+    try std.testing.expect(!shell.shadow_vt.?.bracketed_paste);
+    try std.testing.expect(!shell.shadow_vt.?.focus_tracking);
+    try std.testing.expect(!shell.shadow_vt.?.origin_mode);
+    try std.testing.expect(shell.shadow_vt.?.cursor_visible);
+
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(alloc);
+    try shell.shadow_vt.?.snapshot(&snap);
+    try std.testing.expect(std.mem.find(u8, snap.items, "$ echo before-fx") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "fx --resume test-session") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+}
+
+test "shutdown from resized full transcript during debounce does not erase conversation at stale footer row" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "shutdown_resized_ctrlo_debounce.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .sync_updates_enabled = false,
+        .layout = layoutForShutdownTest(80, 24),
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    // Use a pre-resize footer_top (4) above the actual reflowed conversation (5)
+    // to prove stale pre-resize footer geometry is not trusted after resize.
+    try seedPrimaryScreenForLeaveTest(alloc, &shell, &metrics, 4);
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try writeLifecycleTerminalBytes(&shell, &metrics, "\x1b[2J\x1b[1;1HFull transcript view");
+
+    const next_layout = layoutForShutdownTest(54, 12);
+    try shell.shadow_vt.?.resize(next_layout.cols, next_layout.rows);
+    try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, false);
+    try std.testing.expect(!shell.terminal_reset_pending);
+    try std.testing.expect(shell.footer_viewport.has_frame);
+
+    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[4;1H\x1b[J") == null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[1;1H\x1b[J") == null);
+
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(alloc);
+    try shell.shadow_vt.?.snapshot(&snap);
+    try std.testing.expect(std.mem.find(u8, snap.items, "$ echo before-fx") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+}
+
+test "suspend from resized full transcript and resized file approval preserves primary screen" {
+    const alloc = std.testing.allocator;
+    for ([_]shell_runtime.AlternateScreenOwner{ .full_transcript, .file_approval }) |owner| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const out_path = "suspend_resized_alt.out";
+        const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+        var shell = TranscriptRuntime{
+            .stdout_file = out_file,
+            .sync_updates_enabled = false,
+            .layout = layoutForShutdownTest(80, 24),
+        };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{};
+
+        try seedPrimaryScreenForLeaveTest(alloc, &shell, &metrics, 7);
+        switch (owner) {
+            .full_transcript => try openFullTranscript(alloc, &terminal, &shell, &metrics),
+            .file_approval => {
+                try enterApprovalScreen(&terminal, &shell, &metrics);
+                try setApprovalScreenMouseTracking(&terminal, &shell, &metrics, true);
+            },
+            else => unreachable,
+        }
+        try writeLifecycleTerminalBytes(&shell, &metrics, "\x1b[2J\x1b[1;1HAlternate view");
+
+        const next_layout = layoutForShutdownTest(54, 12);
+        try shell.shadow_vt.?.resize(next_layout.cols, next_layout.rows);
+        try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, false);
+        try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, true);
+
+        suspendTerminalForJobControl(&terminal, &shell, &metrics);
+        shell.stdout_file.close(io_mod.getIo());
+
+        var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+        defer read_file.close(io_mod.getIo());
+        const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+        defer alloc.free(bytes);
+
+        try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.none, terminal.alternate_screen_owner);
+        try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+        try std.testing.expect(std.mem.find(u8, bytes, "\x1b[1;1H\x1b[J") == null);
+        try std.testing.expect(shell.shadow_vt.?.saved_normal_screen == null);
+
+        var snap: std.ArrayList(u8) = .empty;
+        defer snap.deinit(alloc);
+        try shell.shadow_vt.?.snapshot(&snap);
+        try std.testing.expect(std.mem.find(u8, snap.items, "$ echo before-fx") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_SENTINEL") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+    }
+}
+
+test "shutdown from unresized full transcript still erases from committed footer top" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "shutdown_unresized_ctrlo.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .sync_updates_enabled = false,
+        .layout = layoutForShutdownTest(80, 24),
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    try seedPrimaryScreenForLeaveTest(alloc, &shell, &metrics, 7);
+    try openFullTranscript(alloc, &terminal, &shell, &metrics);
+    try writeLifecycleTerminalBytes(&shell, &metrics, "\x1b[2J\x1b[1;1HFull transcript view");
+
+    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[7;1H\x1b[J") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b7") == null);
+
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(alloc);
+    try shell.shadow_vt.?.snapshot(&snap);
+    try std.testing.expect(std.mem.find(u8, snap.items, "$ echo before-fx") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+}
+
+test "shutdown with pending inline terminal reset preserves primary conversation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "shutdown_pending_inline_reset.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .sync_updates_enabled = false,
+        .layout = layoutForShutdownTest(80, 24),
+    };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    try seedPrimaryScreenForLeaveTest(alloc, &shell, &metrics, 7);
+    try shell.requestTerminalReset(&metrics);
+    try std.testing.expect(shell.terminal_reset_pending);
+
+    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[1;1H\x1b[J") == null);
+
+    var snap: std.ArrayList(u8) = .empty;
+    defer snap.deinit(alloc);
+    try shell.shadow_vt.?.snapshot(&snap);
+    try std.testing.expect(std.mem.find(u8, snap.items, "$ echo before-fx") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_SENTINEL") != null);
+    try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
 }
 
 test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs up" {

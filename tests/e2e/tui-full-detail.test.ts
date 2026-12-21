@@ -14,7 +14,7 @@ const { FAKE_GATEWAY_MODEL, TmuxSession, shellQuote, fakeGatewaySse, startFakeGa
   hasEmptyComposer,
 } = await import("./tmux-helpers");
 
-const { FX_BIN } = await import("../evals/eval-helpers");
+const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const TIMEOUT = 30_000;
 // The hint row Ctrl+O shows at the bottom; it also says Ctrl+O is open.
 const HINT = "esc close · pgup/pgdn scroll";
@@ -141,7 +141,7 @@ function setup(
   responses: (Response | ((body: string) => Response | Promise<Response>))[],
   options: Parameters<typeof startFakeGateway>[1] = {},
 ) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-full-detail-")));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
@@ -369,7 +369,7 @@ describe("Ctrl+O full detail", () => {
         ["┃ Try the blocked route"],
         ["Blocked by the content filter · retrying (try 2)"],
         [`    gateway · ${MODEL} · content filter`],
-        ["Connection lost · retrying (try 3)"],
+        ["Response ended early · retrying (try 3)"],
         [`    gateway · ${MODEL} · interrupted`],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],

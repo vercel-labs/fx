@@ -149,6 +149,10 @@ pub const TerminalState = struct {
     original_termios: std.posix.termios = undefined,
     raw_enabled: bool = false,
     alternate_screen_owner: AlternateScreenOwner = .none,
+    /// Monotonic count of transitions into a non-`.none` alternate screen
+    /// (`app_lifecycle.setAlternateScreenOwner`), so a screen that opens and
+    /// closes between two snapshots is still detected.
+    alternate_screens_opened: u32 = 0,
     alternate_frame_layout: frame_layout.CommittedLayoutSnapshot = .{},
     alternate_mouse_tracking_active: bool = false,
     signal_handler_installed: bool = false,

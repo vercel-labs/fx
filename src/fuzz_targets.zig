@@ -5,6 +5,7 @@
 //! file imported here and an entry in the registry.
 
 test {
+    _ = @import("acp/acp_decode_fuzz.zig");
     _ = @import("acp/command_output_text.zig");
     _ = @import("acp/history_pages.zig");
     _ = @import("acp/jsonrpc.zig");
@@ -15,6 +16,7 @@ test {
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/execution_memory.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
+    _ = @import("core/file_links/file_links.zig");
     _ = @import("core/agent/question_form.zig");
     _ = @import("core/auth/credentials.zig");
     _ = @import("core/auth/google_oauth.zig");
@@ -24,6 +26,7 @@ test {
     _ = @import("core/talker/reply.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/google.zig");
+    _ = @import("usage/token_pass.zig");
     _ = @import("core/auth/pending_revocation.zig");
     _ = @import("core/mcp_host/dropped_logins.zig");
     _ = @import("core/auth/oauth_session.zig");

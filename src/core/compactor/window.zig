@@ -147,6 +147,96 @@ pub const Size = struct {
     }
 };
 
+/// An automatic compaction that left the request after it at this share of
+/// the last request sent before it, or more, made no progress.
+const no_progress_percent: usize = 90;
+/// After such a compaction, automatic compaction waits until the request has
+/// grown by this share of the usable input tokens.
+const regrowth_percent: usize = 10;
+/// After this many such compactions in one turn, the turn stops instead of
+/// compacting again.
+const max_no_progress_compactions: usize = 3;
+
+/// What the turn does about compaction at a request
+/// (`tests/tla/compaction/CompactionHold.tla`).
+pub const Next = enum {
+    /// Send the request as it is.
+    send,
+    compact,
+    /// Compaction is due, but the last automatic one made no progress and
+    /// the request has not grown enough since: send it as it is.
+    hold,
+    /// Compaction is due, but automatic compactions in this turn made no
+    /// progress too often: end the turn.
+    stop,
+};
+
+/// What one turn's automatic compactions achieved. The turn keeps it and
+/// feeds it each request's size; every method is pure. Sizes are fx's own
+/// estimate of a request, measured the same way before and after a
+/// compaction, so the two compare in one unit.
+pub const Headway = struct {
+    /// Automatic compactions in this turn that made no progress.
+    no_progress: usize = 0,
+    /// The size of the last request sent before the last automatic
+    /// compaction, until the request after it is measured.
+    before_tokens: ?usize = null,
+    /// While set, automatic compaction waits for a request of this size.
+    hold_until_tokens: ?usize = null,
+    /// The size of the last request the turn sent.
+    sent_tokens: ?usize = null,
+
+    /// After deciding to send a request of `request_tokens` as it is.
+    pub fn sent(self: Headway, request_tokens: usize) Headway {
+        var after = self;
+        after.sent_tokens = request_tokens;
+        return after;
+    }
+
+    /// After an automatic compaction of a request of `request_tokens`. It
+    /// made progress only against the last request the turn sent: a
+    /// compaction that removes no more than the newest step adds would run
+    /// again at the next step. Without one, against `request_tokens`. A
+    /// manual, overflow or refold compaction is not recorded.
+    pub fn compacted(self: Headway, request_tokens: usize) Headway {
+        var after = self;
+        after.before_tokens = self.sent_tokens orelse request_tokens;
+        return after;
+    }
+
+    /// After measuring the first request since the compaction, of
+    /// `after_tokens`. Without a recorded automatic compaction, unchanged.
+    pub fn measured(self: Headway, after_tokens: usize, size: Size) Headway {
+        const before = self.before_tokens orelse return self;
+        var after = self;
+        after.before_tokens = null;
+        if (@as(u128, after_tokens) * 100 < @as(u128, before) * no_progress_percent) {
+            after.hold_until_tokens = null;
+            return after;
+        }
+        after.no_progress += 1;
+        const regrowth = if (size.usable_tokens) |usable| size.estimate(percentOf(usable, regrowth_percent)) else 0;
+        after.hold_until_tokens = after_tokens +| regrowth;
+        return after;
+    }
+
+    /// What to do at a request of `request_tokens`, measured as the
+    /// compaction's own sizes are, with `size` measured for the same request.
+    /// `forced` is a compaction the turn must run whatever came before: an
+    /// overflow recovery, a manual `/compact`, or a refold of kept reasoning.
+    /// A request that cannot be sent is not held, but still stops the turn
+    /// once the compactions made no progress too often.
+    pub fn next(self: Headway, size: Size, request_tokens: usize, forced: bool) Next {
+        if (forced) return .compact;
+        if (!size.due()) return .send;
+        if (self.hold_until_tokens) |until| {
+            if (request_tokens < until and !size.required()) return .hold;
+        }
+        if (self.no_progress >= max_no_progress_compactions) return .stop;
+        return .compact;
+    }
+};
+
 /// Request size, in tokens, at which automatic compaction starts: `percent`
 /// of the model's usable input.
 fn compactAtTokens(capabilities: model_capabilities.Capabilities, percent: u8) ?usize {
@@ -163,9 +253,20 @@ fn percentOf(tokens: usize, percent: usize) usize {
 fn usableInputTokens(capabilities: model_capabilities.Capabilities) ?usize {
     const context_window = capabilities.context_window orelse return null;
     const context_tokens: usize = @intCast(context_window);
-    // Reserve exactly what the request asks for; that limit is always below the window.
-    const output_tokens: usize = model_capabilities.requestOutputTokens(capabilities) orelse return context_tokens;
+    // Reserve exactly what the request asks for; that limit is always below
+    // the window. Some providers, such as GLM-5, refuse a request whose input
+    // and output limit exceed the window, so all of it stays reserved.
+    const output_tokens: usize = model_capabilities.requestOutputTokens(capabilities) orelse
+        replyRoomWithoutOutputLimit(context_window);
     return context_tokens - output_tokens;
+}
+
+/// The room a model whose catalog gives no output limit keeps for a reply:
+/// what a limit as large as the window is bounded to. Such a request sends
+/// no limit, so without this room a summary request could fill the window
+/// and leave the reply nothing.
+fn replyRoomWithoutOutputLimit(context_window: u32) usize {
+    return model_capabilities.requestOutputTokens(.{ .context_window = context_window, .max_output_tokens = context_window }) orelse 0;
 }
 
 const textTokens = token_estimate.textTokens;
@@ -176,9 +277,16 @@ const Recent = struct { cut: types.ContextHistoryCut, tokens: usize = 0 };
 /// Where the kept part starts: the newest complete execution steps within
 /// `target` tokens and `max_turns` turns. A newest step larger than `target`
 /// is not kept. Payloads are measured, never shortened.
+///
+/// With a nonzero `open_target`, the last of `history` is a turn in progress
+/// and its newest step holds results the model has not answered yet. That
+/// step stays within `open_target`, the room after compaction, even past
+/// `target`; summarized, its results would reach the model only as notes.
+/// The steps before it still need `target`.
 fn selectRecentContext(
     history: []const HistoryTurn,
     target: usize,
+    open_target: usize,
     input_capacity: ?usize,
     provider: ?model_provider.ProviderSelection,
     max_turns: usize,
@@ -250,7 +358,8 @@ fn selectRecentContext(
                 note_index -= 1;
                 cost +|= textTokens(execution.context_notes[note_index].text);
             }
-            if (!selected_any and cost > target) break :history_scan;
+            const unanswered = open_target > 0 and index + 1 == history.len and step_index + 1 == execution.tool_steps.len;
+            if (!selected_any and cost > (if (unanswered) @max(target, open_target) else target)) break :history_scan;
             if (input_capacity) |capacity| {
                 if (!selected_any and cost >= capacity) break :history_scan;
             }
@@ -297,7 +406,8 @@ pub const Window = struct {
     /// the rest of the turn in progress, which lives outside the history.
     kept: []HistoryTurn,
     cut: types.ContextHistoryCut,
-    /// Token budget of the part kept unchanged.
+    /// Token budget of the part kept unchanged. The newest step of a turn in
+    /// progress may use more, up to the room after compaction.
     kept_tokens: usize,
     /// Estimated tokens of the part kept unchanged.
     kept_used: usize = 0,
@@ -320,9 +430,10 @@ pub fn choose(
     route: model_provider.ProviderSelection,
     trace_ctx: debug_trace.TraceContext,
 ) !?Window {
-    var kept = percentOf(size.conversationTokens(), kept_percent);
+    const room = size.conversationTokens();
+    var kept = percentOf(room, kept_percent);
     while (true) {
-        const window = try split(arena, history, active, kept, size.usable_tokens, route);
+        const window = try split(arena, history, active, kept, room, size.usable_tokens, route);
         if (window.older.len > 0) return window;
         if (!size.required()) return null;
         if (kept == 0) {
@@ -343,18 +454,21 @@ pub fn chooseEverything(
     size: Size,
     route: model_provider.ProviderSelection,
 ) !?Window {
-    const window = try split(arena, history, active, 0, size.usable_tokens, route);
+    const window = try split(arena, history, active, 0, 0, size.usable_tokens, route);
     return if (window.older.len > 0) window else null;
 }
 
 /// Splits the context: the newest turns stay unchanged, at most
 /// `max_kept_turns` of them within `kept_tokens`; everything older is
-/// compacted. `kept_tokens == 0` keeps nothing.
+/// compacted. The newest step of the turn in progress, `active`, may use
+/// `room`, the room after compaction, instead (`selectRecentContext`).
+/// `kept_tokens == 0` keeps nothing.
 fn split(
     arena: Allocator,
     history: []const HistoryTurn,
     active: ?types.AssistantHistoryTurn,
     kept_tokens: usize,
+    room: usize,
     input_capacity: ?usize,
     route: model_provider.ProviderSelection,
 ) !Window {
@@ -364,7 +478,7 @@ fn split(
     const recent: Recent = if (kept_tokens == 0)
         .{ .cut = .{ .turns = history_range.rawHistoryTurnCount(combined.items) } }
     else
-        selectRecentContext(combined.items, kept_tokens, input_capacity, route, max_kept_turns);
+        selectRecentContext(combined.items, kept_tokens, if (active != null) room else 0, input_capacity, route, max_kept_turns);
     var cut = recent.cut;
     if (active) |turn| {
         // The unfinished turn lives outside `history`; compacting all of it
@@ -436,6 +550,42 @@ test "compactor input budget follows normal model capacity" {
     try testing.expectEqual(@as(?usize, null), usableInputTokens(.{}));
 }
 
+test "a model without an output limit keeps room for the summary reply" {
+    // A catalog entry with a context window and no output limit, such as
+    // 131,072 tokens and `max_tokens: 0`. The summary request sends no output
+    // limit, so the provider stops where input and reply fill the window.
+    var size = Size.of(.{ .context_window = 131_072 }, 80);
+    size.request_tokens = 110_000;
+    try testing.expectEqual(@as(?usize, 131_072 - 16_384), size.usable_tokens);
+    const room = size.roomAfterConversation() orelse 0;
+    try testing.expect(131_072 - 110_000 - room >= 16_384);
+    try testing.expect(size.summaryRequestTokens() <= 131_072 - 16_384);
+}
+
+test "a model without an output limit reserves the full-window bound, growing with the window" {
+    try testing.expectEqual(@as(?usize, 32_000 - 4_000), usableInputTokens(.{ .context_window = 32_000 }));
+    try testing.expectEqual(@as(?usize, 131_072 - 16_384), usableInputTokens(.{ .context_window = 131_072 }));
+    try testing.expectEqual(@as(?usize, 1_000_000 - 65_536), usableInputTokens(.{ .context_window = 1_000_000 }));
+    var previous: usize = 0;
+    var window: u32 = 8_000;
+    while (window <= 2_000_000) : (window += 8_000) {
+        const usable = usableInputTokens(.{ .context_window = window }).?;
+        try testing.expect(usable >= previous);
+        try testing.expect(usable < window);
+        previous = usable;
+    }
+}
+
+test "a model with an output limit keeps its reservation" {
+    // Providers such as GLM-5 refuse a request whose input and output limit
+    // exceed the window, so the full catalog limit stays reserved.
+    try testing.expectEqual(@as(?usize, 202_800 - 131_100), usableInputTokens(.{ .context_window = 202_800, .max_output_tokens = 131_100 }));
+    try testing.expectEqual(@as(?usize, 200_000 - 128_000), usableInputTokens(.{ .context_window = 200_000, .max_output_tokens = 128_000 }));
+    try testing.expectEqual(@as(?usize, 128_000 - 16_000), usableInputTokens(.{ .context_window = 128_000, .max_output_tokens = 128_000 }));
+    try testing.expectEqual(@as(?usize, 1_000_000 - 128_000), usableInputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 128_000 }));
+    try testing.expectEqual(@as(?usize, 1_000_000 - 65_536), usableInputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
+}
+
 test "retained context budgets provider replay on completed exchanges" {
     const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "fixture/model" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"" ++ text_utils.repeat("r", 80_000) ++ "\"}}}]" };
     var steps = [_]types.ToolExecutionStep{
@@ -451,10 +601,10 @@ test "retained context budgets provider replay on completed exchanges" {
     // Counted for the model that wrote it, the replay makes the newest step
     // larger than the kept budget, so all of it is compacted.
     const same_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/model" };
-    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 5_990, 119_808, same_model, max_kept_turns).cut);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 5_990, 0, 119_808, same_model, max_kept_turns).cut);
     // Another model never receives it, so the steps are small and two stay.
     const other_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/other" };
-    const kept = selectRecentContext(&history, 5_990, 119_808, other_model, max_kept_turns);
+    const kept = selectRecentContext(&history, 5_990, 0, 119_808, other_model, max_kept_turns);
     try testing.expectEqual(@as(usize, 1), kept.cut.tool_steps);
     try testing.expect(kept.tokens > 0 and kept.tokens <= 5_990);
 }
@@ -467,7 +617,7 @@ test "retained context budgets replay on standalone assistant replies" {
     };
     const history = [_]HistoryTurn{ .{ .assistant = turn }, .{ .assistant = turn }, .{ .assistant = turn } };
     const same_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/model" };
-    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 5_990, 119_808, same_model, max_kept_turns).cut.turns);
+    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 5_990, 0, 119_808, same_model, max_kept_turns).cut.turns);
 }
 
 test "retained context keeps or compacts a parallel tool exchange whole without shortening results" {
@@ -490,11 +640,11 @@ test "retained context keeps or compacts a parallel tool exchange whole without 
     };
     // Room for both results keeps the current turn; the oldest turn is
     // always compacted.
-    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 100_000, null, selection, max_kept_turns).cut);
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 100_000, 0, null, selection, max_kept_turns).cut);
     // Too little room for both compacts the exchange whole, never one result
     // of it, and so does a model that could not take it.
-    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 5000, null, selection, max_kept_turns));
-    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 100_000, 10_000, selection, max_kept_turns));
+    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 5000, 0, null, selection, max_kept_turns));
+    try testing.expectEqual(Recent{ .cut = .{ .turns = 2 } }, selectRecentContext(&history, 100_000, 0, 10_000, selection, max_kept_turns));
     try testing.expectEqualStrings(body, results[0].output);
     try testing.expectEqualStrings(body, results[1].output);
 }
@@ -503,8 +653,8 @@ test "retained context keeps at most the requested number of turns" {
     var history: [6]HistoryTurn = undefined;
     for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
     // The oldest turn is always compacted.
-    try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, 100_000, null, selection, 6).cut.turns);
-    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 100_000, null, selection, 4).cut.turns);
+    try testing.expectEqual(@as(usize, 1), selectRecentContext(&history, 100_000, 0, null, selection, 6).cut.turns);
+    try testing.expectEqual(@as(usize, 2), selectRecentContext(&history, 100_000, 0, null, selection, 4).cut.turns);
 }
 
 test "automatic compaction starts at the configured share of usable input" {
@@ -597,11 +747,11 @@ test "the window keeps the newest turns and compacts the rest" {
     var history: [7]HistoryTurn = undefined;
     history[0] = .{ .compacted_summary = .{ .summary = @constCast("earlier checkpoint"), .removed_turn_count = 3, .compaction_count = 1 } };
     for (history[1..]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
-    const window = try split(arena, &history, null, 100_000, null, selection);
+    const window = try split(arena, &history, null, 100_000, 0, null, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 2 }, window.cut);
     try testing.expectEqualStrings("earlier checkpoint", window.earlier.?);
     try testing.expectEqual(@as(usize, 4), window.retained_history.len);
-    const everything = try split(arena, &history, null, 0, null, selection);
+    const everything = try split(arena, &history, null, 0, 0, null, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 6 }, everything.cut);
     try testing.expectEqual(@as(usize, 0), everything.retained_history.len);
 }
@@ -624,11 +774,11 @@ test "the window ends an unfinished turn at its completed exchange" {
         .assistant = @constCast(""),
         .execution = .{ .tool_steps = @constCast(&steps) },
     };
-    const active = try split(arena_state.allocator(), &.{}, turn, 800, 4_000, selection);
+    const active = try split(arena_state.allocator(), &.{}, turn, 800, 100_000, 4_000, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 1 }, active.cut);
     try testing.expectEqual(@as(usize, 1), active.older.len);
     try testing.expectEqual(@as(usize, 0), active.retained_history.len);
-    const saved = try split(arena_state.allocator(), &.{.{ .assistant = turn }}, null, 800, 4_000, selection);
+    const saved = try split(arena_state.allocator(), &.{.{ .assistant = turn }}, null, 800, 0, 4_000, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, saved.cut);
     try testing.expectEqual(@as(usize, 0), saved.retained_history.len);
 }
@@ -653,7 +803,7 @@ test "what stays after the cut includes the rest of an unfinished turn" {
         .assistant = @constCast(""),
         .execution = .{ .tool_steps = @constCast(&steps) },
     };
-    const window = try split(arena_state.allocator(), &.{}, turn, 800, 4_000, selection);
+    const window = try split(arena_state.allocator(), &.{}, turn, 800, 800, 4_000, selection);
     try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 1 }, window.cut);
     // The unfinished turn is not in the history, so nothing of it is retained
     // there, but its newest call stays in the conversation.
@@ -662,6 +812,94 @@ test "what stays after the cut includes the rest of an unfinished turn" {
     const kept_steps = window.kept[0].assistant.execution.tool_steps;
     try testing.expectEqual(@as(usize, 1), kept_steps.len);
     try testing.expectEqualStrings("small-read", kept_steps[0].tool_calls[0].id);
+}
+
+/// A turn in progress of 13 steps that alternate a file read and a short
+/// shell command, the newest a read of `newest` bytes whose results the model
+/// has not answered yet. Arena-owned.
+fn openTurnOfReads(arena: Allocator, newest: usize) !types.AssistantHistoryTurn {
+    const read = text_utils.repeat("record 0: regular line of the data file\n", 375);
+    const steps = try arena.alloc(types.ToolExecutionStep, 13);
+    for (steps, 0..) |*step, index| {
+        const id = try arena.print("call-{d}", .{index});
+        const name: []const u8 = if (index % 2 == 0) "read_file" else "shell";
+        const body: []u8 = if (index + 1 == steps.len) newest_body: {
+            const bytes = try arena.alloc(u8, newest);
+            for (bytes, 0..) |*byte, at| byte.* = if (at % 6 == 5) ' ' else 'w';
+            break :newest_body bytes;
+        } else try arena.dupe(u8, if (index % 2 == 0) read else "data/f-01.txt 1B808");
+        const calls = try arena.alloc(types.ToolCall, 1);
+        calls[0] = .{ .id = id, .name = name, .arguments_json = "{}" };
+        const results = try arena.alloc(types.PersistedToolResult, 1);
+        results[0] = .{ .tool_call_id = id, .tool_name = @constCast(name), .status = .success, .output = body, .output_bytes = body.len, .stored_output_bytes = body.len };
+        step.* = .{ .tool_calls = calls, .tool_results = results };
+    }
+    return .{
+        .user = .{ .text = @constCast("Process the files in order, one per step.") },
+        .assistant = @constCast(""),
+        .execution = .{ .tool_steps = steps },
+    };
+}
+
+/// The sizes of a long turn on a model with 84,000 tokens of usable input at
+/// its second compaction: compacting at 67,200, a fixed part of 5,839, the
+/// provider counting a quarter more than fx. The kept share is about 3,500
+/// tokens; the conversation may use about 8,800 after compaction.
+const long_turn_size: Size = .{
+    .compact_at_tokens = 67_200,
+    .usable_tokens = 84_000,
+    .fixed_tokens = 5_839,
+    .request_tokens = 71_197,
+    .correction = .{ .estimated = 53_494, .measured = 66_650 },
+};
+
+test "the newest step of a turn in progress stays when it fits the room after compaction, though not the kept share" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const active = try openTurnOfReads(arena, 15_000);
+    const newest = executionStepTokens(active.execution.tool_steps[12], selection);
+    try testing.expect(newest > percentOf(long_turn_size.conversationTokens(), kept_percent));
+    try testing.expect(newest < long_turn_size.conversationTokens());
+    const window = (try choose(arena, &.{}, active, long_turn_size, selection, .{})).?;
+    // The steps before it are compacted, since the kept share is used up;
+    // the newest step stays word for word.
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 12 }, window.cut);
+    try testing.expect(window.splitsLastTurn());
+    const kept_steps = window.kept[0].assistant.execution.tool_steps;
+    try testing.expectEqual(@as(usize, 1), kept_steps.len);
+    try testing.expectEqualStrings("call-12", kept_steps[0].tool_calls[0].id);
+    try testing.expectEqual(@as(usize, 15_000), kept_steps[0].tool_results[0].output.len);
+    try testing.expect(window.kept_used >= newest and window.kept_used > window.kept_tokens);
+    // A provider's block still covers every finished step of the turn.
+    const provider = try atTurnStart(arena, &.{}, active, window);
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 13 }, provider.cut);
+    // So does a compaction that keeps nothing.
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 13 }, (try chooseEverything(arena, &.{}, active, long_turn_size, selection)).?.cut);
+}
+
+test "the newest step of a turn in progress past the room after compaction is compacted, as before" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const active = try openTurnOfReads(arena, 40_000);
+    try testing.expect(executionStepTokens(active.execution.tool_steps[12], selection) > long_turn_size.conversationTokens());
+    const window = (try choose(arena, &.{}, active, long_turn_size, selection, .{})).?;
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 13 }, window.cut);
+    try testing.expectEqual(@as(usize, 0), window.kept_used);
+    // Never shortened: the step is compacted whole.
+    try testing.expectEqual(@as(usize, 40_000), active.execution.tool_steps[12].tool_results[0].output.len);
+}
+
+test "only the newest step of a turn in progress gets the room after compaction, not a finished turn's" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const finished = try openTurnOfReads(arena, 15_000);
+    const history = [_]HistoryTurn{ .{ .assistant = .{ .user = .{ .text = @constCast("old request") }, .assistant = @constCast("old answer") } }, .{ .assistant = finished } };
+    const window = (try choose(arena, &history, null, long_turn_size, selection, .{})).?;
+    // Its answered newest step is over the kept share, so it is compacted.
+    try testing.expectEqual(types.ContextHistoryCut{ .turns = 2 }, window.cut);
 }
 
 test "nothing is compacted unless it is due or required" {
@@ -693,4 +931,106 @@ test "a request after the conversation gets what the conversation leaves" {
     try testing.expectEqual(@as(?usize, null), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000 }).roomAfterConversation());
     try testing.expectEqual(@as(?usize, null), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 120_000 }).roomAfterConversation());
     try testing.expectEqual(@as(?usize, null), (Size{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .request_tokens = 100_000, .overflow = true }).roomAfterConversation());
+}
+
+test "an automatic compaction that left the request at 90% of its size or more holds the next until the request grows by a tenth of the usable input" {
+    // 100,000 usable at 80%: compaction is due from 80,000.
+    const size: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000 };
+    var due = size;
+    due.request_tokens = 90_000;
+    const fresh: Headway = .{};
+    try testing.expectEqual(Next.compact, fresh.next(due, 90_000, false));
+    var below = size;
+    below.request_tokens = 79_999;
+    try testing.expectEqual(Next.send, fresh.next(below, 79_999, false));
+
+    // 89,999 after 100,000 is progress; 90,000 is not.
+    const shrank = fresh.compacted(100_000).measured(89_999, size);
+    try testing.expectEqual(@as(usize, 0), shrank.no_progress);
+    try testing.expectEqual(@as(?usize, null), shrank.hold_until_tokens);
+    try testing.expectEqual(@as(?usize, null), shrank.before_tokens);
+    const stuck = fresh.compacted(100_000).measured(90_000, size);
+    try testing.expectEqual(@as(usize, 1), stuck.no_progress);
+    try testing.expectEqual(@as(?usize, 100_000), stuck.hold_until_tokens);
+
+    // Held below 100,000, compacted from it.
+    try testing.expectEqual(Next.hold, stuck.next(due, 99_999, false));
+    var grown = size;
+    grown.request_tokens = 100_000;
+    try testing.expectEqual(Next.compact, stuck.next(grown, 100_000, false));
+    // Not due: sent either way.
+    try testing.expectEqual(Next.send, stuck.next(below, 79_999, false));
+    // A shrinking compaction ends the hold.
+    try testing.expectEqual(Next.compact, stuck.compacted(100_000).measured(50_000, size).next(due, 90_000, false));
+    // A request measured with no automatic compaction before it changes nothing.
+    try testing.expectEqual(stuck, stuck.measured(10, size));
+}
+
+test "overflow recovery, a manual compaction and a refold are never held or stopped" {
+    const size: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000, .request_tokens = 90_000 };
+    const held: Headway = .{ .no_progress = 1, .hold_until_tokens = 100_000 };
+    try testing.expectEqual(Next.hold, held.next(size, 90_000, false));
+    try testing.expectEqual(Next.compact, held.next(size, 90_000, true));
+    const spent: Headway = .{ .no_progress = 3 };
+    try testing.expectEqual(Next.stop, spent.next(size, 90_000, false));
+    try testing.expectEqual(Next.compact, spent.next(size, 90_000, true));
+    // Forced also below the compaction point.
+    try testing.expectEqual(Next.compact, (Headway{}).next(.{ .compact_at_tokens = 80_000, .usable_tokens = 100_000, .request_tokens = 10 }, 10, true));
+}
+
+test "the third automatic compaction without progress in a turn stops the turn at the next one due" {
+    // A tenth of 1,000,000 usable is 100,000; every request here fits.
+    const size: Size = .{ .compact_at_tokens = 50_000, .usable_tokens = 1_000_000 };
+    var headway: Headway = .{};
+    var request: usize = 50_000;
+    for (0..3) |_| {
+        var due = size;
+        due.request_tokens = request;
+        try testing.expectEqual(Next.compact, headway.next(due, request, false));
+        headway = headway.compacted(request).measured(request, size);
+        request += 100_000;
+    }
+    try testing.expectEqual(@as(usize, 3), headway.no_progress);
+    var held = size;
+    held.request_tokens = request - 1;
+    try testing.expectEqual(Next.hold, headway.next(held, request - 1, false));
+    var due = size;
+    due.request_tokens = request;
+    try testing.expectEqual(Next.stop, headway.next(due, request, false));
+    // Two are not enough, and compactions that made progress do not count.
+    const two: Headway = .{ .no_progress = 2 };
+    try testing.expectEqual(Next.compact, two.next(due, request, false));
+}
+
+test "an automatic compaction made progress only against the last request sent" {
+    const size: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000 };
+    // The turn sent 85,000, then a step added 10,000. A compaction back to
+    // 85,000 left the request where it was: no progress, though it took
+    // 10.5% off the request it compacted.
+    const stuck = (Headway{}).sent(85_000).compacted(95_000).measured(85_000, size);
+    try testing.expectEqual(@as(usize, 1), stuck.no_progress);
+    // Below 90% of the request sent is progress.
+    const shrank = (Headway{}).sent(85_000).compacted(95_000).measured(76_499, size);
+    try testing.expectEqual(@as(usize, 0), shrank.no_progress);
+    // At a turn's first request nothing was sent yet: the request itself counts.
+    try testing.expectEqual(@as(usize, 0), (Headway{}).compacted(95_000).measured(85_000, size).no_progress);
+}
+
+test "a request that cannot be sent is not held" {
+    const held: Headway = .{ .no_progress = 1, .hold_until_tokens = 200_000 };
+    const over: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000, .request_tokens = 100_001 };
+    try testing.expectEqual(Next.compact, held.next(over, 100_001, false));
+    const at: Size = .{ .compact_at_tokens = 80_000, .usable_tokens = 100_000, .request_tokens = 100_000 };
+    try testing.expectEqual(Next.hold, held.next(at, 100_000, false));
+}
+
+test "the regrowth a hold waits for is in fx's estimate when the provider counts more" {
+    // The provider counts a third more: a tenth of 120,000 usable is 9,000
+    // estimated tokens.
+    const size: Size = .{ .compact_at_tokens = 96_000, .usable_tokens = 120_000, .correction = .{ .estimated = 30_000, .measured = 40_000 } };
+    const stuck = (Headway{}).compacted(80_000).measured(80_000, size);
+    try testing.expectEqual(@as(?usize, 89_000), stuck.hold_until_tokens);
+    // Without a usable size there is no compaction point, so nothing is due.
+    const unknown = (Headway{}).compacted(80_000).measured(80_000, .{ .compact_at_tokens = null, .usable_tokens = null });
+    try testing.expectEqual(@as(?usize, 80_000), unknown.hold_until_tokens);
 }

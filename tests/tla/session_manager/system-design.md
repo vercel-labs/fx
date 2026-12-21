@@ -2606,6 +2606,19 @@ not drop the cached prompt):
     and the next turn decides again (D106)"). The next turn decides
     against the block and the kept turns and runs as asked. Sending
     the update after the kept steps needs a live provider check.
+  - **Model picked for a refused request:** when the person picks another
+    model, with an effort and a speed, for a request the old model refused,
+    and none of the turn's steps has a reply after the newest checkpoint,
+    the turn decides again for the picked model, as after a compaction
+    (`tests/tla/compaction/ProviderCompaction.tla` PickBeforeReply). A model
+    that takes effort changes as messages gets the anchor and the picked
+    effort as the turn's update, checked against the levels fx reads for it
+    then; any other model gets the picked effort as its own `reasoning`, and
+    the turn saves no `turn_effort` item, as any turn on such a model. The
+    turn's next save then writes it whole again, as above. A pick after a
+    step with a reply keeps the turn's bytes, so on a model that takes
+    effort changes as messages the rest of that turn runs at the effort the
+    turn decided as it started.
   - **Recovery:** a recovered turn keeps the effort and update its first
     attempt saved.
   - **Refused updates:** when the model's own provider fails, the AI

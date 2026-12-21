@@ -627,6 +627,25 @@ test "runtime routes configured inputs and backend selection through provider" {
     try std.testing.expect(test_secondary_backend.eql(fake.last_backend.?));
 }
 
+test "empty preferred backend override disables search without falling back or calling provider" {
+    const alloc = std.testing.allocator;
+    const empty = [_]web_search_contract.SearchBackendId{};
+    var fake = FakeProvider{ .preferred_backends = &empty };
+    var runtime = Runtime.init(.{
+        .provider = fake.provider(),
+        .api_key = "provider-key",
+        .worker_model = "provider/private-worker",
+        .gateway_retry_count = 2,
+        .gateway_chat_url = "https://gateway.test/chat",
+    });
+    defer runtime.deinit();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const input = web_search_contract.Request{ .query = "latest Zig release" };
+
+    try std.testing.expectError(error.UnsupportedWebSearchFeatures, runtime.execute(alloc, input, &cancel_flag));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
 test "a refused configured value fails the search before the provider runs" {
     const alloc = std.testing.allocator;
     var fake = FakeProvider{};

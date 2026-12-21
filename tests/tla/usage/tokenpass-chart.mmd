@@ -1,0 +1,46 @@
+%% The Token Pass block of /usage, design a of TokenPassUsage.tla,
+%% as a person sees it. States marked BREAKS are the planted
+%% defects of check.sh; each note names the rule that catches it and the
+%% shortest path to it.
+%% Left out: the floor and timer ticks, AI Gateway answers that change
+%% nothing on screen, and a second process (one process per run here).
+stateDiagram-v2
+    [*] --> NotAsked
+    NotAsked: Not asked yet (fx started, /usage never opened)
+    Asking: /usage open, Token Pass block waiting for its first answer
+    NoPass: No Token Pass block (the team has no pass)
+    MonthlyOnly: Monthly credit line only (Plus, $30 plan, older AI Gateway, or month used up)
+    FiveHour: 5-hour line and monthly line ($5 plan)
+    Kept: Last answer kept with its age (the credits request failed)
+    StartsOver: Block empty again (you switched sign-in or team)
+
+    NotAsked --> Asking: you open /usage or run fx usage
+    Asking --> NoPass: AI Gateway says token_pass is null
+    Asking --> MonthlyOnly: the answer has no 5-hour window
+    Asking --> FiveHour: the answer has a 5-hour window and credit left
+    Asking --> Kept: the credits request fails
+    FiveHour --> FiveHour: refresh (ctrl+r or the timer), window fills or resets
+    FiveHour --> MonthlyOnly: refresh, and the month's credit is used up
+    MonthlyOnly --> FiveHour: refresh, and a window comes back
+    FiveHour --> Kept: refresh fails
+    MonthlyOnly --> Kept: refresh fails
+    Kept --> FiveHour: the next refresh answers
+    FiveHour --> StartsOver: you switch sign-in or team
+    MonthlyOnly --> StartsOver: you switch sign-in or team
+    StartsOver --> Asking: the new sign-in's first refresh
+
+    state "BREAKS WindowOnlyWhenSent: 5-hour line on Plus (null window drawn as 0%)" as BadNull
+    state "BREAKS CreditsSurviveReportRefusal: Hobby team, no block (credits asked only after a report)" as BadHobby
+    state "BREAKS KeepLastAnswer: block vanishes after one failed request" as BadClear
+    state "BREAKS StampOwnIdentity: another team's numbers after a switch" as BadOther
+    state "BREAKS NoFetchBeforeOpen: AI Gateway asked at startup" as BadWarm
+    state "BREAKS RefreshAsksTokenPass: today's /usage, no block for a team with a pass" as BadCurrent
+    state "BREAKS ReportSurvivesCreditsFailure: spend marked failed because Token Pass failed" as BadReport
+
+    Asking --> BadNull: mutant-null-window, Plus answer
+    Asking --> BadHobby: mutant-report-first, report refused (403)
+    FiveHour --> BadClear: mutant-fail-clears, refresh fails
+    StartsOver --> BadOther: mutant-install-any, the old sign-in's answer arrives
+    NotAsked --> BadWarm: mutant-startup-fetch, fx starts
+    Asking --> BadCurrent: current, the report answers
+    FiveHour --> BadReport: mutant-fail-hides-report, refresh of Token Pass fails

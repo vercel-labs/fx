@@ -59,6 +59,12 @@ pub const SemanticPresentationSink = struct {
     /// is the allocator that made its buffers. Null when the sink shows no tail,
     /// so the stream builds no preview for it.
     assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, update: AssistantTailUpdate) anyerror!void,
+    /// Optional atomic delivery of committed rendered text together with its
+    /// replacement provisional tail from the same chunk, so no frame renders
+    /// between committing the text and installing its replacement tail.
+    /// Takes ownership of `update` only when it returns successfully; `text` is
+    /// borrowed for the duration of the call.
+    text_and_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, text: []const u8, update: AssistantTailUpdate) anyerror!void = null,
     /// How provisional previews render the unfinished last line.
     open_line_preview: assistant_presentation.OpenLinePreview = .decided,
 };
@@ -194,6 +200,8 @@ pub const StreamChunkContext = struct {
     last_byte_was_newline: bool = false,
     trailing_newline_count: u8 = 0,
     first_model_output_at_ms: ?i64 = null,
+    workspace_root: []const u8 = "",
+    file_links: assistant_presentation.FileTargets = .{},
     markdown: assistant_presentation.MarkdownProcessor = .{},
     raw_text: std.ArrayList(u8) = .empty,
     /// Every streamed byte counts as progress for the stall detector: text,
@@ -266,6 +274,7 @@ pub const StreamChunkContext = struct {
     }
 
     pub fn deinit(self: *StreamChunkContext) void {
+        self.file_links.deinit(self.alloc);
         self.markdown.deinit(self.alloc);
         self.raw_text.deinit(self.alloc);
         self.interrupted_source.deinit(self.alloc);
@@ -314,8 +323,10 @@ pub const StreamChunkContext = struct {
         }
         if (self.raw_text.items.len > 0) {
             try flushAssistantStream(self);
+            const restarted_notice = "\n\n↻ Restarted the answer\n\n";
+            const leading_newlines: usize = @min(self.trailing_newline_count, 2);
             try self.hooks.push_text(self.hooks.ctx, .{
-                .assistant_restarted = "\n\n↻ Restarted the answer\n\n",
+                .assistant_restarted = restarted_notice[leading_newlines..],
             });
             debug_trace.logf("agent", "restarting response preview_bytes={d} superseded_preview_bytes={d}", .{
                 self.raw_text.items.len,
@@ -326,6 +337,7 @@ pub const StreamChunkContext = struct {
         }
         self.markdown.deinit(self.alloc);
         self.markdown = .{};
+        self.file_links.deinit(self.alloc);
         self.initial_line_prefix.clearRetainingCapacity();
         self.resetStagedPresentation();
         self.saw_visible_text = false;
@@ -385,6 +397,7 @@ pub const StreamChunkContext = struct {
             );
         }
         self.raw_text.clearRetainingCapacity();
+        self.file_links.deinit(self.alloc);
         self.initial_line_prefix.clearRetainingCapacity();
         self.saw_visible_text = false;
         self.answer_after_tool_pending = false;
@@ -426,6 +439,7 @@ pub const StreamChunkContext = struct {
         if (already_presented) {
             try self.raw_text.appendSlice(self.alloc, source);
             self.response_language_accepted = true;
+            self.recordTextOutput(source);
             return;
         }
         try streamAssistantChunk(self, source);
@@ -670,6 +684,12 @@ fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !voi
     }
     const alloc = stream_ctx.alloc;
     try stream_ctx.raw_text.appendSlice(alloc, chunk);
+    if (stream_ctx.hooks.render_assistant_text) {
+        const raw = stream_ctx.raw_text.items;
+        assistant_presentation.prepareFileLinks(&stream_ctx.file_links, alloc, stream_ctx.workspace_root, raw, raw.len - chunk.len);
+        stream_ctx.markdown.file_links = &stream_ctx.file_links;
+        stream_ctx.staged_markdown.file_links = &stream_ctx.file_links;
+    }
     if (stream_ctx.response_language_staging()) {
         if (!stream_ctx.response_language_hold_until_completion and
             stream_ctx.raw_text.items.len >= stream_ctx.response_language_next_probe_bytes)
@@ -778,12 +798,7 @@ fn publishAssistantChunkResolved(stream_ctx: *StreamChunkContext, chunk: []const
                 .code = self.semantic_code_completion,
                 .thematic_rule = self.semantic_thematic_rule_completion,
             });
-            if (self.out.items.len > 0) {
-                try self.stream_ctx.hooks.push_text(self.stream_ctx.hooks.ctx, .{ .assistant_rendered = self.out.items });
-                self.stream_ctx.recordTextOutput(self.out.items);
-                self.out.clearRetainingCapacity();
-            }
-            try sendAssistantTail(self.stream_ctx);
+            try emitCommittedTextAndTail(self.stream_ctx, self.out);
         }
     };
     var emit_state = EmitState{
@@ -918,9 +933,54 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
         },
         .assistant_tail => |tail| eventSlicesEqual(tail.events, b.assistant_tail.events),
         .staged_assistant_tail => |staged| staged.mode == b.staged_assistant_tail.mode and
+            std.mem.eql(u8, staged.committed_text, b.staged_assistant_tail.committed_text) and
             std.mem.eql(u8, staged.prefix_delta, b.staged_assistant_tail.prefix_delta) and
             eventSlicesEqual(staged.events, b.staged_assistant_tail.events),
     };
+}
+
+/// Delivers one chunk's newly committed text and replacement provisional tail.
+/// When a sink accepts atomic `text_and_tail` delivery and a non-empty tail
+/// remains after the committed text, both travel as one presentation step so no
+/// frame can render with the provisional tail erased in between
+/// (`tests/tla/assistant_stream/StreamTail.tla` `RevealNeverShrinks`).
+fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList(u8)) !void {
+    if (comptime assistant_presentation.builds_previews) {
+        if (out.items.len > 0) {
+            if (stream_ctx.semantic_presentation) |sink| {
+                if (sink.text_and_tail != null) {
+                    const alloc = stream_ctx.alloc;
+                    var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+                    defer deinitEventList(alloc, &tail);
+                    stream_ctx.tail_previews_built += 1;
+                    _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
+                    if (tail.items.len > 0) {
+                        try deliverCommittedTextWithAssistantTail(
+                            sink,
+                            stream_ctx,
+                            out.items,
+                            .{ .events = try tail.toOwnedSlice(alloc) },
+                        );
+                        out.clearRetainingCapacity();
+                        return;
+                    }
+                    try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
+                    stream_ctx.recordTextOutput(out.items);
+                    out.clearRetainingCapacity();
+                    if (sink.assistant_tail != null and !tailAlreadyShown(stream_ctx, tail.items)) {
+                        try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    if (out.items.len > 0) {
+        try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
+        stream_ctx.recordTextOutput(out.items);
+        out.clearRetainingCapacity();
+    }
+    try sendAssistantTail(stream_ctx);
 }
 
 pub fn flushAssistantStream(stream_ctx: *StreamChunkContext) !void {
@@ -993,6 +1053,27 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
+}
+
+/// Hands `text` and `update` to the sink as one atomic step and keeps a copy of
+/// the open tail events to compare the next tail with. A failed send keeps the
+/// last tail sent and frees `update` so the sink never retains it.
+fn deliverCommittedTextWithAssistantTail(
+    sink: SemanticPresentationSink,
+    stream_ctx: *StreamChunkContext,
+    text: []const u8,
+    update: AssistantTailUpdate,
+) !void {
+    const alloc = stream_ctx.alloc;
+    errdefer update.deinit(alloc);
+    var sent: std.ArrayList(assistant_presentation.Event) = .empty;
+    errdefer deinitEventList(alloc, &sent);
+    try appendClonedEvents(alloc, &sent, update.events);
+    try sink.text_and_tail.?(sink.ctx, alloc, text, update);
+    deinitEventList(alloc, &stream_ctx.sent_tail);
+    stream_ctx.sent_tail = sent;
+    stream_ctx.recordTextOutput(text);
+    stream_ctx.committed_since_tail = false;
 }
 
 /// Hands `update` to the sink and keeps a copy of its open tail events to
@@ -1986,6 +2067,123 @@ test "recovery starts a fresh response while retaining interrupted evidence" {
     try std.testing.expectEqualStrings("2. A complete replacement.", stream_ctx.interruption_source_or(""));
     try streamAssistantChunk(&stream_ctx, "2. A complete replacement.");
     try std.testing.expectEqualStrings("2. A complete replacement.", stream_ctx.accepted_source());
+}
+
+test "restart notice keeps one blank row before and after regardless of partial trailing newlines" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        partial: []const u8,
+        expected_notice: []const u8,
+        expected_rendered: []const u8,
+        expected_raw: []const u8,
+    }{
+        .{
+            .name = "no trailing newline",
+            .partial = "partial",
+            .expected_notice = "\n\n↻ Restarted the answer\n\n",
+            .expected_rendered = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "one trailing newline",
+            .partial = "partial\n",
+            .expected_notice = "\n↻ Restarted the answer\n\n",
+            .expected_rendered = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "two trailing newlines",
+            .partial = "partial\n\n",
+            .expected_notice = "↻ Restarted the answer\n\n",
+            .expected_rendered = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "multiline ending with no newline",
+            .partial = "line 1\npartial",
+            .expected_notice = "\n\n↻ Restarted the answer\n\n",
+            .expected_rendered = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "multiline ending with one newline",
+            .partial = "line 1\npartial\n",
+            .expected_notice = "\n↻ Restarted the answer\n\n",
+            .expected_rendered = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "multiline ending with two newlines",
+            .partial = "line 1\npartial\n\n",
+            .expected_notice = "↻ Restarted the answer\n\n",
+            .expected_rendered = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+    };
+
+    for (cases) |case| {
+        // Rendered path (TUI and `fx ask` terminal).
+        {
+            errdefer std.debug.print("failed rendered case: {s}\n", .{case.name});
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            try streamAssistantChunk(&stream_ctx, case.partial);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[capture.text_spans.items.len - 1]);
+            try streamAssistantChunk(&stream_ctx, "Replacement.");
+            try flushAssistantStream(&stream_ctx);
+
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(alloc);
+            for (capture.text_spans.items) |span| try joined.appendSlice(alloc, span);
+            try std.testing.expectEqualStrings(case.expected_rendered, joined.items);
+        }
+
+        // Source-only path (piped `fx ask` text output).
+        {
+            errdefer std.debug.print("failed raw case: {s}\n", .{case.name});
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            hook_set.render_assistant_text = false;
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            try streamAssistantChunk(&stream_ctx, case.partial);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqual(@as(usize, 1), capture.text_spans.items.len);
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[0]);
+            try streamAssistantChunk(&stream_ctx, "Replacement.");
+            try flushAssistantStream(&stream_ctx);
+
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(alloc);
+            try joined.appendSlice(alloc, capture.source_spans.items[0]);
+            try joined.appendSlice(alloc, capture.text_spans.items[0]);
+            try joined.appendSlice(alloc, capture.source_spans.items[1]);
+            try std.testing.expectEqualStrings(case.expected_raw, joined.items);
+        }
+
+        // Checkpoint resume where the surface already showed the partial preview.
+        {
+            errdefer std.debug.print("failed restored case: {s}\n", .{case.name});
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            try stream_ctx.restoreRecoverySource(case.partial, true);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqual(@as(usize, 1), capture.text_spans.items.len);
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[0]);
+        }
+    }
 }
 
 test "interruption source retains accepted preview until a valid replacement" {

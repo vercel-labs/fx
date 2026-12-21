@@ -1126,17 +1126,47 @@ pub fn compute(alloc: Allocator, old_text: []const u8, new_text: []const u8) ![]
 
     const old_len = old_lines.items.len;
     const new_len = new_lines.items.len;
-    const stride = new_len + 1;
 
-    const table = try alloc.alloc(u32, (old_len + 1) * stride);
+    var prefix: usize = 0;
+    while (prefix < old_len and prefix < new_len and
+        std.mem.eql(u8, old_lines.items[prefix], new_lines.items[prefix])) : (prefix += 1)
+    {}
+    var suffix: usize = 0;
+    while (suffix < old_len - prefix and suffix < new_len - prefix and
+        std.mem.eql(u8, old_lines.items[old_len - 1 - suffix], new_lines.items[new_len - 1 - suffix])) : (suffix += 1)
+    {}
+    const mid_old = old_len - prefix - suffix;
+    const mid_new = new_len - prefix - suffix;
+
+    var result: std.ArrayList(DiffLine) = .empty;
+    errdefer result.deinit(alloc);
+
+    if (mid_old == 0 and mid_new == 0) {
+        try result.ensureTotalCapacity(alloc, old_len);
+        for (old_lines.items, 0..) |line, i| {
+            result.appendAssumeCapacity(.{
+                .op = .equal,
+                .old_num = @intCast(i + 1),
+                .new_num = @intCast(i + 1),
+                .text = line,
+            });
+        }
+        return result.toOwnedSlice(alloc);
+    }
+
+    const old_mid = old_lines.items[prefix .. prefix + mid_old];
+    const new_mid = new_lines.items[prefix .. prefix + mid_new];
+    const stride = mid_new + 1;
+
+    const table = try alloc.alloc(u32, (mid_old + 1) * stride);
     defer alloc.free(table);
     @memset(table, 0);
 
     var old_index: usize = 1;
-    while (old_index <= old_len) : (old_index += 1) {
+    while (old_index <= mid_old) : (old_index += 1) {
         var new_index: usize = 1;
-        while (new_index <= new_len) : (new_index += 1) {
-            if (std.mem.eql(u8, old_lines.items[old_index - 1], new_lines.items[new_index - 1])) {
+        while (new_index <= mid_new) : (new_index += 1) {
+            if (std.mem.eql(u8, old_mid[old_index - 1], new_mid[new_index - 1])) {
                 table[old_index * stride + new_index] = table[(old_index - 1) * stride + new_index - 1] + 1;
             } else {
                 const left = table[old_index * stride + new_index - 1];
@@ -1146,36 +1176,55 @@ pub fn compute(alloc: Allocator, old_text: []const u8, new_text: []const u8) ![]
         }
     }
 
-    var result: std.ArrayList(DiffLine) = .empty;
-    errdefer result.deinit(alloc);
+    var suf_index: usize = 0;
+    while (suf_index < suffix) : (suf_index += 1) {
+        const oi = old_len - suf_index;
+        const ni = new_len - suf_index;
+        try result.append(alloc, .{
+            .op = .equal,
+            .old_num = @intCast(oi),
+            .new_num = @intCast(ni),
+            .text = old_lines.items[oi - 1],
+        });
+    }
 
-    var old_cursor = old_len;
-    var new_cursor = new_len;
+    var old_cursor = mid_old;
+    var new_cursor = mid_new;
     while (old_cursor > 0 or new_cursor > 0) {
-        if (old_cursor > 0 and new_cursor > 0 and std.mem.eql(u8, old_lines.items[old_cursor - 1], new_lines.items[new_cursor - 1])) {
+        if (old_cursor > 0 and new_cursor > 0 and std.mem.eql(u8, old_mid[old_cursor - 1], new_mid[new_cursor - 1])) {
             try result.append(alloc, .{
                 .op = .equal,
-                .old_num = @intCast(old_cursor),
-                .new_num = @intCast(new_cursor),
-                .text = old_lines.items[old_cursor - 1],
+                .old_num = @intCast(prefix + old_cursor),
+                .new_num = @intCast(prefix + new_cursor),
+                .text = old_mid[old_cursor - 1],
             });
             old_cursor -= 1;
             new_cursor -= 1;
         } else if (new_cursor > 0 and (old_cursor == 0 or table[old_cursor * stride + new_cursor - 1] >= table[(old_cursor - 1) * stride + new_cursor])) {
             try result.append(alloc, .{
                 .op = .add,
-                .new_num = @intCast(new_cursor),
-                .text = new_lines.items[new_cursor - 1],
+                .new_num = @intCast(prefix + new_cursor),
+                .text = new_mid[new_cursor - 1],
             });
             new_cursor -= 1;
         } else {
             try result.append(alloc, .{
                 .op = .remove,
-                .old_num = @intCast(old_cursor),
-                .text = old_lines.items[old_cursor - 1],
+                .old_num = @intCast(prefix + old_cursor),
+                .text = old_mid[old_cursor - 1],
             });
             old_cursor -= 1;
         }
+    }
+
+    var pre_cursor = prefix;
+    while (pre_cursor > 0) : (pre_cursor -= 1) {
+        try result.append(alloc, .{
+            .op = .equal,
+            .old_num = @intCast(pre_cursor),
+            .new_num = @intCast(pre_cursor),
+            .text = old_lines.items[pre_cursor - 1],
+        });
     }
 
     std.mem.reverse(DiffLine, result.items);
@@ -1383,15 +1432,18 @@ const CapturedReview = struct {
 /// Captures the rows `formatFileChangeFullDiff` shows for the same contents.
 /// Every row's text, plus one byte per row, counts against `max_text_bytes`;
 /// once the next row would exceed it, the remaining rows are replaced by one
-/// notice row. Borrows both contents only for the duration of the call.
+/// notice row. Borrows both contents only for the duration of the call and
+/// builds temporary diff state in `scratch_alloc` so `alloc` retains only the
+/// captured rows (safe when `alloc` is a long-lived turn arena).
 pub fn captureReviewLines(
     alloc: Allocator,
+    scratch_alloc: Allocator,
     previous_content: ?[]const u8,
     after_content: []const u8,
     max_text_bytes: usize,
 ) FileReviewError!CapturedReview {
-    var review = try FileReview.init(alloc, previous_content orelse "", after_content);
-    defer review.deinit(alloc);
+    var review = try FileReview.init(scratch_alloc, previous_content orelse "", after_content);
+    defer review.deinit(scratch_alloc);
 
     var capture = ReviewCapture{ .alloc = alloc, .max_text_bytes = max_text_bytes };
     errdefer capture.deinit();
@@ -2916,7 +2968,7 @@ fn expectCapturedReviewMatchesLive(previous: ?[]const u8, after: []const u8) !vo
     )).?;
     defer live.deinit(alloc);
 
-    const captured = try captureReviewLines(alloc, previous, after, std.math.maxInt(usize));
+    const captured = try captureReviewLines(alloc, alloc, previous, after, std.math.maxInt(usize));
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
     try std.testing.expectEqual(@as(usize, 0), captured.omitted_rows);
     const restored = try formatCapturedFullDiff(alloc, captured.rows, lifecycle_id, .{});
@@ -3011,7 +3063,7 @@ test "diff rows show a file's control bytes as text, never as terminal sequences
     try expectTerminalSafeLines(preview);
 
     // Saved rows are text the session store accepts.
-    const captured = try captureReviewLines(alloc, hostile_before, hostile_after, std.math.maxInt(usize));
+    const captured = try captureReviewLines(alloc, alloc, hostile_before, hostile_after, std.math.maxInt(usize));
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
     for (captured.rows) |row| try std.testing.expect(std.unicode.utf8ValidateSlice(row.text));
 }
@@ -3047,7 +3099,7 @@ fn fuzzDiffRows(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     const lifecycle_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "fuzz" };
 
-    const captured = captureReviewLines(alloc, previous, after, std.math.maxInt(usize)) catch |err| switch (err) {
+    const captured = captureReviewLines(alloc, alloc, previous, after, std.math.maxInt(usize)) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
     };
@@ -3077,7 +3129,7 @@ test "captured review rows stop at the text budget with one notice row" {
     const total_rows = review.rowCount();
 
     // Each row costs its 5-byte text plus one byte, so 20 bytes keeps 3 rows.
-    const captured = try captureReviewLines(alloc, before, after, 20);
+    const captured = try captureReviewLines(alloc, alloc, before, after, 20);
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
 
     try std.testing.expectEqual(@as(usize, 4), captured.rows.len);
@@ -3096,7 +3148,7 @@ test "persisted presentation with captured review rows restores the full diff" {
     defer alloc.free(before);
     const after = try numberedLines(alloc, 40, 20);
     defer alloc.free(after);
-    const captured = try captureReviewLines(alloc, before, after, std.math.maxInt(usize));
+    const captured = try captureReviewLines(alloc, alloc, before, after, std.math.maxInt(usize));
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
     const lifecycle_id: types.ToolLifecycleId = .{ .turn_id = 9, .call_id = "edit_9" };
     const preview_lines = [_]types.CommittedFilePresentationLine{
@@ -3822,4 +3874,31 @@ test "file change preview validates bounds and line number semantics" {
     invalid.additions = aggregate_lines.len;
     invalid.deletions = 0;
     try invalid.validate();
+}
+
+test "compute trims common prefix and suffix before allocating the LCS matrix" {
+    const alloc = std.testing.allocator;
+    const before = try numberedLines(alloc, 900, null);
+    defer alloc.free(before);
+    const after = try numberedLines(alloc, 900, 450);
+    defer alloc.free(after);
+
+    // Without prefix/suffix trimming, 901x901 u32 needs > 3 MiB.
+    var backing: [128 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    const lines = try compute(fba.allocator(), before, after);
+    try std.testing.expectEqual(@as(usize, 901), lines.len);
+    try std.testing.expectEqual(LineOp.remove, lines[450].op);
+    try std.testing.expectEqual(@as(?u32, 451), lines[450].old_num);
+    try std.testing.expectEqual(LineOp.add, lines[451].op);
+    try std.testing.expectEqual(@as(?u32, 451), lines[451].new_num);
+
+    fba.reset();
+    const same = try compute(fba.allocator(), before, before);
+    try std.testing.expectEqual(@as(usize, 900), same.len);
+    for (same, 0..) |line, i| {
+        try std.testing.expectEqual(LineOp.equal, line.op);
+        try std.testing.expectEqual(@as(?u32, @intCast(i + 1)), line.old_num);
+        try std.testing.expectEqual(@as(?u32, @intCast(i + 1)), line.new_num);
+    }
 }

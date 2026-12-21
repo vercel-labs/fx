@@ -1235,12 +1235,18 @@ fn steerYieldRequested(ctx: tool_dispatch.DispatchContext) bool {
     return flag.load(.seq_cst);
 }
 
+const SteeringYield = struct {
+    body: []u8,
+    yielded: bool,
+};
+
 /// Adds `steering_notice` to a JSON result of a command that returned
 /// running for steering. Frees `body` only when it returns the new one.
-fn attachSteeringNotice(alloc: Allocator, body: []u8) Allocator.Error![]u8 {
-    const updated = (try withJsonStringField(alloc, body, "steering_notice", steering_notice)) orelse return body;
+fn attachSteeringNotice(alloc: Allocator, body: []u8) Allocator.Error!SteeringYield {
+    const updated = (try withJsonStringField(alloc, body, "steering_notice", steering_notice)) orelse
+        return .{ .body = body, .yielded = false };
     alloc.free(body);
-    return updated;
+    return .{ .body = updated, .yielded = true };
 }
 
 /// `attachSteeringNotice` for a result of `prepared` when its command still
@@ -1258,8 +1264,10 @@ fn noteSteeringYield(
     prepared: *managed_execution.PreparedSnapshot,
     body: []u8,
     started_here: bool,
-) Allocator.Error![]u8 {
-    if (prepared.snapshot.state != .running or !steerYieldRequested(ctx)) return body;
+) Allocator.Error!SteeringYield {
+    if (prepared.snapshot.state != .running or !steerYieldRequested(ctx)) {
+        return .{ .body = body, .yielded = false };
+    }
     const updated = attachSteeringNotice(ctx.allocator, body) catch |err| {
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
@@ -1267,7 +1275,7 @@ fn noteSteeringYield(
         ) catch {};
         return err;
     };
-    if (!started_here) return updated;
+    if (!started_here or !updated.yielded) return updated;
     if (ctx.output_chunk_lifecycle_id) |lifecycle_id| {
         runtime.markSteeringDetached(prepared.snapshot.execution_id, lifecycle_id.turn_id);
     }
@@ -2771,7 +2779,8 @@ fn finishPreparedWithAccepted(
         return runtimeFailure(ctx, err);
     };
     errdefer ctx.allocator.free(body);
-    body = try noteSteeringYield(ctx, runtime, prepared, body, false);
+    const steering_yield = try noteSteeringYield(ctx, runtime, prepared, body, false);
+    body = steering_yield.body;
     publishSnapshotMetadata(ctx, prepared.snapshot) catch |err| {
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
@@ -2782,6 +2791,7 @@ fn finishPreparedWithAccepted(
     };
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch
         return runtimeFailure(ctx, error.ResultCommitFailed);
+    if (steering_yield.yielded) tool_dispatch.reportYieldedForSteering(ctx);
     return .{ .success = body };
 }
 
@@ -2900,8 +2910,13 @@ fn finishPrepared(
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result is unavailable") };
     };
     errdefer ctx.allocator.free(body);
+    var yielded_for_steering = false;
     switch (action) {
-        .run, .command => body = try noteSteeringYield(ctx, runtime, prepared, body, action == .run),
+        .run, .command => {
+            const steering_yield = try noteSteeringYield(ctx, runtime, prepared, body, action == .run);
+            body = steering_yield.body;
+            yielded_for_steering = steering_yield.yielded;
+        },
         .stop => {},
     }
     // A run's host note goes with its reason line in `callRun`, so only the other actions attach it here.
@@ -2917,6 +2932,7 @@ fn finishPrepared(
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch {
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result commit failed") };
     };
+    if (yielded_for_steering) tool_dispatch.reportYieldedForSteering(ctx);
     const failed = switch (action) {
         .run, .command => snapshotFailed(prepared.snapshot),
         .stop => stop_result_failed(prepared.snapshot.state),
@@ -4710,8 +4726,9 @@ test "a command returned for steering tells the model it still runs" {
     const alloc = std.testing.allocator;
     const body = try alloc.dupe(u8, "{\"state\":\"running\",\"session_id\":\"shell-1\"}");
     const updated = try attachSteeringNotice(alloc, body);
-    defer alloc.free(updated);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated, .{});
+    defer alloc.free(updated.body);
+    try std.testing.expect(updated.yielded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated.body, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("shell-1", parsed.value.object.get("session_id").?.string);
     try std.testing.expectEqualStrings(steering_notice, parsed.value.object.get("steering_notice").?.string);
@@ -5772,7 +5789,7 @@ const SteeringCancelTest = struct {
     environment: command_environment.Environment,
     yield_flag: std.atomic.Value(bool),
 
-    const Started = struct { id: []u8, notice: bool };
+    const Started = struct { id: []u8, notice: bool, yielded: bool };
 
     const registry = tool_dispatch.Registry{ .tools = &.{tool_dispatch.Tool{
         .name = "shell",
@@ -5831,6 +5848,7 @@ const SteeringCancelTest = struct {
             }),
             .source = .yolo,
         } };
+        var yielded = false;
         const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = self.alloc,
             .workspace_root = "/tmp",
@@ -5839,6 +5857,7 @@ const SteeringCancelTest = struct {
             .execution_authority = .{ .run_command = authority },
             .max_command_output_bytes = 4096,
             .tool_yield_flag = &self.yield_flag,
+            .yielded_for_steering_sink = &yielded,
             .output_chunk_lifecycle_id = .{ .turn_id = turn_id, .call_id = "steered-call" },
         }, registry, .{ .id = "steered-call", .name = "shell", .arguments_json = arguments });
         defer result.deinit(self.alloc);
@@ -5848,6 +5867,7 @@ const SteeringCancelTest = struct {
         return .{
             .id = try self.alloc.dupe(u8, parsed.value.object.get("session_id").?.string),
             .notice = parsed.value.object.get("steering_notice") != null,
+            .yielded = yielded,
         };
     }
 
@@ -5888,6 +5908,39 @@ const SteeringCancelTest = struct {
         return self.runtime.stateFor(started.id);
     }
 };
+
+test "shell reports steering yield on run and interact waits, not zero-yield or normal waits" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var t: SteeringCancelTest = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+
+    // 1. run with yield_time_ms > 0 while steering waits reports yielded = true.
+    const steered_run = try t.startCommand("sleep 30", 30_000, 1);
+    defer alloc.free(steered_run.id);
+    try std.testing.expect(steered_run.notice);
+    try std.testing.expect(steered_run.yielded);
+
+    // 2. run with yield_time_ms == 0 never waited, so yielded = false even while steering waits.
+    const bg_run = try t.startCommand("sleep 30", 0, 1);
+    defer alloc.free(bg_run.id);
+    try std.testing.expect(!bg_run.notice);
+    try std.testing.expect(!bg_run.yielded);
+
+    // 3. interact poll while steering waits also reports yielded = true.
+    const steered_poll = try t.poll("sleep 30", bg_run, 1);
+    defer alloc.free(steered_poll.id);
+    try std.testing.expect(steered_poll.notice);
+    try std.testing.expect(steered_poll.yielded);
+
+    // 4. Normal yield_time_ms timeout without steering reports yielded = false.
+    t.yield_flag.store(false, .seq_cst);
+    const normal_run = try t.startCommand("sleep 30", 20, 1);
+    defer alloc.free(normal_run.id);
+    try std.testing.expect(!normal_run.notice);
+    try std.testing.expect(!normal_run.yielded);
+}
 
 test "a turn cancel stops the command steering detached and keeps a background one" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;

@@ -91,6 +91,7 @@ const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mod_verbs = if (build_options.libfx or !experiment_build.included) struct {} else @import("../mods/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const display_width = @import("../shared/display_width.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const hook_verbs = @import("hook_verbs.zig");
@@ -476,6 +477,31 @@ fn selectCatalogModel(
         if (model_catalog.findEntry(entries, candidate) != null) return candidate;
     }
     return if (entries.len > 0) entries[0].id else null;
+}
+
+/// Whether an AI Gateway catalog marks `token_pass.default_model` as paid by
+/// the team's Token Pass.
+fn catalogPaysForTokenPassDefault(entries: []const model_catalog.ModelCatalogEntry) bool {
+    const entry = model_catalog.findEntry(entries, token_pass.default_model) orelse return false;
+    return entry.token_pass;
+}
+
+test "only a catalog that marks the Token Pass default pays for it" {
+    const marked = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-first"), .model_type = @constCast("language") },
+        .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language"), .token_pass = true },
+    };
+    const unmarked = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-first"), .model_type = @constCast("language") },
+        .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language") },
+    };
+    const other_marked = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    try std.testing.expect(catalogPaysForTokenPassDefault(&marked));
+    try std.testing.expect(!catalogPaysForTokenPassDefault(&unmarked));
+    try std.testing.expect(!catalogPaysForTokenPassDefault(&other_marked));
+    try std.testing.expect(!catalogPaysForTokenPassDefault(&.{}));
 }
 
 const UpgradeOptions = struct {
@@ -2324,13 +2350,22 @@ fn activateProviderSelectionFallible(
     };
     defer model_catalog.freeModelCatalog(alloc, &loaded.catalog);
     const saved_model = settings.models.get(target);
-    const selected_model = selectCatalogModel(loaded.catalog.items, saved_model) orelse {
-        try writeProviderActivationError(alloc, deps, caller, "target model catalog is empty");
-        return false;
-    };
+    // With no saved AI Gateway model, a team whose Token Pass pays for the
+    // Token Pass default saves none: each session then starts on that default,
+    // as one that nothing chose a model for does (`token_pass.startModel`),
+    // says so, and leaves it when the pass ends.
+    const token_pass_start = target == .gateway and saved_model == null and
+        catalogPaysForTokenPassDefault(loaded.catalog.items);
+    const selected_model = if (token_pass_start)
+        token_pass.default_model
+    else
+        selectCatalogModel(loaded.catalog.items, saved_model) orelse {
+            try writeProviderActivationError(alloc, deps, caller, "target model catalog is empty");
+            return false;
+        };
     var attempt = config_runtime.attemptUserPreferences(alloc, .{
         .provider = target,
-        .model_preference = .{ .provider = target, .model = selected_model },
+        .model_preference = if (token_pass_start) null else .{ .provider = target, .model = selected_model },
         .credential_source = if (exact_source == .google_subscription) null else exact_source,
         .clear_credential_source = exact_source == .google_subscription and
             (settings.credential_source == .gemini_api_key or settings.credential_source == .google_subscription),
@@ -2367,14 +2402,10 @@ fn activateProviderSelectionFallible(
             if (hangup_watch.hungUp()) return error.TerminalHungUp;
             const catalog_has_marks = catalogHasTokenPassMarks(loaded.catalog.items);
             const credits_answer = if (credits_snapshot) |snapshot| token_pass_check.answerOf(snapshot) else null;
-            const remaining = if (credits_snapshot) |snapshot|
-                if (snapshot.token_pass) |credit| credit.remaining else null
-            else
-                null;
             if (credits_answer orelse (if (catalog_has_marks) token_pass.Answer.has_pass else null)) |answer| {
                 saveCliTokenPassAnswer(alloc, credential.?.*, answer);
             }
-            const notice = token_pass.resolveTeamNotice(credits_answer, remaining, catalog_has_marks);
+            const notice = token_pass.resolveTeamNotice(credits_answer, token_pass_check.creditOf(credits_snapshot), catalog_has_marks);
             dest.* = .{
                 .active = notice == .active,
                 .line = try token_pass.formatTeamNotice(alloc, notice, .plain),
@@ -3174,7 +3205,7 @@ fn runNonInteractiveWithDeps(
             switch (parsed) {
                 .run => |opts| return runDoctor(alloc, cfg, deps, opts),
                 .area_problem => |problem| {
-                    try writeDoctorAreaProblem(alloc, deps, problem, argsContainJson(.doctor, rest));
+                    try writeDoctorAreaProblem(alloc, cfg, deps, problem, argsContainJson(.doctor, rest));
                     return usage_failure;
                 },
             }
@@ -6894,6 +6925,8 @@ const DoctorAreaProblem = union(enum) {
     missing,
     /// A word that names no area; it borrows from the arguments.
     unknown: []const u8,
+    /// A `--<name>` flag that looks like an area name rather than a doctor flag.
+    area_flag: struct { flag: []const u8, suggestion: doctor_areas.Area },
 };
 
 const DoctorArgs = union(enum) {
@@ -6901,17 +6934,45 @@ const DoctorArgs = union(enum) {
     area_problem: DoctorAreaProblem,
 };
 
+fn nearestArea(word: []const u8) ?doctor_areas.Area {
+    if (doctor_areas.Area.parse(word)) |exact| return exact;
+    var nearest: cli_flags.Nearest = .{ .word = word };
+    for (std.enums.values(doctor_areas.Area)) |area| nearest.offer(@tagName(area));
+    return if (nearest.best) |best| doctor_areas.Area.parse(best) else null;
+}
+
+fn nearestAreaFlag(flag: []const u8) ?doctor_areas.Area {
+    if (!std.mem.startsWith(u8, flag, "--") or flag.len <= 2) return null;
+    return nearestArea(flag[2..]);
+}
+
+fn configuredMcpServerCount(alloc: Allocator, cfg: Config) ?usize {
+    // The usage error must still print when cwd or MCP config cannot be read.
+    const workspace_root = io_mod.realpathAlloc(alloc, ".") catch return null;
+    defer alloc.free(workspace_root);
+    var inspection = cfg.inspect_mcp_local_config(alloc, workspace_root) catch return null;
+    defer inspection.deinit(alloc);
+    if (inspection.inspection_error != null or inspection.profile_diagnostic == .failed) return null;
+    return inspection.snapshot.servers.len;
+}
+
 /// The usage error for a doctor command line that names no area doctor
-/// knows: on stderr, or as JSON on stdout with `--json`. It checks nothing.
-fn writeDoctorAreaProblem(alloc: Allocator, deps: RunDeps, problem: DoctorAreaProblem, json: bool) !void {
-    var usage_error: output_contracts.DoctorAreaUsageSnapshot = .{};
+/// knows: on stderr, or as JSON on stdout with `--json`. It starts no checks.
+fn writeDoctorAreaProblem(alloc: Allocator, cfg: Config, deps: RunDeps, problem: DoctorAreaProblem, json: bool) !void {
+    var usage_error: output_contracts.DoctorAreaUsageSnapshot = .{
+        .deadline_ms = doctor_probes.deadlineMs(),
+        .mcp_servers = configuredMcpServerCount(alloc, cfg),
+    };
     switch (problem) {
         .missing => {},
         .unknown => |word| {
             usage_error.unknown = word;
-            var nearest: cli_flags.Nearest = .{ .word = word };
-            for (std.enums.values(doctor_areas.Area)) |area| nearest.offer(@tagName(area));
-            if (nearest.best) |best| usage_error.suggestion = doctor_areas.Area.parse(best);
+            usage_error.suggestion = nearestArea(word);
+        },
+        .area_flag => |flag| {
+            usage_error.unknown = flag.flag;
+            usage_error.unknown_is_flag = true;
+            usage_error.suggestion = flag.suggestion;
         },
     }
     if (json) {
@@ -6931,7 +6992,17 @@ fn parseDoctorArgs(args: []const [:0]const u8) error{InvalidLocalSurfaceArgs}!Do
     var all = false;
     var unknown: ?[]const u8 = null;
     var parser: cli_flags.Parser = .init(builtin_commands.doctor_options, args);
-    while (parser.next() catch return error.InvalidLocalSurfaceArgs) |item| switch (item) {
+    while (parser.next() catch |err| switch (err) {
+        error.InvalidFlag => {
+            if (parser.failure) |failure| switch (failure) {
+                .unknown => |flag| if (flag.suggestion == null) if (nearestAreaFlag(flag.flag)) |area| {
+                    return .{ .area_problem = .{ .area_flag = .{ .flag = flag.flag, .suggestion = area } } };
+                },
+                else => {},
+            };
+            return error.InvalidLocalSurfaceArgs;
+        },
+    }) |item| switch (item) {
         .positional => |word| if (doctor_areas.Area.parse(word)) |area| options.areas.insert(area) else if (unknown == null) {
             unknown = word;
         },
@@ -6968,6 +7039,15 @@ test "doctor checks only the areas named, every area with --all, and sessions fo
     try std.testing.expectEqual(DoctorAreaProblem.missing, (try parseDoctorArgs(&.{"--json"})).area_problem);
     // An unknown word wins over --all, so a typo is never checked as everything.
     try std.testing.expectEqualStrings("mpc", (try parseDoctorArgs(&.{ "--all", "mpc", "auht" })).area_problem.unknown);
+    // Flag-shaped area names suggest the positional area instead of a bare unknown-flag error.
+    const install_flag = (try parseDoctorArgs(&.{"--install"})).area_problem.area_flag;
+    try std.testing.expectEqualStrings("--install", install_flag.flag);
+    try std.testing.expectEqual(doctor_areas.Area.install, install_flag.suggestion);
+    const mcps_flag = (try parseDoctorArgs(&.{ "--all", "--mcps" })).area_problem.area_flag;
+    try std.testing.expectEqualStrings("--mcps", mcps_flag.flag);
+    try std.testing.expectEqual(doctor_areas.Area.mcp, mcps_flag.suggestion);
+    // Real-flag typos and unrelated flags keep the standard flag error path.
+    try std.testing.expectError(error.InvalidLocalSurfaceArgs, parseDoctorArgs(&.{"--al"}));
     try std.testing.expectError(error.InvalidLocalSurfaceArgs, parseDoctorArgs(&.{ "mcp", "--bogus" }));
 }
 
@@ -7061,21 +7141,36 @@ const DoctorProbes = struct {
 
     /// Waits for the checks until the deadline, then stops and joins them.
     /// The ending signal that stopped the checks, if one did.
-    fn wait(self: *DoctorProbes) ?std.posix.SIG {
-        return doctor_probes.wait(self.deadline, self.catalog, self.processes.items, &self.waiters, &self.servers, &self.hangup_watch.hung_up);
+    fn wait(self: *DoctorProbes, alloc: Allocator, progress: *DoctorProgress, provider: model_provider.ProviderId) ?std.posix.SIG {
+        var observer: ProbeProgress = .{ .alloc = alloc, .progress = progress, .provider = provider };
+        const hook: ?doctor_probes.Progress = if (progress.enabled) .{
+            .context = &observer,
+            .report = ProbeProgress.report,
+        } else null;
+        return doctor_probes.waitWithProgress(
+            self.deadline,
+            self.catalog,
+            self.processes.items,
+            self.server_children,
+            &self.waiters,
+            &self.servers,
+            &self.hangup_watch.hung_up,
+            hook,
+        );
     }
 
-    /// One line on a terminal's stderr while doctor waits on its network
-    /// checks, so a slow one does not look like a hang.
+    /// One line on stderr while doctor waits on its network checks, so a slow
+    /// one does not look like a hang.
     fn writeWaitNotice(self: *const DoctorProbes, alloc: Allocator, progress: *DoctorProgress, provider: model_provider.ProviderId, deadline_ms: i64) !void {
-        if (!progress.enabled) return;
+        if (!progress.enabled or self.hangup_watch.hungUp() or doctor_probes.stopRequested()) return;
+        const catalog_started = if (self.catalog) |catalog| catalog.start_error == null else false;
         var servers: usize = 0;
         for (self.processes.items[0..self.server_children]) |probe| {
             if (!probe.not_started and probe.spawn_error == null) servers += 1;
         }
-        const gh_started = if (self.gh) |gh| gh.spawn_error == null else false;
+        const gh_started = if (self.gh) |gh| !gh.not_started and gh.spawn_error == null else false;
         const notice = try doctor_probes.waitNotice(alloc, .{
-            .provider = if (self.catalog != null) provider else null,
+            .provider = if (catalog_started) provider else null,
             .mcp_servers = servers,
             .gh = if (gh_started) .checking else .not_checked,
         }, deadline_ms) orelse return;
@@ -7328,13 +7423,16 @@ fn appendMcpAreaChecks(
 fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) !RunResult {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
     defer alloc.free(workspace_root);
+    const stderr_tty = !builtin.is_test and stderrIsTerminal();
     var progress: DoctorProgress = .{
         .deps = deps,
-        .enabled = opts.format == .text and !builtin.is_test and stderrIsTerminal(),
-        .erase = !terminal_env.dumbTerminal(),
+        // Text runs emit plain progress on non-TTY stderr too (so piped callers
+        // and models see progress), while `--json` stays quiet on stderr.
+        .enabled = opts.format == .text and !builtin.is_test,
+        .erase = stderr_tty and !terminal_env.dumbTerminal(),
+        .columns = if (stderr_tty) terminal_env.stderrColumns() else null,
     };
-    if (progress.enabled) progress.columns = terminal_env.stderrColumns();
-    // Never leaves a progress line above the report, or above an error.
+    // Never leaves a progress line above the report, or above an error, on an erasable TTY.
     defer progress.clear();
     if (progress.erase) progress.line("checking fx setup...\n");
     var mcp_inspection = try cfg.inspect_mcp_local_config(alloc, workspace_root);
@@ -7400,7 +7498,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
     if (check_sessions) doctor_test_controls.holdBeforeSessionCheck();
     const state_result: anyerror!void = if (!check_sessions or opts.deep or stop.haltedBeforeStart(&hangup_watch)) {} else doctor_runtime.appendStateChecks(&state_checks, alloc, state_options);
     // Runs on every path, so nothing doctor started outlives it.
-    if (probes.wait()) |sig| doctor_probes.endBySignal(sig);
+    if (probes.wait(alloc, &progress, snapshot.provider)) |sig| doctor_probes.endBySignal(sig);
     // The terminal hung up: every check has stopped, and doctor exits
     // quietly with no report.
     if (hangup_watch.hungUp()) return error.TerminalHungUp;
@@ -7513,23 +7611,28 @@ test "doctor starts no session check, so --fix removes nothing, once stdout hung
     try std.testing.expect(watch.cancel.load(.seq_cst));
 }
 
-/// What doctor is doing, on a terminal's stderr while it works: whole lines,
-/// then one line it rewrites in place. `clear` erases them all, so the
-/// report starts on a clean screen. Each line is cut to fit one row, since
-/// `clear` erases one row per line. Pipes and unit tests get none of it, and
-/// a `TERM=dumb` terminal, which cannot move the cursor, gets only the whole
-/// lines, which stay.
+/// What doctor is doing, on stderr while it works: whole lines, and on an
+/// erasable terminal one line it rewrites in place. `clear` erases them all so
+/// the report starts on a clean screen. On a terminal, each line is cut to fit
+/// one row, since `clear` erases one row per line. Pipes and `TERM=dumb` get
+/// plain newline-terminated lines without cursor movement, and session progress
+/// is throttled between the first and last session. `--json` and unit tests
+/// disable progress unless a test builds `DoctorProgress` directly.
 const DoctorProgress = struct {
+    /// Minimum time between intermediate session progress lines when `!erase`.
+    const session_interval_ms: i64 = 1_000;
+
     deps: RunDeps,
     enabled: bool,
     erase: bool,
-    /// The terminal's width, when known. The lines are ASCII, so a byte is
-    /// a column.
+    /// The terminal's width, when known.
     columns: ?usize = null,
     /// Whole lines written since the last `clear`.
     lines: usize = 0,
     /// Whether the cursor is at the end of a line `rewrite` wrote.
     open_line: bool = false,
+    /// Timestamp of the last plain session progress line emitted when `!erase`.
+    last_session_ms: i64 = 0,
 
     /// `text` ends with a newline.
     fn line(self: *DoctorProgress, text: []const u8) void {
@@ -7547,18 +7650,27 @@ const DoctorProgress = struct {
         self.open_line = true;
     }
 
-    /// `text` cut short of the last column, so it never wraps.
+    /// `text` cut short of the last column, so it never wraps or splits a glyph.
     fn fit(self: *const DoctorProgress, text: []const u8) []const u8 {
         const columns = self.columns orelse return text;
-        return text[0..@min(text.len, columns -| 1)];
+        return display_width.cutPrefixIgnoringAnsi(text, columns -| 1);
     }
 
     fn sessions(context: *anyopaque, done: usize, total: usize) void {
         const self: *DoctorProgress = @ptrCast(@alignCast(context));
         if (!self.enabled or total == 0) return;
         var buf: [96]u8 = undefined;
-        const text = std.mem.print(&buf, "checking saved sessions ({d} of {d})...", .{ @min(done + 1, total), total }) catch return;
-        self.rewrite(text);
+        const step = @min(done + 1, total);
+        if (self.erase) {
+            const text = std.mem.print(&buf, "checking saved sessions ({d} of {d})...", .{ step, total }) catch return;
+            self.rewrite(text);
+            return;
+        }
+        const now = io_mod.milliTimestamp();
+        if (done != 0 and step < total and now - self.last_session_ms < session_interval_ms) return;
+        self.last_session_ms = now;
+        const text = std.mem.print(&buf, "checking saved sessions ({d} of {d})...\n", .{ step, total }) catch return;
+        self.line(text);
     }
 
     fn clear(self: *DoctorProgress) void {
@@ -7582,6 +7694,62 @@ const DoctorProgress = struct {
         };
     }
 };
+
+const ProbeProgress = struct {
+    alloc: Allocator,
+    progress: *DoctorProgress,
+    provider: model_provider.ProviderId,
+
+    fn report(context: *anyopaque, event: doctor_probes.Completion) void {
+        const self: *ProbeProgress = @ptrCast(@alignCast(context));
+        // Best-effort diagnostic line: skip on OOM so the probe wait still finishes.
+        const text = doctor_probes.completionNotice(self.alloc, event, self.provider) catch return;
+        defer self.alloc.free(text);
+        self.progress.line(text);
+    }
+};
+
+test "DoctorProgress writes plain throttled lines without erase and cuts wide glyphs on a TTY" {
+    const alloc = std.testing.allocator;
+    const Sink = struct {
+        out: std.Io.Writer.Allocating,
+        fn write(ctx: ?*anyopaque, text: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            try self.out.writer.writeAll(text);
+        }
+    };
+
+    var piped_sink: Sink = .{ .out = .init(alloc) };
+    defer piped_sink.out.deinit();
+    var piped: DoctorProgress = .{
+        .deps = .{ .stderr_ctx = &piped_sink, .write_stderr = Sink.write },
+        .enabled = true,
+        .erase = false,
+    };
+    piped.line("checking AI Gateway (up to 5 s)...\n");
+    DoctorProgress.sessions(&piped, 0, 5);
+    DoctorProgress.sessions(&piped, 1, 5);
+    DoctorProgress.sessions(&piped, 2, 5);
+    DoctorProgress.sessions(&piped, 4, 5);
+    piped.clear();
+    try std.testing.expectEqualStrings(
+        "checking AI Gateway (up to 5 s)...\nchecking saved sessions (1 of 5)...\nchecking saved sessions (5 of 5)...\n",
+        piped_sink.out.written(),
+    );
+
+    var tty_sink: Sink = .{ .out = .init(alloc) };
+    defer tty_sink.out.deinit();
+    var tty: DoctorProgress = .{
+        .deps = .{ .stderr_ctx = &tty_sink, .write_stderr = Sink.write },
+        .enabled = true,
+        .erase = true,
+        .columns = 5,
+    };
+    // "ab\u{6f22}c" has widths 1+1+2+1=5; budget is columns-1=4, keeping "ab\u{6f22}".
+    tty.line("ab\u{6f22}c\n");
+    tty.clear();
+    try std.testing.expectEqualStrings("ab\u{6f22}\n\x1b[1A\x1b[2K", tty_sink.out.written());
+}
 
 fn writeDoctorReport(alloc: Allocator, deps: RunDeps, snapshot: output_contracts.DoctorSnapshot, format: output_contracts.OutputFormat) !void {
     if (format == .json) return writeDoctorJsonLine(alloc, deps, snapshot);

@@ -33,7 +33,7 @@ pub const Options = struct {
 pub const Summary = struct { hooks: usize = 0, pending: usize = 0, problems: usize = 0, disabled: usize = 0 };
 
 /// What a surface knows about a session when it starts; copied by the runtime.
-pub const SessionInfo = struct {
+const SessionInfo = struct {
     session_id: []const u8,
     surface: hooks.Surface,
     cwd: []const u8,

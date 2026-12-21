@@ -25,7 +25,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { waitForPath, withoutEscapes, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { completion as configuredCompletion, createConfiguredProviderFixture, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
 import { replayGrids } from "./info-panel";
 import { catalogMenuItemCount, findFooterBlocks } from "./tui-render-assertions";
@@ -60,7 +60,7 @@ import { writtenBytes, writtenBytesAfterExit, writtenBytesHolding, writtenBytesT
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, writeListedSessions } from "./saved-sessions";
-import { endedLogLines, parseCompleteJsonlLines, rebuildLog } from "./saved-sessions";
+import { endedLogLines, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog } from "./saved-sessions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { withoutShellTermNotice } from "./shell-job-notice";
 
@@ -5728,7 +5728,7 @@ test.skipIf(!tmuxAvailable())(
 
     function expectDeferredPresentation(scrollback: string): void {
       // The failure control ran last, and the deferred call does not count.
-      expect(scrollback).toContain("● Ran commands, read a file ✗");
+      expect(scrollback).toContain("● Ran commands, read a file ✗ · 1 failed");
       expect(scrollback).not.toContain("command not run");
       expect(scrollback).not.toContain("1 deferred");
       // The hold for project instructions gets no row in the compact view.
@@ -16179,7 +16179,10 @@ test.skipIf(!tmuxAvailable())(
       const expectedRows = [
         "» session resumed: Plan the trip.",
         "┃ Plan the trip.",
-        "● Ran echo · 3 calls",
+        "● Ran commands",
+        "├ Ran echo step-1",
+        "├ Ran echo step-2",
+        "└ Ran echo step-3",
         "! fx stopped before this turn finished",
         "» session: Resuming the interrupted request",
         answer,
@@ -19379,8 +19382,8 @@ const RESTORE_SKILL = "s1r-skill";
 
 /// A fresh profile with `RESTORE_SKILL` installed, and a fake Gateway that
 /// answers each request with `respond`.
-function restoreSkillProfile(prefix: string, respond: (body: string) => Response | Promise<Response>) {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function restoreSkillProfile(respond: (body: string) => Response | Promise<Response>) {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillDir = join(home, ".fx", "skills", RESTORE_SKILL);
@@ -19410,7 +19413,7 @@ function fxCommandWithEnv(env: Record<string, string>, args: string[]): string {
 /// accepted and never delivered, and resumes it with `RESTORE_SKILL`
 /// installed, so the resume puts `prompt` back in the empty composer.
 async function resumeWithUndeliveredPrompt(prompt: string, drive: (terminal: TmuxSession) => Promise<void>) {
-  const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-resume-restore-skill-", () => fakeGatewayFinalText("SEED_DONE"));
+  const { root, home, workspace, gateway, env } = restoreSkillProfile(() => fakeGatewayFinalText("SEED_DONE"));
   const stderrPath = join(root, "resume.stderr");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -19466,7 +19469,7 @@ test.skipIf(!tmuxAvailable())("a restored prompt that ends in a $ word opens tha
 async function withSavedDollarPrompt(args: (sessionId: string) => string[], drive: (terminal: TmuxSession, failedRequests: () => number) => Promise<void>) {
   let seeded = false;
   let failed = 0;
-  const { root, home, workspace, gateway, env } = restoreSkillProfile("fx-dollar-prompt-back-", () => {
+  const { root, home, workspace, gateway, env } = restoreSkillProfile(() => {
     if (!seeded) return fakeGatewayFinalText("SEED_DONE");
     failed += 1;
     const body = failed === 1 ? "" : `data: ${"[".repeat(300)}${"]".repeat(300)}\n\n`;
@@ -19544,7 +19547,8 @@ function unfinishedRootTurns(home: string): string[] {
   const found: string[] = [];
   if (!existsSync(storeRoot(home))) return found;
   for (const id of rootSessionIds(home)) {
-    const lines = endedLogLines(home, id) as any[];
+    // A turn that gave its prompt back is dropped as superseded, and ended.
+    const lines = parseEndedJsonlLines(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")) as any[];
     const started = lines.filter((line) => line.kind === "turn_started").length;
     const ended = lines.filter((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted").length;
     if (started > ended) found.push("open");
@@ -19573,6 +19577,9 @@ const endedTurnCases: Array<{
   fail: () => Response;
   /// Drives fx from the failure to a turn that has ended, composer empty.
   end: (session: TmuxSession, prompt: string) => Promise<void>;
+  /// No model answered, so the prompt went back to the composer and left
+  /// the conversation with its turn.
+  givesBack?: boolean;
 }> = [
   {
     name: "a refused AI Gateway key",
@@ -19595,6 +19602,7 @@ const endedTurnCases: Array<{
   {
     name: "a model switch from the out-of-credits card",
     fail: creditsGone,
+    givesBack: true,
     end: async (session, prompt) => {
       await pickCardRow(session, "Switch to another model");
       await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), TIMEOUT);
@@ -19607,6 +19615,7 @@ const endedTurnCases: Array<{
   },
   {
     name: "a reply that fails with no text",
+    givesBack: true,
     fail: () => fakeGatewaySse([
       { type: "error", error: { code: "invalid_request_error", message: "bad input" } },
       { type: "finish", finishReason: { unified: "error" } },
@@ -19664,11 +19673,14 @@ for (const scenario of endedTurnCases) {
         await continued.session.sendText("Say hello again");
         await continued.session.waitForText("FRESH_ANSWER", TIMEOUT);
         const scrollback = await continued.session.captureFullScrollback();
-        expect(scrollback).toContain(prompt);
+        // A given-back prompt the person cleared is gone: the resume shows
+        // no copy of it, and no request carries it.
+        expect(scrollback.includes(prompt)).toBe(!scenario.givesBack);
         expect(scrollback).not.toContain("Resuming the interrupted request");
         const sent = gateway.requests.slice(before).map((request) => request.body).filter((body) => !body.includes("Generate a short title"));
         expect(sent.length).toBeGreaterThan(0);
         expect(sent.filter((body) => !body.includes("Say hello again"))).toEqual([]);
+        if (scenario.givesBack) expect(sent.filter((body) => body.includes(prompt))).toEqual([]);
         expect(readFileSync(continued.stderrPath, "utf8")).toBe("");
       } finally {
         for (const session of sessions) await session.kill();

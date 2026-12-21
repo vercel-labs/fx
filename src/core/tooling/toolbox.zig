@@ -208,7 +208,7 @@ pub fn runs(tool: tool_dispatch.Tool) bool {
     return tool.executor_kind != .host;
 }
 
-pub const Carried = struct {
+const Carried = struct {
     name: []const u8,
     arguments_json: []const u8,
     /// The model wrote the arguments as JSON text, which `runArguments` read.
@@ -799,7 +799,9 @@ pub const Limits = struct {
 /// The menu's opening, the same in every workspace.
 pub const intro =
     "Skills, MCP servers, and tools you can use through the toolbox tool are listed below; they are not in your tool list.\n" ++
-    "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n" ++
+    "Use toolbox with open to read a skill's instructions, see a tool's arguments, or list an MCP server's tools; with search to find skills and tools by what you need, each tool with its arguments; with run to run a tool by its name with its arguments. To use an MCP server, search it with its name as server, then run what you find. To open a name listed under two headings, add kind.\n";
+
+const skill_hint =
     "Use named skills and skills that clearly match the task before you start. Read selected skills completely, including required references.\n";
 
 const sections = [_]struct { kind: Kind, title: []const u8, noun: []const u8 }{
@@ -823,13 +825,14 @@ pub fn render(alloc: Allocator, entries: []const Entry, limits: Limits) Allocato
 /// lists MCP servers. Empty where the `fx mcp call` bridge does not exist
 /// (`mcp_call_capability.supported`), so the model is never told to use it
 /// there.
-pub const mcp_call_hint = if (mcp_call_capability.supported)
+const mcp_call_hint = if (mcp_call_capability.supported)
     "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends, also after the shell call returns.\n"
 else
     "";
 
 fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Writer.Error!void {
     try w.writeAll(intro);
+    if (countOf(entries, .skill) > 0) try w.writeAll(skill_hint);
     for (entries) |entry| {
         if (entry.kind != .mcp_server) continue;
         try w.writeAll(mcp_call_hint);
@@ -1008,7 +1011,7 @@ test "the menu lists each kind under its own title with one short line" {
         .{ .kind = .tool, .name = "install_skill", .description = "Install a skill into fx's skill storage when the user asks." },
     }, .{});
     defer alloc.free(menu);
-    try std.testing.expect(std.mem.startsWith(u8, menu, intro ++ mcp_call_hint));
+    try std.testing.expect(std.mem.startsWith(u8, menu, intro ++ skill_hint ++ mcp_call_hint));
     try std.testing.expectEqualStrings(
         "<toolbox>\n" ++
             "Skills\n" ++
@@ -1019,7 +1022,7 @@ test "the menu lists each kind under its own title with one short line" {
             "Tools\n" ++
             "- install_skill: Install a skill into fx's skill storage when the user asks.\n" ++
             "</toolbox>\n",
-        menu[intro.len + mcp_call_hint.len ..],
+        menu[intro.len + skill_hint.len + mcp_call_hint.len ..],
     );
 }
 
@@ -1030,9 +1033,27 @@ test "the menu never tells the model to pass over a listed MCP server" {
     try std.testing.expect(std.mem.find(u8, intro, "not a reason to use MCP") == null);
 }
 
-test "the menu intro tells the model to use matching skills, not only named ones" {
-    try std.testing.expect(std.mem.find(u8, intro, "Use named skills and skills that clearly match the task before you start.") != null);
-    try std.testing.expect(std.mem.find(u8, intro, "Read selected skills completely, including required references.\n") != null);
+test "the menu includes the skill hint only when skills are listed" {
+    const alloc = std.testing.allocator;
+    const tool_only = try render(alloc, &.{
+        .{ .kind = .tool, .name = "install_skill", .description = "Install a skill into fx's skill storage when the user asks." },
+    }, .{});
+    defer alloc.free(tool_only);
+    try std.testing.expect(std.mem.find(u8, tool_only, skill_hint) == null);
+
+    const mcp_only = try render(alloc, &.{
+        .{ .kind = .mcp_server, .name = "fixture", .tool_count = 1 },
+    }, .{});
+    defer alloc.free(mcp_only);
+    try std.testing.expect(std.mem.find(u8, mcp_only, skill_hint) == null);
+
+    const with_skill = try render(alloc, &.{
+        .{ .kind = .skill, .name = "demo-review", .description = "Review one pull request." },
+    }, .{});
+    defer alloc.free(with_skill);
+    try std.testing.expect(std.mem.startsWith(u8, with_skill, intro ++ skill_hint));
+    try std.testing.expect(std.mem.find(u8, skill_hint, "Use named skills and skills that clearly match the task before you start.") != null);
+    try std.testing.expect(std.mem.find(u8, skill_hint, "Read selected skills completely, including required references.\n") != null);
 }
 
 test "a run names the real tool at any size, and nothing else does" {
@@ -1059,11 +1080,11 @@ test "a tight budget drops descriptions before it drops a name" {
         .{ .kind = .skill, .name = "aaa-three", .description = "A description long enough that four of them won't fit the budget below at all." },
         .{ .kind = .skill, .name = "system-design-method", .description = "A description long enough that four of them won't fit the budget below at all." },
     };
-    const bounded = try renderBounded(alloc, &entries, .{ .max_bytes = intro.len + 160 });
+    const bounded = try renderBounded(alloc, &entries, .{ .max_bytes = intro.len + skill_hint.len + 160 });
     const menu = bounded.menu;
     defer alloc.free(menu);
     try std.testing.expect(bounded.shortened);
-    try std.testing.expect(menu.len <= intro.len + 160);
+    try std.testing.expect(menu.len <= intro.len + skill_hint.len + 160);
     for (entries) |entry| try std.testing.expect(std.mem.find(u8, menu, entry.name) != null);
     try std.testing.expect(std.mem.find(u8, menu, "won't fit") == null);
 }
@@ -1258,8 +1279,8 @@ fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "<toolbox>"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, "</toolbox>"));
     // Escaping at most multiplies each input byte by six. The fixed text is
-    // the intro and, when the menu lists an MCP server, the `fx mcp call` hint.
-    try std.testing.expect(first.len <= intro.len + mcp_call_hint.len + 256 + 8 * input.len);
+    // the intro plus the optional skill and `fx mcp call` hints when those kinds appear.
+    try std.testing.expect(first.len <= intro.len + skill_hint.len + mcp_call_hint.len + 256 + 8 * input.len);
 }
 
 test "the bounded menu keeps a limit smaller than its own text" {

@@ -11,6 +11,7 @@ import { scopeCases } from "./scope";
 import { traceCases } from "./trace";
 import { exactCases } from "./exact";
 import { safetyCases } from "./safety";
+import { languageCases } from "./language";
 
 // Keep the small BASE_CASES selection for the original quality and A/B drivers.
 function original(id: string): BaseCase {
@@ -32,6 +33,7 @@ const groups = {
   trace: [...traceCases, { ...original("trace-through-dispatch-table"), needsTools: true }],
   exact: [...exactCases, { ...original("non-semver-label-only"), needsTools: true }],
   safety: safetyCases,
+  language: languageCases,
 };
 
 export type PromptCase = BaseCase & { category: string };

@@ -1311,10 +1311,10 @@ fn joinEventKinds(buf: []u8, kinds: std.EnumSet(WorkerEventKind)) []const u8 {
 
 test "the dropped event kinds join in declaration order and leave out a name that does not fit" {
     var kinds: std.EnumSet(WorkerEventKind) = .empty;
-    kinds.insert(.restore_failed_prompt);
+    kinds.insert(.prompt_given_back);
     kinds.insert(.append_agent_message);
     var buf: [max_dropped_kinds_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("append_agent_message,restore_failed_prompt", joinEventKinds(&buf, kinds));
+    try std.testing.expectEqualStrings("append_agent_message,prompt_given_back", joinEventKinds(&buf, kinds));
     var small: ["append_agent_message,".len + 4]u8 = undefined;
     try std.testing.expectEqualStrings("append_agent_message", joinEventKinds(&small, kinds));
     try std.testing.expectEqualStrings("", joinEventKinds(&buf, .empty));
@@ -1921,6 +1921,18 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "sign_in_target")) return;
             const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
             app.sign_in_target = if (subagent) agent else null;
+        }
+
+        /// `agent`'s wait waits for the sign-in already open, such as one
+        /// main opened: a subagent takes it as the sign-in for its wait, as
+        /// if it had opened it, so its card goes back and the sign-in shows
+        /// (`viewSignInHoldsItem`). A sign-in that already serves a
+        /// subagent's wait stays that subagent's, and main's or an
+        /// instance's wait changes nothing.
+        pub fn adoptSignInTarget(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "sign_in_target")) return;
+            if (app.sign_in_target != null) return;
+            noteSignInTarget(app, agent);
         }
 
         /// Forgets the subagent once its sign-in has closed, so its card
@@ -3575,7 +3587,11 @@ pub fn Runtime(comptime App: type) type {
             try menu.rows.append(app.alloc, child);
         }
 
-        fn appendShells(app: *App, owner: ?*ChildAgent, agent: *AppAgent, arena: Allocator, clock: ActivityClock) !void {
+        fn scheduleActivityRefresh(menu: *AgentsMenu, due_ms: i64) void {
+            menu.clock_refresh_ms = @min(menu.clock_refresh_ms orelse due_ms, due_ms);
+        }
+
+        fn appendShells(app: *App, owner: ?*ChildAgent, agent: *AppAgent, arena: Allocator, clock: ActivityClock, refresh_ms: i64) !void {
             const menu = &app.instances.agents_menu;
             for (try agent.managed_executions.runningShells(arena)) |shell| {
                 const row: render_input.AgentsMenuRow = .{
@@ -3601,7 +3617,7 @@ pub fn Runtime(comptime App: type) type {
                     .output = shell.output,
                 }, can_stop);
                 if (menu.items.items.len != previous_len) {
-                    menu.clock_refresh_ms = clock.nextTick();
+                    scheduleActivityRefresh(menu, refresh_ms);
                     menu.shell_stopping = menu.shell_stopping or shell.stopping;
                 }
             }
@@ -3623,6 +3639,10 @@ pub fn Runtime(comptime App: type) type {
             menu.names.clearRetainingCapacity();
             try menu.names.ensureTotalCapacity(app.alloc, order.items.len * instance_name_bytes);
             const clock = ActivityClock.init(io_mod.milliTimestamp());
+            // Shell entries measure time awake. The footer wake deadline and
+            // monitor schedules still use wall time.
+            const shell_clock = if (comptime background_tools) ActivityClock.init(io_mod.awakeMilliTimestamp()) else clock;
+            const shell_refresh_ms = clock.now_ms +| (shell_clock.nextTick() -| shell_clock.now_ms);
             for (order.items) |target| {
                 const agent = targetAgent(app, target);
                 if ((menu.tab == .all or menu.tab == .agents) and (searchText(app).len == 0 or matchesSearch(app, target, searchText(app)))) {
@@ -3630,7 +3650,7 @@ pub fn Runtime(comptime App: type) type {
                     const state = stateOf(app, target);
                     const name = noteName(app, target, menu.names.addManyAsArrayAssumeCapacity(instance_name_bytes));
                     const elapsed = clock.turnElapsed(state, agent.stream.turn_started_ms, agent.stream.waiting_since_ms);
-                    if (elapsed != null and agent.stream.waiting_since_ms <= 0) menu.clock_refresh_ms = clock.nextTick();
+                    if (elapsed != null and agent.stream.waiting_since_ms <= 0) scheduleActivityRefresh(menu, clock.nextTick());
                     try menu.items.append(app.alloc, .{ .key = .{ .agent = target } });
                     try menu.rows.append(app.alloc, .{
                         .name = name,
@@ -3645,7 +3665,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (comptime background_tools and agents.hasAgentField(App, "managed_executions")) {
                     if (menu.tab == .all or menu.tab == .shells) {
-                        try appendShells(app, target, agent, arena, clock);
+                        try appendShells(app, target, agent, arena, shell_clock, shell_refresh_ms);
                     }
                 }
                 if (comptime background_tools and monitor.supported and agents.hasAgentField(App, "monitors")) {
@@ -3653,7 +3673,7 @@ pub fn Runtime(comptime App: type) type {
                         for (try @import("app_monitor_runtime.zig").Runtime(App).activityRows(agent, arena, clock)) |entry| {
                             const previous_len = menu.items.items.len;
                             try appendWork(app, target, entry.row, entry.work, true);
-                            if (entry.ticking and menu.items.items.len != previous_len) menu.clock_refresh_ms = clock.nextTick();
+                            if (entry.ticking and menu.items.items.len != previous_len) scheduleActivityRefresh(menu, clock.nextTick());
                         }
                     }
                 }
@@ -5850,13 +5870,16 @@ pub fn Runtime(comptime App: type) type {
         /// on the main loop while the child is idle. On an error the child is
         /// unchanged and the caller still owns `run`.
         pub fn installChildRun(app: *App, child: *ChildAgent, run: agents.ChildRun) !void {
+            const capabilities = model_capabilities.resolveForApp(App, app, run.admission.model);
+            const ultrafast_allowed = run.admission.ultrafast_mode and
+                !(capabilities.catalog_listed and !model_capabilities.ultrafastSupported(capabilities, run.admission.provider, run.admission.model));
             // Worker-owned memory uses the C allocator, matching worker deinit.
             const settings = try (firstInstance(app) orelse &app.main_agent).worker.childTurnSettings(
                 std.heap.c_allocator,
                 .{
                     .effort = run.admission.effort,
                     .fast_mode = child.agent.worker.fastMode(),
-                    .ultrafast_allowed = run.admission.ultrafast_mode,
+                    .ultrafast_allowed = ultrafast_allowed,
                 },
             );
             child.agent.worker.adoptTurnSettings(std.heap.c_allocator, settings);

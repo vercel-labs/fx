@@ -173,6 +173,13 @@ fn pageKeyAction(keycode: u16, modifiers: u16) InputEscapeAction {
     return if (keycode == kp_page_up) .page_up else .page_down;
 }
 
+// Strip Caps Lock (bit 6) and Num Lock (bit 7): lock states, not modifiers.
+const modifier_mask_without_locks: u16 = 0x3F;
+
+fn stripLockModifiers(modifiers: u16) u16 {
+    return modifiers & modifier_mask_without_locks;
+}
+
 // Keypad Delete mirrors the main-row `ESC[3~` family.
 fn forwardDeleteKeyAction(modifiers: u16) InputEscapeAction {
     if ((modifiers & super_modifier) != 0) return .delete_to_line_end;
@@ -180,12 +187,46 @@ fn forwardDeleteKeyAction(modifiers: u16) InputEscapeAction {
     return if (modifiers == 0) .delete_next else .ignore;
 }
 
+fn tildeKeyAction(keycode: u16, modifiers: u16) InputEscapeAction {
+    const mods = stripLockModifiers(modifiers);
+    if (keycode == 3) return forwardDeleteKeyAction(mods);
+    if (mods != 0) return switch (keycode) {
+        1, 7 => composerMove(
+            if ((mods & ctrl_modifier) != 0) .draft_start else .line_start,
+            mods,
+        ),
+        4, 8 => composerMove(
+            if ((mods & ctrl_modifier) != 0) .draft_end else .line_end,
+            mods,
+        ),
+        5 => composerMove(.page_up, mods),
+        6 => composerMove(.page_down, mods),
+        else => .ignore,
+    };
+    return switch (keycode) {
+        1, 7 => .home,
+        4, 8 => .end,
+        5 => .page_up,
+        6 => .page_down,
+        else => .ignore,
+    };
+}
+
+fn navigationFinalKeyAction(byte: u8, modifiers: u16, meta_prefixed: bool) ?InputEscapeAction {
+    const mods = stripLockModifiers(modifiers);
+    if (byte == 'Z' and mods != 0) return .toggle_permission_mode;
+    if (modifiedArrowAction(byte, mods, meta_prefixed)) |action| return action;
+    return switch (byte) {
+        'A', 'B', 'C', 'D', 'H', 'F' => plainNavigationAction(byte),
+        else => null,
+    };
+}
+
 // Resolve a Kitty CSI u report (`ESC[<keycode>;<mod>u`). Shared by the
 // single-parameter and modifier stages, and never returns null so the leading
 // ESC's pending-cancel is always cleared.
 fn kittyUnicodeKeyAction(keycode: u16, modifiers: u16, meta_prefixed: bool) InputEscapeAction {
-    // Strip Caps Lock (bit 6) and Num Lock (bit 7) — lock states, not modifiers.
-    const mods = modifiers & 0x3F;
+    const mods = stripLockModifiers(modifiers);
     if (keycode == 27 and mods == 0) return .escape;
     // Hyper and Meta survive the lock-state mask, so a keypad key held with one
     // of them keeps today's behavior instead of typing text or moving the caret.
@@ -753,45 +794,14 @@ pub fn consumeKeyReport(
                 const modifiers = if (param.* > 0) param.* - 1 else 0;
                 chord.* = shortcut_rules.fromTildeCode(keycode, modifiers, hasMetaPrefix(stage.*));
                 resetMouseEscapeDecode(stage, param, param2, mouse);
-                if (keycode == 3) return forwardDeleteKeyAction(modifiers);
-                if (modifiers != 0) return switch (keycode) {
-                    1, 7 => composerMove(
-                        if ((modifiers & ctrl_modifier) != 0) .draft_start else .line_start,
-                        modifiers,
-                    ),
-                    4, 8 => composerMove(
-                        if ((modifiers & ctrl_modifier) != 0) .draft_end else .line_end,
-                        modifiers,
-                    ),
-                    5 => composerMove(.page_up, modifiers),
-                    6 => composerMove(.page_down, modifiers),
-                    else => .ignore,
-                };
-                return switch (keycode) {
-                    1, 7 => .home,
-                    4, 8 => .end,
-                    5 => .page_up,
-                    6 => .page_down,
-                    else => .ignore,
-                };
+                return tildeKeyAction(keycode, modifiers);
             }
 
             const meta_prefixed = hasMetaPrefix(stage.*);
             const modifiers = if (param.* > 0) param.* - 1 else 0;
             chord.* = shortcut_rules.fromNavigationFinal(byte, modifiers, meta_prefixed);
-            if (byte == 'Z' and modifiers != 0) {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return .toggle_permission_mode;
-            }
-            if (modifiedArrowAction(byte, modifiers, meta_prefixed)) |action| {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return action;
-            }
-
-            const action: InputEscapeAction = switch (byte) {
-                'A', 'B', 'C', 'D', 'H', 'F' => plainNavigationAction(byte),
-                else => return beginControlSequenceDiscard(stage, param, param2, mouse, byte),
-            };
+            const action = navigationFinalKeyAction(byte, modifiers, meta_prefixed) orelse
+                return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
             resetMouseEscapeDecode(stage, param, param2, mouse);
             return action;
         },
@@ -813,7 +823,7 @@ pub fn consumeKeyReport(
 
             return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
-        // Kitty key reports with an event type: `ESC[<keycode>;modifier:event-type u`.
+        // Kitty key reports with an event type: `ESC[<keycode>;modifier:event-type (u|~|nav)`.
         // Only press (1) and repeat (2) are actionable; release (3) must not
         // close a panel or move the caret.
         kitty_escape_event_type_stage => {
@@ -825,17 +835,28 @@ pub fn consumeKeyReport(
                 param.* = (param.* & 0xFFF0) | @min(event_digits, 0x0F);
                 return null;
             }
+            const meta_prefixed = hasMetaPrefix(stage.*);
+            const keycode = param2.*;
+            const modifiers = param.* >> 4;
+            const event_type = param.* & 0x0F;
+            const actionable = event_type == 1 or event_type == 2;
             if (byte == 'u') {
-                const meta_prefixed = hasMetaPrefix(stage.*);
-                const keycode = param2.*;
-                const modifiers = param.* >> 4;
-                const event_type = param.* & 0x0F;
                 resetMouseEscapeDecode(stage, param, param2, mouse);
-                if (event_type == 1 or event_type == 2) {
-                    chord.* = shortcut_rules.fromKitty(keycode, modifiers, meta_prefixed);
-                    return kittyUnicodeKeyAction(keycode, modifiers, meta_prefixed);
-                }
-                return .ignore;
+                if (!actionable) return .ignore;
+                chord.* = shortcut_rules.fromKitty(keycode, modifiers, meta_prefixed);
+                return kittyUnicodeKeyAction(keycode, modifiers, meta_prefixed);
+            }
+            if (byte == '~') {
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                if (!actionable) return .ignore;
+                chord.* = shortcut_rules.fromTildeCode(keycode, modifiers, meta_prefixed);
+                return tildeKeyAction(keycode, modifiers);
+            }
+            if (navigationFinalKeyAction(byte, modifiers, meta_prefixed)) |action| {
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                if (!actionable) return .ignore;
+                chord.* = shortcut_rules.fromNavigationFinal(byte, modifiers, meta_prefixed);
+                return action;
             }
             return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
         },

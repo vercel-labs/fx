@@ -777,7 +777,7 @@ fn buildFooterSurfaceProjection(
         else
             null,
     };
-    const picker_extra: u16 = if (modal_active) picker_rows else if (show_picker) picker_rows + 1 else 0;
+    const picker_extra: u16 = footer_layout.pickerBlockRows(input_visible, picker_rows);
     return .{
         .active_label = active_label,
         .activity_projection = activity_projection,
@@ -1076,12 +1076,7 @@ pub const SurfaceFooterMeasurement = struct {
 
     pub noinline fn frameLayoutMeasurement(self: *const SurfaceFooterMeasurement) render_engine.frame_layout.FooterMeasurement {
         const banner_rows: u16 = if (self.banner_rows > 0) self.banner_rows else if (self.banner_active) 1 else 0;
-        const picker_block_rows: u16 = if (!self.input_visible)
-            self.picker_rows
-        else if (self.show_picker)
-            self.picker_rows +| 1
-        else
-            0;
+        const picker_block_rows: u16 = footer_layout.pickerBlockRows(self.input_visible, self.picker_rows);
         const input_rows: u16 = if (self.transcript_viewer_active)
             footer_layout.transcript_viewer_rows
         else if (self.input_visible)
@@ -4031,4 +4026,33 @@ test "file approval preparation over active subagent view keeps a valid footer i
         approval_ui.fileApprovalPickerRows(prompt.request.?.file.?),
         shell.extra_input_rows,
     );
+}
+
+test "surface footer measurement matches footer layout when an active inline picker has zero rows" {
+    const alloc = std.testing.allocator;
+    var shell = surfaceTestShell(11, 60);
+    defer shell.deinit(alloc);
+    const measurement = SurfaceFooterMeasurement{
+        .input_visible = true,
+        .composer_top_chrome_rows = 0,
+        .show_picker = true,
+        .picker_rows = 0,
+        .footer_extra = 0,
+    };
+    const neutral = measurement.frameLayoutMeasurement();
+    const solved = render_engine.frame_layout.solve(.{
+        .terminal = shell.layout,
+        .owned_top = 1,
+        .footer = neutral,
+        .transcript = .{ .natural_visual_rows = 0 },
+    });
+    const footer_rows = measurement.frameLayoutRows(shell.layout.rows, solved.footer_area.top);
+    const plan = solved.toPaintPlan(.{
+        .footer_rows = footer_rows,
+        .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
+        .activity = .none,
+        .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
+    });
+    try plan.validate();
+    try std.testing.expectEqual(neutral.natural_rows, footer_rows.total_rows);
 }

@@ -149,6 +149,8 @@ fn callWithList(
     var options = list_options;
     options.skipped_names = ctx.ignored_list_entries;
     options.include_hidden = options.include_hidden or shouldIncludeHidden(root_relative, input.pattern);
+    if (options.file_filter == null) options.file_filter = tool_files.patternFilter(&compiled_pattern);
+    if (options.max_depth == null) options.max_depth = compiled_pattern.maxDepth();
 
     if (root.is_directory) {
         const listing = list_files(ctx.scratch_allocator, arena, ctx.workspace_root, root.absolute, options) catch |err| switch (err) {
@@ -867,6 +869,85 @@ test "glob_files formatter uses active truncation wording" {
     try std.testing.expectEqualStrings("[glob] 2 matches for *.txt\n - a.txt\n - b.txt\n... truncated to first 2 matches\n", body);
 }
 
+test "glob_files pattern filter applies before candidate cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const b1 = try writeTempFile(alloc, &tmp, "aaa/blob1.bin", "x\n");
+    defer alloc.free(b1);
+    const b2 = try writeTempFile(alloc, &tmp, "aaa/blob2.bin", "x\n");
+    defer alloc.free(b2);
+    const target = try writeTempFile(alloc, &tmp, "zzz/log.jsonl", "x\n");
+    defer alloc.free(target);
+
+    var input = Input{
+        .pattern = try alloc.dupe(u8, "log.jsonl"),
+        .path = try alloc.dupe(u8, "."),
+    };
+    defer input.deinit(alloc);
+
+    const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+    var result = try callWithWorkspaceOptions(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_list_entries = 10,
+    }, erased, .{
+        .candidate_cap = 1,
+    });
+    defer result.deinit(alloc);
+
+    switch (result) {
+        .rich => return error.TestUnexpectedRichResult,
+        .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for log.jsonl\n - zzz/log.jsonl\n", body),
+        .failure => try std.testing.expect(false),
+    }
+
+    const cases_uncapped = [_]struct { pattern: []const u8, mode: OutputMode, want: []const u8 }{
+        .{ .pattern = "log.jsonl", .mode = .count, .want = "[glob] count 1 matches for log.jsonl\n" },
+    };
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_list_entries = 10,
+    };
+    const runCase = struct {
+        fn run(allocator: Allocator, dispatch_ctx: tool_dispatch.DispatchContext, pattern: []const u8, mode: OutputMode, want: []const u8) !void {
+            const owned_pattern = try allocator.dupe(u8, pattern);
+            errdefer allocator.free(owned_pattern);
+            const owned_path = try allocator.dupe(u8, ".");
+            var case_input: Input = .{ .pattern = owned_pattern, .path = owned_path, .mode = mode };
+            defer case_input.deinit(allocator);
+            var case_res = try callWithWorkspaceOptions(dispatch_ctx, .{ .ptr = &case_input, .deinit_fn = noopInputDeinit }, .{ .candidate_cap = 1 });
+            defer case_res.deinit(allocator);
+            switch (case_res) {
+                .rich => return error.TestUnexpectedRichResult,
+                .success => |body| try std.testing.expectEqualStrings(want, body),
+                .failure => try std.testing.expect(false),
+            }
+        }
+    }.run;
+    for (cases_uncapped) |case| try runCase(alloc, ctx, case.pattern, case.mode, case.want);
+
+    // Matching files exceeding the cap still trigger the cap, while slash-containing
+    // patterns (both with a static base and a wildcard prefix) stay uncapped.
+    const extra = try writeTempFile(alloc, &tmp, "mmm/log.jsonl", "x\n");
+    defer alloc.free(extra);
+    const cases_after = [_]struct { pattern: []const u8, mode: OutputMode, want: []const u8 }{
+        .{ .pattern = "log.jsonl", .mode = .matches, .want = "[glob] 1 matches for log.jsonl\n - mmm/log.jsonl\n... candidate list may be incomplete; candidate cap 1 reached before all files were discovered\n" },
+        .{ .pattern = "log.jsonl", .mode = .count, .want = "[glob] count 1 matches for log.jsonl\n... candidate list may be incomplete; candidate cap 1 reached before all files were discovered\n" },
+        .{ .pattern = "zzz/*.jsonl", .mode = .matches, .want = "[glob] 1 matches for zzz/*.jsonl\n - zzz/log.jsonl\n" },
+        .{ .pattern = "z*/*.jsonl", .mode = .matches, .want = "[glob] 1 matches for z*/*.jsonl\n - zzz/log.jsonl\n" },
+    };
+    for (cases_after) |case| try runCase(alloc, ctx, case.pattern, case.mode, case.want);
+}
+
 test "glob_files path narrowing applies before candidate cap" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -938,6 +1019,102 @@ test "glob_files extracts static base before candidate cap" {
         .rich => return error.TestUnexpectedRichResult,
         .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for src/tools/**/*.zig\n - src/tools/target.zig\n", body),
         .failure => try std.testing.expect(false),
+    }
+}
+
+test "glob_files prunes recursion by pattern depth before candidate cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    for ([_][]const u8{
+        "aaa/b/c/d/e/f0.zig",
+        "aaa/b/c/d/e/f1.zig",
+        "aaa/b/c/d/e/f2.zig",
+        "aaa/b/c/d/e/f3.zig",
+        "aaa/b/c/d/e/f4.zig",
+        "dev/fx/build.zig",
+    }) |sub_path| {
+        alloc.free(try writeTempFile(alloc, &tmp, sub_path, "x\n"));
+    }
+
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_list_entries = 10,
+    };
+
+    for ([_]struct { pattern: []const u8, mode: OutputMode, want: []const u8 }{
+        .{ .pattern = "*/fx*/build.zig", .mode = .matches, .want = "[glob] 1 matches for */fx*/build.zig\n - dev/fx/build.zig\n" },
+        .{ .pattern = "./*/fx*/build.zig", .mode = .matches, .want = "[glob] 1 matches for ./*/fx*/build.zig\n - dev/fx/build.zig\n" },
+        .{ .pattern = "*/fx*/build.zig", .mode = .count, .want = "[glob] count 1 matches for */fx*/build.zig\n" },
+    }) |case| {
+        const owned_pattern = try alloc.dupe(u8, case.pattern);
+        const owned_path = alloc.dupe(u8, ".") catch |err| {
+            alloc.free(owned_pattern);
+            return err;
+        };
+        var input: Input = .{ .pattern = owned_pattern, .path = owned_path, .mode = case.mode };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithWorkspaceOptions(ctx, erased, .{ .candidate_cap = 2 });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expectEqualStrings(case.want, body),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Static-base narrowing computes max_depth relative to the narrowed root.
+    for ([_][]const u8{ "dev/aaa/b/c/d0.zig", "dev/aaa/b/c/d1.zig", "dev/aaa/b/c/d2.zig" }) |sub_path| {
+        alloc.free(try writeTempFile(alloc, &tmp, sub_path, "x\n"));
+    }
+    {
+        const owned_pattern = try alloc.dupe(u8, "dev/*/build.zig");
+        const owned_path = alloc.dupe(u8, ".") catch |err| {
+            alloc.free(owned_pattern);
+            return err;
+        };
+        var input: Input = .{ .pattern = owned_pattern, .path = owned_path };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithWorkspaceOptions(ctx, erased, .{ .candidate_cap = 2 });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for dev/*/build.zig\n - dev/fx/build.zig\n", body),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Recursive `**` and slash-free patterns remain unbounded.
+    for ([_][]const u8{ "**/*.zig", "*.zig" }) |pattern| {
+        var result = try dispatchGlobFiles(alloc, workspace, pattern, ".");
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(.success, result.status);
+        try std.testing.expect(std.mem.find(u8, result.body, "aaa/b/c/d/e/f0.zig") != null);
+        try std.testing.expect(std.mem.find(u8, result.body, "dev/fx/build.zig") != null);
+    }
+
+    // Caller-supplied `max_depth` in `list_options` is preserved.
+    {
+        const owned_pattern = try alloc.dupe(u8, "*.zig");
+        const owned_path = alloc.dupe(u8, ".") catch |err| {
+            alloc.free(owned_pattern);
+            return err;
+        };
+        var input: Input = .{ .pattern = owned_pattern, .path = owned_path };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithWorkspaceOptions(ctx, erased, .{ .max_depth = 3 });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for *.zig\n - dev/fx/build.zig\n", body),
+            else => return error.TestUnexpectedResult,
+        }
     }
 }
 

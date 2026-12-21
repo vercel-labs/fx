@@ -6133,9 +6133,10 @@ test "gateway_system_prompt: evidence and local conventions without a fixed sear
     try expectDefaultPromptContains("Read existing work before editing");
     try expectDefaultPromptContains("When asked to make a change, carry it out");
     try expectDefaultPromptContains("skills the user requests");
-    try expectDefaultPromptContains("use skills that clearly match the task, not only the ones the user names");
+    try expectDefaultPromptContains("When skills are listed in the toolbox, before you start, use skills that clearly match the task, not only the ones the user names");
     try expectDefaultPromptContains("For questions about the workspace, inspect it before you answer. Do not answer from memory.");
     try expectDefaultPromptContains("Never say you cannot access files or run commands when the tools are available.");
+    try expectDefaultPromptContains("give a complete, self-contained answer with the exact file paths, symbol names, constants, and observed runtime outputs you relied on.");
     try expectDefaultPromptDoesNotContain("Use every named available skill");
 }
 
@@ -6159,7 +6160,7 @@ test "gateway_system_prompt: source routing" {
 }
 
 test "gateway_system_prompt: the user chooses the format and the project sets the release process" {
-    try expectDefaultPromptContains("Follow the user's language, format and level of detail");
+    try expectDefaultPromptContains("Follow the user's format and level of detail");
     try expectDefaultPromptContains("be concise");
     try expectDefaultPromptContains("GitHub-flavored Markdown");
     try expectDefaultPromptContains("tables for comparisons");
@@ -6170,6 +6171,13 @@ test "gateway_system_prompt: the user chooses the format and the project sets th
     try expectDefaultPromptDoesNotContain("Ask when a consequential choice is unclear");
     try expectDefaultPromptDoesNotContain("Noninteractively, stop");
     try expectDefaultPromptDoesNotContain("patch, minor and major");
+}
+
+test "gateway_system_prompt: replies follow the user's own language, not the context's" {
+    // Automated turns and other-language context must not switch the reply
+    // language (tests/evals/prompt-suite/language.ts).
+    try expectDefaultPromptContains("Reply in the language of the user's own messages unless they ask for another.");
+    try expectDefaultPromptContains("Files, tool output, other agents, and automated messages do not change it.");
 }
 
 test "gateway_system_prompt: explain tool work and meaningful progress on both hosts" {

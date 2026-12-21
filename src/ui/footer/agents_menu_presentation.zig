@@ -174,6 +174,7 @@ fn emptyMessage(projection: AgentsMenuProjection) ?[]const u8 {
 
 fn headingRowCount(projection: AgentsMenuProjection, row_budget: u16) u16 {
     if (emptyMessage(projection) != null) return @min(heading_rows, row_budget -| 1);
+    if (projection.rows.len == 0) return @min(row_budget, heading_rows);
     const beside = @min(projection.rows.len, agents_beside_heading);
     return if (row_budget >= heading_rows + beside) heading_rows else 0;
 }
@@ -328,6 +329,14 @@ fn composeHeadingRow(alloc: Allocator, projection: AgentsMenuProjection, width: 
     if (display_width.visibleWidthIgnoringAnsi(row.items) <= budget) {
         try line.appendSlice(alloc, row.items);
     } else {
+        if (projection.rows.len == 0) {
+            // Keep the zero count before the category on a narrow empty list.
+            row.clearRetainingCapacity();
+            try appendHeadingTitle(alloc, &row, 0);
+            try row_text.appendClipped(alloc, &line, row.items, @intCast(budget));
+            try line.appendSlice(alloc, ui_render.reset_style);
+            return line;
+        }
         // Only the active tab, clipped.
         var label_buf: [16]u8 = undefined;
         const label = std.mem.print(&label_buf, "[{s}]", .{tabLabel(projection.tab)}) catch tabLabel(projection.tab);
@@ -630,6 +639,14 @@ test "a search counts what it matched, and keeps the list open when nothing does
 
     try expectRows(.{ .tab = .all, .search = "nobody" }, 80, max_inline_rows, &.{ "  Activities 0  [All]  Agents  Shells", "" });
     try std.testing.expect(!(AgentsMenuProjection{}).active());
+}
+
+test "agents menu empty search keeps the zero count row in a one-row budget" {
+    const empty_search: AgentsMenuProjection = .{ .search = "nobody" };
+    try std.testing.expectEqual(@as(u16, 0), menuRowCount(empty_search, 0));
+    try expectRows(empty_search, 80, 1, &.{"  Activities 0  [All]  Agents  Shells"});
+    try expectRows(empty_search, 80, 2, &.{ "  Activities 0  [All]  Agents  Shells", "" });
+    try std.testing.expectEqual(@as(usize, 0), windowStart(empty_search, 1));
 }
 
 test "the agent list draws an unselected row dim, including its status, with its name plain" {

@@ -1181,6 +1181,8 @@ pub fn Runtime(comptime App: type) type {
             max_prompt_history: usize,
         ) !?u8 {
             if (!ingress.has_routing_work()) return null;
+            observeComposerClipboardCovers(app);
+            defer observeComposerClipboardCovers(app);
             if (try dropLatePasteEvent(app, ingress)) return ingress.replay_byte_after_routing;
             if (ingress.event) |event| {
                 const user_key = switch (event) {
@@ -1413,6 +1415,11 @@ pub fn Runtime(comptime App: type) type {
             const context = try prepareTerminalDecode(app, agents.screenAgentOf(app)) orelse return;
             // Only a byte that admission let in is the late rest's.
             if (app.input_runtime.late_paste.active()) app.input_runtime.late_paste.noteByte(io_mod.milliTimestamp());
+            if (context.paste_active) {
+                const routed = try routeActivePasteIngressByteWithLimits(app, byte, input_limits, max_prompt_history);
+                std.debug.assert(routed);
+                return;
+            }
             const ingress = app.terminal_input_runtime.decodeTerminalByte(byte, context);
             try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
         }
@@ -1438,6 +1445,25 @@ pub fn Runtime(comptime App: type) type {
             max_prompt_history: usize,
         ) !bool {
             if (!terminalPasteActive(app)) return false;
+            const clipboard_running = comptime_blk: {
+                if (comptime @hasField(App, "composer_clipboard")) {
+                    break :comptime_blk app.composer_clipboard.running();
+                }
+                break :comptime_blk false;
+            };
+            // While a bracketed paste is buffering bytes, the composer text cannot
+            // change and menus/pickers are reconciled when the delivery settles.
+            // Bypassing `handleTerminalInputIngressWithLimits` avoids rescanning the
+            // entire composer (e.g. `reconcileFilePicker`) and calling `milliTimestamp`
+            // on every pasted byte.
+            if (!app.input_runtime.late_paste.active() and
+                !agentsMenuActive(app) and
+                !clipboard_running)
+            {
+                _ = full_transcript_rt.cancelPendingOpenForInput(app);
+                try paste_rt.handleActivePasteByte(app, byte);
+                return true;
+            }
             const replay_byte = try handleTerminalInputIngressWithLimits(
                 app,
                 .{ .event = .{ .paste_byte = byte } },
@@ -1464,6 +1490,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             if (app.input_runtime.paste.active()) {
+                app_upgrade_runtime.Runtime(App).noteUserInput(app, io_mod.milliTimestamp());
                 const revision = app.input_runtime.edit_state.text_revision;
                 const settled = try paste_rt.settlePasteDeliveryEpoch(
                     app,
@@ -1476,6 +1503,7 @@ pub fn Runtime(comptime App: type) type {
                     // folder question takes, leaves the list as it is.
                     syncCatalogMenusIfTextChanged(app, agent, revision);
                     settleModelPickerDraft(app);
+                    completion_rt.reconcileFilePicker(app, agent);
                 }
             }
         }
@@ -1524,6 +1552,10 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .surfaces = composer_menus.openSurfaces(app, agent),
                 .composer_hidden = composerCover(app) != null,
+                .alternate_screens_opened = if (comptime @hasField(App, "terminal") and @hasField(@FieldType(App, "terminal"), "alternate_screens_opened"))
+                    app.terminal.alternate_screens_opened
+                else
+                    0,
                 .prompt_shows = modalPromptShows(app, agent),
                 .picker_row_asks = pickerRowAsks(agent),
                 .paste_arriving = app.input_runtime.paste.owner != .none,
@@ -1531,6 +1563,15 @@ pub fn Runtime(comptime App: type) type {
                 .key_entry_holds = key_rules.keyEntryHoldsComposer(app),
                 .key_entries_opened = key_rules.keyEntriesOpened(app),
             };
+        }
+
+        /// Latches any cover currently open while a composer copy runs, so a
+        /// cover that opens and closes before the copy lands still keeps the
+        /// selection (`composer_clipboard.State.observeCovers`).
+        pub fn observeComposerClipboardCovers(app: *App) void {
+            if (comptime !@hasField(App, "composer_clipboard")) return;
+            if (!app.composer_clipboard.running()) return;
+            app.composer_clipboard.observeCovers(composerCovers(app, agents.screenAgentOf(app)));
         }
 
         /// Takes the finished copy of the composer's selection. A failed
@@ -1543,21 +1584,22 @@ pub fn Runtime(comptime App: type) type {
         /// The press that waited for this copy starts, so it lands next.
         pub fn collectComposerClipboardFacts(app: *App) !void {
             if (comptime !@hasField(App, "composer_clipboard")) return;
-            var copy = app.composer_clipboard.job.take() orelse return;
-            defer copy.deinit();
+            const agent = agents.screenAgentOf(app);
+            var landed = app.composer_clipboard.take(composerCovers(app, agent)) orelse return;
+            defer landed.deinit();
             const not_started = app.composer_clipboard.startWaiting(app.alloc);
-            try applyLandedComposerCopy(app, &copy);
+            try applyLandedComposerCopy(app, agent, &landed);
             if (not_started) |failed| try showComposerCopyNotStarted(app, failed.kind, failed.err);
         }
 
-        fn applyLandedComposerCopy(app: *App, copy: *const composer_clipboard.Copy) !void {
-            const agent = agents.screenAgentOf(app);
+        fn applyLandedComposerCopy(app: *App, agent: *AppAgent, landed: *const composer_clipboard.State.Landed) !void {
+            const copy = &landed.copy;
             const edit = &app.input_runtime.edit_state;
             const now: composer_clipboard.Now = .{
                 .screen_agent = agent,
                 .text_revision = edit.text_revision,
                 .selection = if (edit.selectionRange()) |selection| .{ .start = selection.start, .end = selection.end } else null,
-                .covers = composerCovers(app, agent),
+                .covers = landed.covers,
             };
             const landing: composer_clipboard.CutLanding = switch (copy.press.kind) {
                 .copy => if (copy.copied) return else .copy_failed,
@@ -6095,6 +6137,7 @@ const RoutingFakeApp = struct {
     usage_reload_count: usize = 0,
     file_completions_depend_on_index: bool = true,
     file_index_refresh_count: usize = 0,
+    file_picker_reconcile_count: usize = 0,
     file_index_loading: bool = false,
     file_index_failed: bool = false,
     submitted_prompt_count: usize = 0,
@@ -6324,6 +6367,10 @@ const RoutingFakeApp = struct {
 
     pub fn refreshFileIndex(self: *RoutingFakeApp) void {
         self.file_index_refresh_count += 1;
+    }
+
+    pub fn reconcileDirectoryCompletion(self: *RoutingFakeApp, _: bool) void {
+        self.file_picker_reconcile_count += 1;
     }
 
     pub fn fileCompletionsDependOnIndex(self: *const RoutingFakeApp, _: []const u8) bool {
@@ -14395,6 +14442,83 @@ test "Cmd+X keeps the text when a screen, a prompt, a picker row, or a paste too
     }
 }
 
+test "Cmd+X keeps the text when a cover opens and closes before its copy lands" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Cover = enum { full_transcript, compact_menu, sign_in, approval, question, wait_card, folder_question, paste_empty };
+    for (std.enums.values(Cover)) |cover| {
+        errdefer std.debug.print("cover: {t}\n", .{cover});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const persistence = &app.agent().session_persistence;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        if (cover == .folder_question) {
+            persistence.session_picker.active = true;
+            persistence.session_picker.load_state = .ready;
+        }
+        try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+        var hold: std.Io.Event = .unset;
+        defer hold.set(io);
+        app.composer_copy.hold = &hold;
+
+        try pressComposerShortcut(&app, .cut_selection);
+        app.composer_copy.entered.waitUncancelable(io);
+        switch (cover) {
+            .full_transcript => {
+                activateFullTranscriptForRoutingTest(&app);
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.terminal.alternate_screen_owner = .none;
+                app.shell.full_transcript = .{};
+            },
+            .compact_menu => {
+                app.input_runtime.statusline_menu.active = true;
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.input_runtime.statusline_menu.active = false;
+            },
+            .sign_in => {
+                app.auth.source_inventory = auth_runtime.SourceSet.initOne(.ai_gateway_api_key);
+                app.auth.openPicker(alloc);
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.auth.closePicker(alloc);
+            },
+            .approval => {
+                try activateRoutingDecision(&app, .approval);
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.agent().approval_prompt.clear(alloc);
+            },
+            .question => {
+                try activateRoutingDecision(&app, .question);
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                try app.agent().question_prompt.syncFrom(alloc, &.{});
+            },
+            .wait_card => {
+                app.agent().wait_card_prompt.active = true;
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                app.agent().wait_card_prompt.active = false;
+            },
+            .folder_question => {
+                open.question = .{
+                    .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+                    .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+                };
+                try Runtime(RoutingFakeApp).collectComposerClipboardFacts(&app);
+                open.cancel("closed_before_land");
+            },
+            // An empty bracketed paste opens and closes in one input burst
+            // without changing text_revision and without an intermediate tick.
+            .paste_empty => try feedRoutingBytes(&app, "\x1b[200~\x1b[201~"),
+        }
+        hold.set(io);
+        try landComposerCopy(&app);
+
+        try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+        try std.testing.expectEqualStrings(composer_clipboard.changed_note, app.notice_body.items);
+    }
+}
+
 test "Cmd+X traces a landed delete that removed nothing" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -21133,6 +21257,130 @@ test "app_input_runtime full transcript page wheel and alternate-scroll keys scr
 
     try std.testing.expect(app.terminal.fullTranscriptScreenActive());
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+}
+
+test "app_input_runtime full transcript handles home end q and lock-bit keys" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-keys.log", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+
+    // Home and End across legacy, SS3, tilde, Kitty lock-bit, and keypad encodings.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        activateFullTranscriptForRoutingTest(&app);
+
+        const home_encodings = [_][]const u8{
+            "\x1b[H",
+            "\x1bOH",
+            "\x1b[1~",
+            "\x1b[7~",
+            "\x1b[1;65H",
+            "\x1b[1;129H",
+            "\x1b[1;129~",
+            "\x1b[7;65~",
+            "\x1b[57423;129u",
+        };
+        for (home_encodings) |seq| {
+            app.shell.full_transcript.scroll_rows = 50;
+            app.shell.full_transcript.follow_tail = true;
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 0), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        }
+
+        const end_encodings = [_][]const u8{
+            "\x1b[F",
+            "\x1bOF",
+            "\x1b[4~",
+            "\x1b[8~",
+            "\x1b[1;65F",
+            "\x1b[1;129F",
+            "\x1b[4;129~",
+            "\x1b[8;65~",
+            "\x1b[57424;129u",
+        };
+        for (end_encodings) |seq| {
+            app.shell.full_transcript.scroll_rows = 0;
+            app.shell.full_transcript.follow_tail = false;
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(std.math.maxInt(u32), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(app.shell.full_transcript.follow_tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        }
+
+        // PgUp / PgDn with Num Lock, Caps Lock, and both lock bits.
+        for ([_][]const u8{ "\x1b[5;65~", "\x1b[5;129~", "\x1b[5;193~" }) |seq| {
+            app.shell.full_transcript.scroll_rows = 40;
+            app.shell.full_transcript.follow_tail = true;
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 18), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+        }
+        for ([_][]const u8{ "\x1b[6;65~", "\x1b[6;129~", "\x1b[6;193~" }) |seq| {
+            app.shell.full_transcript.scroll_rows = 10;
+            app.shell.full_transcript.follow_tail = false;
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 32), app.shell.full_transcript.scroll_rows);
+        }
+
+        // Up / Down with lock bits.
+        app.shell.full_transcript.scroll_rows = 20;
+        try feedRoutingBytes(&app, "\x1b[1;129A");
+        try std.testing.expectEqual(@as(u32, 17), app.shell.full_transcript.scroll_rows);
+        try feedRoutingBytes(&app, "\x1b[1;65B");
+        try std.testing.expectEqual(@as(u32, 20), app.shell.full_transcript.scroll_rows);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+    }
+
+    // q and Q (Caps Lock) close Ctrl+O without leaking into the composer, and type normally when closed.
+    for ([_]u8{ 'q', 'Q' }) |close_byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        try feedRoutingBytes(&app, "hi");
+        activateFullTranscriptForRoutingTest(&app);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, close_byte, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+        try std.testing.expectEqualStrings("hi", app.input_runtime.edit_state.input.items);
+
+        // Once closed, the same key types into the composer normally.
+        try Runtime(RoutingFakeApp).handleByte(&app, close_byte, RoutingFakeApp.input_byte_limit, 100);
+        const expected: [3]u8 = .{ 'h', 'i', close_byte };
+        try std.testing.expectEqualStrings(&expected, app.input_runtime.edit_state.input.items);
+    }
+
+    // Esc and Ctrl+O with Kitty lock bits close Ctrl+O cleanly.
+    for ([_][]const u8{ "\x1b[27;65u", "\x1b[27;129u", "\x1b[111;69u", "\x1b[111;133u" }) |seq| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        activateFullTranscriptForRoutingTest(&app);
+        try feedRoutingBytes(&app, seq);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+    }
+
+    // Composer Delete with Num Lock and Caps Lock bits deletes forward at cursor.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "ABCD\x1b[D\x1b[D\x1b[3;129~X");
+        try std.testing.expectEqualStrings("ABXD", app.input_runtime.edit_state.input.items);
+
+        app.input_runtime.edit_state.input.clearRetainingCapacity();
+        app.input_runtime.edit_state.cursor = 0;
+        try feedRoutingBytes(&app, "ABCD\x1b[D\x1b[D\x1b[3;65~X");
+        try std.testing.expectEqualStrings("ABXD", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "app_input_runtime ctrl-o opens full detail and closes it from each encoding" {
@@ -29563,5 +29811,124 @@ test "a legacy mouse report at column or row 251, whose byte wraps to Esc, leave
         try feedRoutingBytes(&app, case.bytes);
         try std.testing.expectEqualStrings(case.draft, app.input_runtime.edit_state.input.items);
         try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+    }
+}
+
+test "active paste skips per-byte file picker reconciliation and reconciles once when settled" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(RoutingFakeApp);
+    const limits = paste_framing.default_input_limits;
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Begin bracketed paste via the normal decoder path.
+    for ("\x1b[200~") |byte| try rt.handleTerminalByteWithLimits(&app, byte, limits, 100);
+    try std.testing.expect(rt.terminalPasteActive(&app));
+
+    const reconciles_after_start = app.file_picker_reconcile_count;
+    const body = text_utils.repeat("p", 256);
+    const payload = body ++ "\x1b[201~";
+    for (payload) |byte| {
+        try std.testing.expect(try rt.routeActivePasteIngressByteWithLimits(&app, byte, limits, 100));
+    }
+    // Fast path must not reconcile the file picker on every buffered byte.
+    try std.testing.expectEqual(reconciles_after_start, app.file_picker_reconcile_count);
+
+    try rt.settleTerminalPasteDeliveryEpochWithLimits(&app, app.agent(), limits);
+    try std.testing.expect(!rt.terminalPasteActive(&app));
+    try std.testing.expectEqual(reconciles_after_start + 1, app.file_picker_reconcile_count);
+    try std.testing.expectEqualStrings(body, app.input_runtime.edit_state.input.items);
+}
+
+test "deferred session input replay skips per-byte file picker reconciliation during active paste" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(RoutingFakeApp);
+    const limits = paste_framing.default_input_limits;
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    const body = text_utils.repeat("d", 64);
+    app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
+    for ("\x1b[200~" ++ body ++ "\x1b[201~") |byte| {
+        try rt.handleTerminalByteAcrossSessionTransition(&app, byte, limits, 100);
+    }
+    try app.terminal_input_runtime.markDeferredSessionDeliveryEpoch(alloc);
+    try std.testing.expectEqual(@as(usize, 0), app.file_picker_reconcile_count);
+
+    app.main_agent.session_persistence.pending_live_session_policy = null;
+    try std.testing.expect(try rt.flushDeferredSessionInput(&app, limits, 100));
+    try std.testing.expect(!rt.terminalPasteActive(&app));
+    try std.testing.expectEqualStrings(body, app.input_runtime.edit_state.input.items);
+    // 6 start-marker bytes plus 1 settlement reconcile (none for the 70 active-paste bytes).
+    try std.testing.expectEqual(@as(usize, 7), app.file_picker_reconcile_count);
+}
+
+test "active paste fast path reconciles file picker, model picker, and restored draft after settlement" {
+    const alloc = std.testing.allocator;
+    const rt = Runtime(RoutingFakeApp);
+    const limits = paste_framing.default_input_limits;
+
+    const pasteFastPath = struct {
+        fn run(app: *RoutingFakeApp, bytes: []const u8) !void {
+            for ("\x1b[200~") |byte| try rt.handleTerminalByteWithLimits(app, byte, limits, 100);
+            try std.testing.expect(rt.terminalPasteActive(app));
+            const before = app.file_picker_reconcile_count;
+            for (bytes) |byte| {
+                try std.testing.expect(try rt.routeActivePasteIngressByteWithLimits(app, byte, limits, 100));
+            }
+            for ("\x1b[201~") |byte| {
+                try std.testing.expect(try rt.routeActivePasteIngressByteWithLimits(app, byte, limits, 100));
+            }
+            try std.testing.expectEqual(before, app.file_picker_reconcile_count);
+            try rt.settleTerminalPasteDeliveryEpochWithLimits(app, app.agent(), limits);
+            try std.testing.expect(!rt.terminalPasteActive(app));
+            try std.testing.expectEqual(before + 1, app.file_picker_reconcile_count);
+        }
+    }.run;
+
+    // 1. @query opens file picker on settlement and a trailing space closes it.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+
+        try pasteFastPath(&app, "@src/ma");
+        const fc = &app.input_runtime.picker.draft.file_completion;
+        try std.testing.expect(fc.active);
+        try std.testing.expectEqualStrings("src/ma", fc.raw_query[0..fc.raw_len]);
+
+        try pasteFastPath(&app, "in.zig ");
+        try std.testing.expect(!fc.active);
+    }
+
+    // 2. /model paste keeps file picker closed and activates model picker query.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.model_completion_values = &.{"anthropic/claude-sonnet"};
+
+        try pasteFastPath(&app, "/model claude");
+        try std.testing.expect(!app.input_runtime.picker.draft.file_completion.active);
+        const cmd = app.input_runtime.picker.activeModelCommand(&app.input_runtime.edit_state) orelse
+            return error.TestExpectedModelCommand;
+        try std.testing.expectEqualStrings("claude", app.input_runtime.edit_state.input.items[cmd.args_start..]);
+        try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).hasModelQuery(&app));
+    }
+
+    // 3. Restored 10 KiB inline draft followed by an @query paste skips per-byte
+    //    reconciliation and reconciles the file picker once on settlement.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const restored_draft = try alloc.alloc(u8, 10 * 1024);
+        defer alloc.free(restored_draft);
+        @memset(restored_draft, 'x');
+        try app.input_runtime.textReplacementState().replace(alloc, restored_draft);
+
+        try pasteFastPath(&app, " @src/main");
+        const fc = &app.input_runtime.picker.draft.file_completion;
+        try std.testing.expect(fc.active);
+        try std.testing.expectEqualStrings("src/main", fc.raw_query[0..fc.raw_len]);
     }
 }

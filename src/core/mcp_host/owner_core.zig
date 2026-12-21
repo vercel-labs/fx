@@ -114,7 +114,7 @@ pub const QuestionKind = enum { form, url };
 pub const Registered = struct { client: ClientId, key: Key, ask_form: bool, ask_url: bool };
 const CallRequest = struct { client: ClientId, id: u32, key: Key, tool: []const u8 = "", arguments: ?[]const u8 = null };
 const AnswerRequest = struct { client: ClientId, key: Key, slot: u8, n: u32, action: mcp.elicitation.Action, content: ?[]const u8 = null };
-pub const Issued = struct { call: CallId, handle: engine.Handle };
+const Issued = struct { call: CallId, handle: engine.Handle };
 const IssueFailed = struct { call: CallId };
 const EngineCalled = struct { handle: engine.Handle, outcome: engine.Outcome, maybe_ran: bool, timed_out: bool, oversized: bool, answer: ?[]const u8 = null, refused_bytes: u32 = 0, refused_body: bool = false, lost_why: ?mcp.server.LostWhy = null };
 const EngineProgress = struct { handle: engine.Handle, progress: f64, total: ?f64, message: ?[]const u8 };

@@ -271,18 +271,23 @@ fn pendingCardLeadingAdvanceRows(cursor_col: u16) u16 {
     );
 }
 
+fn pendingPromptAwaitingPresentation(comptime App: type, app: *const App) bool {
+    if (comptime !agents.hasAgentField(App, "submission")) return false;
+    const pending = agents.screenAgentOf(app).submission.pending orelse return false;
+    return switch (pending.phase) {
+        .awaiting_frame, .awaiting_adoption => true,
+        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => false,
+    };
+}
+
 fn buildPendingCardProjection(
     comptime App: type,
     app: *App,
     presentation_shell: *const transcript_runtime.TranscriptRuntime,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !?PendingCardProjection {
-    if (comptime !agents.hasAgentField(App, "submission")) return null;
-    const pending = agents.screenAgentOf(app).submission.pending orelse return null;
-    switch (pending.phase) {
-        .awaiting_frame, .awaiting_adoption => {},
-        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => return null,
-    }
+    if (!pendingPromptAwaitingPresentation(App, app)) return null;
+    const pending = agents.screenAgentOf(app).submission.pending.?;
 
     const spans = pending.draft.skill_display_spans;
     const skill_tokens: []registered_entities.SkillTokenSpan = if (spans.len == 0)
@@ -1081,8 +1086,12 @@ pub fn Runtime(comptime App: type) type {
                 visible_capabilities.intrinsic_fast or
                     (model_supports_fast and pickerSpeedPreview(app, model_query.?, visible_capabilities).fast_mode)
             else
-                visible_capabilities.intrinsic_fast or
-                    (session_commands.Commands(App).fastModeOf(app, agent) and active_fast_mode_model_bound);
+                model_capabilities.fastMarkShown(
+                    visible_capabilities,
+                    provider_runtime.providerOf(app, agent),
+                    session_commands.Commands(App).fastModeOf(app, agent),
+                    active_fast_mode_model_bound,
+                );
 
             const upgrade_label = app.upgrader.statusLabel(upgrade_status_buf);
             const yolo_warning_active =
@@ -1778,12 +1787,14 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal.alternate_frame_layout
             else
                 app.shell.committed_frame_layout;
-            var pending_card = if (!render_reconciliation.alternate_screen_owns_rendering)
+            const pending_prompt_awaiting_frame = presentation_commits_transcript and
+                pendingPromptAwaitingPresentation(App, app);
+            var pending_card = if (pending_prompt_awaiting_frame)
                 try buildPendingCardProjection(App, app, presentation_shell, checkpoint)
             else
                 null;
             const pending_submission_card = pending_card != null;
-            if (pending_card == null and !render_reconciliation.alternate_screen_owns_rendering) {
+            if (pending_card == null and !pending_prompt_awaiting_frame and presentation_commits_transcript) {
                 pending_card = try buildPendingSteeringCardProjection(app.alloc, presentation_shell, steering, checkpoint);
             }
             defer if (pending_card) |*card| card.deinit(app.alloc);
@@ -2240,10 +2251,6 @@ pub fn Runtime(comptime App: type) type {
                 )
             else
                 null;
-            // A band too short for the preview below the flow endpoint defers it
-            // the same way: adoption writes the real card.
-            const pending_preview_deferred = pending_submission_card and
-                prepared_transcript != null and pending_paint_ctx == null;
             if (pending_paint_ctx) |paint_ctx| switch (transcript_body) {
                 .paint => {},
                 .retain => |retained_source| {
@@ -2429,9 +2436,12 @@ pub fn Runtime(comptime App: type) type {
                     footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
-                // The committed pending UI permits adoption even when its preview
-                // would overwrite the flow endpoint. Adoption writes the real card.
-                .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
+                // Any committed inline frame permits adoption while a prompt
+                // awaits presentation, even when its preview cannot be painted
+                // (mid-line endpoint, short or empty transcript band, or width
+                // under 3 columns where the card rail and text do not fit).
+                // Adoption stores the canonical turn and wider frames render it.
+                .pending_prompt_presented = pending_prompt_awaiting_frame,
                 .approval_receipt = if (result.is_committed())
                     inlineApprovalReceipt(
                         visible_approval,
@@ -4317,6 +4327,104 @@ test "pending prompt projection waits for a paintable terminal width" {
     )).?;
     defer projection.deinit(alloc);
     try std.testing.expect(projection.paint_row_count > 0);
+}
+
+test "pending prompt commits at narrow widths and renders after resize" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 1, .rows = 24 },
+        .{ .cols = 2, .rows = 24 },
+        .{ .cols = 1, .rows = 5 },
+        .{ .cols = 2, .rows = 5 },
+        .{ .cols = 80, .rows = 5 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "pending-narrow-width.log", .{ .read = true });
+        defer file.close(std.testing.io);
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = .{
+                    .cols = case.cols,
+                    .rows = case.rows,
+                    .content_bottom = case.rows - 4,
+                    .divider_top_row = case.rows - 3,
+                    .input_row = case.rows - 2,
+                    .divider_bottom_row = case.rows - 1,
+                    .hint_row = case.rows,
+                },
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        var physical = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(first);
+        try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+        const prompt = "NARROW_PROMPT_TEXT";
+        app.agent().submission.pending = .{ .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        } };
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const pending_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(pending_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, pending_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        // Adoption stores the canonical UserTurn even when the card is hidden
+        // at 1-2 columns; a subsequent reply streams cleanly and resizing back
+        // to 80x24 restores both prompt and reply in the rendered view.
+        app.agent().submission.pending.?.phase = .adopted;
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        const reply = "NARROW_REPLY_TEXT";
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, reply, .unknown_raw);
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const reply_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(reply_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, reply_bytes);
+        // Once adopted, later frames do not fire notePendingFrameCommitted again.
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        try @import("../../ui/resize_runtime.zig").applyResizeWithLayout(&app.shell, &app.metrics, .{
+            .cols = 80,
+            .rows = 24,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        }, true);
+        try physical.resize(80, 24);
+        history.clearRetainingCapacity();
+        app.shell.render_requests.request(.resize);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const wide_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(wide_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, wide_bytes);
+        const restored = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(restored);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, prompt));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, reply));
+    }
 }
 
 test "pending steering cards preserve feedback order and tool waiting placement" {
@@ -6291,6 +6399,7 @@ const CoordinatorTestApp = struct {
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.testing.allocator, "/v1/models"),
     model_cache_loading: bool = false,
     fast_mode: bool = false,
+    fast_mode_model_bound: bool = true,
     hidden_fast_mode: bool = false,
     statusline_context: bool = false,
     intrinsic_fast_model: ?[]const u8 = null,
@@ -6390,6 +6499,10 @@ const CoordinatorTestApp = struct {
     /// The screen's agent keeps `fast_mode`; any other agent keeps `hidden_fast_mode`, as the app's slots do.
     pub fn fastModeOf(self: *const CoordinatorTestApp, who: *const @FieldType(CoordinatorTestApp, "main_agent")) bool {
         return if (who == &self.main_agent) self.fast_mode else self.hidden_fast_mode;
+    }
+
+    pub fn fastModeModelBound(self: *const CoordinatorTestApp, _: *const @FieldType(CoordinatorTestApp, "main_agent")) bool {
+        return self.fast_mode_model_bound;
     }
 
     pub fn resolvedModelCapabilities(self: *CoordinatorTestApp, model: []const u8) model_capabilities.Capabilities {
@@ -7067,6 +7180,8 @@ test "core.app_render_runtime footer fast indicator follows the agent in context
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
+        .gateway_metadata_model = "anthropic/claude-opus-4.8",
+        .gateway_metadata = .{ .supports_fast_mode = true },
     });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
@@ -7246,30 +7361,59 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
     }
 }
 
-test "core.app_render_runtime keeps a bound fast preference stable after catalog hydration" {
-    var app = try CoordinatorTestApp.init(.{
-        .alloc = std.testing.allocator,
-        .shell = .{},
-        .fast_mode = true,
-        .gateway_metadata_model = "anthropic/claude-fable-5",
-    });
-    defer app.deinit();
-    try app.selected_model.appendSlice(std.testing.allocator, "anthropic/claude-fable-5");
+test "core.app_render_runtime fast indicator follows the catalog once it lists the model, and the model binding only before" {
+    const model = "anthropic/claude-fable-5";
+    const cases = [_]struct {
+        label: []const u8,
+        catalog_loading: bool,
+        listed: bool,
+        supports_fast_mode: bool,
+        model_bound: bool,
+        expected_indicator: bool,
+    }{
+        // A resumed session whose binding no longer matches the settings, on a model the catalog lists with fast mode.
+        .{ .label = "listed fast, unbound", .catalog_loading = false, .listed = true, .supports_fast_mode = true, .model_bound = false, .expected_indicator = true },
+        .{ .label = "listed fast, bound", .catalog_loading = false, .listed = true, .supports_fast_mode = true, .model_bound = true, .expected_indicator = true },
+        // Requests to a listed model without fast mode never run fast, whatever was bound before.
+        .{ .label = "listed without fast, bound", .catalog_loading = false, .listed = true, .supports_fast_mode = false, .model_bound = true, .expected_indicator = false },
+        .{ .label = "listed without fast, unbound", .catalog_loading = false, .listed = true, .supports_fast_mode = false, .model_bound = false, .expected_indicator = false },
+        // While the catalog loads, the binding stands in for the model's support, so the mark does not flicker.
+        .{ .label = "loading, bound", .catalog_loading = true, .listed = false, .supports_fast_mode = false, .model_bound = true, .expected_indicator = true },
+        .{ .label = "loading, unbound", .catalog_loading = true, .listed = false, .supports_fast_mode = false, .model_bound = false, .expected_indicator = false },
+        // A catalog that finished without the model cannot confirm fast mode, so requests do not ask for it.
+        .{ .label = "unlisted after load, bound", .catalog_loading = false, .listed = false, .supports_fast_mode = false, .model_bound = true, .expected_indicator = false },
+    };
 
-    var upgrade_status_buf: [64]u8 = undefined;
+    for (cases) |case| {
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = std.testing.allocator,
+            .shell = .{},
+            .fast_mode = true,
+            .fast_mode_model_bound = case.model_bound,
+            .model_cache_loading = case.catalog_loading,
+            .gateway_metadata_model = if (case.listed) model else null,
+            .gateway_metadata = .{ .supports_fast_mode = case.supports_fast_mode },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(std.testing.allocator, model);
 
-    var waiting_note_buf: [128]u8 = undefined;
-    const steering: SteeringProjection = .{};
-    const ctx = Runtime(CoordinatorTestApp).footerContext(
-        &app,
-        (&app).agent(),
-        &upgrade_status_buf,
-        &waiting_note_buf,
-        0,
-        &steering,
-    );
+        var upgrade_status_buf: [64]u8 = undefined;
+        var waiting_note_buf: [128]u8 = undefined;
+        const steering: SteeringProjection = .{};
+        const ctx = Runtime(CoordinatorTestApp).footerContext(
+            &app,
+            (&app).agent(),
+            &upgrade_status_buf,
+            &waiting_note_buf,
+            0,
+            &steering,
+        );
 
-    try std.testing.expect(ctx.fast_indicator_active);
+        std.testing.expectEqual(case.expected_indicator, ctx.fast_indicator_active) catch |err| {
+            std.debug.print("case: {s}\n", .{case.label});
+            return err;
+        };
+    }
 }
 
 test "core.app_render_runtime projects only the visible inline completion suffix" {

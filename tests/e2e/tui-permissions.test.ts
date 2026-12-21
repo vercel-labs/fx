@@ -267,6 +267,37 @@ function sessionIdFromHome(root: IsolatedRoot): string {
 
 type ApprovalIntent = "apply" | "reveal";
 
+// The hint row ("esc cancel") is the approval paint's last row: a large screen
+// that a busy terminal cuts after the question has not committed in fx yet, and
+// key 1 is blocked (`approval_answer_blocked reason=not_shown`) until the rest
+// of the paint lands.
+function fileApprovalPaneComplete(
+  pane: string,
+  question: string,
+  required: readonly string[] = [],
+): boolean {
+  return (
+    pane.includes(question) &&
+    pane.includes("esc cancel") &&
+    required.every((token) => pane.includes(token))
+  );
+}
+
+test("fileApprovalPaneComplete waits for the approval paint's last row after the question", () => {
+  const cutPane = [
+    "  Permission needed · Review change   Write · +100  -0",
+    "  big.ts  ·  Apply this change?",
+    "  ❯ 1  Apply once",
+    "    2  Apply + allow workspace file access for this session",
+    "    3  Don't apply",
+  ].join("\n");
+  expect(fileApprovalPaneComplete(cutPane, APPLY_QUESTION)).toBe(false);
+  const fullPane = `${cutPane}\n────────────────────────────────────────\n  1–3 choose now    enter confirm    esc cancel`;
+  expect(fileApprovalPaneComplete(fullPane, APPLY_QUESTION)).toBe(true);
+  expect(fileApprovalPaneComplete(fullPane, APPLY_QUESTION, ["big.ts"])).toBe(true);
+  expect(fileApprovalPaneComplete(fullPane, APPLY_QUESTION, ["missing.ts"])).toBe(false);
+});
+
 async function waitForFileApproval(
   session: TmuxSession,
   opts: {
@@ -279,9 +310,7 @@ async function waitForFileApproval(
   const question = intent === "apply" ? APPLY_QUESTION : REVEAL_QUESTION;
   const required = opts.required ?? [];
   await session.waitForPane(
-    (pane) =>
-      pane.includes(question) &&
-      required.every((token) => pane.includes(token)),
+    (pane) => fileApprovalPaneComplete(pane, question, required),
     opts.timeoutMs ?? TIMEOUT,
   );
   const block = findActiveFileApprovalBlock(await session.capturePaneGrid());
@@ -2924,8 +2953,8 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
         filled();
         process.kill(serverPid, "SIGCONT");
       }
-      // The question is the paint's last row: once it shows, the paint is
-      // whole, and every row it painted must be on screen.
+      // The hint row ("esc cancel") is the paint's last row: once it shows,
+      // the paint is whole, and every row it painted must be on screen.
       await waitForFileApproval(session, { timeoutMs: TIMEOUT });
       // Key 1 is refused while a resize still settles
       // (`approval_answer_blocked`), so wait for the last one's

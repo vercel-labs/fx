@@ -231,10 +231,15 @@ pub const FakeCompletion = struct {
     generation_id: ?[]const u8 = null,
     /// The model the reply names, when it names one (`config/served_model.zig`).
     served_model: ?[]const u8 = null,
+    /// AI Gateway credit paid for the reply because the Token Pass is used up.
+    token_pass_used_up: bool = false,
     delivery_ambiguous: bool = false,
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
     cancel_during_tool_stream: bool = false,
+    /// Confirmed price receipt kept on `attempt_evidence.stopped_receipt` when
+    /// `stream_error_after_chunks` ends the stream.
+    stopped_receipt: ?session_usage.Receipt = null,
     /// Set while this request is on the wire, before its answer, as when
     /// the user signs in during a resend.
     set_before_answer: ?*std.atomic.Value(bool) = null,
@@ -482,6 +487,7 @@ pub const FakeGateway = struct {
         }
         if (completion.cancel_after_chunks) request.cancel_flag.store(true, .seq_cst);
         if (completion.stream_error_after_chunks) |err| {
+            if (completion.stopped_receipt) |receipt| request.attempt_evidence.stopped_receipt = receipt;
             recordNetworkFailureEvidence(request, err);
             return err;
         }
@@ -538,6 +544,7 @@ pub const FakeGateway = struct {
                 .usage = completion.usage,
                 .generation_id = completion.generation_id,
                 .served_model = completion.served_model,
+                .token_pass_used_up = completion.token_pass_used_up,
             },
         } };
     }
@@ -637,6 +644,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
+    /// Usage reports sent to `deps.report_usage` (the context meter path).
+    reported_usages: std.ArrayList(types.Usage) = .empty,
     /// Who billed each recorded reply, its strings owned, or null for usage
     /// tied to no request.
     recorded_sources: std.ArrayList(?session_usage.Source) = .empty,
@@ -875,6 +884,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The window closes while the out-of-credits picker is up: every
     /// request in flight is closed, as SIGHUP does, before the answer.
     close_window_at_out_of_credits: bool = false,
+    /// Set as the out-of-credits card answers, as a message the person sends
+    /// right then does.
+    cancel_at_out_of_credits: ?*std.atomic.Value(bool) = null,
     /// The Gateway model a subagent's waiting request continues on, as the
     /// view's picker chose it; taken once. Null: the request keeps its model.
     continue_model: ?[]const u8 = null,
@@ -894,6 +906,10 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Set, and the question cancelled, at the first capability question only.
     cancel_first_capability_resolution: ?*std.atomic.Value(bool) = null,
     cancel_after_capability_resolution: ?*std.atomic.Value(bool) = null,
+    /// The catalog goes down as the turn asks about this model, as an
+    /// outage that starts after the turn began: `catalog_failure` reads
+    /// `.gateway_unavailable` from then on.
+    catalog_down_on_resolving: ?[]const u8 = null,
     credential_refresh_tokens: []const []const u8 = &.{},
     /// The team each refreshed token comes with, by index; past its end, or
     /// null, the refresh keeps the request's team.
@@ -1012,6 +1028,13 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each prompt the runtime hands back to the composer.
     capture_restored_prompts: bool = false,
     restored_prompts: std.ArrayList([]u8) = .empty,
+    /// The host fails each give-back, so the turn keeps its prompt.
+    give_back_fails: bool = false,
+    /// The input the last give-back said the turn took its prompt from.
+    given_back_input_id: ?u64 = null,
+    /// Each copy of a prompt the runtime puts in the composer while its
+    /// turn keeps the prompt, captured with `capture_restored_prompts`.
+    copied_prompts: std.ArrayList([]u8) = .empty,
     cancel_on_recovery_reservation: ?*std.atomic.Value(bool) = null,
     cancel_on_settled_checkpoint: ?*std.atomic.Value(bool) = null,
     route_recovery_status_error_attempt: ?usize = null,
@@ -1138,6 +1161,7 @@ pub const FakeAgentRuntimeDeps = struct {
 
     pub fn deinit(self: *FakeAgentRuntimeDeps) void {
         self.recorded_usages.deinit(self.alloc);
+        self.reported_usages.deinit(self.alloc);
         for (self.recorded_sources.items) |recorded| if (recorded) |source| {
             self.alloc.free(source.provider);
             if (source.request_id) |id| self.alloc.free(id);
@@ -1152,6 +1176,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.session_notices);
         freeStringList(self.alloc, &self.session_notice_topics);
         freeStringList(self.alloc, &self.restored_prompts);
+        freeStringList(self.alloc, &self.copied_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
         self.settled_launch_efforts.deinit(self.alloc);
@@ -1264,8 +1289,8 @@ pub const FakeAgentRuntimeDeps = struct {
                 .set = setRecoveryCheckpoint,
                 .clear = clearRecoveryCheckpoint,
             } else null,
-            .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
-            .restore_cancelled_model_rejection_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreCancelledModelRejectionPrompt else null,
+            .give_back_prompt = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) giveBackPrompt else null,
+            .copy_prompt_back = if (self.capture_restored_prompts or self.record_restored_prompt or self.give_back_fails) copyPromptBack else null,
             .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
             .push_event = pushEvent,
@@ -1314,6 +1339,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .format_tool_execution_error = formatError,
             .record_tool_call_rejected = recordRejected,
             .record_tool_call_failed = recordFailed,
+            .report_usage = reportCapturedUsage,
             .report_inner_tool_usage = reportCapturedInnerToolUsage,
             .cache_warmer = self.cache_warmer,
             .record_usage = if (self.record_usages) recordUsage else null,
@@ -1346,22 +1372,24 @@ pub const FakeAgentRuntimeDeps = struct {
         self.recovery_checkpoint_clears += 1;
     }
 
-    fn restoreFailedPrompt(raw: *anyopaque, prompt: []const u8) !void {
+    fn giveBackPrompt(raw: *anyopaque, prompt: []const u8, taken: ?u64) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.record_restored_prompt) try self.record("restore_failed_prompt:{s}", .{prompt});
+        if (self.give_back_fails) return error.TestGiveBackFailed;
+        if (self.record_restored_prompt) try self.record("give_back_prompt:{s}", .{prompt});
+        self.given_back_input_id = taken;
         if (!self.capture_restored_prompts) return;
         const owned = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned);
         try self.restored_prompts.append(self.alloc, owned);
     }
 
-    fn restoreCancelledModelRejectionPrompt(raw: *anyopaque, prompt: []const u8) !void {
+    fn copyPromptBack(raw: *anyopaque, prompt: []const u8, copy: worker_runtime.PromptCopy, _: ?u64) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        if (self.record_restored_prompt) try self.record("restore_cancelled_model_rejection_prompt:{s}", .{prompt});
+        if (self.record_restored_prompt) try self.record("copy_prompt_back:{s}:{s}", .{ @tagName(copy), prompt });
         if (!self.capture_restored_prompts) return;
         const owned = try self.alloc.dupe(u8, prompt);
         errdefer self.alloc.free(owned);
-        try self.restored_prompts.append(self.alloc, owned);
+        try self.copied_prompts.append(self.alloc, owned);
     }
 
     fn setRecoveryCheckpoint(
@@ -1413,6 +1441,9 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.cancel_on_capability_resolution) |cancel_flag| {
             cancel_flag.store(true, .seq_cst);
             return error.Cancelled;
+        }
+        if (self.catalog_down_on_resolving) |down_model| {
+            if (std.mem.eql(u8, down_model, model)) self.catalog_failure = .gateway_unavailable;
         }
         const capabilities = blk: {
             for (self.capability_overrides) |override| {
@@ -1716,6 +1747,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
         if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
+        if (self.cancel_at_out_of_credits) |flag| flag.store(true, .seq_cst);
         if (self.out_of_credits_index < self.out_of_credits_choices.len) {
             const choice = self.out_of_credits_choices[self.out_of_credits_index];
             self.out_of_credits_index += 1;
@@ -2400,6 +2432,11 @@ pub const FakeAgentRuntimeDeps = struct {
         return self.committed_publication_report;
     }
 
+    fn reportCapturedUsage(raw: *anyopaque, usage: types.Usage) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.reported_usages.append(self.alloc, usage) catch return;
+    }
+
     fn reportCapturedInnerToolUsage(raw: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.inner_usage_names.append(self.alloc, self.alloc.dupe(u8, tool_name) catch return) catch return;
@@ -2414,7 +2451,7 @@ pub const FakeAgentRuntimeDeps = struct {
         errdefer self.alloc.free(provider);
         const request_id: ?[]const u8 = if (source.request_id) |id| try self.alloc.dupe(u8, id) else null;
         errdefer if (request_id) |id| self.alloc.free(id);
-        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
+        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id, .price = source.price });
     }
 
     fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {
@@ -2613,6 +2650,7 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.session_notice_topics.append(self.alloc, try self.alloc.dupe(u8, topic));
         try self.session_notices.append(self.alloc, try self.alloc.dupe(u8, text));
+        try self.record("session_notice:{s}:{s}", .{ topic, text });
     }
 
     fn interactiveNotice(raw: *anyopaque, notice: types.SemanticNotice) !void {

@@ -80,6 +80,36 @@ fn selectCatalogModel(
     return if (entries.len > 0) entries[0].id else null;
 }
 
+/// What `entries`, the AI Gateway catalog of the team a change of provider
+/// or team goes to, says about `model`, the model the change would use, for
+/// `token_pass.teamChangeModel`.
+fn tokenPassTeamChange(
+    entries: []const model_catalog.ModelCatalogEntry,
+    model: []const u8,
+    builtin_default: []const u8,
+    fx_chose_default: bool,
+    env_chose_model: bool,
+) token_pass.TeamChange {
+    var has_pass = false;
+    for (entries) |entry| {
+        if (entry.token_pass) has_pass = true;
+    }
+    return .{
+        .has_pass = has_pass,
+        .pays_for_model = marksTokenPass(entries, model),
+        .pays_for_default = marksTokenPass(entries, token_pass.default_model),
+        .lists_builtin_default = builtin_default.len != 0 and model_catalog.findEntry(entries, builtin_default) != null,
+        .model_is_default = std.mem.eql(u8, model, token_pass.default_model),
+        .fx_chose_default = fx_chose_default,
+        .env_chose_model = env_chose_model,
+    };
+}
+
+fn marksTokenPass(entries: []const model_catalog.ModelCatalogEntry, model: []const u8) bool {
+    const entry = model_catalog.findEntry(entries, model) orelse return false;
+    return entry.token_pass;
+}
+
 fn hostManagesAuth(app: anytype) bool {
     if (comptime @hasDecl(@TypeOf(app.auth), "isHostManaged")) {
         return app.auth.isHostManaged();
@@ -95,6 +125,9 @@ const TeamCatalogValidation = union(enum) {
     accepted: struct {
         model: ?[]u8 = null,
         has_token_pass_marks: bool = false,
+        /// What the team's catalog says about the model the change keeps or
+        /// takes, for `token_pass.teamChangeModel`. Null without a catalog.
+        token_pass_facts: ?token_pass.TeamChange = null,
         /// AI Gateway did not answer: fx switches and warns. The HTTP
         /// status, or 0 when there was no connection
         /// (`tests/tla/team_readiness/TeamPick.tla` PassingNeverRefused).
@@ -963,7 +996,7 @@ pub fn Runtime(comptime App: type) type {
         /// Signs out of fx login locally, then revokes the session at the
         /// issuer in the background.
         fn logoutFxLogin(app: *App) !void {
-            const local = login_flow.logoutLocally(std.heap.c_allocator) catch |err| switch (err) {
+            const local = login_flow.logoutLocallyDeferringTokenPassForget(std.heap.c_allocator) catch |err| switch (err) {
                 error.SessionDeleteFailed => {
                     try writeAuthNotice(app, .{
                         .topic = "auth",
@@ -972,6 +1005,9 @@ pub fn Runtime(comptime App: type) type {
                     });
                     return;
                 },
+            };
+            if (local.result.session_deleted) if (local.session) |gone| {
+                token_pass_runtime.Runtime(App).forgetSignedOut(app, gone.account_id, gone.team_id orelse gone.team_slug);
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.session) |session| .{ .fx_login = session } else null;
             defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
@@ -2915,7 +2951,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             };
             defer model_catalog.freeModelCatalog(app.alloc, &catalog);
-            const selected_model = selectCatalogModel(catalog.items, task.input.primary_model, task.input.preferred_model) orelse {
+            const catalog_model = selectCatalogModel(catalog.items, task.input.primary_model, task.input.preferred_model) orelse {
                 try writeSwitchFailure(app, agent, .{
                     .topic = "provider",
                     .tone = .@"error",
@@ -2923,6 +2959,8 @@ pub fn Runtime(comptime App: type) type {
                 }, true, .provider);
                 return false;
             };
+            const pass_change: token_pass.TeamChangeModel = if (target == .gateway) tokenPassChangeFor(app, agent, catalog.items, catalog_model) else .keep;
+            const selected_model = tokenPassChangeTarget(pass_change, catalog_model);
             var credential = task.credential;
             task.credential = null;
             defer if (credential) |*value| value.deinit(app.alloc);
@@ -2953,8 +2991,74 @@ pub fn Runtime(comptime App: type) type {
             );
             defer app.alloc.free(body);
             try persistAndAnnounceSwitch(app, agent, target, body);
+            try noteTokenPassChange(app, agent, pass_change, owned_model, token_pass_check.creditOf(task.credits).status());
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        /// The model a change of provider or team into `entries`' AI Gateway
+        /// team runs `agent` on, for `model`, the one the change would use
+        /// otherwise (`token_pass.teamChangeModel`). Only the first instance
+        /// can run a default fx chose (`token_pass_check.State.fx_moved_to_default`).
+        fn tokenPassChangeFor(app: *App, agent: *const AppAgent, entries: []const model_catalog.ModelCatalogEntry, model: []const u8) token_pass.TeamChangeModel {
+            return decideTokenPassChange(app, agent, tokenPassFacts(entries, model), model);
+        }
+
+        /// The catalog's facts for `model`; whether fx chose the default is
+        /// filled in by `decideTokenPassChange`, which knows the agent.
+        fn tokenPassFacts(entries: []const model_catalog.ModelCatalogEntry, model: []const u8) token_pass.TeamChange {
+            return tokenPassTeamChange(entries, model, gatewayBuiltinDefault(), false, config_runtime.modelEnvOverride() != null);
+        }
+
+        fn decideTokenPassChange(app: *App, agent: *const AppAgent, facts: token_pass.TeamChange, model: []const u8) token_pass.TeamChangeModel {
+            var with_agent = facts;
+            with_agent.fx_chose_default = if (comptime @hasField(App, "token_pass_check") and @hasField(App, "main_agent"))
+                agent == &app.main_agent and app.token_pass_check.fx_moved_to_default
+            else
+                false;
+            const change = token_pass.teamChangeModel(with_agent);
+            if (change != .keep) debug_trace.logf("token_pass", "team change moves model={t} from={s}", .{ change, model });
+            return change;
+        }
+
+        fn gatewayBuiltinDefault() []const u8 {
+            return if (comptime @hasDecl(App, "default_gateway_model")) App.default_gateway_model else "";
+        }
+
+        fn tokenPassChangeTarget(change: token_pass.TeamChangeModel, model: []const u8) []const u8 {
+            return switch (change) {
+                .keep => model,
+                .pass_default => token_pass.default_model,
+                .builtin_default => gatewayBuiltinDefault(),
+            };
+        }
+
+        /// Says that a change into or out of Token Pass moved `agent` to
+        /// `model`, and records for the first instance that fx, not the
+        /// user, chose it, so a later change out of Token Pass moves it back
+        /// and the start-model notice does not say it again.
+        fn noteTokenPassChange(app: *App, agent: *AppAgent, change: token_pass.TeamChangeModel, model: []const u8, credit: token_pass.CreditStatus) !void {
+            switch (change) {
+                .keep => return,
+                .pass_default => if (credit.used_up) {
+                    const body = try token_pass.usedUpModelNotice(app.alloc, credit.reset_day);
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body }, true);
+                    try token_pass_runtime.Runtime(App).markCreditPaidReplyTold(app, agent);
+                } else {
+                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = token_pass.default_model_notice }, true);
+                },
+                .builtin_default => {
+                    const body = try app.alloc.print(token_pass.not_active_notice_format, .{model});
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body }, true);
+                },
+            }
+            if (comptime @hasField(App, "token_pass_check") and @hasField(App, "main_agent")) {
+                if (agent != &app.main_agent) return;
+                app.token_pass_check.fx_moved_to_default = change == .pass_default;
+                app.token_pass_check.default_noted = change == .pass_default;
+            }
         }
 
         /// What the inline `/provider` picker should do after the user chooses to
@@ -3358,11 +3462,9 @@ pub fn Runtime(comptime App: type) type {
             const catalog_has_marks = validation.accepted.has_token_pass_marks;
             const credits_snapshot = if (prepared) |task| task.credits else null;
             const credits_answer = if (credits_snapshot) |snapshot| token_pass_check.answerOf(snapshot) else null;
-            const remaining = if (credits_snapshot) |snapshot|
-                if (snapshot.token_pass) |credit| credit.remaining else null
-            else
-                null;
-            const team_notice = token_pass.resolveTeamNotice(credits_answer, remaining, catalog_has_marks);
+            const credit = token_pass_check.creditOf(credits_snapshot);
+            const credit_status = credit.status();
+            const team_notice = token_pass.resolveTeamNotice(credits_answer, credit, catalog_has_marks);
             const detail = try token_pass.formatTeamNotice(app.alloc, team_notice, .osc8);
             defer if (detail) |line| app.alloc.free(line);
 
@@ -3375,15 +3477,21 @@ pub fn Runtime(comptime App: type) type {
                         app.auth.closePicker(app.alloc);
                         try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body, .detail = detail orelse "" }, true);
                         if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
-                        try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
+                        try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, credit_status, catalog_has_marks);
                         return true;
                     }
                 }
             }
 
             var model_persistence_failed = false;
+            const pass_change: token_pass.TeamChangeModel = pass: {
+                if (comptime !provider_runtime.supported(App)) break :pass .keep;
+                const facts = validation.accepted.token_pass_facts orelse break :pass .keep;
+                break :pass decideTokenPassChange(app, agent, facts, validation.accepted.model orelse provider_runtime.model(app));
+            };
+            const team_model: ?[]const u8 = if (pass_change != .keep) tokenPassChangeTarget(pass_change, "") else validation.accepted.model;
             if (comptime provider_runtime.supported(App)) {
-                if (validation.accepted.model) |selected_model| {
+                if (team_model) |selected_model| {
                     try provider_runtime.replaceModel(app, selected_model);
                     if (comptime @hasDecl(App, "persistRuntimePreferences")) {
                         var persistence = app.persistRuntimePreferences(agent, .{
@@ -3435,7 +3543,8 @@ pub fn Runtime(comptime App: type) type {
                 .detail = detail orelse "",
             }, true);
             if (unanswered_warning) |text| try app.writeDomainNotice(.{ .topic = "auth", .tone = .warning, .body = text }, true);
-            try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, catalog_has_marks);
+            try noteTokenPassChange(app, agent, pass_change, team_model orelse "", credit_status);
+            try token_pass_runtime.Runtime(App).adoptPrepared(app, credits_answer, credit_status, catalog_has_marks);
             if (!from_preparation) try resumePromptAfterAuth(app, agent);
             return true;
         }
@@ -3519,13 +3628,17 @@ pub fn Runtime(comptime App: type) type {
                         const current_model = provider_runtime.model(app);
                         for (catalog.items) |entry| {
                             if (std.mem.eql(u8, entry.id, current_model)) {
-                                break :result .{ .accepted = .{ .has_token_pass_marks = has_token_pass_marks } };
+                                break :result .{ .accepted = .{
+                                    .has_token_pass_marks = has_token_pass_marks,
+                                    .token_pass_facts = tokenPassFacts(catalog.items, current_model),
+                                } };
                             }
                         }
                         break :result .{
                             .accepted = .{
                                 .model = try app.alloc.dupe(u8, catalog.items[0].id),
                                 .has_token_pass_marks = has_token_pass_marks,
+                                .token_pass_facts = tokenPassFacts(catalog.items, catalog.items[0].id),
                             },
                         };
                     }
@@ -3899,6 +4012,12 @@ pub fn Runtime(comptime App: type) type {
         /// login it saved is all they wait for: a switch that fails, such as
         /// on a model list that does not answer, holds back none of them.
         fn continueSignInWaiters(app: *App, agent: *AppAgent, provider: ?model_provider.ProviderId) void {
+            // The sign-in and its team choice are done: a request that enters
+            // sign-in wait after this point may take the stored login instead
+            // of skipping it forever as `saved_by_this_session`.
+            if (comptime @hasDecl(@TypeOf(app.auth), "clearSavedSignInToken")) {
+                app.auth.clearSavedSignInToken();
+            }
             if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) return;
             var waiters = signInWaiters(app, agent, provider);
             while (waiters.next()) |waiter| {
@@ -4045,26 +4164,37 @@ pub fn Runtime(comptime App: type) type {
             return waiters.next() != null;
         }
 
+        /// What `beginRecoverySignIn` did for the request that waits.
+        const RecoverySignIn = enum {
+            /// A sign-in opened for the request.
+            opened,
+            /// A sign-in of the source was already open (`signInOpenFor`),
+            /// and the request waits for it: it stays on screen as it was.
+            already_open,
+            /// None opened: the source takes none, or the start was refused
+            /// or failed. The picker on screen stays as it was.
+            none,
+        };
+
         /// A request waits for the user to sign in again: opens the sign-in
-        /// for the selected source. Signing in continues the request
-        /// (`resumePromptAfterAuth`), and Esc ends it. Returns whether a
-        /// sign-in opened: a source that takes none, a refusal, or a failed
-        /// start leaves the picker on screen as it was, and so does a
-        /// sign-in of the source already open (`signInOpenFor`).
-        pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !bool {
-            const source = app.auth.credentialSource() orelse return false;
+        /// for the selected source, or lets the request wait for the one
+        /// already open. Signing in continues the request
+        /// (`resumePromptAfterAuth`), and Esc ends it.
+        pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !RecoverySignIn {
+            const source = app.auth.credentialSource() orelse return .none;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
             if (signInOpenFor(app, source)) {
                 debug_trace.logf("auth", "sign-in already open; the request waits for it source={t}", .{source});
-                return false;
+                return .already_open;
             }
-            return switch (source) {
+            const opened = switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
                 .google_subscription => try beginGoogleSignIn(app, agent),
                 .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
             };
+            return if (opened) .opened else .none;
         }
 
         /// Whether a sign-in of `source` is open: on its sign-in screen, or,
@@ -4468,6 +4598,31 @@ test "post OAuth catalog selection keeps valid current then saved then first" {
     try std.testing.expect(selectCatalogModel(&.{}, "current", "saved") == null);
 }
 
+test "a team's Token Pass facts come from the catalog's marks" {
+    const marked = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("example/builtin"), .model_type = @constCast("language") },
+        .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language"), .token_pass = true },
+        .{ .id = @constCast("example/paid"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    const paid = tokenPassTeamChange(&marked, "example/paid", "example/builtin", false, false);
+    try std.testing.expect(paid.has_pass and paid.pays_for_model and paid.pays_for_default and paid.lists_builtin_default);
+    try std.testing.expectEqual(token_pass.TeamChangeModel.keep, token_pass.teamChangeModel(paid));
+    const unpaid = tokenPassTeamChange(&marked, "example/builtin", "example/builtin", false, false);
+    try std.testing.expect(!unpaid.pays_for_model);
+    try std.testing.expectEqual(token_pass.TeamChangeModel.pass_default, token_pass.teamChangeModel(unpaid));
+
+    // The same models without marks: a team without a pass.
+    const plain = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("example/builtin"), .model_type = @constCast("language") },
+        .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language") },
+    };
+    const leaving = tokenPassTeamChange(&plain, token_pass.default_model, "example/builtin", true, false);
+    try std.testing.expect(!leaving.has_pass and leaving.model_is_default);
+    try std.testing.expectEqual(token_pass.TeamChangeModel.builtin_default, token_pass.teamChangeModel(leaving));
+    // A host without a built-in default never moves back.
+    try std.testing.expect(!tokenPassTeamChange(&plain, token_pass.default_model, "", true, false).lists_builtin_default);
+}
+
 /// Just what a finished provider switch needs: the app's own selection, the
 /// agent on screen, and a subagent that keeps its own preferences.
 const ProviderSwitchFakeApp = struct {
@@ -4807,6 +4962,26 @@ test "a completed sign-in continues the request of every agent that waits for it
     try std.testing.expect(SignInWaitersApp.continued(&app.main_agent));
     try std.testing.expectEqual(@as(usize, 1), app.readCount(&app.main_agent));
     try std.testing.expect(!SignInWaitersApp.continued(&other.agent));
+}
+
+test "a completed sign-in clears the saved sign-in token so late waiters can read the stored login" {
+    const alloc = std.testing.allocator;
+    var app = try SignInWaitersApp.init(alloc);
+    defer app.deinit();
+    var second_id = "second".*;
+    var second: SignInWaitersApp.ChildAgent = .{ .id = &second_id, .agent = .{ .role = .instance } };
+    try app.host(&second, .gateway);
+    app.screen_owner = &second.agent;
+    // The hidden first instance has not reached its wait state yet when the
+    // second instance completes sign-in; clearing the saved token lets its
+    // stored-login poll take the completed login once it enters wait.
+    try app.waiting.append(alloc, &second.agent);
+
+    try Runtime(SignInWaitersApp).resumePromptAfterAuth(&app, &second.agent);
+
+    try std.testing.expect(SignInWaitersApp.continued(&second.agent));
+    try std.testing.expect(!SignInWaitersApp.continued(&app.main_agent));
+    try std.testing.expectEqual(@as(usize, 1), app.auth.saved_sign_in_token_cleared_count);
 }
 
 test "a sign-in for the provider a subagent's refused request runs on renews its login, and main's own refusal still switches" {
@@ -5744,6 +5919,7 @@ const TestAuth = struct {
     reselect_count: usize = 0,
     sign_in_entry_active: bool = false,
     sign_in_start_count: usize = 0,
+    saved_sign_in_token_cleared_count: usize = 0,
     sign_in_code_entry_active: bool = false,
     sign_in_code_toggle_count: usize = 0,
     sign_in_code_toggle_succeeds: bool = true,
@@ -5915,6 +6091,10 @@ const TestAuth = struct {
 
     fn teamPickerActive(_: *const TestAuth) bool {
         return false;
+    }
+
+    pub fn clearSavedSignInToken(self: *TestAuth) void {
+        self.saved_sign_in_token_cleared_count += 1;
     }
 
     fn deleteTeamQueryByte(_: *TestAuth) bool {
