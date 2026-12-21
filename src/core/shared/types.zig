@@ -2927,6 +2927,11 @@ pub const ChatMessage = struct {
     /// A person's opening prompt, not a report or a resume note. Only for
     /// request presentation, never permission authority or saved data.
     human_prompt: bool = false,
+    /// Who wrote the message that opened a turn (`context_origin =
+    /// .user_turn`). Another agent's report or message is not the user's
+    /// words: a compaction summarizes it instead of keeping it word for
+    /// word. In-memory only; never sent to a provider or saved.
+    author: MessageAuthor = .user,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt

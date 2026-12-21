@@ -1749,7 +1749,7 @@ pub fn closeFullTranscript(
     switch (primary_restore) {
         .changed => {},
         .exact => shell.retainRestoredPrimaryTranscript(),
-        .resized => shell.repaintRestoredPrimaryTranscriptAfterResize(),
+        .resized => try shell.repaintRestoredPrimaryTranscriptAfterResize(metrics),
     }
 }
 
