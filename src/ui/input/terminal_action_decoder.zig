@@ -7,6 +7,7 @@ const shortcuts = @import("shortcuts.zig");
 const paste_framing = @import("../../core/input/paste_framing.zig");
 
 const mouse_report_escape_timeout_ms: i64 = 250;
+const control_sequence_escape_timeout_ms: i64 = 250;
 
 pub fn pasteByteIngress(byte: u8) input_action.TerminalInputIngress {
     return .{ .event = .{ .paste_byte = byte } };
@@ -200,11 +201,14 @@ pub const Decoder = struct {
             );
             const chord = if (names_chord) report_chord else null;
 
-            if (byte == 0x1b) {
+            if (byte == 0x1b and escape_parser.isBareEscapeStage(self.stage)) {
                 self.started_ms = context.now_ms;
                 self.cancel_pending = context.cancel_pending;
                 ingress.discarded = .before_byte;
                 return ingress;
+            }
+            if (escape_parser.isControlStringEscapeStage(prior_stage) and byte != '\\') {
+                ingress.discarded = .before_byte;
             }
 
             if (self.stage != 0) self.started_ms = context.now_ms;
@@ -252,6 +256,10 @@ pub const Decoder = struct {
         // or `ESC [` keeps its timeout, and `LateMarker` takes their rest.
         const effective_timeout_ms = if (escape_parser.isMouseReportPayloadStage(self.stage))
             @max(timeout_ms, mouse_report_escape_timeout_ms)
+        else if (escape_parser.isControlSequenceDiscardStage(self.stage) or
+            escape_parser.isControlStringPayloadStage(self.stage, self.param2) or
+            escape_parser.isMultiParamCsiStage(self.stage))
+            @max(timeout_ms, control_sequence_escape_timeout_ms)
         else if (escape_parser.holdsPasteStartMarkerDigits(self.stage, self.param, self.param2))
             @max(timeout_ms, paste_framing.paste_stall_ms)
         else
@@ -286,6 +294,19 @@ pub const Decoder = struct {
 
         if (escape_parser.isControlSequenceDiscardStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
+            self.reset();
+            ingress.discarded = .all;
+            return ingress;
+        }
+
+        if (escape_parser.isControlStringStage(self.stage)) {
+            if (escape_parser.controlStringIntroducerAltChord(self.stage, self.param, self.param2)) |alt_chord| {
+                const was_cancel_pending = self.cancel_pending;
+                self.reset();
+                appendAction(&ingress, .ignore, was_cancel_pending, alt_chord);
+                return ingress;
+            }
+            debug_trace.logf("input", "discard pending control string reason=quiet_expiry", .{});
             self.reset();
             ingress.discarded = .all;
             return ingress;
@@ -793,4 +814,398 @@ test "plain typing and Enter name no chord" {
     try std.testing.expect(decoder.feed('f', context).chord == null);
     try std.testing.expect(decoder.feed(13, context).chord == null);
     try std.testing.expect(decoder.feed(9, context).chord == null);
+}
+
+fn collectDecodedRawText(
+    decoder: *Decoder,
+    chunks: []const struct { bytes: []const u8, delay_ms: i64 },
+    raw_out: []u8,
+    shortcut_fired: *bool,
+) []const u8 {
+    var len: usize = 0;
+    var now_ms: i64 = 1;
+    for (chunks) |chunk| {
+        if (chunk.delay_ms > 0) {
+            // Advance in small ticks so intermediate timeouts fire just like the event loop.
+            var remaining = chunk.delay_ms;
+            while (remaining > 0) {
+                const step = @min(remaining, 15);
+                now_ms += step;
+                remaining -= step;
+                const flushed = decoder.flush(now_ms, 30, false);
+                if (flushed.event) |ev| switch (ev) {
+                    .raw => |raw| {
+                        raw_out[len] = raw.byte;
+                        len += 1;
+                    },
+                    .action => |act| {
+                        if (act.action != .ignore) shortcut_fired.* = true;
+                    },
+                    .paste_byte => {},
+                };
+            }
+        }
+        for (chunk.bytes) |byte| {
+            var ingress = decoder.feed(byte, .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+            });
+            while (true) {
+                if (ingress.event) |ev| switch (ev) {
+                    .raw => |raw| {
+                        raw_out[len] = raw.byte;
+                        len += 1;
+                    },
+                    .action => |act| {
+                        if (act.action != .ignore) shortcut_fired.* = true;
+                    },
+                    .paste_byte => {},
+                };
+                const replay = ingress.replay_byte_after_routing orelse break;
+                ingress = decoder.feedReplay(replay, .{
+                    .now_ms = now_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                });
+            }
+        }
+    }
+    return raw_out[0..len];
+}
+
+test "terminal replies and cut or invalid escape sequences never insert text or fire shortcuts" {
+    const Case = struct {
+        name: []const u8,
+        seq: []const u8,
+        delay_before_tail_ms: i64 = 400,
+    };
+    const cases = [_]Case{
+        .{ .name = "osc-unterminated", .seq = "\x1b]52;c;Zm9v" },
+        .{ .name = "dcs-unterminated", .seq = "\x1bPqABCD" },
+        .{ .name = "csi-40-bytes", .seq = "\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;x" },
+        .{ .name = "osc-bel", .seq = "\x1b]777;notify;title\x07" },
+        .{ .name = "osc-11-st", .seq = "\x1b]11;rgb:bbbb/cccc/dddd\x1b\\" },
+        .{ .name = "osc-10-bel", .seq = "\x1b]10;rgb:ffff/ffff/ffff\x07" },
+        .{ .name = "osc-52-st", .seq = "\x1b]52;c;dGV4dA==\x1b\\" },
+        .{ .name = "osc-5522-st", .seq = "\x1b]5522;type=read:status=OK\x1b\\" },
+        .{ .name = "apc-kitty-graphics", .seq = "\x1b_Gi=31;OK\x1b\\" },
+        .{ .name = "dcs-xtversion", .seq = "\x1bP>|tmux 3.6\x1b\\" },
+        .{ .name = "pm-string", .seq = "\x1b^private\x1b\\" },
+        .{ .name = "sos-string", .seq = "\x1bXstring\x1b\\" },
+        .{ .name = "da1-long", .seq = "\x1b[?62;1;2;4;6;7;8;9;15;16;17;18;21;22;28;29;52c" },
+        .{ .name = "da2", .seq = "\x1b[>0;276;0c" },
+        .{ .name = "da3", .seq = "\x1b[=0c" },
+        .{ .name = "dsr", .seq = "\x1b[0n" },
+        .{ .name = "cpr", .seq = "\x1b[24;80R" },
+        .{ .name = "decxcpr", .seq = "\x1b[?24;80;1R" },
+        .{ .name = "color-scheme", .seq = "\x1b[?997;1n" },
+        .{ .name = "decrpm", .seq = "\x1b[?5522;2$y" },
+        .{ .name = "kitty-keyboard-query", .seq = "\x1b[?31u" },
+        .{ .name = "kitty-key-release", .seq = "\x1b[27;1:3u" },
+        .{ .name = "focus-in", .seq = "\x1b[I" },
+        .{ .name = "focus-out", .seq = "\x1b[O" },
+        .{ .name = "sgr-mouse-overlong", .seq = "\x1b[<0;999999;999999999M" },
+        .{ .name = "sgr-mouse-extra-param", .seq = "\x1b[<0;1;2;3M" },
+        .{ .name = "non-modifyotherkeys-tilde", .seq = "\x1b[99;5;117~" },
+        .{ .name = "kitty-overflow-modifiers", .seq = "\x1b[27;4097:1u" },
+    };
+
+    for (cases) |case| {
+        errdefer std.log.err("case={s}", .{case.name});
+        var decoder = Decoder{};
+        var raw_buf: [256]u8 = undefined;
+        var shortcut_fired = false;
+        const raw = collectDecodedRawText(&decoder, &.{
+            .{ .bytes = case.seq, .delay_ms = 0 },
+            .{ .bytes = " END", .delay_ms = case.delay_before_tail_ms },
+        }, &raw_buf, &shortcut_fired);
+        try std.testing.expectEqualStrings(" END", raw);
+        try std.testing.expect(!shortcut_fired);
+    }
+
+    // Split terminal replies across a 150 ms read gap must still parse cleanly without leaking.
+    const SplitCase = struct { name: []const u8, head: []const u8, tail: []const u8 };
+    const split_cases = [_]SplitCase{
+        .{ .name = "osc-11-split", .head = "\x1b]11;rgb:", .tail = "bbbb/cccc/dddd\x1b\\" },
+        .{ .name = "osc-52-split", .head = "\x1b]52;c;", .tail = "dGV4dA==\x07" },
+        .{ .name = "apc-split", .head = "\x1b_Gi=31;", .tail = "OK\x1b\\" },
+        .{ .name = "dcs-split", .head = "\x1bP>|tmux", .tail = " 3.6\x1b\\" },
+        .{ .name = "da1-split", .head = "\x1b[?62;22;", .tail = "52c" },
+        .{ .name = "cpr-split", .head = "\x1b[24;", .tail = "80R" },
+    };
+    for (split_cases) |case| {
+        errdefer std.log.err("split case={s}", .{case.name});
+        var decoder = Decoder{};
+        var raw_buf: [256]u8 = undefined;
+        var shortcut_fired = false;
+        const raw = collectDecodedRawText(&decoder, &.{
+            .{ .bytes = case.head, .delay_ms = 0 },
+            .{ .bytes = case.tail, .delay_ms = 150 },
+            .{ .bytes = " END", .delay_ms = 0 },
+        }, &raw_buf, &shortcut_fired);
+        try std.testing.expectEqualStrings(" END", raw);
+        try std.testing.expect(!shortcut_fired);
+    }
+
+    // Real user input preservation (R3.8): plain text, UTF-8, arrows, Kitty keys,
+    // modifyOtherKeys, standalone Alt+], Alt+_, and an arrow key right after an
+    // unterminated OSC sequence all still work.
+    {
+        var decoder = Decoder{};
+        var raw_buf: [64]u8 = undefined;
+        var shortcut_fired = false;
+        const utf8 = "hello 世界!";
+        const raw = collectDecodedRawText(&decoder, &.{
+            .{ .bytes = utf8, .delay_ms = 0 },
+        }, &raw_buf, &shortcut_fired);
+        try std.testing.expectEqualStrings(utf8, raw);
+        try std.testing.expect(!shortcut_fired);
+    }
+    {
+        var decoder = Decoder{};
+        const ctx: input_action.TerminalDecodeContext = .{
+            .now_ms = 1,
+            .paste_active = false,
+            .cancel_pending = false,
+        };
+        const mod_ctrl_u = feedSequence(&decoder, "\x1b[27;5;117~", ctx);
+        try std.testing.expectEqual(input_action.Action{ .remapped_byte = 21 }, mod_ctrl_u.event.?.action.action);
+        try expectChord("ctrl+u", mod_ctrl_u.chord);
+
+        // Unterminated OSC immediately followed by Up arrow recovers on ESC and decodes Up arrow.
+        for ("\x1b]52;c;Zm9v\x1b[") |byte| _ = decoder.feed(byte, ctx);
+        const up = decoder.feed('A', ctx);
+        try std.testing.expectEqual(input_action.Action.cursor_up, up.event.?.action.action);
+
+        // Standalone legacy Alt+] and Alt+_ still resolve their chord after the escape timeout.
+        _ = decoder.feed(0x1b, ctx);
+        _ = decoder.feed(']', ctx);
+        const alt_rbracket = decoder.flush(31, 30, false);
+        try std.testing.expectEqual(input_action.Action.ignore, alt_rbracket.event.?.action.action);
+        try expectChord("alt+]", alt_rbracket.chord);
+
+        _ = decoder.feed(0x1b, ctx);
+        _ = decoder.feed('_', ctx);
+        const alt_underscore = decoder.flush(31, 30, false);
+        try std.testing.expectEqual(input_action.Action.ignore, alt_underscore.event.?.action.action);
+        try expectChord("alt+_", alt_underscore.chord);
+    }
+}
+
+/// Maximum bytes read by `fuzzInputEscapeParser`.
+const input_escape_parser_buffer_bytes = 512;
+
+fn drainDecoderIngress(
+    decoder: *Decoder,
+    first: input_action.TerminalInputIngress,
+    now_ms: i64,
+    raw_out: []u8,
+    raw_len: *usize,
+    action_fired: *bool,
+) !void {
+    var ingress = first;
+    var replays: usize = 0;
+    while (true) {
+        if (ingress.event) |ev| switch (ev) {
+            .raw => |raw| {
+                // ESC must never leak as a raw composer byte.
+                try std.testing.expect(raw.byte != 0x1b);
+                if (raw_len.* < raw_out.len) {
+                    raw_out[raw_len.*] = raw.byte;
+                    raw_len.* += 1;
+                }
+            },
+            .action => |act| {
+                if (act.action != .ignore) action_fired.* = true;
+            },
+            .paste_byte => {},
+        };
+        const replay = ingress.replay_byte_after_routing orelse return;
+        replays += 1;
+        try std.testing.expect(replays <= 8);
+        ingress = decoder.feedReplay(replay, .{
+            .now_ms = now_ms,
+            .paste_active = false,
+            .cancel_pending = false,
+        });
+    }
+}
+
+fn sanitizeControlStringPayload(src: []const u8, dst: []u8) []const u8 {
+    for (src, 0..) |byte, i| {
+        dst[i] = switch (byte) {
+            0x07, 0x18, 0x1a, 0x1b => 'a',
+            else => byte,
+        };
+    }
+    return dst[0..src.len];
+}
+
+fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
+    var input: [input_escape_parser_buffer_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    const bytes = input[0..len];
+
+    // 1. Arbitrary raw stream: never crashes, never loops on replay, never
+    // leaks ESC as raw, settles cleanly after quiet expiry, and preserves
+    // plain input without ESC verbatim (R3.2, R3.8).
+    {
+        var decoder = Decoder{};
+        var raw_out: [input_escape_parser_buffer_bytes + 32]u8 = undefined;
+        var raw_len: usize = 0;
+        var expected_raw: [input_escape_parser_buffer_bytes]u8 = undefined;
+        var expected_raw_len: usize = 0;
+        var action_fired = false;
+        var now_ms: i64 = 1;
+        const has_esc = std.mem.findScalar(u8, bytes, 0x1b) != null;
+
+        for (bytes) |byte| {
+            if (!has_esc and escape_parser.controlByteFeatureAction(byte) == null) {
+                expected_raw[expected_raw_len] = byte;
+                expected_raw_len += 1;
+            }
+            const ingress = decoder.feed(byte, .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+            });
+            try drainDecoderIngress(&decoder, ingress, now_ms, &raw_out, &raw_len, &action_fired);
+            now_ms += 1;
+        }
+        // Flush past every timeout so no state stays stuck.
+        now_ms += paste_framing.paste_stall_ms + control_sequence_escape_timeout_ms + 100;
+        for (0..3) |_| {
+            const flushed = decoder.flush(now_ms, 30, false);
+            try drainDecoderIngress(&decoder, flushed, now_ms, &raw_out, &raw_len, &action_fired);
+            now_ms += paste_framing.paste_stall_ms + control_sequence_escape_timeout_ms + 100;
+        }
+        try std.testing.expect(!decoder.hasPending());
+        try std.testing.expectEqual(@as(u8, 0), decoder.stage);
+        try std.testing.expectEqual(Decoder.X10Escape.none, decoder.x10_escape);
+        if (!has_esc) {
+            try std.testing.expectEqualSlices(u8, expected_raw[0..expected_raw_len], raw_out[0..raw_len]);
+        }
+    }
+
+    // 2. Arbitrary stream with simulated inter-read pauses (NUL = +40 ms,
+    // repeated NUL = +300 ms): exercises every timeout and resync transition.
+    {
+        var decoder = Decoder{};
+        var raw_out: [input_escape_parser_buffer_bytes + 32]u8 = undefined;
+        var raw_len: usize = 0;
+        var action_fired = false;
+        var now_ms: i64 = 1;
+        for (bytes, 0..) |byte, idx| {
+            if (byte == 0) {
+                const gap: i64 = if (idx > 0 and bytes[idx - 1] == 0) 300 else 40;
+                now_ms += gap;
+                const flushed = decoder.flush(now_ms, 30, false);
+                try drainDecoderIngress(&decoder, flushed, now_ms, &raw_out, &raw_len, &action_fired);
+                continue;
+            }
+            const ingress = decoder.feed(byte, .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+            });
+            try drainDecoderIngress(&decoder, ingress, now_ms, &raw_out, &raw_len, &action_fired);
+            now_ms += 1;
+        }
+        now_ms += paste_framing.paste_stall_ms + control_sequence_escape_timeout_ms + 100;
+        for (0..3) |_| {
+            const flushed = decoder.flush(now_ms, 30, false);
+            try drainDecoderIngress(&decoder, flushed, now_ms, &raw_out, &raw_len, &action_fired);
+            now_ms += paste_framing.paste_stall_ms + control_sequence_escape_timeout_ms + 100;
+        }
+        try std.testing.expect(!decoder.hasPending());
+        try std.testing.expectEqual(@as(u8, 0), decoder.stage);
+    }
+
+    // 3. Fuzzed payload inside OSC (BEL and ST), DCS, APC, PM, SOS, split across
+    // a 150 ms read gap, and unterminated followed by a 300 ms pause: never leaks
+    // bytes or fires shortcuts, and always preserves the trailing "END".
+    if (bytes.len > 0) {
+        var payload_buf: [input_escape_parser_buffer_bytes]u8 = undefined;
+        const payload = sanitizeControlStringPayload(bytes, &payload_buf);
+        const split = @as(usize, bytes[0]) % (payload.len + 1);
+
+        const Intro = struct { prefix: []const u8, end: []const u8 };
+        const complete_forms = [_]Intro{
+            .{ .prefix = "\x1b]", .end = "\x07" },
+            .{ .prefix = "\x1b]", .end = "\x1b\\" },
+            .{ .prefix = "\x1bP", .end = "\x1b\\" },
+            .{ .prefix = "\x1b_", .end = "\x1b\\" },
+            .{ .prefix = "\x1b^", .end = "\x1b\\" },
+            .{ .prefix = "\x1bX", .end = "\x1b\\" },
+        };
+        for (complete_forms) |form| {
+            var decoder = Decoder{};
+            var raw_buf: [32]u8 = undefined;
+            var action_fired = false;
+            const raw = collectDecodedRawText(&decoder, &.{
+                .{ .bytes = form.prefix, .delay_ms = 0 },
+                .{ .bytes = payload[0..split], .delay_ms = 0 },
+                .{ .bytes = payload[split..], .delay_ms = if (split > 0) 150 else 0 },
+                .{ .bytes = form.end, .delay_ms = 0 },
+                .{ .bytes = "END", .delay_ms = 0 },
+            }, &raw_buf, &action_fired);
+            try std.testing.expectEqualStrings("END", raw);
+            try std.testing.expect(!action_fired);
+        }
+
+        // Unterminated OSC and DCS followed by a quiet pause preserve "END".
+        for ([_][]const u8{ "\x1b]", "\x1bP", "\x1b_" }) |prefix| {
+            var decoder = Decoder{};
+            var raw_buf: [32]u8 = undefined;
+            var action_fired = false;
+            const raw = collectDecodedRawText(&decoder, &.{
+                .{ .bytes = prefix, .delay_ms = 0 },
+                .{ .bytes = payload, .delay_ms = 0 },
+                .{ .bytes = "END", .delay_ms = control_sequence_escape_timeout_ms + 50 },
+            }, &raw_buf, &action_fired);
+            try std.testing.expectEqualStrings("END", raw);
+            try std.testing.expect(!action_fired);
+        }
+
+        // Arbitrary-length private CSI reply (parameter/intermediate bytes 0x20..0x3f)
+        // never leaks regardless of length or 150 ms split.
+        var csi_params: [input_escape_parser_buffer_bytes]u8 = undefined;
+        for (bytes, 0..) |b, i| csi_params[i] = 0x20 + (b & 0x1F);
+        var decoder = Decoder{};
+        var raw_buf: [32]u8 = undefined;
+        var action_fired = false;
+        const raw = collectDecodedRawText(&decoder, &.{
+            .{ .bytes = "\x1b[?", .delay_ms = 0 },
+            .{ .bytes = csi_params[0..split], .delay_ms = 0 },
+            .{ .bytes = csi_params[split..bytes.len], .delay_ms = 150 },
+            .{ .bytes = "cEND", .delay_ms = 0 },
+        }, &raw_buf, &action_fired);
+        try std.testing.expectEqualStrings("END", raw);
+        try std.testing.expect(!action_fired);
+    }
+}
+
+test "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzInputEscapeParser, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "hello world",
+            "\x1b]11;rgb:bbbb/cccc/dddd\x1b\\",
+            "\x1b]52;c;Zm9v",
+            "\x1bPqABCD",
+            "\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;x",
+            "\x1b]777;notify;title\x07",
+            "\x1b_Gi=31;OK\x1b\\",
+            "\x1b[99;5;117~",
+            "\x1b[<0;999999;999999999M",
+            "\x1b[?62;22;52c\x1b[>0;276;0c\x1b[24;80R\x1b[?31u\x1b[I\x1b[O",
+            "\x1b]11;rgb:\x00\x00bbbb/cccc/dddd\x07END",
+            "\x1b[27;5;117~\x1b[27;1:1u\x1b[27;4097:1u",
+        }) ++ @import("fuzz_corpus").input_escape_parser.*),
+    });
+}
+
+test "every saved input of the input_escape_parser fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").input_escape_parser, input_escape_parser_buffer_bytes);
 }
