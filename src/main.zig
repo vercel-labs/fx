@@ -4843,11 +4843,10 @@ const App = struct {
         // The tasks a closed agent left running, once they ended, and their stores.
         session_persistence.reapHandedOffTasks();
         const page = loop_trace.span(.page);
-        try self.shell.prewarmFullTranscriptPage(
+        const page_loaded = try self.shell.tickFullTranscriptPageLoad(
             self.fullTranscriptSidecarCapability(self.screenAgent()),
             self.fullTranscriptDiffResolver(),
         );
-        const page_loaded = try self.shell.pollFullTranscriptPageLoad();
         page.end();
         if (page_loaded) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);

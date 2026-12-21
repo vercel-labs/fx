@@ -15,8 +15,10 @@
 //!   Code writes the rest of each tool call's line.
 //! - From the second compaction on, the previous one is saved whole as the
 //!   next ledger, L1, L2, ..., and leaves the view: one summary the model
-//!   writes stands in for all of them, and their rules, status and open
-//!   entries still in force stay word for word.
+//!   writes stands in for all of them, and their rules still in force stay
+//!   word for word, the oldest leaving only when the rules alone outgrow
+//!   the room. Their status and open entries leave with them; the model
+//!   writes again those still in force.
 //! - Every turn is saved word for word as M1, M2, ... and every tool call with
 //!   its result as T1, T2, ..., so the agent can search or open them.
 //!
@@ -131,6 +133,9 @@ pub const Prompt = struct {
     system: []const u8,
     user: []const u8,
     after_conversation: bool = false,
+    /// When the provider refuses this request as too long, the summary step
+    /// sends the same model a smaller one, so no other model is asked yet.
+    smaller_follows: bool = false,
 };
 
 pub const ModelError = error{
@@ -141,6 +146,8 @@ pub const ModelError = error{
     /// The provider refused the request as longer than the model's context
     /// window. The summary step writes the turns out smaller and asks again.
     SummaryTooLong,
+    /// The request never reached the provider: the network path was down.
+    SummaryUnreachable,
     Cancelled,
     OutOfMemory,
 };
@@ -205,7 +212,7 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
     const users = try userMessages(alloc, request);
     defer alloc.free(users);
     // The previous compaction is saved whole as the next ledger, and only a
-    // summary and its rules, status and open entries still in force stay, so
+    // summary and its rules still in force stay, so
     // the turns of earlier compactions leave the view however many there
     // are. Without a store it cannot be saved, so it stays.
     var fold_state: std.heap.ArenaAllocator = .init(alloc);
@@ -231,6 +238,9 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
     // Turns too large for one request go oldest first. Each part adds its
     // turns and entries to what the one before it kept.
     if (request.counter) |counter| counter.begin(toolCallCount(request.turns), fold != null);
+    // The rules the fold kept are saved in its ledger, so they may leave the
+    // view; this compaction's entries are saved nowhere else yet.
+    var carried: Carried = .{ .count = if (fold != null) earlier.?.entries.len else 0, .alloc = fold_state.allocator() };
     var start: usize = 0;
     var index: usize = 0;
     while (true) : (index += 1) {
@@ -247,19 +257,38 @@ pub fn compact(alloc: Allocator, request: Request, model: Model, store: ?compact
         if (start > 0 or end < request.turns.len) part.conversation_room = null;
         const part_lists = &lists[index % 2];
         _ = part_lists.reset(.retain_capacity);
-        const compacted = try compactPart(alloc, kept_state.allocator(), part_lists.allocator(), part, users, model, store, part_fold);
-        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens);
+        const compacted = try compactPart(alloc, kept_state.allocator(), part_lists.allocator(), part, users, model, store, part_fold, &carried);
+        if (end == request.turns.len) return finish(alloc, compacted, request.max_text_tokens, carried);
         earlier = compacted;
         start = end;
     }
 }
 
+/// The entries a compaction starts with after folding the previous one:
+/// the first `count` of its entries, all saved in that fold's ledger.
+const Carried = struct {
+    count: usize = 0,
+    /// The IDs of those the model filed again in this compaction's notes,
+    /// owned by `alloc`.
+    reasserted: std.ArrayList([]const u8) = .empty,
+    alloc: Allocator,
+
+    fn reassert(self: *Carried, ids: []const []const u8) Allocator.Error!void {
+        for (ids) |id| try self.reasserted.append(self.alloc, try self.alloc.dupe(u8, id));
+    }
+
+    fn isReasserted(self: Carried, id: []const u8) bool {
+        for (self.reasserted.items) |other| if (std.mem.eql(u8, other, id)) return true;
+        return false;
+    }
+};
+
 /// The result of a compaction: `compacted` fitted within `limit` tokens,
 /// copied into an arena of its own with the text the model reads.
-fn finish(alloc: Allocator, compacted: Compacted, limit: usize) Allocator.Error!Result {
+fn finish(alloc: Allocator, compacted: Compacted, limit: usize, carried: Carried) Allocator.Error!Result {
     var clipped_state: std.heap.ArenaAllocator = .init(alloc);
     defer clipped_state.deinit();
-    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit);
+    const fitted = try fitWithin(alloc, clipped_state.allocator(), compacted, limit, carried);
     const arena = try alloc.create(std.heap.ArenaAllocator);
     errdefer alloc.destroy(arena);
     arena.* = .init(alloc);
@@ -320,6 +349,10 @@ const Fold = struct {
     text: []const u8,
     /// Its summary of the ledgers before it, kept when the model writes none.
     summary: []const u8,
+    /// Its status and open entries no other entry replaced. They leave the
+    /// view with it: the model writes again those still in force. When the
+    /// model writes nothing, they stay.
+    pending: []const checkpoint.Entry = &.{},
 };
 
 /// The previous compaction has something to fold: turns, a summary, or
@@ -331,9 +364,11 @@ fn foldable(previous: Compacted) bool {
 }
 
 /// Saves `previous` whole as the next ledger and returns what stays of it:
-/// its rules, status and open entries still in force, word for word, the
-/// skills and MCP tools used, and of a turn it left in progress the user
-/// messages and exact text. `arena` owns the result.
+/// its rules still in force, word for word, the skills and MCP tools used,
+/// and of a turn it left in progress the user messages and exact text. Its
+/// status and open entries describe the work as it stood then, so they leave
+/// the view with it, and the request asks the model to write again those
+/// still in force. `arena` owns the result.
 fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.Store) error{ StoreFailed, SessionPersistenceUncertain, OutOfMemory }!struct { earlier: Compacted, fold: Fold } {
     const number = previous.ledger_count + 1;
     const text = try checkpoint.render(arena, previous);
@@ -342,6 +377,7 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
     var replaced: std.ArrayList([]const u8) = .empty;
     for (previous.entries) |entry| try replaced.appendSlice(arena, try checkpoint.replacedIds(arena, entry.text));
     var kept: std.ArrayList(checkpoint.Entry) = .empty;
+    var pending: std.ArrayList(checkpoint.Entry) = .empty;
     var unreadable: usize = 0;
     for (previous.entries) |entry| {
         // A saved entry whose ID is damaged would fail every later check of
@@ -354,10 +390,11 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
         const is_replaced = for (replaced.items) |id| {
             if (std.mem.eql(u8, id, entry.id)) break true;
         } else false;
-        if (!is_replaced) try kept.append(arena, entry);
+        if (is_replaced) continue;
+        try (if (entry.id[0] == 'R') &kept else &pending).append(arena, entry);
     }
     if (unreadable > 0) trace.log(true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
-    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} of {d} turns={d}", .{ number, kept.items.len, previous.entries.len, previous.turns.len });
+    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len });
     return .{
         .earlier = .{
             .entries = kept.items,
@@ -369,7 +406,7 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
             .highest = checkpoint.highestIds(previous),
             .saved = previous.saved,
         },
-        .fold = .{ .ledger = number, .text = text, .summary = previous.earlier },
+        .fold = .{ .ledger = number, .text = text, .summary = previous.earlier, .pending = pending.items },
     };
 }
 
@@ -427,7 +464,7 @@ fn keptTexts(alloc: Allocator, kept: []const Turn) Allocator.Error![]const []con
 /// label and the request for its summary. A test checks both cover the
 /// longest request.
 const request_overhead_tokens = 596;
-const fold_overhead_tokens = 120;
+const fold_overhead_tokens = 170;
 const item_label_tokens = 8;
 
 /// Where the part starting at `start` ends: as many turns as fit one request
@@ -503,7 +540,7 @@ fn earlierTokens(earlier: Compacted) usize {
 /// `kept`; the model's reply and the checks of it are freed with the part.
 /// Its lists of turns and entries are allocated with `lists`. The result
 /// borrows the exact texts of the turns from `request` and `request.earlier`.
-fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Request, users: []const []const u8, model: Model, store: ?compacted_records.Store, fold: ?Fold) Error!Compacted {
+fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Request, users: []const []const u8, model: Model, store: ?compacted_records.Store, fold: ?Fold, carried: *Carried) Error!Compacted {
     const earlier: Compacted = request.earlier orelse .{};
 
     var scratch_state: std.heap.ArenaAllocator = .init(alloc);
@@ -587,6 +624,9 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
                 // Only the summary of the folded compaction was asked for;
                 // the summary before it stands in, and it stays saved whole.
                 trace.log(true, "compaction summary of L{d} failed err={s}; keeping the summary before it", .{ plan.fold.?.ledger, @errorName(err) });
+                // The model wrote none of them again, so the status and open
+                // entries of the folded compaction stay in view as they were.
+                written.entries = plan.fold.?.pending;
                 break :notes;
             },
         };
@@ -623,6 +663,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
                 else => trace.log(true, "compaction notes follow-up failed err={s}; keeping the first notes", .{@errorName(err)}),
             }
         }
+        try carried.reassert(read.reasserted);
         var counts: lint.Counts = .{};
         written = try lint.check(scratch, read, earlier.entries, .{
             .turn_count = next_turn - 1,
@@ -633,6 +674,14 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
             .kept = try keptTexts(scratch, request.kept),
             .highest = highest,
         }, &counts);
+        // A reply with no summary of the folded compaction answered none of
+        // its section, so it did not write its status and open entries again
+        // either; they stay in view as they were. Their IDs are below every
+        // new one, so none is taken twice.
+        if (plan.fold) |folded| if (written.earlier.len == 0 and folded.pending.len > 0) {
+            trace.log(true, "no summary of L{d} was written, so its status and open entries stay in view count={d}", .{ folded.ledger, folded.pending.len });
+            written.entries = try std.mem.concat(scratch, checkpoint.Entry, &.{ written.entries, folded.pending });
+        };
         trace.log(false, "compaction notes: turns_noted={d}/{d} tool_notes={d} tools={d} entries={d} earlier_bytes={d} reply_bytes={d} after_conversation={}", .{ written.works.len, known.turns.len + @intFromBool(known.open), written.tools.len, known.tools.len, written.entries.len, written.earlier.len, first.asked.bytes, first.after_conversation });
         if (read.unknown > 0 or read.repeated > 0 or counts.marked > 0) {
             trace.log(false, "compaction notes checked: unknown_notes={d} repeated_entries={d} marked={d} no_source={d} missing_ids={d} unfound_values={d} bad_replaces={d} unquoted_rules={d} failed_as_success={d}", .{
@@ -731,7 +780,7 @@ fn askFirstNotes(alloc: Allocator, out: Allocator, scratch: Allocator, plan: Pla
     var smaller_requests: usize = 0;
     while (true) {
         const transcript = try fittingTranscript(alloc, scratch, plan, .{}, system_text, max_tokens);
-        const prompt: Prompt = .{ .model = request.model, .system = system_text, .user = transcript };
+        const prompt: Prompt = .{ .model = request.model, .system = system_text, .user = transcript, .smaller_follows = smaller_requests < max_smaller_requests };
         const asked = askNotes(out, model, prompt, known, plan.earlier.entries, checkpoint.highestIds(plan.earlier)) catch |err| switch (err) {
             error.SummaryTooLong => {
                 const refused = tokens(&.{ system_text, transcript });
@@ -796,6 +845,7 @@ fn merged(out: Allocator, first: ledger.Written, more: ledger.Written) Allocator
         .noted = try std.mem.concat(out, usize, &.{ first.noted, more.noted }),
         .earlier = if (first.earlier.len > 0) first.earlier else more.earlier,
         .repeated = first.repeated + more.repeated,
+        .reasserted = try std.mem.concat(out, []const u8, &.{ first.reasserted, more.reasserted }),
         .renumbered = first.renumbered + more.renumbered,
         .unknown = first.unknown + more.unknown,
     };
@@ -1375,8 +1425,8 @@ const min_clip_bytes = 256;
 
 /// What a written-out request shows of a plan, and the request it ends with.
 const View = struct {
-    /// The turns it shows, by index; null shows every one.
-    shown: ?[]const bool = null,
+    /// How it shows each turn, by index; null shows every one whole.
+    shown: ?[]const Shown = null,
     /// Entries a first reply added, shown after those so far.
     added: []const checkpoint.Entry = &.{},
     /// The follow-up it asks, in place of the first request.
@@ -1391,10 +1441,21 @@ const View = struct {
         return if (asked.fold > 0) folded else null;
     }
 
-    fn showsTurn(view: View, index: usize) bool {
-        const shown = view.shown orelse return true;
+    fn turnShown(view: View, index: usize) Shown {
+        const shown = view.shown orelse return .whole;
         return shown[index];
     }
+};
+
+/// How a written-out request shows one turn.
+const Shown = enum {
+    /// Left out: a line counts the turns left out in a row.
+    hidden,
+    /// Only how it began: its first user message, cut to
+    /// `follow_up_context_bytes`, so the model sees where the turns around
+    /// it fall.
+    context,
+    whole,
 };
 
 /// What a follow-up asks for: the complete turns `missing`, and with a
@@ -1406,20 +1467,30 @@ const FollowUp = struct {
     fold: usize,
 };
 
-/// The turns on each side of a skipped turn that its follow-up shows too, so
-/// the model sees where the skipped turn falls.
-const follow_up_context_turns = 2;
+/// The turns on each side of a skipped turn that its follow-up shows by how
+/// they began, so the model sees where the skipped turn falls. Their work is
+/// not sent again: the first reply already wrote their notes.
+const follow_up_context_turns = 1;
+/// How much of a context turn's first user message a follow-up shows. The
+/// saved turn keeps it whole.
+const follow_up_context_bytes: usize = 300;
 
-/// The turns a follow-up shows: each turn `missing` names, and those within
-/// `follow_up_context_turns` of it. Allocated with `alloc`.
-fn followUpTurns(alloc: Allocator, plan: Plan, missing: []const ledger.Heading) Allocator.Error![]const bool {
-    const shown = try alloc.alloc(bool, plan.turns.len);
-    @memset(shown, false);
+/// How a follow-up shows each turn: each turn `missing` names whole, those
+/// within `follow_up_context_turns` of one by how they began, and the rest
+/// not at all. Allocated with `alloc`.
+fn followUpTurns(alloc: Allocator, plan: Plan, missing: []const ledger.Heading) Allocator.Error![]const Shown {
+    const shown = try alloc.alloc(Shown, plan.turns.len);
+    @memset(shown, .hidden);
     for (plan.turns, 0..) |turn, index| {
         for (missing) |skipped| {
-            if (skipped.number != turn.number) continue;
-            const end = @min(plan.turns.len, index + follow_up_context_turns + 1);
-            @memset(shown[index -| follow_up_context_turns..end], true);
+            if (skipped.number == turn.number) shown[index] = .whole;
+        }
+    }
+    for (plan.turns, 0..) |_, index| {
+        if (shown[index] != .whole) continue;
+        const end = @min(plan.turns.len, index + follow_up_context_turns + 1);
+        for (shown[index -| follow_up_context_turns..end]) |*near| {
+            if (near.* == .hidden) near.* = .context;
         }
     }
     return shown;
@@ -1468,7 +1539,7 @@ fn longestEarlierText(plan: Plan, view: View) usize {
         for (plan.earlier.entries) |entry| longest = @max(longest, entry.text.len);
     }
     for (view.added) |entry| longest = @max(longest, entry.text.len);
-    if (plan.turns.len > 0 and view.showsTurn(0)) if (plan.turns[0].continued) |part| {
+    if (plan.turns.len > 0 and view.turnShown(0) == .whole) if (plan.turns[0].continued) |part| {
         for (part.users) |user| longest = @max(longest, user.len);
         longest = @max(longest, part.work.len);
     };
@@ -1480,7 +1551,14 @@ fn longestEarlierText(plan: Plan, view: View) usize {
 fn longestText(plan: Plan, view: View) usize {
     var longest: usize = 0;
     for (plan.turns, 0..) |turn, index| {
-        if (!view.showsTurn(index)) continue;
+        switch (view.turnShown(index)) {
+            .hidden => continue,
+            .context => {
+                longest = @max(longest, @min(turn.source.user.len, follow_up_context_bytes));
+                continue;
+            },
+            .whole => {},
+        }
         longest = @max(longest, turn.source.user.len);
         for (turn.source.items) |item| longest = @max(longest, switch (item) {
             .user, .assistant, .note => |text| text.len,
@@ -1510,28 +1588,79 @@ fn clipped(alloc: Allocator, text: []const u8, limit: usize, saved_in: []const u
 /// while the compacted text is over `limit`, clips the longest user
 /// messages, final replies and in-between notes of its turns shorter, never
 /// below `min_clip_bytes`. The saved turns keep them whole, and each note
-/// names its turn. Returns `compacted` with its turns clipped, allocated
-/// with `clipped_out`; it counts each attempt one turn at a time
-/// (`renderedTokens`), so it never writes the whole text.
-fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize) Allocator.Error!Compacted {
-    const before = try renderedTokens(alloc, compacted, null);
-    if (before <= limit) return compacted;
+/// names its turn. Before that, when its rules alone are over `limit`, the
+/// oldest rules `carried` over from the previous compaction leave the view
+/// (`rulesWithinRoom`). Returns `compacted` with its turns clipped and its
+/// entries cut, allocated with `clipped_out`; it counts each attempt one
+/// turn at a time (`renderedTokens`), so it never writes the whole text.
+fn fitWithin(alloc: Allocator, clipped_out: Allocator, compacted: Compacted, limit: usize, carried: Carried) Allocator.Error!Compacted {
+    var fitted = compacted;
+    fitted.entries = try rulesWithinRoom(clipped_out, compacted, limit, carried);
+    const before = try renderedTokens(alloc, fitted, null);
+    if (before <= limit) return fitted;
     var clip: usize = std.math.maxInt(usize);
     while (true) {
-        const next = @min(clip, longestExact(compacted.turns)) / 2;
+        const next = @min(clip, longestExact(fitted.turns)) / 2;
         if (next < min_clip_bytes) break;
         clip = next;
-        if (try renderedTokens(alloc, compacted, clip) <= limit) break;
+        if (try renderedTokens(alloc, fitted, clip) <= limit) break;
     }
     if (clip == std.math.maxInt(usize)) {
         trace.log(true, "compacted text over its room with no text long enough to clip tokens={d} limit={d}", .{ before, limit });
-        return compacted;
+        return fitted;
     }
-    var fitted = compacted;
-    fitted.turns = try clippedTurns(clipped_out, compacted, clip);
+    fitted.turns = try clippedTurns(clipped_out, fitted, clip);
     const after = try renderedTokens(alloc, fitted, null);
     trace.log(after > limit, "compacted text over its room; its longest texts were clipped, whole in their saved turns tokens={d} clipped_tokens={d} limit={d} clip_bytes={d}", .{ before, after, limit, clip });
     return fitted;
+}
+
+/// The entries of `compacted` with, while its rules alone are over `limit`
+/// tokens, the oldest of the rules `carried` over from the previous
+/// compaction left out: they are saved whole in its ledger, which the text
+/// names. A rule the model filed again in this compaction counts as current
+/// and stays, and so does every entry this compaction wrote, which no record
+/// holds yet. Allocated with `out` when it leaves any out.
+fn rulesWithinRoom(out: Allocator, compacted: Compacted, limit: usize, carried: Carried) Allocator.Error![]const checkpoint.Entry {
+    const entries = compacted.entries;
+    var used = ruleTokens(entries, &.{});
+    if (used <= limit or carried.count == 0) return entries;
+    const leaves = try out.alloc(bool, entries.len);
+    @memset(leaves, false);
+    var left: usize = 0;
+    for (entries[0..@min(carried.count, entries.len)], 0..) |entry, index| {
+        if (used <= limit) break;
+        if (entry.id.len == 0 or entry.id[0] != 'R' or carried.isReasserted(entry.id)) continue;
+        leaves[index] = true;
+        left += 1;
+        used = ruleTokens(entries, leaves);
+    }
+    if (left == 0) {
+        trace.log(true, "compaction rules over their room and none can leave the view rule_tokens={d} limit={d}", .{ used, limit });
+        return entries;
+    }
+    const kept = try out.alloc(checkpoint.Entry, entries.len - left);
+    var at: usize = 0;
+    for (entries, leaves) |entry, leaves_view| {
+        if (leaves_view) continue;
+        kept[at] = entry;
+        at += 1;
+    }
+    trace.log(used > limit, "compaction rules over their room; the oldest left the view, saved whole in L{d} count={d} rule_tokens={d} limit={d}", .{ compacted.ledger_count, left, used, limit });
+    return kept;
+}
+
+/// Estimated tokens of the rules among `entries`, without those `leaves`
+/// marks, one line each as `checkpoint.render` writes them.
+fn ruleTokens(entries: []const checkpoint.Entry, leaves: []const bool) usize {
+    var estimator: token_estimate.StreamingEstimator = .{};
+    for (entries, 0..) |entry, index| {
+        if (entry.id.len == 0 or entry.id[0] != 'R') continue;
+        if (index < leaves.len and leaves[index]) continue;
+        estimator.consume(entry.text);
+        estimator.consume("\n");
+    }
+    return std.math.cast(usize, estimator.estimate()) orelse std.math.maxInt(usize);
 }
 
 /// Estimated tokens of `checkpoint.render(compacted)` as `tokens` counts
@@ -1606,13 +1735,23 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
     }
     var left_out: usize = 0;
     for (plan.turns, 0..) |turn, index| {
-        if (!view.showsTurn(index)) {
+        const shown = view.turnShown(index);
+        if (shown == .hidden) {
             left_out += 1;
             continue;
         }
         try writeLeftOut(alloc, &text, left_out);
         left_out = 0;
         const turn_id = if (plan.saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
+        if (shown == .context) {
+            const began = try clipped(alloc, turn.source.user, @min(clip, follow_up_context_bytes), turn_id);
+            if (turn.number > 0) {
+                try text.print(alloc, "[Turn {d}, only how it began]\n[User]\n{s}\n\n", .{ turn.number, began });
+            } else {
+                try text.print(alloc, "[Turn in progress, only how it began]\n[User]\n{s}\n\n", .{began});
+            }
+            continue;
+        }
         const first_user = try clipped(alloc, turn.source.user, clip, turn_id);
         if (turn.number > 0) {
             try text.print(alloc, "[Turn {d}]\n[User]\n{s}\n\n", .{ turn.number, first_user });
@@ -2019,15 +2158,16 @@ test "a follow-up after the conversation lists only the skipped turns, findable"
     defer result.deinit();
 
     // The follow-up does not send the conversation again: it writes out the
-    // skipped turn word for word, with the turn after it, under the summary's
-    // own instructions.
+    // skipped turn word for word, with how the turn after it began, under
+    // the summary's own instructions.
     try testing.expectEqual(@as(usize, 2), model.calls);
     try testing.expectEqual(@as(usize, 1), model.after_conversation_calls);
     try testing.expectEqualStrings(system_prompt, model.seen_system_text.items);
     const follow_up = model.seen_user.items;
     try testing.expect(std.mem.startsWith(u8, follow_up, "[Turn 1]\n[User]\nfirst\n"));
     try testing.expect(std.mem.find(u8, follow_up, "[Tool result T1: shell]\none\n") != null);
-    try testing.expect(std.mem.find(u8, follow_up, "[Turn 2]\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "[Turn 2, only how it began]\n[User]\nsecond\n\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "[Tool result T2") == null);
     try testing.expect(std.mem.find(u8, follow_up, "each heading followed by its notes:\n\nTurn 1 (T1)\n\n") != null);
     try testing.expectEqualStrings("Ran make.", result.compacted.turns[0].work);
     try testing.expectEqualStrings("first build", result.compacted.turns[0].tools[0].why);
@@ -2149,14 +2289,14 @@ test "a follow-up over its room clips the turns it shows by their own length, no
     const follow_up = try followUpShortOfRoom(null, &turns, first, "Turn 6\nIn between: Ran make.\nT6: build 6", 50);
     defer testing.allocator.free(follow_up);
 
-    // It shows turns 4 to 6, whose 8000-byte results are its longest turn
-    // texts, so the first clip, half of that, fits: each keeps 4000 bytes,
-    // and the fact stays whole. Halving from turn 1's 42000-byte result
-    // would keep 5250 bytes of each.
-    try testing.expect(std.mem.find(u8, follow_up, "[3 turns are left out here]\n\n[Turn 4]\n") != null);
+    // It shows turn 6 whole, whose 8000-byte result is its longest turn text,
+    // and how turn 5 began, so the first clip, half of that, fits: the
+    // result keeps 4000 bytes, and the fact stays whole. Halving from turn
+    // 1's 42000-byte result would keep 5250 bytes.
+    try testing.expect(std.mem.find(u8, follow_up, "[4 turns are left out here]\n\n[Turn 5, only how it began]\n[User]\nfifth\n\n[Turn 6]\n") != null);
     try testing.expect(std.mem.find(u8, follow_up, "hidden ") == null);
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, follow_up, "\n[4000 bytes left out here]\n"));
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, follow_up, " bytes left out here]"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, follow_up, "\n[4000 bytes left out here]\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, follow_up, " bytes left out here]"));
 }
 
 test "a follow-up over its room clips the entries so far by their own length, not by a turn in progress it leaves out" {
@@ -2185,24 +2325,26 @@ test "a follow-up over its room clips the entries so far by their own length, no
     // 7500 bytes. Halving from the 100000-byte notes of the turn in progress,
     // which it leaves out, would keep 12500 bytes of each.
     try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nF1 (T2): fact "));
-    try testing.expect(std.mem.find(u8, follow_up, "[3 turns are left out here]\n\n[Turn 5]\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "[4 turns are left out here]\n\n[Turn 6, only how it began]\n") != null);
     try testing.expect(std.mem.find(u8, follow_up, "open work ") == null);
     try testing.expectEqual(@as(usize, 10), std.mem.count(u8, follow_up, "\n[7500 bytes left out here]\n"));
 }
 
-/// Facts F1 to F10, 15000 bytes each, one to a line.
+/// Facts F1 to F10, 15000 bytes each, one to a line. Each ends with its own
+/// number, so none repeats another word for word.
 const ten_long_facts = facts: {
     @setEvalBranchQuota(400_000);
     var text: []const u8 = "";
     for (1..11) |n| {
         const id = std.fmt.comptimePrint("F{d} (T2): ", .{n});
-        const rest = 15_000 - id.len;
-        text = text ++ id ++ text_utils.repeat("fact ", rest / 5 - 1) ++ "facts" ++ text_utils.repeat("x", rest % 5) ++ "\n";
+        const number = std.fmt.comptimePrint("{d:0>2}", .{n});
+        const rest = 15_000 - id.len - number.len;
+        text = text ++ id ++ text_utils.repeat("fact ", rest / 5 - 1) ++ "facts" ++ number ++ text_utils.repeat("x", rest % 5) ++ "\n";
     }
     break :facts text;
 };
 
-test "a follow-up shows only the skipped turns, the two on each side, and the entries so far" {
+test "a follow-up shows the skipped turns whole, how the turn on each side began, and the entries so far" {
     var model = FakeModel{ .replies = &.{ notes_without_turn_15, "Turn 15\nIn between: Ran make a fifteenth time.\nT15: fifteenth build" } };
     defer model.deinit();
     var result = try compact(testing.allocator, .{ .model = "m", .turns = &thirty_turns }, model.model(), null);
@@ -2210,22 +2352,64 @@ test "a follow-up shows only the skipped turns, the two on each side, and the en
 
     try testing.expectEqual(@as(usize, 2), model.calls);
     const follow_up = model.seen_user.items;
-    // Turns 13 to 17 show word for word, and a line says how many are left
-    // out before and after them.
-    try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nF1 (T3): the third build passed\n\n[12 turns are left out here]\n\n[Turn 13]\n"));
+    // Turn 15 shows word for word, turns 14 and 16 only by how they began,
+    // and a line says how many are left out before and after them.
+    try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nF1 (T3): the third build passed\n\n[13 turns are left out here]\n\n[Turn 14, only how it began]\n[User]\nask 14\n\n[Turn 15]\n"));
     try testing.expect(std.mem.find(u8, follow_up, "[Tool result T15: shell]\nOUT_15_") != null);
-    inline for (.{ 13, 14, 16, 17 }) |n| {
-        try testing.expect(std.mem.find(u8, follow_up, std.fmt.comptimePrint("[Turn {d}]\n", .{n})) != null);
-    }
-    inline for (.{ 1, 12, 18, 30 }) |n| {
+    try testing.expect(std.mem.find(u8, follow_up, "[Turn 16, only how it began]\n[User]\nask 16\n\n[14 turns are left out here]\n\n") != null);
+    inline for (.{ 1, 13, 14, 16, 17, 30 }) |n| {
         try testing.expect(std.mem.find(u8, follow_up, std.fmt.comptimePrint("[Turn {d}]\n", .{n})) == null);
         try testing.expect(std.mem.find(u8, follow_up, std.fmt.comptimePrint("OUT_{d}_", .{n})) == null);
     }
-    try testing.expect(std.mem.find(u8, follow_up, "\n\n[13 turns are left out here]\n\nYour notes on the turns above left some out. Write the notes for only these turns now, each heading followed by its notes:\n\nTurn 15 (T15)\n\n") != null);
-    // Its size follows the five turns it shows, not the thirty.
-    try testing.expect(model.sizes.items[1] * 4 < model.sizes.items[0]);
+    try testing.expect(std.mem.find(u8, follow_up, "\n\n[14 turns are left out here]\n\nYour notes on the turns above left some out. Write the notes for only these turns now, each heading followed by its notes:\n\nTurn 15 (T15)\n\n") != null);
+    // Its size follows the one turn it asks about, not the thirty.
+    try testing.expect(model.sizes.items[1] * 10 < model.sizes.items[0]);
     try testing.expectEqualStrings("Ran make a fifteenth time.", result.compacted.turns[14].work);
     try testing.expectEqualStrings("fifteenth build", result.compacted.turns[14].tools[0].why);
+}
+
+test "a follow-up for scattered skipped turns sends those turns, not most of the conversation again" {
+    // The first reply skips turns 3, 8, 13, 18, 23 and 28: one in five.
+    const first_reply = comptime notes: {
+        @setEvalBranchQuota(20_000);
+        var text: []const u8 = "";
+        for (1..31) |n| {
+            if (n % 5 == 3) continue;
+            text = text ++ std.fmt.comptimePrint("Turn {d}\nIn between: Ran make.\nT{d}: build {d}\n\n", .{ n, n, n });
+        }
+        break :notes text ++ "Facts:\nF1 (T1): the first build passed";
+    };
+    const second_reply = comptime notes: {
+        @setEvalBranchQuota(20_000);
+        var text: []const u8 = "";
+        for (1..31) |n| {
+            if (n % 5 != 3) continue;
+            text = text ++ std.fmt.comptimePrint("Turn {d}\nIn between: Ran make again.\nT{d}: skipped build {d}\n\n", .{ n, n, n });
+        }
+        break :notes text;
+    };
+    var model = FakeModel{ .replies = &.{ first_reply, second_reply } };
+    defer model.deinit();
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &thirty_turns }, model.model(), null);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 2), model.calls);
+    const percent = model.sizes.items[1] * 100 / model.sizes.items[0];
+    std.debug.print("\n[follow-up] first request tokens={d} follow-up tokens={d} ({d}%) for 6 of 30 turns skipped\n", .{ model.sizes.items[0], model.sizes.items[1], percent });
+    // The skipped turns are a fifth of the turns, so the follow-up is about a
+    // fifth of the first request, with room for the context that places them.
+    try testing.expect(percent <= 30);
+    // Every skipped turn shows whole, and no other turn's work does.
+    const follow_up = model.seen_user.items;
+    for (1..31) |n| {
+        var out: [16]u8 = undefined;
+        const marker = try std.mem.print(&out, "OUT_{d}_", .{n});
+        try testing.expectEqual(n % 5 == 3, std.mem.find(u8, follow_up, marker) != null);
+    }
+    // Nothing is lost: every turn has its notes, the skipped ones from the
+    // follow-up.
+    for (result.compacted.turns, 1..) |turn, n| {
+        try testing.expectEqualStrings(if (n % 5 == 3) "Ran make again." else "Ran make.", turn.work);
+    }
 }
 
 test "a request the provider refuses as too long is written out smaller until one fits" {
@@ -2483,7 +2667,7 @@ test "a value read in the conversation that stays after the cut is not marked" {
     try testing.expectEqualStrings(fact ++ " [check: not in the saved turns or tool calls: subagentStatusLine, src/ui/status_line.zig]", without.compacted.entries[1].text);
 }
 
-test "a status that finishes an open entry closes it at the next compaction" {
+test "an open entry the model finishes is not written again and leaves the view, saved in its ledger" {
     var store = MemoryStore{ .alloc = testing.allocator };
     defer store.deinit();
     var first_model = FakeModel{ .reply = sample_notes ++ "\n\nOpen:\nO1 (M1): run the tests after the fix" };
@@ -2505,18 +2689,23 @@ test "a status that finishes an open entry closes it at the next compaction" {
     defer second_model.deinit();
     var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &tests_turn }, second_model.model(), store.store());
     defer second.deinit();
-    // The open entry stays, marked, until the next compaction.
-    try testing.expect(std.mem.find(u8, second.text, "O1 (M1): run the tests after the fix (replaced by S1)\n") != null);
-    try testing.expect(std.mem.find(u8, second.text, "S1 (T2): all 12 tests pass; replaces O1\n") != null);
+    // The request asks to write again the open entries still in force; the
+    // finished one is not, so it leaves the view with the first compaction,
+    // saved whole in L1. The status may still name it.
+    try testing.expect(std.mem.find(u8, second_model.seen_user.items, "Its status and open entries leave with it: write again, as new Status and Open entries, each one still in force") != null);
+    try testing.expect(std.mem.find(u8, second.text, "run the tests after the fix") == null);
+    try testing.expect(std.mem.find(u8, store.find(.ledger, 1).?, "O1 (M1): run the tests after the fix\n") != null);
+    try testing.expectEqual(@as(usize, 1), second.compacted.entries.len);
+    try testing.expectEqualStrings("S1 (T2): all 12 tests pass; replaces O1", second.compacted.entries[0].text);
 
     const thanks = [_]Turn{.{ .user = "thanks", .items = &.{.{ .assistant = "Anytime." }} }};
     var third_model = FakeModel{ .reply = "Turn 4\nIn between: none\n\nEarlier:\nThe user ran the tests after the fix, and all of them pass (T2)." };
     defer third_model.deinit();
     var third = try compact(testing.allocator, .{ .model = "m", .earlier = second.compacted, .turns = &thanks }, third_model.model(), store.store());
     defer third.deinit();
-    const entries = third.compacted.entries;
-    try testing.expectEqual(@as(usize, 1), entries.len);
-    try testing.expectEqualStrings("S1", entries[0].id);
+    // The status was not written again, so it leaves too, saved in L2.
+    try testing.expectEqual(@as(usize, 0), third.compacted.entries.len);
+    try testing.expect(std.mem.find(u8, store.find(.ledger, 2).?, "S1 (T2): all 12 tests pass; replaces O1\n") != null);
 }
 
 test "compacting again saves the previous compaction whole and shows its summary instead" {
@@ -2609,13 +2798,13 @@ test "compacting again saves the previous compaction whole and shows its summary
     try testing.expectEqual(@as(usize, 6), store.files.count());
 }
 
-test "a third compaction keeps one summary, the rules, status and open entries still in force" {
+test "a third compaction keeps one summary, the rules, and the status and open entries written again" {
     var store = MemoryStore{ .alloc = testing.allocator };
     defer store.deinit();
     const replies = [_][]const u8{
         sample_notes ++ "\n\nRules:\nR1 (M1): \"It fails on main\"\n\nDecisions:\nD1 (M1): fix the semicolon first\n\nStatus:\nS1 (T1): the build fails\n\nOpen:\nO1 (M2): release notes next",
-        "Turn 3\nIn between: none\nT2: ran the tests; all 12 pass\n\nStatus:\nS2 (T2): the build and the tests pass; replaces S1\n\nEarlier:\nSUMMARY_ONE",
-        "Turn 4\nIn between: none\n\nEarlier:\nSUMMARY_TWO",
+        "Turn 3\nIn between: none\nT2: ran the tests; all 12 pass\n\nStatus:\nS2 (T2): the build and the tests pass; replaces S1\n\nOpen:\nO2 (M2): release notes next\n\nEarlier:\nSUMMARY_ONE",
+        "Turn 4\nIn between: none\n\nOpen:\nO3 (M2): release notes next\n\nEarlier:\nSUMMARY_TWO",
     };
     var model = FakeModel{ .replies = &replies };
     defer model.deinit();
@@ -2623,12 +2812,14 @@ test "a third compaction keeps one summary, the rules, status and open entries s
     defer first.deinit();
     var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &tests_turn }, model.model(), store.store());
     defer second.deinit();
-    // The rule, status and open step stay word for word; the fact and the
-    // decision stay only in L1. S2 replaces S1.
-    const after_second = [_][]const u8{ "R1", "S1", "O1", "S2" };
+    // The rule stays word for word; the fact, the decision, the status and
+    // the open step stay only in L1. The model wrote the status and the open
+    // step again, as S2 and O2.
+    const after_second = [_][]const u8{ "R1", "S2", "O2" };
     try testing.expectEqual(after_second.len, second.compacted.entries.len);
     for (after_second, second.compacted.entries) |id, entry| try testing.expectEqualStrings(id, entry.id);
     try testing.expectEqual(@as(usize, 1), second.compacted.highest[2]);
+    try testing.expect(std.mem.find(u8, store.find(.ledger, 1).?, "O1 (M2): release notes next\n") != null);
 
     const thanks = [_]Turn{.{ .user = "thanks", .items = &.{.{ .assistant = "Anytime." }} }};
     var third = try compact(testing.allocator, .{ .model = "m", .earlier = second.compacted, .turns = &thanks }, model.model(), store.store());
@@ -2639,8 +2830,8 @@ test "a third compaction keeps one summary, the rules, status and open entries s
     const compacted = third.compacted;
     try testing.expectEqual(@as(usize, 2), compacted.ledger_count);
     try testing.expectEqualStrings("SUMMARY_TWO", compacted.earlier);
-    // S1, replaced, now stays only in L2.
-    const kept = [_][]const u8{ "R1", "O1", "S2" };
+    // S2 was not written again, so it stays only in L2; the open step was.
+    const kept = [_][]const u8{ "R1", "O3" };
     try testing.expectEqual(kept.len, compacted.entries.len);
     for (kept, compacted.entries) |id, entry| try testing.expectEqualStrings(id, entry.id);
     try testing.expectEqual(@as(usize, 1), compacted.turns.len);
@@ -2665,9 +2856,15 @@ test "a third compaction keeps one summary, the rules, status and open entries s
     // and no turn, since no turn's notes are missing.
     try testing.expect(std.mem.startsWith(u8, silent.seen_user.items, "[The earlier compacted conversation, to summarize; it is saved whole as L3]\n"));
     try testing.expect(std.mem.find(u8, silent.seen_user.items, "[Turn 5]") == null);
-    try testing.expect(std.mem.find(u8, silent.seen_user.items, "Your notes left out the summary of the earlier compacted conversation. Write only that now, under this heading:\n\nEarlier:\nthree to five sentences that stand in for the earlier compacted conversation shown above, which is saved whole as L3 ") != null);
+    try testing.expect(std.mem.find(u8, silent.seen_user.items, "Your notes left out the summary of the earlier compacted conversation. Write it now, under this heading:\n\nEarlier:\nthree to five sentences that stand in for the earlier compacted conversation shown above, which is saved whole as L3 ") != null);
+    try testing.expect(std.mem.find(u8, silent.seen_user.items, "Write those Status and Open entries after it, unless your notes above already have them, each starting with its ID and where it comes from. The highest IDs so far: R1, F1, D1, S2, O3. Number new entries after them. Write only these notes.") != null);
     try testing.expectEqualStrings("SUMMARY_TWO", fourth.compacted.earlier);
     try testing.expectEqual(@as(usize, 3), fourth.compacted.ledger_count);
+    // A reply that answered nothing of the folded compaction did not write
+    // its open step again, so the open step stays in view.
+    const after_silence = [_][]const u8{ "R1", "O3" };
+    try testing.expectEqual(after_silence.len, fourth.compacted.entries.len);
+    for (after_silence, fourth.compacted.entries) |id, entry| try testing.expectEqualStrings(id, entry.id);
 
     // Plain turns need the model only for that summary, so when it fails the
     // one before it stays and the compaction goes on. Turns with work still
@@ -2679,6 +2876,9 @@ test "a third compaction keeps one summary, the rules, status and open entries s
     try testing.expectEqualStrings("SUMMARY_TWO", fifth.compacted.earlier);
     try testing.expectEqual(@as(usize, 4), fifth.compacted.ledger_count);
     try testing.expect(store.find(.ledger, 4) != null);
+    // The model wrote nothing, so the open step stays in view as it was.
+    try testing.expectEqual(@as(usize, 2), fifth.compacted.entries.len);
+    try testing.expectEqualStrings("O3", fifth.compacted.entries[1].id);
     try testing.expectError(error.ModelFailed, compact(testing.allocator, .{ .model = "m", .earlier = fourth.compacted, .turns = &tests_turn }, down.model(), store.store()));
 
     // Without a store nothing can be saved, so nothing is folded.
@@ -2910,8 +3110,11 @@ test "a turn in progress carries over and its saved turn is complete once it end
     try testing.expectEqualStrings("migrated staging", turn.tools[0].why);
     try testing.expect(std.mem.find(u8, store.find(.ledger, 1).?, "Ran a dry run of the migration.") != null);
     try testing.expectEqualStrings("A dry run found 3 tables to change (T1).", second.compacted.earlier);
-    // The status stays word for word until the next compaction folds it.
-    try testing.expectEqual(@as(usize, 2), second.compacted.entries.len);
+    // The first status leaves with the first compaction, saved in L1; the
+    // one written in its place stays.
+    try testing.expectEqual(@as(usize, 1), second.compacted.entries.len);
+    try testing.expectEqualStrings("S2", second.compacted.entries[0].id);
+    try testing.expect(std.mem.find(u8, store.find(.ledger, 1).?, "S1: the migration is in progress (T1)") != null);
     try testing.expect(second.compacted.open == null);
     try testing.expectEqualStrings(
         "M1 turn: migrate the db\nUser 1:\nmigrate the db\n\n" ++
@@ -2998,6 +3201,195 @@ test "a turn compacted 40 times inside it keeps its checkpoint the size of its v
     var ended = try compact(testing.allocator, .{ .model = "m", .earlier = previous.?.compacted, .turns = &ended_part }, model.model(), store.store());
     defer ended.deinit();
     try testing.expectEqualStrings(expected.items, store.find(.turn, 1).?);
+}
+
+test "a turn compacted again and again inside it keeps its compacted text within its room" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var previous: ?Result = null;
+    defer if (previous) |*kept| kept.deinit();
+    // The room `compactor.zig` passes as `max_text_tokens`.
+    const room = 2000;
+    for (1..31) |step| {
+        // No entry repeats another: each compaction adds a new status and a
+        // new next step, and files the user's rule once.
+        const detail: [400]u8 = @splat('a' + @as(u8, @intCast(step % 26)));
+        const rule = if (step == 1) "Rules:\nR1 (turn in progress): \"Never push to main.\"\n\n" else "";
+        const reply = try arena.print(
+            "Turn in progress\nIn between: Ran step {d}.\nT{d}: make ran; ok\n\n{s}" ++
+                "Status:\nS{d} (T{d}): step {d} is done\n\n" ++
+                "Open:\nO{d} (T{d}): check what step {d} left: {s}\n\n" ++
+                "Earlier:\nThe user asked for a long task; the steps before {d} ran and passed.",
+            .{ step, step, rule, step, step, step, step, step, step, &detail, step },
+        );
+        var model = FakeModel{ .reply = reply };
+        defer model.deinit();
+        const id = try arena.print("c{d}", .{step});
+        const part = [_]Turn{.{ .user = "long task. Never push to main.", .items = try arena.dupe(Item, &.{
+            .{ .assistant = try arena.print("Running step {d}.", .{step}) },
+            .{ .tool_call = .{ .id = id, .name = "shell", .arguments = "{\"command\":\"make\"}" } },
+            .{ .tool_result = .{ .call_id = id, .name = "shell", .output = "ok" } },
+        }) }};
+        const earlier = if (previous) |kept| kept.compacted else null;
+        var next = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = &part, .last_turn_open = true, .max_text_tokens = room }, model.model(), store.store());
+        errdefer next.deinit();
+        try testing.expect(tokens(&.{next.text}) <= room);
+        // The user's rule stays in view at every compaction.
+        try testing.expect(std.mem.find(u8, next.text, "R1 (turn in progress): \"Never push to main.\"") != null);
+        if (previous) |*kept| kept.deinit();
+        previous = next;
+    }
+    // Every status and next step that left the view is saved whole in the
+    // ledger record of the compaction that wrote it.
+    for (1..30) |step| {
+        const saved = store.find(.ledger, step) orelse return error.TestExpectedLedger;
+        try testing.expect(std.mem.find(u8, saved, try arena.print("O{d} (T{d}): check what step {d} left", .{ step, step, step })) != null);
+        try testing.expect(std.mem.find(u8, saved, try arena.print("S{d} (T{d}): step {d} is done", .{ step, step, step })) != null);
+    }
+}
+
+test "a rule and a next step filed again at every compaction inside a turn stay once" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var previous: ?Result = null;
+    defer if (previous) |*kept| kept.deinit();
+    for (1..31) |step| {
+        // A model that numbers new entries after the highest, as asked, files
+        // the same rule and next step again, and replaces its last status.
+        const replaces = if (step > 1) try arena.print("; replaces S{d}", .{step - 1}) else "";
+        const reply = try arena.print(
+            "Turn in progress\nIn between: Ran step {d}.\nT{d}: make ran; ok\n\n" ++
+                "Rules:\nR{d} (turn in progress): \"Never push to main.\"\n\n" ++
+                "Status:\nS{d} (T{d}): steps 1 to {d} are done{s}\n\n" ++
+                "Open:\nO{d} (turn in progress): run the full test suite before the release\n\n" ++
+                "Earlier:\nThe user asked for a long task; the steps before {d} ran and passed.",
+            .{ step, step, step, step, step, step, replaces, step, step },
+        );
+        var model = FakeModel{ .reply = reply };
+        defer model.deinit();
+        const id = try arena.print("c{d}", .{step});
+        const part = [_]Turn{.{ .user = "long task. Never push to main.", .items = try arena.dupe(Item, &.{
+            .{ .assistant = try arena.print("Running step {d}.", .{step}) },
+            .{ .tool_call = .{ .id = id, .name = "shell", .arguments = "{\"command\":\"make\"}" } },
+            .{ .tool_result = .{ .call_id = id, .name = "shell", .output = "ok" } },
+        }) }};
+        const earlier = if (previous) |kept| kept.compacted else null;
+        var next = try compact(testing.allocator, .{ .model = "m", .earlier = earlier, .turns = &part, .last_turn_open = true }, model.model(), store.store());
+        errdefer next.deinit();
+        if (previous) |*kept| kept.deinit();
+        previous = next;
+    }
+    // The rule once after 29 folds. The status and the open step leave the
+    // view at each fold and are written again, so their newest copies stay.
+    const ids = [_][]const u8{ "R1", "S30", "O30" };
+    const entries = previous.?.compacted.entries;
+    try testing.expectEqual(ids.len, entries.len);
+    for (ids, entries) |want, entry| try testing.expectEqualStrings(want, entry.id);
+}
+
+/// Rule `n` of the long-rules tests, about 90 tokens, as the user wrote it.
+fn longRule(arena: Allocator, n: usize) Allocator.Error![]const u8 {
+    return arena.print("Keep part {d} {s}always.", .{ n, text_utils.repeat("as it is now ", 30) });
+}
+
+/// A first compaction of one turn whose user message sets rules 1 to 6,
+/// which the model files as R1 to R6, with one open step.
+fn sixLongRules(arena: Allocator, store: compacted_records.Store) !Result {
+    var user: std.ArrayList(u8) = .empty;
+    var notes: std.ArrayList(u8) = .empty;
+    try notes.appendSlice(arena, "Turn 1\nIn between: Listed the files.\nT1: listed the files\n\nRules:\n");
+    for (1..7) |n| {
+        const rule = try longRule(arena, n);
+        try user.print(arena, "{s}\n", .{rule});
+        try notes.print(arena, "R{d} (M1): \"{s}\"\n", .{ n, rule });
+    }
+    try notes.appendSlice(arena, "\nOpen:\nO1 (M1): ship the release notes after the fix\n");
+    const turns = try arena.dupe(Turn, &.{.{ .user = user.items, .items = &.{
+        .{ .tool_call = .{ .id = "c1", .name = "shell", .arguments = "{\"command\":\"ls\"}" } },
+        .{ .tool_result = .{ .call_id = "c1", .name = "shell", .output = "notes.txt" } },
+        .{ .assistant = "Noted." },
+    } }});
+    var model = FakeModel{ .reply = notes.items };
+    defer model.deinit();
+    return compact(testing.allocator, .{ .model = "m", .turns = turns }, model.model(), store);
+}
+
+test "rules alone over their room: the oldest leave the view, saved in its ledger, and those filed again and new ones stay" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var first = try sixLongRules(arena, store.store());
+    defer first.deinit();
+    try testing.expectEqual(@as(usize, 7), first.compacted.entries.len);
+
+    // The model files rule 2 again under its own ID, adds rule 7, and
+    // writes the open step again.
+    const rule_7 = try longRule(arena, 7);
+    const turns = [_]Turn{.{ .user = rule_7, .items = &.{.{ .assistant = "Noted too." }} }};
+    const reply = try arena.print("Turn 2\nIn between: none\n\nRules:\nR2 (M1): \"{s}\"\nR7 (M2): \"{s}\"\n\nOpen:\nO2 (M1): ship the release notes after the fix\n\nEarlier:\nThe user set six rules.", .{ try longRule(arena, 2), rule_7 });
+    var model = FakeModel{ .reply = reply };
+    defer model.deinit();
+    const room = 300;
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &turns, .max_text_tokens = room }, model.model(), store.store());
+    defer second.deinit();
+
+    const entries = second.compacted.entries;
+    try testing.expect(ruleTokens(entries, &.{}) <= room);
+    const has = struct {
+        fn id(list: []const checkpoint.Entry, wanted: []const u8) bool {
+            for (list) |entry| if (std.mem.eql(u8, entry.id, wanted)) return true;
+            return false;
+        }
+    };
+    // Filed again, so current; new, so saved nowhere else yet.
+    try testing.expect(has.id(entries, "R2"));
+    try testing.expect(has.id(entries, "R7"));
+    try testing.expect(has.id(entries, "O2"));
+    // The oldest rule left the view, and every rule that left is in L1.
+    try testing.expect(!has.id(entries, "R1"));
+    const ledger_text = store.find(.ledger, 1).?;
+    for (1..7) |n| {
+        const id = try arena.print("R{d}", .{n});
+        if (has.id(entries, id)) continue;
+        try testing.expect(std.mem.find(u8, ledger_text, try arena.print("{s} (M1): \"{s}\"", .{ id, try longRule(arena, n) })) != null);
+    }
+    // The highest numbers stay, so a later rule never takes a left one's ID.
+    try testing.expectEqual(@as(usize, 7), second.compacted.highest[0]);
+}
+
+test "a rule and an open step filed again under new IDs stay in view across a fold" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var first = try sixLongRules(arena, store.store());
+    defer first.deinit();
+
+    // As the request asks, the model numbers what it files again after the
+    // highest IDs: rule 2 as R8 and the open step as O2.
+    const rule_7 = try longRule(arena, 7);
+    const rule_2 = try longRule(arena, 2);
+    const turns = [_]Turn{.{ .user = rule_7, .items = &.{.{ .assistant = "Noted too." }} }};
+    const reply = try arena.print("Turn 2\nIn between: none\n\nRules:\nR7 (M2): \"{s}\"\nR8 (M1): \"{s}\"\n\nOpen:\nO2 (M1): ship the release notes after the fix\n\nEarlier:\nThe user set six rules.", .{ rule_7, rule_2 });
+    var model = FakeModel{ .reply = reply };
+    defer model.deinit();
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &turns, .max_text_tokens = 300 }, model.model(), store.store());
+    defer second.deinit();
+    // Whether the copy or the rule it repeats stays, rule 2 and the open
+    // step are still in view; rule 1, which nothing filed again, is not.
+    try testing.expect(std.mem.find(u8, second.text, rule_2) != null);
+    try testing.expect(std.mem.find(u8, second.text, rule_7) != null);
+    try testing.expect(std.mem.find(u8, second.text, "ship the release notes after the fix") != null);
+    try testing.expect(std.mem.find(u8, second.text, try longRule(arena, 1)) == null);
 }
 
 test "a turn whose earlier part cannot be read saves a record that says it is partial" {
@@ -3526,6 +3918,9 @@ fn keptAfterParts(turn: Turn, turn_count: usize) !usize {
     const request: Request = .{ .model = "m", .turns = turns };
     const users = try userMessages(testing.allocator, request);
     defer testing.allocator.free(users);
+    var carried_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer carried_state.deinit();
+    var carried: Carried = .{ .alloc = carried_state.allocator() };
     var earlier: ?Compacted = null;
     for (0..turn_count) |index| {
         var part = request;
@@ -3533,7 +3928,7 @@ fn keptAfterParts(turn: Turn, turn_count: usize) !usize {
         part.turns = turns[index .. index + 1];
         part.last_part = index + 1 == turn_count;
         _ = lists[index % 2].reset(.retain_capacity);
-        earlier = try compactPart(testing.allocator, kept_state.allocator(), lists[index % 2].allocator(), part, users, model.model(), store.store(), null);
+        earlier = try compactPart(testing.allocator, kept_state.allocator(), lists[index % 2].allocator(), part, users, model.model(), store.store(), null, &carried);
     }
     try testing.expectEqual(turn_count, earlier.?.turns.len);
     return counted.live;

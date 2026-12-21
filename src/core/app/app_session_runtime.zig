@@ -1465,6 +1465,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            agent.session_persistence.history_ran_here = true;
         }
 
         /// The preferences `agent`'s JS-host session has saved, or null when
@@ -3039,7 +3040,7 @@ pub fn Runtime(comptime App: type) type {
                 self.* = .{
                     .alloc = app.alloc,
                     .projection = projection,
-                    .labels = .{ .workspace_root = app.workspace_root },
+                    .labels = .{ .workspace_root = app.workspace_root, .file_links = &task.file_links },
                     .display = display,
                     .first_diff_id = agent.next_diff_id,
                 };
@@ -3133,6 +3134,7 @@ pub fn Runtime(comptime App: type) type {
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
+            agent.session_persistence.history_ran_here = task.ran_only_here and !task.request.fork;
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
             setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
@@ -3160,7 +3162,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     try session_display_metadata.deriveFromHistory(app.alloc, resumed.state.history);
                 defer display.deinit(app.alloc);
-                var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+                var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root, .file_links = &task.file_links };
                 defer labels.deinit(app.alloc);
                 var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
                 _ = try replayWithResumeNotice(app, agent, &sink, &display, pickedNotice(task), resumed.state.history, &labels);
@@ -3429,7 +3431,8 @@ pub fn Runtime(comptime App: type) type {
             // A saved call's path relative to its workspace names a file here
             // only when the session never ran elsewhere. A fork's turns can
             // come from another session's workspace.
-            setSavedCallsRoot(app, if (notice != .fork and try v2.ranOnlyIn(app.workspace_root)) app.workspace_root else null);
+            agent.session_persistence.history_ran_here = notice != .fork and try v2.ranOnlyIn(app.workspace_root);
+            setSavedCallsRoot(app, if (agent.session_persistence.history_ran_here) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
             try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
             enableSessionStores(app, agent);
@@ -4444,7 +4447,10 @@ pub fn Runtime(comptime App: type) type {
             const previous_provider = provider_runtime.providerOf(app, agent);
             try restoreResumedAgentState(app, agent, state, resume_model);
 
+            var targets: assistant_presentation.FileTargets = .{};
+            defer targets.deinit(app.alloc);
             var historical_labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+            if (agent.session_persistence.history_ran_here) historical_labels.file_links = &targets;
             defer historical_labels.deinit(app.alloc);
 
             if (comptime @hasDecl(App, "beginResumeProjection")) {
@@ -6950,6 +6956,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             workspace_root: []const u8,
+            file_links: ?*assistant_presentation.FileTargets = null,
             map: collections.StringArrayMap(Label) = .empty,
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
@@ -7145,7 +7152,7 @@ pub fn Runtime(comptime App: type) type {
             // ends no turn.
             const end = if (back == 1) cache.held_start else cache.starts.items[back - 2];
             const reader = try v2.cycleReader(std.heap.c_allocator);
-            try read.start(reader, .{ .back = back, .start = start, .end = end, .generation = generation });
+            try read.start(reader, .{ .link_root = if (agent.session_persistence.history_ran_here) app.workspace_root else "", .back = back, .start = start, .end = end, .generation = generation });
             debug_trace.logf("full_transcript_cache", "archive_read_started back={d} generation={d} find_us={d}", .{
                 back,
                 generation,
@@ -7233,6 +7240,7 @@ pub fn Runtime(comptime App: type) type {
             const cache = &agent.session_persistence.transcript_archive_boundaries;
             const replay: *ArchiveReplay = if (task.replay) |held| @ptrCast(@alignCast(held.state)) else blk: {
                 const created = try ArchiveReplay.create(app, back);
+                created.labels.file_links = &task.file_links;
                 task.replay = .{ .state = created, .deinit_fn = ArchiveReplay.destroy };
                 break :blk created;
             };
@@ -7381,6 +7389,7 @@ pub fn Runtime(comptime App: type) type {
                         has_prior_turns: bool = false,
 
                         pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+                            if (self.labels.file_links) |targets| session_persistence.prepareHistoryLinks(targets, self.app.alloc, self.labels.workspace_root, turn);
                             return replayHistoryToSinkIncremental(self.app, self.agent, self.sink, &.{turn}, &self.has_prior_turns, self.labels);
                         }
 
@@ -7536,7 +7545,7 @@ pub fn Runtime(comptime App: type) type {
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
                         try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant.len > 0) {
-                            try writeAssistantHistoryMarkdownToSink(app, sink, entry.assistant);
+                            try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, entry.assistant);
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
                         if (entry.execution.turn_summary) |summary| {
@@ -7554,7 +7563,7 @@ pub fn Runtime(comptime App: type) type {
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
                         try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant) |assistant| {
-                            if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
+                            if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
                         var wrote_cancelled_call = false;
@@ -7815,6 +7824,7 @@ pub fn Runtime(comptime App: type) type {
                 try writePersistedSteeringAtBoundary(
                     app,
                     sink,
+                    labels,
                     execution.steering,
                     &steering_index,
                     step_index,
@@ -7822,7 +7832,7 @@ pub fn Runtime(comptime App: type) type {
                 const calls = full_transcript_metadata.stepModelCalls(execution.model_calls, step_index);
                 try writeModelCallNotices(sink, calls, .before);
                 if (step.assistant) |assistant| {
-                    if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
+                    if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
                 }
                 try writeModelCallNotices(sink, calls, .after);
 
@@ -7852,7 +7862,7 @@ pub fn Runtime(comptime App: type) type {
             while (steering_index < execution.steering.len) : (steering_index += 1) {
                 const steering = execution.steering[steering_index];
                 if (steering.assistant_prefix) |prefix| {
-                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, prefix);
+                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (steering.text.len == 0 or isRecoveryPrompt(steering.text)) continue;
                 try writeSavedSteering(sink, steering.text);
@@ -7927,6 +7937,7 @@ pub fn Runtime(comptime App: type) type {
         fn writePersistedSteeringAtBoundary(
             app: *App,
             sink: anytype,
+            labels: *HistoricalSessionLabels,
             steering: []const types.PersistedSteering,
             index: *usize,
             tool_step_count: usize,
@@ -7936,7 +7947,7 @@ pub fn Runtime(comptime App: type) type {
             {
                 const item = steering[index.*];
                 if (item.assistant_prefix) |prefix| {
-                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, prefix);
+                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (item.text.len > 0 and !isRecoveryPrompt(item.text)) {
                     try writeSavedSteering(sink, item.text);
@@ -8638,15 +8649,16 @@ pub fn Runtime(comptime App: type) type {
 
         fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
             var sink = LiveHistorySink(App){ .app = app };
-            return writeAssistantHistoryMarkdownToSink(app, &sink, text);
+            return writeAssistantHistoryMarkdownToSink(app, &sink, null, text);
         }
 
         fn writeAssistantHistoryMarkdownToSink(
             app: *App,
             sink: anytype,
+            targets: ?*const assistant_presentation.FileTargets,
             text: []const u8,
         ) !void {
-            var processor = assistant_presentation.MarkdownProcessor{};
+            var processor = assistant_presentation.MarkdownProcessor{ .file_links = targets };
             defer processor.deinit(app.alloc);
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(app.alloc);
@@ -8752,6 +8764,7 @@ pub fn Runtime(comptime App: type) type {
             disableSubagentHost(app, agent);
             v2.close();
             agent.session_persistence.v2 = null;
+            agent.session_persistence.history_ran_here = false;
             return handoff;
         }
 

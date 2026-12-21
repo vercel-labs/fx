@@ -340,13 +340,14 @@ pub fn run(
         routed_config.tool_context.account_id = credential.accountId();
     }
     // The child's turn starts from its parent's settings, with the effort its
-    // admission chose; it has no fast mode of its own here, so it keeps its
-    // parent's. A parent without ultrafast caps a resumed child's saved
-    // choice of it. The copy owns its lists, in the run's arena.
+    // admission chose. Both speed modes follow the child's admission and stay
+    // capped by the parent's current turn settings, so a different child model
+    // does not inherit speed and a parent without speed caps a resumed child.
+    // The copy owns its lists, in the run's arena.
     const parent_settings = config.tool_context.agent_settings;
     const child_settings = try worker_runtime.AgentTurnSettings.forChild(arena, parent_settings, .{
         .effort = admission.effort,
-        .fast_mode = parent_settings.fast_mode,
+        .fast_mode = parent_settings.fast_mode and admission.fast_mode,
         .ultrafast_allowed = admission.ultrafast_mode,
     });
     routed_config.tool_context.model = admission.model;

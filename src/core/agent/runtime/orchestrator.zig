@@ -1264,6 +1264,7 @@ fn joinSteeringAfter(
 /// restores the text nor delivers it as the reply, and does not send that
 /// run's request again or resume it.
 const EarlierRun = struct {
+    workspace_root: []const u8 = "",
     checkpoint: ?session_codec.RecoveryCheckpoint,
     /// The record the turn's first request resumes from.
     resumed: ?types.RecoveryResume,
@@ -1324,7 +1325,7 @@ const EarlierRun = struct {
     fn show(self: *EarlierRun, deps: *const AgentRuntimeDeps, semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink, turn_id: u64, step_id: u64) !void {
         if (self.shown) return;
         self.shown = true;
-        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text());
+        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text(), self.workspace_root);
     }
 
     /// Steering that set the cancel flag joins the turn after the text.
@@ -1770,10 +1771,12 @@ fn showEarlierText(
     turn_id: u64,
     step_id: u64,
     text: []const u8,
+    workspace_root: []const u8,
 ) !void {
     if (text.len == 0) return;
     var shown: runtime_assistant_stream.StreamChunkContext = .{
         .hooks = deps,
+        .workspace_root = workspace_root,
         .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
         .semantic_presentation = semantic_presentation,
         .turn_id = turn_id,
@@ -5405,12 +5408,22 @@ test "saved root-reuse note marks missing root stale without re-reading child fi
         try std.testing.expectEqual(@as(usize, 1), reused.items.len);
     }
 
-    // After a summary, a surviving reference alone cannot stand in for the rules.
+    // After a summary, a reference the request kept stands in for the rules
+    // only while the instructions hold the root: the compaction site passes
+    // the root its rules hold, as the turn's start does.
     {
         var state: context_contract.DeliveryState = .{};
         var replaced: std.ArrayList([]const u8) = .empty;
         var remindable: std.ArrayList([]const u8) = .empty;
         var suffix = [_]ChatMessage{.{ .role = .system, .context_note = true, .content = notes[0].text, .context_note_sources = &sources }};
+        const with_root: NoteSourceGuard = .{
+            .workspace_root = workspace,
+            .active_root = .{ .path = root_path, .content_sha256 = root_digest, .stamp = fs_files.sourceStamp(arena, root_path) },
+        };
+        try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, with_root, .{}, &.{}, &suffix);
+        try std.testing.expect(containsString(state.delivered_sources.items, wt_path));
+        try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+
         const guard: NoteSourceGuard = .{ .workspace_root = workspace };
         try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, guard, .{}, &.{}, &suffix);
         try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
@@ -5423,7 +5436,7 @@ test "saved root-reuse note marks missing root stale without re-reading child fi
     }
 }
 
-test "activeRootForSelection falls back to null on compaction, checkpoint, or conflicting root notes" {
+test "activeRootForSelection keeps the root through a compaction and falls back to null on a checkpoint, conflicting root notes, or no root" {
     const alloc = std.testing.allocator;
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
@@ -5442,15 +5455,19 @@ test "activeRootForSelection falls back to null on compaction, checkpoint, or co
     deps.context_enabled = true;
     deps.append_static_context = noopStatic;
 
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{}) != null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, true, false, &.{}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, true, &.{}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{"/w/AGENTS.md"}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 0 }}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 99 }}) == null);
-    const compacted = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1 } }};
-    try std.testing.expect(historyHasCompaction(&compacted));
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, historyHasCompaction(&compacted), &.{}, &.{}) == null);
+    // The rules as fx gathers them into the instructions again after its own
+    // summary, or at the turn after a provider block: a compaction is no
+    // reason to drop the root (the same-as tests in
+    // `tests/e2e/compaction-policy.test.ts` and
+    // `tests/e2e/provider-compaction.test.ts`).
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{}) != null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, true, &.{}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{"/w/AGENTS.md"}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 0 }}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 99 }}) == null);
+    // Without the root in the instructions there is nothing to name.
+    agent.sent_rules.clear(alloc);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{}) == null);
 }
 
 test "a recovered turn's own notes end the reminders an earlier turn's notes left" {
@@ -5684,23 +5701,23 @@ fn putNoteStamp(arena: Allocator, note_stamps: *std.ArrayList(types.ContextNoteS
     try note_stamps.append(arena, .{ .path = try arena.dupe(u8, source.path), .stamp = source.stamp });
 }
 
-fn historyHasCompaction(history: []const types.HistoryTurn) bool {
-    for (history) |turn| {
-        if (turn == .compacted_summary) return true;
-    }
-    return false;
-}
-
+/// The root `AGENTS.md` the request's instructions carry, which a nested
+/// folder's byte-identical `AGENTS.md` may name instead of repeating it.
+/// `sent_rules` holds a root only for rules it put in the instructions: a
+/// compaction's commit drops them (`Agent.dropHistory`), and fx holds a root
+/// again once it gathers the rules into the instructions it sends, right
+/// after its own summary or at the next turn. So a compaction is no reason to
+/// refuse it. A turn recovered from a checkpoint gets none: its saved rules
+/// carry no root, and no test covers a reference across that recovery.
 fn activeRootForSelection(
     deps: *const AgentRuntimeDeps,
     agent: *const runtime_agent.Agent,
     has_resumed_checkpoint: bool,
-    has_compaction: bool,
     replaced_sources: []const []const u8,
     note_stamps: []const types.ContextNoteSource,
 ) ?context_contract.ActiveRootRule {
     if (!deps.context_enabled or deps.append_static_context == null) return null;
-    if (has_resumed_checkpoint or has_compaction) return null;
+    if (has_resumed_checkpoint) return null;
     if (agent.sent_rules.instructions == null) return null;
     const root = agent.sent_rules.activeRoot() orelse return null;
     if (containsString(replaced_sources, root.path)) return null;
@@ -8078,6 +8095,10 @@ pub fn keptReasoningToRefold(arena: Allocator, provider: agent_stream_provider.P
     return model;
 }
 
+/// The turn's failure text when automatic compactions in it made no progress
+/// too often (`compactor.Headway`). ACP sends it as an agent message.
+const no_progress_stop_notice = "Compaction could not make room: compactions in this turn left the context nearly as large as before, so fx stopped the turn. Start a new session or choose a model with a larger context window.";
+
 /// Says why a turn ends before its first request: a PreCompact hook stopped
 /// the summary that the session's kept turns need before `model` can
 /// continue. Without it the request sends kept reasoning the model refuses
@@ -9699,6 +9720,28 @@ fn pushUnsafeNoRetryStatus(
     });
 }
 
+const unnamed_os_error_text = "OS error, see /trace";
+
+/// Sentence-case retry label for a network failure from `types.knownErrorText`.
+/// Returns null for bare `ReadFailed` / `WriteFailed`, `.unreadable_reply`, and
+/// errors without a known phrase so `recovery.zig` keeps its default label.
+/// Output comes strictly from comptime ASCII phrases (terminal-safe, R4.6).
+/// Borrows `buf`.
+fn networkRetryCauseText(
+    buf: *[runtime_request_recovery.max_cause_text_bytes]u8,
+    evidence: agent_stream_provider.NetworkFailureEvidence,
+    err: anyerror,
+) ?[]const u8 {
+    if (evidence.cause == .unreadable_reply) return null;
+    if (evidence.cause == .unnamed_os_error) return unnamed_os_error_text;
+    if (err == error.ReadFailed or err == error.WriteFailed) return null;
+    const words = types.knownErrorText(@errorName(err)) orelse return null;
+    if (words.len == 0 or words.len > buf.len) return null;
+    @memcpy(buf[0..words.len], words);
+    buf[0] = std.ascii.toUpper(words[0]);
+    return buf[0..words.len];
+}
+
 /// fx's words for why it could not send a request, cut to what the status
 /// line takes, with a mark where it was cut, so a long reason still shows.
 /// Borrows `buf`.
@@ -9709,6 +9752,23 @@ fn notSentCause(buf: *[runtime_request_recovery.max_cause_text_bytes]u8, words: 
     @memcpy(buf[0..prefix.len], prefix);
     @memcpy(buf[prefix.len..][0..marker.len], marker);
     return buf[0 .. prefix.len + marker.len];
+}
+
+test "networkRetryCauseText capitalizes known phrases and leaves generic or unreadable causes to recovery" {
+    var buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+    const dropped: agent_stream_provider.NetworkFailureEvidence = .{ .cause = .transport_interrupted, .delivery = .possibly_sent };
+    const offline: agent_stream_provider.NetworkFailureEvidence = .{ .cause = .connectivity_lost, .delivery = .definitely_unsent };
+    try std.testing.expectEqualStrings("Connection reset", networkRetryCauseText(&buf, dropped, error.ConnectionResetByPeer).?);
+    try std.testing.expectEqualStrings("Connection closed", networkRetryCauseText(&buf, dropped, error.SocketUnconnected).?);
+    try std.testing.expectEqualStrings("Network changed", networkRetryCauseText(&buf, dropped, error.LocalAddressGone).?);
+    try std.testing.expectEqualStrings("Response ended early", networkRetryCauseText(&buf, dropped, error.HttpChunkTruncated).?);
+    try std.testing.expectEqualStrings("Cannot resolve host", networkRetryCauseText(&buf, offline, error.UnknownHostName).?);
+    try std.testing.expectEqualStrings("DNS lookup failed", networkRetryCauseText(&buf, offline, error.NameServerFailure).?);
+    try std.testing.expectEqualStrings("DNS returned no address", networkRetryCauseText(&buf, offline, error.NoAddressReturned).?);
+    try std.testing.expectEqualStrings(unnamed_os_error_text, networkRetryCauseText(&buf, .{ .cause = .unnamed_os_error, .delivery = .possibly_sent }, error.Unexpected).?);
+    try std.testing.expect(networkRetryCauseText(&buf, dropped, error.ReadFailed) == null);
+    try std.testing.expect(networkRetryCauseText(&buf, dropped, error.WriteFailed) == null);
+    try std.testing.expect(networkRetryCauseText(&buf, .{ .cause = .unreadable_reply, .delivery = .possibly_sent }, error.HttpChunkInvalid) == null);
 }
 
 test "a reason too long for the status line is cut at a whole character, with a mark" {
@@ -10899,6 +10959,50 @@ test "an unconfigured skill description is cut to the catalog's 200 characters i
     try std.testing.expectEqual(@as(usize, 50), configured_entries.items[0].description.len);
 }
 
+/// Clears stale saved `ultrafast_mode` on a resumed subagent whose model's
+/// resolved catalog entry confirms it has no Ultrafast tier (R3.5). Leaves
+/// unknown/unconfirmed catalog states alone so Ultrafast still fails closed
+/// when the catalog is unavailable.
+fn clearUnsupportedSubagentUltrafast(
+    job: *QueuedPrompt,
+    origin: runtime_config.TurnOrigin,
+    capabilities: model_capabilities.Capabilities,
+) void {
+    if (!shouldClearSubagentUltrafast(job.agent_settings.ultrafast_mode, origin, job.provider, job.model, capabilities)) return;
+    debug_trace.logf(
+        "agent",
+        "subagent ultrafast cleared provider={s} model={s} reason=model_unsupported",
+        .{ @tagName(job.provider), job.model },
+    );
+    job.agent_settings.ultrafast_mode = false;
+}
+
+fn shouldClearSubagentUltrafast(
+    ultrafast_mode: bool,
+    origin: runtime_config.TurnOrigin,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    capabilities: model_capabilities.Capabilities,
+) bool {
+    return origin == .subagent and
+        ultrafast_mode and
+        model_capabilities.ultrafastAvailability(capabilities, provider, model) == .missing;
+}
+
+test "shouldClearSubagentUltrafast drops confirmed unsupported subagent models while keeping unknown and root strict" {
+    const listed_no_ultra = model_capabilities.Capabilities{ .catalog_listed = true, .supports_ultrafast_mode = false };
+    const listed_ultra = model_capabilities.Capabilities{ .catalog_listed = true, .supports_ultrafast_mode = true };
+    const unconfirmed = model_capabilities.Capabilities{ .catalog_listed = false, .supports_ultrafast_mode = false };
+
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .gateway, "deepseek/deepseek-v4.1-flash", unconfirmed));
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+    try std.testing.expect(shouldClearSubagentUltrafast(true, .subagent, .codex, "openai/gpt-6.2-sol", listed_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-6.2-sol", listed_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .subagent, .gateway, "openai/gpt-6.2-sol", unconfirmed));
+    try std.testing.expect(!shouldClearSubagentUltrafast(true, .root, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+    try std.testing.expect(!shouldClearSubagentUltrafast(false, .subagent, .gateway, "openai/gpt-5-mini", listed_no_ultra));
+}
+
 /// Turn-level resources owned by `processQueuedPromptInner`. Grouping the real
 /// cleanup steps in one out-of-line helper avoids repeating defer and errdefer
 /// chains at every early exit, and the function-scoped `arena_state` reclaims
@@ -11042,6 +11146,7 @@ fn processQueuedPromptInner(
     var completed_tool_names: std.ArrayList([]u8) = .empty;
     var interrupted_persisted = false;
     var earlier_run = EarlierRun.init(job);
+    earlier_run.workspace_root = config.workspace_root;
     // The crash-loop guard is a resumed turn's first decision: at it the turn
     // takes no step, whatever waits, such as steering or a saved reply
     // (`tests/tla/recovery/Resume.tla` CrashLoopStops).
@@ -11144,6 +11249,7 @@ fn processQueuedPromptInner(
             break :resolve_capabilities;
         }
     }
+    clearUnsupportedSubagentUltrafast(&job, config.origin, request_capabilities);
     // A resumed turn's image snapshot reads above are host waits that a
     // one-thread host does not pulse.
     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
@@ -12378,6 +12484,41 @@ test "compaction activity automatic error provenance excludes secondary finaliza
     }
 }
 
+test "an automatic compaction that cannot reach the provider stops without asking another model" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var host = support.FakeAgentRuntimeDeps.init(alloc);
+    defer host.deinit();
+    const model = "provider/compaction-offline";
+    host.available_capability_overrides = &.{.{ .model = model, .capabilities = .{ .context_window = 45_000 } }};
+    // Every request fails before anything reaches the provider, as offline.
+    const offline: support.FakeCompletion = .{ .pre_send_error = error.UnknownHostName };
+    var gateway = support.FakeGateway.init(alloc, &.{ offline, offline, offline, offline });
+    defer gateway.deinit();
+    var fixture: support.PromptFixture = .{};
+    var job = fixture.job();
+    job.turn_id = 32;
+    job.model = @constCast(model);
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = @constCast(text_utils.repeat("history ", 19_000)) }};
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("earlier request") },
+        .assistant = @constCast("earlier answer"),
+        .execution = .{ .tool_steps = &steps },
+    } }};
+    job.history = &history;
+    var deps = host.deps();
+    deps.agent_stream_provider = gateway.provider();
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreHistory(alloc, job.history);
+    const result = processAgentPrompt(&agent, &deps, null, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root), fixture.config(), job);
+    for (gateway.request_models.items) |sent| {
+        if (!std.mem.eql(u8, sent, model)) std.debug.print("a summary request went to model={s}\n", .{sent});
+        try std.testing.expectEqualStrings(model, sent);
+    }
+    try std.testing.expectError(error.SummaryUnreachable, result);
+}
+
 test "automatic compaction interruption persists transport cancellation and preserves publication authority" {
     const support = @import("tests/support.zig");
     const Host = struct {
@@ -13073,6 +13214,10 @@ fn processQueuedPromptLoop(
     // the route binds compacts them all before its first request
     // (`tests/tla/compaction/ProviderCompaction.tla` Refold).
     var refold_kept = try keptReasoningToRefold(arena, deps.agent_stream_provider, compaction_history);
+    // What this turn's automatic compactions achieved, which holds or stops
+    // the next one after compactions that made no progress
+    // (`tests/tla/compaction/CompactionHold.tla`).
+    var compaction_headway: compactor.Headway = .{};
     var compacted_suffix_len: usize = 0;
     // Where the named skills' note sits in `within_turn_suffix` (D95).
     var explicit_note_index = skills.explicit_note_index;
@@ -13110,7 +13255,6 @@ fn processQueuedPromptLoop(
     // The newest saved note's stamp for each file a note delivered.
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
     var reused_note_sources: std.ArrayList([]const u8) = .empty;
-    const history_has_compaction = historyHasCompaction(job.history);
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
@@ -13155,7 +13299,7 @@ fn processQueuedPromptLoop(
         if (deps.image_folder_rules) job.images else &.{},
         job.attached_files,
         &context_delivery_state,
-        activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
+        activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items),
         replaced_note_sources.items,
         &remind_sources,
         &pending_context_notes,
@@ -13466,6 +13610,7 @@ fn processQueuedPromptLoop(
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
 
         var stream_ctx = runtime_assistant_stream.StreamChunkContext{
+            .workspace_root = config.workspace_root,
             .hooks = deps,
             .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
             .semantic_presentation = semantic_presentation,
@@ -13732,6 +13877,9 @@ fn processQueuedPromptLoop(
                         read_cancelled = true;
                     }
                 }
+                clearUnsupportedSubagentUltrafast(&job, config.origin, request_capabilities);
+                route_fast_mode = model_capabilities.requestsFastMode(job.agent_settings.fast_mode, job.agent_settings.ultrafast_mode);
+                selected_fast_mode = route_fast_mode;
                 // While no step of the turn has a reply, the turn decides its
                 // effort again for the picked model, as after a compaction
                 // (D106). A model that takes effort changes as messages gets
@@ -14201,10 +14349,36 @@ fn processQueuedPromptLoop(
                 var size = compactionSize(agent, request_capabilities, job.agent_settings.auto_compact_percent, job.provider, gateway_model);
                 size.request_tokens = request_cost.estimated_input_tokens;
                 size.overflow = overflow_pending;
-                if (just_rebuilt_request) compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
+                if (just_rebuilt_request) {
+                    compactor.traceLog(false, "request after compaction estimated_tokens={d} fixed_tokens={any} usable_tokens={any} after_tokens={d}", .{ request_cost.estimated_input_tokens, size.fixed_tokens, size.usable_tokens, size.afterTokens() });
+                    // The request before an automatic compaction was measured
+                    // the same way, before calibration.
+                    const measured_before = compaction_headway.before_tokens;
+                    compaction_headway = compaction_headway.measured(measured_request_cost.estimated_input_tokens, size);
+                    if (measured_before) |before| compactor.traceLog(false, "automatic compaction progress before_tokens={d} after_tokens={d} no_progress={d} hold_until_tokens={any}", .{ before, measured_request_cost.estimated_input_tokens, compaction_headway.no_progress, compaction_headway.hold_until_tokens });
+                }
                 const usable_tokens = size.usable_tokens;
                 const compact_at_tokens = size.compact_at_tokens;
-                const wants_compaction = has_new_compactable_context and (overflow_pending or size.due() or agent.requested_compaction != null or refold_kept != null);
+                const next_compaction = compaction_headway.next(size, measured_request_cost.estimated_input_tokens, overflow_pending or agent.requested_compaction != null or refold_kept != null);
+                if (has_new_compactable_context) switch (next_compaction) {
+                    .send => {},
+                    .hold => compactor.traceLog(false, "automatic compaction held: the last one made no progress estimated_tokens={d} hold_until_tokens={any} no_progress={d}", .{ measured_request_cost.estimated_input_tokens, compaction_headway.hold_until_tokens, compaction_headway.no_progress }),
+                    .compact => if (compaction_headway.hold_until_tokens) |until| {
+                        if (overflow_pending or agent.requested_compaction != null or refold_kept != null)
+                            compactor.traceLog(false, "compaction runs while automatic compaction is held overflow={} manual={} refold={} estimated_tokens={d} hold_until_tokens={d}", .{ overflow_pending, agent.requested_compaction != null, refold_kept != null, measured_request_cost.estimated_input_tokens, until })
+                        else
+                            compactor.traceLog(false, "automatic compaction hold released estimated_tokens={d} hold_until_tokens={d}", .{ measured_request_cost.estimated_input_tokens, until });
+                    },
+                    .stop => {
+                        compactor.traceLog(true, "turn stopped: automatic compactions made no progress no_progress={d} estimated_tokens={d} usable_tokens={any}", .{ compaction_headway.no_progress, measured_request_cost.estimated_input_tokens, usable_tokens });
+                        deps.pushTurnFailureWarning(no_progress_stop_notice) catch |err| {
+                            debug_trace.logf("context_compaction", "no-progress stop notice dropped: {s}", .{@errorName(err)});
+                        };
+                        return error.ContextCapacityExceeded;
+                    },
+                };
+                const wants_compaction = has_new_compactable_context and next_compaction == .compact;
+                if (!wants_compaction) compaction_headway = compaction_headway.sent(measured_request_cost.estimated_input_tokens);
                 compactor.traceEventIf(
                     wants_compaction,
                     step_ctx,
@@ -14237,6 +14411,8 @@ fn processQueuedPromptLoop(
                 } else {
                     const requested_compaction = agent.requested_compaction;
                     agent.requested_compaction = null;
+                    // Only this one counts toward the hold and the stop.
+                    const automatic_compaction = !overflow_pending and requested_compaction == null and refold_kept == null;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
                         .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
@@ -14441,10 +14617,16 @@ fn processQueuedPromptLoop(
                             }
                         }
                         if (deps.context_enabled) if (deps.context_registry) |registry| {
+                            // As at the turn's start: a kept same-as note counts
+                            // while the rules fx just gathered after its summary
+                            // hold the root. After a provider block the commit
+                            // dropped them (`Agent.dropHistory`), so none does.
                             try rebuildRuleDelivery(arena, &context_delivery_state, &replaced_note_sources, &remind_sources, registry.instruction_files, .{
                                 .workspace_root = config.workspace_root,
                                 .read_policy = instruction_read_check.policy(),
                                 .session_start = job.context_snapshot.rule_stamps,
+                                .active_root = agent.sent_rules.activeRoot(),
+                                .in_memory_rules = &agent.sent_rules,
                             }, job.context_snapshot, next_history, within_turn_suffix.items[compacted_suffix_len..]);
                         };
                         finalization.compacted_execution = .{
@@ -14465,6 +14647,7 @@ fn processQueuedPromptLoop(
                             "request_bytes_before={d} estimated_tokens_before={d} summary_bytes={d} tools={d}",
                             .{ request_cost.serialized_bytes, request_cost.estimated_input_tokens, outcome.model_text.len, outcome.tool_count },
                         );
+                        if (automatic_compaction) compaction_headway = compaction_headway.compacted(measured_request_cost.estimated_input_tokens);
                         agent.request_token_calibration = null;
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
@@ -14729,10 +14912,16 @@ fn processQueuedPromptLoop(
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
                 const named_failure = named_wait orelse if (gateway_attempt_evidence.unreachable_text) |text| types.ModelFailureDiagnostic.init(text) else null;
-                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
-                // The retry status names the wait, or the connection fx could not make, in the same words.
+                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) unnamed_os_error_text else @errorName(err));
+                // The retry status names the wait, unreachable endpoint, or known network error.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
-                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else gateway_attempt_evidence.unreachable_text;
+                const cause_text = (if (gateway_attempt_evidence.expired_wait) |expired|
+                    agent_stream_provider.expiredWaitCause(&cause_text_buf, expired)
+                else
+                    null) orelse gateway_attempt_evidence.unreachable_text orelse if (network_failure) |evidence|
+                    networkRetryCauseText(&cause_text_buf, evidence, err)
+                else
+                    null;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -15847,7 +16036,11 @@ fn processQueuedPromptLoop(
                     );
                     // Only a content filter's block gets a send back at once;
                     // every other failure here waits.
-                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.? }) != null;
+                    const stream_cause_text = if (cause == .provider_stream_timeout or cause == .response_interrupted)
+                        types.RouteRecoveryStatus.causeDisplayName(cause)
+                    else
+                        null;
+                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text }) != null;
                     if (content_filtered) traceRouteFailure(
                         arena,
                         step_ctx,
@@ -17202,7 +17395,7 @@ fn processQueuedPromptLoop(
         if (deps.context_enabled and preparation_batch.applicable_targets.items.len > 0) {
             const context_registry = deps.context_registry orelse
                 return error.ContextRegistryUnavailable;
-            const active_root = activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items);
+            const active_root = activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items);
             var selected = context_registry.selectDefaultApplicableContext(arena, .{
                 .workspace_root = config.workspace_root,
                 .access_scope = config.access_scope,
@@ -18486,7 +18679,7 @@ fn processQueuedPromptLoop(
                     deps,
                     config,
                     &context_delivery_state,
-                    activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
+                    activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items),
                     replaced_note_sources.items,
                     step_ctx,
                     tool_call,
