@@ -8295,7 +8295,10 @@ test "retained context automatic compaction archives oversized parallel results 
     const model = "provider/retained-context";
     const old_tokens = estimateTextTokens(old_text);
     const recent_tokens = estimateTextTokens(result_a) + estimateTextTokens(result_b);
-    const context_window = (old_tokens + recent_tokens / 2) * 5 / 4;
+    // The input room the window leaves; with no output limit it keeps an
+    // eighth of the window for the reply.
+    const usable = (old_tokens + recent_tokens / 2) * 5 / 4;
+    const context_window = usable * 8 / 7;
     const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
     hooks.available_capability_overrides = &capabilities;
     hooks.permission_decisions = &.{ .once, .once };
@@ -8311,10 +8314,10 @@ test "retained context automatic compaction archives oversized parallel results 
     try runFakePrompt(&gateway, &hooks, config, job);
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     const measurement_request = agent_stream_provider.RequestData{ .model = model, .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    try std.testing.expect((try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[0], measurement_request)).estimated_input_tokens < context_window * 4 / 5);
+    try std.testing.expect((try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[0], measurement_request)).estimated_input_tokens < usable * 4 / 5);
     const continued_tokens = (try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[2], measurement_request)).estimated_input_tokens;
     // An oversized newest exchange is compacted too; its results stay saved unchanged.
-    try std.testing.expect(continued_tokens < context_window / 4);
+    try std.testing.expect(continued_tokens < usable / 4);
     try expectBodyContains(&gateway, 1, "OLDER_HISTORY_SENTINEL");
     try expectBodyContains(&gateway, 1, "RECENT_EXACT_A");
     try expectBodyContains(&gateway, 1, "RECENT_EXACT_B");
@@ -8379,7 +8382,8 @@ test "a turn whose step a compaction summarized hands the session its whole turn
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         const model = "provider/retained-context";
-        const context_window = (estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4;
+        // With no output limit, an eighth of the window stays for the reply.
+        const context_window = (estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4 * 8 / 7;
         const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
         hooks.available_capability_overrides = &capabilities;
         hooks.permission_decisions = &.{ .once, .once };

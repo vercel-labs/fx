@@ -253,9 +253,20 @@ fn percentOf(tokens: usize, percent: usize) usize {
 fn usableInputTokens(capabilities: model_capabilities.Capabilities) ?usize {
     const context_window = capabilities.context_window orelse return null;
     const context_tokens: usize = @intCast(context_window);
-    // Reserve exactly what the request asks for; that limit is always below the window.
-    const output_tokens: usize = model_capabilities.requestOutputTokens(capabilities) orelse return context_tokens;
+    // Reserve exactly what the request asks for; that limit is always below
+    // the window. Some providers, such as GLM-5, refuse a request whose input
+    // and output limit exceed the window, so all of it stays reserved.
+    const output_tokens: usize = model_capabilities.requestOutputTokens(capabilities) orelse
+        replyRoomWithoutOutputLimit(context_window);
     return context_tokens - output_tokens;
+}
+
+/// The room a model whose catalog gives no output limit keeps for a reply:
+/// what a limit as large as the window is bounded to. Such a request sends
+/// no limit, so without this room a summary request could fill the window
+/// and leave the reply nothing.
+fn replyRoomWithoutOutputLimit(context_window: u32) usize {
+    return model_capabilities.requestOutputTokens(.{ .context_window = context_window, .max_output_tokens = context_window }) orelse 0;
 }
 
 const textTokens = token_estimate.textTokens;
@@ -524,6 +535,42 @@ test "compactor input budget follows normal model capacity" {
     try testing.expectEqual(@as(?usize, 500_000 - 62_500), usableInputTokens(.{ .context_window = 500_000, .max_output_tokens = 500_000 }));
     try testing.expectEqual(@as(?usize, 1_000_000 - 65_536), usableInputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
     try testing.expectEqual(@as(?usize, null), usableInputTokens(.{}));
+}
+
+test "a model without an output limit keeps room for the summary reply" {
+    // A catalog entry with a context window and no output limit, such as
+    // 131,072 tokens and `max_tokens: 0`. The summary request sends no output
+    // limit, so the provider stops where input and reply fill the window.
+    var size = Size.of(.{ .context_window = 131_072 }, 80);
+    size.request_tokens = 110_000;
+    try testing.expectEqual(@as(?usize, 131_072 - 16_384), size.usable_tokens);
+    const room = size.roomAfterConversation() orelse 0;
+    try testing.expect(131_072 - 110_000 - room >= 16_384);
+    try testing.expect(size.summaryRequestTokens() <= 131_072 - 16_384);
+}
+
+test "a model without an output limit reserves the full-window bound, growing with the window" {
+    try testing.expectEqual(@as(?usize, 32_000 - 4_000), usableInputTokens(.{ .context_window = 32_000 }));
+    try testing.expectEqual(@as(?usize, 131_072 - 16_384), usableInputTokens(.{ .context_window = 131_072 }));
+    try testing.expectEqual(@as(?usize, 1_000_000 - 65_536), usableInputTokens(.{ .context_window = 1_000_000 }));
+    var previous: usize = 0;
+    var window: u32 = 8_000;
+    while (window <= 2_000_000) : (window += 8_000) {
+        const usable = usableInputTokens(.{ .context_window = window }).?;
+        try testing.expect(usable >= previous);
+        try testing.expect(usable < window);
+        previous = usable;
+    }
+}
+
+test "a model with an output limit keeps its reservation" {
+    // Providers such as GLM-5 refuse a request whose input and output limit
+    // exceed the window, so the full catalog limit stays reserved.
+    try testing.expectEqual(@as(?usize, 202_800 - 131_100), usableInputTokens(.{ .context_window = 202_800, .max_output_tokens = 131_100 }));
+    try testing.expectEqual(@as(?usize, 200_000 - 128_000), usableInputTokens(.{ .context_window = 200_000, .max_output_tokens = 128_000 }));
+    try testing.expectEqual(@as(?usize, 128_000 - 16_000), usableInputTokens(.{ .context_window = 128_000, .max_output_tokens = 128_000 }));
+    try testing.expectEqual(@as(?usize, 1_000_000 - 128_000), usableInputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 128_000 }));
+    try testing.expectEqual(@as(?usize, 1_000_000 - 65_536), usableInputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
 }
 
 test "retained context budgets provider replay on completed exchanges" {
