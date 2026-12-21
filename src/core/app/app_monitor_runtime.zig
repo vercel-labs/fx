@@ -1354,42 +1354,32 @@ pub fn Runtime(comptime App: type) type {
                         if (decision == .deny) return "permission rule now denies this monitor";
                     }
                     if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                        if (agent.session.snapshotPermissionState(app.alloc) catch null) |state_val| {
-                            var state = state_val;
-                            defer state.deinit(app.alloc);
-                            if (state.rules.items.len > 0) {
-                                var key_arena_state = std.heap.ArenaAllocator.init(app.alloc);
-                                defer key_arena_state.deinit();
-                                const key_arena = key_arena_state.allocator();
-                                const scheduled_ctx: command_admission.CommandContext = .{
-                                    .command = fp.command,
-                                    .resolved_cwd = fp.resolved_cwd,
-                                    .target_os = fp.target_os,
-                                    .environment = fp.environment,
-                                    .execution_mode = fp.execution_mode,
-                                    .placement = fp.placement,
-                                    .placement_profile = fp.placement_profile,
-                                    .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
-                                    .monitor_kind = fp.monitor_kind,
-                                    .monitor_every = fp.monitor_every,
-                                };
-                                // Check both the schedule-bound key and the base command key so
-                                // either `/permissions remember deny monitor ...` or
-                                // `/permissions remember deny shell ...` stops the schedule.
-                                if (tool_admission.commandStateKeyForContext(key_arena, scheduled_ctx) catch null) |resolved| {
-                                    if (session_permission_state.decide(state, resolved) == .deny) {
-                                        return "permission rule now denies this monitor";
-                                    }
-                                }
-                                var base_ctx = scheduled_ctx;
-                                base_ctx.monitor_kind = .none;
-                                base_ctx.monitor_every = null;
-                                if (tool_admission.commandStateKeyForContext(key_arena, base_ctx) catch null) |resolved| {
-                                    if (session_permission_state.decide(state, resolved) == .deny) {
-                                        return "permission rule now denies this monitor";
-                                    }
-                                }
-                            }
+                        // Rules fx cannot read may deny this run, so it stops (`RULES.md` R4.2).
+                        var state = agent.session.snapshotPermissionState(app.alloc) catch
+                            return "could not check saved permission rules";
+                        defer state.deinit(app.alloc);
+                        if (state.rules.items.len > 0) {
+                            var key_arena_state = std.heap.ArenaAllocator.init(app.alloc);
+                            defer key_arena_state.deinit();
+                            const scheduled_ctx: command_admission.CommandContext = .{
+                                .command = fp.command,
+                                .resolved_cwd = fp.resolved_cwd,
+                                .target_os = fp.target_os,
+                                .environment = fp.environment,
+                                .execution_mode = fp.execution_mode,
+                                .placement = fp.placement,
+                                .placement_profile = fp.placement_profile,
+                                .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
+                                .monitor_kind = fp.monitor_kind,
+                                .monitor_every = fp.monitor_every,
+                            };
+                            // The same deny check as admission: the schedule's key and the plain
+                            // run's key, so either `/permissions remember deny monitor ...` or
+                            // `/permissions remember deny shell ...` stops the schedule, also when
+                            // the deny was saved before keys named the shell profile.
+                            const denied = tool_admission.savedRunDeny(key_arena_state.allocator(), state, scheduled_ctx) catch
+                                return "could not check saved permission rules";
+                            if (denied) return "permission rule now denies this monitor";
                         }
                     }
                 }
@@ -1592,6 +1582,97 @@ const MenuControlTestApp = struct {
         self.main_agent.monitors.deinit();
     }
 };
+
+fn savedRuleState(
+    alloc: std.mem.Allocator,
+    key: session_permission_state.RuleKey,
+    decision: session_permission_state.Decision,
+) !session_permission_state.State {
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = key,
+        .display_identity = "echo ok",
+        .decision = decision,
+        .expected_generation = null,
+    } });
+    return applied.takeApplied() orelse error.TestExpectedAppliedState;
+}
+
+test "a scheduled monitor run stops on a command deny saved before keys named the shell profile, and when fx cannot read the saved rules" {
+    const alloc = std.testing.allocator;
+    const Session = struct {
+        state: session_permission_state.State = .{},
+        unreadable: bool = false,
+
+        pub fn snapshotPermissionState(self: *@This(), a: std.mem.Allocator) !session_permission_state.State {
+            if (self.unreadable) return error.OutOfMemory;
+            return session_permission_state.dupe(a, self.state);
+        }
+    };
+    const Agent = struct { session: Session = .{} };
+    const App = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: Agent = .{},
+        permission_engine: permissions.PermissionEngine = .{},
+    };
+    const Rt = Runtime(App);
+
+    // A schedule admitted in the clean profile, as fx admits it today.
+    const fingerprint: command_admission.AdmissionFingerprint = .{
+        .command = "echo ok",
+        .resolved_cwd = "/tmp",
+        .target_os = .linux,
+        .environment = .{ .clean = "/bin/sh" },
+        .monitor_kind = .scheduled,
+        .monitor_every = "5m",
+    };
+    var run_cfg = try monitor.StoredRunConfig.cloneFrom(alloc, .{
+        .cwd = "/tmp",
+        .environment = .{ .clean = "/bin/sh" },
+        .authority = .{ .shell_allowed = .{ .fingerprint = fingerprint, .source = .interactive_once } },
+    });
+    defer run_cfg.deinit();
+
+    // Rules saved before keys named the profile: the command text alone, for the schedule and for a plain run.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const scheduled: command_admission.CommandContext = .{
+        .command = "echo ok",
+        .resolved_cwd = "/tmp",
+        .target_os = .linux,
+        .monitor_kind = .scheduled,
+        .monitor_every = "5m",
+    };
+    var plain = scheduled;
+    plain.monitor_kind = .none;
+    plain.monitor_every = null;
+
+    const Case = struct { context: command_admission.CommandContext, decision: session_permission_state.Decision, stops: bool };
+    for ([_]Case{
+        .{ .context = scheduled, .decision = .deny, .stops = true },
+        .{ .context = plain, .decision = .deny, .stops = true },
+        // Such an allow approves nothing, and nothing here denies the run either.
+        .{ .context = scheduled, .decision = .allow, .stops = false },
+    }) |case| {
+        var app: App = .{};
+        app.main_agent.session.state = try savedRuleState(alloc, try tool_admission.commandStateKeyForContext(arena, case.context), case.decision);
+        defer app.main_agent.session.state.deinit(alloc);
+        const reason = Rt.schedulePolicyDenialReason(&app, &app.main_agent, "echo ok", &run_cfg);
+        std.testing.expectEqual(case.stops, reason != null) catch |err| {
+            std.debug.print("case {s} {s}\n", .{ @tagName(case.context.monitor_kind), @tagName(case.decision) });
+            return err;
+        };
+    }
+
+    // When fx cannot read the saved rules, it cannot tell whether one denies the run, so the run stops.
+    var unreadable: App = .{ .main_agent = .{ .session = .{ .unreadable = true } } };
+    try std.testing.expectEqualStrings(
+        "could not check saved permission rules",
+        Rt.schedulePolicyDenialReason(&unreadable, &unreadable.main_agent, "echo ok", &run_cfg) orelse return error.TestExpectedReason,
+    );
+}
 
 fn testScheduleConfig() monitor.RunConfigInput {
     return .{

@@ -1444,14 +1444,24 @@ test "shutdown stage trace bounds recorded stages" {
     try std.testing.expectEqual(ShutdownStageTrace.max_recorded_stages, trace.recordedStages().len);
 }
 
+const SuspendedAlternateScreen = struct {
+    owner: shell_runtime.AlternateScreenOwner = .none,
+    mouse_tracking: bool = false,
+};
+
 /// Cooked-mode handoff for Ctrl-Z / SIGTSTP. Same terminal restore as
 /// shutdown, but keeps signal handlers, title, and recording so resume can
-/// continue the same session.
+/// continue the same session. Returns the alternate screen that was active so
+/// `resumeTerminalAfterJobControl` can restore the exact view (R1.6).
 fn suspendTerminalForJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
-) void {
+) SuspendedAlternateScreen {
+    const suspended: SuspendedAlternateScreen = .{
+        .owner = terminal.alternate_screen_owner,
+        .mouse_tracking = terminal.alternate_mouse_tracking_active,
+    };
     leaveAlternateScreens(terminal, shell, metrics);
     restoreTerminalModesOnLeave(
         shell,
@@ -1459,23 +1469,35 @@ fn suspendTerminalForJobControl(
         normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
     );
     finishLeavingInteractiveMode(terminal, shell, metrics);
+    return suspended;
 }
 
 /// Raise SIGTSTP after restoring cooked mode; on SIGCONT rebuild interactive
-/// terminal state and request a full repaint. Platforms without job-control
-/// signals (same set as `supports_resize_signal`) are a no-op.
+/// terminal state, reanchor inline below the shell cursor without clearing
+/// scrollback, and restore any alternate screen that was open (R1.6).
+/// Platforms without job-control signals (same set as `supports_resize_signal`)
+/// are a no-op.
 pub fn suspendToJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     footer_rows: u16,
     paste_events_enabled: bool,
+    resume_cursor: ?*LaunchCursor,
 ) !void {
     if (!shell_runtime.supports_resize_signal) return;
 
-    suspendTerminalForJobControl(terminal, shell, metrics);
+    const suspended_screen = suspendTerminalForJobControl(terminal, shell, metrics);
     stopForJobControl();
-    try resumeTerminalAfterJobControl(terminal, shell, metrics, footer_rows, paste_events_enabled);
+    try resumeTerminalAfterJobControl(
+        terminal,
+        shell,
+        metrics,
+        footer_rows,
+        paste_events_enabled,
+        suspended_screen,
+        resume_cursor,
+    );
 }
 
 /// Stops fx for Ctrl+Z. A stop the kernel discards still leads to the
@@ -1503,21 +1525,96 @@ fn finishLeavingInteractiveMode(terminal: *TerminalState, shell: *TranscriptRunt
 }
 
 /// Re-arm raw mode after a job-control continue, re-query layout in case the
-/// terminal was resized while stopped, then request a full repaint.
+/// terminal was resized while stopped, anchor the inline primary viewport below
+/// the shell cursor without wiping shell output above fx, restore any alternate
+/// screen that was open, and request a full repaint (R1.6).
 fn resumeTerminalAfterJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     footer_rows: u16,
     paste_events_enabled: bool,
+    suspended_screen: SuspendedAlternateScreen,
+    resume_cursor: ?*LaunchCursor,
 ) !void {
     adoptResumedLayout(shell, terminal.queryLayout(footer_rows));
     try terminal.captureOriginalTermios();
     try terminal.enableRawMode();
     try enableInteractiveTerminalModes(shell, metrics, paste_events_enabled);
-    debug_trace.logf("app", "event=job_control_resume_redraw dropped=terminal_screen_and_scrollback reason=resumed_after_suspend", .{});
-    try shell.requestTerminalReset(metrics);
+    var start_row: u16 = 0;
+    if (!shell.terminal_dimensions_invalid) {
+        start_row = resumeStartRow(terminal, shell, resume_cursor);
+        try shell.reanchorAfterJobControlResume(metrics, start_row);
+    } else {
+        shell.forgetScreenPaintCut(.terminal_reset);
+    }
+    try restoreAlternateScreenAfterJobControl(terminal, shell, metrics, suspended_screen);
+    debug_trace.logf(
+        "app",
+        "event=job_control_resume_redraw start_row={d} alternate_screen={s} reason=resumed_after_suspend",
+        .{ start_row, @tagName(suspended_screen.owner) },
+    );
     shell.render_requests.request(.first_frame);
+}
+
+fn resumeStartRow(
+    terminal: *TerminalState,
+    shell: *const TranscriptRuntime,
+    resume_cursor: ?*LaunchCursor,
+) u16 {
+    const fallback_row = @max(shell.layout.rows, 1);
+    const launch = resume_cursor orelse return fallback_row;
+    if (shell.owedOutputHandle() != null) {
+        debug_trace.logf("render", "resume_cursor_skipped reason=owed_output fallback_row={d}", .{fallback_row});
+        return fallback_row;
+    }
+    launch.prepareRequery();
+    const prior_held_len = launch.heldBytes().len;
+    terminal.askLaunchCursor(launch) catch |err| {
+        debug_trace.logf("render", "resume_cursor_query_failed err={s} fallback_row={d}", .{ @errorName(err), fallback_row });
+        return fallback_row;
+    };
+    if (launch.waiting()) terminal.awaitLaunchCursorAnswer(launch);
+    if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
+    record_tape.recordStdin(launch.heldBytes()[prior_held_len..]);
+    if (launch.position) |position| {
+        return shell_runtime.normalizeStartCursor(shell.layout, position).row;
+    }
+    debug_trace.logf("render", "resume_cursor_unknown reason={s} fallback_row={d} held_bytes={d}", .{
+        @tagName(launch.miss.?),
+        fallback_row,
+        launch.heldBytes().len,
+    });
+    return fallback_row;
+}
+
+fn restoreAlternateScreenAfterJobControl(
+    terminal: *TerminalState,
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    suspended: SuspendedAlternateScreen,
+) !void {
+    switch (suspended.owner) {
+        .none => return,
+        .file_approval => {
+            try enterApprovalScreen(terminal, shell, metrics);
+            if (suspended.mouse_tracking) {
+                try setApprovalScreenMouseTracking(terminal, shell, metrics, true);
+            }
+        },
+        .full_transcript => {
+            try enterFullTranscriptScreen(terminal, shell, metrics);
+            if (suspended.mouse_tracking) {
+                try setFullTranscriptScreenMouseTracking(terminal, shell, metrics, true);
+            }
+        },
+        .catalog_menu => {
+            try enterCatalogMenuScreen(terminal, shell, metrics);
+            if (suspended.mouse_tracking) {
+                try setAlternateScreenMouseTracking(terminal, shell, metrics, .catalog_menu, true);
+            }
+        },
+    }
 }
 
 /// The terminal can have any size when fx continues, and no resize signal
@@ -1748,7 +1845,9 @@ pub fn closeFullTranscript(
     }
     try setFullTranscriptProjection(alloc, shell, .inline_mode);
     switch (primary_restore) {
-        .changed => {},
+        .changed => if (!shell.footer_viewport.has_frame) {
+            try shell.recordPrimaryViewportReanchorInvalidation();
+        },
         .exact => shell.retainRestoredPrimaryTranscript(),
         .resized => try shell.repaintRestoredPrimaryTranscriptAfterResize(metrics),
     }
@@ -2829,7 +2928,7 @@ test "a suspend gives the terminal its own colors back and the shadow forgets th
     var terminal = TerminalState{};
     var metrics = Metrics{};
 
-    suspendTerminalForJobControl(&terminal, &shell, &metrics);
+    _ = suspendTerminalForJobControl(&terminal, &shell, &metrics);
 
     var bytes: [4096]u8 = undefined;
     const written = bytes[0..try out_file.readPositionalAll(io_mod.getIo(), &bytes, 0)];
@@ -2862,14 +2961,14 @@ test "a resume holds frames in a terminal larger than fx draws, and draws at a s
 
     // The terminal grew past what fx draws while fx was stopped.
     try native_session.resizeFd(pty.master, .{ .columns = 4, .rows = 65535 });
-    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false, .{}, null);
     terminal.disableRawMode();
     try std.testing.expect(shell.terminal_dimensions_invalid);
     try std.testing.expectEqual(before, shell.layout);
 
     // It fits again by the next resume, and no resize signal said so.
     try native_session.resizeFd(pty.master, .{ .columns = 100, .rows = 40 });
-    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false);
+    try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, false, .{}, null);
     terminal.disableRawMode();
     try std.testing.expect(!shell.terminal_dimensions_invalid);
     try std.testing.expectEqual(try ui_terminal.layoutFromSize(40, 100, footer_rows), shell.layout);
@@ -3418,7 +3517,9 @@ test "suspend from resized full transcript and resized file approval preserves p
         try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, false);
         try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, true);
 
-        suspendTerminalForJobControl(&terminal, &shell, &metrics);
+        const suspended = suspendTerminalForJobControl(&terminal, &shell, &metrics);
+        try std.testing.expectEqual(owner, suspended.owner);
+        try std.testing.expectEqual(owner == .file_approval, suspended.mouse_tracking);
         shell.stdout_file.close(io_mod.getIo());
 
         var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
@@ -3515,6 +3616,196 @@ test "shutdown with pending inline terminal reset preserves primary conversation
     try std.testing.expect(std.mem.find(u8, snap.items, "$ echo before-fx") != null);
     try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_SENTINEL") != null);
     try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+}
+
+test "job-control suspend and resume restores inline anchor, full transcript, and file approval without resetting row 1" {
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const native_session = @import("../terminal/native_session.zig");
+    const alloc = std.testing.allocator;
+
+    const ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.TSTP, &ignore, &previous);
+    defer std.posix.sigaction(std.posix.SIG.TSTP, &previous, null);
+
+    const footer_rows: u16 = 4;
+    for ([_]shell_runtime.AlternateScreenOwner{ .none, .full_transcript, .file_approval }) |owner| {
+        const pty = try test_pty.TestPty.open();
+        defer _ = std.c.close(pty.master);
+        defer _ = std.c.close(pty.slave);
+        try native_session.resizeFd(pty.master, .{ .columns = 80, .rows = 24 });
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const out_file = try tmp.dir.createFile(io_mod.getIo(), "suspend_resume.out", .{ .truncate = true });
+        defer out_file.close(io_mod.getIo());
+
+        var shell = TranscriptRuntime{
+            .stdout_file = out_file,
+            .sync_updates_enabled = false,
+            .layout = layoutForShutdownTest(80, 24),
+            .owned_top_row = 4,
+        };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{ .stdin_fd = pty.slave };
+        defer terminal.disableRawMode();
+
+        try seedPrimaryScreenForLeaveTest(alloc, &shell, &metrics, 7);
+        switch (owner) {
+            .none => {},
+            .full_transcript => try openFullTranscript(alloc, &terminal, &shell, &metrics),
+            .file_approval => {
+                try enterApprovalScreen(&terminal, &shell, &metrics);
+                try setApprovalScreenMouseTracking(&terminal, &shell, &metrics, true);
+            },
+            .catalog_menu => unreachable,
+        }
+
+        try suspendToJobControl(&terminal, &shell, &metrics, footer_rows, true, null);
+
+        try std.testing.expect(!shell.terminal_reset_pending);
+        try std.testing.expect(shell.owned_top_row > 1);
+        try std.testing.expectEqual(owner, terminal.alternate_screen_owner);
+        try std.testing.expectEqual(owner == .file_approval, terminal.alternate_mouse_tracking_active);
+        if (owner == .full_transcript) {
+            try std.testing.expectEqual(
+                FullTranscriptLifecycleState.active,
+                fullTranscriptLifecycleState(&terminal, &shell),
+            );
+            try std.testing.expect(!(try recoverFullTranscriptDriftBeforeRender(alloc, &terminal, &shell, &metrics)));
+            // Closing Ctrl+O after fg repaints inline from the reanchored cursor
+            // without retaining pre-suspend rows or resetting from row 1.
+            try std.testing.expect(shell.fullTranscriptPrimaryRestore() == .changed);
+            try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+            try std.testing.expect(!shell.terminal_reset_pending);
+            try std.testing.expect(shell.owned_top_row > 1);
+        }
+    }
+}
+
+test "job-control resume queries shell cursor row, preserves unread held input, and handles resize while stopped" {
+    if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const native_session = @import("../terminal/native_session.zig");
+    const alloc = std.testing.allocator;
+    const footer_rows: u16 = 4;
+
+    for ([_]shell_runtime.AlternateScreenOwner{ .none, .full_transcript, .file_approval }) |owner| {
+        const pty = try test_pty.TestPty.open();
+        defer _ = std.c.close(pty.master);
+        defer _ = std.c.close(pty.slave);
+        try native_session.resizeFd(pty.master, .{ .columns = 80, .rows = 24 });
+
+        var shell = TranscriptRuntime{
+            .stdout_file = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } },
+            .sync_updates_enabled = false,
+            .layout = layoutForShutdownTest(80, 24),
+            .owned_top_row = 4,
+        };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{
+            .stdin_fd = pty.slave,
+            .tty_writer = .{ .shell = &shell, .metrics = &metrics },
+        };
+        defer terminal.disableRawMode();
+
+        // Drain the PTY master on an owned task so writes never block, and reply
+        // to the resume DSR cursor query with row 19 followed by a typed 'z'.
+        const Responder = struct {
+            master: std.posix.fd_t,
+            done: std.atomic.Value(bool) = .init(false),
+            reply_armed: std.atomic.Value(bool) = .init(false),
+
+            fn run(self: *@This()) void {
+                var replied = false;
+                var tail: [4]u8 = .{ 0, 0, 0, 0 };
+                var tail_len: usize = 0;
+                var buf: [512]u8 = undefined;
+                while (!self.done.load(.acquire)) {
+                    var fds = [_]std.posix.pollfd{.{
+                        .fd = self.master,
+                        .events = std.posix.POLL.IN,
+                        .revents = 0,
+                    }};
+                    const ready = std.c.poll(&fds, 1, 5);
+                    if (ready <= 0 or (fds[0].revents & std.posix.POLL.IN) == 0) continue;
+                    const n = std.c.read(self.master, &buf, buf.len);
+                    if (n <= 0) break;
+                    const chunk = buf[0..@intCast(n)];
+                    if (!replied and self.reply_armed.load(.acquire)) {
+                        var joined: [516]u8 = undefined;
+                        @memcpy(joined[0..tail_len], tail[0..tail_len]);
+                        @memcpy(joined[tail_len..][0..chunk.len], chunk);
+                        if (std.mem.find(u8, joined[0 .. tail_len + chunk.len], "\x1b[6n") != null) {
+                            const reply = "\x1b[19;1R\x1b[19;2Rz";
+                            _ = std.c.write(self.master, reply, reply.len);
+                            replied = true;
+                        }
+                    }
+                    const keep = @min(chunk.len, tail.len);
+                    @memcpy(tail[0..keep], chunk[chunk.len - keep ..]);
+                    tail_len = keep;
+                }
+            }
+        };
+        var responder = Responder{ .master = pty.master };
+        var group: std.Io.Group = .init;
+        try group.concurrent(io_mod.getIo(), Responder.run, .{&responder});
+        defer {
+            responder.done.store(true, .release);
+            // `std.Io.Group.await` waits for the PTY drain task to exit cleanly.
+            group.await(io_mod.getIo()) catch {};
+        }
+
+        try seedPrimaryScreenForLeaveTest(alloc, &shell, &metrics, 7);
+        switch (owner) {
+            .none => {},
+            .full_transcript => try openFullTranscript(alloc, &terminal, &shell, &metrics),
+            .file_approval => {
+                try enterApprovalScreen(&terminal, &shell, &metrics);
+                try setApprovalScreenMouseTracking(&terminal, &shell, &metrics, true);
+            },
+            .catalog_menu => unreachable,
+        }
+
+        const suspended = suspendTerminalForJobControl(&terminal, &shell, &metrics);
+        try std.testing.expectEqual(owner, suspended.owner);
+        try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.none, terminal.alternate_screen_owner);
+        try std.testing.expect(!terminal.alternate_mouse_tracking_active);
+
+        // Resize while stopped and arm the DSR reply for row 19 followed by 'z',
+        // while keeping an earlier unread held byte 'a' in exact order (R3.8).
+        try native_session.resizeFd(pty.master, .{ .columns = 100, .rows = 30 });
+        var launch: LaunchCursor = .{};
+        launch.feed('a');
+        launch.endDelivery();
+        responder.reply_armed.store(true, .release);
+
+        try resumeTerminalAfterJobControl(&terminal, &shell, &metrics, footer_rows, true, suspended, &launch);
+
+        try std.testing.expectEqual(@as(u16, 100), shell.layout.cols);
+        try std.testing.expectEqual(@as(u16, 30), shell.layout.rows);
+        try std.testing.expect(!shell.terminal_reset_pending);
+        try std.testing.expectEqual(@as(u16, 19), shell.owned_top_row);
+        try std.testing.expectEqual(@as(u16, 19), shell.cursor_row);
+        try std.testing.expectEqual(owner, terminal.alternate_screen_owner);
+        try std.testing.expectEqual(owner == .file_approval, terminal.alternate_mouse_tracking_active);
+        try std.testing.expectEqualStrings("az", launch.heldBytes());
+
+        if (owner == .full_transcript) {
+            try std.testing.expect(shell.fullTranscriptPrimaryRestore() == .changed);
+            // A subsequent resize *after* fg while Ctrl+O stays open still reports .resized.
+            shell.layout = layoutForShutdownTest(70, 20);
+            try std.testing.expect(shell.fullTranscriptPrimaryRestore() == .resized);
+        }
+    }
 }
 
 test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs up" {
