@@ -16,6 +16,13 @@ const trusted_permission_feedback_label = "trusted_user_permission_feedback: ";
 const omitted_permission_feedback_label = "omitted_trusted_user_permission_feedback: ";
 const content_omission_marker = " [... omitted ...] ";
 const count_marker_reserve: usize = 64;
+/// The fewest bytes the root requests keep beside the permission feedback: the three request labels with their line
+/// ends, an omission count, and an omission marker for each request.
+const min_root_request_bytes: usize = current_label.len + first_root_user_label.len + recent_root_user_label.len + 3 +
+    count_marker_reserve + 3 * content_omission_marker.len;
+/// The most bytes of permission feedback a root context keeps once feedback from earlier turns, the turn itself, and
+/// a subagent's turn are merged: the newest answers that fit, with the rest counted as omitted.
+const max_merged_permission_feedback_bytes: usize = max_root_user_bytes - min_root_request_bytes;
 
 fn isCanonicalRootUserContext(context: []const u8) bool {
     if (context.len == 0 or context.len > max_root_user_bytes or
@@ -212,8 +219,7 @@ pub fn buildToolExecutionRootUserContext(
         return try out.toOwnedSlice();
     }
 
-    const minimum_request_bytes = current_label.len + 2;
-    if (merged_feedback.len + minimum_request_bytes > max_root_user_bytes) {
+    if (merged_feedback.len + min_root_request_bytes > max_root_user_bytes) {
         return error.RootUserContextOverflow;
     }
     const requests = try rebuildRootRequestsBounded(
@@ -247,16 +253,15 @@ fn mergePermissionFeedback(
     existing: []const u8,
     appended: []const u8,
 ) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    var kept: std.ArrayList([]const u8) = .empty;
+    defer kept.deinit(alloc);
     var omitted: usize = 0;
     for ([_][]const u8{ existing, appended }) |block| {
         var lines = std.mem.splitScalar(u8, block, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
             if (std.mem.startsWith(u8, line, trusted_permission_feedback_label)) {
-                try out.writer.writeAll(line);
-                try out.writer.writeByte('\n');
+                try kept.append(alloc, line);
                 continue;
             }
             if (std.mem.startsWith(u8, line, omitted_permission_feedback_label)) {
@@ -271,9 +276,29 @@ fn mergePermissionFeedback(
             return error.InvalidRootUserContext;
         }
     }
+    // Each block is bounded on its own, but blocks from earlier turns, this turn, and a subagent's turn add up: keep
+    // the newest answers that fit and count the older ones as omitted, so the requests keep their room.
+    var first_kept = kept.items.len;
+    var used: usize = 0;
+    while (first_kept > 0) {
+        const line = kept.items[first_kept - 1];
+        const omission_reserve = if (omitted > 0 or first_kept > 1) count_marker_reserve else 0;
+        if (used + line.len + 1 + omission_reserve > max_merged_permission_feedback_bytes) break;
+        used += line.len + 1;
+        first_kept -= 1;
+    }
+    omitted +|= first_kept;
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    for (kept.items[first_kept..]) |line| {
+        try out.writer.writeAll(line);
+        try out.writer.writeByte('\n');
+    }
     if (omitted > 0) {
         try fmt_rt.print(&out.writer, "{s}{d}\n", .{ omitted_permission_feedback_label, omitted });
     }
+    std.debug.assert(out.written().len <= max_merged_permission_feedback_bytes);
     return try out.toOwnedSlice();
 }
 
@@ -443,6 +468,8 @@ fn buildRootUserContextBounded(
         (if (first != null) first_root_user_label.len + 1 else 0) +
         (if (newest_recent != null) recent_root_user_label.len + 1 else 0);
     const recent_marker_reserve = if (omitted_after_required > 0) count_marker_reserve else 0;
+    // Every caller leaves at least `min_root_request_bytes`; a smaller bound is an error, never a wrapped budget.
+    if (max_bytes < anchor_overhead + recent_marker_reserve) return error.RootUserContextOverflow;
     const anchor_content_budget = max_bytes - anchor_overhead - recent_marker_reserve;
     const budgets = requiredAnchorBudgets(
         latest.len,
@@ -836,6 +863,36 @@ test "tool execution context keeps omitted feedback after newly appended feedbac
         context,
     );
     try std.testing.expect(isCanonicalRootUserContext(context));
+}
+
+test "feedback merged across a subagent hop stays within the context bound and keeps the newest answer" {
+    const alloc = std.testing.allocator;
+    // A root turn with every request anchor, older requests left out, and persisted feedback near its own bound.
+    const persisted = "trusted_user_permission_feedback: " ++ text_utils.repeat("p", 60) ++ "\n";
+    const root =
+        "current_request: run the release checks\n" ++
+        "first_root_user_request: set up the project\n" ++
+        "recent_root_user_request: fix the failing test\n" ++
+        "omitted_proven_root_user_turns: 3\n" ++
+        persisted ++ persisted ++ persisted;
+    try std.testing.expect(isCanonicalRootUserContext(root));
+
+    // The person answers prompts at length in the root turn, then again in the subagent's turn.
+    const root_answer = "keep the root turn's answer " ++ text_utils.repeat("r", 80);
+    const root_turn = try buildToolExecutionRootUserContext(alloc, root, &.{ root_answer, root_answer, root_answer });
+    defer alloc.free(root_turn);
+    try std.testing.expect(isCanonicalRootUserContext(root_turn));
+    var child_text: [320]u8 = undefined;
+    const prefix = "the newest answer ";
+    @memcpy(child_text[0..prefix.len], prefix);
+    for ([_]usize{ 60, 140, 220, 300 }) |child_len| {
+        @memset(child_text[prefix.len..child_len], 'c');
+        const child_turn = try buildToolExecutionRootUserContext(alloc, root_turn, &.{child_text[0..child_len]});
+        defer alloc.free(child_turn);
+        try std.testing.expect(child_turn.len <= max_root_user_bytes);
+        try std.testing.expect(isCanonicalRootUserContext(child_turn));
+        try std.testing.expect(std.mem.find(u8, child_turn, prefix) != null);
+    }
 }
 
 test "tool execution context bounds structured root fields before appending feedback" {
