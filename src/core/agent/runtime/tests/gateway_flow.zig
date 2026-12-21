@@ -6218,6 +6218,84 @@ test "retained tool images stay out of the measured text estimate" {
     try std.testing.expectEqual(raw_text_tokens, blind.estimated_input_tokens);
 }
 
+/// Runs three tool steps that each replay 240,000 bytes of encrypted
+/// reasoning, which fx counts as about 60,000 text tokens, while the
+/// provider reports a few thousand input tokens of a 200,000-token window.
+/// With `with_image`, the first tool result keeps an image in every later
+/// request. Returns whether any request carried a compacted conversation.
+fn encryptedReasoningCompacts(with_image: bool) !bool {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const image_len = try std.base64.standard.Decoder.calcSizeForSlice(test_image_base64);
+    const original = try alloc.alloc(u8, image_len);
+    defer alloc.free(original);
+    try std.base64.standard.Decoder.decode(original, test_image_base64);
+    const payload = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(original.len));
+    defer alloc.free(payload);
+    _ = std.base64.standard.Encoder.encode(payload, original);
+    const tool_images = [_]types.ToolImage{.{ .data = payload, .mime_type = @constCast("image/png") }};
+
+    const ids = [_][]const u8{ "cipher-step-1", "cipher-step-2", "cipher-step-3" };
+    // The first body is a few hundred bytes, about 100 provider tokens.
+    const inputs = [_]u64{ 100, 2_000, 3_000 };
+    var calls: [3][1]ToolCall = undefined;
+    var states: [3][]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (states[0..initialized]) |state| alloc.free(state);
+    var completions: [6]FakeCompletion = undefined;
+    for (ids, 0..) |id, index| {
+        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"a.png\"}")};
+        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}}}}}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ text_utils.repeat("r", 240_000), id });
+        initialized += 1;
+        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = inputs[index] } };
+    }
+    completions[3] = .{ .content = "done", .usage = .{ .input_tokens = 4_000 } };
+    // Room for a summary and its continuation if compaction runs.
+    completions[4] = .{ .content = "summary" };
+    completions[5] = .{ .content = "continued" };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const model = "provider/encrypted-reasoning-image";
+    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{
+        .context_window = 200_000,
+        .image_input_support = .native,
+        .supports_vision = true,
+        .supports_file_input = true,
+    } }};
+    hooks.capability_overrides = hooks.available_capability_overrides;
+    hooks.permission_decisions = &.{ .once, .once, .once };
+    const image_memory: types.ToolResultMemory = .{ .tool_images = &tool_images };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "captured image", .tool_result_memory = if (with_image) image_memory else null } },
+        .{ .result = .{ .model_output = "read two" } },
+        .{ .result = .{ .model_output = "read three" } },
+    };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    try runFakePrompt(&gateway, &hooks, config, job);
+    for (gateway.request_bodies.items) |body| {
+        if (std.mem.find(u8, body, "compacted_conversation") != null) return true;
+    }
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+    return false;
+}
+
+test "encrypted reasoning in a text-only conversation follows provider usage and does not compact" {
+    try std.testing.expectEqual(false, try encryptedReasoningCompacts(false));
+}
+
+test "encrypted reasoning beside a kept image follows provider usage and does not compact" {
+    try std.testing.expectEqual(false, try encryptedReasoningCompacts(true));
+}
+
 test "cancelled automatic compaction is retried by the next prompt" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

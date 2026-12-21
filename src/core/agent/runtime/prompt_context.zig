@@ -13,7 +13,7 @@ const textTokens = token_estimate.textTokens;
 
 pub const RequestCost = struct {
     serialized_bytes: usize,
-    /// Uncalibrated serialization estimate; non-image usage may replace it.
+    /// Uncalibrated serialization estimate; provider usage may replace it.
     text_tokens: usize,
     /// Null means no image parts. Otherwise visual cost needs applicable usage.
     image_identity: ?[32]u8 = null,
@@ -226,10 +226,9 @@ pub fn calibrateProviderRequest(
     else
         multiplyDivideCeilSaturating(cost.serialized_bytes, calibration.exact_input_tokens, calibration.request.serialized_bytes);
     var result = cost;
-    result.estimated_input_tokens = if (cost.image_identity != null)
-        @max(cost.text_tokens, calibrated_tokens)
-    else
-        @max(1, calibrated_tokens);
+    // Provider usage wins in both directions. The text estimate is no floor:
+    // it counts opaque payloads such as encrypted reasoning as text.
+    result.estimated_input_tokens = @max(1, calibrated_tokens);
     return result;
 }
 
@@ -644,8 +643,76 @@ test "provider request image calibration uses exact usage plus text growth witho
     try std.testing.expectEqual(next, calibrateProviderRequest(next, .{ .request = first, .exact_input_tokens = 1000 }));
     try std.testing.expectEqual(first, calibrateProviderRequest(first, .{ .request = next, .exact_input_tokens = 1000 }));
     try std.testing.expectEqual(first, calibrateProviderRequest(first, .{ .request = first, .exact_input_tokens = 0 }));
-    try std.testing.expectEqual(@as(usize, 150), calibrateProviderRequest(calibrated, .{ .request = third, .exact_input_tokens = 1 }).estimated_input_tokens);
+    // Usage below the text removed since that request still floors at one token.
+    try std.testing.expectEqual(@as(usize, 1), calibrateProviderRequest(calibrated, .{ .request = third, .exact_input_tokens = 1 }).estimated_input_tokens);
     try std.testing.expectEqual(std.math.maxInt(usize), calibrateProviderRequest(calibrated, .{ .request = first, .exact_input_tokens = std.math.maxInt(usize) }).estimated_input_tokens);
+}
+
+/// A Gateway prompt body with one user image and one assistant reasoning part
+/// carrying `cipher_bytes` of encrypted content, then `extra_text` bytes of
+/// ordinary text. The caller frees it.
+fn encryptedReasoningBody(alloc: Allocator, cipher_bytes: usize, extra_text: usize) ![]u8 {
+    const cipher = try alloc.alloc(u8, cipher_bytes);
+    defer alloc.free(cipher);
+    @memset(cipher, 'Q');
+    const text = try alloc.alloc(u8, extra_text);
+    defer alloc.free(text);
+    for (text, 0..) |*byte, index| byte.* = if (index % 6 == 5) ' ' else 'w';
+    return alloc.print(
+        "{{\"prompt\":[{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"look\"}},{{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{{\"type\":\"data\",\"data\":\"AAAA\"}}}}]}},{{\"role\":\"assistant\",\"content\":[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}}}}}},{{\"type\":\"text\",\"text\":\"{s}\"}}]}}]}}",
+        .{ cipher, text },
+    );
+}
+
+test "an image request keeps provider usage below its text estimate" {
+    // Encrypted reasoning is counted as text, so fx estimated about 100,000
+    // tokens where the provider counted 5,000. The next request keeps the
+    // same image and adds text: the estimate follows the provider plus that
+    // growth, never less than what the provider reported.
+    const alloc = std.testing.allocator;
+    const first_body = try encryptedReasoningBody(alloc, 400_000, 0);
+    defer alloc.free(first_body);
+    const next_body = try encryptedReasoningBody(alloc, 400_000, 6_000);
+    defer alloc.free(next_body);
+    const first = try measureProviderRequest(alloc, first_body, measurement_test_request(true));
+    const next = try measureProviderRequest(alloc, next_body, measurement_test_request(true));
+    try std.testing.expect(first.image_identity != null);
+    try std.testing.expect(std.meta.eql(first.image_identity, next.image_identity));
+    try std.testing.expect(first.text_tokens > 100_000);
+    const text_growth = next.text_tokens - first.text_tokens;
+    try std.testing.expect(text_growth > 0);
+    const calibrated = calibrateProviderRequest(next, .{ .request = first, .exact_input_tokens = 5_000 });
+    try std.testing.expectEqual(5_000 + text_growth, calibrated.estimated_input_tokens);
+    // The request the provider counted estimates at exactly its count.
+    try std.testing.expectEqual(@as(usize, 5_000), calibrateProviderRequest(first, .{ .request = first, .exact_input_tokens = 5_000 }).estimated_input_tokens);
+}
+
+test "an image request keeps provider usage above its text estimate" {
+    // The other side: a provider that counts more than the text estimate,
+    // as Anthropic does, keeps its count plus the text growth.
+    const image: [32]u8 = @splat(4);
+    const previous = RequestCost{ .serialized_bytes = 900_000, .text_tokens = 200_000, .image_identity = image, .estimated_input_tokens = 282_000 };
+    var next = previous;
+    next.serialized_bytes += 4_000;
+    next.text_tokens += 1_000;
+    next.estimated_input_tokens = next.text_tokens;
+    try std.testing.expectEqual(@as(usize, 283_000), calibrateProviderRequest(next, .{ .request = previous, .exact_input_tokens = 282_000 }).estimated_input_tokens);
+}
+
+test "a text-only request follows provider usage by serialized size" {
+    // Without images the calibration scales by serialized bytes, so
+    // encrypted reasoning counted as text lands near the provider's count.
+    const alloc = std.testing.allocator;
+    const first_body = try encryptedReasoningBody(alloc, 400_000, 0);
+    defer alloc.free(first_body);
+    const next_body = try encryptedReasoningBody(alloc, 404_000, 0);
+    defer alloc.free(next_body);
+    const first = try measureProviderRequest(alloc, first_body, measurement_test_request(false));
+    const next = try measureProviderRequest(alloc, next_body, measurement_test_request(false));
+    try std.testing.expect(first.text_tokens > 100_000);
+    const calibrated = calibrateProviderRequest(next, .{ .request = first, .exact_input_tokens = 5_000 });
+    try std.testing.expect(calibrated.estimated_input_tokens >= 5_000);
+    try std.testing.expect(calibrated.estimated_input_tokens <= 5_100);
 }
 
 test "provider request image accounting borrows large payloads and releases scratch" {
