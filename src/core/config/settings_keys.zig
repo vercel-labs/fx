@@ -263,6 +263,7 @@ const all_keys = [_]Key{
     .{ .name = "auto_upgrade", .where = .profile, .kind = .boolean, .description = "Download and install updates in the background" },
     .{ .name = "cache_warming", .where = .profile, .kind = .boolean, .description = "Keep a waiting Claude conversation's prompt cache alive for up to 30 minutes" },
     .{ .name = "codex_model", .where = .profile, .kind = .string, .extra = &.{ .superseded_by = "models.codex" }, .description = "Older form of models.codex" },
+    .{ .name = "btw_double_esc_to_close", .where = .profile, .kind = .boolean, .description = "Require two Escape presses to close the side chat" },
     .{ .name = "collapse_tool_calls", .where = .profile, .kind = .boolean, .description = "Show a summary for each group of tool calls" },
     .{ .name = "context", .where = .project_safe, .kind = .boolean, .description = "Load project instructions such as AGENTS.md" },
     .{ .name = "context_limits", .where = .profile, .kind = .object, .map = true, .description = "Context limits by name, in bytes or off, as --context-limit takes them" },

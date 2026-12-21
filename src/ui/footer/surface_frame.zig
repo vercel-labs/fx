@@ -356,7 +356,8 @@ fn steeringBannerRowsForLayout(
     composer_top_chrome_rows: u16,
     input_extra: u16,
 ) u16 {
-    const requested = render_input.steeringBannerRows(ctx, terminal_cols);
+    const chat_rows = if (input_visible and ctx.side_chat != null) @import("side_chat_presentation.zig").reserved(ctx.side_chat.?, terminal_cols, terminal_rows) else 0;
+    const requested = render_input.steeringBannerRows(ctx, terminal_cols) +| chat_rows;
     return clampSteeringBannerRows(
         requested,
         terminal_rows,
@@ -475,7 +476,7 @@ fn buildFooterSurfaceProjection(
         (show_key_column or !ctx.stream.active or ctx.provider_picker_during_turn) and
         ctx.provider_query_active and !show_model_query;
     const show_file_query = !viewer_active and !show_inline_catalog and !show_skills_query and !modal_active and ctx.file_query_active and !show_model_query and !show_provider_query;
-    const prepared_slash_prefix = if (!show_auth_picker and
+    const prepared_slash_prefix = if (ctx.side_chat == null and !show_auth_picker and
         !show_inline_catalog and
         !show_skills_query)
         input_presentation.slashCompletionPickerPrefix(

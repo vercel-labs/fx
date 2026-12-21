@@ -948,6 +948,170 @@ async function clearRenameComposer(current: TmuxSession): Promise<void> {
 }
 
 describe.skipIf(SKIP)("tui: slash menu", () => {
+  test("/btw chats alongside the main turn and keeps follow-ups in their own thread", async () => {
+    const fixture = createModelsMenuFixture();
+    const main = heldFakeGatewayFinalText();
+    const side = heldFakeGatewayFinalText();
+    gateway = startFakeGateway([
+      main.response, side.response, fakeGatewayFinalText("ORCHID_FOLLOW_ON"),
+      fakeGatewayFinalText("NEW_SIDE_THREAD"), fakeGatewayFinalText("MAIN_FOLLOWUP_DONE"),
+    ]);
+    const fake = gateway;
+    session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: fixture.stderrPath,
+      env: {
+        HOME: fixture.home,
+        AI_GATEWAY_API_KEY: "side-question-test-fixture",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+      },
+      width: 105,
+      height: 35,
+    });
+    await session.waitForComposer(10_000);
+    await session.sendText("/btw");
+    await session.waitForText("Usage: /btw <your question>", 5_000);
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("Usage: /btw"), 5_000);
+    expect(fake.requestCount()).toBe(0);
+    await session.sendText("Plant an orchid in the test garden.");
+    expect(await waitForCondition(() => fake.requestCount() === 1, 10_000)).toBe(true);
+    await session.sendText("/btw What plant did I pick?");
+    expect(await waitForCondition(() => fake.requestCount() === 2, 10_000)).toBe(true);
+    expect(fake.requests[1]!.body).toContain("Plant an orchid in the test garden.");
+    expect(fake.requests[1]!.body).toContain("What plant did I pick?");
+    expect(JSON.parse(fake.requests[1]!.body)).toMatchObject({ tools: [], toolChoice: { type: "none" } });
+
+    await session.sendKeys("i");
+    await session.sendText("I need more detail.");
+    await session.waitForText("A side question is already running.", 5_000);
+    expect(fake.requestCount()).toBe(2);
+    side.release("ORCHID_SIDE_ANSWER");
+    const pane = await session.waitForText("ORCHID_SIDE_ANSWER", 10_000);
+    expect(pane).not.toContain("MAIN_TURN_DONE");
+    // The pending send kept the side draft. Clear it, then use the bottom
+    // input; pastes and printable slash text must not become main commands.
+    await session.sendKeys("C-u");
+    await session.pasteText("Tell me more about the orchid.");
+    await session.waitForText("Tell me more about the orchid.", 5_000);
+    await session.sendKeys("Enter");
+    await session.waitForText("ORCHID_FOLLOW_ON", 10_000);
+    expect(fake.requests[2]!.body).toContain("ORCHID_SIDE_ANSWER");
+    expect(fake.requests[2]!.body).toContain("What plant did I pick?");
+    expect(fake.requests[2]!.body).toContain("Tell me more about the orchid.");
+
+    await session.sendKeys("C-n");
+    await session.sendText("What is the season?");
+    await session.waitForText("NEW_SIDE_THREAD", 10_000);
+    expect(fake.requests[3]!.body).not.toContain("ORCHID_SIDE_ANSWER");
+    await session.sendKeys("Tab");
+    await session.waitForAllText(["ORCHID_FOLLOW_ON", "tab to browse"], 5_000);
+    await session.sendLiteralText("[");
+    await session.waitForText("ORCHID_SIDE_ANSWER", 5_000);
+    await session.sendLiteralText("]");
+    await session.waitForText("ORCHID_FOLLOW_ON", 5_000);
+    await session.sendKeys("Escape");
+    await session.waitForPane((view) => !view.includes("ORCHID_FOLLOW_ON"), 5_000);
+    await session.sendText("/btw");
+    await session.waitForAllText(["NEW_SIDE_THREAD", "f to fork"], 5_000);
+    expect(fake.requestCount()).toBe(4);
+    await session.sendKeys("x");
+    await session.waitForPane((pane) => pane.includes("NEW_SIDE_THREAD") && !pane.includes("What plant did I pick?"), 5_000);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => !pane.includes("NEW_SIDE_THREAD"), 5_000);
+    main.release("MAIN_TURN_DONE");
+    await session.waitForReplyAndTurnEnd("MAIN_TURN_DONE", 10_000);
+
+    await session.sendText("Keep going.");
+    await session.waitForReplyAndTurnEnd("MAIN_FOLLOWUP_DONE", 10_000);
+    expect(fake.requestCount()).toBe(5);
+    const followup = fake.requests[4]!.body;
+    expect(followup).toContain("MAIN_TURN_DONE");
+    for (const sideText of ["What plant did I pick?", "ORCHID_SIDE_ANSWER", "ORCHID_FOLLOW_ON", "NEW_SIDE_THREAD"]) {
+      expect(followup).not.toContain(sideText);
+    }
+  }, TEST_TIMEOUT);
+
+  test("/btw double Escape is opt-in and keeps an unsent draft", async () => {
+    const fixture = createModelsMenuFixture();
+    writeFileSync(fixture.settingsPath, JSON.stringify({ btw_double_esc_to_close: true }));
+    session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: fixture.stderrPath,
+      env: { HOME: fixture.home, FX_AUTO_UPGRADE: "0" },
+      width: 105,
+      height: 35,
+    });
+    await session.waitForComposer(10_000);
+    await session.sendText("/btw");
+    await session.waitForText("esc twice to close", 5_000);
+    await session.sendLiteralText("keep  two spaces");
+    await session.waitForText("keep  two spaces", 5_000);
+
+    // Pace separate key deliveries rather than sending one ESC-prefixed sequence.
+    for (const delay of [170, 360, 700]) {
+      await session.sendKeys("Escape");
+      await Bun.sleep(delay);
+      const openPane = await session.capturePane();
+      expect(openPane).toContain("esc twice to close");
+      expect(openPane).toContain("keep  two spaces");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("esc twice to close"), 5_000);
+      await session.sendText("/btw");
+      await session.waitForAllText(["esc twice to close", "keep  two spaces"], 5_000);
+    }
+  }, TEST_TIMEOUT);
+
+  test("/btw nudges after five follow-ups and forks only the side thread into a new chat", async () => {
+    const fixture = createModelsMenuFixture();
+    gateway = startFakeGateway([
+      fakeGatewayFinalText("MAIN_ORIGINAL"), fakeGatewayFinalText("SIDE_START"),
+      ...Array.from({ length: 5 }, (_, i) => fakeGatewayFinalText(`SIDE_FOLLOW_${i + 1}`)),
+      fakeGatewayFinalText("FORK_CONTINUED"),
+    ]);
+    const fake = gateway;
+    session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: fixture.stderrPath,
+      env: {
+        HOME: fixture.home,
+        AI_GATEWAY_API_KEY: "side-question-test-fixture",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+      },
+      width: 110,
+      height: 36,
+    });
+    const hint = "you may want to fork this to its own chat!";
+    await session.waitForComposer(10_000);
+    await session.sendText("Stay on the main task.");
+    await session.waitForReplyAndTurnEnd("MAIN_ORIGINAL", 10_000);
+    await session.sendText("/btw Initial side question");
+    await session.waitForText("SIDE_START", 10_000);
+    for (let i = 1; i <= 5; i++) {
+      await session.sendKeys("i");
+      await session.sendText(`Continue the side topic, number ${i}`);
+      const pane = await session.waitForText(`SIDE_FOLLOW_${i}`, 10_000);
+      if (i < 5) expect(pane).not.toContain(hint);
+    }
+    await session.waitForAllText(["f to fork", hint], 5_000);
+    await session.sendKeys("f");
+    await session.waitForPane((pane) => pane.includes("SIDE_FOLLOW_5") && !pane.includes("f to fork"), 10_000);
+    expect(fake.requestCount()).toBe(7);
+    await session.sendText("Ask the fork another question.");
+    await session.waitForReplyAndTurnEnd("FORK_CONTINUED", 10_000);
+    expect(fake.requests[7]!.body).toContain("MAIN_ORIGINAL");
+    expect(fake.requests[7]!.body).toContain("SIDE_START");
+    expect(fake.requests[7]!.body).toContain("SIDE_FOLLOW_5");
+  }, TEST_TIMEOUT);
+
   test(
     "a command that needs an argument waits for it when chosen from the slash menu, and /rename runs without one",
     async () => {

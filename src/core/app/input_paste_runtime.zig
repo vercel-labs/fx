@@ -27,6 +27,7 @@ const LateComposerWrite = provider_picker_runtime.LateComposerWrite;
 const status_note = @import("../output/status_note.zig");
 
 pub const PasteCaptureTarget = struct {
+    side_chat: bool = false,
     owner: paste_framing.Owner,
     buffer_limit: usize,
     /// How many key fields had opened when the paste began
@@ -334,7 +335,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         /// The capture target for a paste that starts now (`pasteOwner`).
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
-            return captureTargetForOwner(app, agent, pasteOwner(app, agent), max_input_len);
+            var target = captureTargetForOwner(app, agent, pasteOwner(app, agent), max_input_len);
+            if (comptime @hasDecl(App, "sideChatOwnsInput")) {
+                if (target.owner == .composer and app.sideChatOwnsInput()) {
+                    target.side_chat = true;
+                    target.buffer_limit = app.side_chat.composer.replacementState(null).availableBytesForSelectionOrInsertion(@import("side_question.zig").question_bytes);
+                }
+            }
+            return target;
         }
 
         /// The owner of a paste that starts now: whichever prompt or the
@@ -383,6 +391,10 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 &app.input_runtime.text_scalar,
                 "paste_started",
             );
+            if (comptime @hasField(App, "side_chat")) {
+                app.side_chat.paste_scope = if (capture.side_chat) app.side_chat.scope_generation else null;
+                if (capture.side_chat) app.side_chat.composer.text_scalar = .{};
+            }
             app.input_runtime.paste.begin(capture.owner, capture.buffer_limit);
             app.input_runtime.paste.key_entries_opened = capture.key_entries_opened;
             app.input_runtime.paste.key_entry_held = capture.key_entry_held;
@@ -613,6 +625,23 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         pub fn finishPaste(app: *App, agent: *AppAgent, max_input_len: usize) !void {
             const paste = &app.input_runtime.paste;
+            if (comptime @hasField(App, "side_chat")) {
+                if (app.side_chat.paste_scope) |scope| {
+                    app.side_chat.paste_scope = null;
+                    defer paste.finishHandled();
+                    defer app.shell.render_requests.request(.footer);
+                    if (scope != app.side_chat.scope_generation or !app.sideChatActive()) return;
+                    if (paste.overflow_bytes > 0) {
+                        app.side_chat.notice = "Side question is too long.";
+                    } else if (onlyDroppedBytes(app)) {
+                        app.side_chat.notice = "That paste had no supported text.";
+                    } else {
+                        const bytes = text_utils.normalizeLineEndingsInPlace(paste.buffer.items);
+                        try app.side_chat.insert(app.alloc, bytes);
+                    }
+                    return;
+                }
+            }
             const late = composerPasteVerdict(app, paste.owner, paste.key_entries_opened, paste.key_entry_held);
             if (late != .lands) return dropComposerPasteOverKeyField(app, late);
             // A sign-in paste with nowhere to go is dropped with one notice,

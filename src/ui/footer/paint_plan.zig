@@ -35,6 +35,7 @@ const question_ui = @import("question_ui.zig");
 const wait_card_ui = @import("wait_card_ui.zig");
 const render_input = @import("render_input.zig");
 const row_text = @import("row_text.zig");
+const side_chat = @import("side_chat_presentation.zig");
 const list_window = @import("../../core/shared/list_window.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
@@ -585,13 +586,32 @@ fn pushSteeringRows(
     plan: PaintPlan,
     ctx: render_input.RenderContext,
     width: u16,
+    terminal_rows: u16,
 ) !void {
-    if (ctx.steering_messages.len == 0 or
-        !plan.footer.banner_active or
-        plan.footer.banner_rows == 0) return;
+    if (!plan.footer.banner_active or plan.footer.banner_rows == 0) return;
+    const chat_rows = if (ctx.side_chat != null) @min(plan.footer.banner_rows, side_chat.reserved(ctx.side_chat.?, width, terminal_rows)) else 0;
+    const steering_rows = plan.footer.banner_rows - chat_rows;
+    if (steering_rows > 0 and ctx.steering_messages.len > 0) try pushQueuedSteeringRows(alloc, frame, plan, ctx, width, steering_rows);
+    if (ctx.side_chat) |pane| {
+        const content = side_chat.Rows.init(pane, width, chat_rows);
+        var index: u16 = 0;
+        while (index < chat_rows) : (index += 1) {
+            var row = try content.compose(alloc, pane, width, index, chat_rows);
+            try pushFooterBandRow(alloc, frame, plan, plan.footer.banner + steering_rows + index, &row);
+        }
+    }
+}
 
-    const gap_rows: u16 = @intFromBool(plan.footer.banner_rows > 1);
-    const steering_row_budget = plan.footer.banner_rows -| gap_rows;
+fn pushQueuedSteeringRows(
+    alloc: Allocator,
+    frame: *footer_viewport.ComposedFooterFrame,
+    plan: PaintPlan,
+    ctx: render_input.RenderContext,
+    width: u16,
+    steering_rows: u16,
+) !void {
+    const gap_rows: u16 = @intFromBool(steering_rows > 1);
+    const steering_row_budget = steering_rows -| gap_rows;
     const layout = render_input.bannerLayout(
         ctx.steering_messages,
         width,
@@ -642,7 +662,7 @@ fn pushSteeringRows(
         }
     }
 
-    if (painted < plan.footer.banner_rows) {
+    if (painted < steering_rows) {
         var gap: std.ArrayList(u8) = .empty;
         try pushFooterBandRow(
             alloc,
@@ -695,7 +715,7 @@ pub fn composeFooterFrame(
     var frame = footer_viewport.ComposedFooterFrame{};
     errdefer frame.deinit(alloc);
 
-    try pushSteeringRows(alloc, &frame, plan, ctx, shell.layout.cols);
+    try pushSteeringRows(alloc, &frame, plan, ctx, shell.layout.cols, shell.layout.rows);
 
     const needs_top_divider = !input.input_visible or input.composer_top_chrome_rows > 0;
     if (needs_top_divider) {
@@ -722,7 +742,10 @@ pub fn composeFooterFrame(
             .image_tokens = ctx.input.entities.image_tokens.items,
             .skill_tokens = ctx.input.entities.skill_tokens.items,
             .selection = standalone_selection,
-        }, ctx.inline_completion_suffix);
+        }, if (ctx.side_chat) |pane| (if (ctx.input.edit_state.input.items.len == 0)
+            (if (pane.editing) (if (pane.current() == null) "Ask a side question…" else "Ask a follow-up…") else "i to reply")
+        else
+            "") else ctx.inline_completion_suffix);
         cursor_row = cursor.row;
         cursor_col = cursor.col;
     }
@@ -1122,6 +1145,7 @@ pub fn composeFooterFrame(
 
     if (input.input_visible) {
         frame.cursor = .{ .row = cursor_row, .col = cursor_col };
+        if (ctx.side_chat) |pane| frame.cursor_visible = pane.editing;
     } else {
         // Phone terminal apps scroll the view only far enough to keep the
         // cursor above the on-screen keyboard, so a hidden cursor waits on the
@@ -1273,7 +1297,7 @@ fn composeFileApprovalFooterFrame(
     var frame = footer_viewport.ComposedFooterFrame{};
     errdefer frame.deinit(alloc);
 
-    try pushSteeringRows(alloc, &frame, plan, input.ctx, shell.layout.cols);
+    try pushSteeringRows(alloc, &frame, plan, input.ctx, shell.layout.cols, shell.layout.rows);
 
     const profile_top = plan.footer.top_divider;
     const allocated_rows = plan.footer.hint - profile_top + 1;

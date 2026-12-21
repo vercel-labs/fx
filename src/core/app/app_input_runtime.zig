@@ -1231,11 +1231,17 @@ pub fn Runtime(comptime App: type) type {
             // event routes. A replayed byte arrives as its own ingress without
             // a chord, so a byte such as 6 never reads as Ctrl+F here.
             if (ingress.chord) |chord| {
-                if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return ingress.replay_byte_after_routing;
+                const side_owns = if (comptime @hasDecl(App, "sideChatOwnsInput")) app.sideChatOwnsInput() else false;
+                if (!side_owns and !ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return ingress.replay_byte_after_routing;
                 // A named key that fx ignores, such as an unbound Alt chord or
                 // a bound one that does not run while a turn runs, is still a
                 // key the person pressed, so it ends every armed double press.
-                if (ingressIgnored(ingress)) endArmedPresses(app, "ignored_key");
+                if (ingressIgnored(ingress)) {
+                    endArmedPresses(app, "ignored_key");
+                    if (comptime @hasDecl(App, "sideChatOwnsInput")) {
+                        if (side_owns) app.side_chat.cancelCloseGesture();
+                    }
+                }
             }
 
             var replay_byte = ingress.replay_byte_after_routing;
@@ -1951,6 +1957,88 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        pub fn sideChatCanTakeKeys(app: *App, agent: *AppAgent) bool {
+            return !app.shell.transcriptPresentationDepth().active() and
+                !modalPromptShows(app, agent) and !authPickerShows(app, agent) and
+                composer_menus.top(app, agent) == null and activeCompactCommandMenu(app) == null;
+        }
+
+        fn scrollSideChat(app: *App, older: bool) void {
+            const presentation = @import("../../ui/footer/side_chat_presentation.zig");
+            const layout = app.shell.layout;
+            const pane = app.side_chat.view();
+            const limit = presentation.maxScroll(pane, layout.cols, presentation.reserved(pane, layout.cols, layout.rows));
+            app.side_chat.scroll(older, limit);
+        }
+
+        fn routeSideChatByte(app: *App, raw: input_action.RawTerminalInput) !bool {
+            if (comptime !@hasDecl(App, "sideChatOwnsInput")) return false;
+            if (!app.sideChatOwnsInput()) return false;
+            defer app.shell.render_requests.request(.footer);
+            const chat = &app.side_chat;
+            chat.cancelCloseGesture();
+            if (!chat.editing and raw.byte == 22) {
+                chat.notice = "Use your terminal's Paste command here.";
+                return true;
+            }
+            if (!chat.editing) {
+                switch (raw.byte) {
+                    '\r', '\n' => if (!chat.double_esc_to_close) chat.close(),
+                    '[' => chat.navigate(.previous, false),
+                    ']' => chat.navigate(.next, false),
+                    '\t' => chat.navigate(.previous, true),
+                    'c' => if (chat.view().current()) |exchange| {
+                        if (exchange.answer) |answer| try app_commands.Handlers(App).copyReply(app, answer);
+                    },
+                    'f' => if (chat.selected == chat.history.items.len -| 1) try app.forkSideChat(),
+                    'x' => chat.clearHistory(app.alloc),
+                    'i' => chat.editing = true,
+                    14 => chat.navigate(.new, false), // Ctrl+N
+                    3 => chat.close(),
+                    else => {},
+                }
+                return true;
+            }
+            switch (raw.byte) {
+                '\r', '\n' => try app.submitSideChat(),
+                3 => chat.close(),
+                14 => chat.navigate(.new, false),
+                22 => chat.notice = "Use your terminal's Paste command here.",
+                8, 127 => try chat.edit(app.alloc, .delete_backward),
+                else => if (raw.composer_shortcut) |action| {
+                    try chat.edit(app.alloc, action);
+                } else if (raw.byte >= 32) try chat.typeByte(app.alloc, raw.byte),
+            }
+            return true;
+        }
+
+        fn routeSideChatAction(app: *App, action: input_action.Action, shortcut: ?input_action.ShortcutAction) !bool {
+            if (comptime !@hasDecl(App, "sideChatOwnsInput")) return false;
+            if (!app.sideChatOwnsInput()) return false;
+            if (action != .escape and action != .remapped_byte) app.side_chat.cancelCloseGesture();
+            switch (action) {
+                .paste_start, .paste_end, .remapped_byte => return false,
+                .escape => app.side_chat.pressEscapeToClose(io_mod.milliTimestamp()),
+                .mouse_wheel => |direction| scrollSideChat(app, direction == .up),
+                .cursor_up => scrollSideChat(app, false),
+                .cursor_down => scrollSideChat(app, true),
+                .toggle_permission_mode => if (!app.side_chat.editing) app.side_chat.navigate(.next, true), // Shift+Tab
+                else => if (shortcut) |edit| {
+                    const browse = if (edit == .move and edit.move.extend_selection) switch (edit.move.kind) {
+                        .character_left, .character_right => true,
+                        else => false,
+                    } else false;
+                    if (browse and !app.side_chat.editing) {
+                        app.side_chat.navigate(if (edit.move.kind == .character_left) .previous else .next, false);
+                    } else if (app.side_chat.editing or (edit == .move and (edit.move.kind == .page_up or edit.move.kind == .page_down))) {
+                        try app.side_chat.edit(app.alloc, edit);
+                    }
+                },
+            }
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
+
         fn handleRawTerminalInputWithLimits(
             app: *App,
             agent: *AppAgent,
@@ -1992,6 +2080,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return endArmedExitOnCtrlC(app, byte);
+            if (try routeSideChatByte(app, raw)) return endArmedExitOnCtrlC(app, byte);
             if (try routeUpgradeShortcut(app, agent, byte)) return;
             // A byte that a prompt lets through, such as Ctrl+U past `/fork`'s
             // question or a wait card, moves no picker and closes no menu
@@ -2065,6 +2154,8 @@ pub fn Runtime(comptime App: type) type {
                 .escape => disarmCtrlCExit(app, "semantic_action"),
                 else => if (!notAKey(resolved)) endArmedPresses(app, "semantic_action"),
             }
+
+            if (try routeSideChatAction(app, resolved, composer_shortcut)) return .done;
 
             if (resolved == .escape) {
                 if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
@@ -2153,7 +2244,7 @@ pub fn Runtime(comptime App: type) type {
                 // the composer refuses changes nothing, as with a paste event.
                 const target = paste_rt.pasteCaptureTarget(app, screen_agent, max_input_len);
                 if (target.owner == .composer and !target.key_entry_held) {
-                    dismissActiveMenusThenRedraw(app, screen_agent);
+                    if (!target.side_chat) dismissActiveMenusThenRedraw(app, screen_agent);
                 }
                 paste_rt.beginPaste(app, screen_agent, max_input_len);
                 return .done;

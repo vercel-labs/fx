@@ -52,6 +52,7 @@ pub const std_options: std.Options = .{
 
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
+const side_question = @import("core/app/side_question.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("core/auth/command_auth.zig");
 const api_key_validator = @import("core/auth/api_key_validator.zig");
@@ -482,6 +483,7 @@ const App = struct {
     const InputAppRuntime = app_input_runtime.Runtime(Self);
     const InputFullTranscriptRuntime = input_full_transcript_runtime.Runtime(Self);
     const InputSubmitRuntime = input_submit_runtime.SubmitRuntime(Self);
+    const SideChatRuntime = side_question.Runtime(Self);
     const NotificationAppRuntime = app_notification_runtime.Runtime(
         Self,
         builtin_hooks.notifications.provider(Self),
@@ -898,6 +900,7 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    side_chat: side_question.Chat = .{},
     /// The browser opens and `/copy` that run off the input loop
     /// (app_host_calls.zig).
     host_calls: app_host_calls.State = .{},
@@ -1553,6 +1556,7 @@ const App = struct {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
+        if (self.side_chat.job) |job| job.cancel();
         // Before taking owed notices and handing the terminal back, write any
         // transcript rows still owed to the primary screen/scrollback (for
         // example Ctrl+D directly from Ctrl+O after text streamed while it was
@@ -1770,6 +1774,7 @@ const App = struct {
     /// the cooperative host. Native interactive exit uses
     /// `shutdownForProcessExit`.
     pub fn deinit(self: *App) void {
+        self.side_chat.deinit(self.alloc);
         // Shutdown is main's own; its subagents stop in stopChildren and
         // shutdownChildren. Main is named here, not found as the agent on
         // screen, so quitting from a subagent's screen stops main.
@@ -2533,6 +2538,9 @@ const App = struct {
     }
 
     pub fn acceptPresentedPrompt(self: *App, agent: *agents.Agent, turn_id: u64) !void {
+        if (agent.submission.pending) |pending| {
+            if (pending.draft.turn_id == turn_id) agent.stream.noteTurnInput(pending.draft.prompt);
+        }
         try InputSubmitRuntime.acceptPresentedPrompt(self, agent, turn_id);
     }
 
@@ -2549,6 +2557,7 @@ const App = struct {
     }
 
     pub fn writeUserPromptCard(self: *App, agent: *agents.Agent, user: types.UserTurn) !void {
+        if (agent.stream.active) agent.stream.noteTurnInput(user.text);
         try self.writeUserPromptCardWithSpacing(user, agent.session.historyLen() > 0);
     }
 
@@ -2560,6 +2569,7 @@ const App = struct {
         skill_display_spans: []const worker_runtime.SkillDisplaySpan,
     ) !void {
         _ = skill_bindings;
+        if (agent.stream.active) agent.stream.noteTurnInput(user.text);
         const skill_tokens = try promptCardSkillTokensFromDisplaySpans(self.alloc, skill_display_spans);
         defer if (skill_tokens.len > 0) self.alloc.free(skill_tokens);
         try self.writeUserPromptCardWithSpacingAndSkillTokens(user, agent.session.historyLen() > 0, skill_tokens);
@@ -4180,6 +4190,30 @@ const App = struct {
         return self.shell.replaceTrailingTranscriptLineSilent(self.alloc, text);
     }
 
+    pub fn askSideQuestion(self: *App, input: []const u8) !void {
+        if (comptime host_target.is_wasm or build_options.libfx) {
+            return self.shell.writeNotice(self.alloc, &self.metrics, .{ .topic = "btw", .tone = .warning, .body = "Side questions are available in the native terminal." }, true);
+        }
+        try SideChatRuntime.open(self, input, .command);
+    }
+
+    pub const sideChatActive = SideChatRuntime.active;
+
+    pub fn sideChatOwnsInput(self: *App) bool {
+        return self.sideChatActive() and InputAppRuntime.sideChatCanTakeKeys(self, self.screenAgent());
+    }
+
+    pub fn submitSideChat(self: *App) !void {
+        if (comptime host_target.is_wasm or build_options.libfx) return;
+        // The side editor never enters the main prompt dispatcher.
+        try SideChatRuntime.open(self, self.side_chat.composer.edit_state.input.items, .composer);
+    }
+
+    pub fn forkSideChat(self: *App) !void {
+        if (comptime host_target.is_wasm or build_options.libfx) return;
+        try SideChatRuntime.fork(self);
+    }
+
     pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, record: bool) !void {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
         // Owed at the exit only when it went to the transcript the person is looking at. A hidden agent's tick puts
@@ -4848,6 +4882,7 @@ const App = struct {
         }
 
         if (comptime !host_target.is_wasm) {
+            try SideChatRuntime.poll(self);
             try SessionAppRuntime.pollSessionPicker(self, self.screenAgent());
             if (try AgentsAppRuntime.pollSessionTitles(self)) {
                 RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
@@ -8974,6 +9009,7 @@ test {
     _ = @import("core/app/app_input_runtime.zig");
     _ = input_submit_runtime;
     _ = @import("core/app/app_lifecycle.zig");
+    _ = @import("core/app/side_question.zig");
     _ = @import("core/app/model_cache_runtime.zig");
     _ = @import("core/app/app_process_runtime.zig");
     _ = @import("core/app/app_render_runtime.zig");
