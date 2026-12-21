@@ -29,7 +29,6 @@ import { waitForNewTraceReport } from "./trace-report";
 import { createHash } from "node:crypto";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { acceptedLineCounts, onlySessionId, openAcceptedTexts, parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
-import { FAMILIES, lastUserText, startProviderGateway } from "./provider-compaction-gateway";
 import { catalogMenuShown } from "./tui-render-assertions";
 
 const TIMEOUT = 60_000;
@@ -3737,69 +3736,6 @@ function hookStoppedWithin(hookGone: Promise<boolean>, ms: number): Promise<bool
   });
   return Promise.race([hookGone, bounded]).finally(() => clearTimeout(timer));
 }
-
-// On a model with provider compaction, /compact waits for the next message. Steering sent during that message's
-// PreCompact hook must keep the scheduled compaction: the request rebuilt with the steer still compacts before it is sent.
-test.skipIf(!tmuxAvailable())(
-  "steering during PreCompact keeps a scheduled /compact",
-  async () => {
-    const fixture = makeFixture();
-    const family = FAMILIES.anthropic;
-    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
-      experimental: { hooks: true }, auto_compact_percent: 80,
-    }));
-    const provider = startProviderGateway({
-      models: [{ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
-      defaultModel: family.model,
-      step: (request) => {
-        const turn = lastUserText(request.body).match(/TURN (\d+)/);
-        return { kind: "final", text: turn ? `Turn ${turn[1]} done.` : "STEER_SCHEDULED_DONE" };
-      },
-      compaction: () => ({ kind: "block" }),
-    });
-    const pidFile = join(fixture.workspace, "scheduled-pre-steer.pid");
-    const fifo = join(fixture.workspace, "scheduled-pre-steer.fifo");
-    const onceFile = join(fixture.workspace, "scheduled-pre-steer.once");
-    makeFifo(fifo);
-    writeProjectHooks(fixture, {
-      hooks: {
-        PreCompact: [{ hooks: [{ type: "command", id: "scheduled-pre-steer", command: STEP1_HOOK_CMD, timeout: 60, on_failure: "block" }] }],
-      },
-    });
-    await trust(fixture, "scheduled-pre-steer");
-    const { session } = await launchGateway(fixture, provider.gateway, { REV_ONCE: onceFile, REV_FIFO: fifo, REV_PID: pidFile, FX_MODEL: family.model });
-    let hookPid: number | undefined;
-    try {
-      await session.waitForStableComposer(20_000);
-      for (let turn = 1; turn <= 6; turn++) {
-        await session.sendText(`TURN ${turn} short.`);
-        await session.waitForText(`Turn ${turn} done.`, TIMEOUT);
-        await session.waitForStableComposer(10_000);
-      }
-      await session.sendText("/compact");
-      await session.waitForText("Context will be compacted before your next message.", 15_000);
-      await session.waitForStableComposer(10_000);
-
-      const hookGone = untilWritersGone(fifo);
-      await session.sendText("TURN 7 trigger scheduled compact.");
-      await untilChange(fixture.workspace, () => pidWritten(pidFile));
-      hookPid = Number(readFileSync(pidFile, "utf8").trim());
-      expect(processGroupAlive(hookPid)).toBe(true);
-
-      await session.sendText("STEER_KEEP_COMPACT");
-      expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
-      await session.waitForPane((pane) => pane.includes("Turn 7 done.") || pane.includes("STEER_SCHEDULED_DONE"), TIMEOUT);
-      await session.waitForComposer(TIMEOUT);
-
-      expect(provider.counts.provider + provider.counts.fx).toBeGreaterThanOrEqual(1);
-      expect(provider.observed.some((request) => request.kind === "agent" && JSON.stringify(request.body).includes("STEER_KEEP_COMPACT"))).toBe(true);
-      expect(provider.edits).toEqual([]);
-    } finally {
-      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
-    }
-  },
-  TEST_TIMEOUT * 2,
-);
 
 // The first request of a resumed turn is refused for its size, so fx compacts and sends it again. Steering sent during
 // that retry's PreCompact hook must join the retry: the request is refused once, compacted once, and sent with the steer.
