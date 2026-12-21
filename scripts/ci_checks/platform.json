@@ -168,8 +168,11 @@
         "macos-sdk-native"
       ],
       "measure": {
-        "libfx": []
+        "libfx": [
+          "npm run --prefix sdk test:node-napi"
+        ]
       },
+      "seconds": 60,
       "why": "macOS arm64 native libfx Node-API addon build and load test (replaces the sdk_native branch of macos.yml)."
     },
     "tsan": {

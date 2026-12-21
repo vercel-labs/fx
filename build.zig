@@ -58,6 +58,12 @@ pub fn build(b: *std.Build) void {
         "strip",
         "Strip the fx executable's symbols (default: on outside Debug and ThreadSanitizer builds)",
     ) orelse (optimize != .debug and !sanitize_thread);
+    // The nightly coverage map's build (src/coverage_runtime.zig).
+    const coverage_dir = b.option(
+        []const u8,
+        "coverage",
+        "Record which code each fx process or libfx addon runs, into this folder",
+    );
 
     const git_commit = readGitCommit(b);
     const build_number = readBuildNumber(b);
@@ -129,19 +135,8 @@ pub fn build(b: *std.Build) void {
 
     attachColdBlobs(b, exe.root_module);
     attachProtocol(b, exe.root_module);
-    // The nightly coverage map's build (src/coverage_runtime.zig).
-    if (b.option([]const u8, "coverage", "Record which code each fx process runs, into this folder")) |coverage_dir| {
-        const coverage_options = b.addOptions();
-        coverage_options.addOption([]const u8, "dir", coverage_dir);
-        const coverage_runtime = b.createModule(.{
-            .root_source_file = b.path("src/coverage_runtime.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        coverage_runtime.addImport("coverage_options", coverage_options.createModule());
-        exe.sanitize_coverage_trace_pc_guard = true;
-        exe.root_module.addObject(b.addObject(.{ .name = "coverage_runtime", .root_module = coverage_runtime }));
+    if (coverage_dir) |dir| {
+        attachCoverage(b, exe, target, optimize, dir, false);
     }
     b.installArtifact(exe);
 
@@ -309,7 +304,7 @@ pub fn build(b: *std.Build) void {
         addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel, libfx_symbols);
     }
     if (napi_surface != .none) {
-        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel, libfx_symbols);
+        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel, libfx_symbols, coverage_dir);
     }
 
     // --- file_index search benchmark ---
@@ -668,6 +663,28 @@ fn addWasmArtifact(
 /// scripts/pgso/addon.py makes it smaller with a profile, not with ReleaseSmall.
 const napi_optimize: std.lang.Optimize = .safe;
 
+fn attachCoverage(
+    b: *std.Build,
+    compile: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    coverage_dir: []const u8,
+    pic: bool,
+) void {
+    const coverage_options = b.addOptions();
+    coverage_options.addOption([]const u8, "dir", coverage_dir);
+    const coverage_runtime = b.createModule(.{
+        .root_source_file = b.path("src/coverage_runtime.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = pic,
+    });
+    coverage_runtime.addImport("coverage_options", coverage_options.createModule());
+    compile.sanitize_coverage_trace_pc_guard = true;
+    compile.root_module.addObject(b.addObject(.{ .name = "coverage_runtime", .root_module = coverage_runtime }));
+}
+
 fn addNapiArtifact(
     b: *std.Build,
     surface: NapiSurface,
@@ -676,6 +693,7 @@ fn addNapiArtifact(
     app_version: []const u8,
     update_channel: UpdateChannel,
     keep_symbols: bool,
+    coverage_dir: ?[]const u8,
 ) void {
     const napi_options = b.addOptions();
     napi_options.addOption([]const u8, "git_commit", git_commit);
@@ -716,7 +734,7 @@ fn addNapiArtifact(
             .omit_frame_pointer = false,
             .unwind_tables = .none,
             .error_tracing = false,
-            .strip = !keep_symbols,
+            .strip = !keep_symbols and coverage_dir == null,
         }),
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
@@ -736,6 +754,9 @@ fn addNapiArtifact(
     lib.linker_allow_shlib_undefined = true;
     attachColdBlobs(b, lib.root_module);
     attachProtocol(b, lib.root_module);
+    if (coverage_dir) |dir| {
+        attachCoverage(b, lib, target, napi_optimize, dir, true);
+    }
 
     const install = b.addInstallArtifact(lib, .{ .dest_sub_path = "libfx.node" });
     const step = b.step("libfx-napi", "Build the libfx Node-API core addon");

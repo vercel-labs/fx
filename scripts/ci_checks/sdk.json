@@ -49,8 +49,28 @@
         "sdk-browser-wasm"
       ],
       "measure": {
-        "libfx": []
+        "libfx": [
+          "npm run --prefix sdk test:node-napi",
+          "node sdk/tests/test-minimal-api.mjs",
+          "node sdk/tests/test-host-tools.mjs native",
+          "node sdk/tests/test-hooks.mjs native",
+          "env LIBFX_TEST_HOOKS=1 node sdk/tests/test-agent-steering.mjs native",
+          "node sdk/tests/test-host-tool-cancel.mjs native",
+          "node sdk/tests/test-mcp-adapter.mjs stdio native",
+          "node sdk/tests/test-skills-adapter.mjs disk native",
+          "node sdk/tests/test-durable.mjs memory native",
+          "env LIBFX_TEST_HOOKS=1 node sdk/tests/test-durable.mjs memory native",
+          "node sdk/tests/test-durable.mjs local native",
+          "node sdk/tests/test-agent-steering-tool.mjs native",
+          "node sdk/tests/test-durable.mjs world native",
+          "node sdk/tests/test-durable-provider-crash.mjs native",
+          "node sdk/tests/test-durable-sigterm.mjs",
+          "node sdk/tests/test-world-persistence.mjs sdk/durable native",
+          "bun sdk/tests/test-tool-contract.mjs native",
+          "bun sdk/tests/test-libfx-benchmark.mjs"
+        ]
       },
+      "seconds": 480,
       "why": "libfx WebAssembly and Node-API builds, Node/Bun/Browser test suites, PGSO addon qualification, and package guards."
     },
     "sdk-model": {
@@ -91,8 +111,29 @@
         "sdk-model"
       ],
       "measure": {
-        "libfx": []
+        "libfx": [
+          "tests/tla/sdk/check.sh",
+          "bun tests/tla/drivers/drive-steer.mjs ideal --walks 4 --seed 2",
+          "bun tests/tla/drivers/drive-steer.mjs faults --walks 4 --seed 4",
+          "bun tests/tla/drivers/drive-steer.mjs faults --walks 4 --seed 4 --hooks",
+          "bun tests/tla/drivers/drive.mjs send --walks 6",
+          "bun tests/tla/drivers/drive.mjs send --walks 4 --seed 3 --hooks",
+          "bun tests/tla/drivers/drive.mjs lookup --walks 6 --seed 7",
+          "bun tests/tla/drivers/drive.mjs send --walks 4 --seed 3 --durability world",
+          "bun tests/tla/drivers/drive.mjs lookup --walks 4 --seed 9 --durability world",
+          "bun tests/tla/drivers/drive.mjs write --walks 4 --seed 4",
+          "bun tests/tla/drivers/drive.mjs cutoff --walks 4 --seed 5",
+          "bun tests/tla/drivers/drive.mjs handoff --walks 4 --seed 7",
+          "bun tests/tla/drivers/drive.mjs leased --walks 6 --seed 12",
+          "bun tests/tla/drivers/drive.mjs queue --walks 6 --seed 4",
+          "bun tests/tla/drivers/drive-intake.mjs --walks 8 --seed 1",
+          "bun tests/tla/drivers/drive-intake.mjs --walks 6 --seed 2 --durability world",
+          "bun tests/tla/drivers/drive-images.mjs --walks 6 --seed 1",
+          "bun tests/tla/drivers/drive-agents.mjs --walks 10 --seed 11",
+          "bun tests/tla/drivers/drive-tenants.mjs --walks 10 --seed 11"
+        ]
       },
+      "seconds": 600,
       "why": "libfx durable-session TLA+ model checks and state-graph drivers, split across ten parallel driver shards."
     },
     "examples": {

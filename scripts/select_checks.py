@@ -85,7 +85,7 @@ MAX_SHARDS = 64
 # Supported kinds for a group's `measure` field.
 # - "e2e": union of the named E2E files' map entries (list or JSON file path).
 # - "commands": shell commands run from repo root against coverage zig-out/bin/fx.
-# - "libfx": reserved for SDK libfx coverage measurement (not yet measured).
+# - "libfx": shell commands run from repo root against coverage zig-out/lib/libfx.node.
 # - "zig-test": reserved for Zig test / fuzz target coverage measurement (not yet measured).
 MEASURE_KINDS = ("e2e", "commands", "libfx", "zig-test")
 
@@ -245,12 +245,12 @@ def _parse_measure(raw: object, source: str, name: str) -> Measure:
         if isinstance(value, list) and value and all(_valid_e2e_file(item) for item in value):
             return Measure(kind, tuple(value))
         raise SelectError(f"{source}: {name}.measure.e2e must be a non-empty list of *.test.ts names or a .json path")
-    if kind == "commands":
+    if kind in ("commands", "libfx"):
         if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
-            raise SelectError(f"{source}: {name}.measure.commands must be a non-empty list of non-empty shell commands")
+            raise SelectError(f"{source}: {name}.measure.{kind} must be a non-empty list of non-empty shell commands")
         return Measure(kind, tuple(value))
-    # Reserved kinds ("libfx", "zig-test"): accept string, list of strings, or dict
-    # so the next helpers can populate them without changing the selector schema.
+    # Reserved kind ("zig-test"): accept string, list of strings, or dict
+    # so the next helper can populate it without changing the selector schema.
     if isinstance(value, str):
         return Measure(kind, value)
     if isinstance(value, list) and all(isinstance(item, str) and item for item in value):

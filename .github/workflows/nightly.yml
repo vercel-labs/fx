@@ -145,6 +145,12 @@ jobs:
       - name: Name the coverage folder
         run: printf 'COVERAGE_FOLDER=%s/fx-coverage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
 
+      # build.zig locates node_api.h through the node on PATH for libfx-napi.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
       - name: Setup Zig
         id: zig
         uses: ./.github/actions/setup-zig
@@ -153,9 +159,11 @@ jobs:
           cache-key: pr-build-ReleaseSafe
 
       # The addresses map back to source lines only with the debug
-      # information, so the build keeps it.
+      # information, so both builds keep it.
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dstrip=false -Dcoverage="$COVERAGE_FOLDER"
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dstrip=false -Dcoverage="$COVERAGE_FOLDER"
+          zig build libfx-napi -Dnapi-surface=core -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline -Dcoverage="$COVERAGE_FOLDER"
 
       - name: Plan the coverage jobs
         id: plan
@@ -166,6 +174,14 @@ jobs:
         with:
           name: fx-linux-x86_64-coverage
           path: zig-out/bin/fx
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Share libfx addon with the coverage jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfx-linux-x64-coverage
+          path: zig-out/lib/libfx.node
           if-no-files-found: error
           retention-days: 1
 
@@ -283,19 +299,38 @@ jobs:
         run: bun install --frozen-lockfile
         working-directory: tests/e2e
 
-      - name: Setup Node for MCP conformance
-        if: contains(matrix.checks, 'group:mcp-conformance')
+      - name: Setup Node for MCP conformance and libfx measurements
+        if: contains(matrix.checks, 'group:mcp-conformance') || contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
 
       - name: Install isolated MCP conformance package
         if: contains(matrix.checks, 'group:mcp-conformance')
         run: npm ci
         working-directory: tests/e2e/conformance
 
+      - name: Download libfx coverage addon
+        if: contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
+        uses: actions/download-artifact@v4
+        with:
+          name: libfx-linux-x64-coverage
+          path: zig-out/lib
+
+      - name: Setup Bun for libfx measurements
+        if: contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install SDK durable Worlds and node test dependencies
+        if: contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
+        run: |
+          npm ci --prefix sdk/durable
+          npm ci --prefix sdk/node
+
       - name: Download TLC for TLA+ driver measurements
-        if: contains(matrix.checks, 'group:tla-')
+        if: contains(matrix.checks, 'group:tla-') || contains(matrix.checks, 'group:sdk-model')
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
@@ -309,7 +344,7 @@ jobs:
         run: |
           mkdir -p "$COVERAGE_FOLDER"
           read -r -a checks <<< "$CHECKS"
-          python3 -m scripts.coverage_map run --binary zig-out/bin/fx --folder "$COVERAGE_FOLDER" --out "coverage-part-$JOB.json" "${checks[@]}"
+          python3 -m scripts.coverage_map run --binary zig-out/bin/fx --libfx-binary zig-out/lib/libfx.node --folder "$COVERAGE_FOLDER" --out "coverage-part-$JOB.json" "${checks[@]}"
 
       - name: Share the part
         uses: actions/upload-artifact@v4

@@ -33,6 +33,13 @@ const builtin_modes = @import("builtins/modes.zig");
 const c = @import("node_api");
 
 const Allocator = std.mem.Allocator;
+
+/// Node.js and Bun own process signal handlers; skipping Zig's default 256 KiB
+/// thread-local alternate signal stack keeps the addon's TLS segment tiny so
+/// `dlopen` succeeds even with sanitizer coverage static TLS and multiple loads.
+pub const std_options: std.Options = .{
+    .signal_stack_size = null,
+};
 const max_drain_bytes = 1024 * 1024;
 const max_input_bytes = 8 * 1024 * 1024;
 const max_output_bytes = 8 * 1024 * 1024;

@@ -15,17 +15,17 @@ still counts: the map records what the check ran, not whether it passed.
 union of those E2E files' map entries, which scripts/select_checks.py reads.
 
 `plan` packs every end-to-end file (whole, by tests/e2e/ci-shard-weights.json)
-and every check group whose `measure` is `{"commands": [...]}` (by its
-`seconds` weight in scripts/ci_checks/*.json) into parallel jobs of about the
-given seconds each.
+and every check group whose `measure` is `{"commands": [...]}` or
+`{"libfx": [...]}` (by its `seconds` weight in scripts/ci_checks/*.json) into
+parallel jobs of about the given seconds each.
 
 Usage:
   python3 -m scripts.coverage_map plan [--seconds N] [--groups-dir DIR]
-  python3 -m scripts.coverage_map run --binary zig-out/bin/fx --folder <folder> --out <part.json> [--groups-dir DIR] <check>...
+  python3 -m scripts.coverage_map run --binary zig-out/bin/fx [--libfx-binary zig-out/lib/libfx.node] --folder <folder> --out <part.json> [--groups-dir DIR] <check>...
   python3 -m scripts.coverage_map merge --out <map.json> [--groups-dir DIR] <part.json>...
 
 A check is `e2e:<file>` (for tests/e2e/<file>) or `group:<name>` (for a group
-in scripts/ci_checks/*.json with `measure.commands`).
+in scripts/ci_checks/*.json with `measure.commands` or `measure.libfx`).
 """
 
 from __future__ import annotations
@@ -125,6 +125,14 @@ def check_command(check: str) -> tuple[list[str], pathlib.Path]:
     raise MapError(f"unknown check {check}")
 
 
+def _is_libfx_check(check: str, groups: dict[str, select_checks.Group] | None) -> bool:
+    kind, _, name = check.partition(":")
+    if kind != "group" or not name or groups is None or name not in groups:
+        return False
+    group = groups[name]
+    return group.measure is not None and group.measure.kind == "libfx"
+
+
 def check_commands(
     check: str,
     groups: dict[str, select_checks.Group] | None = None,
@@ -139,8 +147,8 @@ def check_commands(
         if groups is None or name not in groups:
             raise MapError(f"unknown group check {check}")
         group = groups[name]
-        if group.measure is None or group.measure.kind != "commands":
-            raise MapError(f"group {name} does not declare measure.commands")
+        if group.measure is None or group.measure.kind not in ("commands", "libfx"):
+            raise MapError(f"group {name} does not declare measure.commands or measure.libfx")
         return [(["bash", "-euo", "pipefail", "-c", command], root) for command in group.measure.value]
     raise MapError(f"unknown check {check}")
 
@@ -151,6 +159,7 @@ def run(
     checks: list[str],
     groups: Iterable[select_checks.Group] | None = None,
     root: pathlib.Path = REPO_ROOT,
+    libfx_binary: pathlib.Path | None = None,
 ) -> dict[str, object]:
     if not folder.is_dir():
         raise MapError(f"{folder} is not a folder; build with -Dcoverage={folder}")
@@ -169,10 +178,23 @@ def run(
             failed.append(check)
         addresses[check] = collect(folder)
         print(display(f"{check}: {len(addresses[check])} code edges"), file=sys.stderr)
-    files = symbolize(binary, set().union(*addresses.values()) if addresses else set())
+    fx_addrs: set[int] = set()
+    libfx_addrs: set[int] = set()
+    for check, found in addresses.items():
+        if _is_libfx_check(check, group_map):
+            libfx_addrs |= found
+        else:
+            fx_addrs |= found
+    fx_files = symbolize(binary, fx_addrs) if fx_addrs else {}
+    addon = libfx_binary if libfx_binary is not None else binary
+    libfx_files = symbolize(addon, libfx_addrs) if libfx_addrs else {}
+    mapped: dict[str, list[str]] = {}
+    for check, found in addresses.items():
+        lookup = libfx_files if _is_libfx_check(check, group_map) else fx_files
+        mapped[check] = sorted({path for address in found for path in lookup.get(address, ())})
     return {
         "version": 1,
-        "checks": {check: sorted({path for address in found for path in files.get(address, ())}) for check, found in addresses.items()},
+        "checks": mapped,
         "failed": failed,
     }
 
@@ -226,7 +248,7 @@ def plan(
         raise MapError(f"no run time in {select_checks.WEIGHTS} for {', '.join(missing)}")
     units: list[tuple[str, int]] = [(f"e2e:{name}", weights[name]) for name in files]
     for group in groups:
-        if group.measure is not None and group.measure.kind == "commands":
+        if group.measure is not None and group.measure.kind in ("commands", "libfx"):
             units.append((f"group:{group.name}", group.seconds or select_checks.DEFAULT_GROUP_SECONDS))
     return select_checks.pack(units, seconds)
 
@@ -239,6 +261,7 @@ def main(argv: list[str]) -> int:
     plan_parser.add_argument("--groups-dir", type=pathlib.Path, default=REPO_ROOT / select_checks.GROUPS)
     run_parser = commands.add_parser("run")
     run_parser.add_argument("--binary", type=pathlib.Path, required=True)
+    run_parser.add_argument("--libfx-binary", type=pathlib.Path)
     run_parser.add_argument("--folder", type=pathlib.Path, required=True)
     run_parser.add_argument("--out", type=pathlib.Path, required=True)
     run_parser.add_argument("--groups-dir", type=pathlib.Path, default=REPO_ROOT / select_checks.GROUPS)
@@ -256,7 +279,13 @@ def main(argv: list[str]) -> int:
             print(json.dumps([" ".join(job) for job in plan(manifest, files, options.seconds, groups)]))
             return 0
         if options.command == "run":
-            result = run(options.binary, options.folder, options.checks, groups=groups)
+            result = run(
+                options.binary,
+                options.folder,
+                options.checks,
+                groups=groups,
+                libfx_binary=options.libfx_binary,
+            )
         else:
             result = merge([json.loads(part.read_text(encoding="utf-8")) for part in options.parts], groups=groups)
         options.out.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")

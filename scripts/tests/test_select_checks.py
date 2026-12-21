@@ -333,7 +333,7 @@ class GroupTests(unittest.TestCase):
     def test_read_groups_dir_reads_sorted_files_and_validates_uniqueness(self) -> None:
         root = self.tree(
             {
-                "ci_checks/b.json": '{"version": 1, "groups": {"sdk": {"own": ["sdk/"], "jobs": ["sdk-wasm"], "measure": {"libfx": []}}}}',
+                "ci_checks/b.json": '{"version": 1, "groups": {"sdk": {"own": ["sdk/"], "jobs": ["sdk-wasm"], "measure": {"libfx": ["npm run --prefix sdk test:node-napi"]}, "seconds": 60}}}',
                 "ci_checks/a.json": '{"version": 1, "groups": {"e2e": {"jobs": ["e2e"]}, "mcp": {"covers": ["src/mcp/"], "jobs": ["tla-mcp"], "measure": {"commands": ["bun test ./x"]}, "seconds": 45, "why": "MCP model"}}}',
             }
         )
@@ -342,7 +342,8 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(groups[1].jobs, ("tla-mcp",))
         self.assertEqual(groups[1].measure, select_checks.Measure("commands", ("bun test ./x",)))
         self.assertEqual(groups[1].seconds, 45)
-        self.assertEqual(groups[2].measure, select_checks.Measure("libfx", ()))
+        self.assertEqual(groups[2].measure, select_checks.Measure("libfx", ("npm run --prefix sdk test:node-napi",)))
+        self.assertEqual(groups[2].seconds, 60)
 
     def test_duplicate_group_across_files_is_an_error(self) -> None:
         root = self.tree(
@@ -392,6 +393,8 @@ class GroupTests(unittest.TestCase):
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"e2e": ["../bad.test.ts"]}}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"e2e": "/abs/list.json"}}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"commands": []}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"libfx": []}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"libfx": ["   "]}}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "seconds": 0}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "seconds": True}}},
         ]
@@ -415,7 +418,9 @@ class GroupTests(unittest.TestCase):
         macos_files = select_checks.resolve_e2e_measure(select_checks.REPO_ROOT, by_name["macos"].measure.value)
         self.assertIn("cli.test.ts", macos_files)
         self.assertEqual(by_name["mcp-conformance"].measure.kind, "commands")
-        self.assertEqual(by_name["sdk"].measure.kind, "libfx")
+        for libfx_group in ("sdk", "sdk-model", "macos-sdk-native"):
+            self.assertEqual(by_name[libfx_group].measure.kind, "libfx")
+            self.assertGreater(len(by_name[libfx_group].measure.value), 0)
         self.assertEqual(by_name["fuzz:acp_decode"].measure, select_checks.Measure("zig-test", "acp_decode"))
         self.assertIsNone(by_name["tla-hooks"].measure)
         self.assertIn("sdk", by_name)

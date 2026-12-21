@@ -120,22 +120,23 @@ class MergeTests(unittest.TestCase):
 
 
 class GroupCoverageTests(unittest.TestCase):
-    def test_plan_packs_commands_groups_and_skips_other_measure_kinds(self) -> None:
+    def test_plan_packs_commands_and_libfx_groups_and_skips_other_measure_kinds(self) -> None:
         manifest = [{"file": "a.test.ts", "weight": 400}, {"file": "b.test.ts", "weight": 400}]
         groups = [
             select_checks.Group("tla-agents", ("src/core/agents/",), (), measure=select_checks.Measure("commands", ("bun test ./x",)), seconds=500),
             select_checks.Group("macos", ("src/m.zig",), (), measure=select_checks.Measure("e2e", ("a.test.ts",))),
-            select_checks.Group("sdk", ("src/acp/",), (), measure=select_checks.Measure("libfx", ())),
+            select_checks.Group("sdk", ("src/acp/",), (), measure=select_checks.Measure("libfx", ("npm run --prefix sdk test:node-napi",)), seconds=480),
             select_checks.Group("fuzz:x", ("src/x.zig",), (), measure=select_checks.Measure("zig-test", "x")),
             select_checks.Group("tla-hooks", ("src/hooks/",), ()),
         ]
         jobs = coverage_map.plan(manifest, ["a.test.ts", "b.test.ts"], 900, groups)
         flat = sorted(check for job in jobs for check in job)
-        self.assertEqual(flat, ["e2e:a.test.ts", "e2e:b.test.ts", "group:tla-agents"])
+        self.assertEqual(flat, ["e2e:a.test.ts", "e2e:b.test.ts", "group:sdk", "group:tla-agents"])
 
-    def test_check_commands_handles_group_commands_and_refuses_others(self) -> None:
+    def test_check_commands_handles_group_commands_and_libfx_and_refuses_others(self) -> None:
         groups = {
             "tla-agents": select_checks.Group("tla-agents", (), (), measure=select_checks.Measure("commands", ("echo one", "echo two"))),
+            "sdk": select_checks.Group("sdk", (), (), measure=select_checks.Measure("libfx", ("npm run --prefix sdk test:node-napi",))),
             "macos": select_checks.Group("macos", (), (), measure=select_checks.Measure("e2e", ("a.test.ts",))),
         }
         cmds = coverage_map.check_commands("group:tla-agents", groups, root=pathlib.Path("/repo"))
@@ -146,9 +147,57 @@ class GroupCoverageTests(unittest.TestCase):
                 (["bash", "-euo", "pipefail", "-c", "echo two"], pathlib.Path("/repo")),
             ],
         )
+        sdk_cmds = coverage_map.check_commands("group:sdk", groups, root=pathlib.Path("/repo"))
+        self.assertEqual(
+            sdk_cmds,
+            [(["bash", "-euo", "pipefail", "-c", "npm run --prefix sdk test:node-napi"], pathlib.Path("/repo"))],
+        )
         for bad in ("group:macos", "group:unknown", "group:"):
             with self.subTest(bad=bad), self.assertRaises(coverage_map.MapError):
                 coverage_map.check_commands(bad, groups)
+
+    def test_run_symbolizes_libfx_groups_against_libfx_binary(self) -> None:
+        folder = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        groups = [
+            select_checks.Group("tla-x", (), (), measure=select_checks.Measure("commands", ("fx-cmd",))),
+            select_checks.Group("sdk", (), (), measure=select_checks.Measure("libfx", ("sdk-cmd",))),
+        ]
+
+        def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            if argv[-1] == "fx-cmd":
+                (folder / "1.cov").write_bytes(struct.pack("<Q", 0x1000))
+            else:
+                (folder / "2-7f0000.cov").write_bytes(struct.pack("<Q", 0x2000))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        symbolized: list[tuple[pathlib.Path, set[int]]] = []
+
+        def fake_symbolize(binary: pathlib.Path, addrs: set[int]) -> dict[int, set[str]]:
+            symbolized.append((binary, set(addrs)))
+            if binary == pathlib.Path("libfx.node"):
+                return {0x2000: {"src/acp/server.zig", "src/core/session_manager/session.zig"}}
+            return {0x1000: {"src/main.zig"}}
+
+        err = io.StringIO()
+        with mock.patch.object(coverage_map.child_process, "run", side_effect=fake_run), mock.patch.object(
+            coverage_map, "symbolize", side_effect=fake_symbolize
+        ), redirect_stderr(err):
+            result = coverage_map.run(
+                pathlib.Path("fx"),
+                folder,
+                ["group:tla-x", "group:sdk"],
+                groups=groups,
+                libfx_binary=pathlib.Path("libfx.node"),
+            )
+        self.assertEqual(symbolized, [(pathlib.Path("fx"), {0x1000}), (pathlib.Path("libfx.node"), {0x2000})])
+        self.assertEqual(
+            result["checks"],
+            {
+                "group:tla-x": ["src/main.zig"],
+                "group:sdk": ["src/acp/server.zig", "src/core/session_manager/session.zig"],
+            },
+        )
+        self.assertEqual(result["failed"], [])
 
     def test_run_collects_edges_across_all_group_commands_even_on_failure(self) -> None:
         folder = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
