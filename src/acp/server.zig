@@ -574,6 +574,11 @@ pub const ServerState = struct {
         mutable.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer mutable.subagent_authority_mutex.unlock(io_mod.getIo());
         const source = mutable.credential_source orelse return null;
+        switch (source) {
+            .fx_login, .ai_gateway_api_key, .stored_key, .vercel_oidc_token, .host_managed => {},
+            else => return null,
+        }
+        if (source == .fx_login and mutable.gateway_team == null) return null;
         return credential_authority.deriveFor(.{
             .source = source,
             .account_id = mutable.account_id,

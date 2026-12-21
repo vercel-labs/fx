@@ -58,7 +58,7 @@ const max_total_teams: usize = max_team_pages * teams_page_limit;
 const max_team_cursor_bytes: usize = 1024;
 /// Maximum byte length accepted for a team's display name before falling back
 /// to its slug.
-const max_team_name_bytes: usize = 256;
+const max_team_name_bytes: usize = 4096;
 /// Maximum teams probed lazily when loading the team list (`team_readiness.max_checked_teams`).
 const max_probed_teams: usize = team_readiness.max_checked_teams;
 /// Advisory warning shown when `/v2/teams` returned a partial list (page cap,

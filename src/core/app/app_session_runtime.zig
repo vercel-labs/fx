@@ -4380,11 +4380,21 @@ pub fn Runtime(comptime App: type) type {
             const Auth = @TypeOf(app.auth);
             if (comptime !@hasDecl(Auth, "credentialSource")) return null;
             const source = app.auth.credentialSource() orelse return null;
+            // Only AI Gateway credentials scope `x-session-id`; seeding a
+            // non-Gateway provider (such as Codex before switching to Vercel)
+            // or a teamless `.fx_login` would falsely rotate the first Gateway
+            // turn's session ID.
+            switch (source) {
+                .fx_login, .ai_gateway_api_key, .stored_key, .vercel_oidc_token, .host_managed => {},
+                else => return null,
+            }
+            const team_id = if (comptime @hasDecl(Auth, "gatewayTeam")) app.auth.gatewayTeam() else null;
+            if (source == .fx_login and team_id == null) return null;
             return credential_authority.deriveFor(.{
                 .source = source,
                 .account_id = if (comptime @hasDecl(Auth, "accountId")) app.auth.accountId() else null,
                 .grant_id = null,
-                .team_id = if (comptime @hasDecl(Auth, "gatewayTeam")) app.auth.gatewayTeam() else null,
+                .team_id = team_id,
             });
         }
 
