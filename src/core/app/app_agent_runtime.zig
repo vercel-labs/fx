@@ -1947,7 +1947,7 @@ pub fn Runtime(comptime App: type) type {
             // A model whose provider writes the compaction block compacts
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.
-            if (job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null) {
+            if (deps.agent_stream_provider.providerCompaction(job.model) != null) {
                 // A /compact that repeats the one waiting on the same model adds no compaction, so no second note.
                 if (!agent.session.agent.compactionRequestedFor(job.model)) showManualCompactionNote(arena, &deps, job.model);
                 agent.session.agent.requestCompaction(job.model);
