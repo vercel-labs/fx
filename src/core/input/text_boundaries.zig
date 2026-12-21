@@ -461,8 +461,8 @@ test "the character scan starts at a standalone character" {
 
 test "the character scan starts at the character before the cursor in runs that do not join" {
     const runs = [_][]const u8{
-        "か\u{3099}\u{3099}\u{3099}\u{3099}",
-        "가\u{1161}\u{1161}\u{1161}\u{1161}",
+        "か\u{309b}\u{309b}\u{309b}\u{309b}",
+        "가\u{d7b0}\u{d7b0}\u{d7b0}\u{d7b0}",
         "🇺🇸🇺🇸🇺🇸🇺🇸",
         "日\u{200d}日\u{200d}日\u{200d}日",
     };
@@ -470,6 +470,11 @@ test "the character scan starts at the character before the cursor in runs that 
         const previous = previousCharacterStartFromTextStart(run, run.len);
         try std.testing.expect(previous > 0);
         try std.testing.expectEqual(previous, characterScanStart(run, run.len));
+    }
+    // Combining kana voicing marks and Hangul Jamo V/T join their base into
+    // one character, matching their zero display width.
+    for ([_][]const u8{ "か\u{3099}", "は\u{309a}", "\u{1100}\u{1161}", "か\u{3099}\u{3099}" }) |joined| {
+        try std.testing.expectEqual(@as(usize, 0), previousCharacterStart(joined, joined.len));
     }
 }
 

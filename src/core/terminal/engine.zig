@@ -2557,12 +2557,25 @@ pub const Grid = struct {
         if (!active_style.eql(.{})) try out.writeAll("\x1b[0m");
     }
 
-    /// Whether `row` contains any cell whose rendered column width terminals
-    /// can disagree on (ZWJ emoji, variation selectors, regional indicators,
-    /// East Asian Ambiguous characters, or a wide glyph ending at the margin).
-    pub fn hasUncertainWidthRow(self: Grid, row: u16) bool {
-        if (row == 0 or row > self.rows) return false;
-        return rowHasUncertainWidth(self, row);
+    /// Whether columns `1..end_col` of `row` contain a multi-codepoint cluster
+    /// whose column width terminals disagree on (ZWJ emoji, variation selector
+    /// sequence, or regional-indicator flag). Single-codepoint ambiguous UI
+    /// chrome such as bullets and box-drawing rails are excluded so mid-row
+    /// `document_append` keeps streaming without rewriting every bullet/tool row.
+    pub fn hasDisputedSequenceInPrefix(self: Grid, row: u16, end_col: u16) bool {
+        if (row == 0 or row > self.rows or end_col == 0) return false;
+        const limit = @min(end_col, self.cols);
+        const base = self.rowBase(row);
+        var col: u16 = 1;
+        while (col <= limit) : (col += 1) {
+            const cell = self.cells[base + col - 1];
+            if (cell.width == 0) continue;
+            if (display_width.isRegionalIndicator(cell.codepoint)) return true;
+            if (self.combiningSuffix(cell.combining_suffix_id)) |suffix| {
+                if (std.mem.find(u8, suffix, "\u{200D}") != null or hasVariationSelector(suffix)) return true;
+            }
+        }
+        return false;
     }
 
     /// Writes columns `1..end_col` of `row` contiguously from the current

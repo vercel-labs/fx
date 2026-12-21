@@ -2313,15 +2313,26 @@ fn appendDocumentMovement(
         return error.InvalidFrameScrollPlan;
     }
     const rewrite_uncertain_prefix = start_col > 1 and
+        start_col < target_cols and
         !document_append.start_pending_wrap and
         document_append.clear == .remainder and
-        post_movement.hasUncertainWidthRow(document_append.start_row);
+        post_movement.hasDisputedSequenceInPrefix(document_append.start_row, start_col - 1);
     if (rewrite_uncertain_prefix) {
-        // A row with an uncertain-width cell (ZWJ emoji, variation selector,
-        // flag, or East Asian Ambiguous glyph) may end at a different column
-        // on the real terminal than in the shadow; erase and rewrite its
-        // prefix from column 1 so the appended bytes flow contiguously.
-        try bytes.writer.print("\x1b[{d};1H\x1b[0m\x1b[0J", .{document_append.start_row});
+        // A row prefix with a disputed-width cluster (ZWJ emoji, variation
+        // selector sequence, or flag) may end at a different column on the
+        // real terminal than in the shadow; erase and rewrite its prefix from
+        // column 1 so the appended bytes flow contiguously. Never issue ED 0
+        // (`ESC[0J`) at row 1, col 1: tmux treats `(1, 1) + ESC[0J` as a full
+        // screen clear (`ESC[2J`) and pushes the visible screen (including
+        // composer preview rows) into scrollback.
+        if (document_append.start_row == 1) {
+            try bytes.writer.writeAll("\x1b[1;1H\x1b[0m\x1b[K");
+            if (target_rows > 1) {
+                try bytes.writer.writeAll("\x1b[2;1H\x1b[0J\x1b[1;1H");
+            }
+        } else {
+            try bytes.writer.print("\x1b[{d};1H\x1b[0m\x1b[0J", .{document_append.start_row});
+        }
     } else {
         try bytes.writer.print(
             "\x1b[{d};{d}H",
@@ -7200,6 +7211,22 @@ test "scroll diff: mid-row document append on an uncertain-width row rewrites fr
     var plain_movement = try prepareTerminalMovement(alloc, &plain_prev, plain_append, 1, cols, rows);
     defer plain_movement.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, plain_movement.bytes, "\x1b[4;14H") != null);
+
+    // At row 1, rewriting an uncertain prefix must not emit ED 0 at (1, 1)
+    // (which tmux treats as ESC[2J and pushes the visible screen to scrollback).
+    var row1_prev = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer row1_prev.deinit();
+    try row1_prev.feed("\x1b[1;1H  hi " ++ family ++ " te\x1b[2;1Hpreview row");
+    const row1_append: frame_scroll_plan.FrameDocumentAppend = .{
+        .bytes = "st wrap\r\n  row2\r\n  row3\r\n  row4\r\n  row5\r\n  row6\r\n  row7",
+        .start_row = 1,
+        .start_col = 11,
+    };
+    var row1_movement = try prepareTerminalMovement(alloc, &row1_prev, row1_append, 1, cols, rows);
+    defer row1_movement.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row1_movement.bytes, "\x1b[1;1H\x1b[0m\x1b[0J") == null);
+    try std.testing.expect(std.mem.find(u8, row1_movement.bytes, "\x1b[1;1H\x1b[0m\x1b[K\x1b[2;1H\x1b[0J\x1b[1;1H") != null);
+    try std.testing.expect(std.mem.find(u8, row1_movement.bytes, family ++ " test wrap") != null);
 }
 
 test "scroll diff: screen_recolor combined with scroll recolors every shifted visible row" {
