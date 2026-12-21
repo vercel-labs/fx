@@ -1909,11 +1909,12 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
-  test.skipIf(!tmuxAvailable())("on GPT-6, overflow recovery says the conversation is too long before fx writes its own summary", async () => {
+  test.skipIf(!tmuxAvailable())("on GPT-6, overflow recovery whose provider cannot compact even the part that last fit says the conversation is too long before fx writes its own summary", async () => {
     const gpt = FAMILIES.openai.model;
     let refused = false;
-    // The first request of turn 7 is refused as too long; fx compacts with
-    // its own summary, since no request it could hand the provider fits.
+    // The first request of turn 7 is refused as too long; fx asks the
+    // provider for a block over the part an earlier request carried, the
+    // provider refuses that as too long too, and fx writes its own summary.
     const step = (request: { body: Body }) => {
       if (!refused && lastUserText(request.body).includes("TURN 7")) {
         refused = true;
@@ -1921,11 +1922,11 @@ describe("provider compaction", () => {
       }
       return terminalStep(request);
     };
-    await withTerminal(gpt, { step }, async (terminal, { counts, edits }) => {
+    await withTerminal(gpt, { step, compaction: () => ({ kind: "overflow" }) }, async (terminal, { counts, edits }) => {
       await runTurns(terminal, 1, 6);
       await runTurns(terminal, 7, 7);
       expect(refused).toBe(true);
-      expect(counts.provider).toBe(0);
+      expect(counts.provider).toBe(1);
       expect(counts.fx).toBeGreaterThanOrEqual(1);
       expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
       expect(edits).toEqual([]);
@@ -2195,19 +2196,55 @@ describe("provider compaction", () => {
     }
   }, 240_000);
 
-  test("a request the provider refuses for its size is compacted with fx's summary and sent again", async () => {
+  // A model whose provider compacts loses its thinking under fx's own
+  // summary, so a request the provider refuses for its size first asks the
+  // provider for a block over the part an earlier request carried, and keeps
+  // the newest turns after it.
+  for (const family of Object.values(FAMILIES)) {
+    test(`a ${family.name} request the provider refuses for its size compacts with the provider's block over the part that last fit, and is sent again`, async () => {
+      let refused = false;
+      const options: Partial<ProviderGatewayOptions> = {
+        step: (request) => (!refused && lastUserText(request.body).includes("TURN 7") ? ((refused = true), { kind: "overflow" }) : step(request)),
+      };
+      await withSession(family.model, options, async (session, { observed, counts, edits }) => {
+        const { root, cwd, env, sessionId, sixthConversation, sixthTurns, before } = session;
+        const seventh = await ask(env, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
+        expect(seventh.code).toBe(0);
+        expect(refused).toBe(true);
+        expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 1, fx: 0 });
+        const compaction = observed.slice(before).find((request) => request.kind === "compaction")!;
+        // The provider read only a start of what the sixth turn sent.
+        const read = conversationOf(compaction.body).map(withoutCacheMarkers);
+        expect(read.length).toBeGreaterThan(0);
+        expect(read.length).toBeLessThan(sixthConversation.length);
+        expect(read).toEqual(sixthConversation.slice(0, read.length).map(withoutCacheMarkers));
+        // The resent request: the block, then the newest turns unchanged.
+        const resent = agentRequestFor(observed.slice(observed.indexOf(compaction)), 0, 7)!;
+        const conversation = conversationOf(resent);
+        expect(blockKeyOf(conversation[0]!)).toBe(compaction.block!);
+        expect(conversation.slice(1, 1 + sixthTurns.length).map(withoutCacheMarkers)).toEqual(sixthTurns.map(withoutCacheMarkers));
+        expect(trace(root)).not.toContain("keeps no turns");
+        const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Thanks.");
+        expect(eighth.code).toBe(0);
+        expect(edits).toEqual([]);
+      });
+    }, 240_000);
+  }
+
+  test("a request refused for its size whose provider cannot compact even the part that last fit is compacted with fx's summary and sent again", async () => {
     let refused = false;
     const options: Partial<ProviderGatewayOptions> = {
       step: (request) => (!refused && lastUserText(request.body).includes("TURN 7") ? ((refused = true), { kind: "overflow" }) : step(request)),
+      compaction: () => ({ kind: "overflow" }),
     };
     await withSession(FAMILIES.anthropic.model, options, async (session, { observed, counts, edits }) => {
       const { root, cwd, env, sessionId, before } = session;
       const seventh = await ask(env, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
       expect(seventh.code).toBe(0);
       expect(refused).toBe(true);
-      // The refused request is too big for the provider to compact.
-      expect(counts.provider).toBe(0);
-      expect(trace(root)).toContain("reason=no_request");
+      // The provider is asked first; fx's own summary follows its refusal.
+      expect(counts.provider).toBe(1);
+      expect(counts.fx).toBeGreaterThan(0);
       const resent = observed.slice(before).map((request) => request.body).filter((body) => !isCompactionRequest(body) && !isFxSummaryRequest(body) && lastUserText(body).includes("TURN 7")).at(-1)!;
       const conversation = conversationOf(resent);
       expect(isFxSummary(conversation[0]!)).toBe(true);

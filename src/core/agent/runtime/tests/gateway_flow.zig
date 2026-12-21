@@ -10768,29 +10768,36 @@ test "processQueuedPrompt shows a failure fx compacts and sends again inside a r
     turns.init();
     var job = fixture.job();
     job.history = &turns.history;
-    // fx retries the 503 as try 2; try 2 is too long, so fx compacts, in
-    // two notes requests, and sends it again inside try 2, which answers.
+    // fx retries the 503 as try 2; try 2 is too long, so fx compacts and
+    // sends it again inside try 2, which answers. The fixture's Claude asks
+    // its provider first for a block over the part an earlier request
+    // carried; the provider answers with no block, so fx writes its own
+    // summary, in two notes requests.
     var gateway = FakeGateway.init(alloc, &.{
         .{ .status = .service_unavailable, .retry_after_seconds = 1 },
         size_refusal,
+        .{ .content = "No block here." },
         .{ .content = "Facts:\nF1 (T1): the build ran" },
         .{ .content = "Facts:\nF2 (T1): the build ran" },
         .{ .content = "Answered after the compaction" },
     });
     defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
     const live = hooks.model_calls.items;
-    try std.testing.expectEqual(@as(usize, 5), live.len);
+    try std.testing.expectEqual(@as(usize, 6), live.len);
     try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
     try std.testing.expectEqual(types.ModelCallOutcome.failed, live[1].outcome);
     try std.testing.expectEqual(@as(?u32, null), live[1].next_try);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[2].purpose);
-    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[3].purpose);
-    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[4].outcome);
-    try std.testing.expectEqual(@as(?u32, 2), live[4].recovered_on_try);
-    try std.testing.expectEqual(@as(?u32, null), live[4].resent_as_try);
+    // The provider's block request, then fx's two notes requests.
+    for (live[2..5]) |row| try std.testing.expectEqual(types.ModelCallPurpose.compaction, row.purpose);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[2], "\"compaction\":{") != null);
+    try std.testing.expectEqual(types.ModelCallOutcome.completed, live[5].outcome);
+    try std.testing.expectEqual(@as(?u32, 2), live[5].recovered_on_try);
+    try std.testing.expectEqual(@as(?u32, null), live[5].resent_as_try);
+    try std.testing.expectEqualStrings("Answered after the compaction", hooks.finish_assistant_text.?);
     try expectReplayMatchesLive(&hooks);
 }
 

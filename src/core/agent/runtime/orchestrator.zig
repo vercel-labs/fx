@@ -14500,9 +14500,11 @@ fn processQueuedPromptLoop(
                         .capabilities_fn = deps.available_model_capabilities,
                         // The request just built starts like the one sent
                         // before it, so the provider has most of it cached.
-                        // After an overflow it no longer fits, and before a
-                        // refold it holds the reasoning the provider refuses.
-                        .conversation = if (overflow_pending or refold_kept != null) null else compaction_request: {
+                        // After an overflow the provider still compacts the
+                        // part an earlier request carried (`compactor.compact`).
+                        // Before a refold it holds the reasoning the provider
+                        // refuses.
+                        .conversation = if (refold_kept != null) null else compaction_request: {
                             var anchored = request_data;
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
