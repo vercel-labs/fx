@@ -4701,13 +4701,16 @@ const App = struct {
     }
 
     fn collectLaunchCursorFacts(self: *App) void {
+        if (comptime host_target.is_wasm) return;
         const launch = &self.terminal_input_runtime.terminal_launch_cursor;
+        if (launch.heldBytes().len > 0) return;
         if (launch.pollEventLoop(io_mod.milliTimestamp()) != null) {
             app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
         }
     }
 
     fn noteLaunchCursorFence(self: *App) void {
+        if (comptime host_target.is_wasm) return;
         const launch = &self.terminal_input_runtime.terminal_launch_cursor;
         if (launch.noteFenceInEventLoop()) {
             app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
@@ -5400,26 +5403,28 @@ const App = struct {
 
     fn handleAfterThemeMonitorByte(self: *App, byte: u8) !void {
         if (try self.routeActivePasteTransportByte(byte)) return;
-        const launch = &self.terminal_input_runtime.terminal_launch_cursor;
-        if (launch.waiting()) {
-            switch (launch.feedEventLoop(byte, io_mod.milliTimestamp())) {
-                .pending => return,
-                .position => |position| {
-                    try app_lifecycle.applyLateLaunchCursorPosition(&self.shell, &self.metrics, position, false);
-                    return;
-                },
-                .forward => |forwarded| {
-                    const batch = forwarded.slice();
-                    for (batch, 0..) |forwarded_byte, index| {
-                        try self.handleAfterLaunchCursorByte(forwarded_byte);
-                        if (self.should_exit) {
-                            traceForwardedDropAfterExit("launch cursor", batch.len - index - 1);
-                            return;
+        if (comptime !host_target.is_wasm) {
+            const launch = &self.terminal_input_runtime.terminal_launch_cursor;
+            if (launch.waiting()) {
+                switch (launch.feedEventLoop(byte, io_mod.milliTimestamp())) {
+                    .pending => return,
+                    .position => |position| {
+                        try app_lifecycle.applyLateLaunchCursorPosition(&self.shell, &self.metrics, position, false);
+                        return;
+                    },
+                    .forward => |forwarded| {
+                        const batch = forwarded.slice();
+                        for (batch, 0..) |forwarded_byte, index| {
+                            try self.handleAfterLaunchCursorByte(forwarded_byte);
+                            if (self.should_exit) {
+                                traceForwardedDropAfterExit("launch cursor", batch.len - index - 1);
+                                return;
+                            }
                         }
-                    }
-                    return;
-                },
-                .late_response => unreachable,
+                        return;
+                    },
+                    .late_response => unreachable,
+                }
             }
         }
         try self.handleAfterLaunchCursorByte(byte);

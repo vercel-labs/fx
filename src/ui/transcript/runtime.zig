@@ -11339,10 +11339,13 @@ pub const TranscriptRuntime = struct {
     /// the band fills the full screen).
     pub fn initProvisionalLaunchViewport(self: *TranscriptRuntime, metrics: *Metrics, min_body_rows: u16) !void {
         try self.initViewportWithReservedRows(metrics, 1, min_body_rows);
-        self.provisional_launch = .{};
+        if (comptime @import("builtin").target.os.tag != .wasi) {
+            self.provisional_launch = .{};
+        }
     }
 
     pub fn provisionalLaunchState(self: *TranscriptRuntime) ?*?render_engine.terminal_diff.ProvisionalRelativeState {
+        if (comptime @import("builtin").target.os.tag == .wasi) return null;
         if (self.fullTranscriptActive()) return null;
         return &self.provisional_launch;
     }
@@ -11353,6 +11356,7 @@ pub const TranscriptRuntime = struct {
     /// physical rows already painted on screen so the handoff to absolute
     /// diffing causes zero flicker and zero empty rows.
     pub fn settleProvisionalLaunchWithRow(self: *TranscriptRuntime, metrics: *Metrics, requested_start_row: u16) bool {
+        if (comptime @import("builtin").target.os.tag == .wasi) return false;
         _ = metrics;
         const state = self.provisional_launch orelse return false;
         self.provisional_launch = null;

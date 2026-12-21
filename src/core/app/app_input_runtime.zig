@@ -19627,6 +19627,43 @@ test "app_input_runtime bytes after an owed reply that follows a paste's end are
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
 }
 
+test "app_input_runtime preserves wire order for typed text followed by a fragmented paste during pending launch" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Simulate a typed letter followed by a partial paste-start marker split
+    // across `held` and `probe` while launch CPR has not arrived.
+    const launch = &app.terminal_input_runtime.terminal_launch_cursor;
+    launch.noteAsked(1_000);
+    for ("a\x1b[20") |byte| launch.feed(byte);
+    try std.testing.expectEqualStrings("a", launch.heldBytes());
+    try std.testing.expect(launch.hasPendingCandidate());
+
+    // Advance past the candidate idle window so the probe flushes `\x1b[20`.
+    _ = launch.pollEventLoop(1_005);
+    _ = launch.pollEventLoop(1_100);
+
+    // Drain every deferred byte through `takeDeferredTerminalInputByte`, then
+    // feed the rest of the bracketed paste containing a carriage return.
+    var drained: std.ArrayList(u8) = .empty;
+    defer drained.deinit(alloc);
+    while (app.terminal_input_runtime.takeDeferredTerminalInputByte()) |byte| {
+        _ = app.terminal_input_runtime.consumeDeferredTerminalInputDispatch();
+        try drained.append(alloc, byte);
+    }
+    try std.testing.expectEqualStrings("a\x1b[20", drained.items);
+
+    try feedRoutingBytes(&app, drained.items);
+    try feedRoutingBytes(&app, "0~evil\r\x1b[201~");
+
+    // Paste framing stayed intact: CR inside the clipboard became a newline,
+    // never submitting a prompt.
+    try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+    try std.testing.expectEqualStrings("aevil\n", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+}
+
 test "app_input_runtime approval amendment accepts bracketed paste" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

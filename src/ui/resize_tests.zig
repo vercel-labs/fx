@@ -8529,7 +8529,7 @@ test "provisional first frame does not overwrite shell lines near the bottom of 
     h.vt.cursor_row = 1;
     h.vt.cursor_col = 1;
     for (1..21) |i| {
-        const line = try std.fmt.allocPrint(h.alloc, "SHELL-{d}\r\n", .{i});
+        const line = try h.alloc.print("SHELL-{d}\r\n", .{i});
         defer h.alloc.free(line);
         try h.vt.feed(line);
     }
@@ -8558,7 +8558,7 @@ test "sending a prompt during provisional launch keeps zero blank rows when late
     h.vt.cursor_row = 1;
     h.vt.cursor_col = 1;
     for (1..6) |i| {
-        const line = try std.fmt.allocPrint(h.alloc, "SHELL-{d}\r\n", .{i});
+        const line = try h.alloc.print("SHELL-{d}\r\n", .{i});
         defer h.alloc.free(line);
         try h.vt.feed(line);
     }

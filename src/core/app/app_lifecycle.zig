@@ -901,6 +901,7 @@ pub fn applyLateLaunchCursorPosition(
     cursor: CursorPosition,
     takes_over_screen: bool,
 ) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
     if (shell.provisional_launch == null) return;
     const start_row = shell_runtime.normalizeStartCursor(shell.layout, cursor).row;
     if (cursor.row == 0 or cursor.row > shell.layout.rows) {
@@ -949,27 +950,17 @@ const LaunchCursorResolution = struct {
     provisional: bool = false,
 };
 
-/// Reads any bytes already ready in the terminal without blocking (`poll(0)`
-/// only). Returns the cursor position when known, `provisional = true` when
-/// the query is still waiting for the event loop, or the fallback row when
-/// the query was not sent or already ended without an answer.
+/// Resolves the launch cursor without blocking or prereading stdin.
+/// Any ready terminal bytes stay in the terminal for the event loop's single
+/// ordered input pipeline so early keystrokes and fragmented pastes cannot be
+/// split across queues before the first frame.
 fn nonBlockingLaunchCursor(cfg: LaunchViewportConfig) LaunchCursorResolution {
     const fallback: CursorPosition = .{ .row = cfg.shell.layout.content_bottom, .col = 1 };
     const launch = cfg.launch_cursor orelse {
         debug_trace.logf("render", "launch_cursor_unknown reason=not_asked fallback_row={d}", .{fallback.row});
         return .{ .position = fallback };
     };
-    if (launch.waiting()) {
-        cfg.terminal.readLaunchBytesWhileReady(launch);
-        if (launch.waiting() and !launch.canTakeByte()) {
-            launch.giveUp(.hold_full);
-            const readable = if (cfg.terminal.pollInput(0)) |poll| poll.readable else |_| false;
-            if (readable) launch.continuesInTerminal();
-        }
-    }
     if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
-    // The input loop reads these bytes before any it reads itself.
-    record_tape.recordStdin(launch.heldBytes());
     if (launch.position) |position| return .{ .position = position };
     if (launch.waiting()) return .{ .position = fallback, .provisional = true };
     traceLaunchCursorUnknown(cfg.shell, launch);
@@ -1993,6 +1984,32 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
         return;
     }
 
+    if (comptime builtin.target.os.tag != .wasi) {
+        if (shell.provisional_launch) |state| {
+            // `restoreTerminalModesOnLeave` wrapped `\x1b[?6l` in DECSC/DECRC
+            // because `primaryScreenCleanupAnchorValid` is false while
+            // provisional, so the terminal cursor is back on `state.cursor_rel_row`.
+            if (state.band_rows > 0 and primaryScreenGeometryValid(shell)) {
+                var cursor_buf: [32]u8 = undefined;
+                const target_rel: u16 = shutdownCleanupRow(shell) -| 1;
+                if (state.cursor_rel_row > target_rel) {
+                    const move = std.mem.print(&cursor_buf, "\x1b[{d}A\r", .{state.cursor_rel_row - target_rel}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+                } else if (target_rel > state.cursor_rel_row) {
+                    const move = std.mem.print(&cursor_buf, "\x1b[{d}B\r", .{target_rel - state.cursor_rel_row}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+                } else {
+                    _ = writeLifecycleTerminalBytes(shell, metrics, "\r") catch {};
+                }
+                const cleanup = "\x1b[J\x1b[?25h";
+                const bytes = if (shell.footer_viewport.has_frame) cleanup else cleanup ++ "\n";
+                // Best effort: the terminal can close while fx returns it to the shell.
+                _ = writeLifecycleTerminalBytes(shell, metrics, bytes) catch {};
+                return;
+            }
+        }
+    }
+
     if (!primaryScreenCleanupAnchorValid(shell)) {
         // The primary screen was resized or queued for a reset that never
         // committed (for example exiting or suspending from a resized full
@@ -2004,20 +2021,7 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     }
 
     var cursor_buf: [32]u8 = undefined;
-    if (shell.provisional_launch) |state| {
-        if (state.band_rows > 0) {
-            const target_rel: u16 = shutdownCleanupRow(shell) -| 1;
-            if (state.cursor_rel_row > target_rel) {
-                const move = std.fmt.bufPrint(&cursor_buf, "\x1b[{d}A\r", .{state.cursor_rel_row - target_rel}) catch "\r";
-                _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
-            } else if (target_rel > state.cursor_rel_row) {
-                const move = std.fmt.bufPrint(&cursor_buf, "\x1b[{d}B\r", .{target_rel - state.cursor_rel_row}) catch "\r";
-                _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
-            } else {
-                _ = writeLifecycleTerminalBytes(shell, metrics, "\r") catch {};
-            }
-        }
-    } else if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
+    if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
         _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
     } else |_| {}
     const cleanup = "\x1b[J\x1b[?25h";
@@ -2026,12 +2030,9 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     _ = writeLifecycleTerminalBytes(shell, metrics, bytes) catch {};
 }
 
-/// Whether `shell` still holds a committed primary-screen footer anchor that
-/// matches the terminal's current geometry. When a reset is pending (which
-/// reanchors `cursor_row` to 1 and clears `footer_viewport.has_frame` for the
-/// next frame) or a resize has not yet repainted the primary screen, those
-/// fields do not describe the physical primary screen.
-fn primaryScreenCleanupAnchorValid(shell: *const TranscriptRuntime) bool {
+/// Whether `shell` holds an uncommitted resize or reset that invalidates its
+/// primary-screen row geometry.
+fn primaryScreenGeometryValid(shell: *const TranscriptRuntime) bool {
     if (shell.terminal_reset_pending or !shell_runtime.resizeLifecycleIdle(shell)) return false;
     if (shell.resize_history_row_delta != null) return false;
     const committed = shell.committed_frame_layout;
@@ -2043,6 +2044,16 @@ fn primaryScreenCleanupAnchorValid(shell: *const TranscriptRuntime) bool {
         }
     }
     return true;
+}
+
+/// Whether `shell` still holds a committed primary-screen footer anchor that
+/// matches the terminal's current geometry. When a launch is still provisional
+/// (cursor-relative rows without an absolute physical anchor), a reset is
+/// pending, or a resize has not yet repainted the primary screen, absolute row
+/// fields do not describe the physical primary screen.
+fn primaryScreenCleanupAnchorValid(shell: *const TranscriptRuntime) bool {
+    if (shell.provisional_launch != null) return false;
+    return primaryScreenGeometryValid(shell);
 }
 
 /// Writes `bytes` whole after the bytes the terminal still owes, so they never
@@ -3260,6 +3271,59 @@ test "finishLaunchViewport does not wait for a silent terminal before the first 
     try std.testing.expectEqualStrings("", bytes);
 }
 
+test "finishLaunchViewport leaves pending terminal bytes in wire order for the event loop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer {
+        _ = std.c.close(pipe[0]);
+        _ = std.c.close(pipe[1]);
+    }
+    const pending = "a\x1b[20";
+    try std.testing.expectEqual(@as(isize, pending.len), std.c.write(pipe[1], pending.ptr, pending.len));
+
+    const out_path = "wire_order_launch.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+    };
+    defer shell.deinit(alloc);
+
+    var terminal = TerminalState{ .stdin_fd = pipe[0] };
+    var metrics = Metrics{};
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+
+    try finishLaunchViewport(.{
+        .terminal = &terminal,
+        .shell = &shell,
+        .metrics = &metrics,
+        .launch_cursor = &launch,
+        .startup_min_body_rows = ui_render.welcome_message_reserved_rows,
+    });
+    shell.stdout_file.close(io_mod.getIo());
+
+    // Prereading into `launch.held` + `launch.probe` would split the letter and
+    // paste-start prefix across two queues; all bytes stay in the terminal for
+    // the event loop's single ordered pipeline.
+    try std.testing.expectEqualStrings("", launch.heldBytes());
+    try std.testing.expect(!launch.hasPendingCandidate());
+    var read_back: [16]u8 = undefined;
+    const n = try std.posix.read(pipe[0], &read_back);
+    try std.testing.expectEqualStrings(pending, read_back[0..n]);
+}
+
 test "shutdown cleanup erases from footer frame top after frame commit" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3631,6 +3695,90 @@ test "shutdown with pending inline terminal reset preserves primary conversation
     try std.testing.expect(std.mem.find(u8, snap.items, "$ echo before-fx") != null);
     try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_SENTINEL") != null);
     try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+}
+
+test "shutdown and suspend while launch is provisional preserve shell lines and conversation across DECOM reset" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |is_suspend| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const out_path = if (is_suspend) "suspend_provisional.out" else "shutdown_provisional.out";
+        const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+        var shell = TranscriptRuntime{
+            .stdout_file = out_file,
+            .sync_updates_enabled = false,
+            .layout = layoutForShutdownTest(80, 24),
+        };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{};
+
+        // Seed physical screen: SHELL-1..5 on rows 1..5, provisional fx band on rows 6..15
+        // (virtual rows 1..10: welcome at 1, prompt at 3, answer at 5, footer at 7..10,
+        // composer cursor at virtual row 8 = physical row 13, col 3).
+        try shell.enableShadowVt(alloc);
+        try writeLifecycleTerminalBytes(
+            &shell,
+            &metrics,
+            "\x1b[1;1HSHELL-1\x1b[2;1HSHELL-2\x1b[3;1HSHELL-3\x1b[4;1HSHELL-4\x1b[5;1HSHELL-5" ++
+                "\x1b[6;1Hfx v0.0.21 · Run /help for commands" ++
+                "\x1b[8;1H┃ hi" ++
+                "\x1b[10;1HCONVERSATION_ANSWER" ++
+                "\x1b[12;1H────────" ++
+                "\x1b[13;1H┃ " ++
+                "\x1b[14;1H────────" ++
+                "\x1b[15;1Hauto · test-model" ++
+                "\x1b[13;3H",
+        );
+        shell.has_committed_frame = true;
+        shell.owned_top_row = 1;
+        shell.viewport_top_row = 1;
+        shell.cursor_row = 6;
+        shell.cursor_col = 1;
+        shell.footer_viewport.has_frame = true;
+        shell.footer_viewport.geometry = .{
+            .top = 7,
+            .top_divider = 7,
+            .input_base = 8,
+            .bottom_divider = 9,
+            .hint = 10,
+        };
+        shell.provisional_launch = .{
+            .band_rows = 10,
+            .max_band_rows = 10,
+            .cursor_rel_row = 7,
+        };
+
+        if (is_suspend) {
+            suspendTerminalForJobControl(&terminal, &shell, &metrics);
+        } else {
+            shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+        }
+        shell.stdout_file.close(io_mod.getIo());
+
+        var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+        defer read_file.close(io_mod.getIo());
+        const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+        defer alloc.free(bytes);
+
+        // DECOM reset (`\x1b[?6l`) homes the cursor to (1,1); restore must wrap it in DECSC/DECRC.
+        const decsc = std.mem.find(u8, bytes, "\x1b7") orelse return error.TestExpectedDecsc;
+        const decom_reset = std.mem.find(u8, bytes, "\x1b[?6l") orelse return error.TestExpectedDecomReset;
+        const decrc = std.mem.find(u8, bytes, "\x1b8") orelse return error.TestExpectedDecrc;
+        try std.testing.expect(decsc < decom_reset);
+        try std.testing.expect(decom_reset < decrc);
+
+        var snap: std.ArrayList(u8) = .empty;
+        defer snap.deinit(alloc);
+        try shell.shadow_vt.?.snapshot(&snap);
+        try std.testing.expect(std.mem.find(u8, snap.items, "SHELL-1") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "SHELL-5") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "┃ hi") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_ANSWER") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+        try std.testing.expectEqual(@as(u16, 12), shell.shadow_vt.?.cursor_row);
+    }
 }
 
 test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs up" {
