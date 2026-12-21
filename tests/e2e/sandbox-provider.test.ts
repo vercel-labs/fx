@@ -303,7 +303,7 @@ test(
         {
           rules: [{ command: "sleep *", runner: "remote" }],
           responses: [
-            fakeShellRun("run_1", "sleep 30", { yield_time_ms: 500 }),
+            fakeShellRun("run_1", "sleep 30", { yield_time_ms: 0 }),
             async (body) => {
               // The stop follows the start: it is sent once the sandbox runs the command, not after a fixed yield.
               await waitForRunningCommand();

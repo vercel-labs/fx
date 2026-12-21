@@ -8273,6 +8273,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
   test("a quiet shell command runs an interact to its requested time and asks the model to check it", async () => {
     const arrivals: number[] = [];
     let sessionId = "";
+    let startedOutput = "";
     const at = (body: string, index: number) => {
       arrivals[index] = Date.now();
       return body;
@@ -8283,13 +8284,13 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       [
         (body) => {
           at(body, 0);
-          return fakeShellRun("shell_quiet_run", "printf 'QUIET-READY\\n'; sleep 30", { profile: "clean", yield_time_ms: 300 });
+          return fakeShellRun("shell_quiet_run", "printf 'QUIET-READY\\n'; sleep 30", { profile: "clean", yield_time_ms: 0 });
         },
         (body) => {
           at(body, 1);
           const started = shellResult(body, "shell_quiet_run");
           expect(started.state).toBe("running");
-          expect(started.output_delta).toContain("QUIET-READY");
+          startedOutput = started.output_delta ?? "";
           expect(typeof started.running_ms).toBe("number");
           expect(typeof started.quiet_ms).toBe("number");
           expect(started.quiet_ms!).toBeLessThan(QUIET_LIMIT_MS);
@@ -8305,6 +8306,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           expect(arrivals[2]! - arrivals[1]!).toBeLessThanOrEqual(10_000);
           const crossed = shellResult(body, "shell_quiet_first_wait");
           expect(crossed.state).toBe("running");
+          expect(startedOutput + (crossed.output_delta ?? "")).toContain("QUIET-READY");
           expect(crossed.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
           expect(crossed.running_ms!).toBeGreaterThanOrEqual(crossed.quiet_ms!);
           expect(crossed.quiet_notice).toContain("still working or has hung");
@@ -8341,17 +8343,17 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       [
         () => {
           arrivals[0] = Date.now();
-          return fakeShellRun("shell_quiet_long_run", "sleep 30", { profile: "clean", yield_time_ms: 3_500 });
+          return fakeShellRun("shell_quiet_long_run", "sleep 30", { profile: "clean", yield_time_ms: 10_000 });
         },
         (body) => {
           arrivals[1] = Date.now();
-          // The run waits its full 3.5 second yield past the quiet limit.
-          expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(3_500);
-          expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(8_500);
+          // The run waits its full 10 second yield past the quiet limit.
+          expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(10_000);
+          expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(15_000);
           const crossed = shellResult(body, "shell_quiet_long_run");
           expect(crossed.state).toBe("running");
           expect(crossed.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
-          expect(crossed.running_ms!).toBeGreaterThanOrEqual(3_500);
+          expect(crossed.running_ms!).toBeGreaterThanOrEqual(10_000);
           expect(crossed.quiet_notice).toContain("still working or has hung");
           sessionId = crossed.session_id ?? "";
           return shellStop("shell_quiet_long_run_stop", sessionId);
@@ -8377,7 +8379,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           fakeShellRun(
             "shell_quiet_reset_run",
             "printf 'QUIET-A\\n'; sleep 1; printf 'QUIET-B\\n'; sleep 30",
-            { profile: "clean", yield_time_ms: 200 },
+            { profile: "clean", yield_time_ms: 0 },
           ),
         (body) => {
           arrivals[1] = Date.now();
@@ -8421,7 +8423,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       "shell-quiet-silent",
       ["ask", "--json", "--yolo", "--no-save", "Run the silent command fixture."],
       [
-        () => fakeShellRun("shell_quiet_silent_run", "sleep 30", { profile: "clean", yield_time_ms: 200 }),
+        () => fakeShellRun("shell_quiet_silent_run", "sleep 30", { profile: "clean", yield_time_ms: 0 }),
         (body) => {
           arrivals[1] = Date.now();
           // A command that never printed has been quiet since it started.
@@ -8572,16 +8574,16 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       [
         (body) => {
           at(body, 0);
-          return fakeShellRun("eb30_quiet_run", "sleep 30", { profile: "clean", yield_time_ms: 3_500 });
+          return fakeShellRun("eb30_quiet_run", "sleep 30", { profile: "clean", yield_time_ms: 10_000 });
         },
         (body) => {
           at(body, 1);
-          expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(3_500);
-          expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(8_500);
+          expect(arrivals[1]! - arrivals[0]!).toBeGreaterThanOrEqual(10_000);
+          expect(arrivals[1]! - arrivals[0]!).toBeLessThanOrEqual(15_000);
           const runResult = shellResult(body, "eb30_quiet_run");
           expect(runResult.state).toBe("running");
           expect(runResult.quiet_ms!).toBeGreaterThanOrEqual(QUIET_LIMIT_MS);
-          expect(runResult.running_ms!).toBeGreaterThanOrEqual(3_500);
+          expect(runResult.running_ms!).toBeGreaterThanOrEqual(10_000);
           expect(runResult.quiet_ms).toBe(runResult.running_ms);
           expect(runResult.quiet_notice).toContain("still working or has hung");
           firstSession = runResult.session_id ?? "";
@@ -8589,7 +8591,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
         (body) => {
           expect(shellResult(body, "eb30_quiet_stop_1").state).toBe("stopped");
-          return fakeShellRun("eb30_quiet_run_2", "sleep 30", { profile: "clean", yield_time_ms: 200 });
+          return fakeShellRun("eb30_quiet_run_2", "sleep 30", { profile: "clean", yield_time_ms: 0 });
         },
         (body) => {
           at(body, 3);
@@ -8685,7 +8687,23 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     let sessionId = "";
     const root = createFixtureRoot("shell-direct-quiet-active");
     const { gateway, failures } = scriptedGateway([
-      () => fakeShellRun("direct_cpu_busy_run", "git diff --check", { profile: "clean", yield_time_ms: yieldMs }),
+      () =>
+        fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "direct_cpu_busy_run",
+            toolName: "shell",
+            input: { request: { action: "run", command: "git diff --check", profile: "clean", yield_time_ms: yieldMs } },
+          },
+          // Pair with a trailing shell run so the 10 s solo-run yield floor keeps the 800 ms wait.
+          {
+            type: "tool-call",
+            toolCallId: "direct_cpu_busy_trailing",
+            toolName: "shell",
+            input: { request: { action: "run", command: "true", profile: "clean" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
       (body) => {
         const result = shellResult(body, "direct_cpu_busy_run");
         expect(result.state).toBe("running");
@@ -19590,7 +19608,7 @@ test("a quiet subagent command wakes main's wait once, and status names the call
           request: { action: "interact", session_id: result.session_id, yield_time_ms: 5_000 },
         });
       }
-      return fakeShellRun("child-run", command, { yield_time_ms: 300 });
+      return fakeShellRun("child-run", command, { yield_time_ms: 0 });
     }
     // Main. A turn that the report started comes first.
     const latest = latestUserMessage(body);
@@ -19705,7 +19723,7 @@ test("a subagent command that prints and goes quiet again is relayed again", asy
           request: { action: "interact", session_id: session, yield_time_ms: 5_000 },
         });
       }
-      return fakeShellRun("child-run", command, { yield_time_ms: 300 });
+      return fakeShellRun("child-run", command, { yield_time_ms: 0 });
     }
     const latest = latestUserMessage(body);
     if (latest.includes(REPORT_HEADER)) {
@@ -19769,7 +19787,7 @@ test("a subagent command that ends before the quiet limit is never relayed", asy
         });
       }
       // Ends at about half the limit.
-      return fakeShellRun("child-run", "sh -c 'printf QUIET-ENDS; sleep 0.7'", { yield_time_ms: 300 });
+      return fakeShellRun("child-run", "sh -c 'printf QUIET-ENDS; sleep 0.7'", { yield_time_ms: 0 });
     }
     const latest = latestUserMessage(body);
     if (latest.includes(REPORT_HEADER)) {
@@ -19836,7 +19854,7 @@ test("main's own quiet command gets the notice and no relay, since main has no p
         request: { action: "interact", session_id: session, yield_time_ms: 5_000 },
       });
     }
-    return fakeShellRun("main-run", "sh -c 'printf QUIET-MAIN; exec sleep 600'", { yield_time_ms: 300 });
+    return fakeShellRun("main-run", "sh -c 'printf QUIET-MAIN; exec sleep 600'", { yield_time_ms: 0 });
   }, {
     classifierDecision: "clear",
     models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],

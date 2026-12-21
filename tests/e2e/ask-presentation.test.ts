@@ -1689,7 +1689,7 @@ describe("fx ask presentation", () => {
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 0 }),
         fakeGatewayToolCall("check_sleep", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 200 }),
         fakeGatewayToolCall("stop_sleep", "shell", { action: "stop", session_id: "shell-1" }),
         fakeGatewayFinalText("The sleep is stopped."),
@@ -1727,7 +1727,7 @@ describe("fx ask presentation", () => {
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 0 }),
         fakeGatewayToolCall("check_null", "shell", { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 }),
         fakeGatewayToolCall("check_empty", "shell", { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 }),
         fakeGatewayToolCall("stop_text_null", "shell", { action: "stop", session_id: "shell-1", command: "null" }),
