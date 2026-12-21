@@ -511,6 +511,7 @@ pub const CompactorCaller = struct {
             // summary on Token Pass.
             .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
             .provider_compaction = if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null,
+            .keeps_turns_after_block = self.provider != .gateway or self.stream_provider.keepsTurnsAfterBlock(self.model),
         };
     }
 

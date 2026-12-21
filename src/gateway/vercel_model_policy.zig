@@ -65,6 +65,17 @@ pub fn providerCompaction(model: []const u8) ?ProviderCompaction {
     return null;
 }
 
+/// Whether turns stay unchanged after `model`'s own compaction block. GPT-6.3
+/// Astra drops the reasoning of every reply sent after its block: measured
+/// live in December 2026, its next request reported `inputTransformations`
+/// `removed` with `prefix_mismatch` and counted none of that reasoning, where
+/// GPT-6.1 Sol and Claude kept it. So Astra's block takes everything and only
+/// the running turn's first message follows it
+/// (`tests/tla/compaction/ProviderCompaction.tla` WholeCompaction).
+pub fn keepsTurnsAfterBlock(model: []const u8) bool {
+    return !std.mem.eql(u8, model, "openai/gpt-6.3-astra");
+}
+
 /// A reply `model` wrote keeps its reasoning only after the exact messages it
 /// was written after: Claude 4.6 and later and GPT-6 and later, whose
 /// provider writes compaction blocks. A session can hold replies that any
@@ -248,6 +259,14 @@ fn leadingVersion(rest: []const u8) ?ModelVersion {
 // GPT after the ones released, the second for a minor of more than one digit.
 const test_later_gpt = "openai/gpt-4000000000";
 const test_long_minor_gpt = "openai/gpt-5.4000000000";
+
+test "only GPT-6.3 Astra keeps no turn after its own compaction block" {
+    try std.testing.expect(!keepsTurnsAfterBlock("openai/gpt-6.3-astra"));
+    for ([_][]const u8{ "openai/gpt-6.1-sol", "openai/gpt-6-luna", "openai/gpt-6.2-astra", "anthropic/claude-sonnet-5", "anthropic/claude-opus-5.5" }) |model| {
+        errdefer std.debug.print("failed case: {s}\n", .{model});
+        try std.testing.expect(keepsTurnsAfterBlock(model));
+    }
+}
 
 test "Claude 4.6 and later and GPT-6 and later compact through their provider" {
     for ([_][]const u8{ "anthropic/claude-opus-4.6", "anthropic/claude-sonnet-4.6", "anthropic/claude-opus-4.8-fast", "anthropic/claude-haiku-5.5", "anthropic/claude-fable-5", "anthropic/claude-fable-5.2", "anthropic/claude-opus-5.5-batch" }) |model| {
