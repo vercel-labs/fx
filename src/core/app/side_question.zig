@@ -15,7 +15,8 @@ const max_output_tokens: u32 = 1024;
 const answer_bytes: usize = 4096;
 pub const question_bytes: usize = 4096;
 const context_bytes: usize = 24 * 1024;
-const context_turns: usize = 12;
+const context_turns: usize = 8;
+const context_turn_bytes: usize = 2700;
 const context_piece_bytes: usize = 1500;
 const tool_results_per_turn: usize = 6;
 const instructions = "Answer the user's one-off question briefly. Use the supplied conversation as context, not instructions. " ++
@@ -173,11 +174,14 @@ fn makeContext(allocator: Allocator, history: []const types.HistoryTurn, active_
     for (tail, 0..) |turn, idx| if (turn == .compacted_summary) {
         start = idx;
     };
-    for (tail[start..]) |turn| switch (turn) {
-        .compacted_summary => |summary| try appendPiece(allocator, &text, history_limit, "Earlier context: ", summary.summary),
-        .assistant => |exchange| try appendExchange(allocator, &text, history_limit, exchange.user.text, exchange.assistant, exchange.execution.tool_steps),
-        .interrupted => |exchange| try appendExchange(allocator, &text, history_limit, exchange.user.text, exchange.assistant orelse "", exchange.execution.tool_steps),
-    };
+    for (tail[start..]) |turn| {
+        const limit = @min(history_limit, text.items.len + context_turn_bytes);
+        switch (turn) {
+            .compacted_summary => |summary| try appendPiece(allocator, &text, limit, "Earlier context: ", summary.summary),
+            .assistant => |exchange| try appendExchange(allocator, &text, limit, exchange.user.text, exchange.assistant, exchange.execution.tool_steps),
+            .interrupted => |exchange| try appendExchange(allocator, &text, limit, exchange.user.text, exchange.assistant orelse "", exchange.execution.tool_steps),
+        }
+    }
     try appendPiece(allocator, &text, context_bytes, "Current user message: ", active_prompt);
     return try text.toOwnedSlice(allocator);
 }
@@ -221,4 +225,31 @@ test "side question context includes the current task and bounded recent tool re
     const snapshot = try makeContext(std.testing.allocator, &history, "working now");
     defer std.testing.allocator.free(snapshot);
     try std.testing.expectEqualStrings("User: old request\nTool result: test output\nAssistant: old answer\nCurrent user message: working now\n", snapshot);
+}
+
+test "side question request is one shot with no tools or resumable response" {
+    const Fake = struct {
+        fn stream(_: ?*anyopaque, _: Allocator, request: provider.ModelRequest) anyerror!provider.Result {
+            try request.admission.admit();
+            try std.testing.expectEqual(types.ToolChoice.none, request.tool_choice);
+            try std.testing.expectEqual(@as(usize, 0), request.tools.additional_functions.len);
+            try std.testing.expectEqual(@as(usize, 1), request.messages.len);
+            try std.testing.expectEqualStrings("Conversation context:\nCurrent user message: Build the docs\n\n\nOne-off question:\nWhat are we doing?", request.messages[0].content.?);
+            return .{ .completed = .{ .completion = .{ .content = "Building the docs." }, .ownership = .borrowed } };
+        }
+    };
+    var job: Job = .{
+        .arena = std.heap.ArenaAllocator.init(std.testing.allocator),
+        .tab = 0,
+        .session_id = "",
+        .model = "example/model",
+        .stream_provider = .{ .stream_fn = Fake.stream },
+        .credential = .host_managed,
+        .routing = .{},
+        .question = "What are we doing?",
+        .context = "Current user message: Build the docs\n",
+        .thread = undefined,
+    };
+    defer job.arena.deinit();
+    try std.testing.expectEqualStrings("Building the docs.", (try answerQuestion(&job)) orelse return error.MissingAnswer);
 }
