@@ -40,6 +40,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Size = window.Size;
+/// What a turn's automatic compactions achieved, and what to do at the next request.
+pub const Headway = window.Headway;
 
 // Reaching the model; the caller hands in a `ModelCaller`.
 pub const ModelCaller = model.ModelCaller;
