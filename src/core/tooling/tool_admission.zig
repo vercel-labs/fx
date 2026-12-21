@@ -2565,20 +2565,7 @@ fn requestPermissionOutcomeResolved(
                 else => null,
             };
             if (cmd_ctx) |resolved_cmd| {
-                if (resolved_cmd.monitor_kind != .none) {
-                    var base_cmd = resolved_cmd;
-                    base_cmd.monitor_kind = .none;
-                    base_cmd.monitor_every = null;
-                    if (try savedCommandDeny(arena, state.*, base_cmd)) {
-                        return .{
-                            .decision = .policy_denied,
-                            .denial_reason = .policy_denied,
-                        };
-                    }
-                }
-                // A deny saved before keys named the shell profile still
-                // refuses; its allow approves nothing (`unprofiledCommandContext`).
-                if (try savedCommandDeny(arena, state.*, resolved_cmd)) {
+                if (try savedRunDeny(arena, state.*, resolved_cmd)) {
                     return .{
                         .decision = .policy_denied,
                         .denial_reason = .policy_denied,
@@ -4280,10 +4267,12 @@ pub fn commandStateKeyForContext(
     );
 }
 
-/// `command` as fx keyed a captured run in a clean or user profile before
-/// saved rules named the profile: by the command text alone. Null when its
-/// key never changed. Such a saved rule cannot tell which profile it was
-/// given for, so only its deny still decides (`RULES.md` R3.5).
+/// `command` keyed by the command text alone, with no profile: how fx keyed a
+/// captured run in a clean or user profile before saved rules named the
+/// profile, and the key a remembered deny saves under now, so it refuses the
+/// command in every profile (`PreparedPermissionStateAction.deny_key`). Null
+/// when the run's key never named a profile. A rule under this key cannot tell
+/// which profile it was given for, so only its deny decides (`RULES.md` R3.5).
 fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_admission.CommandContext {
     if (command.execution_mode != .captured) return null;
     return switch (command.environment) {
@@ -4297,9 +4286,10 @@ fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_
 }
 
 /// Whether `state` holds a saved deny for `command`, under its key or under
-/// the key a rule saved before keys named the shell profile has
-/// (`unprofiledCommandContext`). A command with no key, such as one too long
-/// to name, has no saved rule, as in admission.
+/// its key with no profile, which rules saved before keys named the shell
+/// profile and remembered denies have (`unprofiledCommandContext`). A command
+/// with no key, such as one too long to name, has no saved rule, as in
+/// admission.
 fn savedCommandDeny(
     arena: Allocator,
     state: session_permission_state.State,
@@ -4308,6 +4298,26 @@ fn savedCommandDeny(
     if (try savedDenyUnder(arena, state, command)) return true;
     const unprofiled = unprofiledCommandContext(command) orelse return false;
     return savedDenyUnder(arena, state, unprofiled);
+}
+
+/// Whether `state` holds a saved deny for the run `command`. A monitor's run is
+/// checked under its plain-run key first, so a saved deny on the underlying
+/// shell command stops it, then under its own key; each key also as a rule
+/// saved before keys named the shell profile has it, and as a remembered deny,
+/// which names no profile (`PreparedPermissionStateAction.keyFor`). Admission
+/// and a scheduled monitor's recheck both decide with it, so deny wins on both.
+pub fn savedRunDeny(
+    arena: Allocator,
+    state: session_permission_state.State,
+    command: command_admission.CommandContext,
+) Allocator.Error!bool {
+    if (command.monitor_kind != .none) {
+        var plain = command;
+        plain.monitor_kind = .none;
+        plain.monitor_every = null;
+        if (try savedCommandDeny(arena, state, plain)) return true;
+    }
+    return savedCommandDeny(arena, state, command);
 }
 
 fn savedDenyUnder(
@@ -4528,7 +4538,16 @@ fn commandPermissionIdentityForContext(
 
 pub const PreparedPermissionStateAction = struct {
     key: session_permission_state.RuleKey,
+    /// The key a remembered deny saves under. For a captured command run in a
+    /// clean or user profile it names no profile, so the deny refuses the
+    /// command in every profile and with any login shell (`savedCommandDeny`);
+    /// an allow stays bound to the profile it was given for.
+    deny_key: session_permission_state.RuleKey,
     display_identity: []const u8,
+
+    pub fn keyFor(self: PreparedPermissionStateAction, decision: session_permission_state.Decision) session_permission_state.RuleKey {
+        return if (decision == .deny) self.deny_key else self.key;
+    }
 };
 
 pub fn preparePermissionStateAction(
@@ -4538,8 +4557,15 @@ pub fn preparePermissionStateAction(
 ) !PreparedPermissionStateAction {
     if (!file_mutation_contract.isToolName(call.name)) {
         const request = try interactivePermissionRequest(input, arena, call, null);
+        const key = try permissionStateKeyForCall(input, arena, call);
+        const deny_key = if (builtin_tools_built and try isRunCommandCall(input, arena, call)) deny: {
+            const command = try runCommandContext(input, arena, call);
+            const unprofiled = unprofiledCommandContext(command) orelse break :deny key;
+            break :deny try commandStateKeyForContext(arena, unprofiled);
+        } else key;
         return .{
-            .key = try permissionStateKeyForCall(input, arena, call),
+            .key = key,
+            .deny_key = deny_key,
             .display_identity = try arena.dupe(u8, request.label),
         };
     }
@@ -4572,8 +4598,10 @@ pub fn preparePermissionStateAction(
     };
     const prepared = authorization.prepared orelse
         return error.PermissionStatePreparationFailed;
+    const key = try permissionStateKeyForPreparedFileMutation(arena, prepared);
     return .{
-        .key = try permissionStateKeyForPreparedFileMutation(arena, prepared),
+        .key = key,
+        .deny_key = key,
         .display_identity = try filePermissionStateDisplay(arena, prepared),
     };
 }
@@ -10667,6 +10695,61 @@ test "a saved command allow covers only the shell profile and startup files it w
         try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
         try std.testing.expectEqual(before, recording.calls);
     }
+}
+
+test "a remembered command deny refuses the command in every shell profile" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.prompter();
+    const user_call = ToolCall{
+        .id = "deny-user",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"profile\":\"user\"}",
+    };
+    const clean_call = ToolCall{
+        .id = "deny-clean",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"profile\":\"clean\"}",
+    };
+    const default_call = ToolCall{
+        .id = "deny-default",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\"}",
+    };
+    _ = runCommandContext(input, arena, user_call) catch |err| switch (err) {
+        error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+        else => return err,
+    };
+
+    // `/permissions remember deny shell ...` saves the key this action prepares for a deny.
+    const prepared = try preparePermissionStateAction(input, arena, user_call);
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = prepared.keyFor(.deny),
+        .display_identity = prepared.display_identity,
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+    defer state.deinit(alloc);
+    input.session_permission_state = &state;
+
+    // A deny wins in every profile, so the same command with another profile is refused too.
+    for ([_]ToolCall{ user_call, clean_call, default_call }) |call| {
+        const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+        std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision) catch |err| {
+            std.debug.print("call {s}\n", .{call.id});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
 }
 
 test "hook allow approves a shell call once with no prompt" {
