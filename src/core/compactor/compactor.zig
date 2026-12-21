@@ -40,6 +40,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Size = window.Size;
+/// What a turn's automatic compactions achieved, and what to do at the next request.
+pub const Headway = window.Headway;
 
 // Reaching the model; the caller hands in a `ModelCaller`.
 pub const ModelCaller = model.ModelCaller;
@@ -199,6 +201,11 @@ pub const Request = struct {
     /// without it, where a host's own tool may have the name: its calls are
     /// that tool's, and open or run nothing.
     toolbox_name: ?[]const u8,
+    /// What an open of that tool opened, read from its result, such as an
+    /// MCP server rather than a skill (`toolbox.resultKind`), or null where
+    /// it can't tell: the list of skills and MCP tools used then counts an
+    /// open as a skill unless the call named its kind.
+    toolbox_opened: ?*const fn (result: []const u8) ?types.ToolboxEntryKind,
     /// The effort the conversation's requests named, for a model that takes
     /// effort changes as messages. A provider block keeps it (D106).
     reasoning_anchor: ?[]const u8 = null,
@@ -331,6 +338,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
         .counter = if (counts) &counter else null,
         .toolbox_name = request.toolbox_name,
+        .toolbox_opened = request.toolbox_opened,
         .instructions = request.instructions,
     }, summarizer.model(), request.records) catch |err| {
         if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
@@ -460,6 +468,7 @@ fn compactWithProvider(
         .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
         .notes = false,
         .toolbox_name = request.toolbox_name,
+        .toolbox_opened = request.toolbox_opened,
     }, summarizer.model(), request.records);
     defer exact.deinit();
     const older: ?[]const types.ChatMessage = if (chosen.splitsLastTurn()) null else older: {
@@ -764,6 +773,7 @@ test "a compaction after an open that cut a cycle builds on the earlier checkpoi
         .history = &history,
         .append_messages = Fake.appendSummaries,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &fake,
@@ -787,6 +797,7 @@ test "a compaction after an open that cut a cycle builds on the earlier checkpoi
         .history = &history,
         .append_messages = Fake.appendSummaries,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &fake,
@@ -828,6 +839,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
         .history = &history,
         .append_messages = Refusing.appendNothing,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -849,6 +861,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
         .history = &history,
         .append_messages = Refusing.appendNothing,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -894,6 +907,7 @@ test "a provider's block counts the raw turns it keeps, as fx's own summary does
         .history = &history,
         .append_messages = Provider.appendNothing,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -969,7 +983,7 @@ test "a provider's block over a text past its room folds fx's text into its ledg
     const turn_text = text_utils.repeat("words ", 200);
     var history: std.ArrayList(types.HistoryTurn) = .empty;
     for (0..8) |n| try history.append(arena, .{ .assistant = .{ .user = .{ .text = try arena.print("ASK_{d} {s}", .{ n, turn_text }) }, .assistant = try arena.print("REPLY_{d} {s}", .{ n, turn_text }) } });
-    var first = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
+    var first = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .toolbox_opened = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
     defer first.deinit();
     const first_payload = (try checkpoint.parse(arena, first.checkpoint.summary)).?;
     try std.testing.expectEqual(@as(usize, 0), first_payload.ledger_count);
@@ -979,7 +993,7 @@ test "a provider's block over a text past its room folds fx's text into its ledg
     try next_history.append(arena, .{ .compacted_summary = first.checkpoint });
     try next_history.appendSlice(arena, first.retained_history);
     for (8..16) |n| try next_history.append(arena, .{ .assistant = .{ .user = .{ .text = try arena.print("ASK_{d} {s}", .{ n, turn_text }) }, .assistant = try arena.print("REPLY_{d} {s}", .{ n, turn_text }) } });
-    var second = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = next_history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
+    var second = (try compact(std.testing.allocator, std.testing.allocator, .{ .history = next_history.items, .append_messages = Provider.appendTurns, .toolbox_name = null, .toolbox_opened = null, .size = size, .caller = caller, .records = store.store(), .cancel_flag = &cancel, .trace_ctx = .{} })).?;
     defer second.deinit();
 
     const payload = (try checkpoint.parse(arena, second.checkpoint.summary)).?;
@@ -1049,6 +1063,7 @@ test "a compaction that gets no provider block says why before fx writes its own
             .history = &history,
             .append_messages = Provider.appendNothing,
             .toolbox_name = null,
+            .toolbox_opened = null,
             .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000, .overflow = case.overflow, .request_tokens = if (case.overflow) 130_000 else null },
             .caller = .{
                 .context = &unused,
@@ -1273,7 +1288,7 @@ fn fuzzProviderBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     try std.testing.expectEqual(block.kept_turns, kept.kept_turns);
     try std.testing.expectEqual(block.runtime_context.len, kept.runtime_context.len);
     for (block.runtime_context, kept.runtime_context) |a, b| try std.testing.expectEqualStrings(a, b);
-    try std.testing.expect((try checkpoint.modelText(arena, encoded)) != null);
+    try std.testing.expect((try checkpoint.modelText(arena, encoded, null)) != null);
 }
 
 test {

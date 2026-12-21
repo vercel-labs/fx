@@ -205,7 +205,7 @@ fn sendGatewayReview(
         deadline,
         &delivery,
         cancel_flag,
-    ) catch |err| return mapTransportError(err, cancel_flag);
+    ) catch |err| return mapTransportError(err, delivery.load(), cancel_flag);
     var stream_owned = true;
     defer if (stream_owned) stream.deinit(alloc);
 
@@ -252,10 +252,12 @@ fn sendGatewayReview(
 
 fn mapTransportError(
     err: anyerror,
+    delivery: gateway_client.DeliveryCertainty.State,
     cancel_flag: *std.atomic.Value(bool),
 ) error{OutOfMemory}!permission_auto_classifier.TransportOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
+    const cause = if (gateway_client.networkFailureEvidence(err, delivery)) |evidence| evidence.cause else null;
+    const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), cause);
     const failure = switch (outcome) {
         .failed => |failure| failure,
         else => return outcome,
@@ -311,6 +313,8 @@ const FakeOutcome = enum {
     permanent_http,
     /// No connection opened in time: the path to the gateway is down.
     offline_error,
+    /// Dead-peer timeout after the request left.
+    post_send_timeout_error,
     unauthorized_http,
     /// AI Gateway's answer once the key's user budget is spent.
     budget_http,
@@ -371,6 +375,10 @@ const FakeStream = struct {
             .transient_http => .{ .status = @fromBackingInt(@intCast(429)) },
             .permanent_http => .{ .status = @fromBackingInt(@intCast(400)) },
             .offline_error => error.ConnectionSetupTimedOut,
+            .post_send_timeout_error => {
+                delivery.markPossiblySent();
+                return error.ConnectionTimedOut;
+            },
             .unauthorized_http => .{ .status = @fromBackingInt(@intCast(401)) },
             .budget_http => .{ .status = .payment_required, .err_body = try alloc.dupe(u8, budget_exceeded_body) },
             .key_quoting_http => .{ .status = .payment_required, .err_body = try alloc.dupe(u8, "{\"error\":{\"message\":\"Key test-key has no budget left.\"}}") },
@@ -704,6 +712,8 @@ test "gateway transport preserves cancellation timeout transient and permanent o
         .timeout,
         .transient_error,
         .permanent_error,
+        .offline_error,
+        .post_send_timeout_error,
     } };
     var config = GatewayConfig{
         .api_key = "test-key",
@@ -716,7 +726,7 @@ test "gateway transport preserves cancellation timeout transient and permanent o
         .clock = .awake,
         .raw = .fromMilliseconds(100),
     });
-    const expected = [_]?permission_auto_classifier.TransportFailure.Kind{ null, null, .timed_out, .dropped, .rejected };
+    const expected = [_]?permission_auto_classifier.TransportFailure.Kind{ null, null, .timed_out, .dropped, .rejected, .offline, .dropped };
     for (expected) |expected_kind| {
         const outcome = try sendGatewayReview(
             @ptrCast(&config),

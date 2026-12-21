@@ -161,7 +161,7 @@ pub const Failure = struct {
     }
 
     /// The failure for a send that ended on `err`. `network` is how fx's
-    /// network code classes it (`gateway_client.networkFailureCause`), or
+    /// network code classes it (`gateway_client.networkFailureEvidence`), or
     /// null when it is no network failure, such as a refused certificate.
     pub fn ofError(err: anyerror, network: ?stream_provider.NetworkFailureCause) Failure {
         const kind: Kind = if (err == error.Timeout)
