@@ -610,21 +610,10 @@ fn userText(arena: Allocator, message: types.ChatMessage) Allocator.Error![]cons
     const content = message.content orelse "";
     if (message.images.len == 0) return content;
     var notes: std.Io.Writer.Allocating = .init(arena);
-    for (message.images) |image| writeImageNote(&notes.writer, image) catch return error.OutOfMemory;
+    for (message.images) |image| checkpoint.writeImageNote(&notes.writer, image.id, image.savedPath()) catch return error.OutOfMemory;
     const written = notes.written();
     if (agent_frame.isFrame(content)) return std.mem.concat(arena, u8, &.{ content, "\n", written[0 .. written.len - 1] });
     return std.mem.concat(arena, u8, &.{ written, content });
-}
-
-fn writeImageNote(writer: *std.Io.Writer, image: types.ImageAttachment) std.Io.Writer.Error!void {
-    try writer.print("[There was an image here (Image #{d}), ", .{image.id});
-    const path = image.savedPath() orelse return writer.writeAll("not saved.]\n");
-    // Quoted as in the note each request gives while the image is sent
-    // (`image_attachments.noteAttachmentLocations`): a home folder can hold
-    // spaces or brackets.
-    try writer.writeAll("saved at ");
-    try text_utils.writeJsonCompact(path, writer);
-    try writer.writeAll("; read_file it to see it again.]\n");
 }
 
 /// The user's answers in a question tool's result. None when the result does

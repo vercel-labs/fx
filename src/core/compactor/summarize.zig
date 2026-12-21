@@ -381,6 +381,8 @@ const Fold = struct {
     /// view with it: the model writes again those still in force. When the
     /// model writes nothing, they stay.
     pending: []const checkpoint.Entry = &.{},
+    /// The image notes the summary keeps once its turns leave the view.
+    images: checkpoint.ImageNotes = .{},
 };
 
 /// The previous compaction has something to fold: turns, a summary, or
@@ -422,7 +424,8 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
         try (if (entry.id[0] == 'R') &kept else &pending).append(arena, entry);
     }
     if (unreadable > 0) trace.log(true, "earlier compaction entries with unreadable IDs stay only in L{d} count={d}", .{ number, unreadable });
-    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len });
+    const images = try checkpoint.foldedImageNotes(arena, previous);
+    trace.log(false, "earlier compaction saved whole as L{d}; entries kept={d} status_and_open_to_write_again={d} of {d} turns={d} image_notes={d} older_image_notes={d}", .{ number, kept.items.len, pending.items.len, previous.entries.len, previous.turns.len, images.lines.len, images.older });
     return .{
         .earlier = .{
             .entries = kept.items,
@@ -434,7 +437,7 @@ fn foldPrevious(arena: Allocator, previous: Compacted, store: compacted_records.
             .highest = checkpoint.highestIds(previous),
             .saved = previous.saved,
         },
-        .fold = .{ .ledger = number, .text = text, .summary = previous.earlier, .pending = pending.items },
+        .fold = .{ .ledger = number, .text = text, .summary = previous.earlier, .pending = pending.items, .images = images },
     };
 }
 
@@ -459,6 +462,7 @@ fn foldWithoutNotes(alloc: Allocator, arena: Allocator, compacted: Compacted, re
     within.turns = compacted.turns[previous.turns.len..];
     within.entries = try std.mem.concat(arena, checkpoint.Entry, &.{ folded.earlier.entries, folded.fold.pending });
     within.ledger_count = folded.fold.ledger;
+    within.earlier = try checkpoint.withImageNotes(arena, compacted.earlier, folded.fold.images);
     trace.log(false, "compacted text without notes over its room; the previous compaction left the view, saved whole as L{d} tokens={d} limit={d}", .{ folded.fold.ledger, before, request.max_text_tokens });
     return within;
 }
@@ -779,7 +783,7 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     const compacted: Compacted = .{
         .entries = entries,
         .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), if (request.toolbox_name) |name| .{ .name = name, .opened = request.toolbox_opened } else null),
-        .earlier = if (fold) |folded| try kept.dupe(u8, foldSummary(folded, written)) else earlier.earlier,
+        .earlier = if (fold) |folded| try kept.dupe(u8, try checkpoint.withImageNotes(scratch, foldSummary(folded, written), folded.images)) else earlier.earlier,
         .ledger_count = earlier.ledger_count,
         .highest = checkpoint.highestIds(.{ .entries = entries, .highest = earlier.highest }),
         .turns = shown,
@@ -3676,6 +3680,103 @@ test "a rule and an open step filed again under new IDs stay in view across a fo
     try testing.expect(std.mem.find(u8, second.text, rule_7) != null);
     try testing.expect(std.mem.find(u8, second.text, "ship the release notes after the fix") != null);
     try testing.expect(std.mem.find(u8, second.text, try longRule(arena, 1)) == null);
+}
+
+/// The note a compacted user message starts with for an image saved as
+/// blob `n` (`compactor.zig` userText).
+fn testImageNote(arena: Allocator, n: usize) Allocator.Error![]const u8 {
+    return arena.print("[There was an image here (Image #{d}), saved at \"/Users/example/.fx/sessions/v2/s/blobs/b{d}\"; read_file it to see it again.]", .{ n, n });
+}
+
+/// Fails, naming `needle`, unless `text` shows it exactly `times` times.
+fn expectShown(text: []const u8, needle: []const u8, times: usize) !void {
+    const found = std.mem.count(u8, text, needle);
+    if (found == times) return;
+    std.debug.print("shown {d} times, expected {d}: {s}\n", .{ found, times, needle });
+    return error.TestUnexpectedResult;
+}
+
+/// `count` turns numbered from `first`, each opened by a message that
+/// carried image `first + i` and answered without tools.
+fn imageTurns(arena: Allocator, first: usize, count: usize) Allocator.Error![]const Turn {
+    const turns = try arena.alloc(Turn, count);
+    for (turns, first..) |*turn, n| turn.* = .{ .user = try arena.print("{s}\nWhat does image {d} show?", .{ try testImageNote(arena, n), n }), .items = &.{.{ .assistant = "A logo." }} };
+    return turns;
+}
+
+test "an image note stays in view after its turn folds away, through every later fold" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const note = try testImageNote(arena, 1);
+    var model = FakeModel{ .reply = "Turn 1\nIn between: none" };
+    defer model.deinit();
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = try imageTurns(arena, 1, 1) }, model.model(), store.store());
+    defer first.deinit();
+    try expectShown(first.text, note, 1);
+
+    // Each later compaction folds the one before it; the model's summary
+    // never mentions the image.
+    var folding = FakeModel{ .reply = "Turn 2\nIn between: none\n\nTurn 3\nIn between: none\n\nEarlier:\nThe user asked about files." };
+    defer folding.deinit();
+    const later = [_]Turn{.{ .user = "next", .items = &.{.{ .assistant = "ok" }} }};
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = &later }, folding.model(), store.store());
+    defer second.deinit();
+    try testing.expectEqual(@as(usize, 1), second.compacted.ledger_count);
+    try expectShown(second.text, "What does image 1 show?", 0);
+    try expectShown(second.text, try arena.print("M1: {s}", .{note}), 1);
+    var third = try compact(testing.allocator, .{ .model = "m", .earlier = second.compacted, .turns = &later }, folding.model(), store.store());
+    defer third.deinit();
+    try testing.expectEqual(@as(usize, 2), third.compacted.ledger_count);
+    try expectShown(third.text, try arena.print("M1: {s}", .{note}), 1);
+}
+
+test "a fold keeps the newest 20 image notes in view within its room, and says where the older ones are" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var model = FakeModel{ .reply = "Rules:\nnone" };
+    defer model.deinit();
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = try imageTurns(arena, 1, 25) }, model.model(), store.store());
+    defer first.deinit();
+    var folding = FakeModel{ .reply = "Turn 26\nIn between: none\n\nEarlier:\nThe user asked about 25 images." };
+    defer folding.deinit();
+    const room = 6_000;
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = try imageTurns(arena, 26, 1), .max_text_tokens = room }, folding.model(), store.store());
+    defer second.deinit();
+    try testing.expect(tokens(&.{second.text}) <= room);
+    try testing.expectEqual(@as(usize, 1), second.compacted.ledger_count);
+    for (1..6) |n| try expectShown(second.text, try testImageNote(arena, n), 0);
+    for (6..26) |n| try expectShown(second.text, try arena.print("M{d}: {s}", .{ n, try testImageNote(arena, n) }), 1);
+    try expectShown(second.text, "5 older image notes", 1);
+    // Every one stays word for word in its saved turn.
+    for (1..6) |n| try testing.expect(std.mem.find(u8, store.find(.turn, n).?, try testImageNote(arena, n)) != null);
+}
+
+test "a fold without notes keeps the image notes of the turns that leave the view" {
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var model = FakeModel{};
+    defer model.deinit();
+    // As a provider's block asks: no notes, so its turns fold only past the
+    // room, as in the test above for text without images.
+    const turns = try std.mem.concat(arena, Turn, &.{ try imageTurns(arena, 1, 1), try nativeTurns(arena, 2, 2) });
+    var first = try compact(testing.allocator, .{ .model = "m", .turns = turns, .notes = false }, model.model(), store.store());
+    defer first.deinit();
+    const room = 4_000;
+    var second = try compact(testing.allocator, .{ .model = "m", .earlier = first.compacted, .turns = try nativeTurns(arena, 4, 2), .notes = false, .max_text_tokens = room }, model.model(), store.store());
+    defer second.deinit();
+    try testing.expectEqual(@as(usize, 1), second.compacted.ledger_count);
+    try expectShown(second.text, "What does image 1 show?", 0);
+    try expectShown(second.text, try arena.print("M1: {s}", .{try testImageNote(arena, 1)}), 1);
+    try testing.expect(tokens(&.{second.text}) <= room);
 }
 
 /// `count` worked turns numbered from `first`, each with a 2 KB user
