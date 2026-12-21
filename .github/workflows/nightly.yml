@@ -22,6 +22,12 @@
 # - Full-size TLA+ models and SDK durable model check (replaces the push-to-main
 #   branches of ci.yml, tla-mcp-call.yml, and tla-mods.yml, plus
 #   tla-configured-provider.yml).
+# - macOS binary size (replaces binary-size.yml's push-only macOS delta jobs):
+#   cross-compiles macOS x86_64 and arm64 ReleaseSafe binaries on Linux and
+#   measures and smoke-tests them on macos-15-intel and macos-15 against main.
+# - Dispatch-only benchmarks (replaces bench.yml's workflow_dispatch jobs):
+#   long-turn-memory, agent-capacity, libfx-ttft, signed-macos, and
+#   pgso-artifacts. Run only on workflow_dispatch with the matching suite choice.
 #
 # Shadow period and switch (`vars.FX_NEW_CI`):
 # - This workflow runs beside the old workflows until the switch.
@@ -34,9 +40,9 @@
 #   the switch at full frequency so nothing runs less often than today.
 # - Every step or job that writes outside the run (opening, commenting on, or
 #   closing GitHub issues; staging, receiving, confirming, or discarding the
-#   release inbox draft for external builds) also runs only when
-#   `vars.FX_NEW_CI == 'true'`. The checks themselves still run during the
-#   shadow weeks.
+#   release inbox draft for external builds; pruning stale binary-size caches)
+#   also runs only when `vars.FX_NEW_CI == 'true'`. The checks themselves still
+#   run during the shadow weeks.
 name: Nightly
 
 on:
@@ -76,6 +82,12 @@ on:
           - session-compat
           - tla
           - sdk-model
+          - binary-size-macos
+          - long-turn-memory
+          - agent-capacity
+          - libfx-ttft
+          - signed-macos
+          - pgso-artifacts
       target:
         description: Fuzz only this target (leave empty for every target; from fuzz.yml)
         type: string
@@ -84,6 +96,18 @@ on:
         description: Wait for verified external builds of this main commit (from release-dry-run.yml)
         type: boolean
         default: false
+      signed_run:
+        description: Successful main Release validation run to compare (no signing credentials used; from bench.yml)
+        type: string
+        default: ""
+      pgso_control_artifact:
+        description: Qualified main PGSO artifact ID (from bench.yml)
+        type: string
+        default: ""
+      pgso_candidate_artifact:
+        description: Qualified candidate PGSO artifact ID, from a dispatched branch run (from bench.yml)
+        type: string
+        default: ""
 
 # Each schedule queues only behind its own previous run so the 4-hour full
 # nightly does not block the 2-hourly or 6-hourly stale PGSO checks, and a
@@ -2343,3 +2367,557 @@ jobs:
           export TLA2TOOLS_JAR="$jar"
           tests/tla/configured_provider/check.sh
           bun tests/tla/drivers/configured_provider/driver.ts --self-check
+
+  # ============================================================================
+  # macOS binary size (from binary-size.yml push-only macOS delta jobs)
+  # ============================================================================
+
+  binary-size-macos-build:
+    name: ReleaseSafe build (macos-${{ matrix.arch }})
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'binary-size-macos'))
+    runs-on: ubuntu-24.04
+    # Long enough for the head and base cross builds.
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      # BASE_SHA is set by the "Name the base commit" step.
+      HEAD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.arch }}-macos
+      EVIDENCE_NAME: macos-${{ matrix.arch }}-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # On main, measure the commit against its parent on main. On a dispatched
+      # branch, measure against main's merge base (or HEAD^1 if already on main).
+      - name: Name the base commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+          else
+            git fetch --quiet --no-tags origin main
+            base="$(git merge-base origin/main HEAD)"
+            if [ "$base" = "$HEAD_SHA" ]; then
+              base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+            fi
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-evidence"
+          printf '%s\n' "$base" > "$RUNNER_TEMP/fx-binary-size-evidence/base-sha.txt"
+
+      # Each commit builds with the Zig version it pins, so the base differs
+      # from the head when a change moves the toolchain.
+      - name: Read Zig versions
+        id: zig-versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          pinned() {
+            git show "$1:build.zig.zon" | sed -n 's/^ *\.minimum_zig_version = "\([^"]*\)",$/\1/p'
+          }
+          head_version="$(pinned "$HEAD_SHA")"
+          base_version="$(pinned "$BASE_SHA")"
+          test -n "$head_version"
+          test -n "$base_version"
+          echo "head=$head_version" >> "$GITHUB_OUTPUT"
+          echo "base=$base_version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.head }}
+          use-cache: false
+
+      - name: Build head binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          mkdir -p "$evidence_dir"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-global-cache" zig build \
+            -Dtarget="$TARGET" \
+            -Doptimize=ReleaseSafe \
+            --cache-dir "$RUNNER_TEMP/fx-head-cache"
+          cp zig-out/bin/fx "$evidence_dir/head-fx"
+
+      # The cache version covers the saved path, so the head binary is saved
+      # from the same folder that later runs restore their base into. The
+      # restore or base build below replaces it, and the base is measured only
+      # after one of them succeeds.
+      - name: Keep head binary for later runs
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$RUNNER_TEMP/fx-binary-size-evidence/head-fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+
+      - name: Check whether head binary is already cached
+        id: head-cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+          lookup-only: true
+
+      - name: Save head binary
+        if: github.ref == 'refs/heads/main' && steps.head-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+
+      - name: Delete old binary-size cache entries
+        if: github.ref == 'refs/heads/main' && vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m scripts.delete_stale_caches \
+            --prefix "binary-size-base-v1-$TARGET-zig-" \
+            --keep-suffix="-$HEAD_SHA" ||
+            echo "::warning::pruning the $TARGET entries failed; they stay"
+
+      - name: Restore base binary
+        id: base-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
+
+      # The base build below needs the base Zig when the base pins another Zig
+      # than the head.
+      - name: Setup base Zig
+        if: steps.base-cache.outputs.cache-hit != 'true' || steps.zig-versions.outputs.head != steps.zig-versions.outputs.base
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.base }}
+          use-cache: false
+
+      # A base that does not build, such as a broken main, gives no delta. It
+      # warns instead of failing, because the head is not at fault.
+      - name: Build base binary
+        id: base-build
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_worktree="$RUNNER_TEMP/fx-binary-size-base"
+          cleanup() {
+            git worktree remove --force "$base_worktree" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT INT TERM
+          git worktree add --detach "$base_worktree" "$BASE_SHA"
+          test "$(git -C "$base_worktree" rev-parse HEAD)" = "$BASE_SHA"
+          if ! (
+            cd "$base_worktree"
+            ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-base-global-cache" zig build \
+              -Dtarget="$TARGET" \
+              -Doptimize=ReleaseSafe \
+              --cache-dir "$RUNNER_TEMP/fx-base-cache"
+          ); then
+            printf '%s\n' "::warning title=Base commit does not build::${TARGET} base ${BASE_SHA} does not build, so there is no size delta."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$base_worktree/zig-out/bin/fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Stage base binary
+        id: base-binary
+        if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'
+        run: cp "$RUNNER_TEMP/fx-binary-size-base-bin/fx" "$RUNNER_TEMP/fx-binary-size-evidence/base-fx"
+
+      - name: Upload macOS binaries for the macOS runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-size-input-${{ env.EVIDENCE_NAME }}
+          path: |
+            ${{ runner.temp }}/fx-binary-size-evidence/head-fx
+            ${{ runner.temp }}/fx-binary-size-evidence/base-fx
+            ${{ runner.temp }}/fx-binary-size-evidence/base-sha.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  # The macOS binaries come from the Linux build above: a Linux cross build
+  # with these flags gives the same bytes as a build on macOS. A macOS runner
+  # of the target's architecture measures them with the macOS tools and runs
+  # them, which takes a minute instead of a 10 to 20 minute build.
+  binary-size-macos:
+    name: ReleaseSafe delta (macos-${{ matrix.arch }})
+    needs: binary-size-macos-build
+    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      HEAD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.arch }}-macos
+      SECTION_FORMAT: macho
+      EXPECTED_FILE: ${{ format('Mach-O 64-bit executable {0}', matrix.arch == 'aarch64' && 'arm64' || 'x86_64') }}
+      EVIDENCE_NAME: macos-${{ matrix.arch }}-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: binary-size-input-${{ env.EVIDENCE_NAME }}
+          path: ${{ runner.temp }}/fx-binary-size-evidence
+
+      - name: Find base binary
+        id: base-binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          base="$(cat "$evidence_dir/base-sha.txt")"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
+          chmod +x "$evidence_dir/head-fx"
+          if [ -f "$evidence_dir/base-fx" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report macOS binary size
+        uses: ./.github/actions/binary-size-report
+        with:
+          has-base: ${{ steps.base-binary.outputs.found == 'true' }}
+          event-name: ${{ github.event_name }}
+
+  # ============================================================================
+  # Dispatch-only benchmarks (from bench.yml; never run on schedules)
+  # ============================================================================
+
+  long-turn-memory:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'long-turn-memory'
+    name: Long-turn memory
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Run long-turn memory benchmark
+        run: python3 benchmarks/long_turn_memory.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/long-turn-memory --steps 500 --limit-mib 1024 --timeout 480
+
+      - name: Enforce memory budget
+        run: jq -e '.completed == true and (.peak_rss_kib < 524288)' ${{ runner.temp }}/long-turn-memory/measurements.json
+
+      - name: Upload long-turn memory evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-turn-memory-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/long-turn-memory/measurements.json
+            ${{ runner.temp }}/long-turn-memory/stderr.log
+            ${{ runner.temp }}/long-turn-memory/stdout.json
+          if-no-files-found: warn
+
+  agent-capacity:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'agent-capacity'
+    name: Agent capacity
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Run agent capacity benchmark
+        # bash runs with pipefail, so a failed run fails the step through tee.
+        shell: bash
+        run: python3 benchmarks/agent_capacity.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/agent-capacity --children 64 --rounds 10 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload agent capacity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-capacity-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/agent-capacity/measurements.json
+            ${{ runner.temp }}/agent-capacity/trace.log
+          if-no-files-found: warn
+
+  libfx-ttft:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'libfx-ttft'
+    name: libfx Runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Build libfx artifacts
+        run: |
+          zig build -Dnapi-surface=core -Doptimize=ReleaseSafe
+          zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
+
+      - name: Install pinned Pi benchmark target
+        run: npm install --prefix "$RUNNER_TEMP/libfx-pi" @earendil-works/pi-coding-agent@0.84.4
+
+      - name: Build external inference fixture
+        run: zig build-exe benchmarks/libfx/fake-inference-server.zig -O ReleaseSafe -femit-bin=${{ runner.temp }}/libfx-fake-inference-server
+
+      - name: Measure libfx and Pi
+        run: |
+          node benchmarks/libfx/bench-suite.mjs --samples 100 --pi-root "$RUNNER_TEMP/libfx-pi" --out benchmarks/results/libfx
+          node benchmarks/libfx/bench-bridge.mjs --backend native --samples 100 > benchmarks/results/libfx/bridge-node-native.json
+          node --experimental-wasm-jspi benchmarks/libfx/bench-bridge.mjs --backend wasm --samples 100 > benchmarks/results/libfx/bridge-node-wasm.json
+          bun benchmarks/libfx/bench-bridge.mjs --backend native --samples 100 > benchmarks/results/libfx/bridge-bun-native.json
+          bun benchmarks/libfx/bench-bridge.mjs --backend wasm --samples 100 > benchmarks/results/libfx/bridge-bun-wasm.json
+          node benchmarks/libfx/bench-runtime.mjs --backend native --warm-samples 100 --stream-samples 30 > benchmarks/results/libfx/runtime-node-native.json
+          node --experimental-wasm-jspi benchmarks/libfx/bench-runtime.mjs --backend wasm --warm-samples 100 --stream-samples 30 > benchmarks/results/libfx/runtime-node-wasm.json
+          bun benchmarks/libfx/bench-runtime.mjs --backend native --warm-samples 100 --stream-samples 30 > benchmarks/results/libfx/runtime-bun-native.json
+          bun benchmarks/libfx/bench-runtime.mjs --backend wasm --warm-samples 100 --stream-samples 30 > benchmarks/results/libfx/runtime-bun-wasm.json
+          node --expose-gc benchmarks/libfx/bench-capacity.mjs --backend native --count 25 > benchmarks/results/libfx/capacity-node-native.json
+          node --experimental-wasm-jspi --expose-gc benchmarks/libfx/bench-capacity.mjs --backend wasm --count 25 > benchmarks/results/libfx/capacity-node-wasm.json
+          bun benchmarks/libfx/bench-capacity.mjs --backend native --count 25 > benchmarks/results/libfx/capacity-bun-native.json
+          bun benchmarks/libfx/bench-capacity.mjs --backend wasm --count 25 > benchmarks/results/libfx/capacity-bun-wasm.json
+          node benchmarks/libfx/bench-competitive.mjs --server ${{ runner.temp }}/libfx-fake-inference-server --pi-root "$RUNNER_TEMP/libfx-pi" --out benchmarks/results/libfx --samples 100 --warmups 3 --rounds 3
+
+      - name: Enforce deterministic libfx contracts
+        run: node benchmarks/libfx/check-results.mjs --dir benchmarks/results/libfx
+
+      - name: Upload raw libfx TTFT samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfx-ttft-${{ github.sha }}
+          path: benchmarks/results/libfx/*.json
+          if-no-files-found: error
+
+  signed-macos:
+    name: Signed macOS comparison
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'signed-macos' && inputs.signed_run != '' && inputs.pgso_control_artifact == '' && inputs.pgso_candidate_artifact == ''
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download a successful main validation pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_RUN: ${{ inputs.signed_run }}
+        run: |
+          [[ "$SIGNED_RUN" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SIGNED_RUN" > "$RUNNER_TEMP/signed-source.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .conclusion == "success" and .head_branch == "main" and
+            .event == "workflow_dispatch" and .path == ".github/workflows/release.yml" and
+            .head_repository.full_name == $repo
+          ' "$RUNNER_TEMP/signed-source.json"
+          gh run download "$SIGNED_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name fx-macos-aarch64 --name signing-control-macos-arm64 \
+            --dir "$RUNNER_TEMP/signed-input"
+          mkdir -p "$RUNNER_TEMP/signed-control" "$RUNNER_TEMP/signed-candidate"
+          tar -xzf "$RUNNER_TEMP/signed-input/signing-control-macos-arm64/fx-signing-control.tar.gz" -C "$RUNNER_TEMP/signed-control" fx
+          tar -xzf "$RUNNER_TEMP/signed-input/fx-macos-aarch64/fx-macos-aarch64.tar.gz" -C "$RUNNER_TEMP/signed-candidate" fx
+
+      - name: Install measurement tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          command -v hyperfine >/dev/null || brew install hyperfine
+          xcrun clang -O2 benchmarks/signed_macos_resources.c -o "$RUNNER_TEMP/signed-resources"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Compare signed startup
+        run: |
+          python3 -m scripts.compare_signed_macos \
+            --control "$RUNNER_TEMP/signed-control/fx" \
+            --candidate "$RUNNER_TEMP/signed-candidate/fx" \
+            --source-sha "$(jq -r .head_sha "$RUNNER_TEMP/signed-source.json")" \
+            --output "$RUNNER_TEMP/signed-comparison"
+
+      - name: Compare native image-flow memory
+        env:
+          FX_SIGNED_COMPARE_DIR: ${{ runner.temp }}/signed-comparison
+          FX_SIGNED_RESOURCE_PROBE: ${{ runner.temp }}/signed-resources
+        run: bun test benchmarks/signed_macos_memory.test.ts
+
+      - name: Retain paired measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-macos-comparison-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/signed-comparison/manifest.json
+            ${{ runner.temp }}/signed-comparison/startup-*.json
+            ${{ runner.temp }}/signed-comparison/startup-*/logs/
+            ${{ runner.temp }}/signed-comparison/memory-*.json
+            ${{ runner.temp }}/signed-source.json
+          if-no-files-found: error
+
+  pgso-artifacts:
+    name: PGSO artifact comparison
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'pgso-artifacts' && (inputs.pgso_control_artifact != '' || inputs.pgso_candidate_artifact != '')
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    env:
+      FX_E2E_DISABLE_DOTENV: "1"
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set comparison directories
+        run: |
+          echo "FX_PGSO_COMPARE_INPUT=$RUNNER_TEMP/pgso-input" >> "$GITHUB_ENV"
+          echo "FX_PGSO_COMPARE_OUTPUT=$RUNNER_TEMP/pgso-comparison" >> "$GITHUB_ENV"
+
+      - name: Resolve immutable qualified artifacts
+        id: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_ARTIFACT: ${{ inputs.pgso_control_artifact }}
+          CANDIDATE_ARTIFACT: ${{ inputs.pgso_candidate_artifact }}
+          SIGNED_RUN: ${{ inputs.signed_run }}
+        run: |
+          test -z "$SIGNED_RUN"
+          [[ "$CONTROL_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CANDIDATE_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          test "$CONTROL_ARTIFACT" != "$CANDIDATE_ARTIFACT"
+          mkdir -p "$FX_PGSO_COMPARE_INPUT"
+          for lane in control candidate; do
+            artifact_id="$CONTROL_ARTIFACT"
+            if [[ "$lane" == candidate ]]; then artifact_id="$CANDIDATE_ARTIFACT"; fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" > "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json"
+            jq -e --argjson id "$artifact_id" '
+              .id == $id and .expired == false and .size_in_bytes > 0 and
+              .size_in_bytes <= 67108864 and
+              (.name | test("^pgso-evidence-macos-arm64-[a-f0-9]{40}(-attempt-[1-9][0-9]*)?$"))
+            ' "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json"
+            run_id=$(jq -er .workflow_run.id "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json")
+            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg lane "$lane" '
+              .status == "completed" and .conclusion == "success" and
+              (.path == ".github/workflows/pgso-macos-arm64.yml" or
+                ($lane == "control" and .path == ".github/workflows/release.yml" and
+                  .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch")) or
+                ($lane == "control" and .path == ".github/workflows/release-dry-run.yml" and
+                  .head_branch == "main" and (.event == "schedule" or .event == "workflow_dispatch"))) and
+              .repository.full_name == $repo and .head_repository.full_name == $repo
+            ' "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
+            echo "${lane}_run=$run_id" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Download control by artifact ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.artifacts.outputs.control_run }}
+          artifact-ids: ${{ inputs.pgso_control_artifact }}
+          merge-multiple: true
+          path: ${{ env.FX_PGSO_COMPARE_INPUT }}/control
+
+      - name: Download candidate by artifact ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.artifacts.outputs.candidate_run }}
+          artifact-ids: ${{ inputs.pgso_candidate_artifact }}
+          merge-multiple: true
+          path: ${{ env.FX_PGSO_COMPARE_INPUT }}/candidate
+
+      - name: Retain source commit relationships
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for lane in control candidate; do
+            source_sha=$(jq -er .evidence.identity.source_sha "$FX_PGSO_COMPARE_INPUT/$lane/manifest.json")
+            [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/git/commits/$source_sha" > "$FX_PGSO_COMPARE_INPUT/$lane-source.json"
+          done
+          if jq -e '.event == "workflow_dispatch"' "$FX_PGSO_COMPARE_INPUT/candidate-run.json" > /dev/null; then
+            control_sha=$(jq -er .sha "$FX_PGSO_COMPARE_INPUT/control-source.json")
+            candidate_sha=$(jq -er .sha "$FX_PGSO_COMPARE_INPUT/candidate-source.json")
+            gh api "repos/$GITHUB_REPOSITORY/compare/$control_sha...$candidate_sha" --jq '
+              {status, ahead_by, behind_by, total_commits,
+               base_commit: {sha: .base_commit.sha}, merge_base_commit: {sha: .merge_base_commit.sha},
+               commits: [.commits[] | {sha}]}
+            ' > "$FX_PGSO_COMPARE_INPUT/candidate-ancestry.json"
+          fi
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Compare calibrated native memory and latency
+        run: |
+          bun test --max-concurrency=1 benchmarks/pgso_artifacts.test.ts
+          jq -e '.status == "passed" and (.cohorts | length == 5) and all(.cohorts[]; .passed)' "$FX_PGSO_COMPARE_OUTPUT/results.json"
+
+      - name: Retain complete comparison evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-artifact-comparison-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ env.FX_PGSO_COMPARE_INPUT }}/*.json
+            ${{ env.FX_PGSO_COMPARE_OUTPUT }}/*.json
+            ${{ env.FX_PGSO_COMPARE_OUTPUT }}/*/samples.json
+            ${{ env.FX_PGSO_COMPARE_OUTPUT }}/*/*/*.json
+          if-no-files-found: error
+          retention-days: 14
