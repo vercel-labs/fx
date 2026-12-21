@@ -4620,7 +4620,8 @@ fn interactivePermissionRequest(
                 .amendment_allowed = true,
             };
         }
-        const label = switch (if (experiment_build.included) context.monitor_kind else command_environment.MonitorKind.none) {
+        const monitor_kind = if (experiment_build.included) context.monitor_kind else command_environment.MonitorKind.none;
+        const label = switch (monitor_kind) {
             .none => try tool_presentation.formatRunCommandPermissionLabel(
                 arena,
                 context.command,
@@ -4638,6 +4639,11 @@ fn interactivePermissionRequest(
                 context.command,
             ),
             .amendment_allowed = true,
+            // Only a plain run's label ends with fx's risk note.
+            .risk_note = if (monitor_kind == .none)
+                try tool_presentation.commandApprovalRiskNote(arena, "shell", context.command)
+            else
+                null,
         };
     }
     if (experiment_build.included and builtin_tools_built and label_override == null and try isMonitorReminderStart(arena, call)) {
@@ -4664,12 +4670,13 @@ fn interactivePermissionRequest(
         break :blk encoded.bytes;
     } else null;
     const named = try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call);
+    const label: tool_presentation.PermissionLabel = if (label_override) |text|
+        .{ .text = text }
+    else
+        try tool_presentation.formatPermissionLabelWithRiskNote(arena, input.tool_registry, named);
     return .{
-        .label = label_override orelse try tool_presentation.formatPermissionLabel(
-            arena,
-            input.tool_registry,
-            named,
-        ),
+        .label = label.text,
+        .risk_note = label.risk_note,
         .tool_arguments_preview = tool_arguments_preview,
         .mcp_tool = permission_request.boundedMcpToolName(named.mcp_tool),
     };
