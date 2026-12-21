@@ -34,11 +34,12 @@ const discarded_sgr_mouse_stage: u8 = 13;
 const discarded_x10_mouse_stage: u8 = 14;
 const control_sequence_discard_stage: u8 = 15;
 const kitty_escape_event_type_stage: u8 = 16;
-const osc_code_stage: u8 = 17;
+const osc_string_stage: u8 = 17;
 const control_string_escape_stage: u8 = 18;
 const st_string_stage: u8 = 19;
-const osc_payload_stage: u8 = 20;
 const sgr_mouse_max_bytes: u8 = 18;
+const control_sequence_discard_max_bytes: u16 = 32;
+const private_control_sequence_discard_max_bytes: u16 = 128;
 const kitty_up_key: u16 = 57352;
 const kitty_down_key: u16 = 57353;
 // Kitty reports every keypad key as its own function code. KP_SEPARATOR (57416),
@@ -391,8 +392,7 @@ pub fn isControlSequenceDiscardStage(stage: u8) bool {
 
 pub fn isControlStringStage(stage: u8) bool {
     return switch (baseEscapeStage(stage)) {
-        osc_code_stage,
-        osc_payload_stage,
+        osc_string_stage,
         control_string_escape_stage,
         st_string_stage,
         => true,
@@ -400,49 +400,19 @@ pub fn isControlStringStage(stage: u8) bool {
     };
 }
 
+pub fn isOscStringStage(stage: u8) bool {
+    return baseEscapeStage(stage) == osc_string_stage;
+}
+
 pub fn isControlStringEscapeStage(stage: u8) bool {
     return baseEscapeStage(stage) == control_string_escape_stage;
 }
 
-/// Whether the decoder is inside a control string or CSI discard burst that
-/// abandons on a short inter-byte gap so typing after a cut reply is never lost.
-pub fn isControlStringBurstStage(stage: u8) bool {
-    return isControlSequenceDiscardStage(stage) or isControlStringStage(stage);
-}
-
-/// Whether `byte` breaks an in-progress OSC numeric code before `;`
-/// (`ESC ] <digits> ; ...`), such as `ESC ] a` (Alt+]) or `ESC ] 11 Z`.
-pub fn breaksOscCode(stage: u8, byte: u8) bool {
-    if (baseEscapeStage(stage) != osc_code_stage) return false;
-    return switch (byte) {
-        '0'...'9', ';', 0x07, 0x18, 0x1a, 0x1b => false,
-        else => true,
-    };
-}
-
-/// Whether the first byte after an ST control-string introducer (`ESC P`,
-/// `ESC _`, `ESC ^`, `ESC X`) should be buffered for Alt-chord replay if no
-/// `ESC \` arrives within the burst timeout.
-pub fn shouldBufferAltStringReplay(stage: u8, introducer: u16, payload_len: u16, byte: u8) bool {
-    if (baseEscapeStage(stage) != st_string_stage or payload_len != 0 or hasMetaPrefix(stage) or introducer > 0xFF) return false;
-    if (byte == 0x1b or byte == 0x18 or byte == 0x1a) return false;
-    return switch (@as(u8, @intCast(introducer))) {
-        '_' => byte != 'G',
-        'P' => !((byte >= 0x20 and byte <= 0x3f) or byte == 'q'),
-        '^', 'X' => true,
-        else => false,
-    };
-}
-
-/// If a control-string introducer (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`, `ESC X`)
-/// ended with zero payload bytes, return its legacy Alt chord so a user
-/// shortcut bound to that key still works without leaking text.
-pub fn controlStringIntroducerAltChord(stage: u8, introducer: u16, payload_len: u16) ?shortcut_rules.Chord {
-    if (payload_len != 0 or hasMetaPrefix(stage) or introducer > 0xFF) return null;
-    return switch (baseEscapeStage(stage)) {
-        osc_code_stage, st_string_stage => shortcut_rules.fromLegacyAlt(@intCast(introducer)),
-        else => null,
-    };
+/// Returns the legacy Alt chord for a control-string introducer (`ESC ]`,
+/// `ESC P`, `ESC _`, `ESC ^`, `ESC X`) when it was not meta-prefixed.
+pub fn controlStringAltChord(stage: u8, introducer: u8) ?shortcut_rules.Chord {
+    if (hasMetaPrefix(stage)) return null;
+    return shortcut_rules.fromLegacyAlt(introducer);
 }
 
 /// Whether an unfinished sequence, as `stage` and its parameters hold it, is
@@ -478,12 +448,13 @@ fn resetMouseEscapeDecode(stage: *u8, param: *u16, param2: *u16, mouse: *MouseIn
     mouse.reset();
 }
 
-fn beginControlSequenceDiscard(
+fn beginControlSequenceDiscardWithLimit(
     stage: *u8,
     param: *u16,
     param2: *u16,
     mouse: *MouseInput,
     byte: u8,
+    private: bool,
 ) ?InputEscapeAction {
     if (byte >= 0x40 and byte <= 0x7e) {
         resetMouseEscapeDecode(stage, param, param2, mouse);
@@ -492,12 +463,32 @@ fn beginControlSequenceDiscard(
     if (byte >= 0x20 and byte <= 0x3f) {
         setBaseEscapeStage(stage, control_sequence_discard_stage);
         param.* = 1;
-        param2.* = 0;
+        param2.* = @intFromBool(private);
         mouse.reset();
         return null;
     }
     resetMouseEscapeDecode(stage, param, param2, mouse);
     return .ignore;
+}
+
+fn beginControlSequenceDiscard(
+    stage: *u8,
+    param: *u16,
+    param2: *u16,
+    mouse: *MouseInput,
+    byte: u8,
+) ?InputEscapeAction {
+    return beginControlSequenceDiscardWithLimit(stage, param, param2, mouse, byte, false);
+}
+
+fn beginPrivateControlSequenceDiscard(
+    stage: *u8,
+    param: *u16,
+    param2: *u16,
+    mouse: *MouseInput,
+    byte: u8,
+) ?InputEscapeAction {
+    return beginControlSequenceDiscardWithLimit(stage, param, param2, mouse, byte, true);
 }
 
 fn consumeControlSequenceDiscardByte(
@@ -516,6 +507,15 @@ fn consumeControlSequenceDiscardByte(
         return .ignore;
     }
 
+    const limit = if (param2.* != 0)
+        private_control_sequence_discard_max_bytes
+    else
+        control_sequence_discard_max_bytes;
+    param.* = std.math.add(u16, param.*, 1) catch std.math.maxInt(u16);
+    if (param.* >= limit) {
+        resetMouseEscapeDecode(stage, param, param2, mouse);
+        return .ignore;
+    }
     return null;
 }
 
@@ -662,7 +662,7 @@ pub fn consumeKeyReport(
             }
             if (byte == ']') {
                 chord.* = null;
-                setBaseEscapeStage(stage, osc_code_stage);
+                setBaseEscapeStage(stage, osc_string_stage);
                 param.* = byte;
                 param2.* = 0;
                 mouse.reset();
@@ -742,8 +742,8 @@ pub fn consumeKeyReport(
                     setBaseEscapeStage(stage, legacy_x10_button_stage);
                     return null;
                 },
-                '?' => {
-                    return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+                '?', '>', '=' => {
+                    return beginPrivateControlSequenceDiscard(stage, param, param2, mouse, byte);
                 },
                 '0'...'9' => {
                     param.* = byte - '0';
@@ -941,7 +941,7 @@ pub fn consumeKeyReport(
         // SGR mouse: ESC [ < button ; column ; row M/m.
         sgr_mouse_stage => {
             if (!noteSgrMouseByte(mouse) or mouse.sgr_bytes == sgr_mouse_max_bytes) {
-                return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+                return beginPrivateControlSequenceDiscard(stage, param, param2, mouse, byte);
             }
             if (byte >= '0' and byte <= '9') {
                 appendCsiDigitSaturating(&mouse.button, byte);
@@ -951,11 +951,11 @@ pub fn consumeKeyReport(
                 setBaseEscapeStage(stage, sgr_mouse_column_stage);
                 return null;
             }
-            return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+            return beginPrivateControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
         sgr_mouse_column_stage => {
             if (!noteSgrMouseByte(mouse) or mouse.sgr_bytes == sgr_mouse_max_bytes) {
-                return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+                return beginPrivateControlSequenceDiscard(stage, param, param2, mouse, byte);
             }
             if (byte >= '0' and byte <= '9') {
                 appendCsiDigitSaturating(&mouse.column, byte);
@@ -965,15 +965,15 @@ pub fn consumeKeyReport(
                 setBaseEscapeStage(stage, sgr_mouse_row_stage);
                 return null;
             }
-            return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+            return beginPrivateControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
         sgr_mouse_row_stage => {
             if (!noteSgrMouseByte(mouse)) {
-                return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+                return beginPrivateControlSequenceDiscard(stage, param, param2, mouse, byte);
             }
             if (byte >= '0' and byte <= '9') {
                 if (mouse.sgr_bytes == sgr_mouse_max_bytes) {
-                    return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+                    return beginPrivateControlSequenceDiscard(stage, param, param2, mouse, byte);
                 }
                 appendCsiDigitSaturating(&mouse.row, byte);
                 return null;
@@ -985,33 +985,11 @@ pub fn consumeKeyReport(
                 resetMouseEscapeDecode(stage, param, param2, mouse);
                 return sgrMouseAction(button, column, row, byte);
             }
-            return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
+            return beginPrivateControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
-        // OSC numeric code before `;`: `ESC ] <digits> ; ...`.
-        osc_code_stage => {
-            if (byte == 0x07 or byte == 0x18 or byte == 0x1a) {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return .ignore;
-            }
-            if (byte == 0x1b) {
-                setBaseEscapeStage(stage, control_string_escape_stage);
-                return null;
-            }
-            if (byte == ';') {
-                setBaseEscapeStage(stage, osc_payload_stage);
-                if (param2.* < std.math.maxInt(u16)) param2.* += 1;
-                return null;
-            }
-            if (byte >= '0' and byte <= '9') {
-                if (param2.* < std.math.maxInt(u16)) param2.* += 1;
-                return null;
-            }
-            resetMouseEscapeDecode(stage, param, param2, mouse);
-            return .ignore;
-        },
-        // OSC payload after `;`: `ESC ] <digits> ; ... (BEL | ESC \)`.
-        osc_payload_stage => {
-            if (byte == 0x07 or byte == 0x18 or byte == 0x1a) {
+        // OSC string: `ESC ] ... (BEL | ESC \)`.
+        osc_string_stage => {
+            if (byte == 0x07) {
                 resetMouseEscapeDecode(stage, param, param2, mouse);
                 return .ignore;
             }
@@ -1024,10 +1002,6 @@ pub fn consumeKeyReport(
         },
         // DCS / APC / PM / SOS string: `ESC (P|_|^|X) ... ESC \`.
         st_string_stage => {
-            if (byte == 0x18 or byte == 0x1a) {
-                resetMouseEscapeDecode(stage, param, param2, mouse);
-                return .ignore;
-            }
             if (byte == 0x1b) {
                 setBaseEscapeStage(stage, control_string_escape_stage);
                 return null;

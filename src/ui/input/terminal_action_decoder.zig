@@ -7,10 +7,6 @@ const shortcuts = @import("shortcuts.zig");
 const paste_framing = @import("../../core/input/paste_framing.zig");
 
 const mouse_report_escape_timeout_ms: i64 = 250;
-/// Maximum inter-byte gap inside a control-string (`OSC`/`DCS`/`APC`/`PM`/`SOS`)
-/// or CSI discard burst. Terminal replies arrive as a burst; bytes arriving
-/// after this gap are parsed as user input so typing is never silently lost.
-const control_sequence_burst_timeout_ms: i64 = 4;
 
 pub fn pasteByteIngress(byte: u8) input_action.TerminalInputIngress {
     return .{ .event = .{ .paste_byte = byte } };
@@ -31,18 +27,20 @@ pub const Decoder = struct {
 
     const X10Escape = enum { none, column, row };
 
-    /// Holds bytes immediately following a legacy Alt+introducer (`ESC P`,
-    /// `ESC _`, `ESC ^`, `ESC X`) when the first byte does not look like an
-    /// unterminated terminal reply. If `ESC \` arrives within the burst, the
-    /// whole control string is discarded; otherwise the Alt chord and held
-    /// bytes replay as user input so fast typing after the chord is never lost.
+    /// Buffers bytes after a control-string introducer (`ESC ]`, `ESC P`,
+    /// `ESC _`, `ESC ^`, `ESC X`). A complete well-formed control string ending
+    /// in `BEL` (OSC with a numeric code prefix) or `ESC \` (ST) is discarded
+    /// cleanly; any unterminated sequence, overflow, or non-ST `ESC` replays
+    /// the legacy Alt chord and every buffered byte so real typing is never lost.
     const AltStringReplay = struct {
-        const capacity = 64;
-        introducer: u8 = 0,
-        buf: [capacity]u8 = undefined,
-        len: u8 = 0,
+        const capacity: usize = 256;
+        alt_chord: ?shortcut_rules.Chord = null,
+        /// One extra slot beyond `capacity` holds a trailing `0x1b` when a
+        /// control string is interrupted in `control_string_escape_stage`.
+        buf: [capacity + 1]u8 = undefined,
+        len: u16 = 0,
         active: bool = false,
-        give_back: ?u8 = null,
+        give_back: ?u16 = null,
         then: ?u8 = null,
     };
 
@@ -145,7 +143,7 @@ pub const Decoder = struct {
         }
         if (self.alt_string_replay.give_back) |at| {
             if (byte == self.alt_string_replay.buf[at]) {
-                self.giveBackAltString(&ingress);
+                self.giveBackAltString(&ingress, context.now_ms);
                 return ingress;
             }
             self.alt_string_replay = .{};
@@ -155,45 +153,6 @@ pub const Decoder = struct {
         }
         if (self.x10_escape != .none) {
             if (self.feedAfterX10Escape(byte, context, &ingress)) return ingress;
-        }
-
-        // Abandon any stalled control-string or CSI-discard burst whose
-        // inter-byte gap has expired before feeding `byte`, even if `flush` has
-        // not run yet, so typing after a cut reply is never swallowed.
-        if (self.stage != 0 and
-            escape_parser.isControlStringBurstStage(self.stage) and
-            context.now_ms - self.started_ms >= control_sequence_burst_timeout_ms)
-        {
-            if (self.alt_string_replay.active and self.alt_string_replay.len > 0) {
-                self.beginAltStringGiveBack(&ingress, byte, names_chord);
-                return ingress;
-            }
-            if (escape_parser.controlStringIntroducerAltChord(self.stage, self.param, self.param2)) |alt_chord| {
-                const was_cancel_pending = self.cancel_pending;
-                self.reset();
-                appendAction(&ingress, .ignore, was_cancel_pending, if (names_chord) alt_chord else null);
-                ingress.replay_byte_after_routing = byte;
-                return ingress;
-            }
-            debug_trace.logf("input", "discard pending control sequence reason=inter_byte_gap", .{});
-            self.reset();
-            ingress.discarded = .before_byte;
-        }
-
-        // A non-digit before `;` in `ESC ] ...` cannot be an OSC sequence:
-        // bare `ESC ]` followed by a letter is legacy `Alt+]`, and digits
-        // followed by a non-`;` letter is a cut OSC prefix before user typing.
-        if (self.stage != 0 and escape_parser.breaksOscCode(self.stage, byte)) {
-            if (escape_parser.controlStringIntroducerAltChord(self.stage, self.param, self.param2)) |alt_chord| {
-                const was_cancel_pending = self.cancel_pending;
-                self.reset();
-                appendAction(&ingress, .ignore, was_cancel_pending, if (names_chord) alt_chord else null);
-                ingress.replay_byte_after_routing = byte;
-                return ingress;
-            }
-            debug_trace.logf("input", "discard pending control string reason=invalid_osc_code", .{});
-            self.reset();
-            ingress.discarded = .before_byte;
         }
 
         if (byte == 0x1b and self.stage == 0) {
@@ -255,19 +214,31 @@ pub const Decoder = struct {
 
         if (self.stage != 0) {
             const prior_stage = self.stage;
-            if (escape_parser.shouldBufferAltStringReplay(self.stage, self.param, self.param2, byte)) {
-                self.alt_string_replay = .{
-                    .introducer = @intCast(self.param),
-                    .active = true,
-                };
-                self.alt_string_replay.buf[0] = byte;
-                self.alt_string_replay.len = 1;
-            } else if (self.alt_string_replay.active) {
-                if (byte == 0x1b or byte == 0x18 or byte == 0x1a or
-                    self.alt_string_replay.len == AltStringReplay.capacity)
-                {
-                    self.alt_string_replay = .{};
-                } else {
+            if (self.alt_string_replay.active and escape_parser.isControlStringStage(self.stage)) {
+                if (escape_parser.isControlStringEscapeStage(self.stage)) {
+                    if (byte == '\\') {
+                        // Complete ST (`ESC \`) terminates the control string cleanly.
+                        self.alt_string_replay = .{};
+                    } else {
+                        // Non-ST `ESC` + `byte`: replay the Alt chord, buffered bytes, `ESC`, and `byte`.
+                        self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
+                        self.alt_string_replay.len += 1;
+                        self.beginAltStringGiveBack(&ingress, byte);
+                        return ingress;
+                    }
+                } else if (escape_parser.isOscStringStage(self.stage) and byte == 0x07) {
+                    if (hasOscNumericPrefix(self.alt_string_replay.buf[0..self.alt_string_replay.len])) {
+                        // Complete BEL-terminated OSC sequence.
+                        self.alt_string_replay = .{};
+                    } else {
+                        self.beginAltStringGiveBack(&ingress, byte);
+                        return ingress;
+                    }
+                } else if (byte != 0x1b) {
+                    if (self.alt_string_replay.len == AltStringReplay.capacity) {
+                        self.beginAltStringGiveBack(&ingress, byte);
+                        return ingress;
+                    }
                     self.alt_string_replay.buf[self.alt_string_replay.len] = byte;
                     self.alt_string_replay.len += 1;
                 }
@@ -283,14 +254,18 @@ pub const Decoder = struct {
             );
             const chord = if (names_chord) report_chord else null;
 
+            if (!escape_parser.isControlStringStage(prior_stage) and escape_parser.isControlStringStage(self.stage)) {
+                self.alt_string_replay = .{
+                    .alt_chord = if (names_chord) escape_parser.controlStringAltChord(self.stage, byte) else null,
+                    .active = true,
+                };
+            }
+
             if (byte == 0x1b and escape_parser.isBareEscapeStage(self.stage)) {
                 self.started_ms = context.now_ms;
                 self.cancel_pending = context.cancel_pending;
                 ingress.discarded = .before_byte;
                 return ingress;
-            }
-            if (escape_parser.isControlStringEscapeStage(prior_stage) and byte != '\\') {
-                ingress.discarded = .before_byte;
             }
 
             if (self.stage != 0) self.started_ms = context.now_ms;
@@ -338,8 +313,6 @@ pub const Decoder = struct {
         // or `ESC [` keeps its timeout, and `LateMarker` takes their rest.
         const effective_timeout_ms = if (escape_parser.isMouseReportPayloadStage(self.stage))
             @max(timeout_ms, mouse_report_escape_timeout_ms)
-        else if (escape_parser.isControlStringBurstStage(self.stage))
-            @min(timeout_ms, control_sequence_burst_timeout_ms)
         else if (escape_parser.holdsPasteStartMarkerDigits(self.stage, self.param, self.param2))
             @max(timeout_ms, paste_framing.paste_stall_ms)
         else
@@ -380,19 +353,18 @@ pub const Decoder = struct {
         }
 
         if (escape_parser.isControlStringStage(self.stage)) {
-            if (self.alt_string_replay.active and self.alt_string_replay.len > 0) {
-                self.beginAltStringGiveBack(&ingress, null, true);
+            if (escape_parser.isControlStringEscapeStage(self.stage)) {
+                self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
+                self.alt_string_replay.len += 1;
+            }
+            if (self.alt_string_replay.len > 0) {
+                self.beginAltStringGiveBack(&ingress, null);
                 return ingress;
             }
-            if (escape_parser.controlStringIntroducerAltChord(self.stage, self.param, self.param2)) |alt_chord| {
-                const was_cancel_pending = self.cancel_pending;
-                self.reset();
-                appendAction(&ingress, .ignore, was_cancel_pending, alt_chord);
-                return ingress;
-            }
-            debug_trace.logf("input", "discard pending control string reason=quiet_expiry", .{});
+            const was_cancel_pending = self.cancel_pending;
+            const alt_chord = self.alt_string_replay.alt_chord;
             self.reset();
-            ingress.discarded = .all;
+            appendAction(&ingress, .ignore, was_cancel_pending, alt_chord);
             return ingress;
         }
 
@@ -528,28 +500,28 @@ pub const Decoder = struct {
         self: *Decoder,
         ingress: *input_action.TerminalInputIngress,
         trigger_byte: ?u8,
-        names_chord: bool,
     ) void {
         const replay = self.alt_string_replay;
         const was_cancel_pending = self.cancel_pending;
-        const alt_chord = if (names_chord) shortcut_rules.fromLegacyAlt(replay.introducer) else null;
         self.reset();
         self.alt_string_replay = .{
-            .introducer = replay.introducer,
+            .alt_chord = replay.alt_chord,
             .buf = replay.buf,
             .len = replay.len,
             .give_back = 0,
             .then = trigger_byte,
         };
-        appendAction(ingress, .ignore, was_cancel_pending, alt_chord);
+        appendAction(ingress, .ignore, was_cancel_pending, replay.alt_chord);
         ingress.replay_byte_after_routing = self.alt_string_replay.buf[0];
     }
 
-    fn giveBackAltString(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
+    fn giveBackAltString(self: *Decoder, ingress: *input_action.TerminalInputIngress, now_ms: i64) void {
         const replay = &self.alt_string_replay;
         const at = replay.give_back.?;
         const byte = replay.buf[at];
-        if (escape_parser.controlByteFeatureAction(byte)) |resolved| {
+        if (byte == 0x1b) {
+            self.beginEscape(now_ms, false);
+        } else if (escape_parser.controlByteFeatureAction(byte)) |resolved| {
             appendAction(ingress, resolved, false, null);
         } else {
             appendRaw(ingress, byte, null);
@@ -608,6 +580,12 @@ fn appendAction(
         .cancel_pending = cancel_pending,
     } });
     ingress.chord = chord;
+}
+
+fn hasOscNumericPrefix(bytes: []const u8) bool {
+    var digits: usize = 0;
+    while (digits < bytes.len and bytes[digits] >= '0' and bytes[digits] <= '9') : (digits += 1) {}
+    return digits > 0 and digits < bytes.len and bytes[digits] == ';';
 }
 
 fn shouldReplayControlAfterBareEscape(byte: u8) bool {
@@ -947,6 +925,29 @@ fn collectDecodedRawText(
 ) []const u8 {
     var len: usize = 0;
     var now_ms: i64 = 1;
+    const drain = struct {
+        fn run(dec: *Decoder, first: input_action.TerminalInputIngress, t_ms: i64, out: []u8, out_len: *usize, fired: *bool) void {
+            var ingress = first;
+            while (true) {
+                if (ingress.event) |ev| switch (ev) {
+                    .raw => |raw| {
+                        out[out_len.*] = raw.byte;
+                        out_len.* += 1;
+                    },
+                    .action => |act| {
+                        if (act.action != .ignore) fired.* = true;
+                    },
+                    .paste_byte => {},
+                };
+                const replay = ingress.replay_byte_after_routing orelse return;
+                ingress = dec.feedReplay(replay, .{
+                    .now_ms = t_ms,
+                    .paste_active = false,
+                    .cancel_pending = false,
+                });
+            }
+        }
+    }.run;
     for (chunks) |chunk| {
         if (chunk.delay_ms > 0) {
             // Advance in small ticks so intermediate timeouts fire just like the event loop.
@@ -955,62 +956,32 @@ fn collectDecodedRawText(
                 const step = @min(remaining, 15);
                 now_ms += step;
                 remaining -= step;
-                const flushed = decoder.flush(now_ms, 30, false);
-                if (flushed.event) |ev| switch (ev) {
-                    .raw => |raw| {
-                        raw_out[len] = raw.byte;
-                        len += 1;
-                    },
-                    .action => |act| {
-                        if (act.action != .ignore) shortcut_fired.* = true;
-                    },
-                    .paste_byte => {},
-                };
+                drain(decoder, decoder.flush(now_ms, 30, false), now_ms, raw_out, &len, shortcut_fired);
             }
         }
         for (chunk.bytes) |byte| {
-            var ingress = decoder.feed(byte, .{
+            const ingress = decoder.feed(byte, .{
                 .now_ms = now_ms,
                 .paste_active = false,
                 .cancel_pending = false,
             });
-            while (true) {
-                if (ingress.event) |ev| switch (ev) {
-                    .raw => |raw| {
-                        raw_out[len] = raw.byte;
-                        len += 1;
-                    },
-                    .action => |act| {
-                        if (act.action != .ignore) shortcut_fired.* = true;
-                    },
-                    .paste_byte => {},
-                };
-                const replay = ingress.replay_byte_after_routing orelse break;
-                ingress = decoder.feedReplay(replay, .{
-                    .now_ms = now_ms,
-                    .paste_active = false,
-                    .cancel_pending = false,
-                });
-            }
+            drain(decoder, ingress, now_ms, raw_out, &len, shortcut_fired);
         }
     }
     return raw_out[0..len];
 }
 
-test "terminal replies and cut or invalid escape sequences never insert text or fire shortcuts" {
+test "complete terminal replies never insert text or fire shortcuts" {
     const Case = struct {
         name: []const u8,
         seq: []const u8,
-        delay_before_tail_ms: i64 = 400,
     };
     const cases = [_]Case{
-        .{ .name = "osc-unterminated", .seq = "\x1b]52;c;Zm9v" },
-        .{ .name = "dcs-unterminated", .seq = "\x1bPqABCD" },
-        .{ .name = "csi-40-bytes", .seq = "\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;x" },
         .{ .name = "osc-bel", .seq = "\x1b]777;notify;title\x07" },
         .{ .name = "osc-11-st", .seq = "\x1b]11;rgb:bbbb/cccc/dddd\x1b\\" },
         .{ .name = "osc-10-bel", .seq = "\x1b]10;rgb:ffff/ffff/ffff\x07" },
         .{ .name = "osc-52-st", .seq = "\x1b]52;c;dGV4dA==\x1b\\" },
+        .{ .name = "osc-52-bel", .seq = "\x1b]52;c;dGV4dA==\x07" },
         .{ .name = "osc-5522-st", .seq = "\x1b]5522;type=read:status=OK\x1b\\" },
         .{ .name = "apc-kitty-graphics", .seq = "\x1b_Gi=31;OK\x1b\\" },
         .{ .name = "dcs-xtversion", .seq = "\x1bP>|tmux 3.6\x1b\\" },
@@ -1041,13 +1012,13 @@ test "terminal replies and cut or invalid escape sequences never insert text or 
         var shortcut_fired = false;
         const raw = collectDecodedRawText(&decoder, &.{
             .{ .bytes = case.seq, .delay_ms = 0 },
-            .{ .bytes = " END", .delay_ms = case.delay_before_tail_ms },
+            .{ .bytes = " END", .delay_ms = 50 },
         }, &raw_buf, &shortcut_fired);
         try std.testing.expectEqualStrings(" END", raw);
         try std.testing.expect(!shortcut_fired);
     }
 
-    // Split terminal replies within the burst window (2 ms) still parse cleanly without leaking.
+    // Complete terminal replies split within the escape timeout (10 ms) still parse cleanly without leaking.
     const SplitCase = struct { name: []const u8, head: []const u8, tail: []const u8 };
     const split_cases = [_]SplitCase{
         .{ .name = "osc-11-split", .head = "\x1b]11;rgb:", .tail = "bbbb/cccc/dddd\x1b\\" },
@@ -1064,7 +1035,7 @@ test "terminal replies and cut or invalid escape sequences never insert text or 
         var shortcut_fired = false;
         const raw = collectDecodedRawText(&decoder, &.{
             .{ .bytes = case.head, .delay_ms = 0 },
-            .{ .bytes = case.tail, .delay_ms = 2 },
+            .{ .bytes = case.tail, .delay_ms = 10 },
             .{ .bytes = " END", .delay_ms = 0 },
         }, &raw_buf, &shortcut_fired);
         try std.testing.expectEqualStrings(" END", raw);
@@ -1096,10 +1067,28 @@ test "terminal replies and cut or invalid escape sequences never insert text or 
         try std.testing.expectEqual(input_action.Action{ .remapped_byte = 21 }, mod_ctrl_u.event.?.action.action);
         try expectChord("ctrl+u", mod_ctrl_u.chord);
 
-        // Unterminated OSC immediately followed by Up arrow recovers on ESC and decodes Up arrow.
-        for ("\x1b]52;c;Zm9v\x1b[") |byte| _ = decoder.feed(byte, ctx);
-        const up = decoder.feed('A', ctx);
-        try std.testing.expectEqual(input_action.Action.cursor_up, up.event.?.action.action);
+        // Unterminated OSC immediately followed by Up arrow replays buffered bytes and still decodes Up arrow.
+        var raw_buf: [32]u8 = undefined;
+        var raw_len: usize = 0;
+        var saw_up = false;
+        for ("\x1b]52;c;Zm9v\x1b[A") |byte| {
+            var ing = decoder.feed(byte, ctx);
+            while (true) {
+                if (ing.event) |ev| switch (ev) {
+                    .raw => |r| {
+                        raw_buf[raw_len] = r.byte;
+                        raw_len += 1;
+                    },
+                    .action => |a| if (a.action == .cursor_up) {
+                        saw_up = true;
+                    },
+                    .paste_byte => {},
+                };
+                const replay = ing.replay_byte_after_routing orelse break;
+                ing = decoder.feedReplay(replay, ctx);
+            }
+        }
+        try std.testing.expect(saw_up);
 
         // Standalone legacy Alt+] and Alt+_ still resolve their chord after the escape timeout.
         _ = decoder.feed(0x1b, ctx);
@@ -1259,13 +1248,16 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqual(@as(u8, 0), decoder.stage);
     }
 
-    // 3. Fuzzed payload inside OSC (BEL and ST), DCS, APC, PM, SOS, split within
-    // the burst window (10 ms), and unterminated followed by a gap past the burst
-    // timeout: never leaks bytes or drops subsequent printable typing (R3.8).
+    // 3. Complete well-formed control strings (OSC BEL/ST, DCS, APC, PM, SOS)
+    // within buffer capacity never leak bytes or fire shortcuts, while
+    // unterminated control strings replay every buffered byte without dropping
+    // user input (R3.8).
     if (bytes.len > 0) {
         var payload_buf: [input_escape_parser_buffer_bytes]u8 = undefined;
         const payload = sanitizeControlStringPayload(bytes, &payload_buf);
-        const split = @as(usize, bytes[0]) % (payload.len + 1);
+        const bounded_len = @min(payload.len, Decoder.AltStringReplay.capacity - 8);
+        const bounded = payload[0..bounded_len];
+        const split = @as(usize, bytes[0]) % (bounded.len + 1);
 
         const Intro = struct { prefix: []const u8, end: []const u8 };
         const complete_forms = [_]Intro{
@@ -1282,8 +1274,8 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
             var action_fired = false;
             const raw = collectDecodedRawText(&decoder, &.{
                 .{ .bytes = form.prefix, .delay_ms = 0 },
-                .{ .bytes = payload[0..split], .delay_ms = 0 },
-                .{ .bytes = payload[split..], .delay_ms = if (split > 0) 2 else 0 },
+                .{ .bytes = bounded[0..split], .delay_ms = 0 },
+                .{ .bytes = bounded[split..], .delay_ms = if (split > 0) 10 else 0 },
                 .{ .bytes = form.end, .delay_ms = 0 },
                 .{ .bytes = "END", .delay_ms = 0 },
             }, &raw_buf, &action_fired);
@@ -1291,70 +1283,41 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expect(!action_fired);
         }
 
-        // Unterminated OSC, DCS, and APC followed by a gap longer than the burst
-        // timeout (without even flushing first) never drop subsequent printable bytes.
-        const typed_after = "hello/exit 123";
-        for ([_][]const u8{ "\x1b]52;c;", "\x1bPq", "\x1b_G" }) |prefix| {
+        // Unterminated control strings with printable ASCII bytes (including bursts
+        // longer than AltStringReplay.capacity) never drop any typed byte.
+        var printable: [input_escape_parser_buffer_bytes]u8 = undefined;
+        for (bytes, 0..) |b, i| printable[i] = 'a' + (b % 26);
+        const printable_slice = printable[0..bytes.len];
+        for ([_][]const u8{ "\x1b]", "\x1bP", "\x1b_", "\x1b^", "\x1bX" }) |prefix| {
             var decoder = Decoder{};
-            var raw_buf: [32]u8 = undefined;
-            var raw_len: usize = 0;
+            var raw_buf: [input_escape_parser_buffer_bytes + 32]u8 = undefined;
             var action_fired = false;
-            const t0: i64 = 100;
-            for (prefix) |byte| {
-                const ing = decoder.feed(byte, .{ .now_ms = t0, .paste_active = false, .cancel_pending = false });
-                try drainDecoderIngress(&decoder, ing, t0, &raw_buf, &raw_len, &action_fired);
-            }
-            for (payload) |byte| {
-                const ing = decoder.feed(byte, .{ .now_ms = t0, .paste_active = false, .cancel_pending = false });
-                try drainDecoderIngress(&decoder, ing, t0, &raw_buf, &raw_len, &action_fired);
-            }
-            const t_after = t0 + control_sequence_burst_timeout_ms + 1;
-            for (typed_after) |byte| {
-                const ing = decoder.feed(byte, .{ .now_ms = t_after, .paste_active = false, .cancel_pending = false });
-                try drainDecoderIngress(&decoder, ing, t_after, &raw_buf, &raw_len, &action_fired);
-            }
-            try std.testing.expectEqualStrings(typed_after, raw_buf[0..raw_len]);
+            const raw = collectDecodedRawText(&decoder, &.{
+                .{ .bytes = prefix, .delay_ms = 0 },
+                .{ .bytes = printable_slice, .delay_ms = 0 },
+                .{ .bytes = "", .delay_ms = 45 },
+            }, &raw_buf, &action_fired);
+            try std.testing.expectEqualStrings(printable_slice, raw);
             try std.testing.expect(!action_fired);
         }
 
-        // Arbitrary-length private CSI reply (parameter/intermediate bytes 0x20..0x3f)
-        // never leaks within the burst window, and when unterminated never drops
-        // printable typing fed after a gap longer than the burst timeout.
-        var csi_params: [input_escape_parser_buffer_bytes]u8 = undefined;
-        for (bytes, 0..) |b, i| csi_params[i] = 0x20 + (b & 0x1F);
+        // Complete private CSI replies (up to 128 parameter/intermediate bytes)
+        // never leak regardless of split within the escape timeout.
+        const csi_len = @min(bytes.len, 120);
+        const csi_split = @as(usize, bytes[0]) % (csi_len + 1);
+        var csi_params: [120]u8 = undefined;
+        for (bytes[0..csi_len], 0..) |b, i| csi_params[i] = 0x20 + (b & 0x1F);
         {
             var decoder = Decoder{};
             var raw_buf: [32]u8 = undefined;
             var action_fired = false;
             const raw = collectDecodedRawText(&decoder, &.{
                 .{ .bytes = "\x1b[?", .delay_ms = 0 },
-                .{ .bytes = csi_params[0..split], .delay_ms = 0 },
-                .{ .bytes = csi_params[split..bytes.len], .delay_ms = 2 },
+                .{ .bytes = csi_params[0..csi_split], .delay_ms = 0 },
+                .{ .bytes = csi_params[csi_split..csi_len], .delay_ms = 10 },
                 .{ .bytes = "cEND", .delay_ms = 0 },
             }, &raw_buf, &action_fired);
             try std.testing.expectEqualStrings("END", raw);
-            try std.testing.expect(!action_fired);
-        }
-        {
-            var decoder = Decoder{};
-            var raw_buf: [32]u8 = undefined;
-            var raw_len: usize = 0;
-            var action_fired = false;
-            const t0: i64 = 100;
-            for ("\x1b[?") |byte| {
-                const ing = decoder.feed(byte, .{ .now_ms = t0, .paste_active = false, .cancel_pending = false });
-                try drainDecoderIngress(&decoder, ing, t0, &raw_buf, &raw_len, &action_fired);
-            }
-            for (csi_params[0..bytes.len]) |byte| {
-                const ing = decoder.feed(byte, .{ .now_ms = t0, .paste_active = false, .cancel_pending = false });
-                try drainDecoderIngress(&decoder, ing, t0, &raw_buf, &raw_len, &action_fired);
-            }
-            const t_after = t0 + control_sequence_burst_timeout_ms + 1;
-            for (typed_after) |byte| {
-                const ing = decoder.feed(byte, .{ .now_ms = t_after, .paste_active = false, .cancel_pending = false });
-                try drainDecoderIngress(&decoder, ing, t_after, &raw_buf, &raw_len, &action_fired);
-            }
-            try std.testing.expectEqualStrings(typed_after, raw_buf[0..raw_len]);
             try std.testing.expect(!action_fired);
         }
     }
@@ -1384,52 +1347,71 @@ test "every saved input of the input_escape_parser fuzz target starts with the l
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").input_escape_parser, input_escape_parser_buffer_bytes);
 }
 
-test "unterminated control strings and CSI abandon after a short inter-byte gap without dropping user input" {
-    // F-T7176-01: unterminated OSC 52 followed by typing after a short gap keeps all typed characters.
-    {
-        var decoder = Decoder{};
-        var raw_buf: [64]u8 = undefined;
-        var shortcut_fired = false;
-        const raw = collectDecodedRawText(&decoder, &.{
-            .{ .bytes = "\x1b]52;c;Zm9v", .delay_ms = 0 },
-            .{ .bytes = "h", .delay_ms = 20 },
-            .{ .bytes = "e", .delay_ms = 40 },
-            .{ .bytes = "l", .delay_ms = 40 },
-            .{ .bytes = "l", .delay_ms = 40 },
-            .{ .bytes = "o", .delay_ms = 40 },
-        }, &raw_buf, &shortcut_fired);
-        try std.testing.expectEqualStrings("hello", raw);
-        try std.testing.expect(!shortcut_fired);
+test "unterminated replies and Alt introducer follow-ups never drop user typing" {
+    // b-01: unterminated OSC 52, DCS, or malformed non-private CSI followed immediately (0..25 ms)
+    // by "hello" always preserves "hello".
+    for ([_][]const u8{ "\x1b]52;c;Zm9v", "\x1bPqABCD", "\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;" }) |prefix| {
+        for ([_]i64{ 0, 1, 2, 3, 4, 10, 25 }) |gap_ms| {
+            var decoder = Decoder{};
+            var raw_buf: [128]u8 = undefined;
+            var shortcut_fired = false;
+            const raw = collectDecodedRawText(&decoder, &.{
+                .{ .bytes = prefix, .delay_ms = 0 },
+                .{ .bytes = "hello", .delay_ms = gap_ms },
+                .{ .bytes = "", .delay_ms = 45 },
+            }, &raw_buf, &shortcut_fired);
+            try std.testing.expect(std.mem.endsWith(u8, raw, "hello"));
+            try std.testing.expect(!shortcut_fired);
+        }
     }
 
-    // F-T7176-01 / feed-without-flush: even when the next key arrives before poll/flush runs,
-    // an inter-byte gap past the burst timeout abandons the stale OSC and keeps the key.
-    {
+    // b-02: 20-char key-repeat burst at 0 ms and 1 ms intervals after unterminated OSC 52 / DCS
+    // preserves all 20 repeated characters.
+    for ([_][]const u8{ "\x1b]52;c;Zm9v", "\x1bPqABCD" }) |prefix| {
         var decoder = Decoder{};
-        const t0: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false };
-        for ("\x1b]52;c;Zm9v") |byte| _ = decoder.feed(byte, t0);
-        const h = decoder.feed('h', .{ .now_ms = 120, .paste_active = false, .cancel_pending = false });
-        try std.testing.expectEqual(@as(u8, 'h'), h.event.?.raw.byte);
+        var raw_buf: [128]u8 = undefined;
+        var raw_len: usize = 0;
+        var action_fired = false;
+        var now_ms: i64 = 1;
+        for (prefix) |byte| {
+            try drainDecoderIngress(&decoder, decoder.feed(byte, .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false }), now_ms, &raw_buf, &raw_len, &action_fired);
+        }
+        for (0..20) |_| {
+            now_ms += 1;
+            try drainDecoderIngress(&decoder, decoder.feed('a', .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false }), now_ms, &raw_buf, &raw_len, &action_fired);
+        }
+        now_ms += 45;
+        try drainDecoderIngress(&decoder, decoder.flush(now_ms, 30, false), now_ms, &raw_buf, &raw_len, &action_fired);
+        try std.testing.expect(std.mem.endsWith(u8, raw_buf[0..raw_len], "aaaaaaaaaaaaaaaaaaaa"));
     }
 
-    // F-T7176-03: legacy Alt+Shift+X/P, Alt+_, Alt+], Alt+^ followed immediately by "abc"
-    // fires the Alt chord and preserves "abc" without losing the shortcut or the text.
-    const AltCase = struct { intro: []const u8, chord: []const u8 };
-    const alt_cases = [_]AltCase{
-        .{ .intro = "\x1bX", .chord = "alt+shift+x" },
-        .{ .intro = "\x1bP", .chord = "alt+shift+p" },
-        .{ .intro = "\x1b_", .chord = "alt+_" },
-        .{ .intro = "\x1b]", .chord = "alt+]" },
-        .{ .intro = "\x1b^", .chord = "alt+^" },
+    // b-04: every legacy Alt+introducer edge class (P+qbc/' abc'/1abc, _+Gbc/Go, ]+123/1abc,
+    // X+70 chars, and >256-char overflow burst) fires the Alt chord and preserves every byte.
+    const AltEdge = struct { intro: []const u8, chord: []const u8, follow: []const u8 };
+    const alt_edges = [_]AltEdge{
+        .{ .intro = "\x1bP", .chord = "alt+shift+p", .follow = "qbc" },
+        .{ .intro = "\x1bP", .chord = "alt+shift+p", .follow = " abc" },
+        .{ .intro = "\x1bP", .chord = "alt+shift+p", .follow = "1abc" },
+        .{ .intro = "\x1b_", .chord = "alt+_", .follow = "Gbc" },
+        .{ .intro = "\x1b_", .chord = "alt+_", .follow = "Go" },
+        .{ .intro = "\x1b]", .chord = "alt+]", .follow = "123" },
+        .{ .intro = "\x1b]", .chord = "alt+]", .follow = "1abc" },
+        .{ .intro = "\x1bX", .chord = "alt+shift+x", .follow = "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" },
+        .{ .intro = "\x1bX", .chord = "alt+shift+x", .follow = ("abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij") ++
+            ("abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij") ++
+            ("abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij") ++
+            ("abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij") ++
+            ("abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij") ++
+            ("abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij" ++ "abcdefghij") },
+        .{ .intro = "\x1b^", .chord = "alt+^", .follow = "abc" },
     };
-    for (alt_cases) |case| {
-        errdefer std.log.err("alt_case={s}", .{case.chord});
-        for ([_]i64{ 0, 10, 30, 50, 200 }) |gap_ms| {
-            errdefer std.log.err("gap_ms={d}", .{gap_ms});
+    for (alt_edges) |edge| {
+        errdefer std.log.err("alt_edge={s} len={d}", .{ edge.chord, edge.follow.len });
+        for ([_]i64{ 0, 10, 40 }) |gap_ms| {
             var decoder = Decoder{};
             var now_ms: i64 = 1;
             var saw_chord = false;
-            var raw_buf: [32]u8 = undefined;
+            var raw_buf: [512]u8 = undefined;
             var raw_len: usize = 0;
 
             const stepEvent = struct {
@@ -1458,83 +1440,27 @@ test "unterminated control strings and CSI abandon after a short inter-byte gap 
                         };
                         const replay = ing.replay_byte_after_routing orelse return;
                         replays += 1;
-                        try std.testing.expect(replays <= 64);
+                        try std.testing.expect(replays <= Decoder.AltStringReplay.capacity + 8);
                         ing = dec.feedReplay(replay, .{ .now_ms = t_ms, .paste_active = false, .cancel_pending = false });
                     }
                 }
             }.run;
 
-            for (case.intro) |byte| {
-                const ing = decoder.feed(byte, .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false });
-                try stepEvent(&decoder, ing, now_ms, case.chord, &saw_chord, &raw_buf, &raw_len);
+            for (edge.intro) |byte| {
+                try stepEvent(&decoder, decoder.feed(byte, .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false }), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
             }
             if (gap_ms > 0) {
                 now_ms += gap_ms;
-                const fl = decoder.flush(now_ms, 30, false);
-                try stepEvent(&decoder, fl, now_ms, case.chord, &saw_chord, &raw_buf, &raw_len);
+                try stepEvent(&decoder, decoder.flush(now_ms, 30, false), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
             }
-            for ("abc") |byte| {
-                const ing = decoder.feed(byte, .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false });
-                try stepEvent(&decoder, ing, now_ms, case.chord, &saw_chord, &raw_buf, &raw_len);
+            for (edge.follow) |byte| {
+                try stepEvent(&decoder, decoder.feed(byte, .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false }), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
             }
             now_ms += 40;
-            const fl = decoder.flush(now_ms, 30, false);
-            try stepEvent(&decoder, fl, now_ms, case.chord, &saw_chord, &raw_buf, &raw_len);
+            try stepEvent(&decoder, decoder.flush(now_ms, 30, false), now_ms, edge.chord, &saw_chord, &raw_buf, &raw_len);
 
             try std.testing.expect(saw_chord);
-            try std.testing.expectEqualStrings("abc", raw_buf[0..raw_len]);
+            try std.testing.expectEqualStrings(edge.follow, raw_buf[0..raw_len]);
         }
-    }
-
-    // F-T7176-04: unterminated long CSI followed by typing after a short gap keeps the first letter ('h').
-    {
-        var decoder = Decoder{};
-        const t0: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false };
-        for ("\x1b[1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;1;") |byte| _ = decoder.feed(byte, t0);
-        var raw_buf: [16]u8 = undefined;
-        var raw_len: usize = 0;
-        for ("hello") |byte| {
-            const ing = decoder.feed(byte, .{ .now_ms = 120, .paste_active = false, .cancel_pending = false });
-            if (ing.event) |ev| switch (ev) {
-                .raw => |r| {
-                    raw_buf[raw_len] = r.byte;
-                    raw_len += 1;
-                },
-                else => {},
-            };
-        }
-        try std.testing.expectEqualStrings("hello", raw_buf[0..raw_len]);
-    }
-
-    // F-T7176-05: a user key typed inside the gap of a slow split OSC 52 / DCS / APC reply is kept.
-    {
-        var decoder = Decoder{};
-        const t0: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false };
-        for ("\x1b]52;c;") |byte| _ = decoder.feed(byte, t0);
-        const z = decoder.feed('Z', .{ .now_ms = 130, .paste_active = false, .cancel_pending = false });
-        try std.testing.expectEqual(@as(u8, 'Z'), z.event.?.raw.byte);
-    }
-    {
-        // Bare DCS/APC introducer followed by 'Z' after 15 ms fires Alt chord and replays 'Z'.
-        for ([_][]const u8{ "\x1bP", "\x1b_" }) |intro| {
-            var decoder = Decoder{};
-            const t0: input_action.TerminalDecodeContext = .{ .now_ms = 100, .paste_active = false, .cancel_pending = false };
-            for (intro) |byte| _ = decoder.feed(byte, t0);
-            const first = decoder.feed('Z', .{ .now_ms = 115, .paste_active = false, .cancel_pending = false });
-            const replay = first.replay_byte_after_routing orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(@as(u8, 'Z'), replay);
-            const z = decoder.feedReplay(replay, .{ .now_ms = 115, .paste_active = false, .cancel_pending = false });
-            try std.testing.expectEqual(@as(u8, 'Z'), z.event.?.raw.byte);
-        }
-    }
-    {
-        // Invalid byte before `;` in OSC code (e.g. forwarded `\x1b]11Z`) preserves `'Z'`.
-        var decoder = Decoder{};
-        var raw_buf: [16]u8 = undefined;
-        var shortcut_fired = false;
-        const raw = collectDecodedRawText(&decoder, &.{
-            .{ .bytes = "\x1b]11Z", .delay_ms = 0 },
-        }, &raw_buf, &shortcut_fired);
-        try std.testing.expectEqualStrings("Z", raw);
     }
 }

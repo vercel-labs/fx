@@ -10,10 +10,6 @@ const theme_protocol = @import("theme_protocol.zig");
 // OSC 11 shares Escape's prefix: allow fragmented replies without imposing
 // the cursor probe's full 100 ms delay on a standalone Escape key.
 pub const response_idle_timeout_ms: i64 = 75;
-/// How long a confirmed OSC 11 reply (`ESC ] 11 ; ...`) waits for its tail
-/// across a slow SSH or VPN link before dropping back to idle. Kept short
-/// enough that an unterminated reply never stalls subsequent user typing.
-const osc11_idle_timeout_ms: i64 = 250;
 /// How long a read waits for the terminal's answers to its fence and to its
 /// background query. Every terminal answers the fence (DA1), and a read
 /// ends at its answers, so this bounds a terminal that answers nothing, or
@@ -340,14 +336,11 @@ pub const Monitor = struct {
         self.candidate_len += 1;
         const candidate = self.candidate[0..self.candidate_len];
         // The rest of a reply comes before any later key, so a held clipboard
-        // or confirmed OSC 11 reply waits through a stall instead of being typed.
+        // reply start waits through a stall instead of being typed.
         self.candidate_holds_clipboard = clipboard_replies and
             clipboard_protocol.holdsReplyStart(candidate, self.clipboard_reply_expected);
-        const holds_osc11 = std.mem.startsWith(u8, candidate, osc11_certain_prefix);
         self.candidate_deadline_ms = io_mod.addMillis(now_ms, if (self.candidate_holds_clipboard)
             clipboard_protocol.packet_idle_timeout_ms
-        else if (holds_osc11)
-            osc11_idle_timeout_ms
         else
             response_idle_timeout_ms);
         if (std.mem.eql(u8, candidate, dark_response)) {
@@ -470,7 +463,7 @@ pub const Monitor = struct {
         if (!self.due(now_ms)) return;
         if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) {
             const candidate = self.candidate[0..self.candidate_len];
-            if (std.mem.startsWith(u8, candidate, osc11_certain_prefix)) {
+            if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
                 debug_trace.logf(
                     "theme",
                     "theme osc11 candidate dropped bytes={d} reason=osc11_idle_timeout",
@@ -713,7 +706,6 @@ pub const Monitor = struct {
 const dark_response = "\x1b[?997;1n";
 const light_response = "\x1b[?997;2n";
 const response_fence = "\x1b[?1;2c";
-const osc11_certain_prefix = "\x1b]11;";
 const osc11_prefix = "\x1b]11;rgb:";
 
 fn forwardByte(byte: u8) FeedResult {
@@ -1514,11 +1506,7 @@ test "theme monitor discards incomplete OSC 11 on idle timeout with one trace" {
     const incomplete = "\x1b]11;rgb:ffff";
     for (incomplete) |byte| _ = monitor.feed(byte, 0);
 
-    // A short Escape timeout must not prematurely drop a confirmed OSC 11 reply.
     monitor.poll(response_idle_timeout_ms);
-    try std.testing.expectEqual(@as(u8, incomplete.len), monitor.candidate_len);
-
-    monitor.poll(osc11_idle_timeout_ms);
     try std.testing.expect(monitor.takeDeferredByte() == null);
     try std.testing.expectEqual(@as(u8, 0), monitor.candidate_len);
 
@@ -1993,85 +1981,41 @@ test "theme monitor still reads device attributes while a clipboard request is o
     try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
 }
 
-test "theme monitor completes an OSC 11 reply split by 150ms without leaking its tail" {
-    for ([_][]const u8{ "bbbb/cccc/dddd\x1b\\", "bbbb/cccc/dddd\x07" }) |tail| {
-        var monitor = Monitor{};
-        monitor.start();
-        for (dark_response) |byte| _ = monitor.feed(byte, 0);
-        try beginBackgroundSampleForTest(&monitor, 0);
-
-        for ("\x1b]11;rgb:") |byte| {
-            try std.testing.expect(monitor.feed(byte, 10) == .pending);
-        }
-        // Poll past the short Escape timeout (75 ms) as happens on slow SSH links.
-        monitor.poll(10 + response_idle_timeout_ms);
-        monitor.poll(10 + 150);
-        try std.testing.expect(monitor.takeDeferredByte() == null);
-
-        for (tail[0 .. tail.len - 1]) |byte| {
-            try std.testing.expect(monitor.feed(byte, 160) == .pending);
-        }
-        try std.testing.expect(monitor.feed(tail[tail.len - 1], 160) == .consumed);
-        for (response_fence) |byte| _ = monitor.feed(byte, 161);
-        const update = monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
-        try std.testing.expect(update.light);
-        try std.testing.expectEqual(@as(u8, 0xbb), update.rgb.?.r);
-    }
-
-    // A split right after `ESC ] 11 ;` (before `rgb:`) also completes cleanly.
-    {
-        var monitor = Monitor{};
-        monitor.start();
-        for (dark_response) |byte| _ = monitor.feed(byte, 0);
-        try beginBackgroundSampleForTest(&monitor, 0);
-        for ("\x1b]11;") |byte| try std.testing.expect(monitor.feed(byte, 10) == .pending);
-        monitor.poll(10 + 150);
-        const rest = "rgb:1010/2020/3030\x1b\\";
-        for (rest[0 .. rest.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 160) == .pending);
-        try std.testing.expect(monitor.feed(rest[rest.len - 1], 160) == .consumed);
-        for (response_fence) |byte| _ = monitor.feed(byte, 161);
-        const update = monitor.takeSettledUpdate() orelse return error.TestUnexpectedResult;
-        try std.testing.expect(!update.light);
-        try std.testing.expectEqual(@as(u8, 0x10), update.rgb.?.r);
-    }
-
-    // A cut OSC 11 reply followed immediately by an arrow key forwards the arrow key without leaking.
-    {
-        var monitor = Monitor{};
-        monitor.start();
-        for ("\x1b]11;rgb:1234\x1b") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
-        try std.testing.expect(monitor.feed('[', 1) == .pending);
-        const forwarded = switch (monitor.feed('A', 1)) {
-            .forward => |bytes| bytes,
-            else => return error.TestExpectedForward,
-        };
-        try std.testing.expectEqualStrings("\x1b[A", forwarded.slice());
-    }
+test "theme monitor recovers an arrow key immediately after a cut OSC 11 reply" {
+    var monitor = Monitor{};
+    monitor.start();
+    for ("\x1b]11;rgb:1234\x1b") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    try std.testing.expect(monitor.feed('[', 1) == .pending);
+    const forwarded = switch (monitor.feed('A', 1)) {
+        .forward => |bytes| bytes,
+        else => return error.TestExpectedForward,
+    };
+    try std.testing.expectEqualStrings("\x1b[A", forwarded.slice());
 }
 
-test "theme monitor never eats user typing after an unterminated OSC 11 times out" {
-    for ([_][]const u8{ "abc", "/exit", "deadline 123: ok", "Z" }) |typed| {
-        errdefer std.log.err("typed={s}", .{typed});
-        var monitor = Monitor{};
-        monitor.start();
-        for ("\x1b]11;rgb:1234") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
-        // After 600 ms (well past the burst timeout), the unterminated OSC 11 must be dropped
-        // and no resync state may eat any subsequent typed character.
-        monitor.poll(600);
-        try std.testing.expect(monitor.takeDeferredByte() == null);
-        try std.testing.expect(!monitor.hasPendingInput());
+test "theme monitor never eats user typing at 100ms or later after an unterminated OSC 11" {
+    for ([_]i64{ 100, 200, 600 }) |wait_ms| {
+        for ([_][]const u8{ "hello", "abc", "/exit", "deadline 123: ok", "Z" }) |typed| {
+            errdefer std.log.err("wait_ms={d} typed={s}", .{ wait_ms, typed });
+            var monitor = Monitor{};
+            monitor.start();
+            for ("\x1b]11;rgb:1234") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+            monitor.poll(wait_ms);
+            try std.testing.expect(monitor.takeDeferredByte() == null);
+            try std.testing.expect(!monitor.hasPendingInput());
 
-        var out: [32]u8 = undefined;
-        var out_len: usize = 0;
-        for (typed) |byte| {
-            switch (monitor.feed(byte, 610)) {
-                .forward => |forwarded| {
-                    @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
-                    out_len += forwarded.len;
-                },
-                else => return error.TestExpectedForward,
+            var out: [32]u8 = undefined;
+            var out_len: usize = 0;
+            for (typed) |byte| {
+                switch (monitor.feed(byte, wait_ms + 10)) {
+                    .forward => |forwarded| {
+                        @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                        out_len += forwarded.len;
+                    },
+                    else => return error.TestExpectedForward,
+                }
             }
+            try std.testing.expectEqualStrings(typed, out[0..out_len]);
         }
-        try std.testing.expectEqualStrings(typed, out[0..out_len]);
     }
 }
