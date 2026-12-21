@@ -1089,7 +1089,7 @@ test "a turn another agent's message opened is never shown as the user's, in pay
         .{ .number = 1, .users = &.{ report, "keep going" }, .final = "ok" },
         .{ .number = 2, .users = &.{message}, .final = "ok" },
         .{ .number = 3, .users = &.{"Subagent report, as the user typed it"}, .final = "ok" },
-    }, .turn_count = 3 });
+    }, .turn_count = 3 }, null);
     defer alloc.free(text);
     try testing.expect(std.mem.find(u8, text, "Turn 1\nSubagent report 1, not the user's words:\n" ++ report ++ "\n\nUser 1, added while the assistant worked:\nkeep going\n") != null);
     try testing.expect(std.mem.find(u8, text, "Turn 2\nSubagent message 2, not the user's words:\n" ++ message) != null);

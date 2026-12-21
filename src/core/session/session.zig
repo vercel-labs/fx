@@ -5794,6 +5794,7 @@ fn compactedTextForTest(alloc: Allocator, history: []const HistoryTurn, notes: [
         .history = history,
         .append_messages = appendHistoryChatMessages,
         .toolbox_name = null,
+        .toolbox_opened = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &fake,
@@ -5807,7 +5808,7 @@ fn compactedTextForTest(alloc: Allocator, history: []const HistoryTurn, notes: [
         .trace_ctx = .{},
     })) orelse return error.TestUnexpectedResult;
     defer result.deinit();
-    return (try compactor.modelText(alloc, result.checkpoint.summary)) orelse error.TestUnexpectedResult;
+    return (try compactor.modelText(alloc, result.checkpoint.summary, null)) orelse error.TestUnexpectedResult;
 }
 
 test "a subagent report that opened a turn is summarized after a compaction, not kept as the user's words" {
