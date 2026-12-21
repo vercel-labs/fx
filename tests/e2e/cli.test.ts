@@ -2244,7 +2244,10 @@ describe("cli: closed terminal", () => {
         });
         const first = await Promise.race([modelsAsked.promise.then(() => "provider check"), run.then(() => "exit")]);
         expect(first).toBe("provider check");
-        expect(await run).toEqual({ status: 129, stderr: "" });
+        const outcome = await run;
+        expect(outcome.status).toBe(129);
+        // Plain progress may be written before stdout closes; never an error or report after.
+        expect(["", "checking AI Gateway (up to 60 s)...\n"]).toContain(outcome.stderr);
         expect(paths).toEqual(["/models"]);
         const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
@@ -4340,7 +4343,10 @@ describe("cli: closed terminal", () => {
         });
         const first = await Promise.race([childStarted.then(() => "server"), run.then(() => "exit")]);
         expect(first).toBe("server");
-        expect(await run).toEqual({ status: 129, stderr: "" });
+        const outcome = await run;
+        expect(outcome.status).toBe(129);
+        // Plain progress may be written before stdout closes; never an error or report after.
+        expect(["", "checking 6 MCP servers (up to 60 s)...\n"]).toContain(outcome.stderr);
         const started = readdirSync(pids).filter((name) => name.endsWith(".pid"));
         expect(started.length).toBeGreaterThan(0);
         // Doctor stopped and reaped every server it started before it exited.
