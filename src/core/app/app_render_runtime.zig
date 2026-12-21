@@ -1423,6 +1423,23 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
+            try flushRequestedFrameWithCheckpointPolicy(app, agent, true);
+        }
+
+        /// Paints a resumed session's first frame during `App.init`
+        /// (`commitStartupResumeReplayAnchor`) without aborting on unread
+        /// launch query replies sitting in stdin, so the first frame commits
+        /// before startup resumes, control-dir polling, and status reporting
+        /// begin (RULES.md R2.1, R2.2, R1.8).
+        pub fn flushStartupResumeAnchorFrame(app: *App, agent: *AppAgent) !void {
+            try flushRequestedFrameWithCheckpointPolicy(app, agent, false);
+        }
+
+        fn flushRequestedFrameWithCheckpointPolicy(
+            app: *App,
+            agent: *AppAgent,
+            allow_input_pending_abort: bool,
+        ) !void {
             // Apply any launch background probe reply that arrived during the
             // first pass's input read before painting frame 1.
             if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
@@ -1497,7 +1514,7 @@ pub fn Runtime(comptime App: type) type {
                 )
             else
                 shell_runtime.ResizeFrameCommit.none;
-            const attempted = attemptRequestedFrame(app, agent, snapshot) catch |err| {
+            const attempted = attemptRequestedFrame(app, agent, snapshot, allow_input_pending_abort) catch |err| {
                 noteApprovalOnTerminal(app, null);
                 attempt.restore();
                 if (comptime @hasField(App, "terminal")) {
@@ -1652,11 +1669,12 @@ pub fn Runtime(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             snapshot: render_request.AttemptSnapshot,
+            allow_input_pending_abort: bool,
         ) !?FrameAttemptResult {
             const result = (if (comptime @hasDecl(App, "renderFrameAttemptForTest"))
                 App.renderFrameAttemptForTest(app, snapshot)
             else
-                renderFrameAttempt(app, agent, snapshot)) catch |err| {
+                renderFrameAttempt(app, agent, snapshot, allow_input_pending_abort)) catch |err| {
                 if (err == error.InputPending) return null;
                 return err;
             };
@@ -1787,8 +1805,13 @@ pub fn Runtime(comptime App: type) type {
             } };
         }
 
-        fn renderFrameAttempt(app: *App, agent: *AppAgent, snapshot: render_request.AttemptSnapshot) !FrameAttemptResult {
-            var checkpoint_storage = transcriptBuildCheckpoint(app);
+        fn renderFrameAttempt(
+            app: *App,
+            agent: *AppAgent,
+            snapshot: render_request.AttemptSnapshot,
+            allow_input_pending_abort: bool,
+        ) !FrameAttemptResult {
+            var checkpoint_storage = if (allow_input_pending_abort) transcriptBuildCheckpoint(app) else null;
             const checkpoint = if (checkpoint_storage) |*value| value else null;
             app.shell.frame_checkpoint = checkpoint;
             defer app.shell.frame_checkpoint = null;
@@ -8427,6 +8450,32 @@ test "rewrite publication replaces a still mutable status after the drop" {
 test "rewrite publication does not delay explicit clear or resume" {
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .clear });
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .session_resume });
+}
+
+test "core.app_render_runtime flushStartupResumeAnchorFrame commits first frame even when launch replies sit in stdin" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "resume-anchor.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    var app = try initCoordinatorProjectionTestApp(alloc, file);
+    defer app.deinit();
+    app.terminal_client.source_running = false;
+    try app.shell.initViewport(&app.metrics, 1);
+
+    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
+    defer projection.deinit();
+    _ = try projection.appendRawClassified("RESUMED_LINE_1\nRESUMED_LINE_2", .unknown_raw);
+    try projection.finalize();
+    projection.install(&app.shell);
+
+    // Simulate unread terminal bytes waiting in stdin/decoder during App.init.
+    app.terminal_input_runtime.terminal_action_decoder.stage = 2;
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushStartupResumeAnchorFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.has_committed_frame);
+    try std.testing.expect(!app.shell.flow_unwritten);
+    try std.testing.expect((try file.length(std.testing.io)) > 0);
 }
 
 test "core.app_render_runtime a resumed history keeps the rows above fx's start row and writes every owed row through the coordinator" {

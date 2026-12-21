@@ -2752,7 +2752,7 @@ const App = struct {
     }
 
     pub fn commitStartupResumeReplayAnchor(self: *App) !void {
-        try self.flushRequestedFrame();
+        try RenderAppRuntime.flushStartupResumeAnchorFrame(self, self.screenAgent());
     }
 
     fn snapshotAndAdmitInteractivePromptWithSkillBindings(
