@@ -52,6 +52,7 @@ pub const std_options: std.Options = .{
 
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
+const side_question = @import("core/app/side_question.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("core/auth/command_auth.zig");
 const api_key_validator = @import("core/auth/api_key_validator.zig");
@@ -898,6 +899,7 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    side_question_job: ?*side_question.Job = null,
     /// The browser opens and `/copy` that run off the input loop
     /// (app_host_calls.zig).
     host_calls: app_host_calls.State = .{},
@@ -1553,6 +1555,7 @@ const App = struct {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
+        if (self.side_question_job) |job| job.cancel();
         // The notices the input pass that ended fx wrote, which no frame showed. Taken before the exit writes its
         // own, which its last words already say.
         const owed_notices = self.owed_notices.take();
@@ -1761,6 +1764,8 @@ const App = struct {
     /// the cooperative host. Native interactive exit uses
     /// `shutdownForProcessExit`.
     pub fn deinit(self: *App) void {
+        if (self.side_question_job) |job| job.destroy();
+        self.side_question_job = null;
         // Shutdown is main's own; its subagents stop in stopChildren and
         // shutdownChildren. Main is named here, not found as the agent on
         // screen, so quitting from a subagent's screen stops main.
@@ -2524,6 +2529,9 @@ const App = struct {
     }
 
     pub fn acceptPresentedPrompt(self: *App, agent: *agents.Agent, turn_id: u64) !void {
+        if (agent.submission.pending) |pending| {
+            if (pending.draft.turn_id == turn_id) agent.stream.noteTurnInput(pending.draft.prompt);
+        }
         try InputSubmitRuntime.acceptPresentedPrompt(self, agent, turn_id);
     }
 
@@ -2540,6 +2548,7 @@ const App = struct {
     }
 
     pub fn writeUserPromptCard(self: *App, agent: *agents.Agent, user: types.UserTurn) !void {
+        if (agent.stream.active) agent.stream.noteTurnInput(user.text);
         try self.writeUserPromptCardWithSpacing(user, agent.session.historyLen() > 0);
     }
 
@@ -2551,6 +2560,7 @@ const App = struct {
         skill_display_spans: []const worker_runtime.SkillDisplaySpan,
     ) !void {
         _ = skill_bindings;
+        if (agent.stream.active) agent.stream.noteTurnInput(user.text);
         const skill_tokens = try promptCardSkillTokensFromDisplaySpans(self.alloc, skill_display_spans);
         defer if (skill_tokens.len > 0) self.alloc.free(skill_tokens);
         try self.writeUserPromptCardWithSpacingAndSkillTokens(user, agent.session.historyLen() > 0, skill_tokens);
@@ -4171,6 +4181,68 @@ const App = struct {
         return self.shell.replaceTrailingTranscriptLineSilent(self.alloc, text);
     }
 
+    pub fn askSideQuestion(self: *App, input: []const u8) !void {
+        if (comptime host_target.is_wasm or build_options.libfx) {
+            return self.sideQuestionNotice(.warning, "Side questions are available in the native terminal.");
+        }
+        const question = std.mem.trim(u8, input, " \t\r\n");
+        if (question.len == 0) return self.sideQuestionNotice(.warning, "Usage: /btw <question>");
+        if (question.len > side_question.question_bytes) return self.sideQuestionNotice(.warning, "Side question is too long.");
+        try self.pollSideQuestion();
+        if (self.side_question_job != null) return self.sideQuestionNotice(.warning, "A side question is already running.");
+
+        const agent = self.screenAgent();
+        const model = provider_runtime.modelOf(self, agent);
+        const provider = provider_runtime.providerOf(self, agent);
+        const sign_in = self.auth.gatewayCredential() orelse return self.sideQuestionNotice(.warning, "Sign in before asking a side question.");
+        if (model.len == 0 or !model_provider.authorizesCredential(provider, sign_in.source)) {
+            return self.sideQuestionNotice(.warning, "Select a signed-in model before asking a side question.");
+        }
+        self.side_question_job = side_question.Job.start(.{
+            .tab = agent.screen_id,
+            .session_id = SessionAppRuntime.activeSessionId(agent) orelse "",
+            .model = model,
+            .stream_provider = self.agentStreamProvider(agent),
+            .credential = if (sign_in.source == .host_managed) .host_managed else .{ .direct = .{
+                .secret_bytes = sign_in.api_key orelse "",
+                .source = sign_in.source,
+                .account_id = self.auth.accountId(),
+                .tenant_context = sign_in.gateway_team,
+            } },
+            .routing = agent.worker.effectiveAgentTurnSettings().gatewayRouting(provider),
+            .history = agent.session.agent.history.items,
+            .active_prompt = if (agent.stream.active) agent.stream.turnInput() else "",
+            .question = question,
+        }) catch {
+            // The main turn and its queue are unaffected by auxiliary startup failure.
+            return self.sideQuestionNotice(.warning, "Could not start the side question.");
+        };
+        try self.sideQuestionNotice(.information, "Asking a side question…");
+    }
+
+    fn pollSideQuestion(self: *App) !void {
+        const job = self.side_question_job orelse return;
+        const agent = self.screenAgent();
+        const matches = job.matches(agent.screen_id, SessionAppRuntime.activeSessionId(agent) orelse "");
+        if (!matches) job.cancel();
+        if (!job.done()) return;
+        self.side_question_job = null;
+        defer job.destroy();
+        if (!matches or job.cancel_requested.load(.acquire)) return;
+        if (job.answer) |answer| {
+            const safe = try self.alloc.print("{f}", .{text_utils.terminalSafeText(answer)});
+            defer self.alloc.free(safe);
+            try self.sideQuestionNotice(.neutral, safe);
+        } else {
+            try self.sideQuestionNotice(.warning, "The side question did not return an answer.");
+        }
+    }
+
+    fn sideQuestionNotice(self: *App, tone: types.NoticeTone, body: []const u8) !void {
+        // A terminal notice is not a session item or a model message.
+        try self.shell.writeNotice(self.alloc, &self.metrics, .{ .topic = "btw", .tone = tone, .body = body }, true);
+    }
+
     pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, record: bool) !void {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
         // Owed at the exit only when it went to the transcript the person is looking at. A hidden agent's tick puts
@@ -4839,6 +4911,7 @@ const App = struct {
         }
 
         if (comptime !host_target.is_wasm) {
+            try self.pollSideQuestion();
             try SessionAppRuntime.pollSessionPicker(self, self.screenAgent());
             if (try AgentsAppRuntime.pollSessionTitles(self)) {
                 RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
