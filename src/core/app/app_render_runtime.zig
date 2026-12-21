@@ -779,20 +779,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Resolves the configured theme for a `light` or dark terminal and
-        /// redraws the transcript in it. Returns whether a named theme took
-        /// effect; false means fx's own theme for that mode is showing.
-        pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
-            return redrawInThemeFrom(app, light, rgb, shared_theme.currentSource(), false);
-        }
-
-        /// `redrawInTheme` after a switch from `prior_source`, which a failed
-        /// redraw puts back with the prior theme. A `switching` redraw, as
-        /// `/theme` and the `theme` setting make, finds the theme's source
-        /// again, so a file added, fixed, or removed since the last switch
-        /// applies, and a switch away from a named theme lets its mod pin go.
-        /// The new source replaces the app's only once the redraw holds, so a
-        /// failed switch keeps the prior theme's files and mod pin. The
-        /// terminal's light and dark flips keep the source.
+        /// redraws the transcript in it after a switch from `prior_source`,
+        /// which a failed redraw puts back with the prior theme. A `switching`
+        /// redraw, as `/theme` and the `theme` setting make, finds the theme's
+        /// source again, so a file added, fixed, or removed since the last
+        /// switch applies, and a switch away from a named theme lets its mod
+        /// pin go. The new source replaces the app's only once the redraw
+        /// holds, so a failed switch keeps the prior theme's files and mod pin.
+        /// The terminal's light and dark flips keep the source.
         fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source, switching: bool) !bool {
             return redrawInThemeFromWithOrigin(app, light, rgb, prior_source, switching, false);
         }
@@ -1420,20 +1414,22 @@ pub fn Runtime(comptime App: type) type {
             // Apply any launch background probe reply that arrived during the
             // first pass's input read before painting frame 1, and fit short
             // provisional resumes so frame 1 does not scroll blank rows.
-            if (!app.shell.has_committed_frame) {
-                if (comptime @hasField(App, "terminal_input_runtime")) {
-                    if (!ui_render.themeInputLocked()) {
-                        if (app.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate()) |update| {
-                            debug_trace.logf("theme", "theme_update_settled light={s} rgb={s}", .{
-                                if (update.light) "true" else "false",
-                                if (update.rgb == null) "fallback" else "terminal",
-                            });
-                            try applyThemeUpdateWithOrigin(app, update.light, update.rgb, update.from_launch_probe);
+            if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
+                if (!app.shell.has_committed_frame) {
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        if (!ui_render.themeInputLocked()) {
+                            if (app.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate()) |update| {
+                                debug_trace.logf("theme", "theme_update_settled light={s} rgb={s}", .{
+                                    if (update.light) "true" else "false",
+                                    if (update.rgb == null) "fallback" else "terminal",
+                                });
+                                try applyThemeUpdateWithOrigin(app, update.light, update.rgb, update.from_launch_probe);
+                            }
                         }
                     }
-                }
-                if (comptime @hasDecl(@TypeOf(app.shell), "adjustProvisionalLaunchTopBeforeFirstFrame")) {
-                    app.shell.adjustProvisionalLaunchTopBeforeFirstFrame();
+                    if (comptime @hasDecl(@TypeOf(app.shell), "adjustProvisionalLaunchTopBeforeFirstFrame")) {
+                        app.shell.adjustProvisionalLaunchTopBeforeFirstFrame();
+                    }
                 }
             }
             // A frame kept the terminal's background for a read or a hold

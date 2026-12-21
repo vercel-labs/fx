@@ -19,7 +19,7 @@ pub const Detection = struct {
     known: bool = false,
 };
 
-pub const LaunchThemeProbe = struct {
+const LaunchThemeProbe = struct {
     detection: Detection,
     /// Whether startup wrote `theme_background_query_with_fence` for the event
     /// loop's theme monitor to collect asynchronously.

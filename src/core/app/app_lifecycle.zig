@@ -962,8 +962,8 @@ fn nonBlockingLaunchCursor(cfg: LaunchViewportConfig) LaunchCursorResolution {
         cfg.terminal.readLaunchBytesWhileReady(launch);
         if (launch.waiting() and !launch.canTakeByte()) {
             launch.giveUp(.hold_full);
-            const after = cfg.terminal.pollInput(0) catch null;
-            if (after) |poll| if (poll.readable) launch.continuesInTerminal();
+            const readable = if (cfg.terminal.pollInput(0)) |poll| poll.readable else |_| false;
+            if (readable) launch.continuesInTerminal();
         }
     }
     if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);

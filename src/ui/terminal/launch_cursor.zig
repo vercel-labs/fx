@@ -46,7 +46,7 @@ pub const Position = cursor_probe.Position;
 pub const cursor_reply_deadline_ms: i64 = 1000;
 /// How long an unfinished ESC candidate waits in the event loop before
 /// flushing as ordinary input (matches `theme_monitor.response_idle_timeout_ms`).
-pub const candidate_idle_timeout_ms: i64 = 75;
+const candidate_idle_timeout_ms: i64 = 75;
 
 /// The most bytes held while fx waits. A full hold ends the wait, and the
 /// bytes after it stay queued in the terminal, in order.
