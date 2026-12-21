@@ -278,9 +278,81 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
     const work = scratch.allocator();
     const copy = try work.dupe(u8, text);
     try maskHeldForms(work, copy, forms);
-    const decoded = try decodePrintableAsciiUnicodeEscapes(work, copy);
-    if (decoded.ptr != copy.ptr) try maskHeldForms(work, decoded, forms);
-    return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, decoded)));
+    // Mask `\u00XX`-obfuscated occurrences of explicit held secrets without
+    // decoding unrelated escapes, then apply URL and contextual masking to the
+    // raw text before decoding printable ASCII escapes. This keeps an escaped
+    // quote or delimiter (such as `\u0027` inside `password: 'a\u0027b'`) from
+    // ending a quoted secret field early, while still masking held tokens whose
+    // prefix would otherwise be split by `maskSecretsCutShort`.
+    const raw_for_contextual = if (forms.len > 0 and std.mem.find(u8, copy, "\\u00") != null)
+        try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms)
+    else
+        copy;
+    const pre_masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, raw_for_contextual));
+    if (std.mem.find(u8, pre_masked, "\\u00") == null) {
+        return alloc.dupe(u8, pre_masked);
+    }
+    const pre_mut = try work.dupe(u8, pre_masked);
+    const decoded = try decodePrintableAsciiUnicodeEscapes(work, pre_mut);
+    if (decoded.ptr != pre_mut.ptr) {
+        try maskHeldForms(work, decoded, forms);
+        return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, decoded)));
+    }
+    return alloc.dupe(u8, pre_masked);
+}
+
+fn maskHeldFormsAcrossUnicodeEscapes(work: Allocator, copy: []u8, forms: []const []const u8) Allocator.Error![]u8 {
+    const decoded = try work.alloc(u8, copy.len);
+    const src_start = try work.alloc(usize, copy.len);
+    const src_len = try work.alloc(u8, copy.len);
+    var read: usize = 0;
+    var write: usize = 0;
+    while (read < copy.len) {
+        if (read + 6 <= copy.len and
+            copy[read] == '\\' and copy[read + 1] == 'u' and copy[read + 2] == '0' and copy[read + 3] == '0')
+        {
+            if (hexValue(copy[read + 4])) |hi| if (hexValue(copy[read + 5])) |lo| {
+                const value: u8 = (hi << 4) | lo;
+                if (value >= 0x20 and value <= 0x7e) {
+                    decoded[write] = value;
+                    src_start[write] = read;
+                    src_len[write] = 6;
+                    write += 1;
+                    read += 6;
+                    continue;
+                }
+            };
+        }
+        decoded[write] = copy[read];
+        src_start[write] = read;
+        src_len[write] = 1;
+        write += 1;
+        read += 1;
+    }
+    const decoded_slice = decoded[0..write];
+    const masked = try work.dupe(u8, decoded_slice);
+    try maskHeldForms(work, masked, forms);
+    var changed = false;
+    for (decoded_slice, masked) |before, after| {
+        if (before != after) {
+            changed = true;
+            break;
+        }
+    }
+    if (!changed) return copy;
+    const out = try work.alloc(u8, copy.len);
+    var out_len: usize = 0;
+    for (0..write) |idx| {
+        if (masked[idx] != decoded_slice[idx]) {
+            out[out_len] = '*';
+            out_len += 1;
+        } else {
+            const span = copy[src_start[idx] .. src_start[idx] + src_len[idx]];
+            @memcpy(out[out_len .. out_len + span.len], span);
+            out_len += span.len;
+        }
+    }
+    return out[0..out_len];
 }
 
 fn hexValue(byte: u8) ?u8 {
@@ -654,6 +726,33 @@ test "redact_error_detail decodes printable ASCII unicode escapes in non-JSON an
     scan.allocator().free(held_escaped);
     try std.testing.expect(matches);
     try scan.expectWiped();
+
+    // Escaped quotes/spaces inside password fields must not end masking early.
+    const quoted_cases = [_][]const u8{
+        "password: 'secret\\u0027suffix'",
+        "password: \"secret\\u0022suffix\"",
+        "password: `secret\\u0060suffix`",
+        "password: secret\\u0020suffix",
+        "{\"error\":\"password: 'secret\\\\u0027suffix'\"}",
+    };
+    for (quoted_cases) |case| {
+        const masked = try redact_error_detail(alloc, case, &.{});
+        defer alloc.free(masked);
+        try std.testing.expect(std.mem.find(u8, masked, "secret") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "suffix") == null);
+    }
+
+    // Held token containing an escaped quote still hides the trailing password suffix.
+    const partial_held = try redact_error_detail(alloc, "password: 'alpha\\u0027suffix'", &.{"alpha'"});
+    defer alloc.free(partial_held);
+    try std.testing.expect(std.mem.find(u8, partial_held, "alpha") == null);
+    try std.testing.expect(std.mem.find(u8, partial_held, "suffix") == null);
+
+    // Held token matching a known prefix stays masked whole across \u00XX tail escapes.
+    const split_held = try redact_error_detail(alloc, "rejected vcr_0123456789\\u0041\\u0042\\u0043\\u0044", &.{"vcr_0123456789ABCD"});
+    defer alloc.free(split_held);
+    try std.testing.expect(std.mem.find(u8, split_held, "0123456789") == null);
+    try std.testing.expect(std.mem.find(u8, split_held, "ABCD") == null);
 }
 
 test "redact_error_detail masks the active host-managed token slot and stops after clear" {
@@ -4294,6 +4393,9 @@ test "redaction_unicode_escapes: ASCII unicode escape decoding stays bounded on 
             "\\u00zz",
             "\\u0066xsentinel-fuzz-secret-token",
             "\\\\u0041",
+            "password: 'secret\\u0027suffix'",
+            "password: \"secret\\u0022suffix\"",
+            "vcr_0123456789\\u0041\\u0042\\u0043\\u0044",
         }),
     });
 }
