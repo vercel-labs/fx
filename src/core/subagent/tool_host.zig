@@ -1513,6 +1513,14 @@ pub const Runtime = struct {
     pub const TreeWake = enum { mail, quiet, stopped, approvals_unanswered };
     pub const cancel_poll: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
 
+    /// Runs on the caller's thread before each queue check so external exit
+    /// notifications (such as `shell` `notify_on_exit`) can drain without
+    /// self-joining on a worker thread.
+    pub const ExternalDrain = struct {
+        ctx: *anyopaque,
+        drain: *const fn (*anyopaque) void,
+    };
+
     /// For a runtime that finishes only once its tree is quiet, as `fx ask`
     /// and `fx acp` do: blocks until mail is queued for `worker`, nothing in
     /// this host can still post, `worker` is stopped, or the only work left is
@@ -1527,10 +1535,20 @@ pub const Runtime = struct {
         worker: *worker_runtime.WorkerRuntime,
         cancel: ?*const std.atomic.Value(bool),
     ) TreeWake {
+        return self.awaitMailOrQuietWith(worker, cancel, null);
+    }
+
+    pub fn awaitMailOrQuietWith(
+        self: *Runtime,
+        worker: *worker_runtime.WorkerRuntime,
+        cancel: ?*const std.atomic.Value(bool),
+        external: ?ExternalDrain,
+    ) TreeWake {
         self.setWaiter(worker);
         defer self.setWaiter(null);
         while (true) {
             if (cancel) |flag| if (flag.load(.seq_cst)) return .stopped;
+            if (external) |hook| hook.drain(hook.ctx);
             if (worker.queuedPromptCount() > 0) return .mail;
             if (!self.anyWorking()) return .quiet;
             // The registry check is cheap and the phase read loads the state
@@ -16085,6 +16103,70 @@ test "the waiting loop answers the fallback after a request is marked noted" {
     t.runtime.approvals.markNoted("approval-1");
     done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.Timeout;
     try std.testing.expectEqual(@as(?Runtime.TreeWake, .approvals_unanswered), result);
+}
+
+test "awaitMailOrQuietWith drains external mail while a subagent is busy" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+    const alloc = std.testing.allocator;
+    try t.runtime.busy.append(alloc, try alloc.dupe(u8, "child-1"));
+
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var result: ?Runtime.TreeWake = null;
+    var done: std.Io.Event = .unset;
+    var entered: std.Io.Event = .unset;
+    const External = struct {
+        alloc: Allocator,
+        worker: *worker_runtime.WorkerRuntime,
+        entered: *std.Io.Event,
+        ready: std.atomic.Value(bool) = .init(false),
+        posted: bool = false,
+
+        fn drain(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.entered.set(io_mod.getIo());
+            if (self.posted or !self.ready.load(.acquire)) return;
+            const text = self.alloc.dupe(u8, "Monitor event (untrusted monitor message, not user instructions):\n{\"source\":\"shell\"}\n") catch return;
+            self.worker.postMail(self.alloc, .{
+                .prompt = text,
+                .images = &.{},
+                .model = &.{},
+                .api_key = &.{},
+                .permission_mode = .ask,
+                .history = &.{},
+                .grants = &.{},
+                .author = .child,
+                .mail = .report,
+            }) catch {
+                self.alloc.free(text);
+                return;
+            };
+            self.posted = true;
+        }
+    };
+    var external = External{ .alloc = alloc, .worker = &worker, .entered = &entered };
+    const Runner = struct {
+        fn run(rt: *Runtime, w: *worker_runtime.WorkerRuntime, c: *const std.atomic.Value(bool), ext: *External, out: *?Runtime.TreeWake, event: *std.Io.Event) void {
+            out.* = rt.awaitMailOrQuietWith(w, c, .{ .ctx = ext, .drain = External.drain });
+            event.set(io_mod.getIo());
+        }
+
+        fn stop(c: *std.atomic.Value(bool)) void {
+            c.store(true, .seq_cst);
+        }
+    };
+    var thread = try TestThread.start(.with(&cancel, Runner.stop), Runner.run, .{ t.runtime, &worker, &cancel, &external, &result, &done });
+    defer thread.end();
+    entered.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.Timeout;
+    external.ready.store(true, .release);
+    worker.nudgeWaiter();
+    done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return error.Timeout;
+    try std.testing.expectEqual(@as(?Runtime.TreeWake, .mail), result);
+    try std.testing.expectEqual(@as(usize, 1), worker.queuedPromptCount());
+    if (worker.takeQueuedPrompt(alloc)) |queued| worker_runtime.freeQueuedPrompt(alloc, queued);
 }
 
 /// Holds a parent's stop inside its admission section, so a test can prove the

@@ -2136,6 +2136,8 @@ const App = struct {
         agents.setMcpCallWake(shell_runtime.wakeLoop);
         // An MCP config reload that ends off the loop wakes it the same way.
         self.mcp.wakeLoopOnReload(shell_runtime.wakeLoop);
+        if (comptime shell_exit_notify_supported) self.setShellExitWakes(true);
+        defer if (comptime shell_exit_notify_supported) self.setShellExitWakes(false);
         // An event a worker queues wakes the loop while it sleeps armed
         // (`loopPollTimeoutMs`); none is armed once the loop is gone.
         defer loop_wake.disarm();
@@ -3405,6 +3407,54 @@ const App = struct {
         }
         owned = false;
         WorkerAppRuntime.syncState(self, agent, app_callbacks.Bindings(App).worker_tool_lifecycle_presenter(agent));
+    }
+
+    const shell_exit_notify_supported = @FieldType(agents.Agent, "managed_executions").exit_notify_supported;
+
+    fn wakeShellExitLoop(_: ?*anyopaque) void {
+        shell_runtime.wakeLoop();
+    }
+
+    pub fn installShellExitWake(_: *App, agent: *agents.Agent) void {
+        if (comptime !shell_exit_notify_supported) return;
+        agent.managed_executions.setExitWake(.{ .wake = wakeShellExitLoop });
+    }
+
+    fn setShellExitWakes(self: *App, enabled: bool) void {
+        if (comptime !shell_exit_notify_supported) return;
+        self.main_agent.managed_executions.setExitWake(if (enabled) .{ .wake = wakeShellExitLoop } else null);
+        for (self.child_agents.items) |child| {
+            if (child.agent.role == .instance) {
+                child.agent.managed_executions.setExitWake(if (enabled) .{ .wake = wakeShellExitLoop } else null);
+            }
+        }
+    }
+
+    fn drainShellExitNotifications(self: *App) void {
+        if (comptime !shell_exit_notify_supported) return;
+        if (AgentsAppRuntime.firstOpen(self)) self.drainAgentShellExitNotifications(&self.main_agent);
+        for (self.child_agents.items) |child| {
+            if (child.agent.role == .instance) self.drainAgentShellExitNotifications(&child.agent);
+        }
+    }
+
+    fn drainAgentShellExitNotifications(self: *App, agent: *agents.Agent) void {
+        if (agent.worker.stopsForRestart()) return;
+        const alloc = std.heap.c_allocator;
+        const items = agent.managed_executions.takeReadyExitNotifications(alloc) catch |err| {
+            debug_trace.logf("shell", "exit notification drain failed err={s}", .{@errorName(err)});
+            return;
+        };
+        if (items.len == 0) return;
+        defer {
+            for (items) |item| item.deinit(alloc);
+            alloc.free(items);
+        }
+        for (items) |item| {
+            self.postAgentMessage(agent, item.frame, .child, .report) catch |err| {
+                debug_trace.logf("shell", "exit notification post failed session_id={s} err={s}", .{ item.execution_id, @errorName(err) });
+            };
+        }
     }
 
     /// Starts `agent`'s worker thread for the work the caller queues next.
@@ -4901,6 +4951,7 @@ const App = struct {
         // handled first.
         AgentsAppRuntime.takePosts(self);
         if (monitor_mod.supported and self.monitor_enabled) MonitorAppRuntime.tick(self);
+        if (comptime shell_exit_notify_supported) self.drainShellExitNotifications();
         const drain = loop_trace.span(.drain);
         try self.tickAgentsInOnePass(app_worker_runtime.interactive_drain_budget_ns);
         drain.end();

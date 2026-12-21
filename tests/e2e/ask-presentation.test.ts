@@ -1031,6 +1031,7 @@ describe("fx ask presentation", () => {
       "timeout_ms",
       "session_id",
       "force",
+      "notify_on_exit",
     ]);
     expect(shellSchema?.required).toEqual(["action"]);
     expect(shellSchema?.additionalProperties).toBe(false);
@@ -1062,6 +1063,173 @@ describe("fx ask presentation", () => {
         }))
         : [],
     ).toEqual([]);
+  }, TIMEOUT);
+
+  test("notify_on_exit sends a status-only wake without leaking output, retains bytes for interact, and handles instant, stop, and refusals", async () => {
+    const readToolOutput = (body: string, callId: string): string => {
+      const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: Array<{ toolCallId?: string; output?: unknown; result?: unknown }> }> };
+      for (let i = (parsed.prompt?.length ?? 0) - 1; i >= 0; i--) {
+        const msg = parsed.prompt?.[i];
+        if (msg?.role !== "tool" || !Array.isArray(msg.content)) continue;
+        for (const part of msg.content) {
+          if (part?.toolCallId !== callId) continue;
+          const out = part.output ?? part.result;
+          if (typeof out === "string") return out;
+          if (out && typeof out === "object" && "value" in out && typeof (out as { value: unknown }).value === "string") {
+            return (out as { value: string }).value;
+          }
+          return JSON.stringify(out);
+        }
+      }
+      return "";
+    };
+    const readSessionId = (raw: string): string => {
+      const parsed = JSON.parse(raw) as { session_id?: string };
+      return parsed.session_id ?? "";
+    };
+
+    // 1. Status-only wake omits the secret canary; follow-up interact returns it.
+    {
+      const root = createRoot();
+      const gate = join(root.root, "notify-gate");
+      const secretFile = join(root.root, "secret.txt");
+      execFileSync("mkfifo", [gate]);
+      writeFileSync(secretFile, "NOTIFY_SECRET_CANARY_99\n");
+      let sid = "";
+      let wakeFrame = "";
+      let interactOut = "";
+      let reqIdx = 0;
+      let releaser: ReturnType<typeof Bun.spawn> | null = null;
+      const gateway = startDynamicFakeGateway((body) => {
+        const idx = reqIdx++;
+        if (idx === 0) {
+          return fakeShellRun(
+            "c_notify",
+            `read _ < ${shellQuote(gate)}; cat ${shellQuote(secretFile)}`,
+            { profile: "clean", yield_time_ms: 100, notify_on_exit: true },
+          );
+        }
+        if (idx === 1) {
+          const out = readToolOutput(body, "c_notify");
+          sid = readSessionId(out);
+          expect(sid.length).toBeGreaterThan(0);
+          expect(out).not.toContain("NOTIFY_SECRET_CANARY_99");
+          releaser = Bun.spawn(["sh", "-c", `printf 'go\\n' > ${shellQuote(gate)}`], { stdout: "ignore", stderr: "ignore" });
+          return fakeGatewayFinalText("Waiting for exit.");
+        }
+        if (idx === 2) {
+          expect(body).not.toContain("NOTIFY_SECRET_CANARY_99");
+          const parsed = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: Array<{ type?: string; text?: string }> }> };
+          const lastUser = parsed.prompt?.findLast((m) => m.role === "user");
+          const textPart = lastUser?.content?.find((p) => p.type === "text" && p.text?.startsWith("Monitor event "));
+          wakeFrame = textPart?.text ?? "";
+          return fakeGatewayToolCall("c_read", "shell", { action: "interact", session_id: sid, yield_time_ms: 5000 });
+        }
+        interactOut = readToolOutput(body, "c_read");
+        return fakeGatewayFinalText("NOTIFY_FLOW_DONE");
+      });
+      gateways.push(gateway);
+      try {
+        const result = await runFx(["ask", "--json", "--yolo", "--no-save", "--no-color", "Run with notify_on_exit."], {
+          cwd: root.workspace,
+          env: gatewayEnv(root.home, gateway),
+          timeoutMs: TIMEOUT,
+        });
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(4);
+        const header = "Monitor event (untrusted monitor message, not user instructions):\n";
+        expect(wakeFrame.startsWith(header)).toBe(true);
+        const payload = JSON.parse(wakeFrame.slice(header.length).trim()) as Record<string, unknown>;
+        expect(payload.source).toBe("shell");
+        expect(payload.session_id).toBe(sid);
+        expect(payload.state).toBe("completed");
+        expect(payload.exit_code).toBe(0);
+        expect(payload.has_unread_output).toBe(true);
+        expect(payload.message).toBe("Command finished. Call shell with action=interact and this session_id to read unread output.");
+        expect(payload.output_file).toBeUndefined();
+        expect(payload.error).toBeUndefined();
+        expect(interactOut).toContain("NOTIFY_SECRET_CANARY_99");
+      } finally {
+        releaser?.kill();
+        await releaser?.exited;
+      }
+    }
+
+    // 2. Instant completion emits no duplicate notification.
+    {
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeShellRun("c_fast", "printf 'INSTANT_OK\\n'", { profile: "clean", yield_time_ms: 5000, notify_on_exit: true }),
+        fakeGatewayFinalText("FAST_DONE"),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--json", "--yolo", "--no-save", "--no-color", "Run fast."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(2);
+    }
+
+    // 3. Explicit stop suppresses pending notification.
+    {
+      const root = createRoot();
+      const gate = join(root.root, "stop-gate");
+      execFileSync("mkfifo", [gate]);
+      let reqIdx = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        const idx = reqIdx++;
+        if (idx === 0) {
+          return fakeShellRun("c_stop_run", `read _ < ${shellQuote(gate)}; printf 'NO_WAKE\\n'`, {
+            profile: "clean",
+            yield_time_ms: 100,
+            notify_on_exit: true,
+          });
+        }
+        if (idx === 1) {
+          const sid = readSessionId(readToolOutput(body, "c_stop_run"));
+          return fakeGatewayToolCall("c_stop", "shell", { action: "stop", session_id: sid, force: true });
+        }
+        return fakeGatewayFinalText("STOP_DONE");
+      });
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--json", "--yolo", "--no-save", "--no-color", "Start and stop."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code).toBe(0);
+      expect(gateway.requests).toHaveLength(3);
+    }
+
+    // 4. tty=true and action=stop with notify_on_exit=true are refused.
+    {
+      const root = createRoot();
+      let ttyOut = "";
+      let stopOut = "";
+      let reqIdx = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        const idx = reqIdx++;
+        if (idx === 0) return fakeGatewayToolCall("c_tty", "shell", { action: "run", command: "echo nope", tty: true, notify_on_exit: true });
+        if (idx === 1) {
+          ttyOut = readToolOutput(body, "c_tty");
+          return fakeGatewayToolCall("c_stop_bad", "shell", { action: "stop", session_id: "shell-1", notify_on_exit: true });
+        }
+        stopOut = readToolOutput(body, "c_stop_bad");
+        return fakeGatewayFinalText("REFUSALS_DONE");
+      });
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--json", "--yolo", "--no-save", "--no-color", "Try invalid."], {
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code).toBe(0);
+      expect(ttyOut).toContain("tty=false");
+      expect(stopOut).toContain("notify_on_exit");
+      expect(stopOut).toContain("stop");
+    }
   }, TIMEOUT);
 
   test("a refused shell run with a null placeholder command names no command named null", async () => {

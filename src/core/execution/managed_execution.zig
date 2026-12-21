@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -18,10 +19,15 @@ const io_mod = @import("../shared/io.zig");
 const process_tree = @import("process_tree.zig");
 const types = @import("../shared/types.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
+const agent_frame = if (Runtime.exit_notify_supported) @import("../shared/agent_frame.zig") else struct {};
 const quiet_notice = @import("quiet_notice.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const yield_test_controls = @import("yield_test_controls.zig");
+
+const ExitNotifyState = enum { off, armed, suppressed, delivered };
+const exit_message_unread = "Command finished. Call shell with action=interact and this session_id to read unread output.";
+const exit_message_empty = "Command finished with no unread output.";
 
 const Allocator = std.mem.Allocator;
 const max_entries = contract.max_live_entries + contract.max_tombstones;
@@ -538,6 +544,10 @@ const Entry = struct {
     host_note: ?HostNote = null,
     /// Sent by the worker when the command has ended. Set once, at `init`.
     end_notice: ?EndNotice = null,
+    /// Guarded by `mutex`. Transitions are monotonic once `suppressed` or `delivered`.
+    exit_notify: if (Runtime.exit_notify_supported) ExitNotifyState else void = if (Runtime.exit_notify_supported) .off else {},
+    /// Whether the active `delivery.reservation` observed a terminal state. Guarded by `mutex`.
+    reserved_terminal: if (Runtime.exit_notify_supported) bool else void = if (Runtime.exit_notify_supported) false else {},
 
     fn init(runtime: *Runtime, input: StartCapturedInput) !*Entry {
         const entry = try runtime.alloc.create(Entry);
@@ -701,6 +711,7 @@ const Entry = struct {
     fn deinit(self: *Entry) void {
         std.debug.assert(self.active_operations == 0);
         std.debug.assert(self.thread == null);
+        if (comptime Runtime.exit_notify_supported) std.debug.assert(self.exit_notify != .armed);
         switch (self.backend_state) {
             .captured => |*captured| captured.route.deinit(self.arena.allocator()),
             .tty, .tombstone => {},
@@ -938,9 +949,11 @@ const Entry = struct {
                 .{ self.execution_id, @errorName(err), @tagName(self.state) },
             );
             self.barrier.output_drained = true;
+            const wake_exit = if (comptime Runtime.exit_notify_supported) self.exit_notify == .armed else false;
             self.mutex.unlock(zio);
             self.worker_done.set(zio);
             if (self.end_notice) |notice| notice.send();
+            if (wake_exit) self.runtime.wakeExitWatcher();
             return;
         };
 
@@ -959,9 +972,11 @@ const Entry = struct {
         next = contract.transition(next.state, next.barrier, .output_drained);
         self.state = next.state;
         self.barrier = next.barrier;
+        const wake_exit = if (comptime Runtime.exit_notify_supported) self.exit_notify == .armed else false;
         self.mutex.unlock(zio);
         self.worker_done.set(zio);
         if (self.end_notice) |notice| notice.send();
+        if (wake_exit) self.runtime.wakeExitWatcher();
     }
 
     /// Blocks until the worker settles the entry or `poll_ms` passes, so every
@@ -1056,6 +1071,9 @@ const Entry = struct {
 };
 
 pub const Runtime = struct {
+    /// Native CLI and TUI builds deliver opt-in exit notifications; WASM and libfx omit them.
+    pub const exit_notify_supported = !host_target.is_wasm and !build_options.libfx;
+
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
     entries: [max_entries]?*Entry = @splat(null),
@@ -1075,6 +1093,28 @@ pub const Runtime = struct {
     /// tasks pass it as the cancel flag of their terminal requests and start
     /// no new work after it is set.
     background_cancel: std.atomic.Value(bool) = .init(false),
+    /// Invoked after unlocking `mutex` when an armed captured entry settles.
+    /// Guarded by `mutex`; callers must join workers or use a static/null `ctx`
+    /// before freeing `wake.ctx`.
+    exit_wake: if (exit_notify_supported) ?ExitWake else void = if (exit_notify_supported) null else {},
+    /// Count of entries in `exit_notify == .armed`; updated only via `setExitNotifyLocked`.
+    armed_exit_count: if (exit_notify_supported) std.atomic.Value(usize) else void = if (exit_notify_supported) .init(0) else {},
+
+    pub const ExitWake = struct {
+        ctx: ?*anyopaque = null,
+        wake: *const fn (?*anyopaque) void,
+    };
+
+    /// Owned exit notification formatted as an untrusted `agent_frame` payload.
+    pub const ExitNotification = struct {
+        execution_id: []u8,
+        frame: []u8,
+
+        pub fn deinit(self: ExitNotification, alloc: Allocator) void {
+            alloc.free(self.execution_id);
+            alloc.free(self.frame);
+        }
+    };
 
     pub fn init(alloc: Allocator) Runtime {
         return .{
@@ -1255,7 +1295,9 @@ pub const Runtime = struct {
         // A command that ended as the wait finished is no crossing.
         if (quiet_crossed) prepared.snapshot.quiet_crossed = prepared.snapshot.quiet_notice;
         entry.mutex.lockUncancelable(zio);
-        if (!entry.isTerminal()) entry.published_running = true;
+        // Keep the entry retained whenever this call returns `.running`, even
+        // if the worker exited between `prepareSnapshot` and this lock.
+        if (prepared.snapshot.state == .running) entry.published_running = true;
         entry.mutex.unlock(zio);
         published = true;
         return prepared;
@@ -1692,6 +1734,9 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
             return error.TtyEffectRequired;
         }
+        if (comptime exit_notify_supported) {
+            if (entry.exit_notify != .delivered) self.setExitNotifyLocked(entry, .suppressed);
+        }
         if (!entry.isTerminal()) {
             const next = contract.transition(entry.state, entry.barrier, .stop_requested);
             entry.state = next.state;
@@ -1855,10 +1900,20 @@ pub const Runtime = struct {
         };
         entry.delivery = next;
         entry.output_truncated = entry.output_dropped != 0;
+        const was_terminal = if (comptime exit_notify_supported) entry.reserved_terminal else false;
+        if (comptime exit_notify_supported) entry.reserved_terminal = false;
         const terminal = entry.isTerminal();
         const should_remove = terminal and !entry.published_running;
+        const wake_exit = if (comptime exit_notify_supported) blk: {
+            if (was_terminal) {
+                if (entry.exit_notify != .delivered) self.setExitNotifyLocked(entry, .suppressed);
+                break :blk false;
+            }
+            break :blk terminal and entry.exit_notify == .armed and entry.active_waiter == null;
+        } else false;
         if (terminal and entry.published_running) self.clearAuthorityLocked(entry);
         entry.mutex.unlock(zio);
+        if (wake_exit) self.wakeExitWatcher();
         if (should_remove) self.markDelete(entry);
     }
 
@@ -1873,14 +1928,22 @@ pub const Runtime = struct {
     }
 
     fn cancelEntryDelivery(
-        _: *Runtime,
+        self: *Runtime,
         entry: *Entry,
         reservation_id: u64,
     ) !void {
         const zio = io_mod.getIo();
         entry.mutex.lockUncancelable(zio);
-        defer entry.mutex.unlock(zio);
-        entry.delivery = try entry.delivery.cancel(reservation_id);
+        entry.delivery = entry.delivery.cancel(reservation_id) catch |err| {
+            entry.mutex.unlock(zio);
+            return err;
+        };
+        const wake_exit = if (comptime exit_notify_supported) blk: {
+            entry.reserved_terminal = false;
+            break :blk entry.isTerminal() and entry.exit_notify == .armed and entry.active_waiter == null;
+        } else false;
+        entry.mutex.unlock(zio);
+        if (wake_exit) self.wakeExitWatcher();
     }
 
     pub fn commitReservation(
@@ -1969,6 +2032,215 @@ pub const Runtime = struct {
         return false;
     }
 
+    fn setExitNotifyLocked(self: *Runtime, entry: *Entry, next: ExitNotifyState) void {
+        if (comptime !exit_notify_supported) return;
+        const prev = entry.exit_notify;
+        if (prev == next) return;
+        entry.exit_notify = next;
+        if (prev == .armed) {
+            _ = self.armed_exit_count.fetchSub(1, .release);
+        } else if (next == .armed) {
+            _ = self.armed_exit_count.fetchAdd(1, .release);
+        }
+    }
+
+    fn isExitNotifyReadyLocked(entry: *Entry) bool {
+        return entry.exit_notify == .armed and
+            entry.isTerminal() and
+            entry.active_waiter == null and
+            entry.delivery.reservation == null;
+    }
+
+    /// Registers the host wake callback invoked when an armed captured entry
+    /// settles. Because `wakeExitWatcher` calls `hook.wake(hook.ctx)` after
+    /// unlocking `self.mutex`, callers must join all managed execution workers
+    /// (for example via `shutdown`/`deinit`) or pass a static/null `ctx` before
+    /// freeing `wake.ctx`.
+    pub fn setExitWake(self: *Runtime, wake: ?ExitWake) void {
+        if (comptime !exit_notify_supported) return;
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        self.exit_wake = if (self.shutting_down) null else wake;
+        self.mutex.unlock(zio);
+    }
+
+    pub fn hasExitWake(self: *Runtime) bool {
+        if (comptime !exit_notify_supported) return false;
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        return !self.shutting_down and self.exit_wake != null;
+    }
+
+    fn wakeExitWatcher(self: *Runtime) void {
+        if (comptime !exit_notify_supported) return;
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const wake = if (self.shutting_down) null else self.exit_wake;
+        self.mutex.unlock(zio);
+        if (wake) |hook| hook.wake(hook.ctx);
+    }
+
+    /// Arms a one-shot exit notification for a captured command. Returns false
+    /// when missing, non-captured, already suppressed/delivered, or unsupported.
+    pub fn armExitNotify(self: *Runtime, execution_id: []const u8) bool {
+        if (comptime !exit_notify_supported) return false;
+        const entry = self.acquireEntry(execution_id) orelse return false;
+        defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        if (entry.backend() != .captured) {
+            entry.mutex.unlock(zio);
+            return false;
+        }
+        const armed = switch (entry.exit_notify) {
+            .off => blk: {
+                self.setExitNotifyLocked(entry, .armed);
+                break :blk true;
+            },
+            .armed => true,
+            .suppressed, .delivered => false,
+        };
+        const wake_now = armed and entry.isTerminal() and entry.active_waiter == null and entry.delivery.reservation == null;
+        entry.mutex.unlock(zio);
+        if (wake_now) self.wakeExitWatcher();
+        return armed;
+    }
+
+    /// Suppresses all currently armed exit notifications without stopping
+    /// running commands (called when a TUI agent switches conversations).
+    pub fn suppressAllExitNotifications(self: *Runtime) void {
+        if (comptime !exit_notify_supported) return;
+        if (self.armed_exit_count.load(.acquire) == 0) return;
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            entry.mutex.lockUncancelable(zio);
+            if (entry.exit_notify == .armed) self.setExitNotifyLocked(entry, .suppressed);
+            entry.mutex.unlock(zio);
+        }
+    }
+
+    pub fn hasPendingExitNotify(self: *Runtime) bool {
+        if (comptime !exit_notify_supported) return false;
+        if (self.armed_exit_count.load(.acquire) == 0) return false;
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        return !self.shutting_down and self.armed_exit_count.load(.acquire) > 0;
+    }
+
+    /// Drains settled entries armed for status-only exit notification without
+    /// consuming unread output, reserving delivery, or joining worker threads.
+    /// Entries with an active waiter or delivery reservation are skipped so they
+    /// retry once that caller completes. All frames and the result slice are
+    /// allocated before any entry transitions to `.delivered`.
+    /// Caller owns the returned slice and calls `deinit(alloc)` on each item.
+    pub fn takeReadyExitNotifications(self: *Runtime, alloc: Allocator) Allocator.Error![]ExitNotification {
+        if (comptime !exit_notify_supported) return &.{};
+        if (self.armed_exit_count.load(.acquire) == 0) return &.{};
+        const Ready = struct {
+            entry: *Entry,
+            state: SnapshotState,
+            duration_ms: ?u64,
+            has_unread_output: bool,
+        };
+        const zio = io_mod.getIo();
+        var ready: [max_entries]Ready = undefined;
+        var ready_len: usize = 0;
+        self.mutex.lockUncancelable(zio);
+        if (!self.shutting_down) {
+            for (self.entries) |candidate| {
+                const entry = candidate orelse continue;
+                entry.mutex.lockUncancelable(zio);
+                if (isExitNotifyReadyLocked(entry)) {
+                    entry.active_operations += 1;
+                    const duration_ms: ?u64 = if (entry.result) |res|
+                        if (res.command_result) |meta| meta.duration_ms else null
+                    else
+                        null;
+                    ready[ready_len] = .{
+                        .entry = entry,
+                        .state = entry.statusSnapshot(),
+                        .duration_ms = duration_ms,
+                        .has_unread_output = entry.pendingOutputBytes() > 0,
+                    };
+                    ready_len += 1;
+                }
+                entry.mutex.unlock(zio);
+            }
+        }
+        self.mutex.unlock(zio);
+        if (ready_len == 0) return &.{};
+        defer for (ready[0..ready_len]) |item| self.releaseEntry(item.entry);
+
+        var drafted: [max_entries]ExitNotification = undefined;
+        var drafted_len: usize = 0;
+        errdefer for (drafted[0..drafted_len]) |item| item.deinit(alloc);
+        for (ready[0..ready_len]) |item| {
+            const execution_id = try alloc.dupe(u8, item.entry.execution_id);
+            errdefer alloc.free(execution_id);
+            const frame = try formatExitFrame(
+                alloc,
+                item.entry.execution_id,
+                item.state,
+                item.duration_ms,
+                item.has_unread_output,
+            );
+            drafted[drafted_len] = .{ .execution_id = execution_id, .frame = frame };
+            drafted_len += 1;
+        }
+        const out = try alloc.alloc(ExitNotification, ready_len);
+        // Ownership of every drafted entry transfers into `out` (or is freed) below.
+        drafted_len = 0;
+
+        var claimed_indices: [max_entries]usize = undefined;
+        var out_len: usize = 0;
+        for (ready[0..ready_len], drafted[0..ready_len], 0..) |item, notif, idx| {
+            item.entry.mutex.lockUncancelable(zio);
+            const claim = isExitNotifyReadyLocked(item.entry);
+            if (claim) self.setExitNotifyLocked(item.entry, .delivered);
+            item.entry.mutex.unlock(zio);
+            if (claim) {
+                out[out_len] = notif;
+                claimed_indices[out_len] = idx;
+                out_len += 1;
+            } else {
+                notif.deinit(alloc);
+            }
+        }
+        if (out_len == 0) {
+            alloc.free(out);
+            return &.{};
+        }
+        if (out_len < ready_len) {
+            if (alloc.resize(out, out_len)) return out[0..out_len];
+            if (alloc.alloc(ExitNotification, out_len)) |shrunk| {
+                @memcpy(shrunk, out[0..out_len]);
+                alloc.free(out);
+                return shrunk;
+            } else |err| {
+                self.mutex.lockUncancelable(zio);
+                const restore = !self.shutting_down;
+                for (claimed_indices[0..out_len]) |idx| {
+                    const entry = ready[idx].entry;
+                    entry.mutex.lockUncancelable(zio);
+                    if (entry.exit_notify == .delivered) {
+                        self.setExitNotifyLocked(entry, if (restore) .armed else .suppressed);
+                    }
+                    entry.mutex.unlock(zio);
+                }
+                self.mutex.unlock(zio);
+                for (out[0..out_len]) |item| item.deinit(alloc);
+                alloc.free(out);
+                return err;
+            }
+        }
+        return out;
+    }
+
     fn stopAllAndJoin(self: *Runtime, mode: StopMode) void {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -1977,6 +2249,7 @@ pub const Runtime = struct {
             return;
         }
         self.shutting_down = true;
+        if (comptime exit_notify_supported) self.exit_wake = null;
         // No background task starts after this. A cooperative shutdown, as
         // an agent or instance close does, lets the running tasks finish:
         // the close does not end tty commands, and the app closes terminals
@@ -1990,6 +2263,9 @@ pub const Runtime = struct {
         for (self.entries) |candidate| {
             const entry = candidate orelse continue;
             entry.mutex.lockUncancelable(zio);
+            if (comptime exit_notify_supported) {
+                if (entry.exit_notify != .delivered) self.setExitNotifyLocked(entry, .suppressed);
+            }
             if (!entry.isTerminal()) {
                 if (mode == .force) entry.force_cancel.store(true, .seq_cst);
                 entry.cancel.store(true, .seq_cst);
@@ -2097,7 +2373,11 @@ pub const Runtime = struct {
             reservation_id,
             entry.delivery.committed + entry.pendingOutputBytes(),
         );
-        errdefer entry.delivery = entry.delivery.cancel(reservation_id) catch entry.delivery;
+        if (comptime exit_notify_supported) entry.reserved_terminal = entry.isTerminal();
+        errdefer {
+            if (comptime exit_notify_supported) entry.reserved_terminal = false;
+            entry.delivery = entry.delivery.cancel(reservation_id) catch entry.delivery;
+        }
         const metadata = if (entry.result) |result|
             result.command_result orelse return error.InvalidCommandResult
         else
@@ -2208,7 +2488,7 @@ pub const Runtime = struct {
     }
 
     fn clearActiveWaiter(
-        _: *Runtime,
+        self: *Runtime,
         entry: *Entry,
         waiter_id: u64,
     ) void {
@@ -2216,7 +2496,9 @@ pub const Runtime = struct {
         entry.mutex.lockUncancelable(zio);
         if (entry.active_waiter == waiter_id) entry.active_waiter = null;
         if (entry.preempted_waiter == waiter_id) entry.preempted_waiter = null;
+        const wake_exit = if (comptime exit_notify_supported) isExitNotifyReadyLocked(entry) else false;
         entry.mutex.unlock(zio);
+        if (wake_exit) self.wakeExitWatcher();
     }
 
     fn cancelUnpublished(self: *Runtime, execution_id: []const u8) void {
@@ -2354,6 +2636,13 @@ pub const Runtime = struct {
             if (entry.backend_state != .tombstone) continue;
             tombstone_count += 1;
             if (entry.active_operations != 0) continue;
+            if (comptime exit_notify_supported) {
+                const zio = io_mod.getIo();
+                entry.mutex.lockUncancelable(zio);
+                const armed = entry.exit_notify == .armed;
+                entry.mutex.unlock(zio);
+                if (armed) continue;
+            }
             if (oldest == null or
                 entry.tombstone_sequence.load(.seq_cst) <
                     oldest.?.tombstone_sequence.load(.seq_cst))
@@ -2555,6 +2844,48 @@ fn statusFromResult(
     if (command.exit_code) |code| return .{ .exit_code = code };
     if (command.signal) |signal| return .{ .signal = signal };
     return .finished;
+}
+
+/// Encodes a status-only exit notification as a single untrusted `agent_frame`
+/// mail line, reusing `monitor_header` for session compatibility (R3.5, R4.4).
+/// Never includes stdout, stderr, output handles, or error text so unread output
+/// always flows through `shell(action="interact")` and its `PostToolUse` hooks.
+/// Caller owns the returned slice.
+fn formatExitFrame(
+    alloc: Allocator,
+    execution_id: []const u8,
+    state: SnapshotState,
+    duration_ms: ?u64,
+    has_unread_output: bool,
+) Allocator.Error![]u8 {
+    const status: ?command_contract.CommandStatus = switch (state) {
+        .completed => |value| value,
+        .stopped => |value| value,
+        .lost => .indeterminate,
+        .running => null,
+    };
+    const projection: command_contract.StatusProjection = if (status) |value|
+        command_contract.projectStatus(value)
+    else
+        .{ .exit_code = null, .signal = null, .termination_indeterminate = false };
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    out.writer.writeAll(agent_frame.monitor_header) catch return error.OutOfMemory;
+    std.json.Stringify.value(.{
+        .agent = "shell",
+        .child_id = execution_id,
+        .source = "shell",
+        .session_id = execution_id,
+        .state = @tagName(state),
+        .exit_code = projection.exit_code,
+        .signal = projection.signal,
+        .duration_ms = duration_ms,
+        .has_unread_output = has_unread_output,
+        .message = if (has_unread_output) exit_message_unread else exit_message_empty,
+    }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeByte('\n') catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 /// The state a worker error ends the entry in, from the state it was in.
@@ -4730,4 +5061,311 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
         _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(second.id.?, entry.activity_tracker.?.root.?.pid);
     }
+}
+
+test "exit notify arm after exit wakes once, instant and stop suppress" {
+    if (comptime !Runtime.exit_notify_supported or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const wait_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake } };
+    const FifoC = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const Wake = struct {
+        event: std.Io.Event = .unset,
+        count: std.atomic.Value(u32) = .init(0),
+
+        fn notify(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.count.fetchAdd(1, .acq_rel);
+            self.event.set(io_mod.getIo());
+        }
+    };
+    const Helpers = struct {
+        fn makeFifo(a: Allocator, dir: []const u8, name: []const u8) ![:0]u8 {
+            const path = try a.printSentinel("{s}/{s}", .{ dir, name }, 0);
+            errdefer a.free(path);
+            try std.testing.expectEqual(@as(c_int, 0), FifoC.mkfifo(path.ptr, 0o600));
+            return path;
+        }
+
+        fn releaseFifo(zio: std.Io, path: []const u8) !void {
+            const file = try std.Io.Dir.openFileAbsolute(zio, path, .{ .mode = .write_only });
+            file.close(zio);
+        }
+
+        fn start(rt: *Runtime, a: Allocator, id: []const u8, cwd: []const u8, cmd: []const u8, yield_ms: u32, end: ?EndNotice) !PreparedSnapshot {
+            var input = StartCapturedInput{
+                .execution_id = id,
+                .command = cmd,
+                .cwd = cwd,
+                .environment = .legacy,
+                .authority = undefined,
+                .max_output_bytes = 16 * 1024,
+                .timeout_ms = state_wait_ms,
+                .command_artifact_dir = null,
+                .yield_time_ms = yield_ms,
+                .end_notice = end,
+            };
+            input.authority = testAuthority(input);
+            return rt.startCaptured(a, input);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    var wake = Wake{};
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    try std.testing.expect(!runtime.hasExitWake());
+    runtime.setExitWake(.{ .ctx = &wake, .wake = Wake.notify });
+    try std.testing.expect(runtime.hasExitWake());
+
+    // 1. Arm before exit wakes once and delivers framed untrusted payload.
+    const fifo1 = try Helpers.makeFifo(alloc, dir, "gate1");
+    defer alloc.free(fifo1);
+    const cmd1 = try alloc.print("read _ < '{s}'; printf 'EXIT_OK\\n'", .{fifo1});
+    defer alloc.free(cmd1);
+    var p1 = try Helpers.start(&runtime, alloc, "notify-1", dir, cmd1, 0, null);
+    defer p1.deinit(alloc);
+    try runtime.commitDelivery("notify-1", p1.reservation_id);
+    try std.testing.expect(runtime.armExitNotify("notify-1"));
+    try std.testing.expect(runtime.hasPendingExitNotify());
+    try Helpers.releaseFifo(io, fifo1);
+    try wake.event.waitTimeout(io, wait_timeout);
+    const items1 = try runtime.takeReadyExitNotifications(alloc);
+    defer {
+        for (items1) |item| item.deinit(alloc);
+        alloc.free(items1);
+    }
+    try std.testing.expectEqual(@as(usize, 1), items1.len);
+    try std.testing.expect(std.mem.startsWith(u8, items1[0].frame, agent_frame.monitor_header));
+    try std.testing.expect(std.mem.find(u8, items1[0].frame, "\"source\":\"shell\"") != null);
+    try std.testing.expect(std.mem.find(u8, items1[0].frame, "\"session_id\":\"notify-1\"") != null);
+    try std.testing.expect(std.mem.find(u8, items1[0].frame, "\"exit_code\":0") != null);
+    try std.testing.expect(std.mem.find(u8, items1[0].frame, "\"has_unread_output\":true") != null);
+    try std.testing.expect(std.mem.find(u8, items1[0].frame, exit_message_unread) != null);
+    try std.testing.expect(std.mem.find(u8, items1[0].frame, "EXIT_OK") == null);
+    try std.testing.expect(std.mem.find(u8, items1[0].frame, "output_file") == null);
+    try std.testing.expectEqual(@as(usize, 0), runtime.armed_exit_count.load(.acquire));
+    try std.testing.expect(!runtime.hasPendingExitNotify());
+    const dup1 = try runtime.takeReadyExitNotifications(alloc);
+    defer alloc.free(dup1);
+    try std.testing.expectEqual(@as(usize, 0), dup1.len);
+    // Unread output remains intact for a normal follow-up waitOrYield/interact.
+    var read1 = try runtime.waitOrYield(alloc, "notify-1", 0, null, null);
+    defer read1.deinit(alloc);
+    try std.testing.expectEqualStrings("EXIT_OK\n", read1.snapshot.output_delta);
+    try runtime.commitDelivery("notify-1", read1.reservation_id);
+
+    // 2. Arm after exit race still wakes and delivers once (status-only).
+    const Done = struct {
+        var event: std.Io.Event = .unset;
+        fn send(_: u64) void {
+            event.set(io_mod.getIo());
+        }
+    };
+    Done.event = .unset;
+    wake.event = .unset;
+    var p2 = try Helpers.start(&runtime, alloc, "notify-2", dir, "printf 'RACE_SECRET\\n'; exit 7", 0, .{ .id = 1, .notify = Done.send });
+    defer p2.deinit(alloc);
+    try runtime.commitDelivery("notify-2", p2.reservation_id);
+    try Done.event.waitTimeout(io, wait_timeout);
+    try std.testing.expect(runtime.armExitNotify("notify-2"));
+    try wake.event.waitTimeout(io, wait_timeout);
+    const items2 = try runtime.takeReadyExitNotifications(alloc);
+    defer {
+        for (items2) |item| item.deinit(alloc);
+        alloc.free(items2);
+    }
+    try std.testing.expectEqual(@as(usize, 1), items2.len);
+    try std.testing.expect(std.mem.find(u8, items2[0].frame, "\"exit_code\":7") != null);
+    try std.testing.expect(std.mem.find(u8, items2[0].frame, "\"has_unread_output\":true") != null);
+    try std.testing.expect(std.mem.find(u8, items2[0].frame, "RACE_SECRET") == null);
+
+    // 3. Instant completion does not emit a duplicate notification.
+    var p3 = try Helpers.start(&runtime, alloc, "notify-3", dir, "printf 'FAST\\n'", contract.max_yield_time_ms, null);
+    defer p3.deinit(alloc);
+    try std.testing.expect(p3.snapshot.state == .completed);
+    try runtime.commitDelivery("notify-3", p3.reservation_id);
+    try std.testing.expect(!runtime.armExitNotify("notify-3"));
+    try std.testing.expect(!runtime.hasPendingExitNotify());
+
+    // 4. Explicit stop suppresses notification and returns armed_exit_count to 0.
+    const fifo4 = try Helpers.makeFifo(alloc, dir, "gate4");
+    defer alloc.free(fifo4);
+    const cmd4 = try alloc.print("read _ < '{s}'; printf 'NEVER\\n'", .{fifo4});
+    defer alloc.free(cmd4);
+    var p4 = try Helpers.start(&runtime, alloc, "notify-4", dir, cmd4, 0, null);
+    defer p4.deinit(alloc);
+    try runtime.commitDelivery("notify-4", p4.reservation_id);
+    try std.testing.expect(runtime.armExitNotify("notify-4"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.armed_exit_count.load(.acquire));
+    var stopped = try runtime.stop(alloc, "notify-4", true);
+    defer stopped.deinit(alloc);
+    try runtime.commitDelivery("notify-4", stopped.reservation_id);
+    try std.testing.expectEqual(@as(usize, 0), runtime.armed_exit_count.load(.acquire));
+    try std.testing.expect(!runtime.hasPendingExitNotify());
+    const items4 = try runtime.takeReadyExitNotifications(alloc);
+    defer alloc.free(items4);
+    try std.testing.expectEqual(@as(usize, 0), items4.len);
+
+    // 5. Committing an earlier running reservation after exit wakes without suppressing,
+    //    and retained unread output remains readable from the resulting tombstone.
+    Done.event = .unset;
+    wake.event = .unset;
+    const fifo5 = try Helpers.makeFifo(alloc, dir, "gate5");
+    defer alloc.free(fifo5);
+    const cmd5 = try alloc.print("read _ < '{s}'; printf 'DEFERRED_SECRET\\n'", .{fifo5});
+    defer alloc.free(cmd5);
+    var p5 = try Helpers.start(&runtime, alloc, "notify-5", dir, cmd5, 0, .{ .id = 2, .notify = Done.send });
+    defer p5.deinit(alloc);
+    try std.testing.expect(runtime.armExitNotify("notify-5"));
+    try Helpers.releaseFifo(io, fifo5);
+    try Done.event.waitTimeout(io, wait_timeout);
+    const busy = try runtime.takeReadyExitNotifications(alloc);
+    defer alloc.free(busy);
+    try std.testing.expectEqual(@as(usize, 0), busy.len);
+    try std.testing.expect(runtime.hasPendingExitNotify());
+    wake.event = .unset;
+    try runtime.commitDelivery("notify-5", p5.reservation_id);
+    try wake.event.waitTimeout(io, wait_timeout);
+    const items5 = try runtime.takeReadyExitNotifications(alloc);
+    defer {
+        for (items5) |item| item.deinit(alloc);
+        alloc.free(items5);
+    }
+    try std.testing.expectEqual(@as(usize, 1), items5.len);
+    try std.testing.expect(std.mem.find(u8, items5[0].frame, "\"has_unread_output\":true") != null);
+    try std.testing.expect(std.mem.find(u8, items5[0].frame, "DEFERRED_SECRET") == null);
+    var read5 = (try runtime.retainedTerminalSnapshot(alloc, "notify-5")).?;
+    defer read5.deinit(alloc);
+    try std.testing.expectEqualStrings("DEFERRED_SECRET\n", read5.snapshot.output_delta);
+    try runtime.commitDelivery("notify-5", read5.reservation_id);
+
+    // 6. Status-only frame omits raw ESC/BEL/secret and sets has_unread_output=false when silent.
+    Done.event = .unset;
+    wake.event = .unset;
+    var p6 = try Helpers.start(&runtime, alloc, "notify-6", dir, "printf '\\033[2J\\007CANARY_ESC\\n'", 0, .{ .id = 3, .notify = Done.send });
+    defer p6.deinit(alloc);
+    try runtime.commitDelivery("notify-6", p6.reservation_id);
+    try Done.event.waitTimeout(io, wait_timeout);
+    try std.testing.expect(runtime.armExitNotify("notify-6"));
+    const items6 = try runtime.takeReadyExitNotifications(alloc);
+    defer {
+        for (items6) |item| item.deinit(alloc);
+        alloc.free(items6);
+    }
+    try std.testing.expectEqual(@as(usize, 1), items6.len);
+    try std.testing.expect(std.mem.find(u8, items6[0].frame, "CANARY_ESC") == null);
+    try std.testing.expect(std.mem.findScalar(u8, items6[0].frame, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, items6[0].frame, 0x07) == null);
+
+    Done.event = .unset;
+    var p7 = try Helpers.start(&runtime, alloc, "notify-7", dir, "true", 0, .{ .id = 4, .notify = Done.send });
+    defer p7.deinit(alloc);
+    try runtime.commitDelivery("notify-7", p7.reservation_id);
+    try Done.event.waitTimeout(io, wait_timeout);
+    try std.testing.expect(runtime.armExitNotify("notify-7"));
+    const items7 = try runtime.takeReadyExitNotifications(alloc);
+    defer {
+        for (items7) |item| item.deinit(alloc);
+        alloc.free(items7);
+    }
+    try std.testing.expectEqual(@as(usize, 1), items7.len);
+    try std.testing.expect(std.mem.find(u8, items7[0].frame, "\"has_unread_output\":false") != null);
+    try std.testing.expect(std.mem.find(u8, items7[0].frame, exit_message_empty) != null);
+
+    // 7. active_waiter != null skips drain while an active interact owns the exit.
+    Done.event = .unset;
+    var p8 = try Helpers.start(&runtime, alloc, "notify-8", dir, "true", 0, .{ .id = 5, .notify = Done.send });
+    defer p8.deinit(alloc);
+    try runtime.commitDelivery("notify-8", p8.reservation_id);
+    try Done.event.waitTimeout(io, wait_timeout);
+    const entry8 = runtime.acquireEntry("notify-8").?;
+    defer runtime.releaseEntry(entry8);
+    {
+        entry8.mutex.lockUncancelable(io);
+        entry8.active_waiter = 999;
+        entry8.mutex.unlock(io);
+    }
+    try std.testing.expect(runtime.armExitNotify("notify-8"));
+    const skipped8 = try runtime.takeReadyExitNotifications(alloc);
+    defer alloc.free(skipped8);
+    try std.testing.expectEqual(@as(usize, 0), skipped8.len);
+    wake.event = .unset;
+    runtime.clearActiveWaiter(entry8, 999);
+    try wake.event.waitTimeout(io, wait_timeout);
+    const items8 = try runtime.takeReadyExitNotifications(alloc);
+    defer {
+        for (items8) |item| item.deinit(alloc);
+        alloc.free(items8);
+    }
+    try std.testing.expectEqual(@as(usize, 1), items8.len);
+
+    // 8. suppressAllExitNotifications drops armed notifications and resets armed_exit_count.
+    const fifo9 = try Helpers.makeFifo(alloc, dir, "gate9");
+    defer alloc.free(fifo9);
+    const cmd9 = try alloc.print("read _ < '{s}'", .{fifo9});
+    defer alloc.free(cmd9);
+    var p9 = try Helpers.start(&runtime, alloc, "notify-9", dir, cmd9, 0, null);
+    defer p9.deinit(alloc);
+    try runtime.commitDelivery("notify-9", p9.reservation_id);
+    try std.testing.expect(runtime.armExitNotify("notify-9"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.armed_exit_count.load(.acquire));
+    runtime.suppressAllExitNotifications();
+    try std.testing.expectEqual(@as(usize, 0), runtime.armed_exit_count.load(.acquire));
+    try std.testing.expect(!runtime.hasPendingExitNotify());
+
+    // 9. OOM while drafting the 2nd notification leaves the 1st notification armed.
+    Done.event = .unset;
+    var pa = try Helpers.start(&runtime, alloc, "notify-a", dir, "true", 0, .{ .id = 6, .notify = Done.send });
+    defer pa.deinit(alloc);
+    try runtime.commitDelivery("notify-a", pa.reservation_id);
+    try Done.event.waitTimeout(io, wait_timeout);
+    Done.event = .unset;
+    var pb = try Helpers.start(&runtime, alloc, "notify-b", dir, "true", 0, .{ .id = 7, .notify = Done.send });
+    defer pb.deinit(alloc);
+    try runtime.commitDelivery("notify-b", pb.reservation_id);
+    try Done.event.waitTimeout(io, wait_timeout);
+    try std.testing.expect(runtime.armExitNotify("notify-a"));
+    try std.testing.expect(runtime.armExitNotify("notify-b"));
+    try std.testing.expectEqual(@as(usize, 2), runtime.armed_exit_count.load(.acquire));
+
+    var fail_index: usize = 0;
+    var saw_oom = false;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        const drained = runtime.takeReadyExitNotifications(failing.allocator()) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+            try std.testing.expectEqual(@as(usize, 2), runtime.armed_exit_count.load(.acquire));
+            continue;
+        };
+        defer {
+            for (drained) |item| item.deinit(failing.allocator());
+            failing.allocator().free(drained);
+        }
+        try std.testing.expectEqual(@as(usize, 2), drained.len);
+        break;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expectEqual(@as(usize, 0), runtime.armed_exit_count.load(.acquire));
+
+    // 10. stopAllAndJoin resets armed_exit_count to 0 for live armed entries.
+    const fifo10 = try Helpers.makeFifo(alloc, dir, "gate10");
+    defer alloc.free(fifo10);
+    const cmd10 = try alloc.print("read _ < '{s}'", .{fifo10});
+    defer alloc.free(cmd10);
+    var p10 = try Helpers.start(&runtime, alloc, "notify-10", dir, cmd10, 0, null);
+    defer p10.deinit(alloc);
+    try runtime.commitDelivery("notify-10", p10.reservation_id);
+    try std.testing.expect(runtime.armExitNotify("notify-10"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.armed_exit_count.load(.acquire));
+    runtime.shutdown();
+    try std.testing.expectEqual(@as(usize, 0), runtime.armed_exit_count.load(.acquire));
+    try std.testing.expect(!runtime.hasPendingExitNotify());
 }

@@ -1359,9 +1359,16 @@ pub fn Runtime(comptime App: type) type {
 
         const FreshStart = enum { instance_start, later };
 
+        fn suppressShellExitNotifications(agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "managed_executions")) return;
+            if (comptime !@TypeOf(agent.managed_executions).exit_notify_supported) return;
+            agent.managed_executions.suppressAllExitNotifications();
+        }
+
         /// `carried`, when given, is what the new session starts with in
         /// place of the workspace's preferences. The caller keeps it.
         fn beginFresh(app: *App, agent: *AppAgent, start: FreshStart, carried: ?session_codec.DurableSessionPreferences) !void {
+            suppressShellExitNotifications(agent);
             closeWritableSession(app, agent);
             agent.session_persistence.conversation +%= 1;
             // A fresh session starts with no usage, whether or not it persists.
@@ -1821,6 +1828,7 @@ pub fn Runtime(comptime App: type) type {
             keepSwitchStrandedSteering(agent);
             // Every app's `Persistence` has a writable session; only a test app's notice state has none to close.
             if (comptime !@hasField(@TypeOf(agent.session_persistence), "v2")) return;
+            suppressShellExitNotifications(agent);
             closeWritableSession(app, agent);
         }
 
@@ -3132,6 +3140,7 @@ pub fn Runtime(comptime App: type) type {
             task.resumed = null;
             defer resumed.deinit(std.heap.c_allocator);
             const v2 = task.takeSession();
+            suppressShellExitNotifications(agent);
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
             agent.session_persistence.history_ran_here = task.ran_only_here and !task.request.fork;
@@ -3421,6 +3430,7 @@ pub fn Runtime(comptime App: type) type {
             const resume_model = try resumeModel(app, agent, resumed.state.preferences);
             defer if (resume_model) |model| app.alloc.free(model);
 
+            suppressShellExitNotifications(agent);
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
             v2_owned = false;
@@ -21724,4 +21734,52 @@ test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy 
     no_handle.output_handle = null;
     const fallback = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, no_handle)).?;
     try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
+}
+
+test "persistence teardown after managed_executions deinit skips exit notify suppression" {
+    const TeardownAgent = struct {
+        session: struct {} = .{},
+        session_persistence: session_persistence.Persistence = .{},
+        worker: worker_runtime.WorkerRuntime = .{},
+        managed_executions: struct {
+            pub const exit_notify_supported = true;
+            poisoned: bool = false,
+            suppress_calls: usize = 0,
+
+            pub fn suppressAllExitNotifications(self: *@This()) void {
+                std.debug.assert(!self.poisoned);
+                self.suppress_calls += 1;
+            }
+        } = .{},
+    };
+    const TeardownApp = struct {
+        alloc: Allocator,
+        main_agent: TeardownAgent = .{},
+
+        pub fn agent(self: *@This()) *TeardownAgent {
+            return &self.main_agent;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var app: TeardownApp = .{ .alloc = alloc };
+    defer app.main_agent.worker.deinit(alloc);
+
+    // Live session switch suppresses armed exit notifications.
+    Runtime(TeardownApp).closeSessionForSwitch(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), app.main_agent.managed_executions.suppress_calls);
+
+    // After managed_executions.deinit (as in App.deinit), teardown must not touch it.
+    for ([_]enum { normal, process_exit }{ .normal, .process_exit }) |mode| {
+        var closing: TeardownApp = .{ .alloc = alloc };
+        defer closing.main_agent.worker.deinit(alloc);
+        initPersistence(&closing.main_agent.session_persistence);
+        closing.main_agent.managed_executions.poisoned = true;
+        Runtime(TeardownApp).finalizePersistence(&closing, closing.agent());
+        _ = Runtime(TeardownApp).finalizePersistenceWithResumeHandoff(&closing, closing.agent());
+        switch (mode) {
+            .normal => Runtime(TeardownApp).deinitPersistence(&closing, closing.agent()),
+            .process_exit => Runtime(TeardownApp).deinitPersistenceForProcessExit(&closing, closing.agent()),
+        }
+        try std.testing.expectEqual(@as(usize, 0), closing.main_agent.managed_executions.suppress_calls);
+    }
 }
