@@ -228,10 +228,6 @@ fn initFailure(deps: RunDeps, launch: *cli_surface.InteractiveLaunch, alloc: All
             writeStderr(deps, "fx: TERM=dumb can't show the interactive session; use fx ask, or run fx in a terminal that supports cursor movement\n");
             return .{ .exit = 1 };
         },
-        error.TerminalTooSmall => {
-            writeStderr(deps, "fx needs at least 5 terminal rows.\n");
-            return .returned;
-        },
         error.TerminalTooLarge => {
             writeStderr(deps, ui_terminal.too_large_message);
             return .returned;
@@ -2333,10 +2329,9 @@ test "app entry reports an error that ends startup in plain words, not its name"
     try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
 }
 
-test "a launch in a terminal fx cannot draw says what fits and ends as the too-short one does, with no crash report" {
+test "a launch in a terminal fx cannot draw says what fits and ends cleanly, with no crash report" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { err: anyerror, stderr: []const u8 }{
-        .{ .err = error.TerminalTooSmall, .stderr = "fx needs at least 5 terminal rows.\n" },
         .{
             .err = error.TerminalTooLarge,
             .stderr = "fx needs a smaller terminal: at most 262144 cells, rows times columns, and at most 65534 rows or columns.\n",

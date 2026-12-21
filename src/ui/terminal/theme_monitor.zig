@@ -70,6 +70,7 @@ const BackgroundQuery = struct {
     deadline_ms: i64,
     background: ?ThemeUpdate = null,
     from_launch_probe: bool = false,
+    background_answered: bool = false,
 };
 
 const QueryState = union(enum) {
@@ -342,6 +343,18 @@ pub const Monitor = struct {
         };
     }
 
+    /// Whether an OSC 11 background query is currently in flight whose reply
+    /// arrives as a control string (`ESC ] 11 ; ...`). Stays true for a
+    /// non-blocking launch OSC 11 query until its reply, DA1 fence, or deadline
+    /// arrives, and false once OSC 11 has already been answered.
+    pub fn expectsControlStringReply(self: *const Monitor) bool {
+        if (!self.enabled) return false;
+        return switch (self.query_state) {
+            .awaiting_background => |query| !query.background_answered,
+            else => false,
+        };
+    }
+
     /// The image query went out (`image_protocol.query`): its answer is
     /// taken until it comes.
     pub fn expectImageReply(self: *Monitor) void {
@@ -443,6 +456,20 @@ pub const Monitor = struct {
         // samples bracketed by response fences; discard every other reply.
         if (std.mem.startsWith(u8, osc11_prefix, candidate)) return .pending;
         if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
+            if (candidate.len >= osc11_prefix.len + 2 and
+                candidate[candidate.len - 2] == 0x1b and
+                byte != '\\')
+            {
+                debug_trace.logf(
+                    "theme",
+                    "theme osc11 candidate dropped bytes={d} reason=escape_inside_reply",
+                    .{candidate.len - 2},
+                );
+                self.candidate[0] = 0x1b;
+                self.candidate_len = 1;
+                self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+                return self.feed(byte, now_ms);
+            }
             if (!std.mem.endsWith(u8, candidate, "\x07") and
                 !std.mem.endsWith(u8, candidate, "\x1b\\"))
             {
@@ -453,6 +480,7 @@ pub const Monitor = struct {
                 self.candidate_deadline_ms = 0;
                 switch (self.query_state) {
                     .awaiting_background => |*query| {
+                        query.background_answered = true;
                         if (query.from_launch_probe) {
                             // Startup sent one OSC 11 query: apply a real
                             // answer at once without waiting for DA1, so
@@ -2035,14 +2063,21 @@ test "theme monitor settles launch background probe asynchronously and releases 
     // Terminal answers OSC 11 + DA1.
     var answered = Monitor{};
     answered.start();
+    try std.testing.expect(!answered.expectsControlStringReply());
     answered.noteLaunchBackgroundQuerySent(null, 1_000);
+    try std.testing.expect(answered.expectsControlStringReply());
     answered.holdSchemeRequest();
     try std.testing.expect(!answered.takeHeldSchemeRequest());
-    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c") |byte| {
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| {
+        _ = answered.feed(byte, 1_010);
+    }
+    try std.testing.expect(!answered.expectsControlStringReply());
+    for ("\x1b[?62;22c") |byte| {
         _ = answered.feed(byte, 1_010);
     }
     try std.testing.expect(answered.takeResponseFence());
     try std.testing.expect(!answered.takeResponseFence());
+    try std.testing.expect(!answered.expectsControlStringReply());
     const update = answered.takeSettledUpdate().?;
     try std.testing.expect(update.light);
     try std.testing.expect(update.from_launch_probe);
@@ -2052,12 +2087,14 @@ test "theme monitor settles launch background probe asynchronously and releases 
     var fence_only = Monitor{};
     fence_only.start();
     fence_only.noteLaunchBackgroundQuerySent(null, 2_000);
+    try std.testing.expect(fence_only.expectsControlStringReply());
     fence_only.holdSchemeRequest();
     for ("\x1b[?62;22c") |byte| {
         _ = fence_only.feed(byte, 2_010);
     }
     try std.testing.expect(fence_only.takeResponseFence());
     try std.testing.expect(!fence_only.ownsInput());
+    try std.testing.expect(!fence_only.expectsControlStringReply());
     try std.testing.expect(fence_only.takeSettledUpdate() == null);
     try std.testing.expect(fence_only.takeHeldSchemeRequest());
 }
@@ -2066,12 +2103,14 @@ test "theme monitor settles a launch OSC 11 reply even when the terminal never a
     var monitor = Monitor{};
     monitor.start();
     monitor.noteLaunchBackgroundQuerySent(null, 1_000);
+    try std.testing.expect(monitor.expectsControlStringReply());
     monitor.holdSchemeRequest();
 
     // Terminal replies with light OSC 11 at 50 ms and never sends DA1.
     for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| {
         try std.testing.expect(monitor.feed(byte, 1_050) != .forward);
     }
+    try std.testing.expect(!monitor.expectsControlStringReply());
     const update = monitor.takeSettledUpdate() orelse return error.TestExpectedLightUpdate;
     try std.testing.expect(update.light);
     try std.testing.expect(update.from_launch_probe);
@@ -2080,6 +2119,46 @@ test "theme monitor settles a launch OSC 11 reply even when the terminal never a
     // Timeout releases the held scheme request without clobbering the settled theme.
     monitor.poll(1_000 + background_response_timeout_ms);
     try std.testing.expect(!monitor.ownsInput());
+    try std.testing.expect(!monitor.expectsControlStringReply());
     try std.testing.expect(monitor.takeHeldSchemeRequest());
     try std.testing.expect(monitor.takeSettledUpdate() == null);
+}
+
+test "theme monitor recovers an arrow key immediately after a cut OSC 11 reply" {
+    var monitor = Monitor{};
+    monitor.start();
+    for ("\x1b]11;rgb:1234\x1b") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    try std.testing.expect(monitor.feed('[', 1) == .pending);
+    const forwarded = switch (monitor.feed('A', 1)) {
+        .forward => |bytes| bytes,
+        else => return error.TestExpectedForward,
+    };
+    try std.testing.expectEqualStrings("\x1b[A", forwarded.slice());
+}
+
+test "theme monitor never eats user typing at 100ms or later after an unterminated OSC 11" {
+    for ([_]i64{ 100, 200, 600 }) |wait_ms| {
+        for ([_][]const u8{ "hello", "abc", "/exit", "deadline 123: ok", "Z" }) |typed| {
+            errdefer std.log.err("wait_ms={d} typed={s}", .{ wait_ms, typed });
+            var monitor = Monitor{};
+            monitor.start();
+            for ("\x1b]11;rgb:1234") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+            monitor.poll(wait_ms);
+            try std.testing.expect(monitor.takeDeferredByte() == null);
+            try std.testing.expect(!monitor.hasPendingInput());
+
+            var out: [32]u8 = undefined;
+            var out_len: usize = 0;
+            for (typed) |byte| {
+                switch (monitor.feed(byte, wait_ms + 10)) {
+                    .forward => |forwarded| {
+                        @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                        out_len += forwarded.len;
+                    },
+                    else => return error.TestExpectedForward,
+                }
+            }
+            try std.testing.expectEqualStrings(typed, out[0..out_len]);
+        }
+    }
 }

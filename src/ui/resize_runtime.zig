@@ -2027,7 +2027,7 @@ test "invalid resize query after committed frame records state without painting"
     try std.testing.expect(shell.render_requests.hasReason(.resize));
 }
 
-test "TerminalTooSmall after committed frame records resize invalidation and recovers same layout" {
+test "TerminalTooLarge after committed frame records resize invalidation and recovers same layout" {
     var shell = TranscriptRuntime{
         .layout = launchTestLayout(),
         .owned_top_row = 5,
@@ -2036,7 +2036,7 @@ test "TerminalTooSmall after committed frame records resize invalidation and rec
     defer shell.deinit(std.testing.allocator);
     shell.footer_viewport.has_frame = true;
 
-    try handleInvalidResize(&shell, error.TerminalTooSmall);
+    try handleInvalidResize(&shell, error.TerminalTooLarge);
 
     try std.testing.expect(shell.terminal_dimensions_invalid);
     try std.testing.expect(shell.has_committed_frame);
