@@ -1598,10 +1598,10 @@ jobs:
           workers="$(nproc)"
           case "$PART" in
             u12)
-              python3 tests/tla/mcp/run.py check --workers "$workers" --unit U12
+              python3 tests/tla/mcp/run.py check --workers "$workers" --heap 4g --unit U12
               ;;
             u02)
-              python3 tests/tla/mcp/run.py check --workers "$workers" --unit U02
+              python3 tests/tla/mcp/run.py check --workers "$workers" --heap 4g --unit U02
               ;;
             rest)
               mapfile -t units < <(python3 - <<'EOF'
@@ -1612,7 +1612,7 @@ jobs:
           EOF
               )
               test "${#units[@]}" -gt 0
-              python3 tests/tla/mcp/run.py check --workers "$workers" --unit "${units[@]}"
+              python3 tests/tla/mcp/run.py check --workers "$workers" --heap 4g --unit "${units[@]}"
               ;;
             *)
               echo "unknown part: $PART" >&2
@@ -1681,8 +1681,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - part: signin
-            label: SignIn model
+          - part: signin-accept
+            label: SignIn model (accept)
+          - part: signin-refuse
+            label: SignIn model (refuse)
+          - part: signin-fail
+            label: SignIn model (fail)
+          - part: signin-refuse-unrenewed
+            label: SignIn model (refuse_unrenewed)
           - part: models
             label: other models
     env:
@@ -1707,8 +1713,20 @@ jobs:
           file=./tests/tla/drivers/mcp_host/models.test.ts
           args=()
           case "$PART" in
-            signin)
-              export FX_MCP_HOST_MODELS=SignIn
+            signin-accept)
+              export FX_MCP_HOST_MODELS=SignIn:accept
+              args=(-t 'TLC: ')
+              ;;
+            signin-refuse)
+              export FX_MCP_HOST_MODELS=SignIn:refuse
+              args=(-t 'TLC: ')
+              ;;
+            signin-fail)
+              export FX_MCP_HOST_MODELS=SignIn:fail
+              args=(-t 'TLC: ')
+              ;;
+            signin-refuse-unrenewed)
+              export FX_MCP_HOST_MODELS=SignIn:refuse-unrenewed
               args=(-t 'TLC: ')
               ;;
             models)
