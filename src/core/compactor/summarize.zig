@@ -1375,8 +1375,8 @@ const min_clip_bytes = 256;
 
 /// What a written-out request shows of a plan, and the request it ends with.
 const View = struct {
-    /// The turns it shows, by index; null shows every one.
-    shown: ?[]const bool = null,
+    /// How it shows each turn, by index; null shows every one whole.
+    shown: ?[]const Shown = null,
     /// Entries a first reply added, shown after those so far.
     added: []const checkpoint.Entry = &.{},
     /// The follow-up it asks, in place of the first request.
@@ -1391,10 +1391,21 @@ const View = struct {
         return if (asked.fold > 0) folded else null;
     }
 
-    fn showsTurn(view: View, index: usize) bool {
-        const shown = view.shown orelse return true;
+    fn turnShown(view: View, index: usize) Shown {
+        const shown = view.shown orelse return .whole;
         return shown[index];
     }
+};
+
+/// How a written-out request shows one turn.
+const Shown = enum {
+    /// Left out: a line counts the turns left out in a row.
+    hidden,
+    /// Only how it began: its first user message, cut to
+    /// `follow_up_context_bytes`, so the model sees where the turns around
+    /// it fall.
+    context,
+    whole,
 };
 
 /// What a follow-up asks for: the complete turns `missing`, and with a
@@ -1406,20 +1417,30 @@ const FollowUp = struct {
     fold: usize,
 };
 
-/// The turns on each side of a skipped turn that its follow-up shows too, so
-/// the model sees where the skipped turn falls.
-const follow_up_context_turns = 2;
+/// The turns on each side of a skipped turn that its follow-up shows by how
+/// they began, so the model sees where the skipped turn falls. Their work is
+/// not sent again: the first reply already wrote their notes.
+const follow_up_context_turns = 1;
+/// How much of a context turn's first user message a follow-up shows. The
+/// saved turn keeps it whole.
+const follow_up_context_bytes: usize = 300;
 
-/// The turns a follow-up shows: each turn `missing` names, and those within
-/// `follow_up_context_turns` of it. Allocated with `alloc`.
-fn followUpTurns(alloc: Allocator, plan: Plan, missing: []const ledger.Heading) Allocator.Error![]const bool {
-    const shown = try alloc.alloc(bool, plan.turns.len);
-    @memset(shown, false);
+/// How a follow-up shows each turn: each turn `missing` names whole, those
+/// within `follow_up_context_turns` of one by how they began, and the rest
+/// not at all. Allocated with `alloc`.
+fn followUpTurns(alloc: Allocator, plan: Plan, missing: []const ledger.Heading) Allocator.Error![]const Shown {
+    const shown = try alloc.alloc(Shown, plan.turns.len);
+    @memset(shown, .hidden);
     for (plan.turns, 0..) |turn, index| {
         for (missing) |skipped| {
-            if (skipped.number != turn.number) continue;
-            const end = @min(plan.turns.len, index + follow_up_context_turns + 1);
-            @memset(shown[index -| follow_up_context_turns..end], true);
+            if (skipped.number == turn.number) shown[index] = .whole;
+        }
+    }
+    for (plan.turns, 0..) |_, index| {
+        if (shown[index] != .whole) continue;
+        const end = @min(plan.turns.len, index + follow_up_context_turns + 1);
+        for (shown[index -| follow_up_context_turns..end]) |*near| {
+            if (near.* == .hidden) near.* = .context;
         }
     }
     return shown;
@@ -1468,7 +1489,7 @@ fn longestEarlierText(plan: Plan, view: View) usize {
         for (plan.earlier.entries) |entry| longest = @max(longest, entry.text.len);
     }
     for (view.added) |entry| longest = @max(longest, entry.text.len);
-    if (plan.turns.len > 0 and view.showsTurn(0)) if (plan.turns[0].continued) |part| {
+    if (plan.turns.len > 0 and view.turnShown(0) == .whole) if (plan.turns[0].continued) |part| {
         for (part.users) |user| longest = @max(longest, user.len);
         longest = @max(longest, part.work.len);
     };
@@ -1480,7 +1501,14 @@ fn longestEarlierText(plan: Plan, view: View) usize {
 fn longestText(plan: Plan, view: View) usize {
     var longest: usize = 0;
     for (plan.turns, 0..) |turn, index| {
-        if (!view.showsTurn(index)) continue;
+        switch (view.turnShown(index)) {
+            .hidden => continue,
+            .context => {
+                longest = @max(longest, @min(turn.source.user.len, follow_up_context_bytes));
+                continue;
+            },
+            .whole => {},
+        }
         longest = @max(longest, turn.source.user.len);
         for (turn.source.items) |item| longest = @max(longest, switch (item) {
             .user, .assistant, .note => |text| text.len,
@@ -1606,13 +1634,23 @@ fn renderTranscript(alloc: Allocator, plan: Plan, view: View, clip: usize, earli
     }
     var left_out: usize = 0;
     for (plan.turns, 0..) |turn, index| {
-        if (!view.showsTurn(index)) {
+        const shown = view.turnShown(index);
+        if (shown == .hidden) {
             left_out += 1;
             continue;
         }
         try writeLeftOut(alloc, &text, left_out);
         left_out = 0;
         const turn_id = if (plan.saved and turn.number > 0) try alloc.print("M{d}", .{turn.number}) else "";
+        if (shown == .context) {
+            const began = try clipped(alloc, turn.source.user, @min(clip, follow_up_context_bytes), turn_id);
+            if (turn.number > 0) {
+                try text.print(alloc, "[Turn {d}, only how it began]\n[User]\n{s}\n\n", .{ turn.number, began });
+            } else {
+                try text.print(alloc, "[Turn in progress, only how it began]\n[User]\n{s}\n\n", .{began});
+            }
+            continue;
+        }
         const first_user = try clipped(alloc, turn.source.user, clip, turn_id);
         if (turn.number > 0) {
             try text.print(alloc, "[Turn {d}]\n[User]\n{s}\n\n", .{ turn.number, first_user });
@@ -2019,15 +2057,16 @@ test "a follow-up after the conversation lists only the skipped turns, findable"
     defer result.deinit();
 
     // The follow-up does not send the conversation again: it writes out the
-    // skipped turn word for word, with the turn after it, under the summary's
-    // own instructions.
+    // skipped turn word for word, with how the turn after it began, under
+    // the summary's own instructions.
     try testing.expectEqual(@as(usize, 2), model.calls);
     try testing.expectEqual(@as(usize, 1), model.after_conversation_calls);
     try testing.expectEqualStrings(system_prompt, model.seen_system_text.items);
     const follow_up = model.seen_user.items;
     try testing.expect(std.mem.startsWith(u8, follow_up, "[Turn 1]\n[User]\nfirst\n"));
     try testing.expect(std.mem.find(u8, follow_up, "[Tool result T1: shell]\none\n") != null);
-    try testing.expect(std.mem.find(u8, follow_up, "[Turn 2]\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "[Turn 2, only how it began]\n[User]\nsecond\n\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "[Tool result T2") == null);
     try testing.expect(std.mem.find(u8, follow_up, "each heading followed by its notes:\n\nTurn 1 (T1)\n\n") != null);
     try testing.expectEqualStrings("Ran make.", result.compacted.turns[0].work);
     try testing.expectEqualStrings("first build", result.compacted.turns[0].tools[0].why);
@@ -2149,14 +2188,14 @@ test "a follow-up over its room clips the turns it shows by their own length, no
     const follow_up = try followUpShortOfRoom(null, &turns, first, "Turn 6\nIn between: Ran make.\nT6: build 6", 50);
     defer testing.allocator.free(follow_up);
 
-    // It shows turns 4 to 6, whose 8000-byte results are its longest turn
-    // texts, so the first clip, half of that, fits: each keeps 4000 bytes,
-    // and the fact stays whole. Halving from turn 1's 42000-byte result
-    // would keep 5250 bytes of each.
-    try testing.expect(std.mem.find(u8, follow_up, "[3 turns are left out here]\n\n[Turn 4]\n") != null);
+    // It shows turn 6 whole, whose 8000-byte result is its longest turn text,
+    // and how turn 5 began, so the first clip, half of that, fits: the
+    // result keeps 4000 bytes, and the fact stays whole. Halving from turn
+    // 1's 42000-byte result would keep 5250 bytes.
+    try testing.expect(std.mem.find(u8, follow_up, "[4 turns are left out here]\n\n[Turn 5, only how it began]\n[User]\nfifth\n\n[Turn 6]\n") != null);
     try testing.expect(std.mem.find(u8, follow_up, "hidden ") == null);
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, follow_up, "\n[4000 bytes left out here]\n"));
-    try testing.expectEqual(@as(usize, 3), std.mem.count(u8, follow_up, " bytes left out here]"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, follow_up, "\n[4000 bytes left out here]\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, follow_up, " bytes left out here]"));
 }
 
 test "a follow-up over its room clips the entries so far by their own length, not by a turn in progress it leaves out" {
@@ -2185,7 +2224,7 @@ test "a follow-up over its room clips the entries so far by their own length, no
     // 7500 bytes. Halving from the 100000-byte notes of the turn in progress,
     // which it leaves out, would keep 12500 bytes of each.
     try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nF1 (T2): fact "));
-    try testing.expect(std.mem.find(u8, follow_up, "[3 turns are left out here]\n\n[Turn 5]\n") != null);
+    try testing.expect(std.mem.find(u8, follow_up, "[4 turns are left out here]\n\n[Turn 6, only how it began]\n") != null);
     try testing.expect(std.mem.find(u8, follow_up, "open work ") == null);
     try testing.expectEqual(@as(usize, 10), std.mem.count(u8, follow_up, "\n[7500 bytes left out here]\n"));
 }
@@ -2202,7 +2241,7 @@ const ten_long_facts = facts: {
     break :facts text;
 };
 
-test "a follow-up shows only the skipped turns, the two on each side, and the entries so far" {
+test "a follow-up shows the skipped turns whole, how the turn on each side began, and the entries so far" {
     var model = FakeModel{ .replies = &.{ notes_without_turn_15, "Turn 15\nIn between: Ran make a fifteenth time.\nT15: fifteenth build" } };
     defer model.deinit();
     var result = try compact(testing.allocator, .{ .model = "m", .turns = &thirty_turns }, model.model(), null);
@@ -2210,22 +2249,64 @@ test "a follow-up shows only the skipped turns, the two on each side, and the en
 
     try testing.expectEqual(@as(usize, 2), model.calls);
     const follow_up = model.seen_user.items;
-    // Turns 13 to 17 show word for word, and a line says how many are left
-    // out before and after them.
-    try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nF1 (T3): the third build passed\n\n[12 turns are left out here]\n\n[Turn 13]\n"));
+    // Turn 15 shows word for word, turns 14 and 16 only by how they began,
+    // and a line says how many are left out before and after them.
+    try testing.expect(std.mem.startsWith(u8, follow_up, "[Rules, facts, decisions and status so far]\nF1 (T3): the third build passed\n\n[13 turns are left out here]\n\n[Turn 14, only how it began]\n[User]\nask 14\n\n[Turn 15]\n"));
     try testing.expect(std.mem.find(u8, follow_up, "[Tool result T15: shell]\nOUT_15_") != null);
-    inline for (.{ 13, 14, 16, 17 }) |n| {
-        try testing.expect(std.mem.find(u8, follow_up, std.fmt.comptimePrint("[Turn {d}]\n", .{n})) != null);
-    }
-    inline for (.{ 1, 12, 18, 30 }) |n| {
+    try testing.expect(std.mem.find(u8, follow_up, "[Turn 16, only how it began]\n[User]\nask 16\n\n[14 turns are left out here]\n\n") != null);
+    inline for (.{ 1, 13, 14, 16, 17, 30 }) |n| {
         try testing.expect(std.mem.find(u8, follow_up, std.fmt.comptimePrint("[Turn {d}]\n", .{n})) == null);
         try testing.expect(std.mem.find(u8, follow_up, std.fmt.comptimePrint("OUT_{d}_", .{n})) == null);
     }
-    try testing.expect(std.mem.find(u8, follow_up, "\n\n[13 turns are left out here]\n\nYour notes on the turns above left some out. Write the notes for only these turns now, each heading followed by its notes:\n\nTurn 15 (T15)\n\n") != null);
-    // Its size follows the five turns it shows, not the thirty.
-    try testing.expect(model.sizes.items[1] * 4 < model.sizes.items[0]);
+    try testing.expect(std.mem.find(u8, follow_up, "\n\n[14 turns are left out here]\n\nYour notes on the turns above left some out. Write the notes for only these turns now, each heading followed by its notes:\n\nTurn 15 (T15)\n\n") != null);
+    // Its size follows the one turn it asks about, not the thirty.
+    try testing.expect(model.sizes.items[1] * 10 < model.sizes.items[0]);
     try testing.expectEqualStrings("Ran make a fifteenth time.", result.compacted.turns[14].work);
     try testing.expectEqualStrings("fifteenth build", result.compacted.turns[14].tools[0].why);
+}
+
+test "a follow-up for scattered skipped turns sends those turns, not most of the conversation again" {
+    // The first reply skips turns 3, 8, 13, 18, 23 and 28: one in five.
+    const first_reply = comptime notes: {
+        @setEvalBranchQuota(20_000);
+        var text: []const u8 = "";
+        for (1..31) |n| {
+            if (n % 5 == 3) continue;
+            text = text ++ std.fmt.comptimePrint("Turn {d}\nIn between: Ran make.\nT{d}: build {d}\n\n", .{ n, n, n });
+        }
+        break :notes text ++ "Facts:\nF1 (T1): the first build passed";
+    };
+    const second_reply = comptime notes: {
+        @setEvalBranchQuota(20_000);
+        var text: []const u8 = "";
+        for (1..31) |n| {
+            if (n % 5 != 3) continue;
+            text = text ++ std.fmt.comptimePrint("Turn {d}\nIn between: Ran make again.\nT{d}: skipped build {d}\n\n", .{ n, n, n });
+        }
+        break :notes text;
+    };
+    var model = FakeModel{ .replies = &.{ first_reply, second_reply } };
+    defer model.deinit();
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &thirty_turns }, model.model(), null);
+    defer result.deinit();
+    try testing.expectEqual(@as(usize, 2), model.calls);
+    const percent = model.sizes.items[1] * 100 / model.sizes.items[0];
+    std.debug.print("\n[follow-up] first request tokens={d} follow-up tokens={d} ({d}%) for 6 of 30 turns skipped\n", .{ model.sizes.items[0], model.sizes.items[1], percent });
+    // The skipped turns are a fifth of the turns, so the follow-up is about a
+    // fifth of the first request, with room for the context that places them.
+    try testing.expect(percent <= 30);
+    // Every skipped turn shows whole, and no other turn's work does.
+    const follow_up = model.seen_user.items;
+    for (1..31) |n| {
+        var out: [16]u8 = undefined;
+        const marker = try std.mem.print(&out, "OUT_{d}_", .{n});
+        try testing.expectEqual(n % 5 == 3, std.mem.find(u8, follow_up, marker) != null);
+    }
+    // Nothing is lost: every turn has its notes, the skipped ones from the
+    // follow-up.
+    for (result.compacted.turns, 1..) |turn, n| {
+        try testing.expectEqualStrings(if (n % 5 == 3) "Ran make again." else "Ran make.", turn.work);
+    }
 }
 
 test "a request the provider refuses as too long is written out smaller until one fits" {
