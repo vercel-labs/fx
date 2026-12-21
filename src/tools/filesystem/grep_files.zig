@@ -348,6 +348,7 @@ fn formatMatches(
 
     if (matches.len == 0) {
         out.writer.print("[grep] no matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
+        try writeRegexHint(&out.writer, pattern);
     } else if (emitted == 0) {
         out.writer.print("[grep] no matches for {f} at offset {d} ({d} total matches)\n", .{ text_utils.terminalSafe(pattern), offset, matches.len }) catch return error.OutOfMemory;
     } else {
@@ -494,6 +495,7 @@ fn formatFilesWithMatches(
 
     if (files.items.len == 0) {
         out.writer.print("[grep] no files with matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
+        try writeRegexHint(&out.writer, pattern);
     } else if (emitted == 0) {
         out.writer.print("[grep] no files with matches for {f} at offset {d} ({d} total files)\n", .{ text_utils.terminalSafe(pattern), offset, files.items.len }) catch return error.OutOfMemory;
     } else {
@@ -547,8 +549,69 @@ fn formatCount(
     defer out.deinit();
 
     out.writer.print("[grep] count {d} matching lines in {d} files for {f}\n", .{ result.matching_lines, result.matching_files, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
+    if (result.matching_lines == 0) {
+        try writeRegexHint(&out.writer, pattern);
+    }
     try candidateCompleteness(result).writeNotes(&out.writer);
     return try out.toOwnedSlice();
+}
+
+const regex_hint_line = "... grep_files searches literal text, not regex; search for a literal substring or split alternatives into separate calls\n";
+
+fn writeRegexHint(writer: *std.Io.Writer, pattern: []const u8) error{OutOfMemory}!void {
+    if (looksLikeRegex(pattern)) {
+        writer.writeAll(regex_hint_line) catch return error.OutOfMemory;
+    }
+}
+
+fn looksLikeRegex(pattern: []const u8) bool {
+    if (pattern.len <= 1) return false;
+    if (pattern[0] == '^') return true;
+    if (pattern[pattern.len - 1] == '$') {
+        var slashes: usize = 0;
+        var k = pattern.len - 1;
+        while (k > 0 and pattern[k - 1] == '\\') : (k -= 1) slashes += 1;
+        if (slashes % 2 == 0) return true;
+    }
+
+    var i: usize = 0;
+    while (i < pattern.len) {
+        const byte = pattern[i];
+        if (byte == '\\') {
+            if (i + 1 >= pattern.len) break;
+            const next = pattern[i + 1];
+            switch (next) {
+                '\\' => {
+                    i += 2;
+                    continue;
+                },
+                's', 'd', 'w', 'b', '(', '[', '*', '.', '|' => return true,
+                else => {},
+            }
+            i += 1;
+            continue;
+        }
+        if (byte == '|') {
+            if (i > 0 and i + 1 < pattern.len) {
+                const prev = pattern[i - 1];
+                const next = pattern[i + 1];
+                if (prev != '|' and next != '|' and
+                    prev != ' ' and prev != '\t' and
+                    next != ' ' and next != '\t' and
+                    next != '=' and next != '>')
+                {
+                    return true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (byte == '.' and i + 1 < pattern.len and (pattern[i + 1] == '*' or pattern[i + 1] == '+')) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
 }
 
 fn displayPath(arena: Allocator, workspace_root: []const u8, absolute_path: []const u8) ![]const u8 {
@@ -1946,4 +2009,103 @@ test "statRoot returns NotDir when parent or ancestor is a regular file" {
     const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "plain.txt" });
     defer alloc.free(ancestor_blocked);
     try std.testing.expectError(error.NotDir, statRoot(ancestor_blocked));
+}
+
+test "grep_files looksLikeRegex distinguishes regex-like and literal patterns" {
+    const regex_like = [_][]const u8{
+        "foo|bar",
+        "a.*b",
+        "a.+b",
+        "\\s+",
+        "\\d",
+        "\\w",
+        "\\bword\\b",
+        "^func ",
+        "end$",
+        "foo\\(bar\\)",
+        "\\[a\\]",
+        "\\*",
+        "\\.",
+        "foo\\|bar",
+        "end\\\\$",
+    };
+    for (regex_like) |pattern| {
+        try std.testing.expect(looksLikeRegex(pattern));
+    }
+
+    const literal_like = [_][]const u8{
+        "PORT || 3000",
+        "a || b",
+        "PORT ||",
+        "a | b",
+        "| col |",
+        "flags |= 1",
+        "x |> f",
+        "C:\\\\src",
+        "C:\\\\data",
+        "end\\\\\\$",
+        "plain_text",
+        "$HOME",
+        "foo.bar",
+        "[log]",
+        "",
+        "^",
+        "$",
+        "|",
+        "end\\$",
+        "a ^ b",
+    };
+    for (literal_like) |pattern| {
+        try std.testing.expect(!looksLikeRegex(pattern));
+    }
+}
+
+test "grep_files appends regex hint only on zero matches across all modes" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const empty: grep_search.Result = .{ .matches = &.{} };
+    const single = [_]grep_search.Match{.{
+        .absolute_path = "/tmp/a.txt",
+        .line_number = 1,
+        .line = "foo|bar",
+    }};
+    const one: grep_search.Result = .{ .matches = &single };
+
+    const matches_miss = try formatMatches(alloc, arena, "", "foo|bar", empty, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000);
+    defer alloc.free(matches_miss);
+    try std.testing.expectEqualStrings("[grep] no matches for foo|bar\n" ++ regex_hint_line, matches_miss);
+
+    const files_miss = try formatFilesWithMatches(alloc, arena, "", "foo|bar", empty, output_cap, 0, tool_dispatch.default_max_list_entries);
+    defer alloc.free(files_miss);
+    try std.testing.expectEqualStrings("[grep] no files with matches for foo|bar\n" ++ regex_hint_line, files_miss);
+
+    const count_miss = try formatCount(alloc, "foo|bar", .{});
+    defer alloc.free(count_miss);
+    try std.testing.expectEqualStrings("[grep] count 0 matching lines in 0 files for foo|bar\n" ++ regex_hint_line, count_miss);
+
+    const literal_miss = try formatMatches(alloc, arena, "", "PORT || 3000", empty, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000);
+    defer alloc.free(literal_miss);
+    try std.testing.expectEqualStrings("[grep] no matches for PORT || 3000\n", literal_miss);
+
+    const matches_hit = try formatMatches(alloc, arena, "", "foo|bar", one, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000);
+    defer alloc.free(matches_hit);
+    try std.testing.expect(std.mem.find(u8, matches_hit, regex_hint_line) == null);
+
+    const matches_past_offset = try formatMatches(alloc, arena, "", "foo|bar", one, output_cap, 1, 0, tool_dispatch.default_max_list_entries, 2000);
+    defer alloc.free(matches_past_offset);
+    try std.testing.expectEqualStrings("[grep] no matches for foo|bar at offset 1 (1 total matches)\n", matches_past_offset);
+
+    const files_hit = try formatFilesWithMatches(alloc, arena, "", "foo|bar", one, output_cap, 0, tool_dispatch.default_max_list_entries);
+    defer alloc.free(files_hit);
+    try std.testing.expect(std.mem.find(u8, files_hit, regex_hint_line) == null);
+
+    const files_past_offset = try formatFilesWithMatches(alloc, arena, "", "foo|bar", one, output_cap, 1, tool_dispatch.default_max_list_entries);
+    defer alloc.free(files_past_offset);
+    try std.testing.expectEqualStrings("[grep] no files with matches for foo|bar at offset 1 (1 total files)\n", files_past_offset);
+
+    const count_hit = try formatCount(alloc, "foo|bar", .{ .matching_lines = 1, .matching_files = 1 });
+    defer alloc.free(count_hit);
+    try std.testing.expectEqualStrings("[grep] count 1 matching lines in 1 files for foo|bar\n", count_hit);
 }
