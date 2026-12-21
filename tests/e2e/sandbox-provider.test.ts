@@ -290,7 +290,7 @@ describe("sandbox provider end to end", () => {
 /// checks the state the stop depends on, with a deadline.
 async function waitForRunningCommand(timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  while (!remoteSetup.api.commands().some((command) => command.status === "running")) {
+  while (!remoteSetup.api.commands().some((command) => command.kind === "exec" && command.status === "running")) {
     if (Date.now() > deadline) throw new Error("the sandbox never started the command");
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
