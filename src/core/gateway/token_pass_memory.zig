@@ -484,8 +484,8 @@ test "token pass memory: a file with another hard link reads as no answer, and a
 }
 
 /// The other writer holds the lock for at most its own few saves. A slow CI
-/// disk made one save of the 200 ms `save` wait give up with `LockBusy`;
-/// this wait outlasts the other writer on any disk.
+/// disk can still outlast `store_file.lock_wait_ms` (2 s) across 16 back-to-back
+/// writes; this wait outlasts the other writer on any disk.
 const writer_lock_wait_ms: u64 = 60_000;
 
 /// Writes `count` answers, each for its own team, starting at team `first`.
@@ -652,5 +652,59 @@ test "token pass memory: forget removes one team's saved answer under the lock a
     try std.testing.expect(load(alloc, home, gone) == null);
     try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, kept).?);
     try forget(alloc, home, gone);
+    try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, kept).?);
+}
+
+test "token pass memory: forget waits past brief multi-writer disk contention and removes only that team's answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+
+    var gone_buf: [token_pass.identity_len]u8 = undefined;
+    const gone = token_pass.identity(&gone_buf, .api_key, "vck_example_contended_gone", null);
+    var kept_buf: [token_pass.identity_len]u8 = undefined;
+    const kept = token_pass.identity(&kept_buf, .api_key, "vck_example_contended_kept", null);
+    try save(alloc, home, gone, .has_pass);
+    try save(alloc, home, kept, .no_pass);
+
+    var fx_dir = try openOrCreateProfile(home);
+    defer fx_dir.close();
+    var other = try io_mod.acquireTimedAdvisoryLock(&fx_dir, lock_name, 0);
+    var released = false;
+    defer if (!released) other.release();
+
+    const Forgetter = struct {
+        home: []const u8,
+        id: []const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            forget(std.heap.smp_allocator, self.home, self.id) catch |err| {
+                self.err = err;
+            };
+            self.done.store(true, .release);
+        }
+    };
+
+    var forgetter: Forgetter = .{ .home = home, .id = gone };
+    var sleeps = io_mod.lockSleeps();
+    const thread = try std.Thread.spawn(.{}, Forgetter.run, .{&forgetter});
+
+    // Hold the lock across 25 poll sleeps (~250 ms), longer than the old 200 ms
+    // limit that dropped sign-out cleanups on a busy disk.
+    for (0..25) |_| {
+        if (forgetter.done.load(.acquire)) break;
+        if (!io_mod.lockSleptSince(sleeps, 200)) break;
+        sleeps = io_mod.lockSleeps();
+    }
+    other.release();
+    released = true;
+    thread.join();
+
+    try std.testing.expectEqual(@as(?anyerror, null), forgetter.err);
+    try std.testing.expect(load(alloc, home, gone) == null);
     try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, kept).?);
 }

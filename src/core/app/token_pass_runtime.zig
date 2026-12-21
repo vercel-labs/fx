@@ -26,7 +26,6 @@ const Readiness = token_pass_check.Readiness;
 const first_prompt_wait_ms = token_pass_check.first_prompt_wait_ms;
 const name = token_pass_check.name;
 const answerOf = token_pass_check.answerOf;
-const saveAnswer = token_pass_check.saveAnswer;
 const answerLabel = token_pass_check.answerLabel;
 
 pub fn Runtime(comptime App: type) type {
@@ -99,11 +98,14 @@ pub fn Runtime(comptime App: type) type {
             defer result.deinit();
             state.started_ms = null;
             const answer = answerOf(result.snapshot);
+            var trace_deferred = false;
             if (answer) |fresh| {
                 state.credit = token_pass_check.creditOf(result.snapshot).status();
-                record(app, fresh, "credits_check");
+                trace_deferred = recordWithHome(app, fresh, "credits_check", io_mod.homeDir(), true);
             }
-            debug_trace.logf("token_pass", "check answered answer={s}", .{answerLabel(answer)});
+            if (!trace_deferred) {
+                debug_trace.logf("token_pass", "check answered answer={s}", .{answerLabel(answer)});
+            }
             try applyStartModel(app);
             // A saved answer the check confirms leaves the model as it was.
             try noteStartModel(app);
@@ -196,17 +198,24 @@ pub fn Runtime(comptime App: type) type {
 
         /// Records what AI Gateway said about the team: the check's answer, a
         /// `/credits` reply, a response Token Pass served, or a Token Pass
-        /// denial. fx saves each new answer for the team.
+        /// denial. fx saves each new answer for the team off the input loop.
         pub fn record(app: *App, answer: token_pass.Answer, source: []const u8) void {
+            _ = recordWithHome(app, answer, source, io_mod.homeDir(), false);
+        }
+
+        fn recordWithHome(app: *App, answer: token_pass.Answer, source: []const u8, home_dir: ?[]const u8, log_check_answered: bool) bool {
             app.model_cache.observeTokenPassAnswer(answer, source);
-            if (comptime !@hasField(App, "token_pass_check")) return;
+            if (comptime !@hasField(App, "token_pass_check")) return false;
             const state = &app.token_pass_check;
             // Every source that records answers in this run; the saved answer
             // arrives through `start`.
             state.heard = true;
-            if (state.answer == answer) return;
+            if (state.answer == answer) return false;
             state.answer = answer;
-            if (state.saved_as) |id| if (io_mod.homeDir()) |home| saveAnswer(app.alloc, home, &id, answer);
+            if (state.saved_as) |id| if (home_dir) |home| {
+                return state.saver.enqueue(home, id, answer, log_check_answered);
+            };
+            return false;
         }
 
         /// A catalog that marks Token Pass models, which AI Gateway sends only
@@ -1292,4 +1301,68 @@ test "token pass check: a closed AI Gateway first instance with a Codex instance
 
     try std.testing.expectEqual(@as(usize, 0), app.model_cache.observed);
     try std.testing.expectEqual(token_pass.Status.unknown, app.model_cache.status);
+}
+
+test "token pass runtime: record does not block the TUI thread on a held lock and keeps two quick saves for different teams" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const team_a = name(alloc, .ai_gateway_api_key, "vck_example_tui_team_a", null, null).?.saved_as.?;
+    const team_b = name(alloc, .ai_gateway_api_key, "vck_example_tui_team_b", null, null).?.saved_as.?;
+    // Seed `.fx` so we can hold `token-pass.lock` before `recordWithHome`.
+    try token_pass_memory.save(alloc, home, &team_a, .no_pass);
+    var parent = io_mod.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) };
+    defer parent.close();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&parent, ".fx");
+    defer fx_dir.close();
+
+    const FakeTuiApp = struct {
+        alloc: Allocator = std.testing.allocator,
+        token_pass_check: State = .{},
+        model_cache: struct {
+            observed: usize = 0,
+            pub fn observeTokenPassAnswer(self: *@This(), _: token_pass.Answer, _: []const u8) void {
+                self.observed += 1;
+            }
+        } = .{},
+    };
+
+    var app: FakeTuiApp = .{};
+    defer app.token_pass_check.deinit();
+
+    var held = try io_mod.acquireTimedAdvisoryLock(&fx_dir, "token-pass.lock", 0);
+    var released = false;
+    defer if (!released) held.release();
+
+    const sleeps = io_mod.lockSleeps();
+    const started_ms = io_mod.awakeMilliTimestamp();
+
+    // Two quick saves for two different teams while `token-pass.lock` is held:
+    // the TUI thread returns immediately instead of stalling for 2 s.
+    app.token_pass_check.saved_as = team_a;
+    app.token_pass_check.answer = null;
+    _ = Runtime(FakeTuiApp).recordWithHome(&app, .has_pass, "credits_check", home, false);
+
+    app.token_pass_check.saved_as = team_b;
+    app.token_pass_check.answer = null;
+    _ = Runtime(FakeTuiApp).recordWithHome(&app, .no_pass, "credits_check", home, false);
+
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    try std.testing.expect(elapsed_ms < 100);
+    try std.testing.expectEqual(@as(usize, 2), app.model_cache.observed);
+
+    // Wait until the background task is actively contending on `token-pass.lock`.
+    try std.testing.expect(io_mod.lockSleptSince(sleeps, 5_000));
+
+    held.release();
+    released = true;
+    app.token_pass_check.saver.flushForTest();
+
+    // Both teams' answers survived in order.
+    try std.testing.expectEqual(token_pass.Answer.has_pass, token_pass_memory.load(alloc, home, &team_a).?);
+    try std.testing.expectEqual(token_pass.Answer.no_pass, token_pass_memory.load(alloc, home, &team_b).?);
 }
