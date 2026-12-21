@@ -744,7 +744,9 @@ fn requestRefreshToken(
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidGrokOAuthResponse;
     const object = parsed.value.object;
-    const access_token = try dupeRequiredString(alloc, object, "access_token");
+    const access_token_val = object.get("access_token") orelse return error.InvalidGrokOAuthResponse;
+    if (access_token_val != .string or !oauth.isValidBearerToken(access_token_val.string)) return error.InvalidGrokOAuthResponse;
+    const access_token = try alloc.dupe(u8, access_token_val.string);
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = if (object.get("refresh_token")) |value| blk: {
         if (value != .string or value.string.len == 0) return error.InvalidGrokOAuthResponse;

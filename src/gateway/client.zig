@@ -1940,6 +1940,9 @@ const OpenJob = struct {
         options: std.http.Client.RequestOptions,
         request_open_override: ?RequestOpenOverride,
     ) !*OpenJob {
+        // OpenJob clears headers before net_proxy.open and reattaches them on take,
+        // so validate here before allocating or spawning the connect thread.
+        if (!net_proxy.headersAreSendable(options)) return error.InvalidHttpHeader;
         const gpa = if (pool) |shared| shared.client.allocator else own_client_gpa;
         const job = try gpa.create(OpenJob);
         job.* = .{ .gpa = gpa, .arena = .init(gpa), .pool = pool, .operation = undefined };
@@ -16872,4 +16875,14 @@ test "executeWithAuthRetry reloads on 401, rejects identical token, and retries 
         try std.testing.expectEqual(case.want_outcome, result.outcome);
         try std.testing.expectEqualStrings(case.want_last_token, harness.last_buf[0..harness.last_len]);
     }
+}
+
+test "OpenJob.start rejects CRLF in authorization and extra headers before spawning" {
+    const uri = try std.Uri.parse("http://127.0.0.1:1/");
+    try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\r\nEvil: 1" } },
+    }, null));
+    try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
+        .extra_headers = &.{.{ .name = "x-goog-api-key", .value = "k\nEvil: 1" }},
+    }, null));
 }

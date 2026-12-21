@@ -855,7 +855,9 @@ fn parseCodeExchangeResponse(
     var claims = try validateIdTokenClaims(alloc, id_token.string, expected_client_id, expected_nonce, now_s);
     errdefer claims.deinit(alloc);
 
-    const access_token = try dupeRequiredString(alloc, obj, "access_token");
+    const access_token_val = obj.get("access_token") orelse return error.InvalidGoogleOAuthResponse;
+    if (access_token_val != .string or !oauth.isValidBearerToken(access_token_val.string)) return error.InvalidGoogleOAuthResponse;
+    const access_token = try alloc.dupe(u8, access_token_val.string);
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = dupeRequiredString(alloc, obj, "refresh_token") catch
         return error.GoogleRefreshTokenMissing;
@@ -1197,7 +1199,9 @@ fn parseRefreshResponse(alloc: Allocator, bytes: []const u8) !RefreshResponseDat
 
     try validateBearerTokenType(obj, false);
 
-    const access_token = try dupeRequiredString(alloc, obj, "access_token");
+    const access_token_val = obj.get("access_token") orelse return error.InvalidGoogleOAuthResponse;
+    if (access_token_val != .string or !oauth.isValidBearerToken(access_token_val.string)) return error.InvalidGoogleOAuthResponse;
+    const access_token = try alloc.dupe(u8, access_token_val.string);
     errdefer secret.zeroAndFree(alloc, access_token);
 
     const refresh_token = if (obj.get("refresh_token")) |val| blk: {
@@ -3561,4 +3565,14 @@ test "writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
     const stdout_at = try StdoutAt.point(pty.slave);
     defer stdout_at.restore();
     try testing.expectError(error.TerminalHungUp, writeStdout("hello\n"));
+}
+
+test "Google OAuth refresh rejects CRLF and whitespace-only access tokens" {
+    for ([_][]const u8{
+        "{\"access_token\":\"ya29.ok\\r\\nEvil: 1\"}",
+        "{\"access_token\":\"   \"}",
+        "{\"access_token\":\"ya29.ok\\nEvil: 1\"}",
+    }) |body| {
+        try testing.expectError(error.InvalidGoogleOAuthResponse, parseRefreshResponse(testing.allocator, body));
+    }
 }
