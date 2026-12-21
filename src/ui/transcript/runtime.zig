@@ -10417,13 +10417,13 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn fullTranscriptPrimaryRestore(self: *const TranscriptRuntime) FullTranscriptPrimaryRestore {
-        const open_revision = self.full_transcript_open_content_revision orelse return .changed;
         const same_geometry = self.full_transcript_open_cols == self.layout.cols and
             self.full_transcript_open_rows == self.layout.rows;
-        const needs_repair = !same_geometry or
+        const needs_repair = (self.full_transcript_open_cols != 0 and !same_geometry) or
             self.terminal_reset_pending or
             self.resize_history_row_delta != null;
         if (needs_repair) return .resized;
+        const open_revision = self.full_transcript_open_content_revision orelse return .changed;
         return if (open_revision != self.notebook.full_transcript_content_revision) .changed else .exact;
     }
 
@@ -10983,12 +10983,9 @@ pub const TranscriptRuntime = struct {
     const full_transcript_wheel_rows: u32 = 3;
 
     fn fullTranscriptPageRows(self: *const TranscriptRuntime) u32 {
-        const first_row = if (self.owned_top_row == 0) 1 else self.owned_top_row;
-        const bottom = self.fullTranscriptPageBottom();
-        if (bottom >= first_row) {
-            return @max(@as(u32, 1), @as(u32, bottom - first_row + 1));
-        }
-        return 1;
+        // The full transcript renders on the alternate screen, which always
+        // starts at row 1 regardless of the primary screen's inline anchor.
+        return @max(@as(u32, 1), @as(u32, self.fullTranscriptPageBottom()));
     }
 
     /// The last row Ctrl+O's page fills: above its one-row key footer and
@@ -11044,6 +11041,55 @@ pub const TranscriptRuntime = struct {
             .history_catchup_pending = false,
         } };
         self.has_committed_frame = true;
+    }
+
+    /// Reanchors the inline primary viewport below the shell cursor after a
+    /// job-control continue (`fg`), without clearing row 1 or scrollback.
+    pub fn reanchorAfterJobControlResume(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        requested_start_row: u16,
+    ) !void {
+        const before = self.transcriptCommitDiagnostic();
+        diagnostics.recordRenderEvent(
+            .reset,
+            "resume state={s} view={d} history={d} terminal={d}x{d} owned_top={d} start_row={d}",
+            .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, requested_start_row },
+        );
+        self.forgetScreenPaintCut(.terminal_reset);
+        self.terminal_reset_pending = false;
+        self.pending_resize_observation = null;
+        self.render_requests.acknowledgeSettledResizeCommit();
+        self.reflow_clear_guard_rows = 0;
+        self.resize_history_row_delta = null;
+        self.viewport_clear_pending = false;
+        self.render_requests.clearPendingInvalidations();
+        self.footer_viewport.has_frame = false;
+        self.footer_viewport.clearExternalInvalidation();
+        self.committed_frame_layout = .{};
+        self.resetTranscriptAnchor("job_control_resume");
+        if (self.fullTranscriptActive()) {
+            // The shell wrote onto the primary screen while fx was stopped, so
+            // closing Ctrl+O must repaint inline from the reanchored cursor
+            // instead of retaining pre-suspend rows or resetting from row 1.
+            self.full_transcript_open_cols = self.layout.cols;
+            self.full_transcript_open_rows = self.layout.rows;
+            self.full_transcript_open_content_revision = null;
+        }
+        try transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, 0);
+    }
+
+    /// Marks the reanchored primary viewport band for a full repaint when
+    /// returning from an alternate screen whose frames consumed the initial
+    /// resume invalidation.
+    pub fn recordPrimaryViewportReanchorInvalidation(self: *TranscriptRuntime) !void {
+        const top = @max(self.owned_top_row, 1);
+        if (self.layout.rows == 0 or top > self.layout.rows) return;
+        try self.recordFrameInvalidation(.{
+            .reason = .viewport_reanchor,
+            .top = top,
+            .bottom = self.layout.rows,
+        });
     }
 
     pub fn requestTerminalReset(self: *TranscriptRuntime, metrics: *Metrics) !void {

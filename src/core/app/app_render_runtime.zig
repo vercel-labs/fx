@@ -1792,6 +1792,19 @@ pub fn Runtime(comptime App: type) type {
             defer if (pending_card) |*card| card.deinit(app.alloc);
 
             var attempt_invalidations = snapshot.invalidations;
+            if (render_reconciliation.terminal_transition == .restore_normal_screen and
+                !presentation_shell.footer_viewport.has_frame and
+                presentation_shell.layout.rows > 0)
+            {
+                const reanchor_top = @min(@max(presentation_shell.owned_top_row, 1), presentation_shell.layout.rows);
+                // Best effort: the set is bounded, and if full already carries
+                // an invalidation that forces a repaint.
+                attempt_invalidations.append(.{
+                    .reason = .viewport_reanchor,
+                    .top = reanchor_top,
+                    .bottom = presentation_shell.layout.rows,
+                }) catch {};
+            }
             presentation_shell.normalizeFrameInvalidations(&attempt_invalidations);
             var frame_redraw = snapshot.reasons.count() > 0 or !attempt_invalidations.isEmpty();
 
@@ -1898,9 +1911,13 @@ pub fn Runtime(comptime App: type) type {
             defer if (footer_frame_initialized) footer_frame.deinit(app.alloc);
             var solved_layout: ?render_engine.frame_layout.FrameLayout = null;
             var resolved_transcript_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
+            const frame_owned_top: u16 = if (render_reconciliation.alternate_screen_owns_rendering)
+                1
+            else
+                presentation_shell.owned_top_row;
             var scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(
                 presentation_shell.layout.rows,
-                presentation_shell.owned_top_row,
+                frame_owned_top,
             );
             var planned_scroll_next_start_line: usize = 0;
             {
@@ -1986,7 +2003,7 @@ pub fn Runtime(comptime App: type) type {
                     &fixed_point_ctx,
                     .{
                         .terminal = presentation_shell.layout,
-                        .owned_top = presentation_shell.owned_top_row,
+                        .owned_top = frame_owned_top,
                         .footer = neutral_footer,
                         .transcript = transcript_preview,
                         .activity = frame_activity,
