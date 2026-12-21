@@ -50,6 +50,13 @@ pub fn compactionDoneNotice(buf: []u8, op: compaction_activity.Operation) ?[]con
     };
     if (feedback.outcome != .succeeded) return null;
     const seconds = turn_clock.seconds(turn_clock.compactionMarks(op), op.settled_at_ms) orelse return null;
+    return compactionDoneText(buf, seconds);
+}
+
+/// The words of a finished compaction's line for `seconds` of its time, such as
+/// `Context compacted (2m10s)`. The terminal's line and ACP's done notice both
+/// use it, so the words have one owner. Null when `buf` cannot hold the line.
+pub fn compactionDoneText(buf: []u8, seconds: i64) ?[]const u8 {
     var out: std.Io.Writer = .fixed(buf);
     out.writeAll("Context compacted (") catch return null;
     writeElapsed(&out, seconds) catch return null;
@@ -57,33 +64,46 @@ pub fn compactionDoneNotice(buf: []u8, op: compaction_activity.Operation) ?[]con
     return out.buffered();
 }
 
+fn compactionFailureMessage(feedback: compaction_activity.Feedback, comptime retry_hint: bool) []const u8 {
+    if (feedback.publication == .uncertain)
+        return "Compaction could not confirm saved context. Reopen the session before retrying.";
+    if (feedback.publication == .committed)
+        return "Compaction saved context, but could not finish. Reopen the session before retrying.";
+    if (feedback.err) |err| {
+        switch (err) {
+            error.CompactionAuthenticationRejected, error.ContextCompactionUnavailable => return if (retry_hint)
+                "Compaction was not started. Check authentication and try /compact again."
+            else
+                "Compaction was not started. Check authentication.",
+            error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
+            else => {},
+        }
+    }
+    return if (feedback.stage == .preparation)
+        (if (retry_hint) "Compaction was not started. Try /compact again." else "Compaction was not started.")
+    else
+        (if (retry_hint) "Compaction failed. Try /compact again." else "Compaction failed.");
+}
+
+/// A failed compaction's error text without the terminal's `/compact` advice,
+/// for surfaces such as ACP `compaction_update`.
+pub fn compactionFailureText(feedback: compaction_activity.Feedback) []const u8 {
+    return compactionFailureMessage(feedback, false);
+}
+
 /// What a finished compaction says to the person, the same in the terminal
 /// app and over ACP.
 pub fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
     if (feedback.stopped_by_hook) return "";
     if (feedback.scheduled) return "Context will be compacted before your next message.";
-    if (feedback.publication == .uncertain)
-        return "Compaction could not confirm saved context. Reopen the session before retrying.";
-    if (feedback.publication == .committed)
-        return "Compaction saved context, but could not finish. Reopen the session before retrying.";
-    if (feedback.outcome == .failed) {
-        if (feedback.err) |err| {
-            switch (err) {
-                error.CompactionAuthenticationRejected, error.ContextCompactionUnavailable => return "Compaction was not started. Check authentication and try /compact again.",
-                error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
-                else => {},
-            }
-        }
-    }
+    if (feedback.publication == .uncertain or feedback.publication == .committed)
+        return compactionFailureMessage(feedback, true);
     return switch (feedback.outcome) {
         .succeeded => "",
         .no_op => "No context to compact.",
         .busy => "Wait for the active work to finish before compacting context.",
         .cancelled => "Compaction cancelled. Try /compact again when ready.",
-        .failed => if (feedback.stage == .preparation)
-            "Compaction was not started. Try /compact again."
-        else
-            "Compaction failed. Try /compact again.",
+        .failed => compactionFailureMessage(feedback, true),
     };
 }
 
@@ -92,6 +112,47 @@ test "compaction feedback distinguishes authentication and capacity from other s
         "Compaction was not started. Check authentication and try /compact again.",
         compactionFeedbackLabel(compaction_activity.failure(error.CompactionAuthenticationRejected, .preparation, false)),
     );
+    try std.testing.expectEqualStrings(
+        "Compaction was not started. Check authentication.",
+        compactionFailureText(compaction_activity.failure(error.CompactionAuthenticationRejected, .preparation, false)),
+    );
+    try std.testing.expectEqualStrings(
+        "Compaction was not started. Check authentication.",
+        compactionFailureText(compaction_activity.failure(error.ContextCompactionUnavailable, .summary, false)),
+    );
+    try std.testing.expectEqualStrings(
+        "Context is too large to compact. Choose a model with a larger context window.",
+        compactionFailureText(compaction_activity.failure(error.ContextCapacityExceeded, .preparation, false)),
+    );
+    try std.testing.expectEqualStrings(
+        "Compaction was not started.",
+        compactionFailureText(compaction_activity.failure(error.OutOfMemory, .preparation, false)),
+    );
+    try std.testing.expectEqualStrings(
+        "Compaction failed.",
+        compactionFailureText(compaction_activity.failure(error.Timeout, .summary, false)),
+    );
+    try std.testing.expectEqualStrings(
+        "Compaction could not confirm saved context. Reopen the session before retrying.",
+        compactionFailureText(compaction_activity.failure(error.SessionPersistenceUncertain, .publication, false)),
+    );
+    try std.testing.expectEqualStrings(
+        "Compaction saved context, but could not finish. Reopen the session before retrying.",
+        compactionFailureText(.{ .outcome = .failed, .stage = .publication, .publication = .committed }),
+    );
+    var state: compaction_activity.State = .{};
+    var buf: [64]u8 = undefined;
+    var words: [64]u8 = undefined;
+    const id = state.begin(.automatic, 1, 1_000);
+    state.running(id, .summary);
+    state.settle(id, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed }, 131_400);
+    try std.testing.expectEqualStrings(
+        compactionDoneNotice(&buf, state.snapshot.operation.?).?,
+        compactionDoneText(&words, 130).?,
+    );
+    try std.testing.expectEqualStrings("Context compacted (1h2m3s)", compactionDoneText(&words, 3723).?);
+    var small: [8]u8 = undefined;
+    try std.testing.expect(compactionDoneText(&small, 12) == null);
     try std.testing.expectEqualStrings(
         "Context is too large to compact. Choose a model with a larger context window.",
         compactionFeedbackLabel(compaction_activity.failure(error.ContextCapacityExceeded, .preparation, false)),

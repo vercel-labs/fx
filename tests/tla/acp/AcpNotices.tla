@@ -37,8 +37,10 @@
 (* libfx's kernel (fx-core.wasm and the Node addon, cfg.minimalKernel) is  *)
 (* a client without notices that never shows what fx put in the model's    *)
 (* context, so it gets no context notice at all, and its message goes on   *)
-(* (LibfxShowsNoContext); everything else, a session notice included,      *)
-(* reaches it as it reaches a plain client (LibfxOtherwisePlain).          *)
+(* (LibfxShowsNoContext); everything else emitted through the turn-text    *)
+(* callbacks, a session notice included, reaches it as it reaches a plain  *)
+(* client (LibfxOtherwisePlain). Compaction's own done-line suppression    *)
+(* for libfx is modeled separately in AcpCompaction.tla.                   *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -218,7 +220,8 @@ PlainClientUnchanged == (~notices /\ ~libfx) => \A i \in Idx : sent[i].out.type 
 \* model's text and the notices it shows.
 LibfxShowsNoContext == libfx => \A i \in Idx : sent[i].kind = "context" => sent[i].out.type = "none"
 
-\* libfx gets every other text as a plain client does.
+\* libfx gets every other turn-text emission as a plain client does
+\* (compaction's done line is gated separately in AcpCompaction.tla).
 LibfxOtherwisePlain == libfx => \A i \in Idx : sent[i].kind # "context" => sent[i].out.type = "message"
 
 \* The text that says why a turn failed is always delivered as a message.

@@ -1949,6 +1949,12 @@ fn sendActiveHistoryUpdates(
             pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
                 try sendHistoryTurnAsUpdates(.{ .state = self.state, .scratch = self.scratch }, self.alloc, self.session_id, self.sources, turn);
             }
+
+            /// Receives each saved compaction's `compaction_count` from the
+            /// log (and any unemitted held summary after a damaged line).
+            pub fn compaction(self: *@This(), number: usize) !void {
+                try sendCompactionHistory(.{ .state = self.state, .scratch = self.scratch }, self.alloc, self.session_id, number);
+            }
         };
         var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources, .scratch = &scratch };
         // The session is already active, so a damaged line must not fail
@@ -1998,7 +2004,7 @@ pub fn sendHistoryTurnAsUpdates(
     switch (turn) {
         .assistant => |assistant| try sendUserHistoryTurn(out, alloc, session_id, assistant.user),
         .interrupted => |interrupted| try sendUserHistoryTurn(out, alloc, session_id, interrupted.user),
-        .compacted_summary => return,
+        .compacted_summary => |summary| return sendCompactionHistory(out, alloc, session_id, summary.compaction_count),
     }
 
     switch (turn) {
@@ -2096,6 +2102,30 @@ fn sendUserHistoryChunk(
     );
     try buffer.writer.writeAll("}");
     try out.send(alloc, buffer.writer.buffered(), message_id);
+}
+
+/// A saved compaction, replayed as one `completed` update (`compaction-<N>`)
+/// for a client that advertised ACP v1 `session.compaction`. A manual
+/// compaction replays between the turns it separated; an in-turn compaction
+/// replays immediately before the finished turn that triggered it because
+/// replay emits each turn as a unit. Never sends the summary text, and ignores
+/// zero (open-cut notes).
+pub fn sendCompactionHistory(
+    out: HistoryOut,
+    alloc: Allocator,
+    session_id: []const u8,
+    number: usize,
+) !void {
+    if (!out.state.client_compaction or number == 0) return;
+    var id: acp_types.CompactionIdBuffer = undefined;
+    var buffer: std.Io.Writer.Allocating = .init(alloc);
+    defer buffer.deinit();
+    try buffer.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, &buffer.writer);
+    try buffer.writer.writeAll(",\"update\":");
+    try acp_types.writeCompactionUpdate(&buffer.writer, try acp_types.writeCompactionId(&id, number), .completed, null);
+    try buffer.writer.writeAll("}");
+    try out.send(alloc, buffer.writer.buffered(), null);
 }
 
 fn sendExecutionHistory(
@@ -3266,6 +3296,42 @@ test "ACP history excludes typed summaries without filtering original user text"
     defer alloc.free(captured);
     try std.testing.expect(std.mem.find(u8, captured, original) != null);
     try std.testing.expect(std.mem.find(u8, captured, "original reply") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "internal summary") == null);
+}
+
+test "ACP history replays saved compactions as completed compaction_update without summary only when session.compaction is advertised" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "history-compaction.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(arena, workspace, capture);
+    defer state.deinit();
+    state.client_compaction = true;
+
+    // Synthetic open-cut notes have compaction_count 0 and must not replay.
+    try sendTestHistoryTurn(&state, arena, "session-1", .{ .compacted_summary = .{
+        .summary = @constCast("open cut note"),
+        .removed_turn_count = 0,
+        .compaction_count = 0,
+    } });
+    try std.testing.expectEqual(@as(u64, 0), try capture.length(io_mod.getIo()));
+
+    try sendTestHistoryTurn(&state, arena, "session-1", .{ .compacted_summary = .{
+        .summary = @constCast("internal summary"),
+        .removed_turn_count = 4,
+        .compaction_count = 3,
+    } });
+    var file = try tmp.dir.openFile(io_mod.getIo(), "history-compaction.jsonl", .{});
+    defer file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &file, 16 * 1024);
+    defer alloc.free(captured);
+    try std.testing.expect(std.mem.find(u8, captured, "{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"compaction-3\",\"status\":\"completed\"}") != null);
     try std.testing.expect(std.mem.find(u8, captured, "internal summary") == null);
 }
 

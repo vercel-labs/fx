@@ -641,6 +641,10 @@ const AcpContext = struct {
     closed_host_steering: bool = false,
     /// The web core's model stream for this turn (`WebModelStream`).
     web_model_stream: if (host_target.is_wasm) WebModelStream else void = undefined,
+    /// The compaction this turn or `/compact` runs, for ACP v1 compaction
+    /// updates and completion notices (`tests/tla/acp/AcpCompaction.tla`).
+    compaction: ?LiveCompaction = null,
+    next_compaction_operation: u64 = 1,
     /// The MCP host a subagent's turn uses, read once with its mode under the
     /// authority lock, since a reload that keeps the subagent running may set
     /// the session's host. Null for a prompt's own context: a reload joins
@@ -756,6 +760,20 @@ const AcpContext = struct {
         defer out.deinit();
         try acp_types.writeSessionUpdate(&out.writer, self.session_id, update_json);
         try self.state.writer.writeNotification(self.alloc, "session/update", out.writer.buffered());
+    }
+
+    fn sendCompactionUpdate(
+        self: *AcpContext,
+        number: usize,
+        nonce: *const acp_types.CompactionNonceBuffer,
+        status: acp_types.CompactionStatus,
+        error_text: ?[]const u8,
+    ) !void {
+        var id: acp_types.CompactionIdBuffer = undefined;
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        try acp_types.writeCompactionUpdate(&out.writer, try acp_types.writeLiveCompactionId(&id, number, nonce), status, error_text);
+        try self.sendUpdate(out.written());
     }
 
     fn assistantMessageId(self: *AcpContext) []const u8 {
@@ -4336,6 +4354,13 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         else
             null,
         .propagate_grant = retainAcpGrant,
+        // Bound whenever the client advertised session.compaction or can show
+        // a completion notice/line (non-libfx ACP clients).
+        .compaction_activity = if (ctx.state.client_compaction or !ctx.state.cfg.minimalKernel()) .{
+            .begin = compactionBegin,
+            .running = compactionRunning,
+            .settle = compactionSettle,
+        } else null,
         .push_event = pushEvent,
         .push_text = pushText,
         .push_reasoning_delta = pushReasoningDelta,
@@ -6199,6 +6224,112 @@ fn retainAcpGrant(raw_ctx: *anyopaque, tool_name: []const u8, target_path: []con
     defer ctx.state.subagent_authority_mutex.unlock(io_mod.getIo());
     const session = if (ctx.state.active_session) |*active| active else return;
     try session.retainGrant(ctx.alloc, tool_name, target_path, shell_epoch);
+}
+
+/// A compaction running in an ACP turn or `/compact`
+/// (`tests/tla/acp/AcpCompaction.tla`).
+const LiveCompaction = struct {
+    operation: compaction_activity.OperationId,
+    /// The 1-based compaction number for `compaction-<N>-<nonce>` during this
+    /// session open; paired with `nonce`, live ids stay unique across
+    /// `session/resume`, reconnects, and failed attempts.
+    number: usize,
+    nonce: acp_types.CompactionNonceBuffer,
+    /// When the compaction began, in milliseconds: start of the done line's time.
+    began_ms: i64,
+    /// `.summary` or `.publication` started (so `in_progress` went out to
+    /// `session.compaction` clients).
+    started: bool = false,
+};
+
+const compaction_done_line_bytes: usize = 64;
+
+/// The done line a completed compaction leaves for clients that do not
+/// advertise `session.compaction`: the terminal's words for the elapsed time.
+fn compactionDoneLine(buf: []u8, began_ms: i64, ended_ms: i64) ?[]const u8 {
+    const seconds = @divTrunc(@max(ended_ms - began_ms, 0), std.time.ms_per_s);
+    return activity_status.compactionDoneText(buf, seconds);
+}
+
+fn noteCompactionIdUsed(ctx: *AcpContext, number: usize) void {
+    const session = promptSession(ctx) orelse return;
+    session.next_compaction_id = @max(session.next_compaction_id, number + 1);
+}
+
+fn compactionBegin(raw_ctx: *anyopaque, _: compaction_activity.Origin, _: ?u64) compaction_activity.OperationId {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const operation: compaction_activity.OperationId = @fromBackingInt(ctx.next_compaction_operation);
+    ctx.next_compaction_operation += 1;
+    // Without an active session matching `ctx.session_id`, leave
+    // `ctx.compaction` null rather than inventing an untracked id.
+    const session = promptSession(ctx) orelse {
+        ctx.compaction = null;
+        return operation;
+    };
+    ctx.compaction = .{
+        .operation = operation,
+        .number = session.next_compaction_id,
+        .nonce = session.compactionNonce().*,
+        .began_ms = io_mod.milliTimestamp(),
+    };
+    return operation;
+}
+
+/// The compaction's summary or saving started: `in_progress`, once, for a
+/// client that advertised `session.compaction`.
+fn compactionRunning(raw_ctx: *anyopaque, operation: compaction_activity.OperationId, stage: compaction_activity.Stage) void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const live = if (ctx.compaction) |*value| value else return;
+    if (live.operation != operation or live.started or stage == .preparation) return;
+    live.started = true;
+    if (!ctx.state.client_compaction) return;
+    noteCompactionIdUsed(ctx, live.number);
+    ctx.sendCompactionUpdate(live.number, &live.nonce, .in_progress, null) catch |err|
+        debug_trace.logf("acp", "compaction update failed status=in_progress err={s}", .{@errorName(err)});
+}
+
+/// The compaction's one terminal notification. A `session.compaction` client
+/// gets `completed`, `failed` (with error text), or `cancelled`, and nothing
+/// when a compaction settles before starting unless it failed. Any other
+/// non-libfx client gets one short done line (`Context compacted (Xs)`) on
+/// completion, as an ACP v1 Session Notice when `session.notices` is advertised
+/// or as operational agent text otherwise (`tests/tla/acp/AcpCompaction.tla`).
+fn compactionSettle(raw_ctx: *anyopaque, operation: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const live = ctx.compaction orelse return;
+    if (live.operation != operation) return;
+    ctx.compaction = null;
+    const status: acp_types.CompactionStatus = switch (feedback.outcome) {
+        .succeeded => .completed,
+        .failed => .failed,
+        .cancelled, .no_op, .busy => .cancelled,
+    };
+    if (!live.started and status != .failed) return;
+    if (ctx.state.client_compaction) {
+        noteCompactionIdUsed(ctx, live.number);
+        var normalized = feedback;
+        if (normalized.stage == .publication) {
+            if (normalized.err) |err| if (session_adapter.writeMayHaveLanded(err)) {
+                normalized.publication = .uncertain;
+            };
+        }
+        const error_text: ?[]const u8 = if (status == .failed) activity_status.compactionFailureText(normalized) else null;
+        ctx.sendCompactionUpdate(live.number, &live.nonce, status, error_text) catch |err|
+            debug_trace.logf("acp", "compaction update failed status={s} err={s}", .{ @tagName(status), @errorName(err) });
+        return;
+    }
+    if (status != .completed or ctx.state.cfg.minimalKernel()) return;
+    var line_buf: [compaction_done_line_bytes]u8 = undefined;
+    const done_line = compactionDoneLine(&line_buf, live.began_ms, io_mod.milliTimestamp()) orelse return;
+    // Rotate to the operational message id before sending, so assistant text
+    // before and after the notice lands in distinct messages.
+    const message_id = ctx.operationalMessageId();
+    const sent = if (ctx.state.client_notices)
+        ctx.sendNotice(.info, done_line)
+    else
+        ctx.sendNoticeAsText(message_id, done_line);
+    sent catch |err|
+        debug_trace.logf("acp", "dropped compaction done notice bytes={d} err={s}", .{ done_line.len, @errorName(err) });
 }
 
 fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
@@ -10774,6 +10905,175 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).early_tool_request_notices);
     try std.testing.expect(!agentRuntimeDeps(&ctx).pending_tool_headers);
+}
+
+test "ACP binds compaction activity for non-libfx clients so compactions notify the client" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    state.cfg.minimal_kernel = false;
+    state.client_compaction = false;
+    try std.testing.expect(agentRuntimeDeps(&ctx).compaction_activity != null);
+    state.cfg.minimal_kernel = true;
+    try std.testing.expect(agentRuntimeDeps(&ctx).compaction_activity == null);
+    state.client_compaction = true;
+    try std.testing.expect(agentRuntimeDeps(&ctx).compaction_activity != null);
+}
+
+test "ACP compaction done line uses the terminal wording for elapsed seconds" {
+    var buf: [compaction_done_line_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("Context compacted (2m10s)", compactionDoneLine(&buf, 1_000, 131_000).?);
+    try std.testing.expectEqualStrings("Context compacted (0s)", compactionDoneLine(&buf, 5_000, 4_000).?);
+}
+
+test "ACP compaction callbacks gate compaction_update, notices, text fallback, and live ids by capabilities" {
+    const alloc = std.testing.allocator;
+    const FrameCapture = struct {
+        alloc: Allocator,
+        frames: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.frames.items) |frame| self.alloc.free(frame);
+            self.frames.deinit(self.alloc);
+        }
+
+        fn clear(self: *@This()) void {
+            for (self.frames.items) |frame| self.alloc.free(frame);
+            self.frames.clearRetainingCapacity();
+        }
+
+        fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const copy = try self.alloc.dupe(u8, frame);
+            errdefer self.alloc.free(copy);
+            try self.frames.append(self.alloc, copy);
+        }
+
+        fn joined(self: *const @This(), a: Allocator) ![]u8 {
+            return std.mem.join(a, "\n", self.frames.items);
+        }
+    };
+
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: FrameCapture = .{ .alloc = alloc };
+    defer capture.deinit();
+    state.writer = jsonrpc.Writer.initCallback(&capture, FrameCapture.write);
+    state.cfg.minimal_kernel = false;
+
+    // 1. session.compaction + session.notices: gets compaction_update only,
+    //    never duplicate notices or text; deduplicates in_progress across
+    //    summary -> publication; unique live ids after failure; silent no-op;
+    //    normalizes writeMayHaveLanded publication errors; sends nothing when
+    //    no active session matches.
+    state.client_compaction = true;
+    state.client_notices = true;
+    state.active_session.?.compaction_nonce = "0123456789abcdef".*;
+    {
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        // Pre-start no-op sends nothing and does not consume compaction-1.
+        const noop = compactionBegin(@ptrCast(&ctx), .automatic, 1);
+        compactionRunning(@ptrCast(&ctx), noop, .preparation);
+        compactionSettle(@ptrCast(&ctx), noop, .{ .outcome = .no_op });
+        try std.testing.expectEqual(@as(usize, 0), capture.frames.items.len);
+
+        // Pre-start failure sends single failed update with compaction-1-<nonce>
+        // and consumes 1 so the next attempt uses 2.
+        const pre_fail = compactionBegin(@ptrCast(&ctx), .automatic, 1);
+        compactionRunning(@ptrCast(&ctx), pre_fail, .preparation);
+        compactionSettle(@ptrCast(&ctx), pre_fail, compaction_activity.failure(error.ContextCompactionUnavailable, .preparation, false));
+        try std.testing.expectEqual(@as(usize, 1), capture.frames.items.len);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "\"compactionId\":\"compaction-1-0123456789abcdef\",\"status\":\"failed\",\"error\":\"Compaction was not started. Check authentication.\"") != null);
+
+        // Next compaction gets compaction-2-<nonce>, sends in_progress once
+        // across summary and publication, then completed, with no notice/text.
+        capture.clear();
+        const ok_op = compactionBegin(@ptrCast(&ctx), .automatic, 2);
+        compactionRunning(@ptrCast(&ctx), ok_op, .preparation);
+        compactionRunning(@ptrCast(&ctx), ok_op, .summary);
+        compactionRunning(@ptrCast(&ctx), ok_op, .publication);
+        compactionSettle(@ptrCast(&ctx), ok_op, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed });
+        try std.testing.expectEqual(@as(usize, 2), capture.frames.items.len);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "\"compactionId\":\"compaction-2-0123456789abcdef\",\"status\":\"in_progress\"") != null);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[1], "\"compactionId\":\"compaction-2-0123456789abcdef\",\"status\":\"completed\"") != null);
+        const all = try capture.joined(alloc);
+        defer alloc.free(all);
+        try std.testing.expect(std.mem.find(u8, all, "\"sessionUpdate\":\"notice\"") == null);
+        try std.testing.expect(std.mem.find(u8, all, "Context compacted") == null);
+
+        // Started then cancelled gets compaction-3-<nonce> in_progress -> cancelled.
+        capture.clear();
+        const cancel_op = compactionBegin(@ptrCast(&ctx), .manual, 3);
+        compactionRunning(@ptrCast(&ctx), cancel_op, .summary);
+        compactionSettle(@ptrCast(&ctx), cancel_op, compaction_activity.failure(error.Cancelled, .summary, true));
+        try std.testing.expectEqual(@as(usize, 2), capture.frames.items.len);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "\"compactionId\":\"compaction-3-0123456789abcdef\",\"status\":\"in_progress\"") != null);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[1], "\"compactionId\":\"compaction-3-0123456789abcdef\",\"status\":\"cancelled\"") != null);
+
+        // Publication I/O fault that writeMayHaveLanded accepts is normalized
+        // to uncertain publication wording even when feedback.publication was not_published.
+        capture.clear();
+        const pub_fail = compactionBegin(@ptrCast(&ctx), .automatic, 4);
+        compactionRunning(@ptrCast(&ctx), pub_fail, .publication);
+        compactionSettle(@ptrCast(&ctx), pub_fail, compaction_activity.failure(error.NoSpaceLeft, .publication, false));
+        try std.testing.expectEqual(@as(usize, 2), capture.frames.items.len);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[1], "\"compactionId\":\"compaction-4-0123456789abcdef\",\"status\":\"failed\",\"error\":\"Compaction could not confirm saved context. Reopen the session before retrying.\"") != null);
+
+        // Unmatched session_id invents no id and emits nothing.
+        capture.clear();
+        var missing_ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "other_session" };
+        const orphan = compactionBegin(@ptrCast(&missing_ctx), .automatic, 5);
+        compactionRunning(@ptrCast(&missing_ctx), orphan, .summary);
+        compactionSettle(@ptrCast(&missing_ctx), orphan, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed });
+        try std.testing.expectEqual(@as(usize, 0), capture.frames.items.len);
+    }
+
+    // 2. session.notices only: gets one info notice on completion, nothing on
+    //    failure/cancel, and splits assistant message ids around the notice.
+    capture.clear();
+    state.client_compaction = false;
+    state.client_notices = true;
+    {
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushText(@ptrCast(&ctx), .{ .assistant_source = "before" });
+        const before_id = try alloc.dupe(u8, &ctx.message_id);
+        defer alloc.free(before_id);
+
+        const fail_op = compactionBegin(@ptrCast(&ctx), .automatic, 1);
+        compactionRunning(@ptrCast(&ctx), fail_op, .summary);
+        compactionSettle(@ptrCast(&ctx), fail_op, compaction_activity.failure(error.Timeout, .summary, false));
+        try std.testing.expectEqual(@as(usize, 1), capture.frames.items.len);
+
+        const ok_op = compactionBegin(@ptrCast(&ctx), .automatic, 2);
+        compactionRunning(@ptrCast(&ctx), ok_op, .summary);
+        compactionSettle(@ptrCast(&ctx), ok_op, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed });
+        try pushText(@ptrCast(&ctx), .{ .assistant_source = "after" });
+
+        try std.testing.expectEqual(@as(usize, 3), capture.frames.items.len);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[1], "\"sessionUpdate\":\"notice\",\"severity\":\"info\",\"title\":\"Context compacted (") != null);
+        try std.testing.expect(!std.mem.eql(u8, before_id, &ctx.message_id));
+        const all = try capture.joined(alloc);
+        defer alloc.free(all);
+        try std.testing.expect(std.mem.find(u8, all, "\"compaction_update\"") == null);
+    }
+
+    // 3. Plain ACP client (neither capability, non-libfx): gets one agent text
+    //    line on completion, no notice and no compaction_update.
+    capture.clear();
+    state.client_compaction = false;
+    state.client_notices = false;
+    {
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        const ok_op = compactionBegin(@ptrCast(&ctx), .automatic, 1);
+        compactionRunning(@ptrCast(&ctx), ok_op, .summary);
+        compactionSettle(@ptrCast(&ctx), ok_op, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed });
+        try std.testing.expectEqual(@as(usize, 1), capture.frames.items.len);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "\"sessionUpdate\":\"agent_message_chunk\"") != null);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "Context compacted (") != null);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "\"compaction_update\"") == null);
+        try std.testing.expect(std.mem.find(u8, capture.frames.items[0], "\"sessionUpdate\":\"notice\"") == null);
+    }
 }
 
 fn turnBytesOfToolCallbacks(ctx: *AcpContext, call: ToolCall, instructions: []const u8) !usize {
