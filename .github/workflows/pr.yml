@@ -4414,16 +4414,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {shard: 0, label: "1/8"}
-          - {shard: 1, label: "2/8"}
-          - {shard: 2, label: "3/8"}
-          - {shard: 3, label: "4/8"}
-          - {shard: 4, label: "5/8"}
-          - {shard: 5, label: "6/8"}
-          - {shard: 6, label: "7/8"}
-          - {shard: 7, label: "8/8"}
+          - {shard: 0, label: "1/13"}
+          - {shard: 1, label: "2/13"}
+          - {shard: 2, label: "3/13"}
+          - {shard: 3, label: "4/13"}
+          - {shard: 4, label: "5/13"}
+          - {shard: 5, label: "6/13"}
+          - {shard: 6, label: "7/13"}
+          - {shard: 7, label: "8/13"}
+          - {shard: 8, label: "9/13"}
+          - {shard: 9, label: "10/13"}
+          - {shard: 10, label: "11/13"}
+          - {shard: 11, label: "12/13"}
+          - {shard: 12, label: "13/13"}
           - {shard: other, label: "other builds"}
     env:
+      # Split ui/resize_tests (about 32 min alone under TSan) into 4 exact-name
+      # sub-shards and balance all other groups across 9 shards so every TSan
+      # shard finishes in under ~20 minutes.
+      UNIT_SHARD_COUNT: 13
       UNIT_SHARD: ${{ matrix.shard }}
       TSAN_OPTIONS: halt_on_error=0:abort_on_error=0:exitcode=0:atexit_sleep_ms=0
     steps:
@@ -4449,7 +4458,7 @@ jobs:
           fi
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           filters_file="$RUNNER_TEMP/unit-test-filters"
-          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" > "$filters_file"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" --split ui/resize_tests:4 > "$filters_file"
           mapfile -t filters < "$filters_file"
           test "${#filters[@]}" -gt 0
           step="test-fx"
