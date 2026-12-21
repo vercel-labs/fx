@@ -7580,8 +7580,14 @@ describe("acp: model-independent", () => {
   // first, as the terminal's does: automatic compaction stays with the
   // provider, and a typed /compact is fx's own summary, at once.
   const localCompactionQuestion = "This compaction will happen locally, not server-side, and the model may lose some saved thinking. Continue?";
-  const nativeCompactSession = async (family: (typeof FAMILIES)[keyof typeof FAMILIES], notices: boolean, prefix: string) => {
+  const nativeCompactSession = async (
+    family: (typeof FAMILIES)[keyof typeof FAMILIES],
+    notices: boolean,
+    prefix: string,
+    options: { turns?: number; hooks?: (root: ReturnType<typeof createIsolatedRoot>) => Record<string, unknown> } = {},
+  ) => {
     const root = createIsolatedRoot(prefix);
+    if (options.hooks) await trustCompactHooks(root, options.hooks(root));
     // Turn 1 reads a large file, so fx's own summary needs a request.
     writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_NATIVE_LINE\n".repeat(3_500));
     const started = startProviderGateway({
@@ -7596,7 +7602,7 @@ describe("acp: model-independent", () => {
     });
     client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, started.gateway), FX_MODEL: family.model } });
     await startNoticeSession(client, root.workspace, notices ? { session: { notices: {} } } : {});
-    for (let turn = 1; turn <= 6; turn += 1) {
+    for (let turn = 1; turn <= (options.turns ?? 6); turn += 1) {
       expect((await noticeTurn(client, `TURN ${turn} Continue.`)).stopReason).toBe("end_turn");
     }
     const compactedLines = () => savedSessionIds(root.home).flatMap((id) => logLines(root.home, id)).filter((line) => line.kind === "compacted").length;
@@ -7656,6 +7662,60 @@ describe("acp: model-independent", () => {
       LIVE_TIMEOUT,
     );
   }
+
+  test(
+    "ACP /compact on a native model with too few turns to compact says so and asks nothing",
+    async () => {
+      // /compact keeps the newest turn, so a session of one has nothing to compact.
+      const { root, gateway, observed, counts, compactedLines } = await nativeCompactSession(FAMILIES.anthropic, true, "fx-acp-manual-compact-native-short-", { turns: 1 });
+      try {
+        const before = observed.length;
+        const compact = await runPrompt(client!, "/compact", TIMEOUT);
+        expect(permissionAsks(compact.messages)).toHaveLength(0);
+        expect(compact.promptResult.error).toEqual(expect.objectContaining({ code: -32600, message: "No context to compact." }));
+        expect({ requests: observed.length - before, provider: counts.provider, fx: counts.fx, compacted: compactedLines() }).toEqual({ requests: 0, provider: 0, fx: 0, compacted: 0 });
+        expect(client!.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "[dev-experiment:hooks] ACP /compact on a native model runs PreCompact only after Yes, and both hooks get the manual trigger",
+    async () => {
+      const payload = (root: { root: string }, name: string) => join(root.root, `${name}.json`);
+      const { root, gateway, compactedLines } = await nativeCompactSession(FAMILIES.anthropic, true, "fx-acp-manual-compact-native-hooks-", {
+        hooks: (root) => ({
+          PreCompact: [{ hooks: [{ type: "command", command: `cat > '${payload(root, "pre-compact")}'` }] }],
+          PostCompact: [{ hooks: [{ type: "command", command: `cat > '${payload(root, "post-compact")}'` }] }],
+        }),
+      });
+      try {
+        // No: the question comes first, so no hook runs.
+        client!.setPermissionOption("reject_once");
+        expect((await runPrompt(client!, "/compact", TIMEOUT)).promptResult.result?.stopReason).toBe("end_turn");
+        expect([existsSync(payload(root, "pre-compact")), existsSync(payload(root, "post-compact"))]).toEqual([false, false]);
+
+        client!.setPermissionOption("allow_once");
+        expect((await runPrompt(client!, "/compact", TIMEOUT)).promptResult.result?.stopReason).toBe("end_turn");
+        expect(compactedLines()).toBe(1);
+        for (const [name, event] of [["pre-compact", "PreCompact"], ["post-compact", "PostCompact"]] as const) {
+          const hook = JSON.parse(readFileSync(payload(root, name), "utf8"));
+          expect({ event: hook.hook_event_name, surface: hook.fx_surface, trigger: hook.trigger }).toEqual({ event, surface: "acp", trigger: "manual" });
+        }
+        expect(client!.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
 
   test(
     "ACP /compact on a native model ends cancelled when the client stops it while fx asks, and compacts nothing",

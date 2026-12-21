@@ -1966,14 +1966,6 @@ pub fn Runtime(comptime App: type) type {
             // summary instead, so fx asks first, and the question replaces
             // the note about saved thinking.
             const asked = job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null;
-            if (asked) {
-                if (!try askLocalCompaction(agent)) {
-                    if (agent.worker.isCancelRequested()) return;
-                    agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .declined = true });
-                    return;
-                }
-                if (agent.worker.isCancelRequested()) return;
-            }
             const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
@@ -2016,6 +2008,26 @@ pub fn Runtime(comptime App: type) type {
             if (comptime experiment_build.included and !host_target.is_wasm) {
                 if (user_hooks.runtime) |rt| rt.refresh();
             }
+            // Raw turns fx's own summary kept with reasoning this route binds
+            // go into a new summary with every other turn, however small, as
+            // the next turn would compact them.
+            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            // Restores the conversation's calibration, which tells the size
+            // of the last request its model took.
+            const size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model);
+            if (asked) {
+                // A /compact with nothing to compact says so, and asks nothing.
+                if (!try agent_runtime.compactionFindsTurns(arena, job.history, size, .{ .provider = job.provider, .model = job.model }, refold != null, .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) })) {
+                    agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+                    return;
+                }
+                if (!try askLocalCompaction(agent)) {
+                    if (agent.worker.isCancelRequested()) return;
+                    agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .declined = true });
+                    return;
+                }
+                if (agent.worker.isCancelRequested()) return;
+            }
             const pre_compact = user_hooks.preCompact(arena, "manual");
             // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
             // This matches the quiet return on a cancelled compaction below.
@@ -2029,14 +2041,7 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .stopped_by_hook = true });
                 return;
             }
-            // Raw turns fx's own summary kept with reasoning this route binds
-            // go into a new summary with every other turn, however small, as
-            // the next turn would compact them.
-            const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
             var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
-            // Restores the conversation's calibration, which tells the size
-            // of the last request its model took.
-            const size = try agent_runtime.manualCompactionSize(arena, &agent.session.agent, job.history, capabilities, settings.auto_compact_percent, job.provider, job.model);
             summary_model.last_taken_bytes = agent.session.agent.lastTakenRequestBytes(job.provider.label(), job.model);
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).

@@ -181,8 +181,15 @@ function terminalStep(request: { body: Body }) {
  * whole session: the terminal's instructions differ from fx ask's. The
  * gateway's evidence is kept when `body` fails.
  */
-async function withTerminal(model: string, options: Partial<ProviderGatewayOptions>, body: (terminal: InstanceType<typeof TmuxSession>, gateway: Gateway) => Promise<void>) {
+/** `setup` runs on the fixture's folders before fx starts. */
+async function withTerminal(
+  model: string,
+  options: Partial<ProviderGatewayOptions>,
+  body: (terminal: InstanceType<typeof TmuxSession>, gateway: Gateway) => Promise<void>,
+  setup?: (paths: { root: string; home: string; cwd: string }) => void,
+) {
   const { root, home, cwd } = fixture(model);
+  setup?.({ root, home, cwd });
   const started = startProviderGateway({
     models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
     defaultModel: model,
@@ -1786,6 +1793,68 @@ describe("provider compaction", () => {
       expect(eighthRequest.prompt.slice(0, seventhRequest.prompt.length).map(withoutCacheMarkers)).toEqual(seventhRequest.prompt.map(withoutCacheMarkers));
       expect(edits).toEqual([]);
     });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on a model whose provider compacts, a /compact with too few turns to compact says so and asks nothing", async () => {
+    const claude = FAMILIES.anthropic.model;
+    await withTerminal(claude, {}, async (terminal, { observed, counts, edits }) => {
+      // /compact keeps the newest turn, so a session of one has nothing to compact.
+      await runTurns(terminal, 1, 1);
+      const before = observed.length;
+      await terminal.sendText("/compact");
+      await terminal.waitForText("No context to compact.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      expect(flat(await terminal.captureFullScrollback())).not.toContain(LOCAL_COMPACTION_QUESTION);
+      expect(observed.length).toBe(before);
+      expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 0, fx: 0 });
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("[dev-experiment:hooks] on a model whose provider compacts, /compact runs PreCompact only after Yes, and both hooks get the manual trigger", async () => {
+    const claude = FAMILIES.anthropic.model;
+    let payload = (_name: string) => "";
+    const setup = ({ root, home, cwd }: { root: string; home: string; cwd: string }) => {
+      payload = (name) => join(root, `${name}.json`);
+      const settingsPath = join(home, ".fx", "settings.json");
+      const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+      writeFileSync(settingsPath, JSON.stringify({ ...settings, experimental: { ...(settings.experimental ?? {}), hooks: true } }));
+      mkdirSync(join(cwd, ".fx"), { recursive: true });
+      writeFileSync(join(cwd, ".fx", "hooks.json"), JSON.stringify({ hooks: {
+        PreCompact: [{ hooks: [{ type: "command", command: `cat > '${payload("pre-compact")}'` }] }],
+        PostCompact: [{ hooks: [{ type: "command", command: `cat > '${payload("post-compact")}'` }] }],
+      } }));
+      const trusted = bunSpawnFxSync(["hook", "trust"], { cwd, env: { HOME: home, FX_DISABLE_KEYCHAIN: "1" }, stdout: "pipe", stderr: "pipe" });
+      expect(trusted.exitCode).toBe(0);
+    };
+    await withTerminal(claude, {}, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      // No: the question comes first, so no hook runs.
+      await terminal.sendText("/compact");
+      await terminal.waitForPane((text) => flat(text).includes(LOCAL_COMPACTION_QUESTION), 15_000);
+      await terminal.sendKeys("Down");
+      await terminal.sendKeys("Enter");
+      await terminal.waitForText("Compaction cancelled.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      expect([existsSync(payload("pre-compact")), existsSync(payload("post-compact"))]).toEqual([false, false]);
+
+      await terminal.sendText("/compact");
+      await terminal.waitForPane((text) => flat(text).includes(LOCAL_COMPACTION_QUESTION), 15_000);
+      await terminal.sendKeys("Enter");
+      await terminal.waitForText("Context compacted", 30_000);
+      await terminal.waitForStableComposer(10_000);
+      expect(counts.provider).toBe(0);
+      for (const [name, event] of [["pre-compact", "PreCompact"], ["post-compact", "PostCompact"]] as const) {
+        // A hook writes its payload once it has read it all, which can come
+        // after the row says the compaction is done.
+        let hook: any = null;
+        for (const deadline = Date.now() + 10_000; hook === null && Date.now() < deadline; await Bun.sleep(50)) {
+          try { hook = JSON.parse(readFileSync(payload(name), "utf8")); } catch { hook = null; }
+        }
+        expect({ event: hook.hook_event_name, trigger: hook.trigger }).toEqual({ event, trigger: "manual" });
+      }
+      expect(edits).toEqual([]);
+    }, setup);
   }, 240_000);
 
   test.skipIf(!tmuxAvailable())("on Claude, Esc on the /compact question cancels it, and the next turn sends the conversation as it was", async () => {

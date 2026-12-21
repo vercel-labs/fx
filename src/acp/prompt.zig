@@ -2605,15 +2605,6 @@ fn handleManualCompact(
     // instead, so fx asks first, and the question replaces the note about
     // saved thinking.
     const asked = deps.agent_stream_provider.providerCompaction(session.model) != null;
-    if (asked) switch (try askLocalCompaction(&ctx, alloc, &session.cancel_flag)) {
-        .yes => {},
-        .no => {
-            sendManualCompactionInfo(&ctx, activity_status.compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
-            observer_outcome = .completed;
-            return .{ .stop_reason = .end_turn };
-        },
-        .cancelled => return .{ .stop_reason = .cancelled },
-    };
     var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const capabilities = agent_runtime.manualCompactionCapabilities(&deps, arena, session.model);
     // The summary request takes the session's turn settings, as its prompts
@@ -2654,6 +2645,26 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
+    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
+    // Restores the conversation's calibration, which tells the size of the
+    // last request its model took.
+    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
+    if (asked) {
+        // A /compact with nothing to compact says so, and asks nothing.
+        if (!try agent_runtime.compactionFindsTurns(arena, history, size, .{ .provider = session.provider, .model = session.model }, refold != null, .{ .turn_id = ctx.user_turn_id })) {
+            return noContextToCompactOutcome();
+        }
+        switch (try askLocalCompaction(&ctx, alloc, &session.cancel_flag)) {
+            .yes => {},
+            .no => {
+                sendManualCompactionInfo(&ctx, activity_status.compactionFeedbackLabel(.{ .outcome = .no_op, .declined = true }));
+                observer_outcome = .completed;
+                return .{ .stop_reason = .end_turn };
+            },
+            .cancelled => return .{ .stop_reason = .cancelled },
+        }
+    }
+
     if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
@@ -2681,11 +2692,7 @@ fn handleManualCompact(
         } };
     }
 
-    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
     const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
-    // Restores the conversation's calibration, which tells the size of the
-    // last request its model took.
-    const size = try agent_runtime.manualCompactionSize(arena, &session.session_rt.agent, history, capabilities, session.turn_settings.auto_compact_percent, session.provider, session.model);
     summary_model.last_taken_bytes = session.session_rt.agent.lastTakenRequestBytes(session.provider.label(), session.model);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).

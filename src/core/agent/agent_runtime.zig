@@ -48,6 +48,7 @@ pub const manualCompactionNote = @import("runtime/compaction_note.zig").manualCo
 pub const local_compaction_question = @import("runtime/compaction_note.zig").local_compaction_question;
 pub const local_compaction_yes = @import("runtime/compaction_note.zig").local_compaction_yes;
 pub const local_compaction_no = @import("runtime/compaction_note.zig").local_compaction_no;
+pub const compactionFindsTurns = @import("../compactor/compactor.zig").findsTurns;
 pub const manualCompactionCapabilities = runtime_orchestrator.manualCompactionCapabilities;
 pub const manualCompactionSize = runtime_orchestrator.manualCompactionSize;
 pub const keptReasoningToRefold = runtime_orchestrator.keptReasoningToRefold;
