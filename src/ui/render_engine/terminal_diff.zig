@@ -569,6 +569,9 @@ pub const ProvisionalRelativeState = struct {
     /// primary-screen frame repaints the entire provisional band relative to
     /// the restored cursor instead of diffing against pre-alt-screen state.
     force_full_repaint: bool = false,
+    /// Launch cursor row received while an alternate screen owned the terminal;
+    /// adopted as soon as the primary screen returns (`adoptPendingLaunchCursor`).
+    pending_start_row: ?u16 = null,
 };
 
 fn writeVerticalRelative(

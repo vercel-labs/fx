@@ -11484,24 +11484,55 @@ pub const TranscriptRuntime = struct {
         return &self.provisional_launch;
     }
 
+    /// Adopts a late launch cursor row that arrived while an alternate screen
+    /// owned the terminal, once the primary screen is active again (R1.8).
+    pub fn adoptPendingLaunchCursor(self: *TranscriptRuntime) void {
+        if (comptime @import("builtin").target.os.tag == .wasi) return;
+        const state = self.provisional_launch orelse return;
+        const pending_row = state.pending_start_row orelse return;
+        var unused_metrics: Metrics = .{};
+        _ = self.settleProvisionalLaunchWithRow(&unused_metrics, pending_row);
+    }
+
     /// Settles a provisional relative launch onto its true physical
     /// `owned_top_row` once a late launch cursor reply reports
-    /// `requested_start_row`. Shifts the virtual `shadow_vt` down to match the
-    /// physical rows already painted on screen so the handoff to absolute
-    /// diffing causes zero flicker and zero empty rows.
+    /// `requested_start_row`. If an alternate screen owns the terminal, defers
+    /// adoption until the primary screen returns so `provisional_launch`,
+    /// `shadow_vt`, and `footer_viewport` stay consistent. Shifts `shadow_vt`,
+    /// `footer_viewport.geometry`, and `cursor_row` down to match the physical
+    /// rows already painted on screen so the handoff to absolute diffing (or an
+    /// immediate exit before the next frame) causes zero flicker and never
+    /// erases shell lines or conversation.
     pub fn settleProvisionalLaunchWithRow(self: *TranscriptRuntime, metrics: *Metrics, requested_start_row: u16) bool {
         if (comptime @import("builtin").target.os.tag == .wasi) return false;
         _ = metrics;
-        const state = self.provisional_launch orelse return false;
-        self.provisional_launch = null;
-        if (self.fullTranscriptActive() or self.terminal_reset_pending) return false;
+        const state = &(self.provisional_launch orelse return false);
+        if (self.terminal_reset_pending) {
+            self.provisional_launch = null;
+            return false;
+        }
         if (self.layout.rows == 0 or self.layout.content_bottom == 0) return false;
 
         var raw_row = requested_start_row;
         if (raw_row < 1) raw_row = 1;
         if (raw_row > self.layout.rows) raw_row = self.layout.rows;
 
-        if (!self.has_committed_frame or state.band_rows == 0) {
+        const on_alternate_screen = self.fullTranscriptActive() or
+            (self.shadow_vt != null and self.shadow_vt.?.saved_normal_screen != null);
+        if (on_alternate_screen) {
+            state.pending_start_row = raw_row;
+            debug_trace.logf(
+                "render",
+                "launch_cursor_deferred raw_row={d} full_transcript={} layout={d}x{d}",
+                .{ raw_row, self.fullTranscriptActive(), self.layout.cols, self.layout.rows },
+            );
+            return false;
+        }
+
+        const settled = state.*;
+        self.provisional_launch = null;
+
+        if (!self.has_committed_frame or settled.band_rows == 0) {
             const reserve_rows = @min(self.min_visible_viewport_rows, self.layout.content_bottom);
             const max_start_row = if (reserve_rows > 0)
                 self.layout.content_bottom - reserve_rows + 1
@@ -11525,7 +11556,7 @@ pub const TranscriptRuntime = struct {
             return true;
         }
 
-        const max_band = @max(@as(u16, 1), state.max_band_rows);
+        const max_band = @max(@as(u16, 1), settled.max_band_rows);
         const max_top: u16 = if (max_band >= self.layout.rows) 1 else self.layout.rows - max_band + 1;
         const exact_top: u16 = @min(raw_row, max_top);
         const shift: u16 = exact_top - 1;
@@ -11536,17 +11567,27 @@ pub const TranscriptRuntime = struct {
         );
         if (shift == 0) return true;
 
+        const max_row = self.layout.rows;
         if (self.shadow_vt) |shadow| {
             shadow.shiftRowsDown(shift);
-            shadow.cursor_row = @min(shadow.rows, exact_top +| state.cursor_rel_row);
+            shadow.cursor_row = @min(shadow.rows, exact_top +| settled.cursor_rel_row);
         }
-        self.cursor_row = exact_top;
+        self.cursor_row = @max(exact_top, @min(max_row, self.cursor_row +| shift));
         self.cursor_col = 1;
         self.viewport_top_row = exact_top;
         self.owned_top_row = exact_top;
         self.pending_scroll_compact = false;
         self.committed_frame_layout = .{};
-        self.footer_viewport.has_frame = false;
+        if (self.footer_viewport.has_frame) {
+            const g = &self.footer_viewport.geometry;
+            g.top = @min(max_row, g.top +| shift);
+            g.top_divider = @min(max_row, g.top_divider +| shift);
+            g.input_base = @min(max_row, g.input_base +| shift);
+            if (g.input_first > 0) g.input_first = @min(max_row, g.input_first +| shift);
+            g.bottom_divider = @min(max_row, g.bottom_divider +| shift);
+            g.hint = @min(max_row, g.hint +| shift);
+            if (g.activity_row) |act| g.activity_row = @min(max_row, act +| shift);
+        }
         self.resetTranscriptAnchor("launch_cursor_settled");
         self.markTranscriptDirty();
         self.recordFrameInvalidation(.{

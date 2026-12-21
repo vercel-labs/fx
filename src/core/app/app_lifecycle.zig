@@ -1760,6 +1760,7 @@ pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptR
     if (!terminal.fileApprovalScreenActive()) return;
     terminal.alternate_mouse_tracking_active = false;
     setAlternateScreenOwner(terminal, shell, .none);
+    shell.adoptPendingLaunchCursor();
 }
 
 pub fn setApprovalScreenMouseTracking(
@@ -1816,6 +1817,7 @@ pub fn closeFullTranscript(
         try leaveFullTranscriptScreen(terminal, shell, metrics);
     }
     try setFullTranscriptProjection(alloc, shell, .inline_mode);
+    shell.adoptPendingLaunchCursor();
     switch (primary_restore) {
         .changed => {},
         .exact => shell.retainRestoredPrimaryTranscript(),
@@ -1897,6 +1899,7 @@ fn leaveAlternateScreen(
     try writeLifecycleTerminalBytes(shell, metrics, restore);
     terminal.alternate_mouse_tracking_active = false;
     setAlternateScreenOwner(terminal, shell, .none);
+    shell.adoptPendingLaunchCursor();
 }
 
 /// Every change of the alternate screen's owner goes through here. The new
@@ -2080,9 +2083,10 @@ fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
     else
         shell.cursor_row;
 
-    if (row == 0) return 1;
-    if (shell.layout.rows == 0) return row;
-    return @min(row, shell.layout.rows);
+    const floor = @max(@as(u16, 1), shell.owned_top_row);
+    const clamped = @max(floor, row);
+    if (shell.layout.rows == 0) return clamped;
+    return @min(clamped, shell.layout.rows);
 }
 
 fn minimalLayout() types.Layout {
@@ -3778,6 +3782,113 @@ test "shutdown and suspend while launch is provisional preserve shell lines and 
         try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_ANSWER") != null);
         try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
         try std.testing.expectEqual(@as(u16, 12), shell.shadow_vt.?.cursor_row);
+    }
+}
+
+test "late launch cursor reply arriving during an alt screen defers until close and preserves conversation on exit" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |use_full_transcript| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const out_path = if (use_full_transcript) "f8e_ctrlo.out" else "f8e_approval.out";
+        const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+        var shell = TranscriptRuntime{
+            .stdout_file = out_file,
+            .sync_updates_enabled = false,
+            .layout = layoutForShutdownTest(80, 24),
+        };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{};
+
+        // Real terminal (`physical_vt`) holds SHELL-1..5 on rows 1..5 and the
+        // provisional fx band on physical rows 6..15. `shell.shadow_vt` holds
+        // the same provisional band in virtual rows 1..10 (offset by shift=5).
+        var physical_vt = try @import("../terminal/engine.zig").Grid.init(alloc, 80, 24);
+        defer physical_vt.deinit();
+        try physical_vt.feed(
+            "\x1b[1;1HSHELL-1\x1b[2;1HSHELL-2\x1b[3;1HSHELL-3\x1b[4;1HSHELL-4\x1b[5;1HSHELL-5" ++
+                "\x1b[6;1Hfx v0.0.21 · Run /help for commands" ++
+                "\x1b[8;1H┃ hi" ++
+                "\x1b[10;1HEVID-ANSWER-OK" ++
+                "\x1b[12;1H────────" ++
+                "\x1b[13;1H┃ " ++
+                "\x1b[14;1H────────" ++
+                "\x1b[15;1Hauto · test-model" ++
+                "\x1b[13;3H",
+        );
+        try shell.enableShadowVt(alloc);
+        try shell.shadow_vt.?.feed(
+            "\x1b[1;1Hfx v0.0.21 · Run /help for commands" ++
+                "\x1b[3;1H┃ hi" ++
+                "\x1b[5;1HEVID-ANSWER-OK" ++
+                "\x1b[7;1H────────" ++
+                "\x1b[8;1H┃ " ++
+                "\x1b[9;1H────────" ++
+                "\x1b[10;1Hauto · test-model" ++
+                "\x1b[8;3H",
+        );
+        shell.has_committed_frame = true;
+        shell.owned_top_row = 1;
+        shell.viewport_top_row = 1;
+        shell.cursor_row = 6;
+        shell.cursor_col = 1;
+        shell.footer_viewport.has_frame = true;
+        shell.footer_viewport.geometry = .{
+            .top = 7,
+            .top_divider = 7,
+            .input_base = 8,
+            .bottom_divider = 9,
+            .hint = 10,
+        };
+        shell.provisional_launch = .{
+            .band_rows = 10,
+            .max_band_rows = 10,
+            .cursor_rel_row = 7,
+        };
+
+        if (use_full_transcript) {
+            try openFullTranscript(alloc, &terminal, &shell, &metrics);
+        } else {
+            try enterApprovalScreen(&terminal, &shell, &metrics);
+        }
+
+        // Delayed launch CPR reply lands while the alternate screen is active.
+        try applyLateLaunchCursorPosition(&shell, &metrics, .{ .row = 6, .col = 1 }, false);
+        try std.testing.expect(shell.provisional_launch != null);
+
+        if (use_full_transcript) {
+            try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+        } else {
+            try leaveApprovalScreen(&terminal, &shell, &metrics);
+        }
+        try std.testing.expect(shell.provisional_launch == null);
+        try std.testing.expectEqual(@as(u16, 6), shell.owned_top_row);
+        try std.testing.expectEqual(@as(u16, 12), shell.footer_viewport.geometry.top);
+
+        // Immediate exit with no intermediate frame must erase from physical row 12, never row 7 or 6.
+        shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+        shell.stdout_file.close(io_mod.getIo());
+
+        var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+        defer read_file.close(io_mod.getIo());
+        const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+        defer alloc.free(bytes);
+
+        try std.testing.expect(std.mem.find(u8, bytes, "\x1b[12;1H\x1b[J") != null);
+        try std.testing.expect(std.mem.find(u8, bytes, "\x1b[7;1H\x1b[J") == null);
+        try std.testing.expect(std.mem.find(u8, bytes, "\x1b[6;1H\x1b[J") == null);
+
+        try physical_vt.feed(bytes);
+        var snap: std.ArrayList(u8) = .empty;
+        defer snap.deinit(alloc);
+        try physical_vt.snapshot(&snap);
+        try std.testing.expect(std.mem.find(u8, snap.items, "SHELL-1") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "SHELL-5") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "┃ hi") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "EVID-ANSWER-OK") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
     }
 }
 
