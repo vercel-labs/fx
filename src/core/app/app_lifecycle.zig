@@ -1570,13 +1570,14 @@ fn resumeStartRow(
         return fallback_row;
     }
     launch.prepareRequery();
+    const prior_held_len = launch.heldBytes().len;
     terminal.askLaunchCursor(launch) catch |err| {
         debug_trace.logf("render", "resume_cursor_query_failed err={s} fallback_row={d}", .{ @errorName(err), fallback_row });
         return fallback_row;
     };
     if (launch.waiting()) terminal.awaitLaunchCursorAnswer(launch);
     if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
-    record_tape.recordStdin(launch.heldBytes());
+    record_tape.recordStdin(launch.heldBytes()[prior_held_len..]);
     if (launch.position) |position| {
         return shell_runtime.normalizeStartCursor(shell.layout, position).row;
     }

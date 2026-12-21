@@ -6163,6 +6163,8 @@ const RoutingFakeApp = struct {
     upgrade_apply_count: usize = 0,
     upgrade_denied_count: usize = 0,
     suspend_count: usize = 0,
+    suspend_hook: ?*const fn (*RoutingFakeApp) anyerror!void = null,
+    suspend_hook_ctx: ?*anyopaque = null,
     mcp: struct {
         host_menu_active: bool = false,
 
@@ -6308,6 +6310,7 @@ const RoutingFakeApp = struct {
 
     fn suspendToJobControl(self: *RoutingFakeApp) !void {
         self.suspend_count += 1;
+        if (self.suspend_hook) |hook| try hook(self);
     }
 
     pub fn modelCompletions(self: *RoutingFakeApp, query: []const u8, out: *[32][]const u8) usize {
@@ -19625,6 +19628,164 @@ test "app_input_runtime bytes after an owed reply that follows a paste's end are
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
     try std.testing.expectEqualStrings("Input that arrived right after the paste was ignored.", app.notice_body.items);
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+}
+
+test "app_input_runtime Ctrl+Z resume with >4 KiB bracketed paste split around cursor reply preserves paste and submits nothing" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const event_loop = @import("../../ui/event_loop.zig");
+    const alloc = std.testing.allocator;
+
+    const SplitMode = enum { paste_before_reply, reply_before_paste, reply_mid_paste };
+    const chunk_a: [512]u8 = @splat('A');
+    const chunk_b: [3600]u8 = @splat('B');
+    const chunk_c: [512]u8 = @splat('C');
+    const prefix_body = chunk_a ++ "\r" ++ chunk_b;
+    const suffix_body = "\rEVIL_SUBMIT_LINE_1\rEVIL_SUBMIT_LINE_2\r" ++ chunk_c;
+    const full_expected = chunk_a ++ "\n" ++ chunk_b ++ "\nEVIL_SUBMIT_LINE_1\nEVIL_SUBMIT_LINE_2\n" ++ chunk_c;
+    const reply = "\x1b[19;1R\x1b[19;2R";
+
+    const ResumeHarness = struct {
+        app: *RoutingFakeApp,
+        terminal: *shell_runtime.TerminalState,
+        write_fd: std.posix.fd_t,
+        mode: SplitMode,
+        write_closed: bool = false,
+
+        fn onSuspend(app: *RoutingFakeApp) !void {
+            const self: *@This() = @ptrCast(@alignCast(app.suspend_hook_ctx.?));
+            const launch = &app.terminal_input_runtime.terminal_launch_cursor;
+            launch.prepareRequery();
+            launch.noteAsked(io_mod.milliTimestamp());
+
+            // Feed the >4 KiB bracketed paste + cursor reply into the pipe as
+            // the terminal sends them right after `fg` enables raw mode.
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(app.alloc);
+            switch (self.mode) {
+                .paste_before_reply => {
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                    try wire.appendSlice(app.alloc, reply);
+                },
+                .reply_before_paste => {
+                    try wire.appendSlice(app.alloc, reply);
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                },
+                .reply_mid_paste => {
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body[0..512]);
+                    try wire.appendSlice(app.alloc, reply);
+                    try wire.appendSlice(app.alloc, prefix_body[512..]);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                },
+            }
+            var written: usize = 0;
+            while (written < wire.items.len) {
+                const n = std.c.write(self.write_fd, wire.items.ptr + written, wire.items.len - written);
+                try std.testing.expect(n > 0);
+                written += @intCast(n);
+            }
+
+            // Runs the exact synchronous cursor wait used by `resumeStartRow`.
+            self.terminal.awaitLaunchCursorAnswer(launch);
+            // The >4 KiB paste must have filled the 4 KiB hold while leaving its
+            // suffix (with CRs) queued in the pipe.
+            try std.testing.expect(launch.heldBytes().len >= 4000);
+            try std.testing.expect(launch.continues_in_terminal);
+        }
+
+        fn collect(_: *anyopaque) !void {}
+        fn nextCollected(ctx: *anyopaque) ?u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.app.terminal_input_runtime.takeDeferredTerminalInputByte();
+        }
+        fn collectedEnded(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.app.terminal_input_runtime.takeLaunchDeliveryEnd();
+        }
+        const test_paste_limit: usize = 8192;
+
+        fn handleByte(ctx: *anyopaque, byte: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try Runtime(RoutingFakeApp).handleByte(self.app, byte, test_paste_limit, 100);
+        }
+        fn settle(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try Runtime(RoutingFakeApp).settleTerminalPasteDeliveryEpochWithLimits(
+                self.app,
+                agents.screenAgentOf(self.app),
+                paste_framing.InputLimits.single(test_paste_limit),
+            );
+            self.app.terminal_input_runtime.noteDeliverySettled();
+        }
+        fn commit(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.write_closed) {
+                const pending = self.terminal.pollInput(0) catch return;
+                if (!pending.readable and self.app.terminal_input_runtime.terminal_launch_cursor.heldBytes().len == 0) {
+                    _ = std.c.close(self.write_fd);
+                    self.write_closed = true;
+                }
+            }
+        }
+    };
+
+    for ([_]bool{ false, true }) |use_pump| {
+        for ([_]SplitMode{ .paste_before_reply, .reply_before_paste, .reply_mid_paste }) |mode| {
+            const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+            defer _ = std.c.close(pipe[0]);
+
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            var terminal = shell_runtime.TerminalState{ .stdin_fd = pipe[0] };
+            var harness = ResumeHarness{
+                .app = &app,
+                .terminal = &terminal,
+                .write_fd = pipe[1],
+                .mode = mode,
+            };
+            defer if (!harness.write_closed) {
+                _ = std.c.close(pipe[1]);
+            };
+            app.suspend_hook = ResumeHarness.onSuspend;
+            app.suspend_hook_ctx = &harness;
+
+            // Initial read delivers Ctrl+Z (`0x1a`) alone.
+            try std.testing.expectEqual(@as(isize, 1), std.c.write(pipe[1], "\x1a", 1));
+
+            var should_exit = false;
+            const callbacks = event_loop.EventLoopCallbacks{
+                .ctx = &harness,
+                .collect_facts = ResumeHarness.collect,
+                .next_collected_byte = ResumeHarness.nextCollected,
+                .handle_byte = ResumeHarness.handleByte,
+                .settle_delivery_epoch = ResumeHarness.settle,
+                .commit_frame = ResumeHarness.commit,
+                .collected_delivery_ended = ResumeHarness.collectedEnded,
+            };
+            if (use_pump) {
+                var rounds: usize = 0;
+                while (rounds < 8) : (rounds += 1) {
+                    const cause = try event_loop.pump_ready_input(&terminal, &should_exit, callbacks);
+                    if (cause != null) break;
+                }
+            } else {
+                _ = try event_loop.run(&terminal, &should_exit, 8, callbacks);
+            }
+
+            try std.testing.expectEqual(@as(usize, 1), app.suspend_count);
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+            try std.testing.expectEqualStrings(full_expected, app.input_runtime.entities.pasted_blocks.items[0].text);
+        }
+    }
 }
 
 test "app_input_runtime approval amendment accepts bracketed paste" {
