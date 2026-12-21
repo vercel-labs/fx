@@ -11,10 +11,9 @@ const theme_protocol = @import("theme_protocol.zig");
 // the cursor probe's full 100 ms delay on a standalone Escape key.
 pub const response_idle_timeout_ms: i64 = 75;
 /// How long a confirmed OSC 11 reply (`ESC ] 11 ; ...`) waits for its tail
-/// across a slow SSH or VPN link before timing out into resync.
-const osc11_idle_timeout_ms: i64 = background_response_timeout_ms;
-/// Maximum OSC 11 tail bytes dropped while resyncing after an idle timeout.
-const max_osc11_resync_bytes: u8 = 64;
+/// across a slow SSH or VPN link before dropping back to idle. Kept short
+/// enough that an unterminated reply never stalls subsequent user typing.
+const osc11_idle_timeout_ms: i64 = 250;
 /// How long a read waits for the terminal's answers to its fence and to its
 /// background query. Every terminal answers the fence (DA1), and a read
 /// ends at its answers, so this bounds a terminal that answers nothing, or
@@ -143,14 +142,6 @@ pub const Monitor = struct {
     /// A frame kept the terminal's background for a read
     /// (`noteBackgroundKept`), so the theme's still owes the terminal.
     background_kept: bool = false,
-    /// After a confirmed OSC 11 reply times out, absorb any late color tail
-    /// and its BEL or ST terminator so slow SSH fragments never leak into the
-    /// composer or fire Ctrl+G.
-    osc11_resync: Osc11Resync = .none,
-    osc11_resync_bytes: u8 = 0,
-    osc11_resync_deadline_ms: i64 = 0,
-
-    const Osc11Resync = enum { none, body, escape };
 
     pub fn start(self: *Monitor) void {
         self.enabled = true;
@@ -311,7 +302,6 @@ pub const Monitor = struct {
 
     pub fn hasPendingInput(self: *const Monitor) bool {
         return self.candidate_len > 0 or
-            self.osc11_resync == .escape or
             self.deferred_start < self.deferred_len or
             self.deferred_input_in_flight;
     }
@@ -337,9 +327,6 @@ pub const Monitor = struct {
 
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
         if (!self.enabled) return forwardByte(byte);
-        if (self.osc11_resync != .none) {
-            if (self.feedOsc11Resync(byte, now_ms)) |result| return result;
-        }
         if (self.candidate_len == 0 and byte != 0x1b) return forwardByte(byte);
         if (self.candidate_len == 1 and byte == 0x1b) {
             self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
@@ -471,7 +458,6 @@ pub const Monitor = struct {
     /// Whether `poll` acts at `now_ms`: a held reply start or a query has
     /// reached its deadline.
     pub fn due(self: *const Monitor, now_ms: i64) bool {
-        if (self.osc11_resync == .escape and now_ms >= self.osc11_resync_deadline_ms) return true;
         if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) return true;
         return switch (self.query_state) {
             .awaiting_response_fence, .awaiting_report => |deadline_ms| now_ms >= deadline_ms,
@@ -482,14 +468,6 @@ pub const Monitor = struct {
 
     pub fn poll(self: *Monitor, now_ms: i64) void {
         if (!self.due(now_ms)) return;
-        if (self.osc11_resync == .escape and now_ms >= self.osc11_resync_deadline_ms) {
-            self.osc11_resync = .none;
-            self.osc11_resync_bytes = 0;
-            self.osc11_resync_deadline_ms = 0;
-            self.candidate[0] = 0x1b;
-            self.candidate_len = 1;
-            self.deferCandidate();
-        }
         if (self.candidate_len > 0 and now_ms >= self.candidate_deadline_ms) {
             const candidate = self.candidate[0..self.candidate_len];
             if (std.mem.startsWith(u8, candidate, osc11_certain_prefix)) {
@@ -500,9 +478,6 @@ pub const Monitor = struct {
                 );
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
-                self.osc11_resync = .body;
-                self.osc11_resync_bytes = 0;
-                self.osc11_resync_deadline_ms = 0;
             } else if (self.candidate_holds_clipboard) {
                 // The clipboard reader drops the rest when it comes.
                 debug_trace.logf(
@@ -708,48 +683,6 @@ pub const Monitor = struct {
         return self.feed(byte, now_ms);
     }
 
-    /// Absorbs the late tail of an OSC 11 reply that timed out, up to its BEL
-    /// or `ESC \` terminator. Returns null when `byte` does not belong to an
-    /// OSC 11 tail so normal input handling runs on it without losing keys.
-    fn feedOsc11Resync(self: *Monitor, byte: u8, now_ms: i64) ?FeedResult {
-        switch (self.osc11_resync) {
-            .none => return null,
-            .escape => {
-                self.osc11_resync = .none;
-                self.osc11_resync_bytes = 0;
-                self.osc11_resync_deadline_ms = 0;
-                if (byte == '\\') return .consumed;
-                self.candidate[0] = 0x1b;
-                self.candidate_len = 1;
-                self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
-                return null;
-            },
-            .body => {
-                if (byte == 0x07) {
-                    self.osc11_resync = .none;
-                    self.osc11_resync_bytes = 0;
-                    return .consumed;
-                }
-                if (byte == 0x1b) {
-                    self.osc11_resync = .escape;
-                    self.osc11_resync_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
-                    return .pending;
-                }
-                if (isOsc11TailByte(byte)) {
-                    self.osc11_resync_bytes += 1;
-                    if (self.osc11_resync_bytes >= max_osc11_resync_bytes) {
-                        self.osc11_resync = .none;
-                        self.osc11_resync_bytes = 0;
-                    }
-                    return .consumed;
-                }
-                self.osc11_resync = .none;
-                self.osc11_resync_bytes = 0;
-                return null;
-            },
-        }
-    }
-
     fn deferCandidate(self: *Monitor) void {
         if (self.candidate_len == 0) return;
         std.debug.assert(self.deferred_start == self.deferred_len);
@@ -782,13 +715,6 @@ const light_response = "\x1b[?997;2n";
 const response_fence = "\x1b[?1;2c";
 const osc11_certain_prefix = "\x1b]11;";
 const osc11_prefix = "\x1b]11;rgb:";
-
-fn isOsc11TailByte(byte: u8) bool {
-    return switch (byte) {
-        '0'...'9', 'a'...'f', 'A'...'F', 'r', 'g', 'R', 'G', '/', ':', '#', ';' => true,
-        else => false,
-    };
-}
 
 fn forwardByte(byte: u8) FeedResult {
     var forwarded = ForwardBytes{};
@@ -2092,28 +2018,6 @@ test "theme monitor completes an OSC 11 reply split by 150ms without leaking its
         try std.testing.expectEqual(@as(u8, 0xbb), update.rgb.?.r);
     }
 
-    // Even if an OSC 11 reply stalls past its full timeout, its late tail and BEL/ST must not leak.
-    for ([_][]const u8{ "bbbb/cccc/dddd\x07", "bbbb/cccc/dddd\x1b\\" }) |late_tail| {
-        var monitor = Monitor{};
-        monitor.start();
-        for ("\x1b]11;rgb:") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
-        monitor.poll(background_response_timeout_ms);
-        try std.testing.expect(monitor.takeDeferredByte() == null);
-
-        for (late_tail) |byte| {
-            try std.testing.expect(switch (monitor.feed(byte, background_response_timeout_ms + 50)) {
-                .pending, .consumed => true,
-                .forward, .clipboard_packet, .clipboard_mode, .image_support => false,
-            });
-        }
-        // Real user typing right after the late tail still goes through untouched.
-        const forwarded = switch (monitor.feed('h', background_response_timeout_ms + 60)) {
-            .forward => |bytes| bytes,
-            else => return error.TestExpectedForward,
-        };
-        try std.testing.expectEqualStrings("h", forwarded.slice());
-    }
-
     // A split right after `ESC ] 11 ;` (before `rgb:`) also completes cleanly.
     {
         var monitor = Monitor{};
@@ -2143,18 +2047,31 @@ test "theme monitor completes an OSC 11 reply split by 150ms without leaking its
         };
         try std.testing.expectEqualStrings("\x1b[A", forwarded.slice());
     }
+}
 
-    // A lone Escape key pressed during OSC 11 resync still reaches the decoder after the Escape timeout.
-    {
+test "theme monitor never eats user typing after an unterminated OSC 11 times out" {
+    for ([_][]const u8{ "abc", "/exit", "deadline 123: ok", "Z" }) |typed| {
+        errdefer std.log.err("typed={s}", .{typed});
         var monitor = Monitor{};
         monitor.start();
-        for ("\x1b]11;rgb:") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
-        monitor.poll(osc11_idle_timeout_ms);
-        try std.testing.expect(monitor.feed(0x1b, osc11_idle_timeout_ms + 10) == .pending);
-        try std.testing.expect(monitor.hasPendingInput());
-        monitor.poll(osc11_idle_timeout_ms + 10 + response_idle_timeout_ms);
-        try std.testing.expectEqual(@as(?u8, 0x1b), monitor.takeDeferredByte());
-        try std.testing.expect(monitor.consumeDeferredInputDispatch());
+        for ("\x1b]11;rgb:1234") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+        // After 600 ms (well past the burst timeout), the unterminated OSC 11 must be dropped
+        // and no resync state may eat any subsequent typed character.
+        monitor.poll(600);
+        try std.testing.expect(monitor.takeDeferredByte() == null);
         try std.testing.expect(!monitor.hasPendingInput());
+
+        var out: [32]u8 = undefined;
+        var out_len: usize = 0;
+        for (typed) |byte| {
+            switch (monitor.feed(byte, 610)) {
+                .forward => |forwarded| {
+                    @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                    out_len += forwarded.len;
+                },
+                else => return error.TestExpectedForward,
+            }
+        }
+        try std.testing.expectEqualStrings(typed, out[0..out_len]);
     }
 }

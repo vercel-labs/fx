@@ -34,9 +34,10 @@ const discarded_sgr_mouse_stage: u8 = 13;
 const discarded_x10_mouse_stage: u8 = 14;
 const control_sequence_discard_stage: u8 = 15;
 const kitty_escape_event_type_stage: u8 = 16;
-const osc_string_stage: u8 = 17;
+const osc_code_stage: u8 = 17;
 const control_string_escape_stage: u8 = 18;
 const st_string_stage: u8 = 19;
+const osc_payload_stage: u8 = 20;
 const sgr_mouse_max_bytes: u8 = 18;
 const kitty_up_key: u16 = 57352;
 const kitty_down_key: u16 = 57353;
@@ -390,7 +391,8 @@ pub fn isControlSequenceDiscardStage(stage: u8) bool {
 
 pub fn isControlStringStage(stage: u8) bool {
     return switch (baseEscapeStage(stage)) {
-        osc_string_stage,
+        osc_code_stage,
+        osc_payload_stage,
         control_string_escape_stage,
         st_string_stage,
         => true,
@@ -402,33 +404,43 @@ pub fn isControlStringEscapeStage(stage: u8) bool {
     return baseEscapeStage(stage) == control_string_escape_stage;
 }
 
-/// Whether the decoder is inside a control string with payload bytes (or its
-/// closing ESC before `\`), as opposed to a bare two-byte introducer that may
-/// be a legacy Alt+key press.
-pub fn isControlStringPayloadStage(stage: u8, payload_len: u16) bool {
-    return switch (baseEscapeStage(stage)) {
-        osc_string_stage, st_string_stage => payload_len > 0,
-        control_string_escape_stage => true,
-        else => false,
+/// Whether the decoder is inside a control string or CSI discard burst that
+/// abandons on a short inter-byte gap so typing after a cut reply is never lost.
+pub fn isControlStringBurstStage(stage: u8) bool {
+    return isControlSequenceDiscardStage(stage) or isControlStringStage(stage);
+}
+
+/// Whether `byte` breaks an in-progress OSC numeric code before `;`
+/// (`ESC ] <digits> ; ...`), such as `ESC ] a` (Alt+]) or `ESC ] 11 Z`.
+pub fn breaksOscCode(stage: u8, byte: u8) bool {
+    if (baseEscapeStage(stage) != osc_code_stage) return false;
+    return switch (byte) {
+        '0'...'9', ';', 0x07, 0x18, 0x1a, 0x1b => false,
+        else => true,
     };
 }
 
-/// Whether the decoder is past the first `;` or `:` of a multi-parameter CSI
-/// sequence (modified keys, modifyOtherKeys, Kitty CSI u, CPR).
-pub fn isMultiParamCsiStage(stage: u8) bool {
-    return switch (baseEscapeStage(stage)) {
-        5, 6, kitty_escape_event_type_stage => true,
+/// Whether the first byte after an ST control-string introducer (`ESC P`,
+/// `ESC _`, `ESC ^`, `ESC X`) should be buffered for Alt-chord replay if no
+/// `ESC \` arrives within the burst timeout.
+pub fn shouldBufferAltStringReplay(stage: u8, introducer: u16, payload_len: u16, byte: u8) bool {
+    if (baseEscapeStage(stage) != st_string_stage or payload_len != 0 or hasMetaPrefix(stage) or introducer > 0xFF) return false;
+    if (byte == 0x1b or byte == 0x18 or byte == 0x1a) return false;
+    return switch (@as(u8, @intCast(introducer))) {
+        '_' => byte != 'G',
+        'P' => !((byte >= 0x20 and byte <= 0x3f) or byte == 'q'),
+        '^', 'X' => true,
         else => false,
     };
 }
 
 /// If a control-string introducer (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`, `ESC X`)
-/// timed out with zero payload bytes, return its legacy Alt chord so a user
+/// ended with zero payload bytes, return its legacy Alt chord so a user
 /// shortcut bound to that key still works without leaking text.
 pub fn controlStringIntroducerAltChord(stage: u8, introducer: u16, payload_len: u16) ?shortcut_rules.Chord {
     if (payload_len != 0 or hasMetaPrefix(stage) or introducer > 0xFF) return null;
     return switch (baseEscapeStage(stage)) {
-        osc_string_stage, st_string_stage => shortcut_rules.fromLegacyAlt(@intCast(introducer)),
+        osc_code_stage, st_string_stage => shortcut_rules.fromLegacyAlt(@intCast(introducer)),
         else => null,
     };
 }
@@ -650,7 +662,7 @@ pub fn consumeKeyReport(
             }
             if (byte == ']') {
                 chord.* = null;
-                setBaseEscapeStage(stage, osc_string_stage);
+                setBaseEscapeStage(stage, osc_code_stage);
                 param.* = byte;
                 param2.* = 0;
                 mouse.reset();
@@ -975,8 +987,30 @@ pub fn consumeKeyReport(
             }
             return beginControlSequenceDiscard(stage, param, param2, mouse, byte);
         },
-        // OSC string: `ESC ] ... (BEL | ESC \)`.
-        osc_string_stage => {
+        // OSC numeric code before `;`: `ESC ] <digits> ; ...`.
+        osc_code_stage => {
+            if (byte == 0x07 or byte == 0x18 or byte == 0x1a) {
+                resetMouseEscapeDecode(stage, param, param2, mouse);
+                return .ignore;
+            }
+            if (byte == 0x1b) {
+                setBaseEscapeStage(stage, control_string_escape_stage);
+                return null;
+            }
+            if (byte == ';') {
+                setBaseEscapeStage(stage, osc_payload_stage);
+                if (param2.* < std.math.maxInt(u16)) param2.* += 1;
+                return null;
+            }
+            if (byte >= '0' and byte <= '9') {
+                if (param2.* < std.math.maxInt(u16)) param2.* += 1;
+                return null;
+            }
+            resetMouseEscapeDecode(stage, param, param2, mouse);
+            return .ignore;
+        },
+        // OSC payload after `;`: `ESC ] <digits> ; ... (BEL | ESC \)`.
+        osc_payload_stage => {
             if (byte == 0x07 or byte == 0x18 or byte == 0x1a) {
                 resetMouseEscapeDecode(stage, param, param2, mouse);
                 return .ignore;
