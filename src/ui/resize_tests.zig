@@ -20326,3 +20326,90 @@ test "partial streaming prefix on screen bottom reaches scrollback whole when sc
     }
     try std.testing.expect(found_complete);
 }
+
+test "closing Ctrl+O after job-control resume while streaming writes every line in order to scrollback and view" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    const line_count: usize = 40;
+    const sizes = [_][2]u16{ .{ 80, 24 }, .{ 100, 30 } };
+
+    for (sizes) |size| {
+        const cols = size[0];
+        const rows_count = size[1];
+        var h = try Harness.init(alloc, cols, rows_count, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(cols, rows_count);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+
+        // Seed shell output above fx and initial streamed line 1 before Ctrl+O.
+        try screen.feed("SHELL_BEFORE_1\r\nSHELL_BEFORE_2\r\n");
+        try h.shell.initViewport(&h.metrics, 3);
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "STREAM_LINE_01\n", .unknown_raw);
+        try fillFrame(&h, &screen, &input, &approval);
+
+        // Open Ctrl+O while only line 1 has been written to the primary screen.
+        var terminal = shell_runtime.TerminalState{};
+        try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+        try capturePhysicalFrameInto(&h, &screen);
+        try std.testing.expect(terminal.fullTranscriptScreenActive());
+
+        // Simulate Ctrl+Z (leave alt screen + shell output during suspend) then
+        // fg (reanchor primary viewport below shell cursor + restore Ctrl+O).
+        const suspended_owner = terminal.alternate_screen_owner;
+        try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.full_transcript, suspended_owner);
+        try h.shell.writeTerminalBytes(&h.metrics, "\x1b[?1049l");
+        terminal.alternate_screen_owner = .none;
+        h.shell.screenChanged();
+        try capturePhysicalFrameInto(&h, &screen);
+        try screen.feed("\r\nSHELL_DURING_SUSPEND\r\n");
+        try h.shell.reanchorAfterJobControlResume(&h.metrics, rows_count);
+        try h.shell.writeTerminalBytes(&h.metrics, "\x1b[?1049h\x1b[2J\x1b[H");
+        terminal.alternate_screen_owner = .full_transcript;
+        h.shell.screenChanged();
+        try capturePhysicalFrameInto(&h, &screen);
+
+        // Lines 2..40 finish streaming while the restored Ctrl+O stays open.
+        for (2..line_count + 1) |i| {
+            var line_buf: [32]u8 = undefined;
+            const line = try std.mem.print(&line_buf, "STREAM_LINE_{d:0>2}\n", .{i});
+            _ = try h.shell.appendRawTranscriptEntryClassified(alloc, line, .unknown_raw);
+        }
+
+        // Close Ctrl+O and pump inline frames until history catch-up finishes.
+        try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+        try capturePhysicalFrameInto(&h, &screen);
+        try fillFrame(&h, &screen, &input, &approval);
+        var pump: usize = 0;
+        while (!try fillWritten(&h)) : (pump += 1) {
+            if (pump >= 16) return error.TestRowsNeverWritten;
+            try fillFrame(&h, &screen, &input, &approval);
+        }
+
+        var all = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+        defer freeFillRows(alloc, &all);
+
+        var shell_before_seen = false;
+        var shell_during_idx: ?usize = null;
+        for (all.items, 0..) |row, idx| {
+            if (std.mem.find(u8, row, "SHELL_BEFORE_1") != null) shell_before_seen = true;
+            if (std.mem.find(u8, row, "SHELL_DURING_SUSPEND") != null) shell_during_idx = idx;
+        }
+        try std.testing.expect(shell_before_seen);
+        const after_suspend = shell_during_idx orelse return error.TestMissingShellDuringSuspend;
+
+        // Every line STREAM_LINE_01..40 must appear once, in exact order, after the suspend marker.
+        var found: usize = 0;
+        for (all.items[after_suspend + 1 ..]) |row| {
+            if (std.mem.find(u8, row, "STREAM_LINE_") == null) continue;
+            var want_buf: [32]u8 = undefined;
+            const want = try std.mem.print(&want_buf, "STREAM_LINE_{d:0>2}", .{found + 1});
+            try std.testing.expectEqualStrings(want, row);
+            found += 1;
+        }
+        try std.testing.expectEqual(line_count, found);
+    }
+}
