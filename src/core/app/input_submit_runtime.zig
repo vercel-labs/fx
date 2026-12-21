@@ -1612,11 +1612,12 @@ pub fn SubmitRuntime(comptime App: type) type {
                 }
                 app.shell.render_requests.request(.footer);
             };
-            recordAcceptedSlashCommandHistory(
-                app,
-                max_prompt_history,
-                command_copy,
-            );
+            // Side questions do not become durable accepted input or command recall.
+            const command = knownSlashCommand(app, command_copy);
+            if (command == null or command.?.kind != .side_question) {
+                recordAcceptedSlashCommandHistory(app, max_prompt_history, command_copy);
+            }
+
             try App.handleCommand(app, command_copy);
         }
 

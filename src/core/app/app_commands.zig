@@ -461,6 +461,7 @@ pub fn Handlers(comptime App: type) type {
                 .reset_session = commandResetSession,
                 .resume_session = commandResumeSession,
                 .fork_session = commandForkSession,
+                .side_question = commandSideQuestion,
 
                 .show_help = commandShowHelp,
                 .login = commandLogin,
@@ -758,6 +759,11 @@ pub fn Handlers(comptime App: type) type {
             }
             closeFooterMenus(app);
             try app_session_runtime.Runtime(App).openForkMenu(app, agents.screenAgentOf(app));
+        }
+
+        fn commandSideQuestion(ctx: *anyopaque, question: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            if (comptime @hasDecl(App, "askSideQuestion")) try app.askSideQuestion(question);
         }
 
         fn commandRenameSession(ctx: *anyopaque, rest: []const u8) !void {
