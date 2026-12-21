@@ -59,6 +59,12 @@ pub const SemanticPresentationSink = struct {
     /// is the allocator that made its buffers. Null when the sink shows no tail,
     /// so the stream builds no preview for it.
     assistant_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, update: AssistantTailUpdate) anyerror!void,
+    /// Optional atomic delivery of committed rendered text together with its
+    /// replacement provisional tail from the same chunk, so no frame renders
+    /// between committing the text and installing its replacement tail.
+    /// Takes ownership of `update` only when it returns successfully; `text` is
+    /// borrowed for the duration of the call.
+    text_and_tail: ?*const fn (ctx: *anyopaque, alloc: Allocator, text: []const u8, update: AssistantTailUpdate) anyerror!void = null,
     /// How provisional previews render the unfinished last line.
     open_line_preview: assistant_presentation.OpenLinePreview = .decided,
 };
@@ -789,12 +795,7 @@ fn publishAssistantChunkResolved(stream_ctx: *StreamChunkContext, chunk: []const
                 .code = self.semantic_code_completion,
                 .thematic_rule = self.semantic_thematic_rule_completion,
             });
-            if (self.out.items.len > 0) {
-                try self.stream_ctx.hooks.push_text(self.stream_ctx.hooks.ctx, .{ .assistant_rendered = self.out.items });
-                self.stream_ctx.recordTextOutput(self.out.items);
-                self.out.clearRetainingCapacity();
-            }
-            try sendAssistantTail(self.stream_ctx);
+            try emitCommittedTextAndTail(self.stream_ctx, self.out);
         }
     };
     var emit_state = EmitState{
@@ -929,9 +930,54 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
         },
         .assistant_tail => |tail| eventSlicesEqual(tail.events, b.assistant_tail.events),
         .staged_assistant_tail => |staged| staged.mode == b.staged_assistant_tail.mode and
+            std.mem.eql(u8, staged.committed_text, b.staged_assistant_tail.committed_text) and
             std.mem.eql(u8, staged.prefix_delta, b.staged_assistant_tail.prefix_delta) and
             eventSlicesEqual(staged.events, b.staged_assistant_tail.events),
     };
+}
+
+/// Delivers one chunk's newly committed text and replacement provisional tail.
+/// When a sink accepts atomic `text_and_tail` delivery and a non-empty tail
+/// remains after the committed text, both travel as one presentation step so no
+/// frame can render with the provisional tail erased in between
+/// (`tests/tla/assistant_stream/StreamTail.tla` `RevealNeverShrinks`).
+fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList(u8)) !void {
+    if (comptime assistant_presentation.builds_previews) {
+        if (out.items.len > 0) {
+            if (stream_ctx.semantic_presentation) |sink| {
+                if (sink.text_and_tail != null) {
+                    const alloc = stream_ctx.alloc;
+                    var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+                    defer deinitEventList(alloc, &tail);
+                    stream_ctx.tail_previews_built += 1;
+                    _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
+                    if (tail.items.len > 0) {
+                        try deliverCommittedTextWithAssistantTail(
+                            sink,
+                            stream_ctx,
+                            out.items,
+                            .{ .events = try tail.toOwnedSlice(alloc) },
+                        );
+                        out.clearRetainingCapacity();
+                        return;
+                    }
+                    try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
+                    stream_ctx.recordTextOutput(out.items);
+                    out.clearRetainingCapacity();
+                    if (sink.assistant_tail != null and !tailAlreadyShown(stream_ctx, tail.items)) {
+                        try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    if (out.items.len > 0) {
+        try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
+        stream_ctx.recordTextOutput(out.items);
+        out.clearRetainingCapacity();
+    }
+    try sendAssistantTail(stream_ctx);
 }
 
 pub fn flushAssistantStream(stream_ctx: *StreamChunkContext) !void {
@@ -1004,6 +1050,27 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
+}
+
+/// Hands `text` and `update` to the sink as one atomic step and keeps a copy of
+/// the open tail events to compare the next tail with. A failed send keeps the
+/// last tail sent and frees `update` so the sink never retains it.
+fn deliverCommittedTextWithAssistantTail(
+    sink: SemanticPresentationSink,
+    stream_ctx: *StreamChunkContext,
+    text: []const u8,
+    update: AssistantTailUpdate,
+) !void {
+    const alloc = stream_ctx.alloc;
+    errdefer update.deinit(alloc);
+    var sent: std.ArrayList(assistant_presentation.Event) = .empty;
+    errdefer deinitEventList(alloc, &sent);
+    try appendClonedEvents(alloc, &sent, update.events);
+    try sink.text_and_tail.?(sink.ctx, alloc, text, update);
+    deinitEventList(alloc, &stream_ctx.sent_tail);
+    stream_ctx.sent_tail = sent;
+    stream_ctx.recordTextOutput(text);
+    stream_ctx.committed_since_tail = false;
 }
 
 /// Hands `update` to the sink and keeps a copy of its open tail events to
