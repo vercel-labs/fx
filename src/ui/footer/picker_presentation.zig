@@ -1412,7 +1412,7 @@ fn slashSkillCell(skill: skill_runtime.Skill, column: usize, include_metadata: b
     return switch (column) {
         0 => skill.name,
         1 => skill.description,
-        else => if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
+        else => if (include_metadata) skill_runtime.skillSourceShortLabel(skill.source) else "",
     };
 }
 
@@ -1564,7 +1564,7 @@ fn composeSkillCompletionOptionRow(
         try row.append(alloc, ' ');
     }
 
-    const source = skill_runtime.skillShortLabel(skill);
+    const source = skill_runtime.skillSourceShortLabel(skill.source);
     if (before_label_width + visible < width_usize) {
         try row.appendSlice(alloc, ui_render.dim_style);
         const desc_remaining: u16 = @intCast(width_usize - before_label_width - visible);

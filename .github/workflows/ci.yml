@@ -284,9 +284,6 @@ jobs:
       - name: Test the libfx boundary check
         run: python3 -m unittest scripts.tests.test_check_libfx_boundary
 
-      - name: Check mod store boundary
-        run: ./scripts/check-mods-store-boundary.sh
-
       - name: Check for unused imports
         run: ./scripts/check-unused-imports.sh
 
@@ -481,7 +478,7 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/tui_close/check.sh design-a design-b mutant-a-early-uninstall mutant-a-minimal-handler design-c current-unbounded-join mutant-c-no-deadline hangup-design-c
 
       - name: Model-check CLI hang-up
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b effects-design-a effects-current
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b
 
       - name: Model-check the terminal lifecycle
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/terminal/check.sh TerminalLifecycle
@@ -2132,7 +2129,6 @@ jobs:
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-live-steering-boundary.sh
-            scripts/check-mods-store-boundary.sh
             scripts/check-process-door-boundary.sh
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
@@ -2182,7 +2178,6 @@ jobs:
             tests/tla/live_steering/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
-            tests/tla/mods/check.sh
             tests/tla/recovery/check.sh
             tests/tla/sdk/check.sh
             tests/tla/session/check.sh

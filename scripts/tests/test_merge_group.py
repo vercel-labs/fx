@@ -255,10 +255,10 @@ class MergeGroupTests(unittest.TestCase):
                 with self.subTest(workflow=path.name, event=event):
                     self.assertFalse(cancels_in_progress(workflow, event))
             checked.add(path.name)
-        self.assertLessEqual({"ci.yml", "bench.yml", "tla-mcp-call.yml", "tla-mods.yml"}, checked)
+        self.assertLessEqual({"ci.yml", "bench.yml", "tla-mcp-call.yml"}, checked)
 
     def test_a_pull_request_still_cancels_its_running_run(self) -> None:
-        for file in ("ci.yml", "bench.yml", "tla-mcp-call.yml", "tla-mods.yml"):
+        for file in ("ci.yml", "bench.yml", "tla-mcp-call.yml"):
             with self.subTest(file):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
                 self.assertTrue(cancels_in_progress(workflow, "pull_request"))

@@ -153,7 +153,6 @@ const app_skills_install_job_runtime = @import("core/app/app_skills_install_job_
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
-const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
 const skill_runtime = @import("core/skills/skill_runtime.zig");
 const cli_surface = @import("core/cli/cli_surface.zig");
@@ -539,7 +538,7 @@ const App = struct {
     }
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
-        var registry = builtin_commands.slashRegistry();
+        var registry = builtin_commands.slash_registry;
         if (!self.monitor_enabled) registry = registry.withoutMonitorInMenu();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
@@ -911,7 +910,6 @@ const App = struct {
     status_note: status_note.Note = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
-    mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
     theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
     /// (app_render_runtime.zig `redrawInTheme`).
@@ -1744,9 +1742,8 @@ const App = struct {
         shutdown_trace.begin("left_tasks_end");
         if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(handover_ms);
         cache_warmer.finishLeftForExit(handover_ms);
-        // The `/mods` jobs' commands and every other child stop here by how
-        // each stops (`process_group.stopEvery`), and the tool images the
-        // terminal drew go (`closer.setRemoveFiles`).
+        // Every child stops here by how each stops (`process_group.stopEvery`),
+        // and the tool images the terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -1907,12 +1904,6 @@ const App = struct {
         if (comptime experiment_build.included) self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
-        if (comptime host_profile.mods and !build_options.libfx) {
-            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
-            // stop. Mod MCP servers stop in the MCP step above.
-            shutdown_trace.begin("mods_stop");
-            self.mods.deinit();
-        }
         if (comptime !build_options.libfx) self.theme_source.deinit(self.alloc);
         RenderAppRuntime.releaseAppliedThemes(self);
         self.launch_completion.deinit();
@@ -3049,30 +3040,6 @@ const App = struct {
 
     pub fn takeStartupTrustNotice(self: *App) Allocator.Error!?[]const u8 {
         return self.mcp.takeStartupTrustNotice(self.alloc, self.workspace_root);
-    }
-
-    pub fn runModVerbs(self: *App, rest: []const u8) !void {
-        if (comptime build_options.libfx or !host_profile.mods) return;
-        try self.mods.runVerbs(io_mod.homeDir() orelse "", rest);
-    }
-
-    pub fn takeModNotices(self: *App) if (build_options.libfx) []struct { text: []u8, warning: bool } else []app_mods_runtime.ModNotice {
-        if (comptime build_options.libfx or !host_profile.mods) return &.{};
-        return self.mods.takeNotices();
-    }
-
-    pub fn takeModSkillsRefresh(self: *App) bool {
-        if (comptime build_options.libfx or !host_profile.mods) return false;
-        return self.mods.takeSkillsRefresh();
-    }
-
-    pub fn takeModMcpReload(self: *App) bool {
-        if (comptime build_options.libfx or !host_profile.mods) return false;
-        return self.mods.takeMcpReload();
-    }
-
-    pub fn requestMcpHostReload(self: *App) void {
-        self.mcp.requestHostReload();
     }
 
     pub fn openMcpHostMenu(self: *App) void {
@@ -4776,7 +4743,6 @@ const App = struct {
         if (try app_commands.Handlers(App).collectInfoPanelFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
-        if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
@@ -5762,7 +5728,7 @@ fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
     const style = topLevelHelpStyle(raw_env);
     var buffer: [builtin_commands.top_level_help_fast_buffer_bytes]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    // The registry reads the profile to know whether mods are on.
+    // The registry reads the profile to know whether `experimental.child_cooperation` is on.
     io_mod.setRawEnviron(raw_env);
     const text = try command_specs.renderTopLevelHelpWithStyle(
         fixed.allocator(),
@@ -6036,8 +6002,6 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
             // `fx hook test` starts the hook commands as child processes.
             return effective_args.len >= 2 and std.mem.eql(u8, effective_args[1], "test");
         }
-        // `add` and `update` run git, and starting a program allocates.
-        if (std.mem.eql(u8, command, "mod") or std.mem.eql(u8, command, "mods")) return true;
     }
     return std.mem.eql(u8, command, "slack") or
         std.mem.eql(u8, command, "login") or
@@ -6067,8 +6031,6 @@ test "auth and upgrade commands use early threaded io without full entry config"
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "teams")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "provider")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "usage")}));
-    try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mod"), "add", "https://example.com/glm.git" }));
-    try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mods"), "update" }));
 }
 
 test "fx hook test uses early threaded io, and the other hook verbs do not" {
@@ -7655,8 +7617,8 @@ test "app teardown names each step that can wait when it starts" {
         "cache_warmer_close",     "finished_prompts_settle", "background_runtimes_end", "children_close",
         "left_tasks_end",         "session_close",           "transcript_loads_stop",   "persistence_finalize",
         "hook_job_join",          "trace_job_join",          "skills_install_join",     "folder_trust_stop",
-        "mcp_children_terminate", "mods_stop",               "file_index_join",         "hook_runtimes_stop",
-        "credentials_save",       "workspace_stop",
+        "mcp_children_terminate", "file_index_join",         "hook_runtimes_stop",      "credentials_save",
+        "workspace_stop",
     });
 }
 
@@ -8919,13 +8881,6 @@ test {
     _ = @import("core/auth/command_token.zig");
     _ = @import("core/auth/command_helper.zig");
     _ = @import("core/auth/command_auth.zig");
-    _ = @import("core/mods/manifest.zig");
-    _ = @import("core/mods/mod_pins.zig");
-    _ = @import("core/mods/pins.zig");
-    _ = @import("core/mods/source.zig");
-    _ = @import("core/mods/mods.zig");
-    _ = @import("core/mods/verbs.zig");
-    _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/provider_picker_runtime.zig");
     _ = @import("core/workspace/context_contract.zig");
     _ = @import("core/workspace/subagent_turn_metrics.zig");

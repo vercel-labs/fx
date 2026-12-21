@@ -455,7 +455,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
-    ("src/core/app/app_mods_runtime.zig", "startVerbs"),
     ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
     ("src/core/app/app_session_runtime.zig", "installDetached"),
     ("src/core/auth/auth_runtime.zig", "leaveForExit"),
@@ -779,15 +778,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "A type in a private live steering file has no public methods: State's fields reach every caller, so a "
             "method there would be a second operation. Give the front door a top-level function instead:",
             allowed=("src/core/live_steering/live_steering.zig",),
-        ),
-    ),
-    "mods-store": (
-        OwnImports(
-            ("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
-            "The mod store builds standalone for its TLA+ labs, so store.zig, pins.zig, and manifest.zig may import only std, builtin, and each other:",
-            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
-            own=False,
-            paths=("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
         ),
     ),
     "process-door": (

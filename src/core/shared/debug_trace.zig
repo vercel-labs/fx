@@ -120,7 +120,7 @@ const scope_blob: []const u8 =
     "cache_warming\x00catalog\x00remote run\x00pacer\x00doctor\x00context\x00" ++
     "notifications\x00full_transcript\x00profile\x00indexer\x00stream\x00skills\x00" ++
     "terminal\x00terminal_client\x00interrupt\x00toolbox\x00native_clear\x00transcript_window\x00" ++
-    "terminal_store\x00mods\x00frame_schedule\x00frame_commit\x00transcript\x00credits\x00" ++
+    "terminal_store\x00frame_schedule\x00frame_commit\x00transcript\x00credits\x00" ++
     "provider\x00prompt_history\x00sse\x00gemini_api_key\x00stored_key\x00remote setup\x00" ++
     "rex_rule\x00command_auth\x00ask\x00cli_ask\x00ui_observer\x00history\x00" ++
     "command_output\x00usage\x00herdr\x00context_compaction\x00compaction\x00program_status\x00" ++
@@ -133,7 +133,7 @@ const scope_blob: []const u8 =
     "event_loop\x00frame_owner_violation\x00question\x00transcript.block_gap\x00transcript.sgr_drop_partial_tail\x00paint.rows\x00" ++
     "transcript_retention\x00transcript.visual_epoch_reset\x00transcript.raw_class\x00transcript.stream_new_turn\x00";
 
-const scope_count: usize = 124;
+const scope_count: usize = 123;
 
 const scope_offsets: [scope_count + 1]u16 = blk: {
     @setEvalBranchQuota(20_000);

@@ -132,7 +132,7 @@ Paths in this table are relative to `src/`.
 | Team selection | `core/team_readiness/` decides which teams are available and what a selection means. Callers perform I/O. |
 | Providers | `gateway/` owns transport and provider differences. Ask `CapabilityResolver.answered()` in `core/gateway/gateway_provider.zig` about catalog state. Apply `GatewayRouting` in `core/config/model_capabilities.zig` rather than setting request routing by hand. |
 | MCP | `mcp/` is the engine, dependent only on `std` and itself. Inject services through `mcp/host.zig`. `core/mcp_host/` connects it to fx. Shared types, config, schema checks, search, and naming belong in `core/mcp/`. |
-| Hooks and pure helpers | `hooks/` receives services through `host.zig` and uses `core/regex/` for matching. Keep regex matching allocation-free and `core/images/image_fit/` independent of the host. `core/mods/store.zig`, `pins.zig`, and `manifest.zig` build independently of the app. |
+| Hooks and pure helpers | `hooks/` receives services through `host.zig` and uses `core/regex/` for matching. Keep regex matching allocation-free and `core/images/image_fit/` independent of the host. |
 | ACP and SDK | `acp/` owns the JSON-RPC server. `wasm_core_main.zig` and `napi_core_main.zig` must not import `ui/` or `core/app/`, even indirectly. `wasm_term_main.zig` is the terminal app. Put shared engine code under `core/`, outside `core/app/`. |
 
 ### Process and network lifetime
@@ -207,7 +207,7 @@ CI can skip a model or omit its planted defects. Check these cases explicitly:
 * Before changing the login store in `src/core/auth/`, run `tests/tla/auth/check.sh` with no arguments, which also checks the other auth models. A pull request runs only `--ci pr`, and only for a change that `scripts/detect-ci-need.sh` finds: `LoginPerTeam.tla`'s store configs and the store's planted bugs, about 14 minutes of TLC on 8 CPUs. Every push to `main` runs all of its configs in three parts.
 * For managed execution, run `tests/tla/managed_execution/check.sh` and the Bun drivers under `tests/tla/drivers/managed_execution/`: `walk.ts --self-check`, `binary.ts --self-check`, and `stress.ts`.
 * For `appendMcpConfigs` in `src/acp/sessions.zig`, run `tests/tla/mcp_host/check.sh --model ConfigEdit` and `bun test ./tests/tla/drivers/mcp_host/config-edit.test.ts`. For ACP model changes, run the corresponding `check-spec.ts`.
-* For the MCP call bridge, custom provider connections, or mod store, check the matching workflow in `.github/workflows/`: `tla-mcp-call.yml`, `tla-configured-provider.yml`, or `tla-mods.yml`. Run the full checks or request the corresponding `ci:tla-*` label. Don't assume a normal PR run includes them.
+* For the MCP call bridge or custom provider connections, check the matching workflow in `.github/workflows/`: `tla-mcp-call.yml` or `tla-configured-provider.yml`. Run the full checks or request the corresponding `ci:tla-*` label. Don't assume a normal PR run includes them.
 * For session format changes, run `tests/e2e/session-compat/run.sh` after building. It downloads the stable binary and tests opening and resuming sessions in both directions (R3.5).
 
 ## Reproducing render bugs
