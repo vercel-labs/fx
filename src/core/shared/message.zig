@@ -36,6 +36,7 @@ pub const Message = struct {
     tool_result_status: ?types.PersistedToolStatus = null,
     tool_result_memory: ?types.ToolResultMemory = null,
     permission_feedback: bool = false,
+    permission_feedback_tool_call_id: ?[]const u8 = null,
     owns_content: bool = false,
     owns_tool_calls: bool = false,
 

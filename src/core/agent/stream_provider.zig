@@ -454,6 +454,7 @@ pub fn validate_prompt_lanes(
             instruction.tool_result_status != null or
             instruction.tool_result_memory != null or
             instruction.permission_feedback or
+            instruction.permission_feedback_tool_call_id != null or
             instruction.context_note)
         {
             return error.InvalidProviderPrompt;
@@ -1534,6 +1535,16 @@ test "stream provider rejects non-system instructions before serialization" {
         try std.testing.expectEqual(error.InvalidProviderPrompt, err);
     }
     try std.testing.expectEqual(@as(usize, 0), builder.calls);
+
+    const feedback_id_instructions = [_]types.ChatMessage{.{
+        .role = .system,
+        .content = "trusted",
+        .permission_feedback_tool_call_id = "call_1",
+    }};
+    try std.testing.expectError(
+        error.InvalidProviderPrompt,
+        validate_prompt_lanes(&feedback_id_instructions, &messages),
+    );
 }
 
 test "a provider's replies bind where its compaction policy compacts, unless it says which bind itself" {

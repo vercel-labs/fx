@@ -2923,6 +2923,10 @@ pub const ChatMessage = struct {
     /// rebuilt (`tests/tla/session/TurnStream.tla` StampIsBirth).
     tool_result_created_at_ms: ?i64 = null,
     permission_feedback: bool = false,
+    /// In-memory only: links a `permission_feedback` user message to the tool
+    /// call in its step whose persisted result owns it (`execution_memory.zig`).
+    /// Never sent to providers or written to JSON.
+    permission_feedback_tool_call_id: ?[]const u8 = null,
     /// A person's opening prompt, not a report or a resume note. Only for
     /// request presentation, never permission authority or saved data.
     human_prompt: bool = false,

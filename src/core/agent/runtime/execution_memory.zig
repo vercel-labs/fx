@@ -903,7 +903,7 @@ pub fn buildInterruptedExecutionMemory(
                     continue;
                 }
                 if (!entry.permission_feedback and !isSteering(entry)) continue;
-                if (entry.tool_call_id) |source_tool_call_id| {
+                if (entry.permission_feedback_tool_call_id) |source_tool_call_id| {
                     if (execution_memory_helpers.findToolCallById(calls, source_tool_call_id) == null) {
                         continue;
                     }
@@ -1005,9 +1005,9 @@ test "interrupted execution memory retains marked feedback through mixed user ta
         .{ .role = .assistant, .tool_calls = calls[0..] },
         .{ .role = .tool, .content = "first command completed", .tool_call_id = calls[0].id, .tool_name = calls[0].name, .tool_result_status = .success },
         .{ .role = .tool, .content = "second command completed", .tool_call_id = calls[1].id, .tool_name = calls[1].name, .tool_result_status = .success },
-        .{ .role = .user, .content = "first command feedback marker", .tool_call_id = calls[0].id, .permission_feedback = true },
+        .{ .role = .user, .content = "first command feedback marker", .permission_feedback = true, .permission_feedback_tool_call_id = calls[0].id },
         .{ .role = .user, .content = "custom hint", .permission_feedback = false },
-        .{ .role = .user, .content = "second command feedback marker", .tool_call_id = calls[1].id, .permission_feedback = true },
+        .{ .role = .user, .content = "second command feedback marker", .permission_feedback = true, .permission_feedback_tool_call_id = calls[1].id },
     };
 
     const memory = try buildInterruptedExecutionMemory(alloc, &messages, calls[2]);
@@ -3215,7 +3215,7 @@ test "a tool's notice and a Stop hook's message save and come back as the turn s
         .{ .role = .assistant, .tool_calls = &calls },
         .{ .role = .tool, .content = "a", .tool_call_id = "call_a", .tool_name = "read_file", .tool_result_status = .success },
         .{ .role = .tool, .content = "b", .tool_call_id = "call_b", .tool_name = "read_file", .tool_result_status = .success },
-        .{ .role = .user, .content = "allowed once", .tool_call_id = "call_a", .permission_feedback = true },
+        .{ .role = .user, .content = "allowed once", .permission_feedback = true, .permission_feedback_tool_call_id = "call_a" },
         .{ .role = .user, .content = "notice from a tool", .recovery_prompt = true },
         .{ .role = .assistant, .content = "candidate", .standalone_response = true },
         .{ .role = .user, .content = hook, .recovery_prompt = true },
@@ -3293,7 +3293,7 @@ test "a context note between steps keeps every tool result and its feedback (D93
         .{ .role = .tool, .content = "a", .tool_call_id = "call_a", .tool_name = "read_file", .tool_result_status = .success },
         .{ .role = .tool, .content = "b", .tool_call_id = "call_b", .tool_name = "read_file", .tool_result_status = .success },
         contextNote("between steps"),
-        .{ .role = .user, .content = "allowed once", .tool_call_id = "call_b", .permission_feedback = true },
+        .{ .role = .user, .content = "allowed once", .permission_feedback = true, .permission_feedback_tool_call_id = "call_b" },
         .{ .role = .assistant, .tool_calls = &second_calls },
         .{ .role = .tool, .content = "c", .tool_call_id = "call_c", .tool_name = "read_file", .tool_result_status = .success },
     };
@@ -3330,7 +3330,7 @@ test "boundary notes join before the steering the last step ended with, and afte
     const prefix: ChatMessage = .{ .role = .assistant, .content = "Reading the file." };
     const standalone: ChatMessage = .{ .role = .assistant, .content = "A reply that stays.", .standalone_response = true };
     const frame: ChatMessage = .{ .role = .user, .content = agent_frame.report_header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n" };
-    const feedback: ChatMessage = .{ .role = .user, .content = "allowed once", .tool_call_id = "call_a", .permission_feedback = true };
+    const feedback: ChatMessage = .{ .role = .user, .content = "allowed once", .permission_feedback = true, .permission_feedback_tool_call_id = "call_a" };
 
     try std.testing.expectEqual(@as(usize, 0), boundaryNotesStart(&.{}));
     // No steering: the notes join at the end.
@@ -3460,7 +3460,7 @@ test "a turn's messages come back from a save in the order the step loop sent th
                     for (calls) |call| {
                         try live.append(arena, .{ .role = .tool, .content = "ok", .tool_call_id = call.id, .tool_name = call.name, .tool_result_status = .success });
                     }
-                    if (random.boolean()) try live.append(arena, .{ .role = .user, .content = "allowed once", .tool_call_id = calls[0].id, .permission_feedback = true });
+                    if (random.boolean()) try live.append(arena, .{ .role = .user, .content = "allowed once", .permission_feedback = true, .permission_feedback_tool_call_id = calls[0].id });
                     // Vision's outage notice, raised by any call of the step,
                     // joins once every result and the feedback are in. Between
                     // two results it would end the step there, and the save

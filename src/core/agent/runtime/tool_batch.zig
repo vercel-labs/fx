@@ -161,8 +161,8 @@ pub fn appendPermissionFeedback(
         try batch.pending_user_suffix.append(arena, .{
             .role = .user,
             .content = owned,
-            .tool_call_id = source_tool_call_id,
             .permission_feedback = true,
+            .permission_feedback_tool_call_id = source_tool_call_id,
         });
     }
 }
@@ -670,9 +670,10 @@ test "appendPermissionFeedback marks typed approval feedback" {
 
     try std.testing.expectEqual(@as(usize, 1), batch.pending_user_suffix.items.len);
     try std.testing.expect(batch.pending_user_suffix.items[0].permission_feedback);
+    try std.testing.expectEqual(@as(?[]const u8, null), batch.pending_user_suffix.items[0].tool_call_id);
     try std.testing.expectEqualStrings(
         "call_permission",
-        batch.pending_user_suffix.items[0].tool_call_id.?,
+        batch.pending_user_suffix.items[0].permission_feedback_tool_call_id.?,
     );
 }
 
@@ -769,8 +770,62 @@ test "drained batch feedback follows all tool results and keeps its source call"
     try std.testing.expectEqual(.tool, suffix.items[1].role);
     try std.testing.expectEqual(.tool, suffix.items[2].role);
     try std.testing.expectEqual(.user, suffix.items[3].role);
-    try std.testing.expectEqualStrings("call_first", suffix.items[3].tool_call_id.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), suffix.items[3].tool_call_id);
+    try std.testing.expectEqualStrings("call_first", suffix.items[3].permission_feedback_tool_call_id.?);
     try std.testing.expect(suffix.items[3].permission_feedback);
+}
+
+test "drained permission feedback builds valid requests on chat completions, anthropic messages, and gemini interactions" {
+    const chat_completions_protocol = @import("../../../gateway/chat_completions_protocol.zig");
+    const anthropic_messages_protocol = @import("../../../gateway/anthropic_messages_protocol.zig");
+    const gemini_interactions_protocol = @import("../../../gateway/gemini_interactions_protocol.zig");
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var batch = StepBatchState{};
+    var messages: std.ArrayList(ChatMessage) = .empty;
+    var completed_tool_names: std.ArrayList([]u8) = .empty;
+    const calls = [_]ToolCall{
+        .{ .id = "child_0", .name = "write_file", .arguments_json = "{\"path\":\"b.txt\",\"content\":\"x\"}" },
+    };
+
+    try messages.append(arena, .{ .role = .user, .content = "write b.txt" });
+    try appendAssistantToolCallStep(arena, &messages, null, &calls, null);
+    try appendToolResultContent(
+        arena,
+        &messages,
+        &completed_tool_names,
+        &batch,
+        calls[0],
+        "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}",
+        null,
+        .{ .increment_total = false, .status = .failure },
+    );
+    try appendPermissionFeedback(
+        arena,
+        &batch,
+        calls[0].id,
+        &.{"Permission denied by user"},
+    );
+    try drainPendingUserSuffix(arena, &batch, &messages);
+
+    const request: @import("../stream_provider.zig").RequestData = .{
+        .model = "mock-model",
+        .messages = messages.items,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+
+    const chat_body = try chat_completions_protocol.build_request(arena, request, .{});
+    try std.testing.expect(std.mem.find(u8, chat_body, "Permission denied by user") != null);
+
+    const anthropic_body = try anthropic_messages_protocol.build_request(arena, request, .{});
+    try std.testing.expect(std.mem.find(u8, anthropic_body, "Permission denied by user") != null);
+
+    const gemini_body = try gemini_interactions_protocol.build_request(arena, request, .{ .provider = .google });
+    try std.testing.expect(std.mem.find(u8, gemini_body, "Permission denied by user") != null);
 }
 
 test "repeated identical failures escalate from the second failure on" {

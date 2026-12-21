@@ -637,6 +637,88 @@ test "eb03: ChatMessage.input_id leaves configured protocol request bodies byte-
     }
 }
 
+test "ChatMessage.permission_feedback_tool_call_id leaves protocol request bodies byte-identical and keeps non-tool tool_call_id rejected" {
+    const gemini_interactions = @import("gemini_interactions_protocol.zig");
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{
+        \\  "chat": {"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "resp": {"protocol":"openai-responses","base_url":"http://localhost:1234/v1","auth":{"type":"none"}},
+        \\  "anth": {"protocol":"anthropic-messages","base_url":"http://localhost:1234/v1","auth":{"type":"none"}}
+        \\}
+    );
+    defer registry.deinit(alloc);
+
+    const tool_call = types.ToolCall{ .id = "call_1", .name = "write_file", .arguments_json = "{\"path\":\"b.txt\",\"content\":\"x\"}" };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Be concise." }};
+    const without_link = [_]types.ChatMessage{
+        .{ .role = .user, .content = "write b.txt" },
+        .{ .role = .assistant, .tool_calls = &.{tool_call} },
+        .{
+            .role = .tool,
+            .tool_call_id = "call_1",
+            .tool_name = "write_file",
+            .content = "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"user_denied\"}}",
+            .tool_result_status = .failure,
+        },
+        .{ .role = .user, .content = "Permission denied by user", .permission_feedback = true },
+    };
+    var with_link = without_link;
+    with_link[3].permission_feedback_tool_call_id = "call_1";
+
+    for ([_][]const u8{ "chat", "resp", "anth" }) |name| {
+        const definition = registry.get(name).?;
+        const body_without = try build_for(definition, alloc, .{
+            .model = "model",
+            .instructions = &instructions,
+            .messages = &without_link,
+            .tool_choice = .auto,
+            .provider_options = .{},
+        });
+        defer alloc.free(body_without);
+        const body_with = try build_for(definition, alloc, .{
+            .model = "model",
+            .instructions = &instructions,
+            .messages = &with_link,
+            .tool_choice = .auto,
+            .provider_options = .{},
+        });
+        defer alloc.free(body_with);
+        try std.testing.expectEqualStrings(body_without, body_with);
+    }
+
+    const gemini_without = try gemini_interactions.build_request(alloc, .{
+        .model = "gemini-3-flash",
+        .instructions = &instructions,
+        .messages = &without_link,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    }, .{ .provider = .google });
+    defer alloc.free(gemini_without);
+    const gemini_with = try gemini_interactions.build_request(alloc, .{
+        .model = "gemini-3-flash",
+        .instructions = &instructions,
+        .messages = &with_link,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    }, .{ .provider = .google });
+    defer alloc.free(gemini_with);
+    try std.testing.expectEqualStrings(gemini_without, gemini_with);
+
+    var malformed = without_link;
+    malformed[3].tool_call_id = "call_1";
+    const malformed_request: streams.RequestData = .{
+        .model = "model",
+        .instructions = &instructions,
+        .messages = &malformed,
+        .tool_choice = .auto,
+        .provider_options = .{},
+    };
+    try std.testing.expectError(error.InvalidToolHistory, codec.build_request(alloc, malformed_request, .{}));
+    try std.testing.expectError(error.InvalidToolHistory, anthropic_messages.build_request(alloc, malformed_request, .{}));
+    try std.testing.expectError(error.InvalidToolHistory, gemini_interactions.build_request(alloc, malformed_request, .{ .provider = .google }));
+}
+
 // The Fast Talker of live steering v2 on a custom connection: the real
 // attempts send on this adapter, over loopback HTTP, to the URL the
 // connection's settings name (`tests/tla/talker/TalkerCustom.tla`).

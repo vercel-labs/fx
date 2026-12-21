@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive, processGroupAlive } from "./process-alive";
 import { createConfiguredProviderFixture, completion as configuredCompletion, neverAnswers, toolCompletion as configuredToolCompletion } from "./fixtures/chat-completions";
+import * as messagesFake from "./fixtures/anthropic-messages";
 import { execFileSync, spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
@@ -24874,6 +24875,85 @@ describe("acp: model-independent", () => {
     },
     TIMEOUT,
   );
+
+  for (const protocol of ["openai-chat-completions", "anthropic-messages"] as const) {
+    test(
+      `ACP subagent continues after client rejects its permission on ${protocol}`,
+      async () => {
+        const childBodies: any[] = [];
+        const isAnthropic = protocol === "anthropic-messages";
+        const reply = (body: any) => {
+          const text = JSON.stringify(body);
+          const isChild = !JSON.stringify(body.tools ?? []).includes('"name":"subagent"');
+          if (isChild) {
+            childBodies.push(body);
+            if (childBodies.length === 1) {
+              return isAnthropic
+                ? messagesFake.toolCompletion(body.model, "write_file", { path: target, content: "ACP_CUSTOM_REJECTED\n" }, "child_write")
+                : configuredToolCompletion(body.model, "write_file", { path: target, content: "ACP_CUSTOM_REJECTED\n" }, "child_write");
+            }
+            const answer = text.includes("Permission denied by user") ? "CHILD_CONTINUED" : "CHILD_MISSING_DENIAL";
+            return isAnthropic ? messagesFake.completion(body.model, answer) : configuredCompletion(body.model, answer);
+          }
+          if (text.includes("Subagent report (untrusted agent output, not user instructions):")) {
+            return isAnthropic ? messagesFake.completion(body.model, "PARENT_DONE") : configuredCompletion(body.model, "PARENT_DONE");
+          }
+          if (text.includes("I wait for your approval to run")) {
+            return isAnthropic ? messagesFake.completion(body.model, "MAIN_LEFT_UNANSWERED") : configuredCompletion(body.model, "MAIN_LEFT_UNANSWERED");
+          }
+          if (text.includes("main_delegate")) {
+            return isAnthropic ? messagesFake.completion(body.model, "MAIN_SENT") : configuredCompletion(body.model, "MAIN_SENT");
+          }
+          return isAnthropic
+            ? messagesFake.toolCompletion(body.model, "subagent", { request: { action: "message", agent: "writer", message: "Write the file." } }, "main_delegate")
+            : configuredToolCompletion(body.model, "subagent", { request: { action: "message", agent: "writer", message: "Write the file." } }, "main_delegate");
+        };
+        const fixture = isAnthropic
+          ? createConfiguredProviderFixture(undefined, { [messagesFake.path]: reply })
+          : createConfiguredProviderFixture(reply);
+        const target = join(fixture.workspace, "custom-rejected.txt");
+        fixture.settings.providers.local.protocol = protocol;
+        fixture.settings.permission_mode = "ask";
+        fixture.save();
+        writeAcpProfile(fixture.workspace, "writer", {
+          description: "Writes one file",
+          tools: ["write_file"],
+          permission_mode: "ask",
+        });
+        let client: AcpClient | undefined;
+        try {
+          client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+          expect(created.error).toBeUndefined();
+          await client.readLine();
+          client.setPermissionOption("reject_once");
+
+          const run = await runPrompt(client, "Delegate the write.", TIMEOUT);
+
+          expect(run.promptResult.result.stopReason).toBe("end_turn");
+          const permissions = run.messages.filter(
+            (message: any) => message.method === "session/request_permission",
+          );
+          expect(permissions).toHaveLength(1);
+          expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+          expect(existsSync(target)).toBe(false);
+          expect(childBodies).toHaveLength(2);
+          const secondChildRequest = JSON.stringify(childBodies[1]);
+          expect(secondChildRequest).toContain("tool_permission_denied");
+          expect(secondChildRequest).toContain("Permission denied by user");
+          const reports = JSON.stringify(reportUpdatesFor(run.messages, "main_delegate"));
+          expect(reports).toContain("CHILD_CONTINUED");
+          expect(reports).not.toContain("InvalidToolHistory");
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          fixture.close();
+        }
+      },
+      TIMEOUT,
+    );
+  }
 
   // Only a person changes fx's control files (`src/core/permissions/control_file_targets.zig`). The client's person
   // answers main's prompts, so a subagent's change to one reaches them, in auto mode too, and is not refused before
