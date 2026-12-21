@@ -12982,9 +12982,10 @@ pub const TranscriptRuntime = struct {
         else
             0;
         // A finality hold is either the floor sitting below the viewport
-        // (mutable rows above the top) or a same-geometry incompatible frame
-        // that had permission to release but no ability to materialize;
-        // geometry-driven recovery (resize, reflow) owns its own debt.
+        // (mutable rows above the top) or an incompatible/empty-view frame
+        // (same-geometry, or empty-view across a same-width terminal_rows
+        // change) that had permission to release but no ability to materialize;
+        // geometry-driven recovery (reflow, width change) owns its own debt.
         const finality_hold = releasable_offset < target_offset or
             ((recovery_rebase or empty_view_replay) and
                 width_stable and
@@ -13595,6 +13596,14 @@ pub const TranscriptRuntime = struct {
                         ),
                     );
                 }
+                if (target.normal_buffer_recovery_pending and
+                    ((scroll_facts.geometry_rebase and target.history_visual_offset >= target.visual_offset) or
+                        (target.body_disposition == .paint and
+                            (target.history_visual_offset >= target.visual_offset or
+                                (anchor.history_visual_offset >= anchor.visual_offset and scroll_facts.finality_hold)))))
+                {
+                    target.normal_buffer_recovery_pending = false;
+                }
                 if (target.body_disposition == .paint and
                     target.normal_buffer_recovery_pending and
                     scroll_facts.source_compatible and
@@ -13606,14 +13615,6 @@ pub const TranscriptRuntime = struct {
                         prepared,
                         projection_area,
                     );
-                }
-                if (target.normal_buffer_recovery_pending and
-                    ((scroll_facts.geometry_rebase and target.history_visual_offset >= target.visual_offset) or
-                        (target.body_disposition == .paint and
-                            (target.history_visual_offset >= target.visual_offset or
-                                (anchor.history_visual_offset >= anchor.visual_offset and scroll_facts.finality_hold)))))
-                {
-                    target.normal_buffer_recovery_pending = false;
                 }
                 if (!target.projection_staged and
                     target.body_disposition == .paint and
@@ -15515,7 +15516,10 @@ pub const TranscriptRuntime = struct {
                     (target.history_catchup_pending and
                         (scroll_facts.geometry_rebase or
                             (self.committed_frame_layout.terminal_rows != 0 and
-                                self.committed_frame_layout.terminal_rows != self.layout.rows)))) and
+                                switch (self.transcript_commit_state) {
+                                    .stable => |anchor| !self.committedLayoutMatches(anchor),
+                                    else => self.committed_frame_layout.terminal_rows != self.layout.rows,
+                                })))) and
                     self.finalityReleasableOffset(
                         prepared,
                         target.history_visual_offset,
