@@ -483,6 +483,7 @@ const App = struct {
     const InputAppRuntime = app_input_runtime.Runtime(Self);
     const InputFullTranscriptRuntime = input_full_transcript_runtime.Runtime(Self);
     const InputSubmitRuntime = input_submit_runtime.SubmitRuntime(Self);
+    const SideChatRuntime = side_question.Runtime(Self);
     const NotificationAppRuntime = app_notification_runtime.Runtime(
         Self,
         builtin_hooks.notifications.provider(Self),
@@ -899,7 +900,7 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
-    side_question_job: ?*side_question.Job = null,
+    side_chat: side_question.Chat = .{},
     /// The browser opens and `/copy` that run off the input loop
     /// (app_host_calls.zig).
     host_calls: app_host_calls.State = .{},
@@ -1555,7 +1556,7 @@ const App = struct {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
-        if (self.side_question_job) |job| job.cancel();
+        if (self.side_chat.job) |job| job.cancel();
         // The notices the input pass that ended fx wrote, which no frame showed. Taken before the exit writes its
         // own, which its last words already say.
         const owed_notices = self.owed_notices.take();
@@ -1764,8 +1765,7 @@ const App = struct {
     /// the cooperative host. Native interactive exit uses
     /// `shutdownForProcessExit`.
     pub fn deinit(self: *App) void {
-        if (self.side_question_job) |job| job.destroy();
-        self.side_question_job = null;
+        self.side_chat.deinit(self.alloc);
         // Shutdown is main's own; its subagents stop in stopChildren and
         // shutdownChildren. Main is named here, not found as the agent on
         // screen, so quitting from a subagent's screen stops main.
@@ -4183,64 +4183,26 @@ const App = struct {
 
     pub fn askSideQuestion(self: *App, input: []const u8) !void {
         if (comptime host_target.is_wasm or build_options.libfx) {
-            return self.sideQuestionNotice(.warning, "Side questions are available in the native terminal.");
+            return self.shell.writeNotice(self.alloc, &self.metrics, .{ .topic = "btw", .tone = .warning, .body = "Side questions are available in the native terminal." }, true);
         }
-        const question = std.mem.trim(u8, input, " \t\r\n");
-        if (question.len == 0) return self.sideQuestionNotice(.warning, "Usage: /btw <question>");
-        if (question.len > side_question.question_bytes) return self.sideQuestionNotice(.warning, "Side question is too long.");
-        try self.pollSideQuestion();
-        if (self.side_question_job != null) return self.sideQuestionNotice(.warning, "A side question is already running.");
-
-        const agent = self.screenAgent();
-        const model = provider_runtime.modelOf(self, agent);
-        const provider = provider_runtime.providerOf(self, agent);
-        const sign_in = self.auth.gatewayCredential() orelse return self.sideQuestionNotice(.warning, "Sign in before asking a side question.");
-        if (model.len == 0 or !model_provider.authorizesCredential(provider, sign_in.source)) {
-            return self.sideQuestionNotice(.warning, "Select a signed-in model before asking a side question.");
-        }
-        self.side_question_job = side_question.Job.start(.{
-            .tab = agent.screen_id,
-            .session_id = SessionAppRuntime.activeSessionId(agent) orelse "",
-            .model = model,
-            .stream_provider = self.agentStreamProvider(agent),
-            .credential = if (sign_in.source == .host_managed) .host_managed else .{ .direct = .{
-                .secret_bytes = sign_in.api_key orelse "",
-                .source = sign_in.source,
-                .account_id = self.auth.accountId(),
-                .tenant_context = sign_in.gateway_team,
-            } },
-            .routing = agent.worker.effectiveAgentTurnSettings().gatewayRouting(provider),
-            .history = agent.session.agent.history.items,
-            .active_prompt = if (agent.stream.active) agent.stream.turnInput() else "",
-            .question = question,
-        }) catch {
-            // The main turn and its queue are unaffected by auxiliary startup failure.
-            return self.sideQuestionNotice(.warning, "Could not start the side question.");
-        };
-        try self.sideQuestionNotice(.information, "Asking a side question…");
+        try SideChatRuntime.open(self, input, .command);
     }
 
-    fn pollSideQuestion(self: *App) !void {
-        const job = self.side_question_job orelse return;
-        const agent = self.screenAgent();
-        const matches = job.matches(agent.screen_id, SessionAppRuntime.activeSessionId(agent) orelse "");
-        if (!matches) job.cancel();
-        if (!job.done()) return;
-        self.side_question_job = null;
-        defer job.destroy();
-        if (!matches or job.cancel_requested.load(.acquire)) return;
-        if (job.answer) |answer| {
-            const safe = try self.alloc.print("{f}", .{text_utils.terminalSafeText(answer)});
-            defer self.alloc.free(safe);
-            try self.sideQuestionNotice(.neutral, safe);
-        } else {
-            try self.sideQuestionNotice(.warning, "The side question did not return an answer.");
-        }
+    pub const sideChatActive = SideChatRuntime.active;
+
+    pub fn sideChatOwnsInput(self: *App) bool {
+        return self.sideChatActive() and InputAppRuntime.sideChatCanTakeKeys(self, self.screenAgent());
     }
 
-    fn sideQuestionNotice(self: *App, tone: types.NoticeTone, body: []const u8) !void {
-        // A terminal notice is not a session item or a model message.
-        try self.shell.writeNotice(self.alloc, &self.metrics, .{ .topic = "btw", .tone = tone, .body = body }, true);
+    pub fn submitSideChat(self: *App) !void {
+        if (comptime host_target.is_wasm or build_options.libfx) return;
+        // The side editor never enters the main prompt dispatcher.
+        try SideChatRuntime.open(self, self.side_chat.composer.edit_state.input.items, .composer);
+    }
+
+    pub fn forkSideChat(self: *App) !void {
+        if (comptime host_target.is_wasm or build_options.libfx) return;
+        try SideChatRuntime.fork(self);
     }
 
     pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, record: bool) !void {
@@ -4911,7 +4873,7 @@ const App = struct {
         }
 
         if (comptime !host_target.is_wasm) {
-            try self.pollSideQuestion();
+            try SideChatRuntime.poll(self);
             try SessionAppRuntime.pollSessionPicker(self, self.screenAgent());
             if (try AgentsAppRuntime.pollSessionTitles(self)) {
                 RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
