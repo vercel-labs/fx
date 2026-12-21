@@ -1093,13 +1093,23 @@ pub const SignInRuntime = struct {
         }, false);
     }
 
-    /// Whether `token` is the access token the newest sign-in saved.
+    /// Whether `token` is the access token the newest sign-in saved before its
+    /// team choice finished.
     pub fn savedToken(self: *Self, token: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const saved = self.saved_token_digest orelse return false;
         const digest = tokenDigest(token);
         return std.mem.eql(u8, &saved, &digest);
+    }
+
+    /// Forgets the saved access token once the sign-in finishes choosing a
+    /// team, so a request that enters sign-in wait afterward may take the
+    /// stored login instead of skipping it forever as `saved_by_this_session`.
+    pub fn clearSavedToken(self: *Self) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.saved_token_digest = null;
     }
 
     /// Returns true once after the worker publishes a device code.
@@ -4376,6 +4386,9 @@ test "a sign-in remembers the access token it saved, and only once it is saved" 
         }
         // Taking the result keeps it: the team choice comes after.
         try std.testing.expectEqual(!fail_save, runtime.savedToken("access"));
+        // Finishing the sign-in clears it so later waiters can read the login.
+        runtime.clearSavedToken();
+        try std.testing.expect(!runtime.savedToken("access"));
     }
 }
 

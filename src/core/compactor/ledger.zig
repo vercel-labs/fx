@@ -7,8 +7,8 @@
 //! that stands in for it, saved whole as its L record. This file says what
 //! the model is asked for and reads what it wrote:
 //! - a note counts only for a turn or tool call of this compaction;
-//! - entries are only added: one repeated word for word is left out, and one
-//!   whose ID is taken is kept under the next free ID.
+//! - entries are only added: one repeated word for word, under any ID, is
+//!   left out, and one whose ID is taken is kept under the next free ID.
 //! lint.zig then checks what the notes and entries say.
 //! It also lists, from the tool calls alone, the skills and MCP tools used,
 //! and finds the sentences of the user's messages that may set rules, so the
@@ -414,8 +414,10 @@ const max_id_gap = 1000;
 const max_unread_bytes = 8 * 1024;
 
 /// Reads the model's notes. Notes for turns and tool calls that `known`
-/// does not have are left out, like entries repeating one of `earlier` word
-/// for word and lines copied with the mark of an entry another replaced. An
+/// does not have are left out, like an entry that repeats word for word,
+/// under any ID, one of its section in `earlier` that is still in force or
+/// one before it in the reply, and lines copied with the mark of an entry
+/// another replaced. An
 /// entry whose ID is taken, by `highest` or by an earlier entry of the reply,
 /// or numbered far above the highest, is kept under the next free ID. A reply
 /// in none of the asked form becomes the notes of the newest turn, or with no
@@ -546,12 +548,24 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
     const fates = try arena.alloc(Fate, found.len);
     const before = checkpoint.highestIds(.{ .entries = earlier, .highest = highest });
     var next = before;
+    // An entry another one replaced is no longer in force, so the same words
+    // under a new ID state it again rather than repeat it.
+    var replaced: std.ArrayList([]const u8) = .empty;
+    for (earlier) |entry| try replaced.appendSlice(arena, try checkpoint.replacedIds(arena, entry.text));
     for (found, fates, 0..) |item, *fate, index| {
         const rest = entryRest(item);
-        const repeats = for (earlier) |entry| {
+        // The request asks for new entries numbered after the highest, so a
+        // model that files an entry again gives it a new ID: the same words
+        // in the same section repeat it, whatever the ID.
+        const repeats_earlier = for (earlier) |entry| {
             if (std.mem.eql(u8, entry.id, item.id) and std.mem.eql(u8, entry.text[entry.id.len..], rest)) break true;
+            if (entry.id.len == 0 or entry.id[0] != item.id[0] or !std.mem.startsWith(u8, entry.text, entry.id)) continue;
+            if (sameWords(entry.text[entry.id.len..], rest) and !isReplaced(replaced.items, entry.id)) break true;
         } else false;
-        if (repeats or copiesReplaced(rest)) {
+        const repeats_reply = for (found[0..index], fates[0..index]) |other, other_fate| {
+            if (other_fate != .repeat and other.id[0] == item.id[0] and sameWords(entryRest(other), rest)) break true;
+        } else false;
+        if (repeats_earlier or repeats_reply or copiesReplaced(rest)) {
             fate.* = .repeat;
             written.repeated += 1;
             continue;
@@ -764,6 +778,34 @@ fn copiesReplaced(rest: []const u8) bool {
     return tail.len > 1 and tail[tail.len - 1] == ')' and checkpoint.isEntryId(tail[0 .. tail.len - 1]);
 }
 
+/// Two entries' texts after their IDs say the same, word for word, whatever
+/// source each names and apart from the mark lint.zig adds to a saved entry:
+/// a rule filed again names the turn it is quoted from now, like `(M2)` for
+/// what was `(turn in progress)`.
+fn sameWords(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, statement(a), statement(b));
+}
+
+/// What an entry says: its text after its ID without the references that
+/// name its source, like ` (T3):` (`afterSource`), and without a lint mark.
+fn statement(rest: []const u8) []const u8 {
+    const text = withoutCheckMark(rest);
+    const said = if (afterSource(text)) |after| after[1..] else text;
+    return std.mem.trim(u8, said, " ");
+}
+
+/// `text` without the ` [check: ...]` lint.zig adds at its end.
+fn withoutCheckMark(text: []const u8) []const u8 {
+    if (!std.mem.endsWith(u8, text, "]")) return text;
+    const at = std.mem.findLast(u8, text, checkpoint.check_mark) orelse return text;
+    return text[0..at];
+}
+
+fn isReplaced(replaced: []const []const u8, id: []const u8) bool {
+    for (replaced) |other| if (std.mem.eql(u8, other, id)) return true;
+    return false;
+}
+
 /// An entry's text after its ID, without the bullet, check box or bold mark
 /// around the ID: ` (T3): ...` of `- [x] **F1** (T3): ...`, saved after the
 /// ID as `F1 (T3): ...`.
@@ -823,14 +865,21 @@ fn itemId(line: []const u8) ?[]const u8 {
     if (digits == 1) return null;
     var after = rest[digits..];
     if (std.mem.startsWith(u8, after, "**")) after = after[2..];
-    // A reference may sit between the ID and its colon, like `R1 (M2):`.
-    after = std.mem.trimStart(u8, after, " ");
+    _ = afterSource(after) orelse return null;
+    return rest[0..digits];
+}
+
+/// An entry's text after its ID, from the colon, period or parenthesis that
+/// ends the ID and the references between them, like `: text` of
+/// ` (M2): text`. Null when the text does not start that way.
+fn afterSource(text: []const u8) ?[]const u8 {
+    var after = std.mem.trimStart(u8, text, " ");
     while (after.len > 0 and (after[0] == '(' or after[0] == '[')) {
         const close = std.mem.findScalar(u8, after, if (after[0] == '(') ')' else ']') orelse return null;
         after = std.mem.trimStart(u8, after[close + 1 ..], " ");
     }
     if (after.len == 0 or std.mem.findScalar(u8, ":.)", after[0]) == null) return null;
-    return rest[0..digits];
+    return after;
 }
 
 /// One tool call, as the list of skills and MCP tools reads it.
@@ -1048,6 +1097,61 @@ test "notes are read per turn and tool call, and entries only ever add" {
     const closed = try read(arena, reply, .{ .turns = &.{3}, .tools = &.{8} }, &.{}, @splat(0));
     try testing.expectEqualStrings("", closed.work(0));
     try testing.expectEqualStrings("", closed.work(4));
+}
+
+test "an entry that repeats an earlier one word for word is left out whatever its ID" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const earlier = [_]checkpoint.Entry{
+        .{ .id = "R1", .text = "R1 (turn in progress): \"Never push to main.\"" },
+        .{ .id = "O1", .text = "O1 (turn in progress): run the full test suite before the release" },
+        .{ .id = "R2", .text = "R2 (M3): \"keep it short\" [check: not the user's exact words]" },
+        .{ .id = "S1", .text = "S1 (T4): the build fails" },
+        .{ .id = "S2", .text = "S2 (T5): the build passes; replaces S1" },
+    };
+    const known: Known = .{ .turns = &.{}, .tools = &.{}, .open = true };
+    const highest = checkpoint.highestIds(.{ .entries = &earlier });
+    // The request asks to number new entries after the highest, so a model
+    // that files the same rule and next step again numbers them R3 and O2.
+    const written = try read(arena,
+        \\Rules:
+        \\R3 (turn in progress): "Never push to main."
+        \\R4 (M3): "keep it short"
+        \\R5 (M2): "Never push to main."
+        \\
+        \\Status:
+        \\S3 (T6): the build fails
+        \\
+        \\Open:
+        \\O2 (turn in progress): run the full test suite before the release
+        \\O3 (T6): fix the build again
+        \\O4 (T6): fix the build again
+        \\O5: run the full test suite before the release
+        \\O6 (T6): (optional) run the full test suite before the release
+        \\O7 (M2) [T6]: run the full test suite before the release
+        \\
+        \\Facts:
+        \\F1 (T6): the build fails
+    , known, &earlier, highest);
+    // The rule, the rule lint marked and the open step are repeats, also
+    // when they name another source or none. The status repeats S1, which S2
+    // replaced, so it says something new; a fact with the same words is
+    // another kind; the open step written twice in the reply is kept once. A
+    // parenthesis after the colon is part of what an entry says.
+    try testing.expectEqual(@as(usize, 7), written.repeated);
+    const kept = [_][]const u8{
+        "S3 (T6): the build fails",
+        "O3 (T6): fix the build again",
+        "O6 (T6): (optional) run the full test suite before the release",
+        "F1 (T6): the build fails",
+    };
+    try testing.expectEqual(kept.len, written.entries.len);
+    for (kept, written.entries) |text, entry| try testing.expectEqualStrings(text, entry.text);
+    // The same words under the same ID were left out before too.
+    const same_id = try read(arena, "Rules:\nR1 (turn in progress): \"Never push to main.\"", known, &earlier, highest);
+    try testing.expectEqual(@as(usize, 1), same_id.repeated);
+    try testing.expectEqual(@as(usize, 0), same_id.entries.len);
 }
 
 test "a run of tool calls may share a note, kept on its first call" {
