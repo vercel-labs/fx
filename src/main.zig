@@ -4843,11 +4843,13 @@ const App = struct {
         // The tasks a closed agent left running, once they ended, and their stores.
         session_persistence.reapHandedOffTasks();
         const page = loop_trace.span(.page);
+        // Reap a finished or cancelled page load first so a superseded
+        // request schedules its replacement on the same tick.
+        const page_loaded = try self.shell.pollFullTranscriptPageLoad();
         try self.shell.prewarmFullTranscriptPage(
             self.fullTranscriptSidecarCapability(self.screenAgent()),
             self.fullTranscriptDiffResolver(),
         );
-        const page_loaded = try self.shell.pollFullTranscriptPageLoad();
         page.end();
         if (page_loaded) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);

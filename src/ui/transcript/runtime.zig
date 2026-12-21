@@ -2528,6 +2528,38 @@ test "a full transcript page prepared while the transcript is closed needs no fr
     try std.testing.expect(runtime.fullTranscriptPreparedForOpen());
 }
 
+test "full transcript page load counts as focused work while the full transcript is already open" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    defer runtime.deinit(alloc);
+    for (0..3) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+
+    const request = runtime.desiredFullTranscriptPageRequest();
+    const task = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    task.* = .{
+        .source = .{
+            .request = request,
+            .range = full_transcript_page.sourceRange(request, runtime.notebook.entries.items.len),
+            .styles = .{},
+        },
+    };
+    runtime.full_transcript_page_load.task = task;
+    defer {
+        runtime.full_transcript_page_load.task = null;
+        task.deinit();
+    }
+
+    // Background prewarming while closed is not focused work.
+    try std.testing.expect(!runtime.fullTranscriptFocusedWorkActive());
+
+    // Once Ctrl+O is already open (full_transcript_open_request == null),
+    // paging across pages still needs focused polling.
+    runtime.full_transcript = .{ .depth = .full };
+    try std.testing.expect(runtime.fullTranscriptFocusedWorkActive());
+}
+
 test "a Ctrl+O open that waits for its page follows a resize and opens at the new width" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
@@ -10463,7 +10495,7 @@ pub const TranscriptRuntime = struct {
     pub fn fullTranscriptFocusedWorkActive(self: *const TranscriptRuntime) bool {
         return self.full_transcript_window_load.busy() or
             (self.full_transcript_page_load.busy() and
-                self.full_transcript_open_request != null);
+                self.fullTranscriptOpenOrOpening());
     }
 
     pub fn transcriptPresentationDepth(
