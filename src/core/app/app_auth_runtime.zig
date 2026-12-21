@@ -996,7 +996,7 @@ pub fn Runtime(comptime App: type) type {
         /// Signs out of fx login locally, then revokes the session at the
         /// issuer in the background.
         fn logoutFxLogin(app: *App) !void {
-            const local = login_flow.logoutLocally(std.heap.c_allocator) catch |err| switch (err) {
+            const local = login_flow.logoutLocallyDeferringTokenPassForget(std.heap.c_allocator) catch |err| switch (err) {
                 error.SessionDeleteFailed => {
                     try writeAuthNotice(app, .{
                         .topic = "auth",
@@ -1005,6 +1005,9 @@ pub fn Runtime(comptime App: type) type {
                     });
                     return;
                 },
+            };
+            if (local.result.session_deleted) if (local.session) |gone| {
+                token_pass_runtime.Runtime(App).forgetSignedOut(app, gone.account_id, gone.team_id orelse gone.team_slug);
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.session) |session| .{ .fx_login = session } else null;
             defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
