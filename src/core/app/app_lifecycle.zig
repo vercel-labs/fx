@@ -3892,6 +3892,73 @@ test "late launch cursor reply arriving during an alt screen defers until close 
     }
 }
 
+test "settleProvisionalLaunchWithRow shifts footer cursor row so native clear probe matches physical cursor" {
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{
+        .layout = layoutForShutdownTest(80, 24),
+        .has_committed_frame = true,
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 1,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+    shell.footer_viewport.has_frame = true;
+    shell.footer_viewport.geometry = .{
+        .top = 2,
+        .top_divider = 2,
+        .input_base = 3,
+        .bottom_divider = 4,
+        .hint = 5,
+    };
+    shell.footer_viewport.cursor = .{ .row = 3, .col = 3 };
+    shell.provisional_launch = .{
+        .band_rows = 5,
+        .max_band_rows = 5,
+        .cursor_rel_row = 2,
+    };
+    var metrics = Metrics{};
+    try std.testing.expect(shell.settleProvisionalLaunchWithRow(&metrics, 6));
+    try std.testing.expectEqual(@as(u16, 6), shell.owned_top_row);
+    try std.testing.expectEqual(@as(u16, 7), shell.footer_viewport.geometry.top);
+    try std.testing.expectEqual(@as(u16, 8), shell.footer_viewport.cursor.row);
+}
+
+test "repaintInlineInActiveStyles preserves owed resumed history rows when launch theme arrives after frame 1" {
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{
+        .layout = layoutForShutdownTest(80, 24),
+        .has_committed_frame = true,
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{ .top_row = 1, .bottom_row = 20, .start_line = 136, .partial_skip_rows = 0, .line_count = 20 },
+        .flow = &.{},
+        .visual_offset = 136,
+        .history_visual_offset = 0,
+        .total_visual_rows = 156,
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+    } };
+    shell.footer_viewport.has_frame = true;
+
+    shell.repaintInlineInActiveStyles();
+
+    const diag = shell.transcriptCommitDiagnostic();
+    try std.testing.expectEqual(.stable, diag.state);
+    try std.testing.expectEqual(@as(u32, 0), diag.history_visual_offset);
+    try std.testing.expectEqual(@as(u32, 136), diag.visual_offset);
+    try std.testing.expect(shell.historyCatchupPending());
+}
+
 test "writeLifecycleTerminalBytes returns TerminalHungUp when the terminal hangs up" {
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 

@@ -11848,16 +11848,21 @@ pub const TranscriptRuntime = struct {
         self.pending_scroll_compact = false;
         self.committed_frame_layout = .{};
         if (self.footer_viewport.has_frame) {
-            const g = &self.footer_viewport.geometry;
-            g.top = @min(max_row, g.top +| shift);
-            g.top_divider = @min(max_row, g.top_divider +| shift);
-            g.input_base = @min(max_row, g.input_base +| shift);
-            if (g.input_first > 0) g.input_first = @min(max_row, g.input_first +| shift);
-            g.bottom_divider = @min(max_row, g.bottom_divider +| shift);
-            g.hint = @min(max_row, g.hint +| shift);
-            if (g.activity_row) |act| g.activity_row = @min(max_row, act +| shift);
+            self.footer_viewport.shiftRowsDown(shift, max_row);
         }
-        self.resetTranscriptAnchor("launch_cursor_settled");
+        if (self.transcript_commit_state == .stable and
+            self.transcript_commit_state.stable.visual_offset > self.transcript_commit_state.stable.history_visual_offset)
+        {
+            const anchor = &self.transcript_commit_state.stable;
+            anchor.selection.top_row = @min(max_row, anchor.selection.top_row +| shift);
+            anchor.selection.bottom_row = @min(max_row, anchor.selection.bottom_row +| shift);
+            anchor.cursor_row = @min(max_row, anchor.cursor_row +| shift);
+            anchor.occupied_last_row = @min(max_row, anchor.occupied_last_row +| shift);
+            anchor.history_catchup_pending = true;
+            self.publication_projection_invalid = true;
+        } else {
+            self.resetTranscriptAnchor("launch_cursor_settled");
+        }
         self.markTranscriptDirty();
         self.recordFrameInvalidation(.{
             .reason = .viewport_reanchor,
@@ -11877,8 +11882,19 @@ pub const TranscriptRuntime = struct {
         self.markTranscriptContentDirty();
         if (!self.has_committed_frame or self.fullTranscriptActive() or self.terminal_reset_pending) return;
         const top = if (self.owned_top_row == 0 or self.owned_top_row > self.layout.rows) 1 else self.owned_top_row;
-        self.invalidateTranscriptAnchor("launch_theme_inline_repaint");
-        self.footer_viewport.has_frame = false;
+        if (self.transcript_commit_state == .stable and
+            self.transcript_commit_state.stable.visual_offset > self.transcript_commit_state.stable.history_visual_offset)
+        {
+            // Resumed history rows are still owed to terminal scrollback even
+            // when `publication_entries` is empty: repaint the live viewport
+            // without dropping `history_visual_offset` (F10f / FlowLedger LiveShown).
+            self.transcript_commit_state.stable.history_catchup_pending = true;
+            self.publication_projection_invalid = true;
+            self.markTranscriptDirty();
+        } else {
+            self.invalidateTranscriptAnchor("launch_theme_inline_repaint");
+        }
+        self.footer_viewport.invalidateAfterExternalClear();
         self.recordFrameInvalidation(.{
             .reason = .viewport_reanchor,
             .top = top,
