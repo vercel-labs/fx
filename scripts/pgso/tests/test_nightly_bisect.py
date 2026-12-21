@@ -264,7 +264,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(["workflow_call"], list(trigger_blocks(self.round)))
 
     def test_the_trigger_read_sees_every_form_of_on(self) -> None:
-        # The gate of #6193: the triggers were the text between `\non:\n` and
+        # The triggers are not only the text between `\non:\n` and
         # `\npermissions:`. A trigger that only a whole-line read sees as one
         # is refused instead of dropped.
         self.assertEqual(["workflow_dispatch", "push"], list(trigger_blocks("on: # manual\n  workflow_dispatch:\n  push: # main\n    branches: [main]\njobs:\n")))

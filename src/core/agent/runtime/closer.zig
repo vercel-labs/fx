@@ -54,7 +54,7 @@ pub const Finish = std.posix.Sigaction.handler_fn;
 /// milliseconds. The app's own exit and every close share it: its SessionEnd
 /// hooks, its sign-out revocations, and this thread's save and stop
 /// (R2.5, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
-pub const exit_budget_ms: i64 = 2_000;
+const exit_budget_ms: i64 = 2_000;
 
 /// The end of the budget that no wait takes: the end deadline that every
 /// wait shares (`close_latch.endDeadline`) is this long before the budget
@@ -71,12 +71,12 @@ const stop_floor_ms: u32 = 100;
 
 /// The end of the waits that a cut's save and stop keep (`saveAndStop`):
 /// the closer cuts an exit still running this long before the deadline.
-pub const save_and_stop_reserve_ms: i64 = 250;
+const save_and_stop_reserve_ms: i64 = 250;
 
 /// The end of the waits that the host's exit keeps for its last steps after
 /// them: its waits end this long before the deadline (`exitHandoverMs`), and
 /// the steps after them, its own save and stop included, have until the cut.
-pub const exit_steps_reserve_ms: i64 = 500;
+const exit_steps_reserve_ms: i64 = 500;
 
 /// The most the host's exit waits for its servers to end after it sent them
 /// SIGTERM, before the stop kills what is left.
@@ -153,7 +153,7 @@ fn endsElsewhere(claim: i32) bool {
 
 /// Only a deadline may finish a requested restart. A signal always ends fx by that signal.
 pub const ExitCut = enum(u8) { deadline, signal };
-pub const ExitFinish = *const fn (ExitCut) u8;
+const ExitFinish = *const fn (ExitCut) u8;
 var exit_finish: std.atomic.Value(?ExitFinish) = .init(null);
 /// Set by `beginExit` before it claims the exit, so the closer runs the
 /// exit's finish on every cut: also on a close signal that claimed the end
@@ -386,7 +386,7 @@ pub fn saveAndStop() usize {
 /// as the tool images its terminal draws from
 /// (`tool_image_display.removeFolderForClose`). Every close and the exit's
 /// own end run it, after the stop. Safe from any thread.
-pub const RemoveFiles = *const fn () void;
+const RemoveFiles = *const fn () void;
 var remove_files: std.atomic.Value(?RemoveFiles) = .init(null);
 
 /// Sets the host's `RemoveFiles`, once, before a close can run.
@@ -413,10 +413,10 @@ fn stopEveryProcess() void {
 /// The step a host sets that asks the children it owns to end, before the
 /// stop kills what is left: the MCP host's SIGTERM to its servers
 /// (`mcp_host.signalServersForExit`). Safe from any thread.
-pub const SignalChildren = *const fn () void;
+const SignalChildren = *const fn () void;
 /// How many of the children `SignalChildren` signalled still run
 /// (`mcp_host.serversLeftForExit`). Safe from any thread.
-pub const SignalledLeft = *const fn () usize;
+const SignalledLeft = *const fn () usize;
 var signal_children: std.atomic.Value(?SignalChildren) = .init(null);
 var signalled_left: std.atomic.Value(?SignalledLeft) = .init(null);
 
@@ -904,6 +904,17 @@ test "a host's exit that finishes in time saves and stops itself and is never cu
     waitForCount(&exit_watches_left_for_test, 1);
     try std.testing.expectEqual(@as(u32, 0), TestExitFinish.calls.load(.seq_cst));
     handler(.INT);
+    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
+}
+
+test "resetForTest waits for a pending close before clearing the host's finish" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    beginExit(TestExitFinish.finish);
+    handler(.INT);
+    resetForTest();
+    try std.testing.expectEqual(@as(u32, 1), TestExitFinish.calls.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
 }
 

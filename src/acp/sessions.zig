@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const mods_included = @import("../core/config/experiment_build.zig").native;
 const io_mod = @import("../core/shared/io.zig");
 const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -382,7 +383,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     try std.testing.expect(Host.stored_ultrafast);
     Host.status = 0;
     // The environment's Ultrafast applies to the run, and no save keeps it,
-    // a compaction's neither (FXC-3397).
+    // a compaction's neither.
     active.turn_settings.ultrafast_mode = false;
     active.run_sources.ultrafast_mode = .env;
     try commitWasmSession(&active);
@@ -1152,7 +1153,7 @@ fn appendMcpConfigs(
         for (mod_configs.items) |*config| config.deinit(alloc);
         mod_configs.deinit(alloc);
     }
-    if (comptime !build_options.libfx) {
+    if (comptime mods_included) {
         mod_configs = try builtin_mcp.loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
     }
     try builtin_mcp.mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &project);
@@ -1165,7 +1166,7 @@ fn appendMcpConfigs(
     configs.setNotes(alloc, notes);
     try configs.items.appendSlice(alloc, loaded.configs.items);
     loaded.configs.clearRetainingCapacity();
-    if (comptime !build_options.libfx) {
+    if (comptime mods_included) {
         if (configs.mod_pins) |*p| p.deinit(alloc);
         configs.mod_pins = loaded.mod_pins;
         loaded.mod_pins = null;
@@ -1270,7 +1271,7 @@ fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8
 ///
 /// A child that waits on an approval is stopped, as the reload always did,
 /// since in ACP an approval reaches no client and the wait would last until
-/// the child's turn ends (#1722 changes that). Its work ends interrupted and
+/// the child's turn ends. Its work ends interrupted and
 /// owes its report. The other children go on.
 ///
 /// What the reload may not do to a working child is destroy the MCP host its
@@ -1963,7 +1964,7 @@ fn sendActiveHistoryUpdates(
 
 /// Where replayed history goes: to the client as each update is made, or
 /// into a history page that is still being built.
-pub const HistoryOut = struct {
+const HistoryOut = struct {
     state: *server.ServerState,
     page: ?*history_pages.Updates = null,
     /// Where a replay of many turns builds each turn's replay frames: one
@@ -2153,7 +2154,7 @@ fn sendExecutionHistory(
     }
 }
 
-pub const ReplayToolCall = struct {
+const ReplayToolCall = struct {
     final_title: ?[]const u8 = null,
     id: []const u8,
     name: []const u8,
@@ -2200,7 +2201,7 @@ fn findToolResultIndex(results: []const types.PersistedToolResult, call_id: []co
 
 /// Calls whose saved output later replayed reads name, kept across the turns
 /// of one replay.
-pub const ReplaySources = struct {
+const ReplaySources = struct {
     alloc: Allocator,
     workspace_root: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
@@ -2635,7 +2636,7 @@ fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
 }
 
 /// What the config options show as chosen.
-pub const ConfigChoice = struct {
+const ConfigChoice = struct {
     provider: model_provider.ProviderId,
     model: []const u8,
     mode: []const u8,
@@ -2684,7 +2685,7 @@ pub fn writeConfigOptions(w: *std.Io.Writer, state: *server.ServerState, choice:
     try w.writeByte(']');
 }
 
-pub fn writeModelConfigOption(
+fn writeModelConfigOption(
     w: *std.Io.Writer,
     current: []const u8,
     catalog: ?[]const model_catalog.ModelCatalogEntry,
@@ -2716,7 +2717,7 @@ pub fn writeModelConfigOption(
     try w.writeAll("]}");
 }
 
-pub fn writeProviderConfigOption(
+fn writeProviderConfigOption(
     w: *std.Io.Writer,
     current: model_provider.ProviderId,
     definitions: []const @import("../core/config/configured_provider.zig").Definition,
@@ -2744,7 +2745,7 @@ fn writeProviderChoice(w: *std.Io.Writer, first: *bool, value: []const u8, name:
     try w.writeAll("}");
 }
 
-pub fn writeModeConfigOption(
+fn writeModeConfigOption(
     w: *std.Io.Writer,
     registry: mode_registry.Registry,
     current: []const u8,
@@ -2785,7 +2786,7 @@ fn writeModesArray(w: *std.Io.Writer, registry: mode_registry.Registry) !void {
     try w.writeAll("]");
 }
 
-pub const EffortConfigState = struct {
+const EffortConfigState = struct {
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,
 };
@@ -2806,7 +2807,7 @@ pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
 
 /// Active-session Fast selector state. Like the CLI's speed picker, the option
 /// is exposed only when the active model offers a Fast lane.
-pub fn fastConfigState(state: *server.ServerState) ?bool {
+fn fastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
     const bundle = state.cfg.provider_set.select(active.provider);
     const capabilities = state.capability_resolver.available(
@@ -2817,7 +2818,7 @@ pub fn fastConfigState(state: *server.ServerState) ?bool {
     return active.turn_settings.fast_mode;
 }
 
-pub fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
+fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
     try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
@@ -2841,7 +2842,7 @@ test "writeFastConfigOption produces an off/on select with the current value" {
 
 /// Active-session ultrafast selector state. The option is exposed only where
 /// `model_capabilities.ultrafastSupported` allows Ultrafast.
-pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
+fn ultrafastConfigState(state: *server.ServerState) ?bool {
     const active = if (state.active_session) |*session| session else return null;
     const bundle = state.cfg.provider_set.select(active.provider);
     const capabilities = state.capability_resolver.available(
@@ -2852,7 +2853,7 @@ pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
     return active.turn_settings.ultrafast_mode;
 }
 
-pub fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
+fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
     try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
@@ -2866,7 +2867,7 @@ pub fn effortSupportedBy(efforts: model_capabilities.ReasoningEffortOptions, eff
     return false;
 }
 
-pub fn writeEffortConfigOption(
+fn writeEffortConfigOption(
     w: *std.Io.Writer,
     efforts: model_capabilities.ReasoningEffortOptions,
     current: types.ReasoningEffort,
@@ -5036,8 +5037,8 @@ test "eb03: formatPendingInputsNotice formats singular and plural notices with p
     );
 }
 
-// From #6151's review (FXC-4417): the replay sends the notice as an agent
-// message, which loses its escapes as the live one does; the prompts lose
+// The replay sends the notice as an agent message, which loses its escapes
+// as the live one does; the prompts lose
 // theirs first, so a link one of them opens never takes fx's line breaks or
 // the prompt after it.
 test "the not-delivered notice keeps each prompt's escapes to that prompt" {
@@ -5052,8 +5053,6 @@ test "the not-delivered notice keeps each prompt's escapes to that prompt" {
     );
 }
 
-// #6151's review (FXC-4417): replayed results that lose their escapes had no
-// test of `planToolCallFrame` itself.
 test "a replayed tool result loses its escapes, a failure's and a shell's too" {
     const alloc = std.testing.allocator;
     var identities: tool_call_identities.Record = .{};
@@ -5584,7 +5583,7 @@ test "ACP writeAvailableCommandsArray advertises native commands only outside mi
     try std.testing.expectEqualStrings("[]", minimal_out.writer.buffered());
 }
 
-test "FXC-2427: an MCP identity lookup that runs out of memory fails the session replay" {
+test "an MCP identity lookup that runs out of memory fails the session replay" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -5639,7 +5638,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
         }
     }
 
-    // FXC-2586: without a live catalog the replay reads the recorded
+    // Without a live catalog the replay reads the recorded
     // identity, and its out-of-memory errors fail the replay too.
     fail_index = 0;
     while (true) : (fail_index += 1) {
@@ -5658,7 +5657,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
     }
 }
 
-test "FXC-2586: session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
+test "session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -5701,7 +5700,7 @@ test "FXC-2586: session replay uses the live MCP identity over the recorded one,
     try std.testing.expectEqualStrings("Recorded title", recorded.title);
 }
 
-test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
+test "ACP history replay uses display_output when present and falls back to output" {
     const new_output = "Path not found: nowhere&quot;dir";
     const old_output = "Path not found: old&quot;dir";
     const alloc = std.testing.allocator;
@@ -5712,7 +5711,7 @@ test "FXC-2245: ACP history replay uses display_output when present and falls ba
     const arena = arena_state.allocator();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
-    var capture = try tmp.dir.createFile(io_mod.getIo(), "fxc2245-replay.jsonl", .{ .read = true });
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "tst2245-replay.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
     var state = try initAcpSessionTestState(arena, workspace, capture);
     defer state.deinit();
@@ -5744,7 +5743,7 @@ test "FXC-2245: ACP history replay uses display_output when present and falls ba
         .tool_calls = calls[0..],
         .tool_results = results[0..],
     }};
-    try sendTestHistoryTurn(&state, arena, "session-fxc2245", .{ .assistant = .{
+    try sendTestHistoryTurn(&state, arena, "session-tst2245", .{ .assistant = .{
         .user = .{ .text = @constCast("replay failures") },
         .assistant = @constCast("Done."),
         .execution = .{ .tool_steps = steps[0..] },

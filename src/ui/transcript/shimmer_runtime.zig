@@ -15,7 +15,7 @@ const paint_plan = render_engine.paint_plan;
 
 const surface_shimmer_paint_trace_fmt = "shimmer_surface_paint row={d} visible={s} over_footer={s} label_bytes={d} label_hash={x}";
 
-pub const ActivityPaintInput = struct {
+const ActivityPaintInput = struct {
     label: []const u8,
     tool_label: ?[]const u8 = null,
     shimmer_pos: i16,
@@ -82,11 +82,11 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     // The cut text leaves out a close that closes nothing, as a label that
-    // fits does (#5352's deep review).
+    // fits does.
     var held: ?[]const u8 = null;
     try link_rows.appendRowText(alloc, &out, prefix, &held);
     // The cut takes the sequences off the text's end; the ones that end a
-    // style stay, as on a wrapped label's last row (FXC-3392).
+    // style stay, as on a wrapped label's last row.
     try transcript_blocks.appendStyleEnds(alloc, &out, prefix, row[prefix.len..]);
     // A link that the cut leaves open would take in the marker, so it closes
     // first, and the marker draws outside the text's blank-cell styles, as a
@@ -150,8 +150,7 @@ fn widestUnitWidth(text: []const u8, cells: usize) usize {
 /// that `max_rows` rows of `row` can draw, at least one column. That
 /// character's width decides it only when fewer columns are left than the
 /// widest any can be, so it reads `row` only then, and only as far as those
-/// rows reach: a long label costs a frame no more than a short one
-/// (FXC-3984).
+/// rows reach: a long label costs a frame no more than a short one.
 fn leavesRoomForWidest(row: []const u8, width: usize, cols: usize, max_rows: usize) bool {
     if (width + display_width.max_cell_width <= cols) return true;
     if (width + 1 > cols) return false;
@@ -160,7 +159,7 @@ fn leavesRoomForWidest(row: []const u8, width: usize, cols: usize, max_rows: usi
 
 /// Whether `row` fits in `cols` columns. It reads `row` only up to its first
 /// character past `cols` columns, so a long label costs a frame no more than
-/// a short one (FXC-3984). At no columns, only a row that draws no cell fits.
+/// a short one. At no columns, only a row that draws no cell fits.
 fn fitsColumns(row: []const u8, cols: u16) bool {
     if (cols == 0) return firstUnitWidth(row) == 0;
     return display_width.prefixByWidthIgnoringAnsi(row, cols).len == row.len;
@@ -304,7 +303,7 @@ const StaticLabelRows = struct {
         }
         // The indent under a kept marker takes the marker's columns, which
         // the check above found room beside, so only a one-column indent
-        // needs a check of its own (FXC-3984).
+        // needs a check of its own.
         const continuation_indent_width: usize = if (prefix_width > 0)
             prefix_width
         else if (leavesRoomForWidest(row, 1, cols, max_rows)) 1 else 0;
@@ -381,7 +380,7 @@ pub fn staticActivityLabelRows(label: []const u8, cols: u16, max_rows: u16) u16 
 }
 
 /// `previewActivityRowLabel`, with a close after a link that the row leaves
-/// open, so the cells after the label take no link (FXC-3779).
+/// open, so the cells after the label take no link.
 fn activityRowPreview(alloc: std.mem.Allocator, label: []const u8, cols: u16) !ActivityLabelPreview {
     const preview = try previewActivityRowLabel(alloc, label, cols);
     if (!transcript_blocks.linkOpenAfter(preview.bytes)) return preview;
@@ -471,7 +470,7 @@ fn wrappedStaticActivityLabel(
         },
     };
     // A link that the label leaves open, or that its rest closes, closes on
-    // its last row, so the cells after the label take no link (FXC-3779).
+    // its last row, so the cells after the label take no link.
     if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
 
     const allocation = try out.toOwnedSlice(alloc);
@@ -927,7 +926,7 @@ test "activity label cuts close a link that the cut leaves open before the marke
     // The marker comes before the kept end, after a row that left the link
     // open. The link closes at that row's end, so the indent and the marker
     // are out of it. The kept end is still inside the link, so it opens again,
-    // and the label never closes it, so it closes at the end (FXC-3779).
+    // and the label never closes it, so it closes at the end.
     const trailing = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
     defer trailing.deinit(alloc);
     try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ link ++ " ffff" ++ close, trailing.bytes);
@@ -1035,8 +1034,6 @@ test "a cut activity label draws no character wider than the room before its mar
 }
 
 test "a wrapped activity label that starts with a wide character fits every row in 1 to 8 columns" {
-    // From FXC-3368: at 4 columns, a label that starts with a wide character
-    // drew rows one column too wide.
     const alloc = std.testing.allocator;
     const labels = [_][]const u8{
         "\u{6f22} aaaa bbbb cccc",
@@ -1072,10 +1069,6 @@ test "a wrapped activity label that starts with a wide character fits every row 
     try std.testing.expectEqualStrings("\u{6f22}\n \u{5b57}\n ...", four.bytes);
 }
 
-// From FXC-3741: at 1 column a wrapped label broke at a tab, which draws no
-// cell, before the row drew one, and an empty row came first; and what the
-// label held after its last break, a tab, a zero-width joiner, or only
-// sequences, started a row that drew nothing.
 test "a wrapped activity label at 1 column writes no row that draws nothing" {
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, drawn: []const u8 };
@@ -1111,9 +1104,6 @@ test "a wrapped activity label at 1 column writes no row that draws nothing" {
     };
 }
 
-// From #5639's deep review (FXC-4027): a combining mark between two spaces,
-// which a break leaves alone, drew a blank row, or started the next row with
-// the space after it, which split the word after that space.
 test "a wrapped activity label draws no row for a zero-width character that a break leaves alone" {
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, cols: u16, drawn: []const u8 };
@@ -1145,9 +1135,6 @@ test "a wrapped activity label draws no row for a zero-width character that a br
     };
 }
 
-// From #5471's deep review (FXC-3797): the activity band took its height
-// from a copy of the painter's wrap that had drifted from it, so the band
-// held a row that the label left empty, or too few rows for the label.
 test "the activity band holds as many rows as a static status label paints, at every width" {
     const alloc = std.testing.allocator;
     const render_input = @import("../footer/render_input.zig");
@@ -1171,7 +1158,7 @@ test "the activity band holds as many rows as a static status label paints, at e
         "\u{26a0} Error  ",
         "\u{26a0} Error \u{0301}",
         "\u{26a0} aaaa bbbbb  ",
-        // Zero-width characters that a break leaves alone (FXC-4027).
+        // Zero-width characters that a break leaves alone.
         "\u{2022} a \u{301} b",
         "\u{2022} aaaaaaaaaa \u{301} bbbbbbbbbb",
         "\u{2022} \u{301} bbbbbb",
@@ -1198,15 +1185,12 @@ test "the activity band holds as many rows as a static status label paints, at e
     };
 }
 
-// From #5520's gate (FXC-3826): the band count measured the whole label, and
-// read it again for its widest character, on every frame, so a label of 3 KB
-// took about 3 times as long to count as before #5520.
 test "the activity band count of a long label reads only the rows the band holds" {
     const alloc = std.testing.allocator;
     const Case = struct { lead: []const u8, cols: []const u16 };
     for ([_]Case{
         .{ .lead = "", .cols = &.{ 20, 40 } },
-        // From #5559's gate (FXC-3863): with one column left after the
+        // With one column left after the
         // marker, the label's widest character decides whether the marker
         // hangs, so the count reads the label up to its first character as
         // wide as any can be, here the one right after the marker.
@@ -1228,9 +1212,6 @@ test "the activity band count of a long label reads only the rows the band holds
     }
 }
 
-// From #5559's deep review (FXC-3984): a one-row activity label measured its
-// whole text on every frame to learn whether it fits, so a long label took
-// longer to draw than a short one.
 test "a one-row activity label reads its text only up to the columns of its row" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1249,11 +1230,6 @@ test "a one-row activity label reads its text only up to the columns of its row"
     try std.testing.expectEqual(reads[0], reads[1]);
 }
 
-// From #5559's deep review and #5695's gate (FXC-3984): with one column left
-// after the marker, the wrap read the label for its widest character to keep
-// the marker, then again for the indent under it, and after #5695 still once
-// in whole, so a long label cost each frame more than a short one. It reads
-// now only the characters that the rows can draw.
 test "a static label with one column left after its marker reads only what its rows can draw for its widest character" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1271,10 +1247,9 @@ test "a static label with one column left after its marker reads only what its r
     try std.testing.expectEqual(reads[0], reads[1]);
 }
 
-// From #5695's deep review (FXC-3984): a label with no marker read itself
-// for its widest character at one column, only to drop a marker it did not
-// have. With no row limit the bound above reads all of it, so this pins
-// that it reads none.
+// A label with no marker has no marker to drop, so at one column it never
+// reads itself for its widest character. With no row limit the bound above
+// reads all of it, so this pins that it reads none.
 test "a static label with no marker reads nothing for its widest character" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1292,7 +1267,7 @@ test "a static label with no marker reads nothing for its widest character" {
     try std.testing.expectEqual(reads[0], reads[1]);
 }
 
-// FXC-3984: the marker stays unless a character that the rows can draw has
+// The marker stays unless a character that the rows can draw has
 // no room beside it. The spaces that a break drops do not count toward the
 // rows' reach, so a wide character after them still drops the marker.
 test "a static label keeps its marker unless a wide character its rows reach has no room" {
@@ -1321,9 +1296,8 @@ test "a static label keeps its marker unless a wide character its rows reach has
     }
 }
 
-// From #5695's gate and deep review (FXC-3984): no test pinned that the fit
-// check counts no escape bytes as cells, or what fits at no columns: only a
-// row that draws no cell.
+// The fit check counts no escape bytes as cells, and at no columns only a
+// row that draws no cell fits.
 test "a row fits its columns by the cells it draws, and at no columns only when it draws none" {
     const alloc = std.testing.allocator;
     try std.testing.expect(fitsColumns("\x1b[1mab\x1b[22m", 2));
@@ -1348,9 +1322,6 @@ test "a row fits its columns by the cells it draws, and at no columns only when 
 
 const LeftOn = enum { link, link_and_styles };
 
-// Found with FXC-3797: the band gave a label that is wider than its rows
-// only by the spaces at its end the rows that its wrap draws, but the
-// painter measured those spaces too, so it cut the label's last row.
 test "a static status label wider than its rows only by the spaces at its end draws whole" {
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, cols: u16, max_rows: u16, want: []const u8 };
@@ -1390,11 +1361,6 @@ fn expectNothingLeftOn(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, c
     if (check == .link_and_styles) try std.testing.expect(cell.style.eql(.{}));
 }
 
-// From #5471's deep review (FXC-3797): no test checked that the style ends
-// and the link close in what a label holds after its last break, which
-// draws no cell, end on the row above, or any width above 1 column. From
-// FXC-3779: a label that opened a link and never closed it left the link
-// open after its last row.
 test "an activity label ends the styles it ends and closes its link on its last row" {
     const alloc = std.testing.allocator;
     const link = "\x1b]8;id=k1;https://a.example\x1b\\";
@@ -1431,10 +1397,6 @@ test "an activity label ends the styles it ends and closes its link on its last 
     };
 }
 
-// From #5520's gate (FXC-3826): a label that opens a link at its end, with no
-// cell after the opener, wrote the opener and then a close, a link with no
-// cell in it. No row writes an opener after its last cell
-// (`link_rows.appendRowText`), so such a label writes neither.
 test "an activity label that ends in a link opener writes neither the opener nor a close" {
     const alloc = std.testing.allocator;
     const openers = [_][]const u8{ "\x1b]8;;https://a.example\x1b\\", "\x1b]8;;https://a.example\x07", "\x1b]8;id=k1;https://a.example\x1b\\" };
@@ -1488,9 +1450,6 @@ test "expectNothingLeftOn fails for a style or a link left on" {
     }
 }
 
-// From #5471's deep review (FXC-3797): a label that starts with `ESC SP`
-// took the escape and the space as its status prefix and split the escape,
-// so its first row drew nothing.
 test "a wrapped activity label that starts with an escape draws a cell on every row" {
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, drawn: []const u8 };
@@ -1532,9 +1491,9 @@ test "a wrapped activity label that starts with an escape draws a cell on every 
 }
 
 test "a last activity row that draws only its marker keeps the row above's style and link out of it" {
-    // From #4670's deep review: for a label that keeps its start, the row
-    // above wrote a style that opens for the text after its break, and left a
-    // link open, so the indent and the marker took them.
+    // For a label that keeps its start, the row above writes a style that
+    // opens for the text after its break, and leaves a link open, and the
+    // indent and the marker must not take them.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://example.com\x1b\\";
     const close = "\x1b]8;;\x1b\\";
@@ -1556,9 +1515,8 @@ test "a last activity row that draws only its marker keeps the row above's style
 }
 
 test "a wrapped activity label draws its indent and marker outside the text's reverse video and link" {
-    // From #4700's and #4663's deep reviews: a continuation row's indent, and
-    // the marker after it, took the reverse video and the link that the row
-    // above left on.
+    // A continuation row's indent, and the marker after it, must not take
+    // the reverse video and the link that the row above leaves on.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://example.com\x1b\\";
     const Case = struct { label: []const u8, cols: u16, keeps_end: bool };
@@ -1625,8 +1583,8 @@ fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, row
 }
 
 test "a one-row activity cut draws its marker outside the text's reverse video" {
-    // From #4752's review: the wrapped rows' marker drew outside the text's
-    // blank-cell styles, but the one-row cut's still drew in reverse video.
+    // The one-row cut's marker draws outside the text's blank-cell styles,
+    // as the wrapped rows' marker does.
     const alloc = std.testing.allocator;
     const preview = try previewActivityRowLabel(alloc, "\u{25cf} \x1b[7mfirst word second word", 10);
     defer preview.deinit(alloc);
@@ -1634,9 +1592,8 @@ test "a one-row activity cut draws its marker outside the text's reverse video" 
 }
 
 test "a style that ends right before an activity cut stays ended over the marker" {
-    // From #4752's review and FXC-3392: the cut took every sequence off the
-    // end of the text before it, so it dropped a `22` that ended bold there,
-    // and the marker after it drew bold.
+    // The cut keeps the sequences off the end of the text before it, so a
+    // `22` that ends bold there still ends it before the marker.
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, keeps_end: bool };
     for ([_]Case{
@@ -1654,10 +1611,9 @@ test "a style that ends right before an activity cut stays ended over the marker
 }
 
 test "a one-row activity cut keeps the style ends right before it" {
-    // From #4839's review: the one-row cut kept none of the sequences right
-    // before it, so a 22, a 23, or a 0 there was lost, and the marker drew
-    // bold, italic, or in the text's color. An end after a zero-width mark
-    // was lost on every row too.
+    // The one-row cut keeps the sequences right before it, so a 22, a 23, or
+    // a 0 there stays, and the marker never draws bold, italic, or in the
+    // text's color. An end after a zero-width mark stays on every row too.
     const alloc = std.testing.allocator;
     for ([_][]const u8{
         "\u{25cf} \x1b[1mabcde\x1b[22mfghij",
@@ -1675,9 +1631,8 @@ test "a one-row activity cut keeps the style ends right before it" {
 }
 
 test "a wrapped activity cut keeps the style ends after a zero-width mark" {
-    // From #4839's review: the scan of the sequences that the cut takes off
-    // stopped at the first zero-width mark, so a 22 after it was lost and
-    // the marker drew bold.
+    // The scan of the sequences that the cut takes off goes past a zero-width
+    // mark, so a 22 after it stays and the marker never draws bold.
     const alloc = std.testing.allocator;
     for ([_][]const u8{
         "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\u{0301}\x1b[22;24m cccc dddd",
@@ -1692,9 +1647,8 @@ test "a wrapped activity cut keeps the style ends after a zero-width mark" {
 }
 
 test "an activity cut keeps the ends of dim, underline, strike, a background, and a link before the marker" {
-    // From #5300's deep review: no test fed these through expectPlainMarker,
-    // so a helper that checked only reverse, bold, italic, and the
-    // foreground still passed every test.
+    // These go through expectPlainMarker, so a helper that checks only
+    // reverse, bold, italic, and the foreground fails here.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://example.com\x1b\\";
     const Style = struct { open: []const u8, end: []const u8 };
@@ -1714,7 +1668,7 @@ test "an activity cut keeps the ends of dim, underline, strike, a background, an
 
         // A style on the second row reaches the marker only in the cut that
         // drops the label's end, and one that ends on the first row only in
-        // the cut that keeps it (#5308's review), so both labels take both cuts.
+        // the cut that keeps it, so both labels take both cuts.
         const second_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} aaaa ", style.open, "bbbb", style.end, " cccc dddd" });
         defer alloc.free(second_row_label);
         const first_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} ", style.open, "aaaa", style.end, " bbbb cccc dddd" });
@@ -1729,7 +1683,7 @@ test "an activity cut keeps the ends of dim, underline, strike, a background, an
 }
 
 test "expectPlainMarker fails for a marker in any style, color, or link" {
-    // From #5300's deep review: pins the helper itself, so a check that
+    // This pins the helper itself, so a check that
     // reads only some of the style's fields fails here.
     const alloc = std.testing.allocator;
     try expectPlainMarker(alloc, "ab...", 5, 1);
@@ -1745,10 +1699,9 @@ test "expectPlainMarker fails for a marker in any style, color, or link" {
 }
 
 test "an activity cut keeps no style end that comes after a tab" {
-    // From #5258's deep review (FXC-3631): the scan of the sequences that the
-    // cut takes off crossed a tab, which moves the cursor as a character
-    // does, so the 22 after it, which is for the text after the tab, ended
-    // the bold of the text before the cut, and the marker drew outside it.
+    // The scan of the sequences that the cut takes off stops at a tab, which
+    // moves the cursor as a character does, so the 22 after it, which is for
+    // the text after the tab, never ends the bold of the text before the cut.
     const alloc = std.testing.allocator;
     const Case = struct { bytes: []const u8, cols: u16, rows: u16 };
     const one_row = try previewActivityRowLabel(alloc, "\u{25cf} \x1b[1mabcde\x1b[4m\t\x1b[22mfghij", 10);
@@ -1782,9 +1735,9 @@ test "an activity cut keeps no style end that comes after a tab" {
 }
 
 test "a one-row activity cut that draws nothing keeps no style end of its label" {
-    // From #5168's deep review (FXC-3631): with no column drawn, the label
-    // opened no style for the end to end, so it ended the color the painter
-    // puts around the label, and the marker drew outside it.
+    // With no column drawn, the label
+    // opens no style for the end to end, so an end would end the color the
+    // painter puts around the label, and the marker would draw outside it.
     const alloc = std.testing.allocator;
     const preview = try previewActivityRowLabel(alloc, "\x1b[39mhello world", 3);
     defer preview.deinit(alloc);
@@ -1792,9 +1745,9 @@ test "a one-row activity cut that draws nothing keeps no style end of its label"
 }
 
 test "a wrapped activity row opens no link that closes before its text" {
-    // From #4752's ship gate: a link that closes right after the space where
-    // the row breaks opened again after the next row's indent, and closed at
-    // once, with no text.
+    // A link that closes right after the space where the row breaks does not
+    // open again after the next row's indent only to close at once, with no
+    // text.
     const alloc = std.testing.allocator;
     const open = "\x1b]8;;https://fx.sh/billing\x1b\\";
     const label = "\u{26a0} Add credits at " ++ open ++ "fx.sh/billing \x1b]8;;\x1b\\or switch the model now";
@@ -1832,19 +1785,17 @@ test "a wrapped activity row opens no link that closes before its text" {
 }
 
 test "a wrapped activity label links each cell as its text does, and opens no link it draws nothing in, at every width" {
-    // From #5305's deep review (FXC-3693): a row took the label's link back
-    // when only the sequences at its start left it open, so a zero-width
-    // character before a close or another link opened it with no cell in
-    // it, and a row that drew nothing wrote its close with no link open.
+    // A row takes the label's link back only for a cell in it, so a
+    // zero-width character before a close or another link never opens it
+    // with no cell in it, and a row that draws nothing writes no close with
+    // no link open.
     const alloc = std.testing.allocator;
     for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
         const text = case.text;
         // A label draws only its text before the first line break, so a
-        // link that opens right before the break opens for no cell there
-        // (FXC-3739).
+        // link that opens right before the break opens for no cell there.
         if (std.mem.findScalar(u8, text, '\t') != null) continue;
-        // One row is the cut `previewActivityRowLabel` draws (#5352's deep
-        // review).
+        // One row is the cut `previewActivityRowLabel` draws.
         for (1..33) |cols_usize| for ([_]u16{ 1, 16 }) |max_rows| for ([_]bool{ false, true }) |keeps_end| {
             const cols: u16 = @intCast(cols_usize);
             const preview = try wrappedStaticActivityLabel(alloc, text, cols, max_rows, keeps_end);

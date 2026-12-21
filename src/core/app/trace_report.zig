@@ -142,6 +142,24 @@
 //!   `in_flight_args_bytes`, and `completed_tools`, a list of names. A
 //!   `web_fetch` call, and a toolbox run that may hold its URL, has no
 //!   `in_flight_args` or `in_flight_args_bytes`.
+//! - `key_stops`: `retained`, the stop keys the bounded ring holds for this
+//!   chat, at most 16; `capacity`; and `overwritten_before`, the stop keys
+//!   since fx started, in any chat, that the ring no longer holds. A stop
+//!   key is a Ctrl+C or Esc in the composer that stops the work the screen
+//!   shows (`InterruptRuntime.cancelActiveOperation`). Only stop keys are
+//!   recorded. Any other stop has no record, whatever made it, such as a key
+//!   on a prompt or a wait card, an Esc that drops a waiting `/compact`, a
+//!   Ctrl+C that withdraws a prompt before its turn shows, or a stop that no
+//!   key makes. Then a `key_stop` per kept
+//!   one, oldest first: `at`, `sequence`, `key` (`ctrl_c`, `esc_esc`, or
+//!   `esc`, the one Esc that ends a failed request that waits for the
+//!   person), `esc_gap_ms` (`esc_esc` only: the time between the two
+//!   presses), `stopped` (`turn`, `compaction`, `provider_preparation`,
+//!   `hook`, `skills_install`, or `nothing` when the work had already
+//!   ended), `source` with `subagent_id` (the screen that took the key), and
+//!   `turn_id`, the turn it stopped, which its cancelled `network_call` and
+//!   tool calls name too. Recorded even when `FX_TRACE` is off, with no key
+//!   bytes or typed text.
 //! - `session_title`: `setting`, `title` (masked; left out when there is
 //!   none), and `generation` {`status`, `session`, `model`, `reason`,
 //!   `detail`, `elapsed_ms`}.
@@ -214,7 +232,13 @@
 //!   cancelled. Web search calls have none of the three.
 //!   A reply that came back with status 200 but did not answer its request
 //!   has `outcome`: `interrupted` (it stopped before its finish),
-//!   `provider_failure`, or `invalid_completion`; it is a failed call. A call
+//!   `provider_failure`, or `invalid_completion`; it is a failed call. A reply
+//!   that a provider error ended has the provider's masked words in
+//!   `gateway_error`, also when its status was 200, and `failure_cause`, the
+//!   gateway's class of that error (`gateway_stream_timeout`,
+//!   `non_retryable`, `rate_limited`, `uncoded_error`, or
+//!   `unexplained_error_finish`), which decides whether fx sends the request
+//!   again: `non_retryable` ends the try with no resend. A call
 //!   that steering cancelled, when the turn went on with the steering, has
 //!   `outcome` `replaced_by_steering` and keeps its `error` (`Cancelled`); it
 //!   is not a failed call, and the `network` record and its `session` count
@@ -557,9 +581,6 @@ fn maybeMasked(v: ?[]const u8) MaybeMasked {
 fn optMasked(v: []const u8) OptMasked {
     return .{ .v = v };
 }
-fn maskedToolVal(v: []const u8) MaskedTool {
-    return .{ .v = v };
-}
 fn u64Val(v: u64) u64 {
     return v;
 }
@@ -568,9 +589,6 @@ fn optU64(v: ?u64) ?u64 {
 }
 fn nzU64(v: u64) NonZeroU64 {
     return .{ .v = v };
-}
-fn i64Val(v: i64) i64 {
-    return v;
 }
 fn optI64(v: ?i64) ?i64 {
     return v;
@@ -1165,6 +1183,7 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     try writeCoverage(r, scope.restored);
     try writeCompaction(r, chat);
     try writeInterruptedTurn(r, history);
+    try writeKeyStops(r, chat);
     try writeSessionTitle(r, app);
     try writeSubagents(r, app, if (fatal == null) .read_when_free else .skip, chat);
     try writeNetwork(r, chat, scope.restored != null);
@@ -2223,6 +2242,32 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     try r.end();
 }
 
+/// The `key_stops` record, then a `key_stop` record for each stop key of
+/// `chat` that the ring keeps, oldest first, so a trace can name the
+/// composer's Ctrl+C or Esc that stopped a turn.
+noinline fn writeKeyStops(r: *Records, chat: u64) !void {
+    var buf: [diagnostics.key_stop_capacity]diagnostics.KeyStop = undefined;
+    const kept = buf[0..diagnostics.snapshotKeyStops(&buf)];
+    const overwritten_before = if (kept.len > 0) kept[0].sequence -| 1 else 0;
+    const stops = ofChat(diagnostics.KeyStop, kept, chat);
+    try r.writeRecord("key_stops", .{
+        .retained = stops.len,
+        .capacity = u64Val(diagnostics.key_stop_capacity),
+        .overwritten_before = overwritten_before,
+    });
+    for (stops) |*stop| {
+        try r.writeRecord("key_stop", .{
+            .at = timeMs(stop.timestamp_ms),
+            .sequence = stop.sequence,
+            .key = @tagName(stop.key),
+            .esc_gap_ms = optU64(if (stop.esc_gap_ms) |gap| @as(u64, gap) else null),
+            .stopped = @tagName(stop.stopped),
+            .source = sourceId(stop.subagent_id),
+            .turn_id = nzU64(stop.turn_id),
+        });
+    }
+}
+
 /// The retained session title outcome, so a shared trace can explain why a
 /// session has no generated title even when FX_TRACE was off.
 fn writeSessionTitle(r: *Records, app: anytype) !void {
@@ -2527,6 +2572,7 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .@"error" = optText(call.errorName()),
         .status = nzU64(call.status),
         .outcome = maybeText(if (call.replaced_by_steering) "replaced_by_steering" else if (call.unanswered()) |disposition| @tagName(disposition) else null),
+        .failure_cause = maybeText(if (call.failure_cause) |cause| @tagName(cause) else null),
         .@"try" = nzU64(call.try_number),
         .recovered_on_try = nzU64(recoveredOnTry(call, window) orelse 0),
         .duration_ms = call.duration_ms,
@@ -8429,6 +8475,81 @@ test "a request that steering replaced is not a failed call, and the network rec
     try std.testing.expect(replaced.get("recovered_on_try") == null);
     try std.testing.expectEqual(@as(usize, 0), trace.count("failed_network_call"));
     try std.testing.expectEqual(@as(usize, 0), trace.count("problem"));
+}
+
+test "a trace names each stop key of its chat, what it stopped, and whose screen took it" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const mine: u64 = 7;
+    const other: u64 = 8;
+    diagnostics.recordKeyStop(.{ .key = .esc_esc, .esc_gap_ms = 180, .stopped = .turn, .turn_id = 4, .chat = mine });
+    diagnostics.recordKeyStop(.{ .key = .ctrl_c, .stopped = .turn, .turn_id = 9, .chat = other });
+    diagnostics.recordKeyStop(.{ .key = .ctrl_c, .stopped = .nothing, .subagent_id = 2, .chat = mine });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeKeyStops(&w.records, mine);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("key_stops");
+    try std.testing.expectEqual(@as(i64, 2), try testInt(summary, "retained"));
+    // The format notes above promise at most 16.
+    try std.testing.expectEqual(@as(i64, 16), try testInt(summary, "capacity"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(summary, "overwritten_before"));
+    try std.testing.expectEqual(@as(usize, 2), trace.count("key_stop"));
+    const esc = try trace.nth("key_stop", 0);
+    try std.testing.expectEqualStrings("esc_esc", try testString(esc, "key"));
+    try std.testing.expectEqual(@as(i64, 180), try testInt(esc, "esc_gap_ms"));
+    try std.testing.expectEqualStrings("turn", try testString(esc, "stopped"));
+    try std.testing.expectEqualStrings("parent", try testString(esc, "source"));
+    try std.testing.expectEqual(@as(i64, 4), try testInt(esc, "turn_id"));
+    try std.testing.expectEqual(@as(i64, 1), try testInt(esc, "sequence"));
+    const late = try trace.nth("key_stop", 1);
+    try std.testing.expectEqualStrings("ctrl_c", try testString(late, "key"));
+    try std.testing.expect(late.get("esc_gap_ms") == null);
+    try std.testing.expectEqualStrings("nothing", try testString(late, "stopped"));
+    try std.testing.expectEqualStrings("subagent", try testString(late, "source"));
+    try std.testing.expectEqual(@as(i64, 2), try testInt(late, "subagent_id"));
+    try std.testing.expect(late.get("turn_id") == null);
+
+    // A session with no stop key says so, rather than leaving the record out.
+    diagnostics.resetForTest();
+    const empty = try TestWriter.create();
+    defer empty.destroy();
+    try writeKeyStops(&empty.records, mine);
+    var empty_trace = try empty.trace();
+    defer empty_trace.deinit();
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try empty_trace.one("key_stops"), "retained"));
+    try std.testing.expectEqual(@as(usize, 0), empty_trace.count("key_stop"));
+}
+
+test "a reply a provider error event ended names the provider's words and the cause that decided its retry" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    var refused: diagnostics.NetworkCall = .{
+        .started_at_ms = 1_000,
+        .status = 200,
+        .turn_id = 2,
+        .step_id = 4,
+        .try_number = 1,
+        .disposition = .provider_failure,
+        .failure_cause = .non_retryable,
+    };
+    refused.setGatewayErrorMessage("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    diagnostics.recordNetworkCall(refused);
+    // A reply that answered has no cause.
+    diagnostics.recordNetworkCall(.{ .started_at_ms = 2_000, .status = 200, .turn_id = 2, .step_id = 5, .try_number = 1, .disposition = .completed });
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records, 0, false);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const failed = try trace.one("failed_network_call");
+    try std.testing.expectEqualStrings("provider_failure", try testString(failed, "outcome"));
+    try std.testing.expectEqualStrings("non_retryable", try testString(failed, "failure_cause"));
+    try std.testing.expectEqualStrings("cyber_policy: This content was flagged for possible cybersecurity risk.", try testString(failed, "gateway_error"));
+    try std.testing.expect((try trace.nth("network_call", 1)).get("failure_cause") == null);
 }
 
 test "a reply cut off with status 200 is a failed try, and names the later try that answered" {

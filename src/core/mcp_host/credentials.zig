@@ -428,7 +428,7 @@ const RefreshLockName = [refresh_lock_prefix.len + 16 + refresh_lock_suffix.len]
 
 /// What names one login in files beside the store, without its name or
 /// address: its refresh lock, and the record of why it was dropped.
-pub fn keyDigest(key: Key) [32]u8 {
+fn keyDigest(key: Key) [32]u8 {
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
     for ([_][]const u8{ key.name, key.url, key.workspace orelse "" }) |part| {
         h.update(part);

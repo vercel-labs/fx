@@ -73,7 +73,7 @@
     "invariant": "LogoutLeavesNoRecord"
   },
   {
-    "description": "A sign-in whose save failed keeps the saved login's digest, so a logout takes the saved login for the one it holds and leaves it valid (#5400's first commit)",
+    "description": "A sign-in whose save failed keeps the saved login's digest, so a logout takes the saved login for the one it holds and leaves it valid",
     "old": "          /\\ tried' = [tried EXCEPT ![p] = 0]",
     "new": "          /\\ tried' = tried",
     "invariant": "LogoutRevokesSaved"
@@ -85,7 +85,7 @@
     "invariant": "LogoutStays"
   },
   {
-    "description": "A second sign-in whose save failed forgets the saved login the first replaced, so its refresh takes that login back (#5600)",
+    "description": "A second sign-in whose save failed forgets the saved login the first replaced, so its refresh takes that login back",
     "old": "          /\\ seen' = [seen EXCEPT ![p] = IF tried[p] # 0 THEN tried[p] ELSE seen[p]]",
     "new": "          /\\ seen' = [seen EXCEPT ![p] = tried[p]]",
     "invariant": "NoLoginRetaken"

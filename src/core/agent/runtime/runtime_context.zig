@@ -19,7 +19,7 @@ const ChatMessage = types.ChatMessage;
 
 /// Opens an update note. Tool output cannot open one: the request escapes
 /// the tag there (`model_context_encoding.writeCarriedEscaped`).
-pub const update_open_tag = "<" ++ model_context_encoding.context_update_tag ++ ">";
+const update_open_tag = "<" ++ model_context_encoding.context_update_tag ++ ">";
 const update_close_tag = "</" ++ model_context_encoding.context_update_tag ++ ">";
 const update_preface =
     "The runtime context changed during this session. These blocks replace the turn context and runtime notes in the instructions above, and any earlier update:\n";
@@ -157,7 +157,7 @@ const Restart = struct {
 
 /// The update note for `current`: every runtime context message, in order.
 /// Caller owns the result.
-pub fn renderUpdate(alloc: Allocator, current: []const ChatMessage) Allocator.Error![]u8 {
+fn renderUpdate(alloc: Allocator, current: []const ChatMessage) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     renderUpdateTo(&out.writer, current) catch return error.OutOfMemory;

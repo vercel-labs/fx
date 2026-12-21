@@ -20,7 +20,8 @@ const tls_roots = @import("../shared/tls_roots.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
-const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_included = @import("../config/experiment_build.zig").native;
+const mods = if (mods_included) @import("../mods/mods.zig") else struct {};
 const debug_trace = @import("../shared/debug_trace.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const net_proxy = @import("../shared/net_proxy.zig");
@@ -329,7 +330,7 @@ pub const Logout = struct {
 };
 
 /// What fx already holds of a server's tool list (`Runtime.knownTools`).
-pub const KnownTools = union(enum) {
+const KnownTools = union(enum) {
     /// fx holds no list for the server.
     none,
     /// The server needs a login, so the list fx holds may be one a login it
@@ -417,11 +418,11 @@ pub const Notify = struct {
     notice: *const fn (context: *anyopaque, notice: Notice) void,
 };
 
-// libfx has no mods. Every `struct {}` is its own type, so the stub is named
+// libfx and stable builds have no mods. Every `struct {}` is its own type, so the stub is named
 // once and every signature that passes a mod pin set or the mods root uses it.
 const LibfxNone = struct {};
-pub const ModPinsArg = if (build_options.libfx) LibfxNone else ?*mods.ModPins;
-pub const ModsRootArg = if (build_options.libfx) LibfxNone else ?[]const u8;
+pub const ModPinsArg = if (!mods_included) LibfxNone else ?*mods.ModPins;
+pub const ModsRootArg = if (!mods_included) LibfxNone else ?[]const u8;
 
 pub const Options = struct {
     client_version: []const u8,
@@ -448,8 +449,8 @@ pub const Options = struct {
     /// Null runs every server here, as before.
     share: ?Share = null,
     /// Enabled mod pins held by the runtime while loaded or serving (`tests/tla/mods/ModServe.tla` ServersPinned).
-    mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-    mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+    mod_pins: ModPinsArg = if (!mods_included) .{} else null,
+    mods_root: ModsRootArg = if (!mods_included) .{} else null,
     /// The absolute folder that keeps each server's tool names from the last list fx got
     /// (`saved_tool_names.zig`), so the next launch's toolbox menu names them before the server runs.
     /// Null keeps none.
@@ -587,8 +588,8 @@ const Request = struct {
         reload: struct {
             configs: []const mcp_contract.McpServerConfig,
             inherited: *const std.process.Environ.Map,
-            mod_pins: ModPinsArg = if (build_options.libfx) .{} else null,
-            mods_root: ModsRootArg = if (build_options.libfx) .{} else null,
+            mod_pins: ModPinsArg = if (!mods_included) .{} else null,
+            mods_root: ModsRootArg = if (!mods_included) .{} else null,
         },
 
         /// Whether handling it could start a server.
@@ -794,7 +795,7 @@ pub const Runtime = struct {
     /// serving a live/retired slot (`tests/tla/mods/ModServe.tla` ServersPinned).
     pin_tracker: PinTracker = .{},
 
-    const PinTracker = if (build_options.libfx) struct {
+    const PinTracker = if (!mods_included) struct {
         fn deinit(_: *@This(), _: Allocator) void {}
         fn releaseAll(_: *@This(), _: Allocator, _: bool) void {}
         fn onSlotDestroyed(_: *@This(), _: Allocator, _: u64) void {}
@@ -1445,7 +1446,7 @@ pub const Runtime = struct {
     /// `configs` and `inherited` are read only during the call. The host's
     /// lifecycle is modeled in `tests/tla/mcp_host/HostLifecycle.tla`.
     pub fn reload(r: *Runtime, configs: []const mcp_contract.McpServerConfig, inherited: *const std.process.Environ.Map) Error!Reloaded {
-        return r.reloadWithPins(configs, inherited, if (build_options.libfx) .{} else null, if (build_options.libfx) .{} else null);
+        return r.reloadWithPins(configs, inherited, if (!mods_included) .{} else null, if (!mods_included) .{} else null);
     }
 
     pub fn reloadWithPins(
@@ -1817,7 +1818,7 @@ pub const Runtime = struct {
     }
 
     /// Server `i`'s login ended: removes the names fx kept of its tools, so the next login, maybe of another
-    /// account, shows none of them before its own list comes (Vercel Security Review vercel-labs/fx/234). The list
+    /// account, shows none of them before its own list comes. The list
     /// the engine still holds came for the login that ended, so only another list is kept again.
     fn forgetToolNames(r: *Runtime, i: usize) void {
         r.flags[i].names_settled = r.heldListFingerprint(i);
@@ -1971,9 +1972,15 @@ pub const Runtime = struct {
                 r.finish(req, .{ .known = .{ .names = try r.copyToolNames(req.alloc, name) } });
             },
             .need => |name| {
-                if (r.engineServer(name) != null) r.needToolsOf(name) catch |err| {
-                    debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
-                };
+                if (r.engineServer(name)) |i| {
+                    // Speculative prefetch with no waiter: leave servers needing login or with a sign-in
+                    // in flight idle so `.tools` and `.call` perform the single credential pickup without
+                    // sending unauthenticated probes (`tests/tla/mcp_host/HostLifecycle.tla` Need).
+                    if (r.loginFor(i) != null or r.flags[i].needs_login) return r.finish(req, .ok);
+                    r.needToolsOf(name) catch |err| {
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
+                    };
+                }
                 r.finish(req, .ok);
             },
             .need_unlisted => {
@@ -5418,7 +5425,7 @@ test "a call cancelled before it is queued never reaches its server, and ends ca
     try testing.expectEqual(@as(usize, 0), f.slowCalls());
 }
 
-// From the review of #5644: `fx mcp show` and `fx mcp add` ask for a list
+// `fx mcp show` and `fx mcp add` ask for a list
 // with the host's closing flag or the terminal's hang-up, past the catalog.
 test "a tools wait cancelled before it is queued starts no server and ends cancelled" {
     var f: Fixture = undefined;
@@ -5560,7 +5567,7 @@ test "the command check reads a shared server's command from the config it regis
     try testing.expect(!try commandMissingOf(statuses, "fake"));
 }
 
-// From the review of #6294: the sign-in job passes its cancel so a login
+// The sign-in job passes its cancel so a login
 // cancelled at exit never opens a listener or a browser.
 test "a login cancelled before it is queued never reaches the owner and ends cancelled" {
     var f: Fixture = undefined;
@@ -6889,6 +6896,129 @@ test "a tool list after another fx logged out of a stepped-up login goes by the 
     // It waits for the list; nothing will answer the address, so it ends here.
     try testing.expect(req.result == .none);
     r.endToolWaiters(0, .failed);
+}
+
+test "prepare leaves a server that needs a login or is signing in idle and starts normal ones" {
+    sign_in_events.reset();
+    defer sign_in_events.reset();
+    const alloc = testing.allocator;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "https://web.example.invalid/mcp" }};
+    const key: credentials.Key = .{ .name = "web", .url = "https://web.example.invalid/mcp" };
+    const saved_login = "{\"access\":\"b1\",\"refresh\":\"rb1\",\"expires_at_ms\":4102444800000,\"skew_ms\":30000,\"token_endpoint\":\"https://web.example.invalid/token\"," ++
+        "\"revocation_endpoint\":null,\"resource\":\"https://web.example.invalid/mcp\",\"client_id\":\"c1\",\"client_secret\":null,\"method\":\"none\"}";
+
+    // 1. needs_login (ordinary and step-up): prepare and prepareUnlisted keep the server idle.
+    for ([_]bool{ false, true }) |signed_in| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0] = .{ .needs_login = true, .signed_in = signed_in };
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+
+        try r.prepareUnlisted();
+        try testing.expect(!r.drain());
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        var tools_req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
+        try r.handle(&tools_req);
+        r.flush();
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        const refused = switch (tools_req.result) {
+            .tools => |t| t == .needs_login,
+            else => false,
+        };
+        try testing.expect(refused);
+    }
+
+    // 2. needs_login with a new login saved by another fx: prepare stays idle without reading
+    //    the store, and the following .tools call picks up the saved login and starts fetching.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const store: credentials.Store = .{ .home = f.home, .backend = .file };
+        try store.put(alloc, key, saved_login);
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0].needs_login = true;
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        try testing.expect(r.flags[0].needs_login);
+
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        var tools_req: Request = .{ .kind = .{ .tools = "web" }, .alloc = arena.allocator() };
+        try r.handle(&tools_req);
+        try testing.expect(!r.flags[0].needs_login and r.flags[0].signed_in);
+        try testing.expect(r.statusOf(0).?.phase != .idle);
+        r.endToolWaiters(0, .failed);
+        r.flush();
+    }
+
+    // 3. Active browser sign-in (with needs_login false and true): prepare leaves the server idle.
+    for ([_]bool{ false, true }) |needs_login| {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0].needs_login = needs_login;
+        var listener = try loopback.Listener.open(r.io, null);
+        const l = r.gpa.create(Login) catch |err| {
+            listener.close(r.io);
+            return err;
+        };
+        l.* = .{ .runtime = &r, .server = 0, .name = r.resolved.servers[0].name, .listener = listener, .deadline_ms = r.nowMs() + 60_000, .open_browser = false };
+        r.logins.append(r.gpa, l) catch |err| {
+            l.listener.close(r.io);
+            r.gpa.destroy(l);
+            return err;
+        };
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        r.endLogin(0);
+    }
+
+    // 4. needs_login with unread store: prepare stays idle and does not clear unread.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        r.flags[0] = .{ .needs_login = true, .unread = true };
+        r.store_unread = error.CredentialStoreUnreadable;
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expectEqual(engine.Phase.idle, r.statusOf(0).?.phase);
+        try testing.expect(r.flags[0].unread);
+    }
+
+    // 4. Normal server (needs_login == false, no active sign-in): prepare still starts connecting.
+    {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        var r: Runtime = undefined;
+        try r.startOwner(alloc, testing.io, &configs, &f.inherited, f.options(), false);
+        defer r.deinit();
+        try r.prepare("web");
+        try testing.expect(!r.drain());
+        try testing.expect(r.statusOf(0).?.phase != .idle);
+    }
 }
 
 test "a login another fx logged out of keeps what the server's connect attempts did" {

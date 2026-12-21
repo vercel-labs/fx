@@ -6,12 +6,12 @@ const prompt_history_store = @import("../session/prompt_history_store.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const InitializeOutcome = enum {
+const InitializeOutcome = enum {
     available,
     unavailable,
 };
 
-pub const RecordOutcome = enum {
+const RecordOutcome = enum {
     appended,
     duplicate,
     record_too_large,

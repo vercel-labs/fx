@@ -187,7 +187,7 @@ test "the session usage record's limits follow the providers and the call record
     try std.testing.expectEqual(model_call_text_max_bytes, session_usage.max_request_id_bytes);
 }
 
-pub const DirectCredentialLease = struct {
+const DirectCredentialLease = struct {
     secret_bytes: []const u8 = "",
     source: ?CredentialSource = null,
     account_id: ?[]const u8 = null,
@@ -281,6 +281,10 @@ pub const TurnFinished = struct {
     /// How the turn's last model reply ended, when one did. A subagent's
     /// parent reads it to say why a failed turn failed.
     disposition: ?ProviderCompletionDisposition = null,
+    /// The provider's own words for the error that ended a failed turn, such
+    /// as `cyber_policy: This content was flagged...`, masked and cut as a
+    /// status line shows them. Null when no provider error ended it.
+    failure: ?ModelFailureDiagnostic = null,
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -288,9 +292,11 @@ pub const TurnFinished = struct {
 const output_limit_failure = "output_limit: the reply was cut off at its output-token limit";
 
 /// The failure a turn that ended this way reports, when its own reason says
-/// more than that it failed.
+/// more than that it failed: the provider's error first, then a reply cut
+/// off at the output limit.
 pub fn turnFailureFor(finished: TurnFinished) ?ModelFailureDiagnostic {
     if (finished.outcome != .failed) return null;
+    if (finished.failure) |failure| return failure;
     const disposition = finished.disposition orelse return null;
     return switch (disposition) {
         .length_limited => ModelFailureDiagnostic.init(output_limit_failure),
@@ -306,6 +312,16 @@ test "a turn that a cut reply failed reports the output limit" {
     try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .completed, .disposition = .length_limited }) == null);
     try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .failed }) == null);
     try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .completed }) == null);
+}
+
+test "a turn a provider error ended reports the provider's words before any other reason" {
+    const refusal = ModelFailureDiagnostic.init("cyber_policy: This content was flagged for possible cybersecurity risk.");
+    try std.testing.expectEqualStrings(
+        refusal.view(),
+        turnFailureFor(.{ .turn_id = 1, .outcome = .failed, .disposition = .length_limited, .failure = refusal }).?.view(),
+    );
+    // Only a failed turn reports one.
+    try std.testing.expect(turnFailureFor(.{ .turn_id = 1, .outcome = .interrupted, .failure = refusal }) == null);
 }
 
 pub const ToolLifecycleId = struct {
@@ -417,6 +433,18 @@ pub const ToolLifecycleEvent = union(enum) {
         /// null for any other call, or one neither knows. Borrowed for this
         /// push only. Only the transcript's compact rows read it.
         mcp_tool: ?McpToolName = null,
+        /// What the call's arguments name so far, as its row names it: a
+        /// path, a skill or tool, an agent, a URL, or a pattern; null until
+        /// they name one. The transcript places the call's row by this and
+        /// `toolbox_entry`, never by the words of its label, so a frame that
+        /// paints before the label changes still has the call on its row
+        /// (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink). Borrowed for
+        /// this push only.
+        target: ?[]const u8 = null,
+        /// What a toolbox open names, a skill, a tool, or an MCP server, once
+        /// its target is whole and the catalog can tell; null for any other
+        /// call.
+        toolbox_entry: ?ToolboxEntryKind = null,
         /// True when the provider runs this call itself as it streams (e.g.
         /// provider web search), never when fx executes the tool locally.
         /// Only the transcript's compact rows read it.
@@ -646,7 +674,7 @@ pub const ModelFailureDiagnostic = struct {
 };
 
 /// The words `parseEnvBool` reads, as fx lists them.
-pub const env_bool_words = "1, true, on, yes, 0, false, off, or no";
+const env_bool_words = "1, true, on, yes, 0, false, off, or no";
 
 /// The env-var booleans: `1`, `true`, `on`, or `yes`, and `0`, `false`, `off`,
 /// or `no`, in any case. The caller trims the text.
@@ -806,11 +834,22 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "WriteFailed", "connection dropped" },
         .{ "EndOfStream", "connection closed" },
         .{ "HttpConnectionClosing", "connection closed" },
+        .{ "SocketUnconnected", "connection closed" },
         .{ "ConnectionResetByPeer", "connection reset" },
         .{ "ConnectionRefused", "connection refused" },
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
+        .{ "LocalAddressGone", "network changed" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
+        .{ "TlsConnectionTruncated", "secure connection ended early" },
+        .{ "TlsAlert", "secure connection closed with an alert" },
+        .{ "TlsBadRecordMac", "corrupted secure reply" },
+        .{ "TlsBadLength", "secure connection error" },
+        .{ "TlsDecodeError", "secure connection error" },
+        .{ "TlsRecordOverflow", "secure connection error" },
+        .{ "TlsUnexpectedMessage", "secure connection error" },
+        .{ "TlsIllegalParameter", "secure connection error" },
+        .{ "TlsSequenceOverflow", "secure connection error" },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "ProxyAuthenticationRequired", "the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY" },
@@ -819,11 +858,15 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
         .{ "NameServerFailure", "DNS lookup failed" },
+        .{ "NoAddressReturned", "DNS returned no address" },
         .{ "NetworkUnreachable", "network unreachable" },
         .{ "NetworkDown", "network is down" },
         .{ "HostUnreachable", "host unreachable" },
+        .{ "SummaryUnreachable", "couldn't reach the provider to compact the conversation" },
         .{ "NetworkInterrupted", "network interrupted" },
         .{ "StreamInterrupted", "stream interrupted" },
+        .{ "HttpChunkTruncated", "response ended early" },
+        .{ "HttpChunkInvalid", "unreadable reply" },
         .{ "InvalidGatewaySseEvent", "unreadable reply" },
         .{ "InvalidOpenAICodexSseEvent", "unreadable reply" },
         .{ "InvalidXaiGrokSseEvent", "unreadable reply" },
@@ -865,6 +908,15 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
 test "knownErrorText gives fx's phrase for an error name and null for a name it has none for" {
     try std.testing.expectEqualStrings("DNS lookup failed", knownErrorText("NameServerFailure").?);
     try std.testing.expectEqualStrings("cannot resolve host", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings("DNS returned no address", knownErrorText("NoAddressReturned").?);
+    try std.testing.expectEqualStrings("connection closed", knownErrorText("SocketUnconnected").?);
+    try std.testing.expectEqualStrings("network changed", knownErrorText("LocalAddressGone").?);
+    try std.testing.expectEqualStrings("response ended early", knownErrorText("HttpChunkTruncated").?);
+    try std.testing.expectEqualStrings("unreadable reply", knownErrorText("HttpChunkInvalid").?);
+    try std.testing.expectEqualStrings("secure connection ended early", knownErrorText("TlsConnectionTruncated").?);
+    try std.testing.expectEqualStrings("secure connection closed with an alert", knownErrorText("TlsAlert").?);
+    try std.testing.expectEqualStrings("corrupted secure reply", knownErrorText("TlsBadRecordMac").?);
+    try std.testing.expectEqualStrings("secure connection error", knownErrorText("TlsDecodeError").?);
     try std.testing.expectEqualStrings(tls_roots.unusable_file_text, knownErrorText("SslCertFileUnusable").?);
     try std.testing.expect(knownErrorText("OAuthRequestFailed") == null);
     try std.testing.expect(knownErrorText("a provider's own message") == null);
@@ -1116,7 +1168,7 @@ pub const RouteRecoveryStatus = struct {
         return std.mem.print(buf, "⚠ {s} · {s}", .{ cause, action }) catch "⚠ Model response failed";
     }
 
-    fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
+    pub fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
         return switch (cause) {
             .network_interrupted => "Network interrupted",
             .connectivity_lost => "Connection lost",
@@ -1374,7 +1426,7 @@ pub const ToolArgumentIntegrity = enum {
     }
 };
 
-pub const SavedArguments = struct {
+const SavedArguments = struct {
     arguments_json: []const u8,
     argument_integrity: ToolArgumentIntegrity,
 };
@@ -2146,6 +2198,11 @@ pub const ModelCallRecord = struct {
     finish: ?[]const u8 = null,
     /// The failure kind's name for a failed call.
     failure: ?[]const u8 = null,
+    /// Beside `failure`: what the provider said, masked and cut to one line
+    /// of `validModelCallText`, such as `cyber_policy: This content was
+    /// flagged...`. Null when the provider said nothing, and in records an
+    /// older fx saved.
+    failure_detail: ?[]const u8 = null,
     retry_after_s: ?u32 = null,
     /// For a failed call shown live: the try fx sends the request again as,
     /// on its own. Null when fx does not send it again by itself, so the
@@ -2180,6 +2237,11 @@ pub const ModelCallRecord = struct {
     /// (`full_transcript_metadata.stepModelCalls`). False in records an
     /// older fx saved.
     showed_text: bool = false,
+    /// Whether this call ran or started a provider-executed tool, whose
+    /// `input_tokens` can sum across internal provider steps rather than
+    /// measure the single request fx sent. Null in records an older fx saved;
+    /// a resume then inspects the tool step at `after_tool_step_count`.
+    provider_executed_tools: ?bool = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -2202,13 +2264,15 @@ pub fn validModelCallText(text: []const u8) bool {
     return validCallRecordText(text, model_call_text_max_bytes);
 }
 
-/// `record` without a `retry_cause` or `resent_cause` that is not
-/// `validModelCallText`. Those words only name a failure for Ctrl+O, so
-/// unsafe ones are left out and the line names the failure instead; the
-/// record and its tries are kept. Borrows `record`'s strings and frees
-/// nothing.
-pub fn withShowableRetryCauses(record: ModelCallRecord) ModelCallRecord {
+/// `record` without a `failure_detail`, `retry_cause`, or `resent_cause`
+/// that is not `validModelCallText`. Those words only describe a failure, so
+/// unsafe ones are left out and `failure` names it instead; the record and
+/// its tries are kept. Borrows `record`'s strings and frees nothing.
+pub fn withShowableFailureWords(record: ModelCallRecord) ModelCallRecord {
     var kept = record;
+    if (kept.failure_detail) |text| if (!validModelCallText(text)) {
+        kept.failure_detail = null;
+    };
     if (kept.retry_cause) |text| if (!validModelCallText(text)) {
         kept.retry_cause = null;
     };
@@ -2233,7 +2297,7 @@ fn validCallRecordText(text: []const u8, max_bytes: usize) bool {
 }
 
 /// Caller owns the copy; free it with `freeModelCallRecords`.
-pub fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
+fn dupeModelCallRecords(alloc: std.mem.Allocator, records: []const ModelCallRecord) ![]ModelCallRecord {
     const copies = try alloc.alloc(ModelCallRecord, records.len);
     var done: usize = 0;
     errdefer {
@@ -2266,6 +2330,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer if (copy.finish) |text| alloc.free(text);
     copy.failure = try dupeOptionalText(alloc, record.failure);
     errdefer if (copy.failure) |text| alloc.free(text);
+    copy.failure_detail = try dupeOptionalText(alloc, record.failure_detail);
+    errdefer if (copy.failure_detail) |text| alloc.free(text);
     copy.retry_cause = try dupeOptionalText(alloc, record.retry_cause);
     errdefer if (copy.retry_cause) |text| alloc.free(text);
     copy.resent_cause = try dupeOptionalText(alloc, record.resent_cause);
@@ -2279,7 +2345,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -2343,7 +2409,7 @@ pub fn freeBridgeCallRecordStrings(alloc: std.mem.Allocator, record: BridgeCallR
 }
 
 /// Caller owns the copy; free it with `freeBridgeCallRecords`.
-pub fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
+fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) ![]BridgeCallRecord {
     const copies = try alloc.alloc(BridgeCallRecord, records.len);
     var done: usize = 0;
     errdefer {
@@ -2357,7 +2423,7 @@ pub fn dupeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCa
     return copies;
 }
 
-pub fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
+fn freeBridgeCallRecords(alloc: std.mem.Allocator, records: []const BridgeCallRecord) void {
     for (records) |record| freeBridgeCallRecordStrings(alloc, record);
     alloc.free(records);
 }
@@ -2861,6 +2927,11 @@ pub const ChatMessage = struct {
     /// A person's opening prompt, not a report or a resume note. Only for
     /// request presentation, never permission authority or saved data.
     human_prompt: bool = false,
+    /// Who wrote the message that opened a turn (`context_origin =
+    /// .user_turn`). Another agent's report or message is not the user's
+    /// words: a compaction summarizes it instead of keeping it word for
+    /// word. In-memory only; never sent to a provider or saved.
+    author: MessageAuthor = .user,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt
@@ -3361,6 +3432,10 @@ pub const ModelCompletion = struct {
     /// the reply named none or the requested model.
     served_model: ?[]const u8 = null,
     routed_model: ?[]const u8 = null,
+    /// AI Gateway skipped Token Pass for this request because the team's
+    /// Token Pass is used up for now, so AI Gateway credit paid for the reply
+    /// (`token_pass.skippedAsUsedUp`).
+    token_pass_used_up: bool = false,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
@@ -3412,17 +3487,7 @@ pub fn validGatewayGenerationId(id: []const u8) bool {
     return true;
 }
 
-/// Team identifiers reach the gateway as a query value, so reject anything that
-/// would need percent-encoding rather than build a malformed URL. Accepts both
-/// the `team_` id form and the slug form.
-pub fn validGatewayTeam(team: []const u8) bool {
-    if (team.len == 0 or team.len > 128) return false;
-    for (team) |char| switch (char) {
-        'a'...'z', 'A'...'Z', '0'...'9', '-', '_' => {},
-        else => return false,
-    };
-    return true;
-}
+pub const validGatewayTeam = @import("gateway_team.zig").valid;
 
 /// The name fx shows for a Vercel team: the slug when it is a valid team
 /// name, else the id when it is, else none. A saved login's slug is not
@@ -3511,6 +3576,13 @@ pub const ProviderCompletionDisposition = enum {
     /// can tell the turn from one fx left out of the history.
     kept_failure,
 };
+
+pub fn hasProviderExecutedCall(tool_calls: []const ToolCall) bool {
+    for (tool_calls) |call| {
+        if (call.provenance == .provider_executed) return true;
+    }
+    return false;
+}
 
 pub fn allToolCallsProviderExecuted(tool_calls: []const ToolCall) bool {
     if (tool_calls.len == 0) return false;
@@ -3957,7 +4029,7 @@ pub const RecoveryRecordWrite = union(enum) {
     clear,
 };
 
-pub const SavedRecoveryRecord = struct {
+const SavedRecoveryRecord = struct {
     record: [32]u8,
     /// When the write goes before a send the recovery module made on its own
     /// after a failure: that send's try and cause. The session keeps them
@@ -4273,6 +4345,8 @@ pub const ReasoningEffort = union(enum) {
 
 pub const ToolPermissionDenialReason = enum {
     user_denied,
+    parent_denied,
+    parent_unanswered,
     auto_denied,
     review_caution,
     review_evidence_incomplete,
@@ -4547,7 +4621,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
     };
 }
 
-pub fn dupeCancelledCommandPresentation(
+fn dupeCancelledCommandPresentation(
     alloc: std.mem.Allocator,
     presentation: CancelledCommandPresentation,
 ) !CancelledCommandPresentation {
@@ -4573,7 +4647,7 @@ pub fn freeCancelledCommandPresentation(
     if (presentation.command_artifact_handle) |handle| alloc.free(@constCast(handle));
 }
 
-pub fn dupeCancelledWaitPresentation(
+fn dupeCancelledWaitPresentation(
     alloc: std.mem.Allocator,
     presentation: CancelledWaitPresentation,
 ) !CancelledWaitPresentation {
@@ -4604,7 +4678,7 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
     };
 }
 
-pub fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
+fn dupeCompletedToolNames(alloc: std.mem.Allocator, items: []const []u8) ![][]u8 {
     if (items.len == 0) return &.{};
 
     const copy = try alloc.alloc([]u8, items.len);
@@ -4752,7 +4826,7 @@ pub fn freePersistedContextNote(alloc: std.mem.Allocator, note: PersistedContext
     freeNoteSources(alloc, note.sources);
 }
 
-pub fn dupePersistedSteering(
+fn dupePersistedSteering(
     alloc: std.mem.Allocator,
     steering: []const PersistedSteering,
 ) ![]PersistedSteering {
@@ -5096,7 +5170,7 @@ pub fn freeCommandOutputReplay(
     }
 }
 
-pub fn dupePermissionFeedback(
+fn dupePermissionFeedback(
     alloc: std.mem.Allocator,
     feedback: []const []const u8,
 ) ![][]u8 {
@@ -5544,8 +5618,7 @@ pub fn dupePermissionGrant(alloc: std.mem.Allocator, grant: PermissionGrant) std
 }
 
 test "a grant's copy frees what it copied when an allocation fails" {
-    // From #5767's deep review: the one copy of a grant that every grant
-    // copy uses, with its own sweep.
+    // The one copy of a grant that every grant copy uses, with its own sweep.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
@@ -5575,8 +5648,6 @@ pub fn appendPermissionGrantCopy(alloc: std.mem.Allocator, grants: *std.ArrayLis
 }
 
 test "a grant appended to a list frees its copy when an allocation fails" {
-    // From #5831's deep review: four list appends copied a grant by hand,
-    // and three of them left the copy when the append failed.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             var grants: std.ArrayList(PermissionGrant) = .empty;
@@ -5621,7 +5692,7 @@ pub fn freePermissionGrantSlice(alloc: std.mem.Allocator, grants: []PermissionGr
     alloc.free(grants);
 }
 
-pub fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRule) ![]PermissionRule {
+fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const PermissionRule) ![]PermissionRule {
     if (rules.len == 0) return &.{};
 
     const copy = try alloc.alloc(PermissionRule, rules.len);
@@ -5652,7 +5723,7 @@ pub fn dupePermissionRuleSlice(alloc: std.mem.Allocator, rules: []const Permissi
     return copy;
 }
 
-pub fn freePermissionRuleSlice(alloc: std.mem.Allocator, rules: []PermissionRule) void {
+fn freePermissionRuleSlice(alloc: std.mem.Allocator, rules: []PermissionRule) void {
     if (rules.len == 0) return;
     for (rules) |rule| {
         alloc.free(rule.permission);

@@ -482,8 +482,7 @@ fn check(case: *const Case, left: *[max_stream_bytes]u8, left_len: *usize) !Outc
 /// Whether `bytes`, fed to `view`, leave a line open, by the test's own copy
 /// of the rule, so a bug in fx's (`paste_marks.feedLineByte`) cannot hide
 /// itself: a byte that is no marker leaves a line open unless it ends one,
-/// and a whole end marker leaves one open, since it may be forged
-/// (vercel-labs/fx/250).
+/// and a whole end marker leaves one open, since it may be forged.
 fn viewLeavesLineOpen(view: *paste_marks.Tracker, bytes: []const u8) bool {
     var open = false;
     for (bytes) |byte| {

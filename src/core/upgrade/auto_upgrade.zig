@@ -106,7 +106,7 @@ pub fn shouldEnableForCurrentExecutable() bool {
     return !isDevelopmentBuildPath(exe_buf[0..n]);
 }
 
-pub fn isDevelopmentBuildPath(path: []const u8) bool {
+fn isDevelopmentBuildPath(path: []const u8) bool {
     return std.mem.find(u8, path, "/zig-out/bin/") != null or
         std.mem.find(u8, path, "\\zig-out\\bin\\") != null;
 }

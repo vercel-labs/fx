@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
@@ -13,13 +14,13 @@ const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
-const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
-const app_monitor_runtime = @import("app_monitor_runtime.zig");
+const app_hook_job_runtime = if (experiment_build.included) @import("app_hook_job_runtime.zig") else struct {};
+const app_monitor_runtime = if (experiment_build.included) @import("app_monitor_runtime.zig") else struct {};
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
 const app_host_calls = @import("app_host_calls.zig");
 const app_theme_runtime = @import("app_theme_runtime.zig");
 const app_skills_install_job_runtime = @import("app_skills_install_job_runtime.zig");
-const monitor = @import("../monitor/monitor.zig");
+const monitor = if (experiment_build.included) @import("../monitor/monitor.zig") else struct {};
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -39,7 +40,7 @@ const themes = @import("../themes/themes.zig");
 const copy_targets = @import("copy_targets.zig");
 const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
-const runner = @import("../runner/runner.zig");
+const runner = if (experiment_build.included) @import("../runner/runner.zig") else struct {};
 const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const core_input_runtime = @import("../input/runtime.zig");
@@ -476,9 +477,9 @@ pub fn Handlers(comptime App: type) type {
                 .show_usage = commandShowUsage,
                 .undo_last = commandUndoLast,
                 .handle_mcp = commandHandleMcp,
-                .handle_hook = commandHandleHook,
+                .handle_hook = if (comptime experiment_build.included) commandHandleHook else commandUnknown,
                 .trust = commandTrustFolder,
-                .handle_mods = commandHandleMods,
+                .handle_mods = if (comptime experiment_build.included) commandHandleMods else commandUnknown,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
                 .submit_feedback = commandSubmitFeedback,
@@ -495,8 +496,8 @@ pub fn Handlers(comptime App: type) type {
                 .handle_theme = commandHandleTheme,
                 .handle_workspace = commandHandleWorkspace,
                 .handle_shell = commandHandleShell,
-                .handle_sandbox = commandHandleSandbox,
-                .handle_monitor = commandHandleMonitor,
+                .handle_sandbox = if (comptime experiment_build.included) commandHandleSandbox else commandUnknown,
+                .handle_monitor = if (comptime experiment_build.included) commandHandleMonitor else commandUnknown,
                 .show_version = commandShowVersion,
                 .unknown = commandUnknown,
             };
@@ -505,7 +506,7 @@ pub fn Handlers(comptime App: type) type {
         /// Applies or shows a finished hook check (R2.1). Each kind finishes where its change is applied. The tick calls it,
         /// after the `/hook` job.
         pub fn collectHookGateFacts(app: *App) !void {
-            if (comptime !@hasField(App, "hook_gate")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "hook_gate")) return;
             var taken = app.hook_gate.take() orelse return;
             defer taken.deinit();
             switch (taken.change) {
@@ -519,7 +520,7 @@ pub fn Handlers(comptime App: type) type {
 
         /// Shows what a finished `/hook` job printed, as the verbs always printed it in the transcript. The tick calls it.
         pub fn collectHookVerbFacts(app: *App) !void {
-            if (comptime !@hasField(App, "hook_job")) return;
+            if (comptime !experiment_build.included or !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer {
                 const finished_wait = input_loop_guard.beginFinishedWait(app.hook_job.finished() != null);
@@ -560,7 +561,7 @@ pub fn Handlers(comptime App: type) type {
         }
 
         pub fn collectModFacts(app: *App) !void {
-            if (comptime !@hasDecl(App, "takeModNotices")) return;
+            if (comptime !experiment_build.included or !@hasDecl(App, "takeModNotices")) return;
             const notices = app.takeModNotices();
             defer {
                 for (notices) |n| std.heap.c_allocator.free(n.text);
@@ -1419,7 +1420,7 @@ pub fn Handlers(comptime App: type) type {
             // person, not fx's own agent, asks.
             if (comptime !@hasField(App, "folder_trust")) return;
             // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, hooksEnabled(app));
+            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, if (comptime experiment_build.included) hooksEnabled(app) else false);
             app.shell.render_requests.request(.footer);
         }
 
@@ -1636,14 +1637,16 @@ pub fn Handlers(comptime App: type) type {
             try skill_runtime.writeDiagnosticSummary(app.alloc, &out.writer, app.skills.diagnostics);
             const body = try out.toOwnedSlice();
             defer app.alloc.free(body);
-            if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
-                _ = try agent.session.claimContextNotice(app.alloc, body);
-            }
+            const claimed = if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice"))
+                try agent.session.claimContextNotice(app.alloc, body)
+            else
+                true;
+            const inline_notice = claimed and skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
             try app.writeDomainNotice(.{
                 .topic = "skills",
                 .tone = .warning,
                 .body = body,
-                .visibility = .full_only,
+                .visibility = if (inline_notice) .compact_and_full else .full_only,
             }, true);
         }
 
@@ -1844,7 +1847,7 @@ pub fn Handlers(comptime App: type) type {
                     clearQueryAndGiveBackDraft(app, reason, "mcp");
                 },
                 .monitors => {
-                    if (comptime !@hasField(App, "monitor_menu")) return false;
+                    if (comptime !experiment_build.included or !@hasField(App, "monitor_menu")) return false;
                     app_monitor_runtime.Runtime(App).closeMenu(app);
                     clearQueryAndGiveBackDraft(app, reason, "monitors");
                 },
@@ -3159,7 +3162,7 @@ fn applyUltrafastSettingNow(app: anytype, enabled: bool) !void {
 /// Applies or shows a finished ConfigChange check for a setting (R2.1). The setting applies only when the change still
 /// reaches the agent it was made for (`gatedTarget`) and no hook refused it; a drop names its cause. A model pick's
 /// effort, once allowed, changes its model too.
-pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
+fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !void {
     const Notices = app_permission_runtime.Runtime(@TypeOf(app.*));
     const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
         .agent => |agent| agent,
@@ -3456,7 +3459,9 @@ const ClipboardCommandFakeApp = struct {
 };
 
 const SkillsInstallReplayApp = struct {
-    main_agent: struct {} = .{},
+    main_agent: struct {
+        session: @FieldType(agents.Agent, "session") = @FieldType(agents.Agent, "session").init(0),
+    } = .{},
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
     skills: skill_runtime.Runtime = .{},
@@ -3470,6 +3475,7 @@ const SkillsInstallReplayApp = struct {
     }
 
     fn deinit(self: *SkillsInstallReplayApp) void {
+        self.main_agent.session.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.shell.deinit(self.alloc);
     }
@@ -4151,6 +4157,66 @@ test "skills list keeps a bounded discovery warning in the full transcript only"
     const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "skill discovery warning:") == null);
+}
+
+test "skills list shows an unreadable root warning inline once per session and keeps repeats full-only" {
+    const alloc = std.testing.allocator;
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/Users/example/.fx/skills",
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    }};
+    var app = SkillsInstallReplayApp{
+        .alloc = alloc,
+        .skills = .{ .diagnostics = @constCast(&skill_diagnostics) },
+    };
+    defer app.deinit();
+
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+
+    try std.testing.expectEqual(@as(usize, 3), app.write_count);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.compact_and_full, app.shell.notebook.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
+
+    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
+}
+
+test "skills list keeps an already-claimed unreadable root warning full-only after startup or refresh" {
+    const alloc = std.testing.allocator;
+    const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
+        .path = "/Users/example/.fx/skills",
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    }};
+    var app = SkillsInstallReplayApp{
+        .alloc = alloc,
+        .skills = .{ .diagnostics = @constCast(&skill_diagnostics) },
+    };
+    defer app.deinit();
+
+    try app_bootstrap_runtime.Runtime(SkillsInstallReplayApp).writeSkillDiagnosticsNotice(&app, app.agent());
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+    try Handlers(SkillsInstallReplayApp).commandHandleSkills(@ptrCast(&app), "list");
+
+    try std.testing.expectEqual(@as(usize, 3), app.write_count);
+    try std.testing.expectEqual(@as(usize, 3), app.shell.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.compact_and_full, app.shell.notebook.entries.items[0].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[1].semantic_notice.visibility);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, app.shell.notebook.entries.items[2].semantic_notice.visibility);
+
+    const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 120, .{});
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "skill discovery warning:"));
 }
 
 test "skills show focuses matching menu row without transcript body" {

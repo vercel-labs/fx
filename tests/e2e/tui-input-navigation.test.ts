@@ -10,10 +10,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { closeStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   droppedPath,
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
@@ -169,8 +170,6 @@ function selectedSlashRow(escapes: string): string | null {
   return null;
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
@@ -373,7 +372,7 @@ tmuxTest(
     await waitForExactComposerRow(active, "┃ /");
 
     await active.sendKeys("Enter");
-    await active.waitForText("Commands 44", READY_TIMEOUT);
+    await active.waitForText(`Commands ${HELP_COMMAND_COUNT}`, READY_TIMEOUT);
     await active.sendKeys("Escape");
     await active.waitForPane(
       (pane) => hasEmptyComposer(pane) && !pane.includes("enter open"),
@@ -1456,7 +1455,7 @@ tmuxTest(
 tmuxTest(
   "a menu typed after a pending image searches with an empty query, and its close gives the image back",
   async () => {
-    testHome = mkdtempSync(join(tmpdir(), "fx-tui-input-"));
+    testHome = makeSkillFixtureRoot();
     stderrPath = join(testHome, "stderr.log");
     writeFileSync(stderrPath, "");
     mkdirSync(join(testHome, ".fx", "skills", "draft-review"), { recursive: true });
@@ -2228,9 +2227,9 @@ tmuxTest(
   async () => {
     const active = await startRailSession("tab-space-run", ["TAB_SPACE_REPLY_OK"]);
     // With the message background off, a raw tab draws to the next tab stop,
-    // which fx counts as 0 columns (FXC-2742). At 26 columns a row is cut in
-    // a run of 2 spaces; a kept space there went past the row's end and drew
-    // a blank row.
+    // which fx counts as 0 columns. At 26 columns a row is cut in a run of 2
+    // spaces; a kept space there would go past the row's end and draw a blank
+    // row.
     const words = ["aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "gggg", "hhhh"];
     await active.resizeWindow(26, 40);
     await active.pasteText(`aaaa\t  ${words.slice(1).join("  ")}`);
@@ -2338,7 +2337,7 @@ tmuxTest(
       READY_TIMEOUT,
     );
     await active.resizeWindow(80, 24, 300);
-    await active.waitForText("Commands 44", READY_TIMEOUT);
+    await active.waitForText(`Commands ${HELP_COMMAND_COUNT}`, READY_TIMEOUT);
     expect(gateway?.requests).toHaveLength(0);
     expectCleanStderr();
   },

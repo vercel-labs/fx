@@ -52,6 +52,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const error_words = @import("../shared/error_words.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const mcp_access_policy = @import("../mcp/access_policy.zig");
 const tool_admission = @import("tool_admission.zig");
@@ -131,7 +132,7 @@ test {
 /// Shows tool rows: a host's push of tool lifecycle events, and where it
 /// keeps the row of a call made through `fx mcp call`, so a resume shows it
 /// again. Null keeps none.
-pub const ToolLifecyclePublisher = struct {
+const ToolLifecyclePublisher = struct {
     context: *anyopaque,
     push_fn: *const fn (*anyopaque, types.ToolLifecycleEvent) anyerror!void,
     save_bridge_call_fn: ?*const fn (*anyopaque, types.BridgeCallRecord) anyerror!void = null,
@@ -150,7 +151,7 @@ pub const ToolLifecyclePublisher = struct {
 /// cleaned and empty to clear it, on the row of the shell call that
 /// `shell_call` names. It runs on a bridge task, so it only queues the
 /// change.
-pub const CommandStatusSink = struct {
+const CommandStatusSink = struct {
     context: *anyopaque,
     show_fn: *const fn (context: *anyopaque, shell_call: types.ToolLifecycleId, text: []const u8) void,
 };
@@ -591,6 +592,7 @@ pub fn executeToolCallAuthorized(
         file_mutation_execution.execute(.{
             .call_allocator = request.call_allocator,
             .result_allocator = request.result_allocator,
+            .handoff_allocator = request.handoff_allocator,
             .call = request.call,
             .authorization = switch (request.authority) {
                 .file_mutation => |value| value,
@@ -1057,7 +1059,7 @@ fn executeRegisteredTool(
     // A command reaches the bridge when the session has MCP tools, and with
     // the child_cooperation experiment always, so `fx session info` can ask
     // about its session; its `fx mcp call` then finds no MCP tool.
-    if (has_mcp_tools or experiments.on(.child_cooperation)) {
+    if (has_mcp_tools or (experiment_build.included and experiments.on(.child_cooperation))) {
         dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
         dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
         dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
@@ -1148,7 +1150,7 @@ const McpCallBridgeState = struct {
             .lookup_fn = lookupBridge,
             // A status is part of the experiment; with it off the bridge still
             // answers a command that sends one, and nothing shows it.
-            .status_fn = if (self.runtime.command_status != null and experiments.on(.child_cooperation)) showBridgeStatus else null,
+            .status_fn = if (experiment_build.included and self.runtime.command_status != null and experiments.on(.child_cooperation)) showBridgeStatus else null,
         };
     }
 };
@@ -1472,11 +1474,7 @@ fn missingToolTexts(arena: Allocator, tool: []const u8, mcp_tool: ?types.McpTool
     return .{ .model = model.model, .display = display };
 }
 
-/// What a subagent hears for an MCP tool its view of the session's servers no
-/// longer holds: the cause, not that the tool is missing.
-fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), tool_mcp_runtime.servers_changed_reason });
-}
+const staleViewRefusalTexts = tool_mcp_runtime.staleViewRefusalTexts;
 
 /// Whether this run's MCP view is one the session's servers have changed
 /// under since it was given.
@@ -2093,6 +2091,7 @@ const DispatchMetadata = struct {
     command_result_json: ?[]const u8 = null,
     display_output: ?[]u8 = null,
     status_detail: ?[]u8 = null,
+    yielded_for_steering: bool = false,
 
     fn attach(self: *DispatchMetadata, ctx: *tool_dispatch.DispatchContext) void {
         ctx.model_content_kind_sink = &self.model_content_kind;
@@ -2103,6 +2102,7 @@ const DispatchMetadata = struct {
         ctx.command_result_json_sink = &self.command_result_json;
         ctx.display_output_sink = &self.display_output;
         ctx.status_detail_sink = &self.status_detail;
+        ctx.yielded_for_steering_sink = &self.yielded_for_steering;
     }
 };
 
@@ -2126,6 +2126,7 @@ fn toolExecutionResultFromDispatch(
             .subagent_completion = metadata.subagent_completion,
             .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
+            .yielded_for_steering = metadata.yielded_for_steering,
         },
         .failure => .{
             .status = .failure,
@@ -2138,6 +2139,9 @@ fn toolExecutionResultFromDispatch(
             .subagent_completion = metadata.subagent_completion,
             .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
+            // `finishPrepared` can still return `.failure` (e.g. `output_incomplete`)
+            // with `steering_notice` attached after delivery handoff succeeded.
+            .yielded_for_steering = metadata.yielded_for_steering,
         },
     };
 }
@@ -2456,7 +2460,7 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
 }
 
-test "FXC-2576: toolbox open of a tool on a changed MCP server gives people the plain name" {
+test "toolbox open of a tool on a changed MCP server gives people the plain name" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2630,15 +2634,18 @@ fn terminal_lease_cleanup_dispatch_context(
 }
 
 /// Stops the shell commands that steering moved to the background during
-/// turn `turn_id`, after the user cancelled that turn. The stop ignores the
-/// turn's cancel flag, which is set by then. It returns once the stops
-/// start; they keep their own copy of what they need from the context.
+/// turn `turn_id`, after that turn was explicitly cancelled. For `.subagent`
+/// turns, also stops nonzero-`yield_time_ms` commands started in `turn_id`
+/// that timed out into the background. The stop ignores the turn's cancel
+/// flag, which is set by then. It returns once the stops start; they keep
+/// their own copy of what they need from the context.
 pub fn stop_steering_detached_commands(ctx: Context, turn_id: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(ctx.session_allocator);
     defer arena_state.deinit();
-    return shell_impl.stopSteeringDetached(
+    return shell_impl.stopDetachedForTurn(
         terminal_lease_cleanup_dispatch_context(ctx, arena_state.allocator()),
         turn_id,
+        ctx.lifecycle_scope.kind == .subagent,
     );
 }
 
@@ -3642,11 +3649,14 @@ const SubagentApprovalCheck = struct {
         // The check answers another agent's call, not one of main's, so its
         // card gets an id of its own: main's session must not reuse a card of
         // its own with the child's id, and ACP names the agent on the card
-        // from this prefix (`subagentCardAgent`).
+        // from this prefix (`subagentCardAgent`). A toolbox open or search
+        // keeps what it stands for, so main's rules for the tool it replaced
+        // decide it, as they decide main's own.
         const check_call = types.ToolCall{
             .id = try arena.print("subagent:{s}:{s}", .{ self.agent, call.id }),
             .name = call.name,
             .arguments_json = call.arguments_json,
+            .toolbox_lookup = call.toolbox_lookup,
         };
         // No selected MCP view is passed: a dynamic tool is checked as an
         // advertised name of main's, and one it does not advertise is refused
@@ -8344,10 +8354,6 @@ const McpFixture = struct {
         return true;
     }
 
-    fn hasFalse(_: *anyopaque, _: []const u8) bool {
-        return false;
-    }
-
     fn validateArguments(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, arguments_json: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.ValidationResult {
         if (std.mem.eql(u8, arguments_json, "{\"path\":7}")) {
             return .{ .invalid = try arena.dupe(u8, "path must be a string") };
@@ -10498,6 +10504,37 @@ test "the approve check refuses a name main cannot resolve" {
     );
     try std.testing.expect(refused != null);
     try expectContains(refused.?, "your parent's permissions cannot check this action");
+}
+
+test "the approve check decides a subagent's toolbox open by the tool it replaced" {
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("skill"), .pattern = @constCast("workflow"), .action = .deny },
+        .{ .permission = @constCast("capability_search"), .pattern = @constCast("*"), .action = .ask },
+    };
+    var rt = TestRuntime{ .interactive = false, .permission_rules = .{ .rules = &rules } };
+    defer rt.deinit(std.testing.allocator);
+    var check = SubagentApprovalCheck{ .runtime = rt.context(), .agent = "worker" };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const Case = struct { arguments: []const u8, lookup: types.ToolboxLookup, refused: bool };
+    const cases = [_]Case{
+        // Main's deny and ask rules for the replaced tools hold for a
+        // subagent's open or search, as they do for main's own.
+        .{ .arguments = "{\"open\":\"workflow\"}", .lookup = .{ .permission = "skill", .target = "workflow" }, .refused = true },
+        .{ .arguments = "{\"search\":\"read\"}", .lookup = .{ .permission = "capability_search", .target = "*" }, .refused = true },
+        // With no rule for it, an open goes on without a person.
+        .{ .arguments = "{\"open\":\"other\"}", .lookup = .{ .permission = "skill", .target = "other" }, .refused = false },
+    };
+    for (cases) |case| {
+        const answer = try SubagentApprovalCheck.check(&check, arena.allocator(), .{
+            .id = "call-1",
+            .name = "toolbox",
+            .arguments_json = case.arguments,
+            .toolbox_lookup = case.lookup,
+        });
+        try std.testing.expectEqual(case.refused, answer != null);
+    }
 }
 
 test "2019_T3: checkNestedCall with allow_always on shell interact and stop stores terminal grant" {

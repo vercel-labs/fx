@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const collections = @import("../shared/collections.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const agents = @import("../agents/agents.zig");
@@ -33,6 +34,7 @@ const io_mod = @import("../shared/io.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const own_draft = @import("../input/own_draft.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const draft_saver = @import("../session/draft_saver.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -98,6 +100,8 @@ const status_note = @import("../output/status_note.zig");
 
 /// The note when a kept draft comes back to a box that cannot take it with
 /// what was typed meanwhile.
+const given_back_kept_in_log = "The prompt that was not sent could not go back in the box. It comes back when you open this chat again.";
+const given_back_not_kept = "The prompt that was not sent could not go back in the box, so it was not kept.";
 const draft_did_not_fit = "The unsent text kept from before did not fit in the box with what you typed, so it was not put back.";
 const BackgroundSessionPolicy = session_persistence.BackgroundSessionPolicy;
 const LiveSessionWait = session_persistence.LiveSessionWait;
@@ -423,13 +427,13 @@ fn writeUpgradeNoticeBody(writer: *std.Io.Writer, upgrade: UpgradeNotice) !void 
     }
 }
 
-pub const ResumeHandoffState = struct {
+const ResumeHandoffState = struct {
     intent: ResumeHandoffIntent,
     has_writable_session: bool,
     is_pristine: bool,
 };
 
-pub fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
+fn shouldCreateResumeHandoff(state: ResumeHandoffState) bool {
     return state.intent != .none and
         state.has_writable_session and
         (!state.is_pristine or state.intent == .upgrade_requested);
@@ -994,7 +998,7 @@ pub fn Runtime(comptime App: type) type {
             persistence.launch_effort_choice = choices.effort;
         }
 
-        /// A turn's check accepted the launch `--effort` (#4479): the session
+        /// A turn's check accepted the launch `--effort`: the session
         /// keeps it as the person's choice, and so does every session this
         /// launch starts or resumes later. Only the effort changes.
         pub fn saveLaunchEffort(app: *App, agent: *AppAgent, effort: types.ReasoningEffort) void {
@@ -1305,8 +1309,39 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Where a given-back prompt waits in the session log: its unsent
+        /// input, and the session that keeps it. Both null when the agent
+        /// keeps no log. Owns `session_id`.
+        pub const GivenBackInput = struct {
+            input_id: ?u64 = null,
+            session_id: ?[]u8 = null,
+
+            pub fn deinit(self: *GivenBackInput) void {
+                if (self.session_id) |id| std.heap.c_allocator.free(id);
+                self.* = .{};
+            }
+        };
+
+        /// The worker's `give_back_prompt`: the session leaves the open turn
+        /// out and keeps `prompt` as an unsent input in place of `taken`, in
+        /// one write (`Session.giveBackOpenTurn`). An error leaves the log as
+        /// it was, and the turn keeps its prompt.
+        pub fn giveBackOpenTurn(agent: *AppAgent, prompt: []const u8, taken: ?u64) !GivenBackInput {
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or !agents.hasAgentField(App, "session_persistence")) return .{};
+            agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            const v2 = agent.session_persistence.v2 orelse return .{};
+            const session_id = try std.heap.c_allocator.dupe(u8, v2.id());
+            errdefer std.heap.c_allocator.free(session_id);
+            const input_id = try v2.giveBackOpenTurn(prompt, taken);
+            debug_trace.logf("session", "event=prompt_given_back bytes={d} input={d} taken={?d}", .{ prompt.len, input_id, taken });
+            return .{ .input_id = input_id, .session_id = session_id };
+        }
+
+        /// Withdraws an accepted input from the session log, so the
+        /// session's next open does not restore it.
         pub fn withdrawAcceptedInput(agent: *AppAgent, input_id: u64) !void {
-            if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or !agents.hasAgentField(App, "session_persistence")) return;
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
@@ -1399,7 +1434,7 @@ pub fn Runtime(comptime App: type) type {
             // which its run takes from its session. The launch profile is a
             // settings source: it reaches the first agent's run through the
             // launch's process overrides while it is active, and its session
-            // keeps only what it keeps without one (ruling A of FXC-3190).
+            // keeps only what it keeps without one.
             const later_instance = if (comptime @hasField(App, "main_agent")) agent != &app.main_agent else true;
             if (comptime agents.hasAgentField(App, "profile")) {
                 if (start == .instance_start and later_instance) {
@@ -1430,6 +1465,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            agent.session_persistence.history_ran_here = true;
         }
 
         /// The preferences `agent`'s JS-host session has saved, or null when
@@ -1479,7 +1515,7 @@ pub fn Runtime(comptime App: type) type {
         /// Resuming or replacing a session is a choice of conversation: a key
         /// save started before it only stores its key, so it never moves the
         /// new conversation to another provider, even one on the same
-        /// provider and credential (`vercel-labs/fx/100`).
+        /// provider and credential.
         fn noteConversationChoice(app: *App) void {
             if (comptime @hasField(App, "provider_selection")) app.provider_selection.noteChoice();
         }
@@ -3004,7 +3040,7 @@ pub fn Runtime(comptime App: type) type {
                 self.* = .{
                     .alloc = app.alloc,
                     .projection = projection,
-                    .labels = .{ .workspace_root = app.workspace_root },
+                    .labels = .{ .workspace_root = app.workspace_root, .file_links = &task.file_links },
                     .display = display,
                     .first_diff_id = agent.next_diff_id,
                 };
@@ -3098,6 +3134,7 @@ pub fn Runtime(comptime App: type) type {
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
+            agent.session_persistence.history_ran_here = task.ran_only_here and !task.request.fork;
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
             setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
@@ -3125,7 +3162,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     try session_display_metadata.deriveFromHistory(app.alloc, resumed.state.history);
                 defer display.deinit(app.alloc);
-                var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+                var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root, .file_links = &task.file_links };
                 defer labels.deinit(app.alloc);
                 var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
                 _ = try replayWithResumeNotice(app, agent, &sink, &display, pickedNotice(task), resumed.state.history, &labels);
@@ -3394,7 +3431,8 @@ pub fn Runtime(comptime App: type) type {
             // A saved call's path relative to its workspace names a file here
             // only when the session never ran elsewhere. A fork's turns can
             // come from another session's workspace.
-            setSavedCallsRoot(app, if (notice != .fork and try v2.ranOnlyIn(app.workspace_root)) app.workspace_root else null);
+            agent.session_persistence.history_ran_here = notice != .fork and try v2.ranOnlyIn(app.workspace_root);
+            setSavedCallsRoot(app, if (agent.session_persistence.history_ran_here) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
             try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
             enableSessionStores(app, agent);
@@ -3458,67 +3496,205 @@ pub fn Runtime(comptime App: type) type {
             // field mid-key or leave with the line. They wait in the log
             // until the entry lets the composer go.
             if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return;
+            // The draft file shows the prompts it names in their place, which
+            // is known once it opened.
+            if (draftOpensLater(app, agent)) return;
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
+        }
+
+        pub fn keyEntryHoldsComposer(app: *App) bool {
+            return provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app);
+        }
+
+        fn draftOpensLater(app: *App, agent: *AppAgent) bool {
+            if (comptime !keepsDrafts()) return false;
+            if (agent != &app.main_agent) return false;
+            const v2 = agent.session_persistence.v2 orelse return false;
+            return agent.session_persistence.draft.opensLater(v2.draftKey());
+        }
+
+        /// The unsent inputs the main conversation's draft file named when
+        /// it opened for `v2`, which it shows in their place. Caller frees
+        /// them with the saver's allocator.
+        fn takeDraftNamedInputs(app: *App, agent: *AppAgent, v2: *session_adapter.Session) ?[]u64 {
+            if (comptime !keepsDrafts()) return null;
+            if (agent != &app.main_agent) return null;
+            const saver = &agent.session_persistence.draft;
+            if (saver.bindsAnother(v2.draftKey())) return null;
+            return saver.takeOpenedInputs();
+        }
+
+        /// Milliseconds until `collectDraft` has work to do, or null when the
+        /// loop can sleep. Mirrors `collectDraft`'s guards so the loop never
+        /// polls with a 0 ms timeout when no save can start, such as while a
+        /// secret entry holds the composer or after a move fails (R3.9).
+        pub fn draftWakeMs(app: *App, now_ms: i64) ?i32 {
+            if (comptime !keepsDrafts()) return null;
+            const agent = &app.main_agent;
+            const v2 = agent.session_persistence.v2 orelse return null;
+            const saver = &agent.session_persistence.draft;
+            if (saver.busy()) return saver.wakeMs(now_ms);
+            if (saver.bindsAnother(v2.draftKey())) return null;
+            if (ownDraftHolder(app) == null) return null;
+            return saver.wakeMs(now_ms);
         }
 
         /// Keeps the main conversation's unsent text in its session's draft
         /// file, off the input path (`draft_saver.zig`), and puts a kept
         /// draft back in the box once its session opens. Only the window
         /// that writes the session has `v2`, so only it writes or removes the
-        /// draft. The person's text is the box's, or the draft a menu or
-        /// history browsing set aside behind it (`own_draft.zig`).
-        pub fn collectDraft(app: *App, agent: *AppAgent) void {
+        /// draft. It runs whichever agent is on screen, since main's text
+        /// can wait in a slot meanwhile (`ownDraftHolder`).
+        pub fn collectDraft(app: *App) void {
             if (comptime !keepsDrafts()) return;
-            if (agent != &app.main_agent) return;
+            const agent = &app.main_agent;
             const v2 = agent.session_persistence.v2 orelse return;
             const saver = &agent.session_persistence.draft;
+            const was_busy = saver.busy();
             saver.collect();
             // A task that runs ends on its own; the loop looks again soon (R2.1).
             if (saver.busy()) return;
+            if (was_busy) withdrawHeldInputs(agent, v2, .kept);
             const now_ms = io_mod.milliTimestamp();
             const max_bytes = App.input_limits.composer_bytes;
             const key = v2.draftKey();
             if (saver.bindsAnother(key)) return moveDraft(app, saver, v2, key, max_bytes, now_ms);
-            if (saver.offered != null) {
+            // A draft this window does not write never names the held inputs.
+            if (!saver.ready) withdrawHeldInputs(agent, v2, .all);
+            if (saver.offered) |kept| {
                 const holder = ownDraftHolder(app) orelse return;
                 if (own_draft.boxIsOwn(holder)) {
-                    const text = saver.takeOffered().?;
-                    defer saver.alloc.free(text);
-                    restoreDraft(app, text) catch |err| {
-                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
+                    // The saver keeps the draft until the box holds it: a
+                    // failed copy is tried again, and no save replaces it.
+                    restoreDraft(app, kept.text, kept.pastes) catch |err| {
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.text.len, @errorName(err) });
+                        return;
                     };
+                    saver.takeOffered().?.deinit(saver.alloc);
                 }
             }
             const holder = ownDraftHolder(app) orelse return;
             const revision = own_draft.revision(holder);
             if (saver.needsNote(revision)) {
-                const text = own_draft.text(app.alloc, holder) catch |err| {
+                const draft = own_draft.read(app.alloc, holder) catch |err| {
                     debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                    if (saver.saveDue(now_ms)) saver.noteReadFailed();
                     return;
                 };
-                defer app.alloc.free(text);
-                saver.note(revision, text, now_ms);
+                defer draft.deinit(app.alloc);
+                saver.note(revision, draft.text, draft.pastes, heldInputs(agent, v2), now_ms);
             }
             if (!saver.saveDue(now_ms)) return;
-            const text = own_draft.text(app.alloc, holder) catch |err| {
+            const draft = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                saver.noteReadFailed();
                 return;
             };
-            defer app.alloc.free(text);
-            saver.startSave(text, max_bytes, now_ms);
+            defer draft.deinit(app.alloc);
+            saver.startSave(draft.text, draft.pastes, heldInputs(agent, v2), max_bytes, now_ms);
+        }
+
+        /// Tells the person that a prompt a turn gave back could not go in
+        /// the composer, and whether its session keeps it for the next open.
+        pub fn noteGivenBackPromptNotPlaced(app: *App, kept_in_log: bool) void {
+            const body = if (kept_in_log) given_back_kept_in_log else given_back_not_kept;
+            status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = body }) catch |err| {
+                debug_trace.logf("worker", "event=given_back_note_failed err={s}", .{@errorName(err)});
+            };
+        }
+
+        /// The unsent inputs of `v2`'s log whose prompts the box holds.
+        fn heldInputs(agent: *AppAgent, v2: *session_adapter.Session) []const u64 {
+            return agent.session_persistence.held_inputs.of(draft_saver.HeldInputs.sessionKey(v2.id()));
+        }
+
+        /// The box holds a prompt that waits in `v2`'s log as `input_id`,
+        /// which fx gave back or a reopen restored: the log keeps it until
+        /// the draft file names it (`withdrawHeldInputs`). Where this window
+        /// writes no draft, or past what a draft names, the log withdraws it
+        /// at once, so a later open never brings back a prompt the person
+        /// sent or cleared.
+        pub fn holdInput(app: *App, agent: *AppAgent, input_id: u64) void {
+            if (comptime !runtime_profile.allows(App, .durable_sessions) or !agents.hasAgentField(App, "session_persistence")) return;
+            const persistence = &agent.session_persistence;
+            const v2 = persistence.v2 orelse return;
+            if (comptime keepsDrafts()) {
+                // The box's revision may not change, as when the prompt
+                // follows a draft history browsing set aside.
+                if (agent == &app.main_agent) persistence.draft.forgetNote();
+                if (draftHoldsInputs(app, agent, v2)) {
+                    if (persistence.held_inputs.hold(persistence.draft.alloc, draft_saver.HeldInputs.sessionKey(v2.id()), input_id)) {
+                        return;
+                    } else |err| {
+                        debug_trace.logf("draft", "event=input_not_held input={d} err={s}", .{ input_id, @errorName(err) });
+                    }
+                }
+            }
+            persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer persistence.write_mutex.unlock(io_mod.getIo());
+            v2.recordInputWithdrawn(input_id) catch |err| {
+                debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={s}", .{ input_id, @errorName(err) });
+            };
+        }
+
+        /// Whether `agent`'s box keeps a draft file this window writes, which
+        /// can name the inputs it holds: only the main conversation's does.
+        fn draftHoldsInputs(app: *App, agent: *AppAgent, v2: *session_adapter.Session) bool {
+            if (comptime !keepsDrafts()) return false;
+            return agent == &app.main_agent and agent.session_persistence.draft.writesFor(v2.draftKey());
+        }
+
+        /// Which held inputs the log withdraws: those the draft file now
+        /// names, as the draft keeps their prompts from here on, or all of
+        /// them, when this window writes no draft that could name them.
+        const HeldWithdrawal = enum { kept, all };
+
+        fn withdrawHeldInputs(agent: *AppAgent, v2: *session_adapter.Session, which: HeldWithdrawal) void {
+            const persistence = &agent.session_persistence;
+            const session = draft_saver.HeldInputs.sessionKey(v2.id());
+            var all: [draft_saver.HeldInputs.capacity]u64 = undefined;
+            const held = persistence.held_inputs.of(session);
+            if (held.len == 0) return;
+            @memcpy(all[0..held.len], held);
+            const named = switch (which) {
+                .kept => persistence.draft.keptInputs(),
+                .all => all[0..held.len],
+            };
+            var buf: [draft_saver.HeldInputs.capacity]u64 = undefined;
+            const taken = persistence.held_inputs.takeNamed(session, named, &buf);
+            if (taken.len == 0) return;
+            persistence.write_mutex.lockUncancelable(io_mod.getIo());
+            defer persistence.write_mutex.unlock(io_mod.getIo());
+            v2.recordInputsWithdrawn(taken) catch |err| {
+                // A draft that names them shows them in their place at a reopen.
+                debug_trace.logf("draft", "event=held_inputs_withdraw_failed count={d} which={s} err={s}", .{ taken.len, @tagName(which), @errorName(err) });
+                if (which == .kept) persistence.held_inputs.putBack(taken);
+                return;
+            };
+            debug_trace.logf("draft", "event=held_inputs_withdrawn count={d} which={s}", .{ taken.len, @tagName(which) });
+            // The next write names only the inputs still held.
+            persistence.draft.forgetNote();
         }
 
         fn keepsDrafts() bool {
             return @hasField(App, "input_runtime") and @hasField(App, "workspace_root") and @hasDecl(App, "input_limits");
         }
 
-        /// Where the person's own text is now, or null while a secret entry,
-        /// such as an API key, holds the box: then the draft file is left as
-        /// it is.
+        /// Where the main conversation's own text is now: the box, a draft an
+        /// input menu or history browsing set aside behind it, or a slot of
+        /// the agents runtime. Null when that is not known, so the draft file
+        /// is left as it is: while a secret entry, such as an API key, holds
+        /// the box, and once the first instance closed.
         fn ownDraftHolder(app: *App) ?own_draft.Holder {
             if (provider_picker_runtime.Runtime(App).keyEntryHoldsComposer(app)) return null;
+            switch (@import("app_agents_runtime.zig").Runtime(App).mainDraft(app)) {
+                .composer => {},
+                .agent_list => |draft| return .{ .set_aside = .{ .menu = own_draft.agent_list_menu, .composer = own_draft.stashed(draft) } },
+                .hidden_screen => |draft| return .{ .set_aside = .{ .menu = own_draft.hidden_screen_menu, .composer = own_draft.stashed(draft) } },
+                .closed => return null,
+            }
             const menu_holds_box = input_paste_runtime.PasteEditRuntime(App).composerBorrowedAsQuery(app);
             return app.input_runtime.ownDraft(menu_holds_box);
         }
@@ -3538,49 +3714,117 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Puts a kept draft back in the box: in place of an empty box, or
-        /// after what the person typed meanwhile, so neither is lost. When
-        /// both do not fit in the box, the person's typing stays and a note
-        /// says the kept draft did not come back (R3.8).
-        pub fn restoreDraft(app: *App, text: []const u8) !void {
+        /// after what the person typed meanwhile, so neither is lost. Valid
+        /// paste ranges are restored as `[Pasted text #N ...]` placeholders
+        /// with registered pasted blocks. When both do not fit in the box, the
+        /// person's typing stays and a note says the kept draft did not come
+        /// back (R3.8).
+        pub fn restoreDraft(app: *App, text: []const u8, pastes: []const entity_spans.ByteRange) !void {
             const input = &app.input_runtime;
             const existing_len = input.edit_state.input.items.len;
+            const max_bytes = App.input_limits.composer_bytes;
             if (existing_len == 0 and input.entities.pasted_blocks.items.len == 0) {
-                try input.textReplacementState().replace(app.alloc, text);
+                var collapsed = try pasted_blocks.collapseRanges(
+                    app.alloc,
+                    text,
+                    pastes,
+                    0,
+                    input.entities.next_paste_id,
+                );
+                defer collapsed.deinit(app.alloc);
+                if (collapsed.blocks.items.len == 0 or collapsed.raw.items.len > max_bytes) {
+                    try input.textReplacementState().replace(app.alloc, text);
+                } else {
+                    try input.entities.pasted_blocks.ensureUnusedCapacity(app.alloc, collapsed.blocks.items.len);
+                    try input.textReplacementState().replace(app.alloc, collapsed.raw.items);
+                    for (collapsed.blocks.items) |block| {
+                        input.entities.registerPastedBlockAssumeCapacity(block);
+                    }
+                    collapsed.blocks.clearRetainingCapacity();
+                    input.entities.next_paste_id = collapsed.next_id;
+                }
             } else {
-                _ = input.edit_state.setCursor(existing_len);
-                const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, text });
+                const expanded_added = std.math.add(usize, own_draft.separator.len, text.len) catch {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                };
+                if (!input.insertionState().canInsert(expanded_added, max_bytes)) {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                }
+                const base_raw_offset = std.math.add(usize, existing_len, own_draft.separator.len) catch {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                };
+                var collapsed = try pasted_blocks.collapseRanges(
+                    app.alloc,
+                    text,
+                    pastes,
+                    base_raw_offset,
+                    input.entities.next_paste_id,
+                );
+                defer collapsed.deinit(app.alloc);
+                const use_collapsed = collapsed.blocks.items.len > 0 and
+                    input.insertionState().canInsert(
+                        std.math.add(usize, own_draft.separator.len, collapsed.raw.items.len) catch max_bytes + 1,
+                        max_bytes,
+                    );
+                const body = if (use_collapsed) collapsed.raw.items else text;
+                const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, body });
                 defer app.alloc.free(suffix);
-                const inserted = try input.insertionState().insertSliceBounded(app.alloc, suffix, App.input_limits.composer_bytes);
+                if (use_collapsed) {
+                    try input.entities.pasted_blocks.ensureUnusedCapacity(app.alloc, collapsed.blocks.items.len);
+                }
+                _ = input.edit_state.setCursor(existing_len);
+                const inserted = try input.insertionState().insertLiteralSliceBounded(app.alloc, suffix, max_bytes);
                 if (inserted == .limit_exceeded) {
                     debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
                     try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
                     return;
                 }
+                if (use_collapsed) {
+                    for (collapsed.blocks.items) |block| {
+                        input.entities.registerPastedBlockAssumeCapacity(block);
+                    }
+                    collapsed.blocks.clearRetainingCapacity();
+                    input.entities.next_paste_id = collapsed.next_id;
+                    if (comptime @hasDecl(@TypeOf(app.input_runtime), "historyBoundary")) {
+                        input.historyBoundary(app.alloc);
+                    }
+                }
             }
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
-            debug_trace.logf("draft", "event=restored bytes={d} appended={}", .{ text.len, existing_len > 0 });
+            debug_trace.logf("draft", "event=restored bytes={d} pastes={d} appended={}", .{ text.len, pastes.len, existing_len > 0 });
         }
 
         /// The exit keeps the person's last text itself, after any write
         /// that runs, so the words typed just before a quit survive it. A
-        /// kept draft that the box has not taken yet stays with it.
+        /// kept draft that the box has not taken yet stays with it, after
+        /// that text, as `restoreDraft` would have put it.
         pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
             if (comptime !keepsDrafts()) return;
             const saver = &agent.session_persistence.draft;
             defer saver.deinit();
-            if (agent.session_persistence.v2 == null) return;
+            const v2 = agent.session_persistence.v2 orelse return;
+            // Held inputs the box cannot name stay in the log for the next open.
             const holder = ownDraftHolder(app) orelse return;
-            const own = own_draft.text(app.alloc, holder) catch |err| {
+            // Before the join: the open's read of a kept draft can end only now.
+            const untaken = saver.settleForExit() orelse draft_saver.OfferedView{ .text = "", .pastes = &.{} };
+            const own = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer app.alloc.free(own);
-            const last = own_draft.join(app.alloc, own, saver.offered orelse "") catch |err| {
+            defer own.deinit(app.alloc);
+            const last = own_draft.join(app.alloc, own.view(), .{ .text = untaken.text, .pastes = untaken.pastes }) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer app.alloc.free(last);
-            saver.flushForExit(last, App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            defer last.deinit(app.alloc);
+            saver.flushForExit(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            withdrawHeldInputs(agent, v2, .kept);
         }
 
         fn applyPendingInputRestore(
@@ -3619,6 +3863,19 @@ pub fn Runtime(comptime App: type) type {
             };
             const pending = &(task.pending orelse return);
             if (pending.ids.len == 0 and pending.unreadable_ids.len == 0) return;
+            // The draft shows the prompts it names, so they are withdrawn
+            // without a second copy (`tests/tla/session/GiveBack.tla`
+            // OnceAfterReopen).
+            const draft_named = takeDraftNamedInputs(app, agent, v2);
+            defer if (draft_named) |ids| agent.session_persistence.draft.alloc.free(ids);
+            const shown_by_draft: []const u64 = draft_named orelse &.{};
+            var restored_count: usize = 0;
+            for (pending.ids) |id| {
+                if (std.mem.findScalar(u64, shown_by_draft, id) == null) restored_count += 1;
+            }
+            if (restored_count < pending.ids.len) {
+                debug_trace.logf("session", "event=pending_inputs_shown_by_draft count={d}", .{pending.ids.len - restored_count});
+            }
 
             var combined_text: std.ArrayList(u8) = .empty;
             defer combined_text.deinit(app.alloc);
@@ -3636,7 +3893,7 @@ pub fn Runtime(comptime App: type) type {
             var next_image_id: usize = if (has_images_owner) agent.next_image_id else 1;
             var failed_images: usize = 0;
 
-            if (pending.ids.len > 0) {
+            if (restored_count > 0) {
                 // The prompts are withdrawn from the log below, so they must
                 // land in the person's own draft: a menu that borrows the
                 // composer as its query would drop them when it closes, and
@@ -3649,8 +3906,11 @@ pub fn Runtime(comptime App: type) type {
                 }
                 const existing_len = if (has_composer) app.input_runtime.edit_state.input.items.len else 0;
                 const base_offset: usize = if (existing_len > 0) existing_len + 2 else 0;
-                for (pending.texts, pending.images, 0..) |prompt_text, prompt_images, prompt_index| {
-                    if (prompt_index > 0) try combined_text.appendSlice(app.alloc, "\n\n");
+                var staged_count: usize = 0;
+                for (pending.ids, pending.texts, pending.images, 0..) |prompt_id, prompt_text, prompt_images, prompt_index| {
+                    if (std.mem.findScalar(u64, shown_by_draft, prompt_id) != null) continue;
+                    if (staged_count > 0) try combined_text.appendSlice(app.alloc, "\n\n");
+                    staged_count += 1;
                     const prompt_verified: []const bool = if (prompt_index < task.image_verified.len)
                         task.image_verified[prompt_index]
                     else
@@ -3701,19 +3961,33 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime @hasDecl(App, "writeDomainNotice")) {
                 var notice_buf: [288]u8 = undefined;
-                if (formatRestoreNotice(&notice_buf, pending.texts.len, failed_images, pending.unreadable_ids.len)) |body| {
-                    app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = body }, true) catch |err| {
+                if (formatRestoreNotice(&notice_buf, restored_count, failed_images, pending.unreadable_ids.len)) |body| {
+                    if (body.len > 0) app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = body }, true) catch |err| {
                         debug_trace.logf("session", "event=restore_notice_failed err={s}", .{@errorName(err)});
                     };
                 } else |err| {
                     debug_trace.logf("session", "event=restore_notice_failed err={s}", .{@errorName(err)});
                 }
             }
+            // A restored prompt of text alone waits in the log until the
+            // draft file names it, as a given-back prompt does; the draft
+            // keeps no image, so one with images leaves the log at once.
+            var withdrawn: std.ArrayList(u64) = .empty;
+            defer withdrawn.deinit(app.alloc);
+            try withdrawn.ensureTotalCapacity(app.alloc, pending.ids.len);
+            const holds = has_composer and draftHoldsInputs(app, agent, v2);
+            for (pending.ids, pending.images) |id, images| {
+                if (holds and images.len == 0 and std.mem.findScalar(u64, shown_by_draft, id) == null) {
+                    holdInput(app, agent, id);
+                } else {
+                    withdrawn.appendAssumeCapacity(id);
+                }
+            }
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
-            if (pending.ids.len > 0) {
-                v2.recordInputsWithdrawn(pending.ids) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_batch_failed count={d} err={s}", .{ pending.ids.len, @errorName(err) });
+            if (withdrawn.items.len > 0) {
+                v2.recordInputsWithdrawn(withdrawn.items) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed count={d} err={s}", .{ withdrawn.items.len, @errorName(err) });
                 };
             }
             if (pending.unreadable_ids.len > 0) {
@@ -3728,7 +4002,7 @@ pub fn Runtime(comptime App: type) type {
         /// as Down past the newest entry ends it: the draft comes back, and
         /// the prompts follow it. The recalled entry stays in history; an
         /// edit made to it is dropped, as Down drops it, and traced.
-        fn returnToBrowsedDraft(app: *App, agent: *AppAgent, comptime has_images_owner: bool) !void {
+        pub fn returnToBrowsedDraft(app: *App, agent: *AppAgent, comptime has_images_owner: bool) !void {
             const input = &app.input_runtime;
             const index = input.composer_history.activeIndex() orelse return;
             const shown = input.edit_state.input.items;
@@ -4190,7 +4464,10 @@ pub fn Runtime(comptime App: type) type {
             const previous_provider = provider_runtime.providerOf(app, agent);
             try restoreResumedAgentState(app, agent, state, resume_model);
 
+            var targets: assistant_presentation.FileTargets = .{};
+            defer targets.deinit(app.alloc);
             var historical_labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+            if (agent.session_persistence.history_ran_here) historical_labels.file_links = &targets;
             defer historical_labels.deinit(app.alloc);
 
             if (comptime @hasDecl(App, "beginResumeProjection")) {
@@ -6696,6 +6973,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             workspace_root: []const u8,
+            file_links: ?*assistant_presentation.FileTargets = null,
             map: collections.StringArrayMap(Label) = .empty,
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
@@ -6891,7 +7169,7 @@ pub fn Runtime(comptime App: type) type {
             // ends no turn.
             const end = if (back == 1) cache.held_start else cache.starts.items[back - 2];
             const reader = try v2.cycleReader(std.heap.c_allocator);
-            try read.start(reader, .{ .back = back, .start = start, .end = end, .generation = generation });
+            try read.start(reader, .{ .link_root = if (agent.session_persistence.history_ran_here) app.workspace_root else "", .back = back, .start = start, .end = end, .generation = generation });
             debug_trace.logf("full_transcript_cache", "archive_read_started back={d} generation={d} find_us={d}", .{
                 back,
                 generation,
@@ -6979,6 +7257,7 @@ pub fn Runtime(comptime App: type) type {
             const cache = &agent.session_persistence.transcript_archive_boundaries;
             const replay: *ArchiveReplay = if (task.replay) |held| @ptrCast(@alignCast(held.state)) else blk: {
                 const created = try ArchiveReplay.create(app, back);
+                created.labels.file_links = &task.file_links;
                 task.replay = .{ .state = created, .deinit_fn = ArchiveReplay.destroy };
                 break :blk created;
             };
@@ -7127,6 +7406,7 @@ pub fn Runtime(comptime App: type) type {
                         has_prior_turns: bool = false,
 
                         pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+                            if (self.labels.file_links) |targets| session_persistence.prepareHistoryLinks(targets, self.app.alloc, self.labels.workspace_root, turn);
                             return replayHistoryToSinkIncremental(self.app, self.agent, self.sink, &.{turn}, &self.has_prior_turns, self.labels);
                         }
 
@@ -7282,7 +7562,7 @@ pub fn Runtime(comptime App: type) type {
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
                         try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant.len > 0) {
-                            try writeAssistantHistoryMarkdownToSink(app, sink, entry.assistant);
+                            try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, entry.assistant);
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
                         if (entry.execution.turn_summary) |summary| {
@@ -7300,7 +7580,7 @@ pub fn Runtime(comptime App: type) type {
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
                         try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant) |assistant| {
-                            if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
+                            if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
                         var wrote_cancelled_call = false;
@@ -7561,6 +7841,7 @@ pub fn Runtime(comptime App: type) type {
                 try writePersistedSteeringAtBoundary(
                     app,
                     sink,
+                    labels,
                     execution.steering,
                     &steering_index,
                     step_index,
@@ -7568,7 +7849,7 @@ pub fn Runtime(comptime App: type) type {
                 const calls = full_transcript_metadata.stepModelCalls(execution.model_calls, step_index);
                 try writeModelCallNotices(sink, calls, .before);
                 if (step.assistant) |assistant| {
-                    if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
+                    if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
                 }
                 try writeModelCallNotices(sink, calls, .after);
 
@@ -7598,7 +7879,7 @@ pub fn Runtime(comptime App: type) type {
             while (steering_index < execution.steering.len) : (steering_index += 1) {
                 const steering = execution.steering[steering_index];
                 if (steering.assistant_prefix) |prefix| {
-                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, prefix);
+                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (steering.text.len == 0 or isRecoveryPrompt(steering.text)) continue;
                 try writeSavedSteering(sink, steering.text);
@@ -7673,6 +7954,7 @@ pub fn Runtime(comptime App: type) type {
         fn writePersistedSteeringAtBoundary(
             app: *App,
             sink: anytype,
+            labels: *HistoricalSessionLabels,
             steering: []const types.PersistedSteering,
             index: *usize,
             tool_step_count: usize,
@@ -7682,7 +7964,7 @@ pub fn Runtime(comptime App: type) type {
             {
                 const item = steering[index.*];
                 if (item.assistant_prefix) |prefix| {
-                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, prefix);
+                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (item.text.len > 0 and !isRecoveryPrompt(item.text)) {
                     try writeSavedSteering(sink, item.text);
@@ -8384,15 +8666,16 @@ pub fn Runtime(comptime App: type) type {
 
         fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
             var sink = LiveHistorySink(App){ .app = app };
-            return writeAssistantHistoryMarkdownToSink(app, &sink, text);
+            return writeAssistantHistoryMarkdownToSink(app, &sink, null, text);
         }
 
         fn writeAssistantHistoryMarkdownToSink(
             app: *App,
             sink: anytype,
+            targets: ?*const assistant_presentation.FileTargets,
             text: []const u8,
         ) !void {
-            var processor = assistant_presentation.MarkdownProcessor{};
+            var processor = assistant_presentation.MarkdownProcessor{ .file_links = targets };
             defer processor.deinit(app.alloc);
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(app.alloc);
@@ -8426,8 +8709,8 @@ pub fn Runtime(comptime App: type) type {
         /// Ends the writable session in the user's hooks runtime before it closes. Every close goes through
         /// this or `finalizePersistenceWithResumeHandoff`, so each session ends once.
         fn endHookedSession(app: *App, agent: *AppAgent) void {
-            app_lifecycle.CloseTrace.begin("session_end_hooks");
-            if (comptime !host_target.is_wasm and @hasField(App, "user_hooks")) {
+            if (comptime experiment_build.included and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                app_lifecycle.CloseTrace.begin("session_end_hooks");
                 if (agent.session_persistence.v2) |v2| {
                     // A close while fx exits reports exit; any other close reports other.
                     const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
@@ -8488,7 +8771,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(@TypeOf(agent.session), "clearWebFetchArtifacts")) {
                 agent.session.clearWebFetchArtifacts();
             }
-            if (comptime @hasDecl(App, "flushMonitorRecordForSession")) {
+            if (comptime experiment_build.included and @hasDecl(App, "flushMonitorRecordForSession")) {
                 if (v2.saved()) {
                     app_lifecycle.CloseTrace.begin("monitor_flush");
                     app.flushMonitorRecordForSession(agent, v2.id());
@@ -8498,6 +8781,7 @@ pub fn Runtime(comptime App: type) type {
             disableSubagentHost(app, agent);
             v2.close();
             agent.session_persistence.v2 = null;
+            agent.session_persistence.history_ran_here = false;
             return handoff;
         }
 
@@ -12810,6 +13094,8 @@ test "execution replay preserves permission denial reasons" {
 
     const reasons = [_]types.ToolPermissionDenialReason{
         .user_denied,
+        .parent_denied,
+        .parent_unanswered,
         .auto_denied,
         .policy_denied,
         .permission_required,
@@ -12819,6 +13105,8 @@ test "execution replay preserves permission denial reasons" {
     };
     const call_ids = [_][]const u8{
         "call_user_denied",
+        "call_parent_denied",
+        "call_parent_unanswered",
         "call_auto_denied",
         "call_policy_denied",
         "call_permission_required",
@@ -12840,7 +13128,7 @@ test "execution replay preserves permission denial reasons" {
                 null,
                 null,
             ),
-            .user_denied, .auto_denied, .policy_denied, .permission_required => try tool_result_errors.toolPermissionDeniedJson(
+            .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => try tool_result_errors.toolPermissionDeniedJson(
                 alloc,
                 "run_command",
                 reason,
@@ -12870,17 +13158,19 @@ test "execution replay preserves permission denial reasons" {
 
     try std.testing.expectEqualSlices(
         types.ToolOutcomeKind,
-        &.{ .denied, .denied, .denied, .denied, .denied, .denied, .denied },
+        &.{ .denied, .denied, .denied, .denied, .denied, .denied, .denied, .denied, .denied },
         app.completed_tool_outcomes.items,
     );
-    try std.testing.expectEqual(@as(usize, 7), app.completed_tool_statuses.items.len);
+    try std.testing.expectEqual(@as(usize, 9), app.completed_tool_statuses.items.len);
     try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[0]);
-    try std.testing.expectEqualStrings("● Denied by auto agent run_command\n", app.completed_tool_statuses.items[1]);
-    try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[2]);
-    try std.testing.expectEqualStrings("● Permission required run_command\n", app.completed_tool_statuses.items[3]);
-    try std.testing.expectEqualStrings("● Safety caution run_command\n", app.completed_tool_statuses.items[4]);
-    try std.testing.expectEqualStrings("● Review evidence incomplete run_command\n", app.completed_tool_statuses.items[5]);
-    try std.testing.expectEqualStrings("● Review unavailable run_command\n", app.completed_tool_statuses.items[6]);
+    try std.testing.expectEqualStrings("● Denied by parent run_command\n", app.completed_tool_statuses.items[1]);
+    try std.testing.expectEqualStrings("● Parent did not answer run_command\n", app.completed_tool_statuses.items[2]);
+    try std.testing.expectEqualStrings("● Denied by auto agent run_command\n", app.completed_tool_statuses.items[3]);
+    try std.testing.expectEqualStrings("● Denied run_command\n", app.completed_tool_statuses.items[4]);
+    try std.testing.expectEqualStrings("● Permission required run_command\n", app.completed_tool_statuses.items[5]);
+    try std.testing.expectEqualStrings("● Safety caution run_command\n", app.completed_tool_statuses.items[6]);
+    try std.testing.expectEqualStrings("● Review evidence incomplete run_command\n", app.completed_tool_statuses.items[7]);
+    try std.testing.expectEqualStrings("● Review unavailable run_command\n", app.completed_tool_statuses.items[8]);
     try std.testing.expectEqual(@as(usize, 0), app.transcript.items.len);
 }
 
@@ -13357,7 +13647,7 @@ test "upgrade notice body identifies stable notes and dev changes" {
 }
 
 test "an upgrade notice underlines its notes link and nothing after it, on every row the notice wraps to" {
-    // From #5865's deep review (FXC-4189): the notes label is the notice
+    // The notes label is the notice
     // body that fx builds with styles inside a link, its own underline on
     // and off (`update_notes.Destination.writeHyperlinkLabel`).
     const alloc = std.testing.allocator;
@@ -20529,7 +20819,7 @@ test "a /new after Esc leaves the closed session's Cancelling for it, and the ne
     try initSwitchSaveNoticeTestApp(&app);
 
     // Esc said "Cancelling…" for turn 41, and its mark is not synced yet.
-    // Turns 39 and 40's notices wait below it (#6032's deep review).
+    // Turns 39 and 40's notices wait below it.
     app.agent().cancel_notice = .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .line };
     for ([_]u64{ 39, 40 }) |turn| try std.testing.expect(app.agent().closing_cancel_notices.park(.{ .turn = agents.NoticeTurn.of(turn).?, .shown_on = .line }));
     try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
@@ -20658,7 +20948,7 @@ test "a fresh switch that fails after it dropped a prompt which had not started 
     try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.switch_dropped_unstarted_prompts);
 }
 
-test "FXC-2245: TUI resume uses display_output when present and falls back to output" {
+test "TUI resume uses display_output when present and falls back to output" {
     const new_output = "Path not found: nowhere&quot;dir";
     const old_output = "Path not found: old&quot;dir";
     const alloc = std.testing.allocator;

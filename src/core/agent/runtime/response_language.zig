@@ -25,7 +25,7 @@ pub const Decision = enum {
     undecidable,
 };
 
-pub const DecisionInput = struct {
+const DecisionInput = struct {
     expected: ?Script,
     candidate: Evidence,
     correction_attempted: bool = false,
@@ -461,7 +461,7 @@ test "response language expectation follows the current human unless a switch ma
 
 test "response language expectation abstains for non-English requests that quote English" {
     const requests = [_][]const u8{
-        // Vietnamese asks for a Korean translation (#809).
+        // Vietnamese asks for a Korean translation.
         "Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again.",
         // Latin-script languages written in ASCII only.
         "Terjemahkan ke bahasa Korea. The lockfile is broken again.",

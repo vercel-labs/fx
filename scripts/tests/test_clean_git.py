@@ -1,5 +1,5 @@
 """Every git command a script runs reads only the repository it is pointed
-at, whatever the shell set (#6334's follow-up): it is built by
+at, whatever the shell set: it is built by
 scripts/clean_git.py and run in its environment."""
 
 from __future__ import annotations
@@ -78,7 +78,7 @@ def sites(name: str, source: str) -> list[str]:
 
 # The test helpers that stage, clone, and list with run_git, so a personal
 # ignore file, a global config, or GIT_LITERAL_PATHSPECS cannot change what
-# they read (#6347's deep review).
+# they read.
 RUN_GIT_TESTS = (
     "scripts/tests/test_check_unused_imports.py",
     "scripts/tests/test_download_verified.py",
@@ -232,8 +232,8 @@ class ShellGitDoorTests(unittest.TestCase):
 
     def test_a_workflow_that_runs_a_copy_of_a_script_copies_what_it_sources(self) -> None:
         # A step that runs a script from the workflow's own commit in
-        # $RUNNER_TEMP must put each file the script sources beside it
-        # (#6347's gate: dev-channel-forward.sh ran without clean-git.sh).
+        # $RUNNER_TEMP must put each file the script sources beside it, such
+        # as clean-git.sh beside dev-channel-forward.sh.
         copy = re.compile(r'git show "\$\{GITHUB_SHA\}:scripts/([\w.-]+)" > "\$RUNNER_TEMP/\1"')
         sources = re.compile(r'\nsource "\$\{[a-z_]+%/\*\}/([\w.-]+)"\n')
         checked = 0
@@ -288,8 +288,8 @@ class CleanGitScriptTests(unittest.TestCase):
             self.assertEqual(["src/a.zig", "src/core/b.zig"], check_unused_imports.tracked_zig_files(self.temp / "repo"))
 
     def test_a_relative_root_is_the_folder_named_from_the_current_one(self) -> None:
-        # A caller that starts git in `root` and gives git -C `root` named a
-        # relative root twice (#6338's test review).
+        # A caller that starts git in `root` and gives git -C `root` would name
+        # a relative root twice.
         repository(self.temp / "repo", {"src/a.zig": ""})
         with contextlib.chdir(self.temp):
             self.assertEqual(["src/a.zig"], check_unused_imports.tracked_zig_files(pathlib.Path("repo")))
@@ -327,8 +327,8 @@ class CleanGitScriptTests(unittest.TestCase):
 
     def test_the_merge_queue_base_is_fetched_into_the_repository_read_with_git_dir_set(self) -> None:
         # The fetch keeps the shell's environment for credentials, but not
-        # GIT_DIR: it fetched into another repository while the next read
-        # used this one (#6347's test review).
+        # GIT_DIR: with it, the fetch would go into another repository while
+        # the next read uses this one.
         base = repository(self.temp / "origin", {"a.txt": "base"})
         subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{self.temp / 'origin'}", str(self.temp / "checkout")], check=True, env=clean_git_environment())
         identity = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -377,9 +377,9 @@ class CleanGitScriptTests(unittest.TestCase):
                 self.assertEqual((1, False), (result.returncode, ran.exists()), result.stderr)
 
     def test_fetch_git_reads_the_repository_clean_git_reads_below_a_ceiling(self) -> None:
-        # GIT_CEILING_DIRECTORIES at the checkout kept git from looking up
-        # from scripts/, so fetch_git found no repository while clean_git
-        # did (#6347's deep review).
+        # GIT_CEILING_DIRECTORIES at the checkout must not keep git from
+        # looking up from scripts/, so fetch_git finds the repository that
+        # clean_git finds.
         mine = self.temp.resolve() / "mine"
         repository(mine, {"scripts/a.txt": ""})
         for command in ("clean_git", "fetch_git"):
@@ -408,8 +408,8 @@ class CleanGitScriptTests(unittest.TestCase):
         self.assertIn(mine, result.stdout.splitlines())
 
     def test_green_main_names_a_deleted_working_folder_as_git_s_error(self) -> None:
-        # Making "." absolute asked the OS for the working folder, which
-        # raised FileNotFoundError when it was deleted (#6338's review).
+        # Making "." absolute asks the OS for the working folder, which
+        # raises FileNotFoundError when it is deleted.
         gone = self.temp / "gone"
         gone.mkdir()
         with contextlib.chdir(gone):

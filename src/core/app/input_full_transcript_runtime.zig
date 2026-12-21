@@ -11,11 +11,12 @@ pub fn Runtime(comptime App: type) type {
         const FullTranscriptKey = union(enum) {
             toggle,
             navigate: transcript_presentation.Event,
-            close,
+            close: TransitionTrigger,
             interrupt,
             redraw,
             wheel_scroll: input_action.MouseWheel,
             page_scroll: input_action.MouseWheel,
+            edge_scroll: input_action.MouseWheel,
         };
 
         fn requestActiveSurfaceFrame(app: *App) void {
@@ -52,7 +53,8 @@ pub fn Runtime(comptime App: type) type {
                     try transitionScreen(app, agent, .toggle);
                     return true;
                 },
-                .close => {
+                .close => |trigger| {
+                    if (trigger != .escape) return false;
                     if (comptime @hasDecl(
                         @TypeOf(app.shell),
                         "cancelPendingFullTranscriptOpen",
@@ -144,6 +146,7 @@ pub fn Runtime(comptime App: type) type {
             return switch (byte) {
                 3 => .interrupt,
                 12 => .redraw,
+                'q', 'Q' => .{ .close = .q },
                 24 => null,
                 else => null,
             };
@@ -156,7 +159,9 @@ pub fn Runtime(comptime App: type) type {
                 .cursor_right => .{ .navigate = .right },
                 .cursor_up => .{ .wheel_scroll = .up },
                 .cursor_down => .{ .wheel_scroll = .down },
-                .escape => .close,
+                .home => .{ .edge_scroll = .up },
+                .end => .{ .edge_scroll = .down },
+                .escape => .{ .close = .escape },
                 .mouse_wheel => |direction| .{ .wheel_scroll = direction },
                 .page_up => .{ .page_scroll = .up },
                 .page_down => .{ .page_scroll = .down },
@@ -164,12 +169,7 @@ pub fn Runtime(comptime App: type) type {
                     .redraw => .redraw,
                     else => null,
                 },
-                .remapped_byte => |byte| switch (byte) {
-                    3 => .interrupt,
-                    12 => .redraw,
-                    24 => null,
-                    else => null,
-                },
+                .remapped_byte => |byte| keyForByte(byte),
                 else => null,
             };
         }
@@ -178,7 +178,7 @@ pub fn Runtime(comptime App: type) type {
             switch (key) {
                 .toggle => try transitionScreen(app, agent, .toggle),
                 .navigate => |event| try transitionScreen(app, agent, event),
-                .close => try closeScreen(app, .escape),
+                .close => |trigger| try closeScreen(app, trigger),
                 .interrupt => try closeScreen(app, .ctrl_c),
                 .redraw => {},
                 .wheel_scroll => |direction| {
@@ -189,11 +189,15 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.scrollFullTranscript(direction, .page);
                     requestActiveSurfaceFrame(app);
                 },
+                .edge_scroll => |direction| {
+                    app.shell.scrollFullTranscript(direction, .edge);
+                    requestActiveSurfaceFrame(app);
+                },
             }
         }
 
         const TransitionRoute = enum { root };
-        const TransitionTrigger = enum { ctrl_o, left, right, escape, ctrl_c };
+        const TransitionTrigger = enum { ctrl_o, left, right, escape, q, ctrl_c };
 
         fn triggerForEvent(
             event: transcript_presentation.Event,

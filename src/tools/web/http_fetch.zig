@@ -42,7 +42,7 @@ const BodyFraming = union(enum) {
 var default_resolver_ctx: u8 = 0;
 var default_connector_ctx: u8 = 0;
 
-pub const Deadline = struct {
+const Deadline = struct {
     deadline_ms: i64,
 };
 
@@ -57,7 +57,7 @@ pub const Resolver = struct {
     resolve: *const fn (*anyopaque, Allocator, []const u8, u16, FetchOptions) anyerror![]IpAddress,
 };
 
-pub const Connector = struct {
+const Connector = struct {
     ctx: *anyopaque,
     get: *const fn (*anyopaque, Allocator, PinnedTarget, FetchOptions) anyerror!ConnectorResponse,
 };

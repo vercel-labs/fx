@@ -24,7 +24,7 @@ pub fn parseCodeFence(line: []const u8) ?CodeFence {
     return .{ .marker = marker, .run = run, .indent = indent };
 }
 
-pub fn codeFenceMarker(line: []const u8) ?u8 {
+fn codeFenceMarker(line: []const u8) ?u8 {
     const fence = parseCodeFence(line) orelse return null;
     return fence.marker;
 }

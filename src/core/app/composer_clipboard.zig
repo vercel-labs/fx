@@ -54,6 +54,7 @@ pub const Covers = struct {
     /// compact command menu, which draws in the composer's place. A screen
     /// also hides the sign-in picker from `surfaces`.
     composer_hidden: bool = false,
+    alternate_screens_opened: u32 = 0,
     /// An approval, a question, a wait card, or `/fork`'s question.
     prompt_shows: bool = false,
     /// The session picker's folder question or busy row.
@@ -69,12 +70,31 @@ pub const Covers = struct {
     fn openedSince(self: Covers, before: Covers) bool {
         if (!self.surfaces.subsetOf(before.surfaces)) return true;
         if (self.composer_hidden and !before.composer_hidden) return true;
+        if (self.alternate_screens_opened != before.alternate_screens_opened) return true;
         if (self.prompt_shows and !before.prompt_shows) return true;
         if (self.picker_row_asks and !before.picker_row_asks) return true;
         if (self.paste_arriving and !before.paste_arriving) return true;
         if (self.model_picker_holds_draft and !before.model_picker_holds_draft) return true;
         if (self.key_entry_holds and !before.key_entry_holds) return true;
         return self.key_entries_opened != before.key_entries_opened;
+    }
+
+    /// Latches every cover open in `seen` into `self`, so `openedSince(at_press)`
+    /// still sees a cover that opened during a copy and closed before it landed.
+    pub fn latch(self: *Covers, seen: Covers, at_press: Covers) void {
+        self.surfaces.setUnion(seen.surfaces);
+        if (seen.composer_hidden) self.composer_hidden = true;
+        if (seen.alternate_screens_opened != at_press.alternate_screens_opened) {
+            self.alternate_screens_opened = seen.alternate_screens_opened;
+        }
+        if (seen.prompt_shows) self.prompt_shows = true;
+        if (seen.picker_row_asks) self.picker_row_asks = true;
+        if (seen.paste_arriving) self.paste_arriving = true;
+        if (seen.model_picker_holds_draft) self.model_picker_holds_draft = true;
+        if (seen.key_entry_holds) self.key_entry_holds = true;
+        if (seen.key_entries_opened != at_press.key_entries_opened) {
+            self.key_entries_opened = seen.key_entries_opened;
+        }
     }
 };
 
@@ -154,6 +174,21 @@ pub const State = struct {
     /// A press that came while `job` ran. It starts once that copy lands
     /// (`startWaiting`), so it is set only while `job` runs.
     waiting: ?Copy = null,
+    /// Latched covers observed while `job` or `waiting` was in flight. Owned
+    /// exclusively by the input loop thread.
+    running_press_covers: Covers = .{},
+    running_covers: Covers = .{},
+    waiting_covers: Covers = .{},
+
+    pub const Landed = struct {
+        copy: Copy,
+        /// Covers at landing merged with every cover observed since the key.
+        covers: Covers,
+
+        pub fn deinit(self: *Landed) void {
+            self.copy.deinit();
+        }
+    };
 
     /// Whether a copy runs or waits for the tick, so the loop looks again
     /// soon.
@@ -166,15 +201,39 @@ pub const State = struct {
         return self.waiting != null;
     }
 
+    /// Latches any cover open in `covers` onto the running copy and any
+    /// waiting press, so a cover that opens and closes before the copy lands
+    /// still keeps the selection (`cutLanding`).
+    pub fn observeCovers(self: *State, covers: Covers) void {
+        if (self.job.running()) self.running_covers.latch(covers, self.running_press_covers);
+        if (self.waiting) |waiting| self.waiting_covers.latch(covers, waiting.press.covers);
+    }
+
+    /// Takes the finished copy together with every cover seen since its key
+    /// press (including `now_covers`). Returns null while the copy still runs
+    /// or when none runs.
+    pub fn take(self: *State, now_covers: Covers) ?Landed {
+        self.observeCovers(now_covers);
+        const copy = self.job.take() orelse return null;
+        const covers = self.running_covers;
+        self.running_press_covers = .{};
+        self.running_covers = .{};
+        return .{ .copy = copy, .covers = covers };
+    }
+
     /// Starts `copy`, or keeps it until the running copy lands. On success
     /// the state owns `copy`; on error it stays the caller's.
     pub fn begin(self: *State, alloc: std.mem.Allocator, copy: Copy) !void {
         if (self.full()) return error.JobBusy;
         if (self.job.running()) {
             self.waiting = copy;
+            self.waiting_covers = copy.press.covers;
             return;
         }
+        const press_covers = copy.press.covers;
         try self.job.begin(alloc, copy);
+        self.running_press_covers = press_covers;
+        self.running_covers = press_covers;
     }
 
     const NotStarted = struct { kind: Kind, err: anyerror };
@@ -184,12 +243,17 @@ pub const State = struct {
     /// says so.
     pub fn startWaiting(self: *State, alloc: std.mem.Allocator) ?NotStarted {
         var copy = self.waiting orelse return null;
+        const press_covers = copy.press.covers;
+        const covers = self.waiting_covers;
         self.waiting = null;
+        self.waiting_covers = .{};
         self.job.begin(alloc, copy) catch |err| {
             const kind = copy.press.kind;
             copy.deinit();
             return .{ .kind = kind, .err = err };
         };
+        self.running_press_covers = press_covers;
+        self.running_covers = covers;
         return null;
     }
 
@@ -199,6 +263,8 @@ pub const State = struct {
     pub fn leaveForExit(self: *State, deadline_ms: i64) void {
         self.dropWaiting();
         self.job.leaveForExit(deadline_ms);
+        self.running_press_covers = .{};
+        self.running_covers = .{};
     }
 
     /// A copy stops at the host's own 2 second limit, so this wait is
@@ -206,11 +272,14 @@ pub const State = struct {
     pub fn deinit(self: *State) void {
         self.dropWaiting();
         self.job.deinit();
+        self.running_press_covers = .{};
+        self.running_covers = .{};
     }
 
     fn dropWaiting(self: *State) void {
         if (self.waiting) |*copy| copy.deinit();
         self.waiting = null;
+        self.waiting_covers = .{};
     }
 };
 
@@ -286,6 +355,90 @@ test "a cut keeps its text when a picker, a prompt, a menu, a screen, a paste, o
     for ([_]Covers{ all_at_key.covers, .{} }) |covers| {
         now.covers = covers;
         try testing.expectEqual(CutLanding.delete, cutLanding(all_at_key, now, true));
+    }
+}
+
+test "a cut keeps its text when a cover opens and closes before its copy lands" {
+    const io = std.testing.io;
+    const Case = struct { opened: Covers, why: []const u8 };
+    const cases = [_]Case{
+        .{ .opened = .{ .surfaces = .initOne(.sign_in) }, .why = "sign-in picker" },
+        .{ .opened = .{ .surfaces = .initOne(.skills) }, .why = "composer menu" },
+        .{ .opened = .{ .composer_hidden = true }, .why = "full transcript or compact menu" },
+        .{ .opened = .{ .alternate_screens_opened = 1 }, .why = "alternate screen counter" },
+        .{ .opened = .{ .prompt_shows = true }, .why = "approval, question, or wait card" },
+        .{ .opened = .{ .picker_row_asks = true }, .why = "session picker row question" },
+        .{ .opened = .{ .paste_arriving = true }, .why = "bracketed paste" },
+        .{ .opened = .{ .model_picker_holds_draft = true }, .why = "model picker holding draft" },
+        .{ .opened = .{ .key_entry_holds = true, .key_entries_opened = 1 }, .why = "key entry" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case: {s}\n", .{case.why});
+        var held: HeldClipboard = .{};
+        var state: State = .{};
+        defer state.deinit();
+        defer held.release.set(io);
+        try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), "selected", pressed));
+        held.entered.waitUncancelable(io);
+
+        state.observeCovers(case.opened);
+        state.observeCovers(.{});
+        held.release.set(io);
+        while (state.job.poll() == null) std.atomic.spinLoopHint();
+        var landed = state.take(.{}).?;
+        defer landed.deinit();
+        var now = unchanged;
+        now.covers = landed.covers;
+        try testing.expectEqual(CutLanding.changed, cutLanding(landed.copy.press, now, landed.copy.copied));
+    }
+
+    // A cover that opens and closes while a Cmd+X waits behind an earlier
+    // copy is still remembered when that waiting cut starts and lands.
+    {
+        var held: HeldClipboard = .{};
+        var state: State = .{};
+        defer state.deinit();
+        defer held.release.set(io);
+        var copy_press = pressed;
+        copy_press.kind = .copy;
+        try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), "first", copy_press));
+        held.entered.waitUncancelable(io);
+        try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), "second", pressed));
+
+        state.observeCovers(.{ .composer_hidden = true });
+        state.observeCovers(.{});
+        held.release.set(io);
+        while (state.job.poll() == null) std.atomic.spinLoopHint();
+        var first = state.take(.{}).?;
+        defer first.deinit();
+        try testing.expect(state.startWaiting(testing.allocator) == null);
+        while (state.job.poll() == null) std.atomic.spinLoopHint();
+        var second = state.take(.{}).?;
+        defer second.deinit();
+        var now = unchanged;
+        now.covers = second.covers;
+        try testing.expectEqual(CutLanding.changed, cutLanding(second.copy.press, now, second.copy.copied));
+    }
+
+    // A cover already open at the key that closes before landing still cuts.
+    {
+        var held: HeldClipboard = .{};
+        var state: State = .{};
+        defer state.deinit();
+        defer held.release.set(io);
+        var open_at_key = pressed;
+        open_at_key.covers = .{ .surfaces = .initOne(.fork_question) };
+        try state.begin(testing.allocator, try Copy.init(testing.allocator, held.clipboard(), "selected", open_at_key));
+        held.entered.waitUncancelable(io);
+
+        state.observeCovers(.{});
+        held.release.set(io);
+        while (state.job.poll() == null) std.atomic.spinLoopHint();
+        var landed = state.take(.{}).?;
+        defer landed.deinit();
+        var now = unchanged;
+        now.covers = landed.covers;
+        try testing.expectEqual(CutLanding.delete, cutLanding(landed.copy.press, now, landed.copy.copied));
     }
 }
 

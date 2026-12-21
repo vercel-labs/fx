@@ -231,7 +231,7 @@ fn plainFits(server: []const u8, tool: []const u8, base: []const u8) bool {
 /// Whether the plain aliases of two servers' tools could be the same name:
 /// the servers spell the same segment, or one's segment and `_` start the
 /// other's, as `a` and `a_b` do (`mcp_a_b_c` is `a`'s `b_c` and `a_b`'s `c`).
-pub fn serversOverlap(left: []const u8, right: []const u8) bool {
+fn serversOverlap(left: []const u8, right: []const u8) bool {
     const a = if (left.len == 0) "server" else left;
     const b = if (right.len == 0) "server" else right;
     const short, const long = if (a.len <= b.len) .{ a, b } else .{ b, a };
@@ -302,10 +302,6 @@ pub fn matchesServer(name: []const u8, server_name: []const u8) bool {
 pub fn permissionNameOf(alloc: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]u8 {
     return buildBaseToolName(alloc, server, tool) catch error.OutOfMemory;
 }
-
-/// The plain alias `tool` on `server` keeps when `Registry` lets it:
-/// `permissionNameOf`.
-pub const plainAliasOf = permissionNameOf;
 
 /// Whether a rule that names `name` names an MCP tool the way only an older
 /// fx did (`hasOlderFxAliasShape`). An allow of it may cover no tool now: an
@@ -402,7 +398,7 @@ test "an exact allow is known to name no tool's alias from the trusted servers a
 /// a name cut short was, or one that ends in `_` and a number from 2, as a
 /// name taken by another tool was. A tool whose plain name has that shape
 /// still has it, so a caller says "if".
-pub fn hasOlderFxAliasShape(name: []const u8) bool {
+fn hasOlderFxAliasShape(name: []const u8) bool {
     if (!core_types.isMcpToolName(name) or name.len > max_alias_bytes or isHashedAlias(name)) return false;
     return name.len == max_alias_bytes or olderNumberedStart(name) != null;
 }

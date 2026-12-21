@@ -16,7 +16,7 @@
 // - a resumed continuation whose commit fails after the close's mark is not
 //   dropped, so the turn stays open (CloseResumes), and an MCP request to a
 //   server on [::1] after the save holds before it connects
-//   (NoStepAfterClose), the deep review of #4263's bugs 2 and 4.
+//   (NoStepAfterClose).
 //
 //   bun test ./tests/tla/drivers/acp_eof/headless_close.test.ts
 //

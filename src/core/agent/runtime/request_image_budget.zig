@@ -16,9 +16,9 @@ const ChatMessage = types.ChatMessage;
 
 /// Claude routes reject request bodies over 32 MiB, the strictest limit
 /// measured through AI Gateway. Gemini and OpenAI routes accept larger ones.
-pub const default_max_request_bytes: usize = 30 * 1024 * 1024;
+const default_max_request_bytes: usize = 30 * 1024 * 1024;
 /// Anthropic accepts at most 100 images in one request.
-pub const default_max_request_images: usize = 100;
+const default_max_request_images: usize = 100;
 /// Planning allowance for the note that replaces each withheld image.
 const notice_reserve_bytes: usize = 320;
 
@@ -38,7 +38,7 @@ pub fn maxRequestBytes(learned: ?usize, transport: ?usize) usize {
 /// `request_bytes` for it to fit `limits`. `image_bytes` holds each image's
 /// serialized size, oldest first. Returns `image_bytes.len` when the request
 /// does not fit even without images.
-pub fn oldestImagesToWithhold(image_bytes: []const usize, request_bytes: usize, limits: Limits) usize {
+fn oldestImagesToWithhold(image_bytes: []const usize, request_bytes: usize, limits: Limits) usize {
     var withheld: usize = 0;
     var bytes = request_bytes;
     while (withheld < image_bytes.len) : (withheld += 1) {

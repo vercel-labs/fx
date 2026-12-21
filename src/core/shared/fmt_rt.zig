@@ -2,7 +2,7 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-pub const BufPrintError = std.mem.PrintError;
+const BufPrintError = std.mem.PrintError;
 
 const max_args: usize = 24;
 const max_width: usize = 255;

@@ -60,7 +60,7 @@ pub const Selection = struct {
     }
 };
 
-pub const SelectError = Allocator.Error || error{ InvalidPath, DuplicatePath };
+const SelectError = Allocator.Error || error{ InvalidPath, DuplicatePath };
 
 /// Returns owned slices borrowing input paths. Caller calls deinit.
 /// Candidates must include tracked paths absent on disk, not just a listing.

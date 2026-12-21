@@ -58,7 +58,9 @@ pub const Event = union(enum) {
     /// The person picked another model for a subagent's request that waits
     /// for them, on its card or in its view. It answers every wait, a daily
     /// limit too: the limit was the old model's, and the resend goes to the
-    /// new one (`tests/tla/subagent/ViewWaits.tla` ModelChosen).
+    /// new one (`tests/tla/subagent/ViewWaits.tla` ModelChosen). So does a
+    /// Fast that the old model's gateway errors dropped: the new model may
+    /// use it again.
     model_picked,
     /// The sign-in fx opened for this request closed without a new login,
     /// for example because its code expired. The saved login may still
@@ -308,7 +310,7 @@ const jitter_floor_percent: u32 = 80;
 /// Consecutive same-kind failures before trying another way. Public so a
 /// host that asks a copy of `State` how it would send next can look this far
 /// ahead.
-pub const escalate_after: u8 = 3;
+const escalate_after: u8 = 3;
 /// Abrupt deaths of one turn, at any point in it, after which fx stops the
 /// turn. A close or a yield is not one (`tests/tla/recovery/Recovery.tla`
 /// CrashLoopStops).
@@ -364,7 +366,7 @@ const short_columns = 46;
 pub const max_cause_text_bytes = 160;
 /// Default retry budget for `fx ask`: 5 minutes from the request's first
 /// failure (`tests/tla/recovery/Recovery.tla` BudgetEnds).
-pub const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
+const default_retry_budget_ms: u64 = 5 * 60 * 1_000;
 /// Shortest budget `FX_TEST_RECOVERY_RETRY_BUDGET_MS` may set.
 pub const min_test_retry_budget_ms: u64 = 100;
 
@@ -505,7 +507,10 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
 /// PickAnswersPoll).
 fn answerPolledPick(state: *State, failure: Failure, now_ms: u64) Plan {
     return switch (failure.kind) {
-        .offline, .dropped, .unreadable, .server, .rate_limited, .refused => waitAfter(state, failure, now_ms),
+        .offline, .dropped, .unreadable, .server, .rate_limited, .refused => wait: {
+            fastAgainForPick(state);
+            break :wait waitAfter(state, failure, now_ms);
+        },
         .rejected => if (failure.updates_refused and !state.no_effort_updates)
             resendWithoutEffortUpdates(state, now_ms)
         else
@@ -637,10 +642,24 @@ fn answerWait(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
     // blocks after it get `content_filter_resends` resends again
     // (`tests/tla/recovery/Recovery.tla` AnswerGivesResends).
     if (state.streak_kind == .content_filter) state.streak = 0;
+    if (answer == .model_picked) {
+        fastAgainForPick(state);
+        // The old model's gateway errors are not the picked one's, so it
+        // gets its own run of them before Fast drops again.
+        state.streak = 0;
+    }
     const label: RetryLabel = if (answer == .user_continue and state.need == .sign_in) .after_sign_in else .after_user;
     state.need = null;
     state.retry_label = label;
     return sendNow(state, now_ms, .{});
+}
+
+/// A picked model gets the request's next send. Fast was dropped after the
+/// old model's gateway errors, so it is an option again, and the save with
+/// that send keeps it so for a relaunch. The person's own speed choice still
+/// decides whether the send uses Fast.
+fn fastAgainForPick(state: *State) void {
+    state.flags.no_fast = false;
 }
 
 fn onUserCancel(state: *State) Plan {
@@ -1924,6 +1943,44 @@ test "a model pick during a sign-in wait's resend answers each failure that woul
         try testing.expectEqualStrings("Retrying (try 3)", resent.status.?.text.slice());
         try testing.expect(!waitsForUser(&state));
     }
+}
+
+test "a model picked after three gateway errors dropped Fast for the old model sends Fast again" {
+    for ([_]Event{ .model_picked, .user_continue }) |answer| {
+        var state: State = .{};
+        _ = startNew(&state, 0, true);
+        var now_ms: u64 = 0;
+        for (0..3) |_| {
+            _ = fail(&state, .server, now_ms);
+            now_ms = tickUntilSend(&state, now_ms).at_ms;
+        }
+        try testing.expect(state.flags.no_fast);
+        // The old model is gone, so the request waits for the person.
+        _ = fail(&state, .rejected, now_ms + 1_000);
+        const sent = step(&state, answer, now_ms + 2_000);
+        // A pick sends the request to another model, so Fast was not its
+        // problem, and the save with the send keeps that for a relaunch. A
+        // plain continue sends the same model again, still without Fast.
+        const picked = answer == .model_picked;
+        try testing.expectEqual(!picked, sent.send.?.no_fast);
+        try testing.expectEqual(!picked, decode(sent.save.?).?.flags.no_fast);
+        if (picked) {
+            // The picked model gets its own run of gateway errors: its first
+            // one keeps Fast.
+            _ = fail(&state, .server, now_ms + 3_000);
+            try testing.expect(!tickUntilSend(&state, now_ms + 3_000).plan.send.?.no_fast);
+        }
+    }
+    // A pick during a sign-in wait's own resend answers the resend's failure
+    // with a send that may use Fast as well.
+    var polled: State = .{};
+    _ = startNew(&polled, 0, true);
+    polled.flags.no_fast = true;
+    _ = fail(&polled, .sign_in, 1_000);
+    _ = step(&polled, .tick, 181_000);
+    _ = step(&polled, .model_picked, 181_500);
+    const resent = fail(&polled, .rejected, 182_000);
+    try testing.expect(!resent.send.?.no_fast);
 }
 
 test "a model picked for a sign-in wait sends at once and says nothing of a sign-in, while a continue says signed in" {

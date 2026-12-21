@@ -13,7 +13,7 @@
 \* The code meets L7 only for frames without a content change: a content
 \* change projects the tool groups again only from the first one it changed
 \* (`src/ui/transcript/derived/`), but its commit still copies the store and
-\* the frozen prefix's key still reads every entry (FXC-1862).
+\* the frozen prefix's key still reads every entry.
 \*
 \* Rows are whole terminal rows; columns, colors and wrapping are left to the
 \* transcript window model. `screen` is S rows. A row reaches native
@@ -81,12 +81,12 @@
 \*   "mutant_replay_keeps_receipt" a replay retried after a try the terminal
 \*                                took no byte of keeps the ledger of the
 \*                                receipt that try left, as if no row were in
-\*                                scrollback (FXC-3767).
+\*                                scrollback.
 \*   "mutant_replay_extra_line"   a replay whose screen is full moves down one
 \*                                row more after the flow's last row than the
 \*                                rows under it, so one more row scrolls into
 \*                                scrollback than fx counts, while the screen
-\*                                still shows the view (FXC-3766: the cursor
+\*                                still shows the view (the cursor
 \*                                stays on the transcript area's last row).
 \*   "mutant_frame_while_owed"    the frames do not wait while the tail of a
 \*                                cut replay is owed: one is planned, and its
@@ -163,17 +163,17 @@
 \*                                leaves its first rows on screen, but only a
 \*                                whole deferred frame counts as one, so the next
 \*                                frame scrolls from the recovery's progress.
-\*   "mutant_cut_top_trusted"      as #4787's first head: a deferred frame cut
+\*   "mutant_cut_top_trusted"      a deferred frame cut
 \*                                in its paint before the area's top row was
 \*                                whole (CutDeferPaintTop) counts as one that
 \*                                painted nothing, so the next frame scrolls
 \*                                that half-painted row from the progress.
-\*   "mutant_shadow_lost_trusted"  as #4787: a deferred paint the terminal took
+\*   "mutant_shadow_lost_trusted"  a deferred paint the terminal took
 \*                                whole while fx's shadow failed to follow it
 \*                                (ShadowLostPaint) keeps the screen top it
 \*                                had, so the next frame scrolls the view's top
 \*                                row from the progress.
-\*   "mutant_rebase_keeps_top"     as #4787: a retention rebase while fx
+\*   "mutant_rebase_keeps_top"     a retention rebase while fx
 \*                                recovers (RetainWhileRecovering) moves every
 \*                                row of the receipt but the screen top, whose
 \*                                old row can then pass for the progress's.
@@ -908,7 +908,7 @@ ReplayRows == RelRun(1, Max(0, Len(ViewFlow) - S)) + S
 \* whole flow as a replay does, so its ledger is the rows it writes, not
 \* those of the receipt the refused try left; mutant_replay_keeps_receipt
 \* keeps that receipt's (`resolveTransitionTarget` in
-\* `src/ui/transcript/runtime.zig`, FXC-3767).
+\* `src/ui/transcript/runtime.zig`).
 ReplayRefused ==
     /\ Take > 0
     /\ ReplayKeeping(Variant = "mutant_replay_keeps_receipt")
@@ -925,7 +925,7 @@ Resize == Replay /\ owed' = 0
 \* while the tail is owed (OneFrameOwed, NoBusyFrames), so the screen's
 \* laws wait for the frame after it. The same holds for a theme change,
 \* whose replay is the same frame. fx once ended here instead, with its
-\* busy redraw message (FXC-3067); a replay the terminal took part of is
+\* busy redraw message; a replay the terminal took part of is
 \* now drained and lands whole.
 ResizeCut == Replay /\ \E k \in 1..ReplayRows : owed' = k
 

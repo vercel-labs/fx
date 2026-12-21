@@ -64,7 +64,7 @@ pub const SessionId = enum(u32) {
 };
 
 /// The bridge's own owner is in the first chat, as the model's `s1`.
-pub const main_session: SessionId = @fromBackingInt(1);
+const main_session: SessionId = @fromBackingInt(1);
 
 /// A request's id, unique within one process. Ids are never reused, so an
 /// answer that names one can never reach a later request.

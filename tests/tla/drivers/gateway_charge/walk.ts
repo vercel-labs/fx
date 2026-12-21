@@ -102,7 +102,7 @@ function buildLab(out: string, name: string, mutation?: { file: string; from: st
   }
   const prefix = join(out, `${name}-bin`);
   const build = Bun.spawnSync(
-    ["zig", "build", "gateway-charge-lab", "-Doptimize=Debug", `-Dgateway-charge-lab-root=${join(src, "gateway_charge_lab_root.zig")}`,
+    ["zig", "build", "gateway-charge-lab", "-Doptimize=Debug", "-Dupdate-channel=dev", `-Dgateway-charge-lab-root=${join(src, "gateway_charge_lab_root.zig")}`,
       "--prefix", prefix],
     { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
   );

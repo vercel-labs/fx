@@ -1,8 +1,7 @@
 //! The rule for each writer that draws a link's text over more than one
 //! row: a row holds a link only around a cell it draws in that link, and
 //! closes only a link it holds. A link opened with no cell in it, or a lone
-//! close, draws nothing, but the terminal still reads it (FXC-3666,
-//! FXC-3653).
+//! close, draws nothing, but the terminal still reads it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,7 +15,7 @@ pub const link_close = "\x1b]8;;\x1b\\";
 
 /// What one OSC 8 sequence does: it opens a link, and is that link's
 /// opener, or it closes the link.
-pub const LinkSequence = union(enum) { open: []const u8, close };
+const LinkSequence = union(enum) { open: []const u8, close };
 
 /// What `sequence`, one whole escape sequence, does to the link, or null
 /// when it is no OSC 8 sequence or one that the terminal reads as no link,
@@ -112,7 +111,7 @@ pub fn rowTakesLinkBack(opener: []const u8, lead: []const u8, draws_text: bool) 
 
 /// Copies `bytes`, leaving out each link close that closes nothing: a row
 /// that took no link back can start with one. It changes no cell, and no row
-/// writes one (FXC-3653). `held` is the link the terminal holds before
+/// writes one. `held` is the link the terminal holds before
 /// `bytes`, and after them on return.
 pub fn appendWithoutLoneLinkCloses(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, held: *?[]const u8) !void {
     try appendLeavingOut(alloc, out, bytes, no_row_end, held);
@@ -121,7 +120,7 @@ pub fn appendWithoutLoneLinkCloses(alloc: Allocator, out: *std.ArrayList(u8), by
 /// Copies `bytes`, all of one row's text, as `appendWithoutLoneLinkCloses`
 /// does, and also leaves out each link opener after the row's last cell: a
 /// cut before the text it opens for leaves that text to the next row, or
-/// out, so on this row the link holds no cell (FXC-3739). The next row takes
+/// out, so on this row the link holds no cell. The next row takes
 /// the link back itself (`rowTakesLinkBack`). `held` is the link the
 /// terminal holds before `bytes`, and after them on return.
 pub fn appendRowText(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, held: *?[]const u8) !void {
@@ -172,7 +171,7 @@ fn appendLeavingOut(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8
 /// none: the escape sequences and zero-width characters after it draw no
 /// cell, as `rowFirstCell` reads them. An opener from here on is one that
 /// `appendRowText` leaves out.
-pub fn rowCellsEnd(text: []const u8) usize {
+fn rowCellsEnd(text: []const u8) usize {
     var scan: RowCellsScan = .{ .text = text };
     while (scan.next()) |_| {}
     return scan.cells_end;
@@ -242,8 +241,6 @@ fn nextLeftOut(bytes: []const u8, from: usize, cells_end: usize, held: *?[]const
     return null;
 }
 
-// From #6048's review (FXC-4316): each edge of an OSC 8, read as the
-// terminal reads it.
 test "linkAddress reads an OSC 8's address, and null for one the terminal reads as no link" {
     const cases = [_]struct { sequence: []const u8, address: ?[]const u8 }{
         .{ .sequence = "", .address = null },
@@ -306,7 +303,7 @@ pub const test_link_b = "\x1b]8;;https://b.example\x1b\\";
 
 /// A text for the link sweeps: whether its links hold spaces, and whether
 /// its rows keep the rule (`expectRowsLinkTheirOwnText`).
-pub const TestText = struct { text: []const u8, linked_spaces: bool = false, row_rule: bool = true };
+const TestText = struct { text: []const u8, linked_spaces: bool = false, row_rule: bool = true };
 
 /// Texts whose link goes on over more than one row at some width. Each
 /// writer's sweep draws each one at every width from 1 to 32 columns.
@@ -326,9 +323,9 @@ pub const test_texts = [_]TestText{
     .{ .text = test_link_a ++ "aa漢漢aa" ++ link_close ++ " oo" },
     .{ .text = test_link_a ++ "aaa" ++ link_close ++ "\n" ++ link_close ++ "ooo" },
     .{ .text = "oooo " ++ test_link_a ++ "aaaaaaaaaa\n\u{200b}\n\naaaaaaaa" ++ link_close ++ " oooo" },
-    // From #5305's deep review (FXC-3693): a row after a space wrap, a
-    // moved word, or a tab past the last column took the link back with no
-    // cell in it, and a diff row wrote its source's close with no link open.
+    // A row after a space wrap, a moved word, or a tab past the last column
+    // never takes the link back with no cell in it, and a diff row never
+    // writes its source's close with no link open.
     .{ .text = test_link_a ++ "aaaa " ++ link_close ++ "ooo", .linked_spaces = true },
     .{ .text = test_link_a ++ "aaaa " ++ test_link_b ++ "bbb" ++ link_close, .linked_spaces = true },
     .{ .text = test_link_a ++ "aaaa \naaa" ++ link_close, .linked_spaces = true },
@@ -340,34 +337,33 @@ pub const test_texts = [_]TestText{
     // A zero-width character before a close, on one line: the shimmer's
     // rows read only the sequences at a row's start.
     .{ .text = test_link_a ++ "aaaa\u{200b}" ++ link_close ++ "oooo" },
-    // FXC-3686: a link that opens right before a hard break, and a close
+    // A link that opens right before a hard break, and a close
     // with no link open.
     .{ .text = "ooo" ++ test_link_a ++ "\naaa" ++ link_close },
     .{ .text = "ooo" ++ test_link_a ++ "\r\naaa" ++ link_close },
     .{ .text = "ooo" ++ link_close ++ "ooo" },
-    // FXC-3739: a close with no link open at the text's start, which a diff
+    // A close with no link open at the text's start, which a diff
     // row's prefix takes in, and a link that opens right before the spaces
     // where a row breaks, which the row above opened and closed again.
     .{ .text = link_close ++ "ooo" },
     .{ .text = "oooo" ++ test_link_a ++ "  aaaa" ++ link_close, .linked_spaces = true },
-    // From #5352's deep review: the card read only `ESC]8;;` openers that
-    // end in ST, so the next row took no link back that has an `id=` or
-    // ends in BEL.
+    // The card reads openers that have an `id=` or end in BEL too, so the
+    // next row takes such a link back.
     .{ .text = "\x1b]8;id=k1;https://a.example\x1b\\aaaa aaaa" ++ link_close, .linked_spaces = true },
     .{ .text = "\x1b]8;;https://a.example\x07aaaa aaaa\x1b]8;;\x07", .linked_spaces = true },
-    // From #5352's deep review: a one-row cut that keeps a close with no link
+    // A one-row cut that keeps a close with no link
     // open, as the activity label's does.
     .{ .text = "ooo" ++ link_close ++ "oooooooooooo" },
-    // From #5491's deep review (FXC-3834): the card skipped a row of only
-    // spaces wider than the row without the link that its sequences open or
-    // close, and read only a close that ends in ST right before a cut.
+    // The card never skips a row of only spaces wider than the row without
+    // the link that its sequences open or close, and reads every close right
+    // before a cut, not only one that ends in ST.
     .{ .text = "ooo " ++ test_link_b ++ "      bbb" ++ link_close, .linked_spaces = true },
     .{ .text = test_link_a ++ "aaa " ++ link_close ++ "      ooo", .linked_spaces = true },
     .{ .text = test_link_a ++ "aaaa\x1b]8;;\x07oooo" },
     .{ .text = test_link_a ++ "aaaa\x1b]8;id=k1;\x1b\\oooo" },
 };
 
-/// FXC-3672: at a cut, a zero-width mark stays on the row above, and the
+/// At a cut, a zero-width mark stays on the row above, and the
 /// link sequences next to it can stay with it, so that row holds a link
 /// with no cell in it: a cut right before a link's zero-width first
 /// character, and in the table's and the shimmer's cuts, a link that opens
@@ -405,8 +401,8 @@ pub fn expectRowsLinkTheirOwnText(rendered: []const u8) !void {
 }
 
 test "expectRowsLinkTheirOwnText flags each empty link span and each lone close" {
-    // From #5286's deep review: the check read only a row's last opener, so
-    // an empty span before a later close or opener passed.
+    // The check reads every opener of a row, not only its last, so an empty
+    // span before a later close or opener fails it.
     const link = "\x1b]8;;https://a.example\x1b\\";
     const other = "\x1b]8;;https://b.example\x1b\\";
     const close = "\x1b]8;;\x1b\\";
@@ -436,7 +432,7 @@ test "expectRowsLinkTheirOwnText flags each empty link span and each lone close"
 }
 
 /// What `expectCellsLinkedAsTheirText` checks besides each cell's link.
-pub const CellCheck = struct {
+const CellCheck = struct {
     /// Every linked cell is underlined, and no other, as a notice draws its
     /// links.
     underlined: bool = false,

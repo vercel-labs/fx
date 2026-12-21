@@ -8,7 +8,7 @@ pub const LoadError = error{
     OutOfMemory,
 };
 
-pub const SaveError = error{HostFailure};
+const SaveError = error{HostFailure};
 
 const initial_capacity = 256;
 const max_value_bytes = 16 * 1024;

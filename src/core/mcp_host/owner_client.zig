@@ -32,13 +32,13 @@ const Allocator = std.mem.Allocator;
 
 /// The longest socket path a Unix address takes on macOS. With the owner's
 /// 25-byte names under `run/`, an fx home of up to 73 bytes can share.
-pub const max_socket_path = 103;
+const max_socket_path = 103;
 /// Initial pause between reconnect probes without a fresh owner ready pipe.
-pub const initial_retry_ms: u64 = 5;
+const initial_retry_ms: u64 = 5;
 /// Maximum pause between reconnect probes without a fresh owner ready pipe.
-pub const max_retry_ms: u64 = 100;
+const max_retry_ms: u64 = 100;
 /// An owner is started at most this often while a session waits for one.
-pub const spawn_retry_ms = 1000;
+const spawn_retry_ms = 1000;
 /// The longest a wait for an owner's ready byte goes without looking for a
 /// cancel of the connect task.
 const cancel_check_ms: i64 = 100;

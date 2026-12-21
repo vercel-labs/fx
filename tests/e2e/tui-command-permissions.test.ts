@@ -21,7 +21,7 @@ import {
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
@@ -585,7 +585,7 @@ function expectTraceOrder(trace: string, markers: string[]) {
 }
 
 function createIsolatedRoot(baseDir = tmpdir()): IsolatedRoot {
-  const root = realpathSync(mkdtempSync(join(baseDir, "fx-command-permissions-e2e-")));
+  const root = makeSkillFixtureRoot("0-", baseDir);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const hostileBin = join(root, "hostile-bin");
@@ -918,9 +918,13 @@ describe("effect-aware command permissions", () => {
       const scrollback = await activeSession.captureFullScrollback();
       const expectBatchBeforeFeedback = (text: string) => {
         const lines = text.split("\n");
-        const batch = "● Ran touch, printf · 2 calls ✓";
-        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([batch]);
-        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(batch));
+        const header = "● Ran commands ✓";
+        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([
+          header,
+          "├ Ran touch, printf",
+          "└ Ran touch, printf",
+        ]);
+        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(header));
       };
       expectBatchBeforeFeedback(scrollback);
       const rawAnsiScrollback = await activeSession.captureFullScrollbackEscapes();
@@ -1196,12 +1200,13 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForReplyAndTurnEnd("direct auto complete", TIMEOUT);
 
       const scrollback = await activeSession.captureFullScrollback();
-      // The group's only call is its header.
+      // The provisional tool row was drawn before the streamed text; per UI-4.13
+      // a drawn group never moves below prose that arrives later in the step.
       const completedIndex = scrollback.indexOf("● Ran pwd");
       const streamTextIndex = scrollback.indexOf(streamText);
       expect(completedIndex).toBeGreaterThanOrEqual(0);
       expect(streamTextIndex).toBeGreaterThanOrEqual(0);
-      expect(completedIndex).toBeGreaterThan(streamTextIndex);
+      expect(completedIndex).toBeLessThan(streamTextIndex);
       expect(scrollback).not.toContain("Preparing command");
       expect(scrollback).not.toContain("Auto agent approved this request");
       expect(gateway.requests).toHaveLength(2);
@@ -1234,17 +1239,17 @@ describe("effect-aware command permissions", () => {
 
       const scripts = [
         {
-          name: "fxc110-fast.sh",
-          body: "#!/bin/sh\nprintf 'FXC110_FAST_STDOUT\\n'\n",
+          name: "tst110-fast.sh",
+          body: "#!/bin/sh\nprintf 'TST110_FAST_STDOUT\\n'\n",
         },
         {
-          name: "fxc110-stream.sh",
+          name: "tst110-stream.sh",
           body:
-            "#!/bin/sh\nprintf 'FXC110_STREAM_STDOUT\\n'\nsleep 1\nprintf 'FXC110_STREAM_STDERR\\n' >&2\nsleep 1\n",
+            "#!/bin/sh\nprintf 'TST110_STREAM_STDOUT\\n'\nsleep 1\nprintf 'TST110_STREAM_STDERR\\n' >&2\nsleep 1\n",
         },
         {
-          name: "fxc110-failed.sh",
-          body: "#!/bin/sh\nprintf 'FXC110_FAILED_STDERR\\n' >&2\nexit 7\n",
+          name: "tst110-failed.sh",
+          body: "#!/bin/sh\nprintf 'TST110_FAILED_STDERR\\n' >&2\nexit 7\n",
         },
       ];
       for (const script of scripts) {
@@ -1254,9 +1259,9 @@ describe("effect-aware command permissions", () => {
       }
 
       const calls = [
-        { id: "fxc110-fast", command: "./fxc110-fast.sh" },
-        { id: "fxc110-stream", command: "./fxc110-stream.sh" },
-        { id: "fxc110-failed", command: "./fxc110-failed.sh" },
+        { id: "tst110-fast", command: "./tst110-fast.sh" },
+        { id: "tst110-stream", command: "./tst110-stream.sh" },
+        { id: "tst110-failed", command: "./tst110-failed.sh" },
       ];
       const batch = createHeldSseStream();
       batch.sendRaw([
@@ -1267,8 +1272,8 @@ describe("effect-aware command permissions", () => {
         })),
         {
           type: "text-delta",
-          id: "fxc110-provider-bridge",
-          delta: "FXC110_PROVIDER_BRIDGE",
+          id: "tst110-provider-bridge",
+          delta: "TST110_PROVIDER_BRIDGE",
         },
         ...calls.map((call) => ({
           type: "tool-call",
@@ -1286,13 +1291,13 @@ describe("effect-aware command permissions", () => {
       ].map(sseData).join(""));
       const gateway = startFakeGateway([
         batch.response,
-        finalText("FXC110_COMPLETE"),
+        finalText("TST110_COMPLETE"),
       ]);
       const outputRows = [
-        "│ FXC110_FAST_STDOUT",
-        "│ FXC110_STREAM_STDOUT",
-        "│ FXC110_STREAM_STDERR",
-        "│ FXC110_FAILED_STDERR",
+        "│ TST110_FAST_STDOUT",
+        "│ TST110_STREAM_STDOUT",
+        "│ TST110_STREAM_STDERR",
+        "│ TST110_FAILED_STDERR",
       ];
       const expectNoOutputRows = (text: string) => {
         for (const row of outputRows) expect(text).not.toContain(row);
@@ -1321,32 +1326,43 @@ describe("effect-aware command permissions", () => {
       } finally {
         batch.close();
       }
-      const runningRow = "● Running ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls";
+      const runningRow = "├ Running ./tst110-stream.sh";
       await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
-      expect(running).toContain(runningRow);
-      expect(running).not.toContain("└ Writing a command");
+      // While command 2 runs and command 3 awaits serial execution, command 3
+      // is shown once as its pending row (not double-counted as `· preparing 1 call`
+      // in the header, UI-4.1 / UI-4.14).
+      expect(running).toContain([
+        "● Ran commands",
+        "├ Ran ./tst110-fast.sh",
+        runningRow,
+        "└ Writing a command: ./tst110-failed.sh",
+      ].join("\n"));
+      expect(running).not.toContain("· preparing ");
       expectNoOutputRows(running);
 
-      // The last command failed, so the group ends in ✗, and its row shows
-      // one line of the error after the command while the full output stays
-      // in Ctrl-O.
-      const header = "● Ran commands ✗";
+      // The last command failed, so the group ends in ✗ · 1 failed, and each
+      // command keeps its own row in call order while full output stays in Ctrl-O.
+      const header = "● Ran commands ✗ · 1 failed";
       await activeSession.waitForText(header, TIMEOUT);
       const completed = await activeSession.captureFullScrollback();
-      expect(completed).toContain("├ Ran ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls\n└ Exited 7 ./fxc110-failed.sh · FXC110_FAILED_STDERR");
+      expect(completed).toContain([
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
+        "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
+      ].join("\n"));
       expect(completed).not.toContain("✗ exit 7");
       for (const script of scripts) expect(completed).toContain(script.name);
       expectNoOutputRows(completed);
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
-      await activeSession.waitForText("FXC110_FAILED_STDERR", TIMEOUT);
+      await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       const full = await activeSession.capturePane();
-      expect(full).toContain("FXC110_FAST_STDOUT");
-      expect(full).toContain("FXC110_STREAM_STDOUT");
-      expect(full).toContain("FXC110_STREAM_STDERR");
-      expect(full).toContain("FXC110_FAILED_STDERR");
+      expect(full).toContain("TST110_FAST_STDOUT");
+      expect(full).toContain("TST110_STREAM_STDOUT");
+      expect(full).toContain("TST110_STREAM_STDERR");
+      expect(full).toContain("TST110_FAILED_STDERR");
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForPane(
@@ -1374,22 +1390,23 @@ describe("effect-aware command permissions", () => {
       const resumedCompact = await activeSession.captureFullScrollback();
       expect(resumedCompact).toContain([
         header,
-        "├ Ran ./fxc110-fast.sh, ./fxc110-stream.sh · 2 calls",
-        "└ Exited 7 ./fxc110-failed.sh · FXC110_FAILED_STDERR",
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
+        "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
       ].join("\n"));
       expectNoOutputRows(resumedCompact);
 
       await activeSession.sendKeys("C-o");
       await activeSession.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
-      await activeSession.waitForText("FXC110_FAILED_STDERR", TIMEOUT);
+      await activeSession.waitForText("TST110_FAILED_STDERR", TIMEOUT);
       let resumedFull = await activeSession.capturePane();
       await activeSession.sendHexBytes(["1b", "5b", "35", "7e"]);
       await Bun.sleep(100);
       resumedFull += `\n${await activeSession.capturePane()}`;
-      expect(resumedFull).toContain("FXC110_FAST_STDOUT");
-      expect(resumedFull).toContain("FXC110_STREAM_STDOUT");
-      expect(resumedFull).toContain("FXC110_STREAM_STDERR");
-      expect(resumedFull).toContain("FXC110_FAILED_STDERR");
+      expect(resumedFull).toContain("TST110_FAST_STDOUT");
+      expect(resumedFull).toContain("TST110_STREAM_STDOUT");
+      expect(resumedFull).toContain("TST110_STREAM_STDERR");
+      expect(resumedFull).toContain("TST110_FAILED_STDERR");
       expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(calls.length);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1721,17 +1738,17 @@ describe("effect-aware command permissions", () => {
       const stderrPath = join(root.root, "output-setting-removal-stderr.log");
       const commandRows = Array.from(
         { length: 7 },
-        (_, index) => `FXC29_COMMAND_${String(index + 1).padStart(2, "0")}`,
+        (_, index) => `TST29_COMMAND_${String(index + 1).padStart(2, "0")}`,
       );
       const responseRows = Array.from(
         { length: 10 },
-        (_, index) => `FXC29_RESPONSE_${String(index + 1).padStart(2, "0")}`,
+        (_, index) => `TST29_RESPONSE_${String(index + 1).padStart(2, "0")}`,
       );
       const command = `printf '${Array.from({ length: 7 }, () => "%s\\n").join("")}' ${
         commandRows.map((row) => JSON.stringify(row)).join(" ")
       }`;
       const gateway = startFakeGateway([
-        toolCall(command, {}, "fxc29_compact_output"),
+        toolCall(command, {}, "tst29_compact_output"),
         finalText(responseRows.join("\n")),
       ]);
       const settingsPath = join(root.home, ".fx", "settings.json");
@@ -1775,7 +1792,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForText(responseRows.at(-1)!, TIMEOUT);
 
       const extractResponses = (scrollback: string) =>
-        [...scrollback.matchAll(/FXC29_RESPONSE_\d{2}/g)].map((match) => match[0]);
+        [...scrollback.matchAll(/TST29_RESPONSE_\d{2}/g)].map((match) => match[0]);
       const beforeSlashCommands = await activeSession.captureFullScrollback();
       expect(extractResponses(beforeSlashCommands)).toEqual(responseRows);
 
@@ -1860,7 +1877,7 @@ describe("effect-aware command permissions", () => {
 
   // A TUI-hosted subagent reads another repository's rule file only as its
   // own read_file would: under its own mode, tools, and rules, never under the
-  // full-access root that started it (vercel-labs/fx/73, vercel-labs/fx/74).
+  // full-access root that started it.
   async function hostedChildOutsideRules(child: { tools: string[]; denyRead: boolean }) {
     const root = createIsolatedRoot();
     const front = join(root.home, "code", "front");
@@ -4081,7 +4098,7 @@ describe("effect-aware command permissions", () => {
       const prompt = gateway.requests.find((request) => request.body.includes("Say the effort is high."));
       expect(prompt).toBeDefined();
       expect(JSON.parse(prompt!.body)).toMatchObject({ reasoning: "high" });
-      expect(report.records[0]).toMatchObject({ type: "fx_trace", update_channel: "stable" });
+      expect(report.records[0]).toMatchObject({ type: "fx_trace", update_channel: process.env.FX_E2E_BUILD_CHANNEL ?? "stable" });
       const turnCalls = report.all("network_call").filter((call) => call.generation_id === GENERATION_ID);
       expect(turnCalls).toHaveLength(1);
       expect(turnCalls[0]).toMatchObject({
@@ -4923,7 +4940,7 @@ describe("effect-aware command permissions", () => {
         ]);
         await activeSession.sendText("/quit");
         // The shell creates the file before printf writes the status in it,
-        // so wait for the text, not only for the file (FXC-4318).
+        // so wait for the text, not only for the file.
         const outerReturn = await waitForFileState(outerReturnPath, (state) => (state ?? "") !== "", {
           timeoutMs: TIMEOUT,
           describe: "the outer shell's exit status",

@@ -16,7 +16,7 @@ const replay_magic = "FXRPLY01";
 const frame_header_bytes: usize = 9;
 const max_frame_payload_bytes: usize = 1024 * 1024;
 const max_agent_line_bytes: usize = max_frame_payload_bytes;
-pub const max_public_handle_bytes: usize = 128;
+const max_public_handle_bytes: usize = 128;
 pub const CapturePolicy = enum {
     best_effort,
     required,
@@ -1988,7 +1988,6 @@ fn expectRun(reader: *Reader, stream: Stream, bytes: []const u8) !void {
     try std.testing.expectEqualStrings(bytes, run.bytes);
 }
 
-// From #6100's review (FXC-4361): the run reads had no test of their own.
 test "a replay reader's runs take part of a frame, go on across pages and frames, and refuse a frame read in the middle" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2043,8 +2042,6 @@ test "a replay reader's runs take part of a frame, go on across pages and frames
     try std.testing.expect((try reader.next(alloc)) == null);
 }
 
-// From #6100's review (FXC-4361): the resume check read a replay one byte at
-// a time, a step for each byte, to find a broken frame.
 test "a replay's check reads it a page at a time" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2113,8 +2110,6 @@ fn agentBlocksOneByteAtATime(alloc: Allocator, reader: *Reader, blocks: *std.Arr
     if (stream) |current| try blocks.append(alloc, try projectedOutput(alloc, current, line.items));
 }
 
-// From #6100's review (FXC-4361): the agent's reads of a replay, for
-// read_tool_result's pages and searches, took it one byte at a time.
 test "the agent's projection takes a replay in runs and makes the blocks it made one byte at a time" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

@@ -1,4 +1,5 @@
 const std = @import("std");
+const file_links = @import("../file_links/file_links.zig");
 const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -134,7 +135,7 @@ pub const InlineImageEdit = struct {
     id: usize,
 };
 
-pub const ExtractedInlineImages = struct {
+const ExtractedInlineImages = struct {
     text: []u8,
     images: []types.ImageAttachment,
     edits: []InlineImageEdit,
@@ -384,7 +385,7 @@ fn writeByteSize(writer: *std.Io.Writer, bytes: u64) std.Io.Writer.Error!void {
 
 /// Says which image fx did not attach, its size, the limit it is over, and
 /// what to do.
-pub fn writeTooLargeNotice(writer: *std.Io.Writer, image: TooLargeImage) std.Io.Writer.Error!void {
+fn writeTooLargeNotice(writer: *std.Io.Writer, image: TooLargeImage) std.Io.Writer.Error!void {
     try writeImageSubject(writer, image.id, image.name);
     const size = image.size_bytes orelse {
         try writer.print(" is more than the {d} MiB fx reads", .{max_source_image_bytes / (1024 * 1024)});
@@ -413,7 +414,7 @@ pub fn tooLargeNotice(alloc: std.mem.Allocator, image: TooLargeImage) std.mem.Al
 }
 
 /// Says that fx stored a smaller copy of an image, and why.
-pub fn writeFittedNotice(writer: *std.Io.Writer, attachment: types.ImageAttachment, fit: types.ImageFit) std.Io.Writer.Error!void {
+fn writeFittedNotice(writer: *std.Io.Writer, attachment: types.ImageAttachment, fit: types.ImageFit) std.Io.Writer.Error!void {
     try writeImageSubject(writer, attachment.id, std.Io.Dir.path.basename(attachment.path));
     try writer.print(" is a {d}×{d} PNG of ", .{ fit.original_width, fit.original_height });
     try writeByteSize(writer, fit.original_bytes);
@@ -494,7 +495,7 @@ pub fn captureImageSnapshot(
     return captureImageSnapshotWithBudget(alloc, attachment, snapshot_dir, .{});
 }
 
-pub fn captureImageSnapshotWithBudget(
+fn captureImageSnapshotWithBudget(
     alloc: std.mem.Allocator,
     attachment: *types.ImageAttachment,
     snapshot_dir: []const u8,
@@ -519,7 +520,7 @@ pub fn captureImageSnapshotWithBudget(
     );
 }
 
-pub const VisionRegularFile = struct {
+const VisionRegularFile = struct {
     file: std.Io.File,
     identity: file_mutation_contract.FileIdentity,
 
@@ -1268,7 +1269,7 @@ fn mediaTypeExtension(media_type: []const u8) ?[]const u8 {
     return null;
 }
 
-pub const AttachmentProjection = struct {
+const AttachmentProjection = struct {
     messages: []const types.ChatMessage,
 };
 
@@ -2016,7 +2017,7 @@ pub fn captureImageSnapshots(
     }
 }
 
-pub fn discardImageSnapshot(alloc: std.mem.Allocator, attachment: *types.ImageAttachment) void {
+fn discardImageSnapshot(alloc: std.mem.Allocator, attachment: *types.ImageAttachment) void {
     if (attachment.snapshot_path) |path| {
         deleteSnapshotPath(path, "discard_snapshot");
         alloc.free(path);
@@ -2087,18 +2088,7 @@ pub fn discardImageAttachmentSlice(alloc: std.mem.Allocator, attachments: []type
     types.freeImageAttachmentSlice(alloc, attachments);
 }
 
-/// The image's `file://` address, percent-encoded, in `buf`. Null when its
-/// link would not fit the terminal engine (`vt_emulator.linkFits`), so the
-/// badge draws unlinked: every grid that reads the badge's bytes keeps them.
-fn imageLinkAddress(buf: *[vt_emulator.max_string_bytes]u8, abs_path: []const u8) ?[]const u8 {
-    var out: std.Io.Writer = .fixed(buf);
-    out.writeAll("file://") catch return null;
-    writePercentEncodedPath(&out, abs_path) catch return null;
-    const address = out.buffered();
-    return if (vt_emulator.linkFits("", address)) address else null;
-}
-
-pub fn writeImageBadge(writer: *std.Io.Writer, image_id: usize, abs_path: []const u8) !void {
+fn writeImageBadge(writer: *std.Io.Writer, image_id: usize, abs_path: []const u8) !void {
     try writeImageBadgeLabel(writer, image_id, abs_path, std.math.maxInt(usize));
 }
 
@@ -2111,7 +2101,7 @@ fn writeImageBadgeLabel(writer: *std.Io.Writer, image_id: usize, abs_path: []con
     var label_buf: [64]u8 = undefined;
     const label = try std.mem.print(&label_buf, "[Image {d}]", .{image_id});
     var address_buf: [vt_emulator.max_string_bytes]u8 = undefined;
-    const address = imageLinkAddress(&address_buf, abs_path);
+    const address = file_links.address(&address_buf, abs_path);
     if (address) |linked| try writer.print("\x1b]8;;{s}\x1b\\", .{linked});
     try writer.writeAll(display_width.prefixByWidth(label, max_cells));
     if (address != null) try writer.writeAll("\x1b]8;;\x1b\\");
@@ -2133,7 +2123,7 @@ pub fn allocateImageId(counter: *usize) usize {
     return id;
 }
 
-pub const ImagePlaceholderSpan = struct { start: usize, end: usize, id: usize };
+const ImagePlaceholderSpan = struct { start: usize, end: usize, id: usize };
 
 const ImagePlaceholderMatch = struct { id: usize, length: usize };
 
@@ -2200,7 +2190,7 @@ pub fn findImageIndexById(images: []const types.ImageAttachment, id: usize) ?usi
     return null;
 }
 
-pub const ImageIdBounds = struct {
+const ImageIdBounds = struct {
     maximum_id: ?usize,
     next_id: usize,
 };
@@ -2261,7 +2251,7 @@ pub fn calculate_next_image_id(
 /// Returns the placeholder span at `cursor` — either enclosing the cursor or
 /// with its closing `]` at `cursor - 1`. Used by backspace to delete the whole
 /// `[Image #N]` token atomically.
-pub fn findEnclosingImagePlaceholder(text: []const u8, cursor: usize) ?ImagePlaceholderSpan {
+fn findEnclosingImagePlaceholder(text: []const u8, cursor: usize) ?ImagePlaceholderSpan {
     var scan = cursor;
     while (scan > 0) {
         scan -= 1;
@@ -2276,7 +2266,7 @@ pub fn findEnclosingImagePlaceholder(text: []const u8, cursor: usize) ?ImagePlac
 
 /// Returns the placeholder span starting at `byte_offset`, or null if no
 /// placeholder begins there. Used by cursor-right to skip the whole token.
-pub fn imagePlaceholderSpanStartingAt(text: []const u8, byte_offset: usize) ?ImagePlaceholderSpan {
+fn imagePlaceholderSpanStartingAt(text: []const u8, byte_offset: usize) ?ImagePlaceholderSpan {
     if (byte_offset >= text.len or text[byte_offset] != '[') return null;
     const match = matchImagePlaceholder(text, byte_offset) orelse return null;
     return .{ .start = byte_offset, .end = byte_offset + match.length, .id = match.id };
@@ -2284,7 +2274,7 @@ pub fn imagePlaceholderSpanStartingAt(text: []const u8, byte_offset: usize) ?Ima
 
 /// Returns the placeholder span ending exactly at `byte_offset`, or null if no
 /// placeholder ends there. Used by cursor-left to skip the whole token.
-pub fn imagePlaceholderSpanEndingAt(text: []const u8, byte_offset: usize) ?ImagePlaceholderSpan {
+fn imagePlaceholderSpanEndingAt(text: []const u8, byte_offset: usize) ?ImagePlaceholderSpan {
     if (byte_offset == 0 or byte_offset > text.len) return null;
     if (text[byte_offset - 1] != ']') return null;
     var scan = byte_offset;
@@ -2300,7 +2290,7 @@ pub fn imagePlaceholderSpanEndingAt(text: []const u8, byte_offset: usize) ?Image
     return null;
 }
 
-pub const ExpandWithBadgesResult = struct { cursor_out: ?usize, expanded_any: bool };
+const ExpandWithBadgesResult = struct { cursor_out: ?usize, expanded_any: bool };
 
 /// Replaces known image placeholders with path-free badges keyed by attachment ID.
 /// Unknown placeholders pass through; `cursor_out` maps `cursor_in` to output bytes.
@@ -2393,27 +2383,6 @@ fn findImageById(images: []const types.ImageAttachment, id: usize) ?types.ImageA
     return null;
 }
 
-fn writePercentEncodedPath(writer: *std.Io.Writer, path: []const u8) !void {
-    for (path) |byte| {
-        if (isUriPathSafe(byte)) {
-            try writer.writeByte(byte);
-        } else {
-            try writer.print("%{X:0>2}", .{byte});
-        }
-    }
-}
-
-fn isUriPathSafe(byte: u8) bool {
-    return (byte >= 'A' and byte <= 'Z') or
-        (byte >= 'a' and byte <= 'z') or
-        (byte >= '0' and byte <= '9') or
-        byte == '-' or
-        byte == '.' or
-        byte == '_' or
-        byte == '~' or
-        byte == '/';
-}
-
 pub fn writeImageFilePartJson(
     alloc: std.mem.Allocator,
     writer: *std.Io.Writer,
@@ -2433,7 +2402,7 @@ pub fn writeImageFilePartJsonWithBudget(
     try writeVerifiedImageFilePartJsonWithBudget(writer, snapshot, budget);
 }
 
-pub fn writeReviewImageFilePartJson(
+fn writeReviewImageFilePartJson(
     alloc: std.mem.Allocator,
     writer: *std.Io.Writer,
     attachment: types.ImageAttachment,
@@ -2694,7 +2663,7 @@ fn normalizePathInput(alloc: std.mem.Allocator, input: []const u8) ![]u8 {
 
 const detectMediaTypeFromBytes = @import("image_data.zig").detectMediaTypeFromBytes;
 
-pub const ImagePathToken = struct {
+const ImagePathToken = struct {
     path: []const u8,
     suffix: []const u8,
     /// Canonical @ payload without quotes; decode once before literal loading.
@@ -2742,7 +2711,7 @@ fn supported_path_extension(ext: []const u8) bool {
         std.ascii.eqlIgnoreCase(ext, ".webp");
 }
 
-pub fn looksLikeImagePathToken(raw: []const u8) bool {
+fn looksLikeImagePathToken(raw: []const u8) bool {
     return splitImagePathToken(raw) != null;
 }
 
@@ -3243,7 +3212,7 @@ test "expandPlaceholdersWithBadges maps cursor through badge expansion" {
     }
 }
 
-test "FXC-2597: streamSourceToFile and verifySnapshotFileErr read each transfer chunk edge" {
+test "streamSourceToFile and verifySnapshotFileErr read each transfer chunk edge" {
     const alloc = std.testing.allocator;
     const png_magic = "\x89PNG\r\n\x1a\n";
     const media_type = detectMediaTypeFromBytes(png_magic) orelse return error.TestUnexpectedResult;
@@ -4450,7 +4419,7 @@ fn testCaptureFile(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []c
     return .{ .id = 1, .path = path, .media_type = try alloc.dupe(u8, media_type) };
 }
 
-test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, without waiting for a writer" {
+test "capture refuses an image path that is a FIFO, or a link to one, without waiting for a writer" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |through_link| {
@@ -4483,7 +4452,7 @@ test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, 
     }
 }
 
-test "FXC-2612: a FIFO blob path is an unsafe snapshot path, refused without blocking" {
+test "a FIFO blob path is an unsafe snapshot path, refused without blocking" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -4508,7 +4477,7 @@ test "FXC-2612: a FIFO blob path is an unsafe snapshot path, refused without blo
     } else |err| try std.testing.expectEqual(error.ImageSnapshotPathUnsafe, err);
 }
 
-test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
+test "loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |through_link| {

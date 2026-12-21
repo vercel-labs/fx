@@ -49,6 +49,12 @@ pub const unavailable_search_output = "{\"tools\":[],\"count\":0,\"state\":\"una
 /// Why a subagent's lookup of an MCP tool, server or search finds nothing after
 /// the session's servers changed under it, in the words every such answer ends with.
 pub const servers_changed_reason = "the session's MCP servers changed after it began. Work that starts later sees the current servers.";
+
+/// What a subagent hears for an MCP tool its view of the session's servers no
+/// longer holds: the cause, not that the tool is missing. Owned by `arena`.
+pub fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), servers_changed_reason });
+}
 /// Checks a call's arguments for the tool alias `name` names; a list it
 /// reads stops when the cancel flag is set, with `error.Cancelled`.
 pub const ValidateToolFn = *const fn (*anyopaque, Allocator, []const u8, []const u8, Access, ?*std.atomic.Value(bool)) anyerror!ValidationResult;
@@ -61,7 +67,7 @@ pub const Progress = mcp_contract.Progress;
 pub const ProgressSink = mcp_contract.ProgressSink;
 
 /// The MCP servers an agent may use, by name: an instance's profile.
-pub const ServerFilter = struct {
+const ServerFilter = struct {
     context: *const anyopaque,
     allows_fn: *const fn (*const anyopaque, []const u8) bool,
 
@@ -135,7 +141,7 @@ const LegacyUrlPhase = enum {
     await_completion,
 };
 
-pub const LegacyUrlCompletionStatus = enum(u8) {
+const LegacyUrlCompletionStatus = enum(u8) {
     pending,
     completed,
     cancelled,
@@ -201,7 +207,7 @@ pub const InputResponder = struct {
     }
 };
 
-pub const InputCompletion = struct {
+const InputCompletion = struct {
     responder: InputResponder,
     origin: InputOrigin,
 
@@ -254,7 +260,7 @@ pub const LegacyUrlConsumeTransition = union(enum) {
     consumed: ?[]u8,
 };
 
-pub const LegacyUrlAcceptStatus = enum {
+const LegacyUrlAcceptStatus = enum {
     awaiting_completion,
     completed,
 };

@@ -16,7 +16,7 @@ import tempfile
 import unittest
 import unittest.mock
 
-from scripts import arch_move_ci, zig_text
+from scripts import arch_move_ci, named_modules, zig_text
 from scripts.clean_git import clean_git_environment, git_command
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -31,7 +31,7 @@ REAL_FILES = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.s
 # Small detectors in the shape of the real ones: first-match case arms in
 # two blocks, an arm whose patterns span two lines, and clean-git.sh sourced
 # from beside them. The tests use these, not the real files, so a later
-# change to the real detectors never fails the FXC-3911 check.
+# change to the real detectors never fails these tests.
 FIXTURE_DETECTORS = {
     "scripts/clean-git.sh": 'clean_git() {\n  local root=$1\n  shift\n  git -C "$root" "$@"\n}\n',
     "scripts/detect-ci-need.sh": """#!/usr/bin/env bash
@@ -731,7 +731,7 @@ def padded(n: int, *lines: str) -> str:
 
 class MoveRuleTakesRealMovesTest(unittest.TestCase):
     """The arch-v2 move rule (ci/arch-v2/pr_rules.py) takes exactly what this
-    script writes (FXC-5016): for a folder named in the map, for each file of
+    script writes: for a folder named in the map, for each file of
     that folder named instead, and for files whose unit test group follows
     them or stays."""
 
@@ -760,7 +760,7 @@ class MoveRuleTakesRealMovesTest(unittest.TestCase):
 
     def test_an_arm_line_with_trailing_spaces_passes(self) -> None:
         # The script adds the new paths before the arm's `)` and keeps the
-        # spaces after it (FXC-5147).
+        # spaces after it.
         for after in ("  ", "\t"):
             with self.subTest(after=after):
                 detector = FIXTURE_DETECTORS["scripts/detect-ci-need.sh"].replace("    src/acp/*)\n", f"    src/acp/*){after}\n")
@@ -793,6 +793,121 @@ class MoveRuleTakesRealMovesTest(unittest.TestCase):
         changed, problems = self.move_and_judge("src/core/session/s.zig -> src/core/journal/s.zig\nsrc/core/session/t.zig -> src/core/journal/t.zig\n")
         self.assertEqual(problems, [])
         self.assertIn("scripts/unit_test_weights.json", changed)
+
+
+MODULE_DOOR = '//! The front door.\n\npub const schema = @embedFile("spec/schema.json");\n\ntest {\n    _ = @import("spec/schemas.zig");\n}\n'
+
+
+class NamedModuleMoveTest(unittest.TestCase):
+    """A file moved into a folder that build.zig makes a module of its own
+    (scripts/named_modules.py) is reached from outside by the module's name:
+    its importers write `@import("protocol").<name>`, the front
+    door exports it and runs its tests, and src/unit_test_files.zig drops it.
+    The arch-v2 move rule takes exactly those lines."""
+
+    FILES = {
+        "src/protocol/protocol.zig": MODULE_DOOR,
+        "src/protocol/spec/schemas.zig": padded(10, 'const std = @import("std");', 'test "schemas" {}'),
+        "src/protocol/spec/schema.json": "{}\n",
+        "src/acp/codec.zig": padded(11, 'const std = @import("std");', 'test "codec" {}'),
+        "src/acp/lone.zig": padded(12, 'const std = @import("std");', 'test "lone" {}'),
+        "src/acp/transport.zig": padded(13, 'const protocol = @import("protocol");', 'const codec = @import("codec.zig");', 'test "transport" {}'),
+        "src/main.zig": padded(14, 'const transport = @import("acp/transport.zig");'),
+        "src/unit_test_files.zig": (
+            "//! Written by `python3 -m scripts.unit_test_shards imports`; do not edit.\n\ntest {\n"
+            '    _ = @import("acp/codec.zig");\n    _ = @import("acp/lone.zig");\n    _ = @import("acp/transport.zig");\n}\n'
+        ),
+    }
+
+    def move_and_judge(self, map_text: str, extra: dict[str, str | None] | None = None) -> list[str]:
+        """Moves with the fixture, `extra` adding, replacing or (None)
+        leaving out files; keeps what the move wrote in self.written and
+        returns the move rule's problems."""
+        files = {path: text for path, text in (self.FILES | (extra or {})).items() if text is not None}
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), files)
+            head = git(repo, "rev-parse", "HEAD").strip()
+            status, _, err = move(repo, map_text)
+            self.assertEqual(status, 0, err)
+            changed = git(repo, "diff", "--cached", "--name-only", "--no-renames").split()
+            self.written = {path: read(repo, path) for path in changed if (repo / path).is_file()}
+            return move_rule_problems(repo, head)
+
+    def test_a_file_moved_into_a_named_module_is_imported_by_its_name_from_outside(self) -> None:
+        problems = self.move_and_judge("src/acp/codec.zig -> src/protocol/codec.zig\n")
+        self.assertEqual(problems, [])
+        self.assertEqual(self.written["src/protocol/codec.zig"], self.FILES["src/acp/codec.zig"])
+        self.assertEqual(
+            self.written["src/acp/transport.zig"],
+            self.FILES["src/acp/transport.zig"].replace('@import("codec.zig");', '@import("protocol").codec;'),
+        )
+        self.assertEqual(
+            self.written["src/protocol/protocol.zig"],
+            '//! The front door.\n\npub const schema = @embedFile("spec/schema.json");\npub const codec = @import("codec.zig");\n\n'
+            'test {\n    _ = @import("spec/schemas.zig");\n    _ = @import("codec.zig");\n}\n',
+        )
+        self.assertEqual(self.written["src/unit_test_files.zig"], self.FILES["src/unit_test_files.zig"].replace('    _ = @import("acp/codec.zig");\n', ""))
+        self.assertNotIn("src/main.zig", self.written)
+
+    def test_files_moved_in_together_import_each_other_by_path(self) -> None:
+        problems = self.move_and_judge(
+            "src/acp/codec.zig -> src/protocol/codec.zig\nsrc/acp/lone.zig -> src/protocol/lone.zig\n",
+            {"src/acp/codec.zig": padded(11, 'const lone = @import("lone.zig");', 'test "codec" {}')},
+        )
+        self.assertEqual(problems, [])
+        self.assertIn('const lone = @import("lone.zig");\n', self.written["src/protocol/codec.zig"])
+        door = self.written["src/protocol/protocol.zig"]
+        self.assertIn('pub const codec = @import("codec.zig");\npub const lone = @import("lone.zig");\n\ntest {\n', door)
+        self.assertTrue(door.endswith('    _ = @import("codec.zig");\n    _ = @import("lone.zig");\n}\n'), door)
+
+    def test_a_door_that_has_the_lines_already_gets_none_again(self) -> None:
+        door = '//! The front door.\n\npub const codec = @import("codec.zig");\n\ntest {\n    _ = @import("codec.zig");\n}\n'
+        problems = self.move_and_judge("src/acp/codec.zig -> src/protocol/codec.zig\n", {"src/protocol/protocol.zig": door})
+        self.assertEqual(problems, [])
+        self.assertNotIn("src/protocol/protocol.zig", self.written)
+        self.assertIn('@import("protocol").codec;', self.written["src/acp/transport.zig"])
+
+    def test_a_file_moved_into_a_subfolder_gets_only_its_test_line(self) -> None:
+        problems = self.move_and_judge("src/acp/lone.zig -> src/protocol/wire/lone.zig\n")
+        self.assertEqual(problems, [])
+        self.assertEqual(self.written["src/protocol/protocol.zig"], MODULE_DOOR.replace('schemas.zig");\n', 'schemas.zig");\n    _ = @import("wire/lone.zig");\n'))
+        self.assertNotIn("acp/lone.zig", self.written["src/unit_test_files.zig"])
+
+    def test_without_its_door_a_folder_is_no_module(self) -> None:
+        problems = self.move_and_judge("src/acp/codec.zig -> src/protocol/codec.zig\n", {"src/protocol/protocol.zig": None})
+        self.assertEqual(problems, [])
+        self.assertIn('const codec = @import("../protocol/codec.zig");\n', self.written["src/acp/transport.zig"])
+        self.assertIn('    _ = @import("protocol/codec.zig");\n', self.written["src/unit_test_files.zig"])
+
+    def test_a_move_that_cannot_go_through_the_door_stops_before_the_tree_changes(self) -> None:
+        transport = self.FILES["src/acp/transport.zig"]
+        cases = (
+            ("src/acp/codec.zig -> src/protocol/wire/codec.zig\n", {}, "add it to src/protocol/protocol.zig by hand first"),
+            ("src/acp/table.txt -> src/protocol/table.txt\n", {"src/acp/table.txt": "t\n", "src/acp/transport.zig": transport + 'const t = @embedFile("table.txt");\n'}, "move the embed first"),
+            ("src/acp/codec.zig -> src/protocol/codec.zig\n", {"src/acp/transport.zig": transport.replace('@import("codec.zig")', '@import(\n    "codec.zig",\n)')}, "write the import on one line first"),
+            ("src/acp/codec.zig -> src/protocol/codec.zig\n", {"src/protocol/protocol.zig": MODULE_DOOR.replace("pub const schema", "pub const codec")}, "declares codec already"),
+            ("src/acp/codec.zig -> src/protocol/codec.zig\n", {"src/acp/codec.zig": padded(11, 'const io = @import("../core/io.zig");'), "src/core/io.zig": ""}, "cut that import first"),
+            ("src/acp/codec.zig -> src/protocol/codec.zig\n", {"src/protocol/protocol.zig": "pub const schema = 1;\n"}, "needs one top-level `test {` block"),
+            ("src/protocol/protocol.zig -> src/protocol/door.zig\n", {}, "is a module's front door"),
+            ("src/acp/type.zig -> src/protocol/type.zig\n", {"src/acp/type.zig": padded(15), "src/acp/transport.zig": transport + 'const t = @import("type.zig");\n'}, "type is no plain Zig name"),
+        )
+        for map_text, extra, message in cases:
+            with self.subTest(message), tempfile.TemporaryDirectory() as folder:
+                repo = make_repo(pathlib.Path(folder), self.FILES | extra)
+                status, out, err = move(repo, map_text)
+                self.assertEqual((status, out), (1, ""), err)
+                self.assertIn(message, err)
+                self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_each_named_module_is_a_module_in_build_zig(self) -> None:
+        build = " ".join(read(REPO_ROOT, "build.zig").split())
+        tracked = set(git(REPO_ROOT, "ls-files", "-z").split("\0"))
+        for module in named_modules.NAMED_MODULES:
+            with self.subTest(module.name):
+                self.assertIn(module.door, tracked)
+                self.assertTrue(module.holds(module.door))
+                self.assertIn(f'.root_source_file = b.path("{module.door}")', build)
+                self.assertIn(f'addImport("{module.name}", ', build)
 
 
 def ignore_folder(repo: pathlib.Path, folder: str) -> None:

@@ -5,9 +5,10 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
+  isComposerLine,
   isEmptyComposerLine,
   lastComposerLine,
   startDynamicFakeGateway,
@@ -86,8 +87,8 @@ async function composerAfterDown(active: TmuxSession): Promise<string> {
 }
 
 /** `chat` answers model requests; without it, a model request fails. */
-function start(prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function start(_prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   mkdirSync(home);
   const clock = join(root, "clock");
@@ -122,8 +123,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       });
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/usage");
-      const month = await session.waitForText("Usage 2  today  7d  [month]", TIMEOUT);
-      expect(month).toContain("API key (AI_GATEWAY_API_KEY) · updated");
+      // The header says "updated" only once the report and the Token Pass
+      // credits have both answered; the report's rows can show first.
+      const month = await session.waitForPane(
+        (pane) => pane.includes("Usage 2  today  7d  [month]") && pane.includes("API key (AI_GATEWAY_API_KEY) · updated"),
+        TIMEOUT,
+      );
       expect(month).toContain("  model");
       expect(month).toMatch(/today\s+\$0\.5000\s+2\s/);
       expect(month).toMatch(/month\s+\$2\.50\s+6\s/);
@@ -653,7 +658,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
-    "a failed prompt while a shortcut's /usage is open keeps a draft history browsing set aside behind the empty composer",
+    "a given-back prompt while a shortcut's /usage is open follows a draft history browsing set aside behind the empty composer",
     async () => {
       let releaseFail!: () => void;
       const failGate = new Promise<void>((r) => {
@@ -694,16 +699,24 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       await session.sendHexBytes(["06"]);
       await session.waitForText("tab period", TIMEOUT);
 
-      // The failed prompt closes /usage and finds the composer holding the draft.
+      // The failed prompt closes /usage, browsing gives the draft back as
+      // Down would, and the prompt follows it.
       releaseFail();
-      await session.waitForPane((pane) => !pane.includes("tab period"), TIMEOUT);
-      expect(await composerAfterDown(session)).toBe("keep my browsed draftZ");
+      const back = await session.waitForPane(
+        (pane) => !pane.includes("tab period") && liveComposerLine(pane).includes("failing prompt"),
+        TIMEOUT,
+      );
+      const composerRows = back.split("\n").filter(isComposerLine);
+      expect(composerRows.findLastIndex((row) => row.includes("keep my browsed draft"))).toBeLessThan(
+        composerRows.findLastIndex((row) => row.includes("failing prompt")),
+      );
+      expect(await composerAfterDown(session)).toBe("failing promptZ");
     },
     TIMEOUT * 2,
   );
 
   test(
-    "FXC-1930: one Esc closes /usage with a typed query and gives back the draft it set aside",
+    "one Esc closes /usage with a typed query and gives back the draft it set aside",
     async () => {
       const { home, env } = start("fx-tui-usage-one-esc-", { report: (from) => rows(from) });
       const fxDir = join(home, ".fx");
@@ -1478,7 +1491,7 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
   );
 
   test(
-    "FXC-2023 E2E: Ctrl+D on /usage closes it, restores the draft, and traces reason=ctrl_d",
+    "Ctrl+D on /usage closes it, restores the draft, and traces reason=ctrl_d",
     async () => {
       const { home, env } = start("fx-tui-usage-ctrld-close-", { report: (from) => rows(from) });
       const fxDir = join(home, ".fx");

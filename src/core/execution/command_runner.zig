@@ -80,7 +80,7 @@ pub const EnvironmentVariable = struct {
     value: []const u8,
 };
 
-pub const SecretsUse = enum {
+const SecretsUse = enum {
     /// The agent's rule (`env_secrets.removeFrom`).
     agent_rule,
     /// Every variable of fx's.
@@ -148,7 +148,7 @@ test "a command loses fx's secret names but keeps its registered bridge token, a
     try std.testing.expectEqualStrings("fx-own-key", environment.get("AI_GATEWAY_API_KEY").?);
 }
 
-pub const CallbackProjection = enum {
+const CallbackProjection = enum {
     model_safe,
     raw,
 };
@@ -188,7 +188,7 @@ const foreground_session_token = "__fx_foreground_session__";
 const foreground_session_ready_byte: u8 = 0x1e;
 const foreground_session_release_byte: u8 = 0x06;
 const foreground_session_setup_timeout_ms: i64 = 5000;
-pub const TimeoutStop = enum { force, graceful };
+const TimeoutStop = enum { force, graceful };
 const foreground_target_termination_grace_ms: i64 = 700;
 const foreground_target_cleanup_wait_ms: i64 = 250;
 /// The parent waits this much longer than the supervisor's grace before it
@@ -2021,7 +2021,7 @@ pub fn spawnDetachedSession(
 
 /// A session from `spawnDetachedSession`: its supervisor, and the entry the
 /// process door lists it in until `finishDetachedSession` reaps it.
-pub const DetachedSession = struct {
+const DetachedSession = struct {
     child: std.process.Child,
     slot: process_group.Slot,
 };
@@ -2901,7 +2901,7 @@ test "user profile command with an approval from an earlier shell epoch does not
     try std.testing.expectEqual(@as(?i64, 126), stale.command_result.?.exit_code);
     try std.testing.expect(std.mem.find(u8, stale.output, "changed after it was approved") != null);
     // The agent and the person see why nothing ran, as they see a command's
-    // own stderr (the #4550 deep review).
+    // own stderr.
     try std.testing.expect(live.contains(.stderr, approval_reset_text));
     try std.testing.expect(accepted.contains(.stderr, approval_reset_text));
     std.Io.Dir.accessAbsolute(io_mod.getIo(), marker_path, .{}) catch |err| {
@@ -3162,6 +3162,51 @@ test "zsh commands keep words that start with = literal in every captured profil
     const full_startup = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .user = paths.shell });
     try std.testing.expectEqualStrings(expected, full_startup.output);
     try std.testing.expectEqualStrings("loaded\nloaded\n", try readAbsoluteFile(arena, loads_path, 4096));
+}
+
+test "zsh commands keep unmatched globs literal in every captured profile" {
+    if (comptime !shell_snapshot.isSupported() or !supports_foreground_session) return;
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
+        return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Startup files that turn the option on explicitly do not reach the command.
+    const paths = try writeSnapshotTestShell(
+        arena,
+        &tmp,
+        "print -r -- loaded >> \"$HOME/rc-loads.log\"\nsetopt nomatch\n",
+    );
+    const hit_path = try std.Io.Dir.path.join(arena, &.{ paths.workspace, "match.txt" });
+    var hit_file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), hit_path, .{});
+    hit_file.close(io_mod.getIo());
+    const loads_path = try std.Io.Dir.path.join(arena, &.{ paths.home, "rc-loads.log" });
+    // Both unmatched globs (`*` and `?`) stay literal while matching globs still expand.
+    const command = "echo before; echo *.nope https://example.com?a=1 *.txt; echo after";
+    const expected = "exit_code=0\n<stdout>\nbefore\n*.nope https://example.com?a=1 match.txt\nafter\n</stdout>\n";
+    const config = Config{ .max_command_output_bytes = 16 * 1024 };
+
+    const clean = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .clean = "/bin/zsh" });
+    try std.testing.expectEqualStrings(expected, clean.output);
+
+    const snapshot = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .user = paths.shell });
+    try std.testing.expectEqualStrings(expected, snapshot.output);
+    try std.testing.expectEqualStrings("loaded\n", try readAbsoluteFile(arena, loads_path, 4096));
+
+    shell_snapshot.resetProcessOwnerForTest(brokenReplayCapture);
+    const full_startup = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .user = paths.shell });
+    try std.testing.expectEqualStrings(expected, full_startup.output);
+    try std.testing.expectEqualStrings("loaded\nloaded\n", try readAbsoluteFile(arena, loads_path, 4096));
+
+    // A command that opts back in keeps zsh's nomatch failure.
+    const opt_in = try executeCommandInEnvironment(config, arena, "setopt nomatch; echo *.nope", paths.workspace, .{ .clean = "/bin/zsh" });
+    try std.testing.expect(std.mem.startsWith(u8, opt_in.output, "exit_code=1\n"));
+    try std.testing.expect(std.mem.find(u8, opt_in.output, "no matches found") != null);
 }
 
 test "a startup file's builtin function never runs in place of fx's shell setup" {
@@ -8362,7 +8407,7 @@ test "ProcessObserver.abort terminates remaining process group even when waiter 
     try std.testing.expectEqual(@as(u32, 0), cleanup_kills);
 }
 
-test "FXC-2260: ProcessObserver.abort test cleans up started observer on early error" {
+test "ProcessObserver.abort test cleans up started observer on early error" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
     const alloc = std.testing.allocator;
