@@ -191,6 +191,22 @@ const measure_buffer_bytes = 12 * 1024;
 /// a column sized with it fits what is drawn: line breaks and tabs become one
 /// space, and control bytes become visible escapes.
 pub fn terminalSafeSingleLineWidth(text: []const u8) usize {
+    if (text.len == 0) return 0;
+    if (text.len <= max_measured_bytes) {
+        var plain = true;
+        var prev_space = true;
+        for (text) |byte| {
+            if (byte >= 0x21 and byte <= 0x7e) {
+                prev_space = false;
+            } else if (byte == ' ' and !prev_space) {
+                prev_space = true;
+            } else {
+                plain = false;
+                break;
+            }
+        }
+        if (plain and !prev_space) return text.len;
+    }
     var buffer: [measure_buffer_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
     const measured = measuredPrefix(text);
@@ -245,7 +261,22 @@ test "a single line's measured width matches the drawn text" {
     const long = try alloc.alloc(u8, 2 * max_measured_bytes);
     defer alloc.free(long);
     @memset(long, 'w');
-    for ([_][]const u8{ "", "plain", "line one\nline two", "  a\t\tb  ", "red \x1b[31mtext", "caf\xc3\xa9 \xff", "日本語", long }) |text| {
+    for ([_][]const u8{
+        "",
+        "plain",
+        "provider07/model-0047-echo",
+        "Claude Sonnet 4.5",
+        " leading",
+        "trailing ",
+        "double  space",
+        "line one\nline two",
+        "  a\t\tb  ",
+        "red \x1b[31mtext",
+        "del\x7fchar",
+        "caf\xc3\xa9 \xff",
+        "日本語",
+        long,
+    }) |text| {
         var row: std.ArrayList(u8) = .empty;
         defer row.deinit(alloc);
         try appendTerminalSafeSingleLine(alloc, &row, text, std.math.maxInt(usize));
