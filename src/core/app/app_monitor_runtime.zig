@@ -1340,7 +1340,7 @@ pub fn Runtime(comptime App: type) type {
             const fp = managed_execution.admittedFingerprint(run_cfg.authority);
             if (comptime @hasField(App, "permission_engine")) {
                 if (app_permission_runtime.Runtime(App).modeOf(app, agent) != .yolo) {
-                    const target = fmt_rt.allocPrint(app.alloc, "{s}::{s}", .{ fp.resolved_cwd, command }) catch null;
+                    const target = permissions.commandTarget(app.alloc, fp.resolved_cwd, command) catch null;
                     defer if (target) |text| mem_utils.free(app.alloc, text);
                     if (target) |text| {
                         const decision = permissions.ruleDecisionFor(
