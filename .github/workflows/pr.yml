@@ -27,7 +27,10 @@ name: PR
 on:
   push:
     branches: [main]
+  # labeled/unlabeled rerun the plan for label-chosen groups (such as macos or
+  # ci:tla-mods); edited reruns arch-v2's PR text check.
   pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 concurrency:
   group: pr-${{ github.ref }}
@@ -45,6 +48,7 @@ env:
 jobs:
   plan:
     name: Plan
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -63,18 +67,36 @@ jobs:
           version: "0.17.1"
           cache-key: pr-checks
 
-      # The newest coverage map from a green nightly run on main. Without one,
-      # the plan runs every end-to-end file for a change to src/.
+      # The newest coverage map from a completed nightly run on main, whatever
+      # its conclusion (a failed fuzz job must not leave the map stale).
+      # Without one, the plan runs every end-to-end file for a change to src/.
       - name: Download the coverage map
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p "$RUNNER_TEMP/map"
-          run_id="$(gh run list -R "$GITHUB_REPOSITORY" -w nightly.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId' 2>/dev/null || true)"
-          if [ -n "$run_id" ] && gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n coverage-map -D "$RUNNER_TEMP/map"; then
-            printf 'Coverage map from nightly run %s\n' "$run_id"
-          else
+          found=""
+          mapfile -t run_ids < <(
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=coverage-map&per_page=30" \
+              --jq '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main") | .workflow_run.id' \
+              2>/dev/null || true
+          )
+          for run_id in "${run_ids[@]}"; do
+            [ -n "$run_id" ] || continue
+            ready="$(
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" \
+                --jq 'select(.path == ".github/workflows/nightly.yml" and .status == "completed") | .id' \
+                2>/dev/null || true
+            )"
+            [ -n "$ready" ] || continue
+            if gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n coverage-map -D "$RUNNER_TEMP/map"; then
+              printf 'Coverage map from nightly run %s\n' "$run_id"
+              found="$run_id"
+              break
+            fi
+          done
+          if [ -z "$found" ]; then
             printf 'No coverage map yet; a change to src/ runs every end-to-end file\n'
           fi
 
@@ -115,6 +137,7 @@ jobs:
 
   shellcheck:
     name: Shellcheck
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -215,6 +238,7 @@ jobs:
 
   static:
     name: Static checks
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -387,6 +411,7 @@ jobs:
   # (line number % 4).
   script-tests:
     name: Script tests (part ${{ matrix.part }}/4)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -413,6 +438,7 @@ jobs:
 
   more-script-tests:
     name: PGSO, benchmark, and zig skill script tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -444,6 +470,7 @@ jobs:
 
   deprecated:
     name: Deprecated Zig declarations
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -461,6 +488,7 @@ jobs:
 
   build:
     name: Build fx (ReleaseSafe)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -504,6 +532,7 @@ jobs:
 
   stable:
     name: Stable feature set
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -523,6 +552,7 @@ jobs:
 
   unit:
     name: Unit tests (${{ matrix.label }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -569,7 +599,10 @@ jobs:
           FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
         run: |
           started_at=$SECONDS
-          trap 'printf "Unit tests elapsed: %ss\n" "$((SECONDS - started_at))"' EXIT
+          report_elapsed() {
+            printf 'Unit tests elapsed: %ss\n' "$((SECONDS - started_at))"
+          }
+          trap report_elapsed EXIT
           # The builds of `zig build test` besides fx's own unit tests, which
           # the shards run (build.zig `addTestOtherStep`).
           if [ "$UNIT_SHARD" = other ]; then
@@ -2301,6 +2334,7 @@ jobs:
   # ---- area: sdk ---- start
   sdk-wasm:
     name: SDK build (WASM)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -2360,6 +2394,7 @@ jobs:
 
   sdk-napi:
     name: SDK build (N-API, ${{ matrix.platform }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -3167,6 +3202,7 @@ jobs:
 
   bench-ui-activity:
     name: UI activity progress benchmark
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -3246,6 +3282,7 @@ jobs:
 
   binary-size:
     name: ReleaseSafe delta (linux-${{ matrix.arch }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     # Long enough for the head and base builds and the size attribution's two
     # unstripped builds; one aarch64 ReleaseSafe build takes about 11 minutes.
@@ -3672,6 +3709,7 @@ jobs:
 
   arch-v2:
     name: arch-v2
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-24.04
     # An architecture pull request waits for the Binary Size run, which takes
     # up to 45 minutes; the runner stops waiting after 60.
@@ -3737,6 +3775,7 @@ jobs:
   # this does not replace the macOS arm64 build or the macOS x86_64 build.
   macos-compile:
     name: macOS compile (${{ matrix.target }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -3772,6 +3811,7 @@ jobs:
   # x86_64 Mach-O binary builds and links cleanly here.
   macos-x86_64-build:
     name: Build fx (macOS x86_64)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -3800,6 +3840,7 @@ jobs:
 
   linux-arm64-build:
     name: Build fx (Linux arm64, ReleaseSafe)
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     env:
@@ -3832,6 +3873,7 @@ jobs:
 
   linux-arm64-unit:
     name: Unit tests (Linux arm64, ${{ matrix.label }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     strategy:
@@ -4442,7 +4484,7 @@ jobs:
   # only when the plan did not choose its group.
   ci:
     name: CI
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.state == 'open')
     needs:
       - plan
       - shellcheck
