@@ -4009,6 +4009,12 @@ pub fn Runtime(comptime App: type) type {
         /// login it saved is all they wait for: a switch that fails, such as
         /// on a model list that does not answer, holds back none of them.
         fn continueSignInWaiters(app: *App, agent: *AppAgent, provider: ?model_provider.ProviderId) void {
+            // The sign-in and its team choice are done: a request that enters
+            // sign-in wait after this point may take the stored login instead
+            // of skipping it forever as `saved_by_this_session`.
+            if (comptime @hasDecl(@TypeOf(app.auth), "clearSavedSignInToken")) {
+                app.auth.clearSavedSignInToken();
+            }
             if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) return;
             var waiters = signInWaiters(app, agent, provider);
             while (waiters.next()) |waiter| {
@@ -4955,6 +4961,26 @@ test "a completed sign-in continues the request of every agent that waits for it
     try std.testing.expect(!SignInWaitersApp.continued(&other.agent));
 }
 
+test "a completed sign-in clears the saved sign-in token so late waiters can read the stored login" {
+    const alloc = std.testing.allocator;
+    var app = try SignInWaitersApp.init(alloc);
+    defer app.deinit();
+    var second_id = "second".*;
+    var second: SignInWaitersApp.ChildAgent = .{ .id = &second_id, .agent = .{ .role = .instance } };
+    try app.host(&second, .gateway);
+    app.screen_owner = &second.agent;
+    // The hidden first instance has not reached its wait state yet when the
+    // second instance completes sign-in; clearing the saved token lets its
+    // stored-login poll take the completed login once it enters wait.
+    try app.waiting.append(alloc, &second.agent);
+
+    try Runtime(SignInWaitersApp).resumePromptAfterAuth(&app, &second.agent);
+
+    try std.testing.expect(SignInWaitersApp.continued(&second.agent));
+    try std.testing.expect(!SignInWaitersApp.continued(&app.main_agent));
+    try std.testing.expectEqual(@as(usize, 1), app.auth.saved_sign_in_token_cleared_count);
+}
+
 test "a sign-in for the provider a subagent's refused request runs on renews its login, and main's own refusal still switches" {
     const alloc = std.testing.allocator;
     var app = try SignInWaitersApp.init(alloc);
@@ -5890,6 +5916,7 @@ const TestAuth = struct {
     reselect_count: usize = 0,
     sign_in_entry_active: bool = false,
     sign_in_start_count: usize = 0,
+    saved_sign_in_token_cleared_count: usize = 0,
     sign_in_code_entry_active: bool = false,
     sign_in_code_toggle_count: usize = 0,
     sign_in_code_toggle_succeeds: bool = true,
@@ -6061,6 +6088,10 @@ const TestAuth = struct {
 
     fn teamPickerActive(_: *const TestAuth) bool {
         return false;
+    }
+
+    pub fn clearSavedSignInToken(self: *TestAuth) void {
+        self.saved_sign_in_token_cleared_count += 1;
     }
 
     fn deleteTeamQueryByte(_: *TestAuth) bool {
