@@ -419,7 +419,11 @@
         "ci:tla-mcp-call"
       ],
       "jobs": [
-        "tla-mcp-call"
+        "tla-mcp-call-models",
+        "tla-mcp-call-core",
+        "tla-mcp-call-spec-mutations",
+        "tla-mcp-call-spec-to-code",
+        "tla-mcp-call-code-mutations"
       ],
       "why": "fx mcp call bridge model, bidirectional core driver, and planted mutations (also runnable via ci:tla-mcp-call)."
     },

@@ -2085,12 +2085,70 @@ jobs:
           done
           exit "$status"
 
-  tla-mcp-call:
-    name: TLA+ fx mcp call model
+  # The `fx mcp call` bridge verification runs across five parallel jobs: Wave 1
+  # checks the five TLC configs (exporting compact deduplicated graph plans as
+  # artifacts), core tests + code-to-spec + traceability, and three shards of
+  # spec mutations; Wave 2 downloads the graph plans for spec-to-code and four
+  # shards of code mutations.
+  tla-mcp-call-models:
+    name: TLA+ fx mcp call models (${{ matrix.part }})
     needs: [plan]
     if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: main
+            configs: MCMcpCall.cfg
+            artifact: mcp-call-graph-main
+          - part: drained
+            configs: MCDrained.cfg
+            artifact: ""
+          - part: small
+            configs: MCQueue.cfg,MCSessions.cfg,MCContext.cfg
+            artifact: mcp-call-graph-small
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check McpCall.tla
+        env:
+          CONFIGS: ${{ matrix.configs }}
+          ARTIFACT: ${{ matrix.artifact }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          args=(--step model --config "$CONFIGS")
+          if [ -n "$ARTIFACT" ]; then
+            args+=(--graphs-dir "$RUNNER_TEMP/graphs")
+          fi
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh "${args[@]}"
+
+      - name: Share deduplicated state graphs
+        if: matrix.artifact != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/graphs
+          if-no-files-found: error
+          retention-days: 1
+
+  tla-mcp-call-core:
+    name: TLA+ fx mcp call core, code-to-spec, and traceability
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
@@ -2108,12 +2166,136 @@ jobs:
         with:
           bun-version: "1.3.14"
 
-      - name: Model-check fx mcp call and drive the real core along the model
+      - name: Run core tests, code-to-spec traces, and traceability
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
           scripts/download-tla2tools.sh "$jar"
-          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh --step core-tests,code-to-spec,traceability
+
+  tla-mcp-call-spec-mutations:
+    name: TLA+ fx mcp call spec mutations (${{ matrix.shard }})
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Check planted spec bugs
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh --step spec-mutations --shard "$SHARD"
+
+  tla-mcp-call-spec-to-code:
+    name: TLA+ fx mcp call spec-to-code (${{ matrix.part }})
+    needs: [plan, tla-mcp-call-models]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: main
+            configs: MCMcpCall.cfg
+            artifact: mcp-call-graph-main
+          - part: other
+            configs: MCQueue.cfg,MCSessions.cfg,MCContext.cfg
+            artifact: mcp-call-graph-small
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download state graphs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ runner.temp }}/graphs
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Replay state graphs against core.zig
+        env:
+          CONFIGS: ${{ matrix.configs }}
+        run: |
+          set -euo pipefail
+          tests/tla/mcp_call/check.sh --step spec-to-code --config "$CONFIGS" --graphs-dir "$RUNNER_TEMP/graphs"
+
+  tla-mcp-call-code-mutations:
+    name: TLA+ fx mcp call code mutations (${{ matrix.shard }})
+    needs: [plan, tla-mcp-call-models]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mcp-call')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download main state graph
+        uses: actions/download-artifact@v4
+        with:
+          name: mcp-call-graph-main
+          path: ${{ runner.temp }}/graphs
+
+      - name: Download small state graphs
+        uses: actions/download-artifact@v4
+        with:
+          name: mcp-call-graph-small
+          path: ${{ runner.temp }}/graphs
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Check planted code bugs
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh --step code-mutations --shard "$SHARD" --graphs-dir "$RUNNER_TEMP/graphs"
 
   # Custom model connection models split across three parallel runners in Wave 1
   # (auth-deep alone is about 13 min; auth-other and other are under 5 min).
@@ -4532,7 +4714,11 @@ jobs:
       - tla-managed-execution
       - tla-acp-models
       - tla-acp-drivers
-      - tla-mcp-call
+      - tla-mcp-call-models
+      - tla-mcp-call-core
+      - tla-mcp-call-spec-mutations
+      - tla-mcp-call-spec-to-code
+      - tla-mcp-call-code-mutations
       - tla-configured-provider-models
       - tla-configured-provider-labs
       - tla-configured-provider-driver
