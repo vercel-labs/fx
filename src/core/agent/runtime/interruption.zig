@@ -230,7 +230,7 @@ fn persistInterruptedTurnWithPresentation(
 
         persisted.* = true;
         var propagation_error: ?anyerror = null;
-        hooks.propagate_history_turn(hooks.ctx, turn) catch |err| {
+        finalization.propagateHistoryTurn(turn) catch |err| {
             propagation_error = err;
         };
         try traceInterruptedPersistence(
@@ -269,7 +269,7 @@ fn persistInterruptedTurnWithPresentation(
     } };
 
     var propagation_error: ?anyerror = null;
-    hooks.propagate_history_turn(hooks.ctx, turn) catch |err| {
+    finalization.propagateHistoryTurn(turn) catch |err| {
         propagation_error = err;
     };
     try traceInterruptedPersistence(
@@ -368,8 +368,10 @@ fn persistFailedTurn(
     );
 
     persisted.* = true;
+    // The guard propagates through the turn's own callbacks, the ones it was made with.
+    std.debug.assert(finalization.deps == hooks);
     var propagation_error: ?anyerror = null;
-    hooks.propagate_history_turn(hooks.ctx, turn) catch |err| {
+    finalization.propagateHistoryTurn(turn) catch |err| {
         propagation_error = err;
     };
     debug_trace.eventf(

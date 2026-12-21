@@ -1494,6 +1494,74 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
         }
 
+        /// `/btw <question>`: asks the model a side question over the
+        /// conversation as it stands. The turn runs as a prompt's does, so it
+        /// streams, cancels, and signs in the same way, but it has no tools and
+        /// leaves nothing behind (`QueuedPrompt.aside`). It runs only while
+        /// the agent is idle: a question that joined a running turn as
+        /// steering would be answered inside that turn, and kept with it.
+        pub fn submitAsideQuestion(app: *App, question: []const u8) !void {
+            const trimmed = std.mem.trim(u8, question, " \t\r\n");
+            if (trimmed.len == 0) {
+                try app.writeDomainNotice(.{
+                    .topic = "btw",
+                    .tone = .neutral,
+                    .body = "Usage: /btw <question>. The answer leaves the conversation as it is.",
+                }, true);
+                return;
+            }
+            if (app.subagentOnScreen()) {
+                try status_note.showOn(app, .{
+                    .topic = "subagent",
+                    .tone = .neutral,
+                    .body = "This command works on main's screen. Go back to main to run it.",
+                });
+                return;
+            }
+            const agent = agents.screenAgentOf(app);
+            if (asideMustWait(app, agent)) {
+                try app.writeDomainNotice(.{
+                    .topic = "btw",
+                    .tone = .neutral,
+                    .body = "/btw waits for the current turn to finish. Ask again once it has.",
+                }, true);
+                return;
+            }
+            switch (try installPendingSubmissionAs(app, agent, trimmed, &.{}, true)) {
+                .installed => {},
+                // The agent was idle a moment ago, so a hold or a refusal is
+                // the host's: it has no submit gate, or its queue closed.
+                .held, .held_list_full, .unavailable => try app.writeDomainNotice(.{
+                    .topic = "btw",
+                    .tone = .@"error",
+                    .body = "Your question wasn't sent. Run /btw again to retry.",
+                }, true),
+            }
+        }
+
+        /// Whether a `/btw` question would join or queue behind other work
+        /// instead of running on its own: a turn runs, streams, or waits to
+        /// start, a prompt is queued, or a compaction is under way.
+        fn asideMustWait(app: *App, agent: *AppAgent) bool {
+            if (comptime agents.hasAgentField(App, "submission")) {
+                if (agent.submission.pending != null or agent.submission.held.items.len > 0) return true;
+                if (agent.submission.compaction_pending) return true;
+            }
+            if (comptime agents.hasAgentField(App, "stream")) {
+                if (agent.stream.active) return true;
+            }
+            if (comptime @hasField(App, "pacer") and @hasDecl(@TypeOf(app.pacer), "hasPending")) {
+                if (app.pacer.hasPending()) return true;
+            }
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (agent.worker.isProcessing() or agent.worker.queuedPromptCount() > 0) return true;
+                if (comptime @hasDecl(@TypeOf(agent.worker), "contextCompactionStatus")) {
+                    if (agent.worker.contextCompactionStatus() != .idle) return true;
+                }
+            }
+            return false;
+        }
+
         /// Whether the composer holds exactly `/quit` (or an alias of it),
         /// which still runs while fx waits to restart for an upgrade.
         fn submitsQuit(app: *App) bool {
@@ -1738,6 +1806,20 @@ pub fn SubmitRuntime(comptime App: type) type {
             prompt: []const u8,
             skill_tokens: []const registered_entities.SkillTokenSpan,
         ) !PendingInstall {
+            return installPendingSubmissionAs(app, agent, prompt, skill_tokens, false);
+        }
+
+        /// As `installPendingSubmission`; with `aside`, the prompt is a
+        /// `/btw` side question (`PendingPromptDraft.aside`), which the
+        /// submit gate records in no session log: no resume gives back a
+        /// question whose turn was never the conversation's.
+        fn installPendingSubmissionAs(
+            app: *App,
+            agent: *AppAgent,
+            prompt: []const u8,
+            skill_tokens: []const registered_entities.SkillTokenSpan,
+            aside: bool,
+        ) !PendingInstall {
             if (comptime !agents.hasAgentField(App, "submission") or
                 !agents.hasAgentField(App, "worker") or
                 !@hasDecl(@TypeOf(agent.worker), "tryHoldTurnStart") or
@@ -1774,7 +1856,8 @@ pub fn SubmitRuntime(comptime App: type) type {
                 agent.pending_images.items,
                 skill_tokens,
             );
-            recordDraftAccepted(agent, &draft);
+            draft.aside = aside;
+            if (!aside) recordDraftAccepted(agent, &draft);
             agent.submission.pending = PendingSubmission.init(draft);
             // The activity row counts from this Enter.
             agent.submission.pending.?.startClock(wallNowMs(app));

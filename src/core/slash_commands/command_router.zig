@@ -16,6 +16,7 @@ pub const ParsedCommand = union(enum) {
     resume_session,
     rename_session: []const u8,
     fork_session,
+    btw: []const u8,
     help,
     login,
     logout: []const u8,
@@ -128,6 +129,7 @@ pub const CommandHandlers = struct {
     reset_session: *const fn (ctx: *anyopaque) anyerror!void,
     resume_session: *const fn (ctx: *anyopaque) anyerror!void,
     fork_session: *const fn (ctx: *anyopaque) anyerror!void,
+    ask_aside: *const fn (ctx: *anyopaque, question: []const u8) anyerror!void,
     show_help: *const fn (ctx: *anyopaque) anyerror!void,
     login: *const fn (ctx: *anyopaque) anyerror!void,
     logout: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -192,6 +194,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .resume_session => .resume_session,
         .rename_session => .{ .rename_session = payload },
         .fork_session => .fork_session,
+        .btw => .{ .btw = payload },
         .help => .help,
         .login => .login,
         .logout => .{ .logout = payload },
@@ -264,6 +267,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .resume_session => try handlers.resume_session(handlers.ctx),
         .rename_session => |rest| try handlers.rename_session(handlers.ctx, rest),
         .fork_session => try handlers.fork_session(handlers.ctx),
+        .btw => |question| try handlers.ask_aside(handlers.ctx, question),
         .help => try handlers.show_help(handlers.ctx),
         .login => try handlers.login(handlers.ctx),
         .logout => |rest| try handlers.logout(handlers.ctx, rest),
@@ -357,6 +361,21 @@ test "parse distinguishes new and reset lifecycle commands" {
 
 test "parse recognizes interactive resume" {
     try std.testing.expectEqual(ParsedCommand.resume_session, parse(testSlashRegistry(), "/resume"));
+}
+
+test "parse extracts the /btw question" {
+    switch (parse(testSlashRegistry(), "/btw   what does this function return? ")) {
+        .btw => |question| try std.testing.expectEqualStrings("what does this function return?", question),
+        else => return error.TestExpectedBtwCommand,
+    }
+    switch (parse(testSlashRegistry(), "/btw")) {
+        .btw => |question| try std.testing.expectEqualStrings("", question),
+        else => return error.TestExpectedBtwCommand,
+    }
+}
+
+test "a /btw question never runs from a shortcut" {
+    try std.testing.expectEqual(ChordCommandRoute.refuse, chordCommandRoute(.{ .btw = "what is this?" }));
 }
 
 test "parse recognizes fork without a payload" {
@@ -605,6 +624,11 @@ fn recordForkSession(ctx: *anyopaque) anyerror!void {
     testContext(ctx).called = "fork";
 }
 
+fn recordAskAside(ctx: *anyopaque, value: []const u8) anyerror!void {
+    testContext(ctx).called = "btw";
+    testContext(ctx).payload = value;
+}
+
 fn recordModel(ctx: *anyopaque, value: []const u8) anyerror!void {
     const test_context = testContext(ctx);
     test_context.called = "model";
@@ -658,6 +682,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .reset_session = unexpectedNoPayload,
         .resume_session = unexpectedNoPayload,
         .fork_session = unexpectedNoPayload,
+        .ask_aside = unexpectedPayload,
         .show_help = unexpectedNoPayload,
         .login = unexpectedNoPayload,
         .logout = unexpectedPayload,
@@ -795,6 +820,17 @@ test "route calls fork handler" {
     try route(testSlashRegistry(), &handlers, "/fork");
 
     try std.testing.expectEqualStrings("fork", ctx.called);
+}
+
+test "route calls the /btw handler with the question" {
+    var ctx: TestContext = .{};
+    var handlers = testHandlers(&ctx);
+    handlers.ask_aside = recordAskAside;
+
+    try route(testSlashRegistry(), &handlers, "/btw is this cached?");
+
+    try std.testing.expectEqualStrings("btw", ctx.called);
+    try std.testing.expectEqualStrings("is this cached?", ctx.payload);
 }
 
 test "route forwards borrowed payload slice" {

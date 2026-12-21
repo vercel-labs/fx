@@ -712,6 +712,15 @@ fn append_steering_guidance(
 /// the last step ended with, such as a continuation prompt or the nudge, not
 /// after it (`boundaryNotesStart`). The turn's messages a compaction already
 /// took out of the request stay where they are.
+/// The note a `/btw` side question's turn carries after the question
+/// (`QueuedPrompt.aside`). The model has no tools in that turn and the turn is
+/// not saved, so the note says to answer in text from what the conversation
+/// holds and not to act.
+pub const aside_note =
+    "[fx] This is a side question, asked with /btw. Answer it briefly from the conversation so far and what you know. " ++
+    "You have no tools in this reply, so do not try to call any or to change files. " ++
+    "This question and your answer are not kept: the next message continues the conversation as it was before it.";
+
 fn insertBoundaryNotes(
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
@@ -10215,14 +10224,38 @@ fn observedTurnOutcome(observed_error: ?anyerror, finalized: ?types.TurnPresenta
     };
 }
 
+/// The host's callbacks for a `/btw` side question's turn
+/// (`QueuedPrompt.aside`): the same, less every one that saves the turn or
+/// resumes it from a save. The turn is never in the session log, so nothing
+/// is written for it, no resume finds it, and no restart holds it.
+fn asideDeps(host: AgentRuntimeDeps) AgentRuntimeDeps {
+    var deps = host;
+    deps.append_turn_piece = null;
+    deps.save_prompt_images = null;
+    deps.save_recovery_record = null;
+    deps.start_workspace_capture = null;
+    deps.reach_workspace = null;
+    deps.mark_turn_yielded = null;
+    deps.hold_for_restart = null;
+    deps.session_log_turns = false;
+    return deps;
+}
+
 pub fn processAgentPrompt(
     agent: *runtime_agent.Agent,
-    deps: *const AgentRuntimeDeps,
+    host_deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     lifecycle: LifecycleContext,
     config: Config,
     job: QueuedPrompt,
 ) !void {
+    // A side question's turn writes nothing to the session, so it runs on a
+    // copy of the host's callbacks without the ones that save a turn.
+    var aside_deps: AgentRuntimeDeps = undefined;
+    const deps: *const AgentRuntimeDeps = if (job.aside) blk: {
+        aside_deps = asideDeps(host_deps.*);
+        break :blk &aside_deps;
+    } else host_deps;
     if (deps.compaction_failure) |out| out.* = null;
     var effective_job = job;
     if (effective_job.turn_id == 0) {
@@ -10232,6 +10265,9 @@ pub fn processAgentPrompt(
     if (effective_config.origin == .subagent and effective_config.subagent_id == 0) {
         effective_config.subagent_id = debug_trace.nextSubagentId();
     }
+    // A side question's turn offers no tools, the vision fallback included,
+    // so no image decision reaches for a tool the request leaves out.
+    if (job.aside) effective_config.provider_capabilities.vision_fallback = false;
     var effective_lifecycle = lifecycle;
     if (effective_config.origin == .subagent and
         effective_lifecycle.scope.kind == .subagent and
@@ -10249,6 +10285,7 @@ pub fn processAgentPrompt(
         effective_lifecycle,
     );
     defer finalization.deinit();
+    finalization.aside = effective_job.aside;
     finalization.noteOpeningPrompt(effective_job);
 
     var observed_error: ?anyerror = null;
@@ -13369,6 +13406,9 @@ fn processQueuedPromptLoop(
             &instruction_read_check,
         );
     };
+    // A side question tells the model what it is, so the answer stays an
+    // answer: nothing it says here is acted on or kept.
+    if (job.aside) try pending_context_notes.append(arena, .{ .role = .user, .content = aside_note });
     const root_user_intent_context = try turnRootUserContext(arena, config, job);
     var active_api_key: []const u8 = job.api_key;
     var owned_refreshed_api_key: ?[]u8 = null;
@@ -14281,10 +14321,14 @@ fn processQueuedPromptLoop(
             // refuses any request that offers tools, so it gets none and
             // replies in text. The host shows the notice once in a chat for
             // each model.
-            const takes_tools = !request_capabilities.refuses_tools;
-            if (!takes_tools) {
+            // A side question is answered from the conversation, so it gets
+            // no tools either (`QueuedPrompt.aside`); that needs no notice.
+            const takes_tools = !request_capabilities.refuses_tools and !job.aside;
+            if (request_capabilities.refuses_tools) {
                 debug_trace.eventf("agent", "tools_withheld", step_ctx, "model={s} reason=catalog_refuses_tools", .{gateway_model});
                 if (deps.push_session_notice) |push| try push(deps.ctx, "model", try overlay_arena.print(toolless_notice_format, .{gateway_model}));
+            } else if (job.aside) {
+                debug_trace.eventf("agent", "tools_withheld", step_ctx, "model={s} reason=aside", .{gateway_model});
             }
             const tool_choice: types.ToolChoice = if (!takes_tools or recovery_strategy == .reconcile_tool)
                 .none
@@ -14374,7 +14418,9 @@ fn processQueuedPromptLoop(
                 else
                     measured_request_cost;
                 request_cost_for_attempt = request_cost;
-                const has_new_compactable_context = !just_rebuilt_request;
+                // A side question's turn compacts nothing: a compaction it
+                // committed would be the conversation's, which it leaves as it is.
+                const has_new_compactable_context = !just_rebuilt_request and !job.aside;
                 const overflow_pending = context_overflow_recovery == .pending;
                 // The same request without the conversation, measured the same
                 // way: the part compaction cannot shrink.
@@ -16915,7 +16961,7 @@ fn processQueuedPromptLoop(
                 .saved_execution = finalization.savedExecution(finish_execution),
             } };
             types.setHistoryTurnSummary(&turn, completed_summary);
-            try deps.propagate_history_turn(deps.ctx, turn);
+            try finalization.propagateHistoryTurn(turn);
             try finalization.finish(.failed, .length_limited, .{
                 .turn = try types.dupeHistoryTurn(std.heap.c_allocator, turn),
                 .summary = completed_summary,
@@ -20366,7 +20412,7 @@ fn finishFailedTurnWithNotice(
         .saved_execution = finalization.savedExecution(execution_memory),
     } };
     types.setHistoryTurnSummary(&turn, completed_summary);
-    try deps.propagate_history_turn(deps.ctx, turn);
+    try finalization.propagateHistoryTurn(turn);
     try finalization.finish(.failed, disposition, .{
         .turn = try types.dupeHistoryTurn(std.heap.c_allocator, turn),
         .summary = completed_summary,

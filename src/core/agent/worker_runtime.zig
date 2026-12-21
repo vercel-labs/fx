@@ -505,6 +505,11 @@ pub const QueuedPrompt = struct {
     /// The first turn after a resume whose history names shell handles this
     /// process does not own. The turn starts with a note saying so (D93).
     stale_shell_handles: bool = false,
+    /// A `/btw` side question. The turn answers it over the conversation as
+    /// it stands, without tools, and leaves nothing behind: no history turn,
+    /// no session log entry, and no steering joins it. A prompt typed while
+    /// it runs waits and starts its own turn after it.
+    aside: bool = false,
 };
 
 pub const ContextCompactionTask = struct {
@@ -1292,6 +1297,10 @@ pub const WorkerRuntime = struct {
     /// under `worker_mutex`; tools read it without the lock.
     tool_yield_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     direct_steering_closed: bool = false,
+    /// The running turn is a `/btw` side question (`QueuedPrompt.aside`), so
+    /// no typed prompt joins it as steering: each waits for its own turn.
+    /// Guarded by `worker_mutex`.
+    active_turn_aside: bool = false,
     /// Set by `nudgeWaiter` and cleared by `waitForPostOrNudge`, so a nudge
     /// sent before the wait starts still ends it. Guarded by `worker_mutex`.
     mail_nudged: bool = false,
@@ -1929,10 +1938,12 @@ pub const WorkerRuntime = struct {
         return self.worker_processing and self.active_turn_id == turn_id;
     }
 
-    /// Turn `turn_id` begins now. Caller holds `worker_mutex`.
-    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64) void {
+    /// Turn `turn_id` begins now; `aside` says whether it is a `/btw` side
+    /// question, which takes no steering. Caller holds `worker_mutex`.
+    fn beginActiveTurnLocked(self: *WorkerRuntime, turn_id: u64, aside: bool) void {
         self.active_turn_id = turn_id;
         self.last_begun_turn_id = turn_id;
+        self.active_turn_aside = aside;
     }
 
     pub fn isCancelRequested(self: *const WorkerRuntime) bool {
@@ -2234,7 +2245,7 @@ pub const WorkerRuntime = struct {
     pub fn admitActiveSteering(self: *WorkerRuntime, alloc: std.mem.Allocator, prompt: QueuedPrompt) !bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (!self.worker_processing or self.active_turn_id == 0 or
+        if (!self.worker_processing or self.active_turn_id == 0 or self.active_turn_aside or
             self.direct_steering_closed or self.worker_stop_requested or
             self.worker_cancel_requested.load(.seq_cst) or self.olderMailWaitsLocked()) return false;
         var queued = prompt;
@@ -2458,7 +2469,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id);
+        self.beginActiveTurnLocked(turn_id, prompt.aside);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
@@ -2801,6 +2812,7 @@ pub const WorkerRuntime = struct {
         var recorded_here: ?u64 = null;
         if (queued.input_id == null and
             queued.author == .user and
+            !queued.aside and
             queued.work_id == null and
             queued.resumed.checkpoint == null and
             queued.resumed.request == null)
@@ -2841,14 +2853,17 @@ pub const WorkerRuntime = struct {
         const explicitly_cancelled = self.worker_cancel_requested.load(.seq_cst) and
             self.steering_cancel_turn_id != self.active_turn_id;
         const older_waits = self.olderMailWaitsLocked();
-        if (steer_if_active and self.worker_processing and self.active_turn_id != 0 and
+        // A side question's turn is not the conversation's, so nothing joins
+        // it: a prompt typed while it runs waits and starts its own turn.
+        const steers = steer_if_active and !self.active_turn_aside;
+        if (steers and self.worker_processing and self.active_turn_id != 0 and
             !explicitly_cancelled and !older_waits)
         {
             queued.delivery = .{ .active_turn = self.active_turn_id };
             interrupt_after_admission = !self.hasSteeringWaitBoundaryLocked();
             yields_running_tool = !interrupt_after_admission;
             queued.waits_for_tools = self.hasActiveToolBoundaryLocked();
-        } else if (steer_if_active and older_waits and sameTurnSteeringEligible(queued)) {
+        } else if (steers and older_waits and sameTurnSteeringEligible(queued)) {
             queued.delivery = .continuation;
             debug_trace.eventf("worker", "steering_behind_waiting", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} queue_depth={d}", .{ queued.turn_id, self.queuedWorkCountLocked() });
         }
@@ -2862,7 +2877,7 @@ pub const WorkerRuntime = struct {
         // refused one, such as a message the restart turns away, leaves the
         // tool as it was.
         if (yields_running_tool) self.requestToolYieldForLocked(queued);
-        if (steer_if_active and self.worker_processing) {
+        if (steers and self.worker_processing) {
             debug_trace.eventf("worker", "steering_admission", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} targeted={} plain={} tool_boundary={} compaction_active={} interrupt_model={}", .{ queued.turn_id, queued.delivery.activeTurnId() == self.active_turn_id, sameTurnSteeringEligible(queued), self.hasActiveToolBoundaryLocked(), self.compactionInFlightLocked(), interrupt_after_admission });
         }
         if (interrupt_after_admission) self.interruptForSteeringLocked(if (sameTurnSteeringEligible(queued)) null else queued.turn_id);
@@ -3971,6 +3986,7 @@ pub const WorkerRuntime = struct {
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
+            self.active_turn_aside = false;
             self.tool_phase_step_id = null;
             if (gate_ms) |ms| {
                 if (!self.waitCommitGateLocked(ms)) break;
@@ -3995,6 +4011,7 @@ pub const WorkerRuntime = struct {
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
             self.active_turn_id = 0;
+            self.active_turn_aside = false;
             self.tool_phase_step_id = null;
             if (gate_ms) |ms| {
                 if (!self.waitCommitGateLocked(ms)) break;
@@ -4079,7 +4096,7 @@ pub const WorkerRuntime = struct {
             self.worker_processing = true;
             self.began_work = true;
             self.noteTurnBegins();
-            self.beginActiveTurnLocked(task.turn_id);
+            self.beginActiveTurnLocked(task.turn_id, false);
             self.tool_phase_step_id = null;
             self.clearToolYieldLocked();
             self.active_context_compaction = true;
@@ -4159,7 +4176,7 @@ pub const WorkerRuntime = struct {
         self.noteTurnBegins();
         // Before the main loop can take the begin event, under the lock it takes it with.
         self.turn_wait.begin(io_mod.milliTimestamp());
-        self.beginActiveTurnLocked(job.turn_id);
+        self.beginActiveTurnLocked(job.turn_id, job.aside);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         if (typedByUser(job)) self.noteTypedLocked(alloc, job.turn_id, job.prompt);
@@ -4170,7 +4187,7 @@ pub const WorkerRuntime = struct {
         // to the first prompt that needs a turn of its own, so none passes it.
         var absorbed: usize = 0;
         for (self.queued_prompts.items) |*prompt| {
-            if (!prompt.delivery.isContinuation() or !sameTurnSteeringEligible(prompt.*)) break;
+            if (job.aside or !prompt.delivery.isContinuation() or !sameTurnSteeringEligible(prompt.*)) break;
             prompt.delivery = .{ .active_turn = job.turn_id };
             absorbed += 1;
         }
@@ -4210,6 +4227,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = false;
         self.turn_wait.end();
         self.active_turn_id = 0;
+        self.active_turn_aside = false;
         self.steering_cancel_turn_id = null;
         self.clearActiveToolCallsLocked();
         self.tool_phase_step_id = null;
@@ -4231,7 +4249,7 @@ pub const WorkerRuntime = struct {
         self.worker_processing = true;
         self.began_work = true;
         self.noteTurnBegins();
-        self.beginActiveTurnLocked(turn_id);
+        self.beginActiveTurnLocked(turn_id, false);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
         debug_trace.eventf("worker", "processing_begun", .{ .turn_id = turn_id }, "worker={x} queued={d}", .{ @intFromPtr(self), self.queued_prompts.items.len });
@@ -9159,6 +9177,42 @@ test "direct steering applies at the boundary without cancellation and seals bef
     defer freeQueuedPrompt(alloc, late);
     try std.testing.expect(!try runtime.admitActiveSteering(alloc, late));
     try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+}
+
+test "a prompt typed during a /btw side question waits for its own turn instead of joining it" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    var aside = try makePrompt(alloc, "is this cached?", "model");
+    aside.aside = true;
+    try runtime.enqueuePrompt(alloc, aside);
+    const job = (try runtime.tryTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, job);
+    try std.testing.expect(job.aside);
+    try std.testing.expect(runtime.active_turn_aside);
+
+    // A typed prompt queues as ordinary work, so the side question's turn
+    // keeps nothing of it and it runs next, on the conversation as it was.
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "now add a test", "model"));
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    try std.testing.expect(runtime.queued_prompts.items[0].delivery == .ordinary);
+    try std.testing.expect(!runtime.isCancelRequested());
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    try std.testing.expect((try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), job.turn_id, .model)) == .none);
+
+    // Direct steering is refused the same way.
+    const steer = try makePrompt(alloc, "and faster", "model");
+    defer freeQueuedPrompt(alloc, steer);
+    try std.testing.expect(!try runtime.admitActiveSteering(alloc, steer));
+
+    runtime.finishProcessing();
+    try std.testing.expect(!runtime.active_turn_aside);
+    const next = (try runtime.tryTakeNextPrompt(alloc)).?;
+    defer freeQueuedPrompt(alloc, next);
+    try std.testing.expectEqualStrings("now add a test", next.prompt);
+    try std.testing.expect(!next.aside);
+    runtime.finishProcessing();
 }
 
 test "mail does not join a turn while a root's session switch holds the worker, so wait names the next turn" {

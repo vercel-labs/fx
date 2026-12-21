@@ -2443,6 +2443,19 @@ const App = struct {
         agent: *agents.Agent,
         draft: *const input_submit_runtime.PendingPromptDraft,
     ) !void {
+        // A side question's card says what it is, since its answer leaves
+        // the conversation as it was (`PendingPromptDraft.aside`).
+        if (draft.aside) {
+            const shown = try std.mem.concat(self.alloc, u8, &.{ aside_card_prefix, draft.prompt });
+            defer self.alloc.free(shown);
+            try self.writeUserPromptCardWithSkillBindings(
+                agent,
+                .{ .text = shown, .images = draft.images },
+                &.{},
+                draft.skill_display_spans,
+            );
+            return;
+        }
         try self.writeUserPromptCardWithSkillBindings(
             agent,
             .{ .text = draft.prompt, .images = draft.images },
@@ -2451,6 +2464,10 @@ const App = struct {
         );
     }
 
+    /// What a `/btw` side question's card starts with, so it reads apart
+    /// from the conversation's own prompts.
+    pub const aside_card_prefix = "btw: ";
+
     pub fn finalizePendingSubmission(
         self: *App,
         agent: *agents.Agent,
@@ -2458,7 +2475,8 @@ const App = struct {
     ) !void {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         self.noteModelCatalogActivity();
-        agent.session.setConversationLanguageFromUserMessage(draft.prompt);
+        // A side question is not the conversation's, so it sets nothing of it.
+        if (!draft.aside) agent.session.setConversationLanguageFromUserMessage(draft.prompt);
 
         const skill_tokens = try promptCardSkillTokensFromDisplaySpans(
             self.alloc,
@@ -2474,6 +2492,7 @@ const App = struct {
             draft.turn_id,
             draft.input_id,
             true,
+            draft.aside,
         )) return error.PendingPromptQueueRejected;
         WorkerAppRuntime.syncState(
             self,
@@ -2506,6 +2525,7 @@ const App = struct {
             draft.images,
             draft.turn_id,
             false,
+            draft.aside,
         );
         // The record the submit gate wrote goes on with the prompt.
         queued.input_id = draft.input_id;
@@ -2653,7 +2673,7 @@ const App = struct {
         // The turn keeps who opened it. One a subagent's report opened stays
         // the subagent's, so its text never stands as the user's request in
         // auto mode's review (R4.4).
-        var queued = try self.snapshotPrompt(agent, checkpoint.user.text, checkpoint.user.author, &.{}, checkpoint, null, 0, false);
+        var queued = try self.snapshotPrompt(agent, checkpoint.user.text, checkpoint.user.author, &.{}, checkpoint, null, 0, false, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
         queued.resumed.request = resumed;
         queued.resumed.stop = kind;
@@ -2765,6 +2785,7 @@ const App = struct {
             null,
             0,
             false,
+            false,
         );
         errdefer releaseUnadmittedPrompt(agent, queued);
         try self.startWorkerForWork(agent);
@@ -2783,6 +2804,8 @@ const App = struct {
         /// The record the submit gate wrote when the prompt left the composer, which goes on with it.
         input_id: ?u64,
         user_prompt_already_presented: bool,
+        /// The prompt is a `/btw` side question (`QueuedPrompt.aside`).
+        aside: bool,
     ) !bool {
         // The user submitted it: `finalizePendingSubmission` is its only caller.
         var queued = try self.snapshotPrompt(
@@ -2794,6 +2817,7 @@ const App = struct {
             prompt_images,
             turn_id,
             user_prompt_already_presented,
+            aside,
         );
         queued.input_id = input_id;
         errdefer releaseUnadmittedPrompt(agent, queued);
@@ -2822,6 +2846,9 @@ const App = struct {
         prompt_images: ?[]const types.ImageAttachment,
         turn_id: u64,
         user_prompt_already_presented: bool,
+        /// The prompt is a `/btw` side question (`QueuedPrompt.aside`): it
+        /// names no session, since its turn is not the conversation's.
+        aside: bool,
     ) !worker_runtime.QueuedPrompt {
         // A subagent's turn runs under its run's admission: its model,
         // provider, permissions, and credential, never main's. One that runs
@@ -2832,7 +2859,7 @@ const App = struct {
         // choice.
         const child_run = agent.child_run;
         const titled_like_main = if (child_run) |current| current.credential == null else true;
-        if (recovery_checkpoint == null and titled_like_main) {
+        if (recovery_checkpoint == null and titled_like_main and !aside) {
             SessionAppRuntime.maybeStartSessionTitleGeneration(self, agent, prompt);
         }
         const source_images = if (recovery_checkpoint) |checkpoint|
@@ -2967,6 +2994,7 @@ const App = struct {
             },
             .user_prompt_already_presented = user_prompt_already_presented,
             .stale_shell_handles = agent.session.takeStaleShellHandles(),
+            .aside = aside,
         };
     }
 
@@ -2976,6 +3004,10 @@ const App = struct {
 
     pub fn submitUserPrompt(self: *App, text: []const u8) !void {
         try InputSubmitRuntime.submitUserPrompt(self, text);
+    }
+
+    pub fn submitAsideQuestion(self: *App, question: []const u8) !void {
+        try InputSubmitRuntime.submitAsideQuestion(self, question);
     }
 
     pub fn enqueueContextCompaction(self: *App, agent: *agents.Agent, operation_id: @import("core/output/compaction_activity.zig").OperationId) !bool {
@@ -3398,7 +3430,7 @@ const App = struct {
         // failed read does not lose the mail: the turn goes out without
         // them, and a notice says so.
         AgentAppRuntime.ensureProjectContextForMail(self, agent);
-        var prompt = try self.snapshotPrompt(agent, text, author, &.{}, null, &.{}, debug_trace.nextTurnId(), false);
+        var prompt = try self.snapshotPrompt(agent, text, author, &.{}, null, &.{}, debug_trace.nextTurnId(), false, false);
         var owned = true;
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
         prompt.mail = mail;
@@ -20301,7 +20333,7 @@ test "a subagent's turn is stamped with its run's model, permissions, and creden
 
     const Snapshot = struct {
         fn run(_: void, a: *App, agent: *agents.Agent) anyerror!void {
-            const job = try a.snapshotPrompt(agent, "child prompt", .parent, &.{}, null, null, 1, false);
+            const job = try a.snapshotPrompt(agent, "child prompt", .parent, &.{}, null, null, 1, false, false);
             defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, job);
             try std.testing.expectEqualStrings("child/model", job.model);
             try std.testing.expectEqualStrings("CHILD_TOKEN", job.api_key);
@@ -20314,7 +20346,7 @@ test "a subagent's turn is stamped with its run's model, permissions, and creden
     try App.AgentsAppRuntime.visit(&app, child, {}, Snapshot.run);
     // Main has no credential of its own here, so its turn cannot borrow the
     // child's.
-    try std.testing.expectError(error.MissingApiKey, app.snapshotPrompt(app.screenAgent(), "main prompt", .user, &.{}, null, null, 2, false));
+    try std.testing.expectError(error.MissingApiKey, app.snapshotPrompt(app.screenAgent(), "main prompt", .user, &.{}, null, null, 2, false, false));
 }
 
 test "a report reaches the agent that owns its host as its subagent's message" {

@@ -461,6 +461,7 @@ pub fn Handlers(comptime App: type) type {
                 .reset_session = commandResetSession,
                 .resume_session = commandResumeSession,
                 .fork_session = commandForkSession,
+                .ask_aside = commandAskAside,
 
                 .show_help = commandShowHelp,
                 .login = commandLogin,
@@ -763,6 +764,22 @@ pub fn Handlers(comptime App: type) type {
         fn commandRenameSession(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             try handleRenameCommand(app, rest);
+        }
+
+        /// `/btw <question>`: a side question the model answers over the
+        /// conversation as it stands, without tools, and that leaves no trace
+        /// in it. The submit runtime owns the turn; a host without one says so.
+        fn commandAskAside(ctx: *anyopaque, question: []const u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            closeFooterMenus(app);
+            if (comptime @hasDecl(App, "submitAsideQuestion")) {
+                return app.submitAsideQuestion(question);
+            }
+            try app.writeDomainNotice(.{
+                .topic = "btw",
+                .tone = .neutral,
+                .body = "/btw is not available in this runtime.",
+            }, true);
         }
 
         fn commandShowHelp(ctx: *anyopaque) !void {

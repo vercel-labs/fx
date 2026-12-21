@@ -22,6 +22,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { execFxSync } from "./fx-spawn";
+import { onlySessionId } from "./saved-sessions";
 
 const TMUX_SKIP = !tmuxAvailable();
 const SKIP = TMUX_SKIP || !HAS_API_KEY;
@@ -308,6 +309,140 @@ describe.skipIf(TMUX_SKIP)("tui: no-key slash commands", () => {
     },
     TIMEOUT,
   );
+});
+
+describe.skipIf(TMUX_SKIP)("tui: /btw side questions", () => {
+  // The text of a request's newest user message.
+  const latestUserText = (request: any): string => {
+    const message = request.prompt.findLast((m: any) => m.role === "user");
+    const content = message?.content;
+    if (typeof content === "string") return content;
+    return (Array.isArray(content) ? content : []).map((part: any) => part.text ?? "").join("");
+  };
+
+  test(
+    "/btw answers over the conversation without tools, and the next prompt continues as if it never happened",
+    async () => {
+      const requests: any[] = [];
+      const routeErrors: string[] = [];
+      gateway = startDynamicFakeGateway((raw) => {
+        try {
+          const request = JSON.parse(raw);
+          requests.push(request);
+          const latest = latestUserText(request);
+          if (latest.includes("FIRST_QUESTION")) return fakeGatewayFinalText("FIRST_ANSWER");
+          if (raw.includes("BTW_QUESTION")) {
+            // The side question sees the conversation so far, and no tools.
+            expect(raw).toContain("FIRST_ANSWER");
+            expect(raw).toContain("asked with /btw");
+            expect(request.tools ?? []).toEqual([]);
+            return fakeGatewayFinalText("BTW_ANSWER");
+          }
+          if (latest.includes("SECOND_QUESTION")) {
+            // The conversation goes on from the first answer: nothing of the side question is in it.
+            expect(raw).toContain("FIRST_ANSWER");
+            expect(raw).not.toContain("BTW_QUESTION");
+            expect(raw).not.toContain("BTW_ANSWER");
+            expect((request.tools ?? []).length).toBeGreaterThan(0);
+            return fakeGatewayFinalText("SECOND_ANSWER");
+          }
+          throw new Error(`unexpected request: ${latest}`);
+        } catch (error) {
+          routeErrors.push(String(error));
+          return new Response("fixture route error", { status: 422 });
+        }
+      });
+      const root = mkdtempSync(join(tmpdir(), "fx-btw-"));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home);
+      mkdirSync(workspace);
+      tempDirs.push(root);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        stderrPath,
+        isolated: true,
+        width: 120,
+        height: 40,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "btw-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_SOUND: "0",
+          FX_AUTO_UPGRADE: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_PERMISSION_MODE: "auto",
+          VERCEL_OIDC_TOKEN: undefined,
+          NO_COLOR: "1",
+        },
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendText("FIRST_QUESTION: what does this repo do?");
+      await session.waitForText("FIRST_ANSWER", 10_000);
+      await session.waitForComposer(10_000);
+
+      await session.sendText("/btw BTW_QUESTION: is that cached?");
+      await session.waitForText("BTW_ANSWER", 10_000);
+      await session.waitForComposer(10_000);
+
+      await session.sendText("SECOND_QUESTION: now add a test for it.");
+      await session.waitForText("SECOND_ANSWER", 10_000);
+      await session.waitForComposer(10_000);
+
+      expect(routeErrors).toEqual([]);
+      expect(requests.length).toBe(3);
+      // The side question showed on screen, as a question and an answer.
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).toContain("btw: BTW_QUESTION: is that cached?");
+      expect(scrollback).toContain("BTW_ANSWER");
+      // The saved session keeps the two conversation turns and nothing of the side question.
+      const log = readFileSync(join(home, ".fx", "sessions", "v2", onlySessionId(home), "log.jsonl"), "utf8");
+      expect(log).toContain("FIRST_ANSWER");
+      expect(log).toContain("SECOND_ANSWER");
+      expect(log).not.toContain("BTW_QUESTION");
+      expect(log).not.toContain("BTW_ANSWER");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test("/btw without a question shows its usage and sends nothing", async () => {
+    gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unexpected request"));
+    const root = mkdtempSync(join(tmpdir(), "fx-btw-usage-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    tempDirs.push(root);
+    session = await TmuxSession.create({
+      cwd: workspace,
+      isolated: true,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "btw-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_SOUND: "0",
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_PERMISSION_MODE: "auto",
+        VERCEL_OIDC_TOKEN: undefined,
+        NO_COLOR: "1",
+      },
+    });
+    await session.waitForComposer(10_000);
+    await session.sendText("/btw ");
+    await session.waitForText("Usage: /btw <question>", 5_000);
+    await session.waitForComposer(5_000);
+    expect(existsSync(join(home, ".fx", "sessions", "v2"))).toBe(false);
+  }, TIMEOUT);
 });
 
 describe.skipIf(SKIP)("tui: slash commands", () => {

@@ -55,6 +55,7 @@ pub const SlashKind = enum {
     resume_session,
     rename_session,
     fork_session,
+    btw,
     help,
     login,
     logout,
@@ -868,6 +869,8 @@ pub const SlashPresentationCategory = enum {
 /// (`output_contracts.StatusSnapshot.native_acp_commands`).
 pub const compact_description = "summarize context into a fresh window";
 pub const rename_description = "rename the session, or name it again from recent messages";
+/// What `/btw` does, as the slash command menu says it.
+pub const btw_description = "ask a side question that leaves the conversation as it is";
 
 pub const SlashSpec = struct {
     kind: SlashKind,

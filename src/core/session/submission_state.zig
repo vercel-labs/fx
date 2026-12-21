@@ -35,6 +35,10 @@ pub const PendingPromptDraft = struct {
     /// (`WorkerRuntime.acceptUserInput`), or null when the session keeps no log. The draft holds it until the
     /// worker takes the prompt with it, and withdraws it if the prompt leaves first.
     input_id: ?u64 = null,
+    /// The prompt is a `/btw` side question (`QueuedPrompt.aside`): its turn
+    /// leaves the conversation as it is, and the submit gate records it in no
+    /// session log.
+    aside: bool = false,
 
     pub fn deinit(self: PendingPromptDraft, alloc: std.mem.Allocator) void {
         alloc.free(self.prompt);

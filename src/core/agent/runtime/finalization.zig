@@ -99,6 +99,11 @@ pub const TurnFinalizationGuard = struct {
     /// left the turn out of the conversation (`give_back_prompt`), so the
     /// turn ends with nothing saved and no history of it.
     given_back: bool = false,
+    /// The turn answers a `/btw` side question (`QueuedPrompt.aside`): its
+    /// answer is shown and nothing of it is kept. It propagates no history
+    /// turn and ends with no finished prompt, so no save of it reaches the
+    /// session or the history the next turn starts from.
+    aside: bool = false,
     /// A copy of the turn's prompt went to the composer, and the turn kept
     /// the prompt (`copy_prompt_back`), so no second copy follows.
     prompt_copied: bool = false,
@@ -304,6 +309,19 @@ pub const TurnFinalizationGuard = struct {
         self.state = .yielded;
     }
 
+    /// Hands the turn's history turn to the host (`propagate_history_turn`),
+    /// so the next turn starts with it. A side question's turn goes nowhere:
+    /// the conversation stays as it was (`aside`). Every assistant or
+    /// interrupted turn of a prompt goes through here; a compaction's summary
+    /// is the conversation's own and goes to the host directly.
+    pub fn propagateHistoryTurn(self: *const TurnFinalizationGuard, turn: types.HistoryTurn) anyerror!void {
+        if (self.aside) {
+            debug_trace.logf("agent", "aside turn's history dropped turn_id={d} dropped=history_turn reason=aside", .{self.turn_id});
+            return;
+        }
+        return self.deps.propagate_history_turn(self.deps.ctx, turn);
+    }
+
     pub fn finish(
         self: *TurnFinalizationGuard,
         outcome: types.TurnPresentationOutcome,
@@ -325,6 +343,13 @@ pub const TurnFinalizationGuard = struct {
         // it back into the conversation.
         if (self.given_back) if (finished_prompt) |finished| {
             debug_trace.logf("agent", "given-back turn's save dropped turn_id={d} dropped=finished_prompt reason=prompt_given_back", .{self.turn_id});
+            types.freeFinishedPrompt(std.heap.c_allocator, finished);
+            return self.finish(outcome, disposition, null);
+        };
+        // A side question leaves the conversation as it was: its answer was
+        // shown, and no finished prompt goes to the host to commit.
+        if (self.aside) if (finished_prompt) |finished| {
+            debug_trace.logf("agent", "aside turn's save dropped turn_id={d} dropped=finished_prompt reason=aside", .{self.turn_id});
             types.freeFinishedPrompt(std.heap.c_allocator, finished);
             return self.finish(outcome, disposition, null);
         };
@@ -501,8 +526,10 @@ pub fn finishAssistantTerminalWithExecution(
         },
     );
 
+    // The guard propagates through the turn's own callbacks, the ones it was made with.
+    std.debug.assert(finalization.deps == deps);
     var propagation_error: ?anyerror = null;
-    deps.propagate_history_turn(deps.ctx, turn) catch |err| {
+    finalization.propagateHistoryTurn(turn) catch |err| {
         propagation_error = err;
     };
     try finalization.finish(outcome, disposition, finished);
@@ -723,4 +750,50 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     try std.testing.expectEqual(@as(?u64, 88), fake.history_turns.items[0].assistant.user.input_id);
     try std.testing.expectEqual(@as(usize, 1), fake.finish_event_count);
     try std.testing.expectEqual(@as(?u64, 88), fake.finish_user_input_id);
+}
+
+test "a /btw side question's turn ends shown but unkept: no history turn and no finished prompt reach the host" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    var runtime_deps = fake.deps();
+
+    var guard = TurnFinalizationGuard.init(&runtime_deps, 9, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/tmp"));
+    defer guard.deinit();
+    guard.aside = true;
+    var summary = TurnSummaryAccumulator.init(0, "is this cached?");
+    var trace: PromptFinishTrace = .{ .ctx = .{} };
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .turn_id = 9,
+        .prompt = @constCast("is this cached?"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+        .aside = true,
+    };
+    try finishAssistantTerminalWithExecution(
+        &runtime_deps,
+        &guard,
+        job,
+        .{},
+        &summary,
+        "Yes, for an hour.",
+        .completed,
+        .completed,
+        &trace,
+        "completed",
+        null,
+        null,
+    );
+    // The host still learns the turn ended, so its screen settles.
+    try std.testing.expectEqual(@as(u64, 9), fake.finalized_turn_id);
+    try std.testing.expectEqual(@as(?types.TurnPresentationOutcome, .completed), fake.finalized_outcome);
+    // Nothing of the turn goes to the conversation.
+    try std.testing.expectEqual(@as(usize, 0), fake.history_turns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), fake.finish_event_count);
 }
