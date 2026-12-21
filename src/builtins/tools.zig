@@ -787,7 +787,7 @@ const read_tool_result_properties = [_]model_tool_schema.Property{
         .json_type = .array,
         .bounds = &.{ .max_items = compactor.max_search_phrases },
         .shape = &.{ .array_values = .{ .json_type = .string } },
-        .description = "Without a handle: up to three phrases to find in turns and tool calls saved by compaction.",
+        .description = std.fmt.comptimePrint("Without a handle: up to {d} phrases to find in turns and tool calls saved by compaction.", .{compactor.max_search_phrases}),
     },
 };
 
@@ -1777,8 +1777,13 @@ test "built-in read_tool_result owns product metadata schema and callbacks" {
     for ([_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" }) |name| {
         try std.testing.expect(properties.get(name) != null);
     }
-    try std.testing.expectEqual(@as(i64, 3), properties.get("search").?.object.get("maxItems").?.integer);
-    try std.testing.expect(std.mem.find(u8, properties.get("search").?.object.get("description").?.string, "Without a handle") != null);
+    // The model reads the limit in the schema and in words, and both match
+    // the limit decode enforces.
+    try std.testing.expectEqual(@as(i64, 6), properties.get("search").?.object.get("maxItems").?.integer);
+    try std.testing.expectEqualStrings(
+        "Without a handle: up to 6 phrases to find in turns and tool calls saved by compaction.",
+        properties.get("search").?.object.get("description").?.string,
+    );
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_tool_result, read_tool_result.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_tool_result.activity_kind);
     try std.testing.expect(!read_tool_result.requires_approval);
