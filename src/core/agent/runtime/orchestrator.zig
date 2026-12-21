@@ -5408,12 +5408,22 @@ test "saved root-reuse note marks missing root stale without re-reading child fi
         try std.testing.expectEqual(@as(usize, 1), reused.items.len);
     }
 
-    // After a summary, a surviving reference alone cannot stand in for the rules.
+    // After a summary, a reference the request kept stands in for the rules
+    // only while the instructions hold the root: the compaction site passes
+    // the root its rules hold, as the turn's start does.
     {
         var state: context_contract.DeliveryState = .{};
         var replaced: std.ArrayList([]const u8) = .empty;
         var remindable: std.ArrayList([]const u8) = .empty;
         var suffix = [_]ChatMessage{.{ .role = .system, .context_note = true, .content = notes[0].text, .context_note_sources = &sources }};
+        const with_root: NoteSourceGuard = .{
+            .workspace_root = workspace,
+            .active_root = .{ .path = root_path, .content_sha256 = root_digest, .stamp = fs_files.sourceStamp(arena, root_path) },
+        };
+        try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, with_root, .{}, &.{}, &suffix);
+        try std.testing.expect(containsString(state.delivered_sources.items, wt_path));
+        try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+
         const guard: NoteSourceGuard = .{ .workspace_root = workspace };
         try rebuildRuleDelivery(arena, &state, &replaced, &remindable, fs_files, guard, .{}, &.{}, &suffix);
         try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
@@ -5426,7 +5436,7 @@ test "saved root-reuse note marks missing root stale without re-reading child fi
     }
 }
 
-test "activeRootForSelection falls back to null on compaction, checkpoint, or conflicting root notes" {
+test "activeRootForSelection keeps the root through a compaction and falls back to null on a checkpoint, conflicting root notes, or no root" {
     const alloc = std.testing.allocator;
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(alloc);
@@ -5445,15 +5455,19 @@ test "activeRootForSelection falls back to null on compaction, checkpoint, or co
     deps.context_enabled = true;
     deps.append_static_context = noopStatic;
 
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{}) != null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, true, false, &.{}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, true, &.{}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{"/w/AGENTS.md"}, &.{}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 0 }}) == null);
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 99 }}) == null);
-    const compacted = [_]types.HistoryTurn{.{ .compacted_summary = .{ .summary = @constCast("s"), .removed_turn_count = 1, .compaction_count = 1 } }};
-    try std.testing.expect(historyHasCompaction(&compacted));
-    try std.testing.expect(activeRootForSelection(&deps, &agent, false, historyHasCompaction(&compacted), &.{}, &.{}) == null);
+    // The rules as fx gathers them into the instructions again after its own
+    // summary, or at the turn after a provider block: a compaction is no
+    // reason to drop the root (the same-as tests in
+    // `tests/e2e/compaction-policy.test.ts` and
+    // `tests/e2e/provider-compaction.test.ts`).
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{}) != null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, true, &.{}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{"/w/AGENTS.md"}, &.{}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 0 }}) == null);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{.{ .path = "/w/AGENTS.md", .stamp = 99 }}) == null);
+    // Without the root in the instructions there is nothing to name.
+    agent.sent_rules.clear(alloc);
+    try std.testing.expect(activeRootForSelection(&deps, &agent, false, &.{}, &.{}) == null);
 }
 
 test "a recovered turn's own notes end the reminders an earlier turn's notes left" {
@@ -5687,23 +5701,23 @@ fn putNoteStamp(arena: Allocator, note_stamps: *std.ArrayList(types.ContextNoteS
     try note_stamps.append(arena, .{ .path = try arena.dupe(u8, source.path), .stamp = source.stamp });
 }
 
-fn historyHasCompaction(history: []const types.HistoryTurn) bool {
-    for (history) |turn| {
-        if (turn == .compacted_summary) return true;
-    }
-    return false;
-}
-
+/// The root `AGENTS.md` the request's instructions carry, which a nested
+/// folder's byte-identical `AGENTS.md` may name instead of repeating it.
+/// `sent_rules` holds a root only for rules it put in the instructions: a
+/// compaction's commit drops them (`Agent.dropHistory`), and fx holds a root
+/// again once it gathers the rules into the instructions it sends, right
+/// after its own summary or at the next turn. So a compaction is no reason to
+/// refuse it. A turn recovered from a checkpoint gets none: its saved rules
+/// carry no root, and no test covers a reference across that recovery.
 fn activeRootForSelection(
     deps: *const AgentRuntimeDeps,
     agent: *const runtime_agent.Agent,
     has_resumed_checkpoint: bool,
-    has_compaction: bool,
     replaced_sources: []const []const u8,
     note_stamps: []const types.ContextNoteSource,
 ) ?context_contract.ActiveRootRule {
     if (!deps.context_enabled or deps.append_static_context == null) return null;
-    if (has_resumed_checkpoint or has_compaction) return null;
+    if (has_resumed_checkpoint) return null;
     if (agent.sent_rules.instructions == null) return null;
     const root = agent.sent_rules.activeRoot() orelse return null;
     if (containsString(replaced_sources, root.path)) return null;
@@ -9706,6 +9720,28 @@ fn pushUnsafeNoRetryStatus(
     });
 }
 
+const unnamed_os_error_text = "OS error, see /trace";
+
+/// Sentence-case retry label for a network failure from `types.knownErrorText`.
+/// Returns null for bare `ReadFailed` / `WriteFailed`, `.unreadable_reply`, and
+/// errors without a known phrase so `recovery.zig` keeps its default label.
+/// Output comes strictly from comptime ASCII phrases (terminal-safe, R4.6).
+/// Borrows `buf`.
+fn networkRetryCauseText(
+    buf: *[runtime_request_recovery.max_cause_text_bytes]u8,
+    evidence: agent_stream_provider.NetworkFailureEvidence,
+    err: anyerror,
+) ?[]const u8 {
+    if (evidence.cause == .unreadable_reply) return null;
+    if (evidence.cause == .unnamed_os_error) return unnamed_os_error_text;
+    if (err == error.ReadFailed or err == error.WriteFailed) return null;
+    const words = types.knownErrorText(@errorName(err)) orelse return null;
+    if (words.len == 0 or words.len > buf.len) return null;
+    @memcpy(buf[0..words.len], words);
+    buf[0] = std.ascii.toUpper(words[0]);
+    return buf[0..words.len];
+}
+
 /// fx's words for why it could not send a request, cut to what the status
 /// line takes, with a mark where it was cut, so a long reason still shows.
 /// Borrows `buf`.
@@ -9716,6 +9752,23 @@ fn notSentCause(buf: *[runtime_request_recovery.max_cause_text_bytes]u8, words: 
     @memcpy(buf[0..prefix.len], prefix);
     @memcpy(buf[prefix.len..][0..marker.len], marker);
     return buf[0 .. prefix.len + marker.len];
+}
+
+test "networkRetryCauseText capitalizes known phrases and leaves generic or unreadable causes to recovery" {
+    var buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+    const dropped: agent_stream_provider.NetworkFailureEvidence = .{ .cause = .transport_interrupted, .delivery = .possibly_sent };
+    const offline: agent_stream_provider.NetworkFailureEvidence = .{ .cause = .connectivity_lost, .delivery = .definitely_unsent };
+    try std.testing.expectEqualStrings("Connection reset", networkRetryCauseText(&buf, dropped, error.ConnectionResetByPeer).?);
+    try std.testing.expectEqualStrings("Connection closed", networkRetryCauseText(&buf, dropped, error.SocketUnconnected).?);
+    try std.testing.expectEqualStrings("Network changed", networkRetryCauseText(&buf, dropped, error.LocalAddressGone).?);
+    try std.testing.expectEqualStrings("Response ended early", networkRetryCauseText(&buf, dropped, error.HttpChunkTruncated).?);
+    try std.testing.expectEqualStrings("Cannot resolve host", networkRetryCauseText(&buf, offline, error.UnknownHostName).?);
+    try std.testing.expectEqualStrings("DNS lookup failed", networkRetryCauseText(&buf, offline, error.NameServerFailure).?);
+    try std.testing.expectEqualStrings("DNS returned no address", networkRetryCauseText(&buf, offline, error.NoAddressReturned).?);
+    try std.testing.expectEqualStrings(unnamed_os_error_text, networkRetryCauseText(&buf, .{ .cause = .unnamed_os_error, .delivery = .possibly_sent }, error.Unexpected).?);
+    try std.testing.expect(networkRetryCauseText(&buf, dropped, error.ReadFailed) == null);
+    try std.testing.expect(networkRetryCauseText(&buf, dropped, error.WriteFailed) == null);
+    try std.testing.expect(networkRetryCauseText(&buf, .{ .cause = .unreadable_reply, .delivery = .possibly_sent }, error.HttpChunkInvalid) == null);
 }
 
 test "a reason too long for the status line is cut at a whole character, with a mark" {
@@ -13166,7 +13219,6 @@ fn processQueuedPromptLoop(
     // The newest saved note's stamp for each file a note delivered.
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
     var reused_note_sources: std.ArrayList([]const u8) = .empty;
-    const history_has_compaction = historyHasCompaction(job.history);
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
@@ -13211,7 +13263,7 @@ fn processQueuedPromptLoop(
         if (deps.image_folder_rules) job.images else &.{},
         job.attached_files,
         &context_delivery_state,
-        activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
+        activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items),
         replaced_note_sources.items,
         &remind_sources,
         &pending_context_notes,
@@ -14529,10 +14581,16 @@ fn processQueuedPromptLoop(
                             }
                         }
                         if (deps.context_enabled) if (deps.context_registry) |registry| {
+                            // As at the turn's start: a kept same-as note counts
+                            // while the rules fx just gathered after its summary
+                            // hold the root. After a provider block the commit
+                            // dropped them (`Agent.dropHistory`), so none does.
                             try rebuildRuleDelivery(arena, &context_delivery_state, &replaced_note_sources, &remind_sources, registry.instruction_files, .{
                                 .workspace_root = config.workspace_root,
                                 .read_policy = instruction_read_check.policy(),
                                 .session_start = job.context_snapshot.rule_stamps,
+                                .active_root = agent.sent_rules.activeRoot(),
+                                .in_memory_rules = &agent.sent_rules,
                             }, job.context_snapshot, next_history, within_turn_suffix.items[compacted_suffix_len..]);
                         };
                         finalization.compacted_execution = .{
@@ -14818,10 +14876,16 @@ fn processQueuedPromptLoop(
                 // Its name says nothing; /trace has the errno (`os_errors.zig`).
                 const named_wait = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitDiagnostic(expired) else null;
                 const named_failure = named_wait orelse if (gateway_attempt_evidence.unreachable_text) |text| types.ModelFailureDiagnostic.init(text) else null;
-                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) "OS error, see /trace" else @errorName(err));
-                // The retry status names the wait, or the connection fx could not make, in the same words.
+                const failure_diagnostic = named_failure orelse types.ModelFailureDiagnostic.init(if (unnamed_os_error) unnamed_os_error_text else @errorName(err));
+                // The retry status names the wait, unreachable endpoint, or known network error.
                 var cause_text_buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
-                const cause_text = if (gateway_attempt_evidence.expired_wait) |expired| agent_stream_provider.expiredWaitCause(&cause_text_buf, expired) else gateway_attempt_evidence.unreachable_text;
+                const cause_text = (if (gateway_attempt_evidence.expired_wait) |expired|
+                    agent_stream_provider.expiredWaitCause(&cause_text_buf, expired)
+                else
+                    null) orelse gateway_attempt_evidence.unreachable_text orelse if (network_failure) |evidence|
+                    networkRetryCauseText(&cause_text_buf, evidence, err)
+                else
+                    null;
                 const failure_tool_evidence = settledAttemptToolEvidence(
                     deps.tool_registry,
                     preserved_tool_evidence,
@@ -15936,7 +16000,11 @@ fn processQueuedPromptLoop(
                     );
                     // Only a content filter's block gets a send back at once;
                     // every other failure here waits.
-                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.? }) != null;
+                    const stream_cause_text = if (cause == .provider_stream_timeout or cause == .response_interrupted)
+                        types.RouteRecoveryStatus.causeDisplayName(cause)
+                    else
+                        null;
+                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text }) != null;
                     if (content_filtered) traceRouteFailure(
                         arena,
                         step_ctx,
@@ -17291,7 +17359,7 @@ fn processQueuedPromptLoop(
         if (deps.context_enabled and preparation_batch.applicable_targets.items.len > 0) {
             const context_registry = deps.context_registry orelse
                 return error.ContextRegistryUnavailable;
-            const active_root = activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items);
+            const active_root = activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items);
             var selected = context_registry.selectDefaultApplicableContext(arena, .{
                 .workspace_root = config.workspace_root,
                 .access_scope = config.access_scope,
@@ -18575,7 +18643,7 @@ fn processQueuedPromptLoop(
                     deps,
                     config,
                     &context_delivery_state,
-                    activeRootForSelection(deps, agent, job.resumed.checkpoint != null, history_has_compaction or active_compaction_handoff != null, replaced_note_sources.items, note_stamps.items),
+                    activeRootForSelection(deps, agent, job.resumed.checkpoint != null, replaced_note_sources.items, note_stamps.items),
                     replaced_note_sources.items,
                     step_ctx,
                     tool_call,
