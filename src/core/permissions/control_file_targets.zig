@@ -163,12 +163,12 @@ pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []con
     if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
     if (isGuidancePlace(folder.resolved, target)) return true;
     for (guidance_files) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
-        .resolved => |path| if (std.ascii.eqlIgnoreCase(path, target)) return true,
+        .resolved => |path| if (name_fold.eql(path, target)) return true,
         .nothing => {},
         .unchecked => return true,
     };
     for (guidance_folders) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
-        .resolved => |path| if (isInside(path, target)) return true,
+        .resolved => |path| if (name_fold.isInside(path, target)) return true,
         .nothing => {},
         .unchecked => return true,
     };
@@ -177,8 +177,7 @@ pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []con
 
 /// Whether `path` is a guidance file by its place under fx's folder `root`.
 fn isGuidancePlace(root: []const u8, path: []const u8) bool {
-    if (!isInside(root, path)) return false;
-    const rest = path[root.len + 1 ..];
+    const rest = name_fold.restInside(root, path) orelse return false;
     for (guidance_files) |name| {
         if (partsEqual(rest, &.{name})) return true;
     }
@@ -198,12 +197,6 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     if (isProfileFile(rest)) return .person_only;
     if (isInsideFolderNamed(rest, person_only_folder)) return .person_only;
     return null;
-}
-
-fn isInside(folder: []const u8, target: []const u8) bool {
-    if (target.len <= folder.len) return false;
-    if (!std.ascii.eqlIgnoreCase(target[0..folder.len], folder)) return false;
-    return target[folder.len] == '/';
 }
 
 /// Whether `rest`, a path relative to fx's folder, lies inside its top folder `name`.

@@ -983,7 +983,7 @@ fn sensitiveAutoWriteTarget(path: []const u8) bool {
         pathContainsComponentSequence(path, &.{ ".config", "fish" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "mcp.json" }) or
         pathContainsComponentSequence(path, &.{ ".fx", "agents" }) or
-        std.ascii.eqlIgnoreCase(std.Io.Dir.path.basename(path), ".mcp.json") or
+        name_fold.eql(std.Io.Dir.path.basename(path), ".mcp.json") or
         pathHasShellStartOrExitFileComponent(path);
 }
 
@@ -999,23 +999,19 @@ fn gitPrivateTarget(path: []const u8) bool {
         if (after_bare_name) {
             after_bare_name = false;
             for ([_][]const u8{ "hooks", "config", "config.worktree", "worktrees", "modules" }) |entry| {
-                if (std.ascii.eqlIgnoreCase(component, entry)) inside_git = true;
+                if (name_fold.eql(component, entry)) inside_git = true;
             }
         }
-        if (inside_git and std.ascii.eqlIgnoreCase(component, "hooks")) return true;
-        if (std.ascii.eqlIgnoreCase(component, ".git")) {
+        if (inside_git and name_fold.eql(component, "hooks")) return true;
+        if (name_fold.eql(component, ".git")) {
             inside_git = true;
-        } else if (!inside_git and endsWithIgnoreCase(component, ".git")) {
+        } else if (!inside_git and name_fold.endsWith(component, ".git")) {
             after_bare_name = true;
         }
     }
     if (!inside_git) return false;
     const name = std.Io.Dir.path.basename(path);
-    return std.ascii.eqlIgnoreCase(name, "config") or std.ascii.eqlIgnoreCase(name, "config.worktree");
-}
-
-fn endsWithIgnoreCase(text: []const u8, suffix: []const u8) bool {
-    return text.len >= suffix.len and std.ascii.eqlIgnoreCase(text[text.len - suffix.len ..], suffix);
+    return name_fold.eql(name, "config") or name_fold.eql(name, "config.worktree");
 }
 
 /// Files a login shell runs when it exits: the person's own terminals, and zsh's also after a command fx runs without
@@ -1030,7 +1026,7 @@ fn pathHasShellStartOrExitFileComponent(path: []const u8) bool {
     while (it.next()) |component| {
         if (shell_snapshot.isUserStartupFileName(component)) return true;
         for (shell_exit_file_names) |name| {
-            if (std.ascii.eqlIgnoreCase(component, name)) return true;
+            if (name_fold.eql(component, name)) return true;
         }
     }
     return false;
@@ -11942,6 +11938,18 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         .{ .root = workspace, .relative = "mirror.git/config", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/worktrees/side/config.worktree", .reviewed = true },
         .{ .root = workspace, .relative = "mirror.git/modules/sub/hooks/post-checkout", .reviewed = true },
+        // The same places named with letters a file system reads as their ASCII names (`name_fold.zig`).
+        .{ .root = home, .relative = ".z\u{17F}henv", .reviewed = true },
+        .{ .root = home, .relative = ".zlog\u{200C}out", .reviewed = true },
+        .{ .root = home, .relative = ".config/fi\u{17F}h/functions/ls.fish", .reviewed = true },
+        .{ .root = workspace, .relative = ".mcp.j\u{17F}on", .reviewed = true },
+        .{ .root = workspace, .relative = ".g\u{200C}it/modules/sub/hoo\u{212A}s/pre-commit", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.gi\u{200C}t/hooks/post-update", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/con\u{FB01}g", .reviewed = true },
+        .{ .root = home, .relative = ".fx/AGENT\u{17F}.md", .reviewed = true },
+        .{ .root = home, .relative = ".fx/\u{17F}kills/release/SKILL.md", .reviewed = true },
+        .{ .root = home, .relative = ".f\u{200C}x/skills/release/SKILL.md", .reviewed = true },
+        .{ .root = home, .relative = "\u{F029}fx/AGENTS.md", .reviewed = true },
         // Project MCP servers and agent profiles, which fx starts or follows in a later run.
         .{ .root = workspace, .relative = ".mcp.json", .reviewed = true },
         .{ .root = workspace, .relative = ".fx/mcp.json", .reviewed = true },

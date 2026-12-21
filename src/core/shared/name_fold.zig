@@ -154,6 +154,20 @@ pub fn isInside(folder: []const u8, path: []const u8) bool {
     return restInside(folder, path) != null;
 }
 
+/// Whether `text` ends with `suffix` with names compared as `eql` compares them: some tail of `text` that starts at a
+/// character boundary equals `suffix`. This fits only a suffix that no mapping's ASCII text can end partway into, such
+/// as `.git`; `x` + U+00DF ends with `ss` here but not with `s`.
+pub fn endsWith(text: []const u8, suffix: []const u8) bool {
+    var start = text.len;
+    while (true) {
+        if (eql(text[start..], suffix)) return true;
+        if (start == 0) return false;
+        start -= 1;
+        // Step back to the first byte of a character, so a tail never starts inside a UTF-8 sequence.
+        while (start > 0 and text[start] & 0xC0 == 0x80) start -= 1;
+    }
+}
+
 test "names that a folding file system reads as the same are equal, and other names are not" {
     const same = [_][2][]const u8{
         .{ "hooks.json", "HOOKS.JSON" },
@@ -215,6 +229,21 @@ test "no mapping holds a separator" {
         try std.testing.expect(std.mem.findScalar(u8, mapping.ascii, '/') == null);
         for (mapping.ascii) |byte| try std.testing.expect(byte < 0x80);
     }
+}
+
+test "a name ends with a suffix when some tail of it folds to the suffix" {
+    try std.testing.expect(endsWith("mirror.git", ".git"));
+    try std.testing.expect(endsWith("mirror.GIT", ".git"));
+    try std.testing.expect(endsWith("mirror.gi\u{200C}t", ".git"));
+    try std.testing.expect(endsWith("mirror\u{F029}git", ".git"));
+    try std.testing.expect(endsWith(".git", ".git"));
+    try std.testing.expect(endsWith("anything", ""));
+    try std.testing.expect(!endsWith("mirror.gitx", ".git"));
+    try std.testing.expect(!endsWith("git", ".git"));
+    try std.testing.expect(!endsWith("mirror.g\u{FF49}t", ".git"));
+    // A tail never starts inside a multi-byte character.
+    try std.testing.expect(endsWith("x\u{DF}", "ss"));
+    try std.testing.expect(!endsWith("x\u{DF}", "s"));
 }
 
 test "the rest inside a folder is the path as written after the folder's separator" {
