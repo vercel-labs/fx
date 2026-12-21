@@ -1075,7 +1075,334 @@ describe("ultrafast fake Gateway", () => {
     TIMEOUT,
   );
 
+  test(
+    "a subagent using a profile model or model override runs without ultrafast when the parent uses ultrafast",
+    async () => {
+      const root = createIsolatedRoot();
+      mkdirSync(join(root.home, ".fx", "agents", "worker"), { recursive: true, mode: 0o700 });
+      writeFileSync(
+        join(root.home, ".fx", "agents", "worker", "profile.json"),
+        `${JSON.stringify({ description: "Worker profile", model: NEON_MODEL })}\n`,
+      );
+      const hold = holdChildAnswerInOrder(root.home);
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes('"name":"subagent"')) {
+          const refused = await hold.answer();
+          if (refused) return refused;
+          return finishWithServiceTier(
+            body.includes("worker-child-marker") ? "WORKER_DONE" : "SOL_DONE",
+            "standard",
+          );
+        }
+        if (latestUserIsReport(body)) return finishWithServiceTier("PARENT_GOT_REPORT", "ultrafast");
+        if (body.includes("subagent_sol")) {
+          await hold.childAsked();
+          return finishWithServiceTier("PARENT_SENT_BOTH", "ultrafast");
+        }
+        if (body.includes("subagent_worker")) {
+          await hold.childAsked();
+          hold.message();
+          return fakeGatewayToolCall("subagent_sol", "subagent", {
+            request: {
+              action: "message",
+              agent: "sol-helper",
+              model: SOL_MODEL,
+              message: "sol-child-marker",
+            },
+          });
+        }
+        hold.message();
+        return fakeGatewayToolCall("subagent_worker", "subagent", {
+          request: {
+            action: "message",
+            agent: "verify",
+            profile: "worker",
+            message: "worker-child-marker",
+          },
+        });
+      }, { models: [ultrafastCatalogModel(), neonCatalogModel(), solCatalogModel()] });
+      try {
+        const result = await runFx(
+          ["ask", "--full-access", "--json", "--ultrafast", "Delegate to worker and sol-helper."],
+          { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT - 5_000 },
+        );
+        hold.check(2);
+        expect(result.code, result.stderr).toBe(0);
+        const output = JSON.parse(result.stdout).output;
+        expect(output).toContain("PARENT_SENT_BOTH");
+        expect(output).toContain("PARENT_GOT_REPORT");
+        const childRequests = gateway.requests.filter(({ body }) => !body.includes('"name":"subagent"'));
+        expect(childRequests).toHaveLength(2);
+        const workerReq = childRequests.find((r) => r.body.includes("worker-child-marker"));
+        const solReq = childRequests.find((r) => r.body.includes("sol-child-marker"));
+        expect(workerReq?.headers.get("ai-language-model-id")).toBe(NEON_MODEL);
+        expect(solReq?.headers.get("ai-language-model-id")).toBe(SOL_MODEL);
+        for (const req of [workerReq!, solReq!]) {
+          expectStandardRequest(req.body);
+          const parsed = JSON.parse(req.body) as { providerOptions?: { gateway?: { speed?: string } } };
+          expect(parsed.providerOptions?.gateway?.speed).toBeUndefined();
+        }
+        const parentRequests = gateway.requests.filter(({ body }) => body.includes('"name":"subagent"'));
+        expect(parentRequests.length).toBeGreaterThanOrEqual(3);
+        for (const { body } of parentRequests) expectUltrafastRequest(body);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a subagent with a different model does not inherit fast mode from a --fast parent, while a same-model subagent does",
+    async () => {
+      const root = createIsolatedRoot();
+      const hold = holdChildAnswerInOrder(root.home);
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes('"name":"subagent"')) {
+          const refused = await hold.answer();
+          if (refused) return refused;
+          return finishWithServiceTier("CHILD_FAST_CHECK_DONE", "standard");
+        }
+        if (latestUserIsReport(body)) return finishWithServiceTier("PARENT_FAST_REPORT", "standard");
+        if (body.includes("fast_other")) {
+          await hold.childAsked();
+          return finishWithServiceTier("PARENT_FAST_DONE", "standard");
+        }
+        if (body.includes("fast_same")) {
+          await hold.childAsked();
+          hold.message();
+          return fakeGatewayToolCall("fast_other", "subagent", {
+            request: {
+              action: "message",
+              agent: "other",
+              model: SOL_MODEL,
+              message: "other-model-marker",
+            },
+          });
+        }
+        hold.message();
+        return fakeGatewayToolCall("fast_same", "subagent", {
+          request: {
+            action: "message",
+            agent: "same",
+            message: "same-model-marker",
+          },
+        });
+      }, { models: [ultrafastCatalogModel(), solCatalogModel()] });
+      try {
+        const result = await runFx(
+          ["ask", "--full-access", "--json", "--fast", "Delegate to same and other."],
+          { cwd: root.workspace, env: fakeGatewayEnv(root, gateway), timeoutMs: TIMEOUT - 5_000 },
+        );
+        hold.check(2);
+        expect(result.code, result.stderr).toBe(0);
+        const childRequests = gateway.requests.filter(({ body }) => !body.includes('"name":"subagent"'));
+        expect(childRequests).toHaveLength(2);
+        const sameReq = childRequests.find((r) => r.body.includes("same-model-marker"))!;
+        const otherReq = childRequests.find((r) => r.body.includes("other-model-marker"))!;
+        expect(sameReq.headers.get("ai-language-model-id")).toBe(ULTRA_MODEL);
+        expect(otherReq.headers.get("ai-language-model-id")).toBe(SOL_MODEL);
+        const sameOpts = (JSON.parse(sameReq.body) as { providerOptions?: { gateway?: { speed?: string } } }).providerOptions;
+        const otherOpts = (JSON.parse(otherReq.body) as { providerOptions?: { gateway?: { speed?: string } } }).providerOptions;
+        expect(sameOpts?.gateway?.speed).toBe("fast");
+        expect(otherOpts?.gateway?.speed).toBeUndefined();
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a resumed subagent whose saved model no longer offers ultrafast runs without ultrafast",
+    async () => {
+      const root = createIsolatedRoot({ ultrafast_mode: true, models: { gateway: SOL_MODEL } });
+      const hold = holdChildAnswerInOrder(root.home);
+      let round = 1;
+      const solWithUltrafast = {
+        ...solCatalogModel(),
+        pricing: {
+          service_tiers: {
+            priority: { input: "0.00006", output: "0.0003" },
+            ultrafast: { input: "0.00012", output: "0.0006" },
+          },
+        },
+      };
+      const gateway1 = startDynamicFakeGateway(async (body) => {
+        if (!body.includes('"name":"subagent"')) {
+          const refused = await hold.answer();
+          if (refused) return refused;
+          return finishWithServiceTier("LEGACY_SOL_CHILD_1", "ultrafast");
+        }
+        if (latestUserIsReport(body)) return finishWithServiceTier("LEGACY_PARENT_REPORT_1", "ultrafast");
+        if (body.includes("legacy-sol-1")) {
+          await hold.childAsked();
+          return finishWithServiceTier("LEGACY_PARENT_SENT_1", "ultrafast");
+        }
+        hold.message();
+        return fakeGatewayToolCall("legacy-sol-1", "subagent", {
+          request: {
+            action: "message",
+            agent: "legacy-sol",
+            message: "legacy-sol-marker-1",
+          },
+        });
+      }, { models: [ultrafastCatalogModel(), solWithUltrafast] });
+      const gateway2 = startDynamicFakeGateway(async (body) => {
+        if (!body.includes('"name":"subagent"')) {
+          const refused = await hold.answer();
+          if (refused) return refused;
+          return finishWithServiceTier("LEGACY_SOL_CHILD_2", "standard");
+        }
+        if (latestUserIsReport(body)) return finishWithServiceTier("LEGACY_PARENT_REPORT_2", "ultrafast");
+        if (body.includes("legacy-sol-2")) {
+          await hold.childAsked();
+          return finishWithServiceTier("LEGACY_PARENT_SENT_2", "ultrafast");
+        }
+        hold.message();
+        return fakeGatewayToolCall("legacy-sol-2", "subagent", {
+          request: {
+            action: "message",
+            agent: "legacy-sol",
+            message: "legacy-sol-marker-2",
+          },
+        });
+      }, { models: [ultrafastCatalogModel(), solCatalogModel()] });
+      try {
+        const first = await runFx(
+          ["ask", "--full-access", "--json", "Start legacy-sol round 1."],
+          { cwd: root.workspace, env: fakeGatewayEnv(root, gateway1, { FX_MODEL: undefined }), timeoutMs: TIMEOUT - 5_000 },
+        );
+        hold.check(1);
+        expect(first.code, first.stderr).toBe(0);
+        const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+        const childRound1 = gateway1.requests.find(
+          ({ body }) => !body.includes('"name":"subagent"') && body.includes("legacy-sol-marker-1"),
+        )!;
+        expect(childRound1.headers.get("ai-language-model-id")).toBe(SOL_MODEL);
+        expectUltrafastRequest(childRound1.body);
+
+        round = 2;
+        const second = await runFx(
+          ["ask", "--full-access", "--json", "--resume", sessionId, "--model", ULTRA_MODEL, "--ultrafast", "Continue legacy-sol round 2."],
+          { cwd: root.workspace, env: fakeGatewayEnv(root, gateway2, { FX_MODEL: undefined }), timeoutMs: TIMEOUT - 5_000 },
+        );
+        hold.check(2);
+        expect(second.code, second.stderr).toBe(0);
+        const payload = JSON.parse(second.stdout) as { output: string };
+        expect(payload.output).toContain("LEGACY_PARENT_REPORT_2");
+        const childRound2 = gateway2.requests.find(
+          ({ body }) => !body.includes('"name":"subagent"') && body.includes("legacy-sol-marker-2"),
+        )!;
+        expect(childRound2.headers.get("ai-language-model-id")).toBe(SOL_MODEL);
+        expectStandardRequest(childRound2.body);
+      } finally {
+        gateway1.stop();
+        gateway2.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   describe.skipIf(TMUX_SKIP)("interactive /ultrafast", () => {
+    test(
+      "interactive TUI subagent with a worker profile model succeeds without ultrafast unavailable when main uses ultrafast",
+      async () => {
+        const root = createIsolatedRoot();
+        mkdirSync(join(root.home, ".fx", "agents", "worker"), { recursive: true, mode: 0o700 });
+        writeFileSync(
+          join(root.home, ".fx", "agents", "worker", "profile.json"),
+          `${JSON.stringify({ description: "Worker profile", model: NEON_MODEL })}\n`,
+        );
+        const isWorkerChild = (body: string) =>
+          (body.includes("tui-worker-marker") || body.includes("Follow-up directly in verify.")) &&
+          !body.includes("tui_worker_1");
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (isWorkerChild(body)) {
+            if (body.includes("Follow-up directly in verify.")) {
+              return finishWithServiceTier("TUI_WORKER_FOLLOWUP", "standard");
+            }
+            return finishWithServiceTier("TUI_WORKER_COMPLETED", "standard");
+          }
+          if (latestUserIsReport(body)) {
+            return finishWithServiceTier("TUI_PARENT_SAW_WORKER_REPORT", "ultrafast");
+          }
+          if (body.includes("tui_worker_1")) {
+            return finishWithServiceTier("TUI_PARENT_WAITING", "ultrafast");
+          }
+          return fakeGatewayToolCall("tui_worker_1", "subagent", {
+            request: {
+              action: "message",
+              agent: "verify",
+              profile: "worker",
+              message: "tui-worker-marker",
+            },
+          });
+        }, { models: [ultrafastCatalogModel(), neonCatalogModel()] });
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cmd: `"${FX_BIN}" --full-access --ultrafast`,
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env: fakeGatewayEnv(root, gateway, { COLORTERM: "truecolor" }),
+          });
+          await session.waitForComposer(TIMEOUT);
+          await waitForGatewayModelCatalog(gateway);
+          await session.sendText("Run verify worker.");
+          await session.waitForText("TUI_PARENT_SAW_WORKER_REPORT", TIMEOUT);
+          await session.waitForStableComposer(TIMEOUT);
+          const mainScrollback = await session.captureFullScrollback();
+          expect(mainScrollback).not.toContain("ultrafast unavailable");
+          expect(mainScrollback).not.toContain("Request failed");
+
+          // Open the Agents list, verify the worker row is not failed, switch into it,
+          // check its transcript, and send a follow-up directly on the subagent screen.
+          await session.sendText("/agents");
+          await session.waitForPane((pane) => pane.includes("Agents 2") && pane.includes("verify") && pane.includes("worker"), TIMEOUT);
+          const agentsPane = await session.capturePane();
+          expect(agentsPane).not.toContain("failed");
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForText("TUI_WORKER_COMPLETED", TIMEOUT);
+          await session.waitForStableComposer(TIMEOUT);
+          const workerScrollback = await session.captureFullScrollback();
+          expect(workerScrollback).not.toContain("ultrafast unavailable");
+          expect(workerScrollback).not.toContain("Request failed");
+
+          await session.sendText("Follow-up directly in verify.");
+          await session.waitForText("TUI_WORKER_FOLLOWUP", TIMEOUT);
+          await session.waitForStableComposer(TIMEOUT);
+          const workerAfterFollowup = await session.captureFullScrollback();
+          expect(workerAfterFollowup).not.toContain("ultrafast unavailable");
+          expect(workerAfterFollowup).not.toContain("Request failed");
+
+          const childRequests = gateway.requests.filter(({ body }) => isWorkerChild(body));
+          expect(childRequests).toHaveLength(2);
+          for (const req of childRequests) {
+            expect(req.headers.get("ai-language-model-id")).toBe(NEON_MODEL);
+            expectStandardRequest(req.body);
+          }
+          const parentRequests = gateway.requests.filter(({ body }) => !isWorkerChild(body));
+          expect(parentRequests.length).toBeGreaterThanOrEqual(2);
+          for (const { body } of parentRequests) expectUltrafastRequest(body);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
     test(
       "interactive launch flags override environment and profile without persisting the override",
       async () => {

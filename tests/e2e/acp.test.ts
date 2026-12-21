@@ -6565,7 +6565,7 @@ describe("acp: model-independent", () => {
         // The module's status shape, then a `recovered` that carries the
         // attempt that succeeded and the last failure.
         expect(allUpdates).toMatch(
-          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · retrying in 1s \(try 2\)"\}/,
+          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Response ended early · retrying in 1s \(try 2\)"\}/,
         );
         expect(allUpdates).toContain(
           '"modelResponseRecovery":{"state":"recovered","attempt":4,"cause":"server"}',
