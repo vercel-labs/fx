@@ -289,13 +289,37 @@ fn heldSuggestion(
     reason: types.ToolPermissionDenialReason,
     review_cause: ?auto_classifier.InvalidReason,
 ) []const u8 {
-    if (heldByMalformedResponse(reason, review_cause))
-        return "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.";
-    if (heldByUnreadStoredAnswers(reason, review_cause))
-        return "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action.";
-    if (reason == .review_unavailable and review_cause == .turn_review_budget_exhausted)
-        return "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker.";
-    return permissionDeniedSuggestion(reason);
+    if (reason != .review_unavailable) return permissionDeniedSuggestion(reason);
+    const cause = review_cause orelse return permissionDeniedSuggestion(reason);
+    return switch (cause) {
+        .completion_text,
+        .completion_tool_call_count,
+        .completion_tool_name,
+        .completion_argument_integrity,
+        .arguments_json,
+        .arguments_shape,
+        .arguments_decision,
+        => "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.",
+        .stored_answers_unread => "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action.",
+        .turn_review_budget_exhausted => "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker.",
+        // `construction_timed_out` also fires after slow completions and format retries against the attempt deadline.
+        .transport_transient,
+        .transport_timed_out,
+        .construction_timed_out,
+        => permissionDeniedSuggestion(reason),
+        .transport_permanent,
+        .transport_call_failed,
+        .reviewer_unconfigured,
+        .transport_unconfigured,
+        .routing_restricted,
+        .invalid_context,
+        .construction_failed,
+        .provider_context_missing,
+        .provider_failed,
+        .override_context_missing,
+        .override_failed,
+        => "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.",
+    };
 }
 
 fn permissionDeniedMessage(tool_name: []const u8, reason: types.ToolPermissionDenialReason) []const u8 {
@@ -722,6 +746,54 @@ test "review response errors distinguish invalid decisions from unavailable tran
     const caution = try toolReviewHeldJson(alloc, "edit_file", .review_caution, "Concrete injection", null);
     defer alloc.free(caution);
     try std.testing.expect(std.mem.find(u8, caution, "Action held after safety review") != null);
+}
+
+test "non-retryable unavailable review causes do not advise waiting and retrying" {
+    const alloc = std.testing.allocator;
+    const no_retry = "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.";
+    const retry = "The action did not run because safety review was unavailable. Wait, then try the same action again.";
+
+    const non_retryable = [_]auto_classifier.InvalidReason{
+        .transport_permanent,
+        .transport_call_failed,
+        .reviewer_unconfigured,
+        .transport_unconfigured,
+        .routing_restricted,
+        .invalid_context,
+        .construction_failed,
+        .provider_context_missing,
+        .provider_failed,
+        .override_context_missing,
+        .override_failed,
+    };
+    for (non_retryable) |cause| {
+        const output = try toolReviewHeldJson(alloc, "shell", .review_unavailable, null, cause);
+        defer alloc.free(output);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
+        defer parsed.deinit();
+        const detail = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("Safety reviewer unavailable; action held", detail.get("message").?.string);
+        try std.testing.expectEqualStrings(no_retry, detail.get("suggestion").?.string);
+    }
+
+    const retryable = [_]?auto_classifier.InvalidReason{
+        .transport_transient,
+        .transport_timed_out,
+        .construction_timed_out,
+        null,
+    };
+    for (retryable) |cause| {
+        const output = try toolReviewHeldJson(alloc, "shell", .review_unavailable, null, cause);
+        defer alloc.free(output);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, output, .{});
+        defer parsed.deinit();
+        const detail = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings(retry, detail.get("suggestion").?.string);
+    }
+
+    const nested = try permissionDenialText(alloc, "mcp_kit_execute", .review_unavailable, null, .transport_permanent);
+    defer alloc.free(nested);
+    try std.testing.expectEqualStrings("Safety reviewer unavailable; action held. " ++ no_retry, nested);
 }
 
 test "a review that cleared without reading stored answers is held as unavailable" {

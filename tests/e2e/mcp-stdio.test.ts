@@ -586,8 +586,15 @@ describe("modern MCP stdio compatibility", () => {
       await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Preparing to use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        expect(pane).toContain("· preparing 1 call");
-        expect(pane.split("\n").filter((line) => /^[●├└] Preparing\b/.test(line))).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
+        const groupRows = pane.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
+        // The pending call is shown on its visible row and is not double-counted
+        // as `· preparing 1 call` in the header (UI-4.1, UI-4.14).
+        expect(groupRows).toEqual([
+          "● Used MCP tools, loaded a tool",
+          "├ Loaded Fixture echo tool",
+          `└ Preparing to use ${TOOL_ROW} · 2 completed`,
+        ]);
+        expect(pane).not.toContain("· preparing ");
         expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
         expect(toolRows(pane)).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
         expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
@@ -9155,8 +9162,8 @@ describe("MCP deny rules by permission mode", () => {
     const full = await runPaths({ bin: FX_BIN, mode: "full", rules: {}, down: true, readOnly: true, label: "down-full" });
     ok(auto);
     ok(full);
-    // A server that exits at start is not in the menu: the same words in both modes.
-    expect(seen(auto, "open_small", SMALL_TOOL).text).toContain("Nothing named fixture is in the toolbox menu.");
+    // A listed server that exits at start reports its startup failure: the same words in both modes.
+    expect(seen(auto, "open_small", SMALL_TOOL).text).toContain("MCP server 'fixture' is unavailable:");
     for (const path of ["search", "open_small", "open_tool"] as const) {
       expect([path, seen(full, path, SMALL_TOOL).text]).toEqual([path, seen(auto, path, SMALL_TOOL).text]);
     }

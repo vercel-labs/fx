@@ -1100,7 +1100,7 @@ pub const Runtime = struct {
                                 debug_trace.eventf("mailbox", "message_waits_start", .{}, "child={s} work_id={s}", .{ target.child_id, target.work_id });
                                 start_test_controls.startWaitBegins(target.child_id);
                                 const limit_ms = start_test_controls.waitLimitMs();
-                                const deadline = io_mod.milliTimestamp() +| @as(i64, @intCast(@min(limit_ms, std.math.maxInt(i64))));
+                                const deadline = io_mod.awakeMilliTimestamp() +| @as(i64, @intCast(@min(limit_ms, std.math.maxInt(i64))));
                                 // Main's cancel and fx's wait to restart send no
                                 // signal, so while either can come the wait looks
                                 // at them again every `start_wait_recheck_ms`.
@@ -1108,7 +1108,7 @@ pub const Runtime = struct {
                                 // (`managed_owner.Owner.start_changes`).
                                 const rechecks = options.cancel_flag != null or self.child_runner.restart_waits_fn != null;
                                 while (result == .starting) {
-                                    const now = io_mod.milliTimestamp();
+                                    const now = io_mod.awakeMilliTimestamp();
                                     if (now >= deadline) {
                                         debug_trace.eventf("mailbox", "message_start_wait_expired", .{}, "child={s} work_id={s} limit_ms={d}", .{ target.child_id, target.work_id, limit_ms });
                                         result = .waiting;
@@ -3316,7 +3316,7 @@ pub const Runtime = struct {
         // Read before the locks below: the owner takes the registry's lock
         // under its own mutex.
         const calls = try self.managed.currentCalls(a);
-        const now_ms = io_mod.milliTimestamp();
+        const now_ms = io_mod.awakeMilliTimestamp();
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         const waits = try self.userWaitsLocked(a);
@@ -4157,7 +4157,7 @@ pub const Runtime = struct {
     /// the interactive app calls it for its hosted children, whose events
     /// reach the app instead of the turn.
     pub fn noteChildCall(self: *Runtime, child_id: []const u8, call_id: []const u8, label: ?[]const u8) void {
-        self.managed.noteCall(child_id, call_id, label, io_mod.milliTimestamp());
+        self.managed.noteCall(child_id, call_id, label, io_mod.awakeMilliTimestamp());
     }
 
     const ChildProfile = union(enum) {
@@ -6030,7 +6030,7 @@ fn expectStartWaitEndsAtOnce(act: StartWaitAct, expected: []const u8, seen: *Sta
 
         fn run(self: *@This(), on: *Runtime, input: model_contract.RequestInput, id: []const u8) void {
             self.answer = callTool(on, self.arena.allocator(), input, id, null) catch |err| @errorName(err);
-            self.answered_ms = io_mod.milliTimestamp();
+            self.answered_ms = io_mod.awakeMilliTimestamp();
         }
 
         /// A close or a stop can wait for the held start to end, so it
@@ -6059,7 +6059,7 @@ fn expectStartWaitEndsAtOnce(act: StartWaitAct, expected: []const u8, seen: *Sta
     var message_thread = try TestThread.start(.with(&fixture, LetGo.run), Call.run, .{ &message, runtime, model_contract.RequestInput{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1" });
     defer message_thread.end();
     try Waits.began.waitTimeout(io, test_wait_limit);
-    const acted_ms = io_mod.milliTimestamp();
+    const acted_ms = io_mod.awakeMilliTimestamp();
     if (act == .start_ends) HeldStart.release();
     var action_thread = try TestThread.start(.with(&fixture, LetGo.run), Call.perform, .{ &action, runtime, act, child_id });
     defer action_thread.end();
@@ -6138,10 +6138,10 @@ test "a message waiting for a starting child's turn is refused once Ctrl+G asks 
     // so the next read is the start wait's (`message_waits_start`), which
     // refuses at once.
     fixture.yield_after_next_ask.store(true, .seq_cst);
-    const asked_ms = io_mod.milliTimestamp();
+    const asked_ms = io_mod.awakeMilliTimestamp();
     const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
     try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
-    try std.testing.expect(io_mod.milliTimestamp() - asked_ms < 10_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - asked_ms < 10_000);
     try std.testing.expect(!runtime.hasWaitingMessage(child_id));
 
     _ = phase.takeBack();
@@ -17053,7 +17053,7 @@ test "statusOf propagates OutOfMemory instead of WriteFailed on writer OOM" {
         var reg = try runtime.managed.state_store.load(arena);
         break :blk try arena.dupe(u8, reg.findPersistent("worker_00").?.id);
     };
-    runtime.managed.noteCall(alpha_id, "tc-1", "read_file", io_mod.milliTimestamp() - 5 * std.time.ms_per_s);
+    runtime.managed.noteCall(alpha_id, "tc-1", "read_file", io_mod.awakeMilliTimestamp() - 5 * std.time.ms_per_s);
 
     // Append enough user-closed names (~9 KiB output) so statusOf's out.writer
     // must grow past the arena's initial chunk on the backing allocator.
@@ -17839,4 +17839,119 @@ test "leftovers dropped trace counts only the leftovers dropped, and is silent w
         defer alloc.free(trace);
         try std.testing.expect(std.mem.find(u8, trace, "leftovers dropped") == null);
     }
+}
+
+test "subagent start wait and status elapsed time ignore wall clock jumps" {
+    const JumpClock = struct {
+        previous: ?std.Io,
+        var vtable: std.Io.VTable = undefined;
+        var base: std.Io = undefined;
+        var real_ms: std.atomic.Value(i64) = .init(0);
+        var awake_ms: std.atomic.Value(i64) = .init(0);
+        var watched: std.atomic.Value(usize) = .init(0);
+        var polls: std.atomic.Value(usize) = .init(0);
+        var jump_delta_ms: std.atomic.Value(i64) = .init(0);
+        var virtual_now: std.atomic.Value(bool) = .init(false);
+
+        fn install() @This() {
+            base = io_mod.getIo();
+            vtable = base.vtable.*;
+            vtable.now = now;
+            vtable.futexWait = futexWait;
+            real_ms.store(1_700_000_000_000, .seq_cst);
+            awake_ms.store(0, .seq_cst);
+            watched.store(0, .seq_cst);
+            polls.store(0, .seq_cst);
+            jump_delta_ms.store(0, .seq_cst);
+            virtual_now.store(false, .seq_cst);
+            return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
+        }
+
+        fn deinit(self: *@This()) void {
+            io_mod.restoreIoForTest(self.previous);
+        }
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (!virtual_now.load(.seq_cst)) return base.vtable.now(userdata, clock);
+            return switch (clock) {
+                .awake => .fromNanoseconds(@as(i96, awake_ms.load(.seq_cst)) * std.time.ns_per_ms),
+                .real => .fromNanoseconds(@as(i96, real_ms.load(.seq_cst)) * std.time.ns_per_ms),
+                else => base.vtable.now(userdata, clock),
+            };
+        }
+
+        fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            if (@intFromPtr(ptr) == watched.load(.seq_cst) and timeout == .duration and timeout.duration.clock == .awake) {
+                if (@atomicLoad(u32, ptr, .acquire) != expected) return;
+                const step = polls.fetchAdd(1, .seq_cst) + 1;
+                if (step == 1) _ = real_ms.fetchAdd(jump_delta_ms.load(.seq_cst), .seq_cst);
+                const advance: i64 = @intCast(@divTrunc(timeout.duration.raw.nanoseconds, std.time.ns_per_ms));
+                _ = awake_ms.fetchAdd(advance, .seq_cst);
+                return;
+            }
+            return base.vtable.futexWait(userdata, ptr, expected, timeout);
+        }
+    };
+
+    defer HeldStart.clear();
+    const alloc = std.testing.allocator;
+    var clock = JumpClock.install();
+    defer clock.deinit();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true };
+    defer fixture.deinit();
+    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture, .run_fn = MailboxFixture.run });
+    runtime.report_sink = .{ .context = &fixture, .post_fn = MailboxFixture.post };
+    defer runtime.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    HeldStart.arm();
+    defer {
+        JumpClock.watched.store(0, .seq_cst);
+        JumpClock.virtual_now.store(false, .seq_cst);
+        HeldStart.release();
+        fixture.release.set(io_mod.getIo());
+        // Cleanup-only wait in defer; assertions above already failed on early return.
+        waitUntilQuiet(runtime) catch {};
+    }
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-0", null);
+    try HeldStart.waitHeld();
+
+    // 1. start_wait ignores a +1_000_000 ms wall-clock jump (3 recheck slices of 50 ms).
+    start_test_controls.test_wait_limit_ms = 150;
+    defer start_test_controls.test_wait_limit_ms = null;
+    JumpClock.virtual_now.store(true, .seq_cst);
+    JumpClock.watched.store(@intFromPtr(&runtime.managed.start_changes.raw), .seq_cst);
+    JumpClock.jump_delta_ms.store(1_000_000, .seq_cst);
+    var cancel = std.atomic.Value(bool).init(false);
+    var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "queued" } });
+    defer request.deinit(alloc);
+    _ = try runtime.executeManaged(arena, &request, .{
+        .caller_id = runtime.root_id,
+        .invocation_id = "call-1",
+        .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+        .cancel_flag = &cancel,
+    });
+    JumpClock.watched.store(0, .seq_cst);
+    try std.testing.expectEqual(@as(usize, 3), JumpClock.polls.load(.seq_cst));
+    try std.testing.expectEqual(@as(i64, 150), JumpClock.awake_ms.load(.seq_cst));
+
+    // 2. statusOf elapsed time uses awake clock (5s, not 1m0s after a +60s wall-clock jump).
+    const child_id = try reviewerId(runtime, arena);
+    JumpClock.real_ms.store(1_700_000_000_000, .seq_cst);
+    JumpClock.awake_ms.store(0, .seq_cst);
+    runtime.noteChildCall(child_id, "tc-1", "read_file");
+    JumpClock.real_ms.store(1_700_000_060_000, .seq_cst);
+    JumpClock.awake_ms.store(5_000, .seq_cst);
+    const status = try runtime.statusOf(alloc, null);
+    defer alloc.free(status.body);
+    try expectBodyHas(status.body, ", in read_file for 5s");
 }

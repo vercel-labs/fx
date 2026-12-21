@@ -1330,17 +1330,6 @@ fn prepareTranscriptSourceInternal(
             try takeProjectionOmittingEntryFromMemo(self, alloc, focused_entry_id, omitted_entry_id.?, checkpoint)
         else
             try takeProjection(self, alloc, focused_entry_id, checkpoint);
-        if (comptime @hasDecl(@TypeOf(self.*), "sealFullToolGroup")) {
-            if (focused_entry_id == null and omitted_entry_id == null) {
-                if (liveToolRows(self)) |capacity| {
-                    if (self.sealFullToolGroup(projection.?.actions(), capacity)) {
-                        projection.?.deinit(alloc);
-                        projection = null;
-                        projection = try takeProjection(self, alloc, null, checkpoint);
-                    }
-                }
-            }
-        }
     }
     const entry_actions: []const transcript_blocks.EntryRenderAction = if (projection) |*value| value.actions() else &.{};
 
