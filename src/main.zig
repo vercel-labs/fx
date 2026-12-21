@@ -4401,6 +4401,8 @@ const App = struct {
         // the main-grid footer row, so any response from the alternate screen
         // is a guaranteed false mismatch; never begin while one is active.
         if (self.terminal.alternate_screen_owner != .none) return false;
+        // Provisional relative frames use virtual row coordinates until CPR settles.
+        if (self.shell.provisional_launch != null) return false;
         if (self.terminal_input_runtime.native_clear_probe.disabled() or
             self.terminal_input_runtime.native_clear_probe.active() or
             self.input_runtime.paste.active() or
@@ -4694,7 +4696,6 @@ const App = struct {
         const launch = &self.terminal_input_runtime.terminal_launch_cursor;
         if (launch.pollEventLoop(io_mod.milliTimestamp()) != null) {
             app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
-            self.shell.launch_provisional_top_row = null;
         }
     }
 
@@ -4702,7 +4703,6 @@ const App = struct {
         const launch = &self.terminal_input_runtime.terminal_launch_cursor;
         if (launch.noteFenceInEventLoop()) {
             app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
-            self.shell.launch_provisional_top_row = null;
         }
     }
 

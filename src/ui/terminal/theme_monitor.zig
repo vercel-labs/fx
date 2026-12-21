@@ -453,10 +453,31 @@ pub const Monitor = struct {
                 self.candidate_deadline_ms = 0;
                 switch (self.query_state) {
                     .awaiting_background => |*query| {
-                        query.background = .{
-                            .light = background.light,
-                            .rgb = background.rgb,
-                        };
+                        if (query.from_launch_probe) {
+                            // Startup sent one OSC 11 query: apply a real
+                            // answer at once without waiting for DA1, so
+                            // terminals that answer OSC 11 without DA1 still
+                            // get the right theme. Keep the probe open only to
+                            // consume a trailing DA1 fence and release the
+                            // held color-scheme request.
+                            query.background = null;
+                            self.unanswered_light = null;
+                            if (!(self.theme_dirty and self.notification_light != background.light)) {
+                                self.theme_dirty = false;
+                                self.read_held = false;
+                                self.notification_light = null;
+                                self.settled_update = .{
+                                    .light = background.light,
+                                    .rgb = background.rgb,
+                                    .from_launch_probe = true,
+                                };
+                            }
+                        } else {
+                            query.background = .{
+                                .light = background.light,
+                                .rgb = background.rgb,
+                            };
+                        }
                     },
                     else => {},
                 }
@@ -2039,4 +2060,26 @@ test "theme monitor settles launch background probe asynchronously and releases 
     try std.testing.expect(!fence_only.ownsInput());
     try std.testing.expect(fence_only.takeSettledUpdate() == null);
     try std.testing.expect(fence_only.takeHeldSchemeRequest());
+}
+
+test "theme monitor settles a launch OSC 11 reply even when the terminal never answers DA1" {
+    var monitor = Monitor{};
+    monitor.start();
+    monitor.noteLaunchBackgroundQuerySent(null, 1_000);
+    monitor.holdSchemeRequest();
+
+    // Terminal replies with light OSC 11 at 50 ms and never sends DA1.
+    for ("\x1b]11;rgb:ffff/ffff/ffff\x1b\\") |byte| {
+        try std.testing.expect(monitor.feed(byte, 1_050) != .forward);
+    }
+    const update = monitor.takeSettledUpdate() orelse return error.TestExpectedLightUpdate;
+    try std.testing.expect(update.light);
+    try std.testing.expect(update.from_launch_probe);
+    try std.testing.expectEqual(@as(u8, 0xff), update.rgb.?.r);
+
+    // Timeout releases the held scheme request without clobbering the settled theme.
+    monitor.poll(1_000 + background_response_timeout_ms);
+    try std.testing.expect(!monitor.ownsInput());
+    try std.testing.expect(monitor.takeHeldSchemeRequest());
+    try std.testing.expect(monitor.takeSettledUpdate() == null);
 }

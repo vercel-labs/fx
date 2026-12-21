@@ -47,6 +47,9 @@ pub const cursor_reply_deadline_ms: i64 = 1000;
 /// How long an unfinished ESC candidate waits in the event loop before
 /// flushing as ordinary input (matches `theme_monitor.response_idle_timeout_ms`).
 const candidate_idle_timeout_ms: i64 = 75;
+/// How long a complete first tagged CPR waits for its column-2 confirmation
+/// before flushing as ordinary input.
+const pending_pair_idle_timeout_ms: i64 = cursor_probe.response_idle_timeout_ms;
 
 /// The most bytes held while fx waits. A full hold ends the wait, and the
 /// bytes after it stay queued in the terminal, in order.
@@ -260,12 +263,12 @@ pub const LaunchCursor = struct {
         }
         switch (self.probe.feed(byte)) {
             .pending => {
-                self.candidate_deadline_ms = std.math.add(i64, now_ms, candidate_idle_timeout_ms) catch std.math.maxInt(i64);
+                self.candidate_deadline_ms = std.math.add(i64, now_ms, self.candidateIdleTimeoutMs()) catch std.math.maxInt(i64);
                 return .pending;
             },
             .forward => |bytes| {
                 self.candidate_deadline_ms = if (self.probe.candidate_len > 0 or self.probe.pending_response_len > 0)
-                    std.math.add(i64, now_ms, candidate_idle_timeout_ms) catch std.math.maxInt(i64)
+                    std.math.add(i64, now_ms, self.candidateIdleTimeoutMs()) catch std.math.maxInt(i64)
                 else
                     0;
                 return .{ .forward = bytes };
@@ -278,6 +281,13 @@ pub const LaunchCursor = struct {
             // `LaunchCursor` never enters `discarding_late`.
             .late_response => unreachable,
         }
+    }
+
+    fn candidateIdleTimeoutMs(self: *const LaunchCursor) i64 {
+        return if (self.probe.pending_response_len > 0 and self.probe.candidate_len == 0)
+            pending_pair_idle_timeout_ms
+        else
+            candidate_idle_timeout_ms;
     }
 
     /// Whether the event-loop listener holds an unfinished candidate or
@@ -294,11 +304,18 @@ pub const LaunchCursor = struct {
             self.giveUpEventLoop(.no_answer);
             return .no_answer;
         }
-        if ((self.probe.candidate_len > 0 or self.probe.pending_response_len > 0) and
-            now_ms >= self.candidate_deadline_ms)
-        {
-            self.probe.flushPendingCandidate();
-            self.candidate_deadline_ms = 0;
+        if (self.probe.candidate_len > 0 or self.probe.pending_response_len > 0) {
+            if (self.candidate_deadline_ms == 0) {
+                // Bytes arrived during `finishLaunchViewport`'s non-blocking
+                // drain before the event loop began; start their idle window
+                // now instead of flushing them on pass 1.
+                self.candidate_deadline_ms = std.math.add(i64, now_ms, self.candidateIdleTimeoutMs()) catch std.math.maxInt(i64);
+                return null;
+            }
+            if (now_ms >= self.candidate_deadline_ms) {
+                self.probe.flushPendingCandidate();
+                self.candidate_deadline_ms = 0;
+            }
         }
         return null;
     }
@@ -633,4 +650,28 @@ test "event-loop launch cursor listener stops at fence or deadline and defers pa
     try testing.expect(!timed_out.waiting());
     try testing.expectEqual(@as(?u8, 0x1b), timed_out.takeDeferredEventLoopByte());
     try testing.expect(timed_out.consumeDeferredEventLoopDispatch());
+}
+
+test "split launch cursor reply straddling launch drain and event loop completes without flushing first half" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(1_000);
+    // First half of the tagged CPR arrives during finishLaunchViewport's non-blocking drain.
+    feedAll(&launch, "\x1b[6;1R");
+    try testing.expect(launch.waiting());
+
+    // Event loop pass 1 runs 9 ms later: must NOT flush the pending first half.
+    try testing.expectEqual(@as(?Miss, null), launch.pollEventLoop(1_009));
+    try testing.expectEqual(@as(?u8, null), launch.takeDeferredEventLoopByte());
+
+    // Second half arrives 20 ms later in the event loop and completes the launch cursor position.
+    var got: ?Position = null;
+    for ("\x1b[6;2R") |byte| {
+        switch (launch.feedEventLoop(byte, 1_029)) {
+            .position => |pos| got = pos,
+            .pending => {},
+            .forward, .late_response => return error.TestUnexpectedResult,
+        }
+    }
+    try testing.expectEqual(Position{ .row = 6, .col = 1 }, got.?);
+    try testing.expect(!launch.waiting());
 }

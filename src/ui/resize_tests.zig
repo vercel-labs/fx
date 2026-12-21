@@ -8494,16 +8494,15 @@ test "provisional first frame draws before the launch cursor answer, then reanch
     h.vt.cursor_col = 1;
     try h.vt.feed(shell_line ++ "\r\n");
 
-    // First frame draws provisionally without waiting for CPR (at content_bottom - 1 = 19).
-    const provisional = h.shell.layout.content_bottom - ui_render.welcome_message_reserved_rows + 1;
-    try h.initStartupViewport(provisional, ui_render.welcome_message_reserved_rows);
-    h.shell.launch_provisional_top_row = h.shell.owned_top_row;
+    // First frame draws provisionally relative to the shell cursor without waiting for CPR.
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
     _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
     try h.renderTranscriptFrame();
     try std.testing.expectEqual(@as(u16, 0), try flushCountingScrolls(&h));
 
-    // Late CPR arrives reporting row 2: reanchor moves fx up under row 1 and clears the provisional band.
-    try std.testing.expect(h.shell.reanchorLaunchViewport(&h.metrics, 2));
+    // Late CPR arrives reporting row 2: settles onto physical row 2 with zero scroll and zero stale rows.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 2));
+    try std.testing.expectEqual(@as(u16, 2), h.shell.owned_top_row);
     try h.renderTranscriptFrame();
     try std.testing.expectEqual(@as(u16, 0), try flushCountingScrolls(&h));
 
@@ -8516,13 +8515,80 @@ test "provisional first frame draws before the launch cursor answer, then reanch
     try h.vt.rowTextTrimmed(2, &row_text);
     try std.testing.expect(std.mem.find(u8, row_text.items, "Run /help for commands") != null);
 
-    // Old provisional rows below the reanchored frame are blank.
-    var row: u16 = provisional;
+    var row: u16 = 19;
     while (row <= h.shell.layout.rows) : (row += 1) {
         row_text.clearRetainingCapacity();
         try h.vt.rowTextTrimmed(row, &row_text);
         try std.testing.expectEqualStrings("", row_text.items);
     }
+}
+
+test "provisional first frame does not overwrite shell lines near the bottom of the screen" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    for (1..21) |i| {
+        const line = try std.fmt.allocPrint(h.alloc, "SHELL-{d}\r\n", .{i});
+        defer h.alloc.free(line);
+        try h.vt.feed(line);
+    }
+
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+
+    // Every shell line from SHELL-19 and SHELL-20 must survive (not overwritten by provisional paint).
+    try expectGridContains(&h, "SHELL-19");
+    try expectGridContains(&h, "SHELL-20");
+
+    // Late CPR reports row 21: settles cleanly onto the true physical row without losing any shell line.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 21));
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+    try expectGridContains(&h, "SHELL-19");
+    try expectGridContains(&h, "SHELL-20");
+    try expectGridContains(&h, "Run /help for commands");
+}
+
+test "sending a prompt during provisional launch keeps zero blank rows when late CPR arrives" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    for (1..6) |i| {
+        const line = try std.fmt.allocPrint(h.alloc, "SHELL-{d}\r\n", .{i});
+        defer h.alloc.free(line);
+        try h.vt.feed(line);
+    }
+
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+
+    // User submits a prompt and receives a reply before the late CPR arrives.
+    const prompt = try h.alloc.dupe(u8, "hello before cpr");
+    _ = try h.shell.appendUserTurnOwned(h.alloc, .{ .text = prompt, .images = &.{} });
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "T1-ANSWER-OK\n", .subagent_status);
+    try h.renderTranscriptFrame();
+    const scrolled = try flushCountingScrolls(&h);
+
+    // Late CPR reports row 6: fx must sit right below SHELL-5 with 0 empty rows.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 6));
+    try std.testing.expectEqual(@as(u16, 6), h.shell.owned_top_row);
+    try h.renderTranscriptFrame();
+    const scrolled2 = try flushCountingScrolls(&h);
+    try std.testing.expectEqual(@as(u16, 0), scrolled + scrolled2);
+
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    try h.vt.rowTextTrimmed(5, &row_text);
+    try std.testing.expectEqualStrings("SHELL-5", row_text.items);
+    row_text.clearRetainingCapacity();
+    try h.vt.rowTextTrimmed(6, &row_text);
+    try std.testing.expect(std.mem.find(u8, row_text.items, "Run /help for commands") != null);
 }
 
 test "settled resize reflows recorded entries instead of a poisoned cache" {

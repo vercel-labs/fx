@@ -854,13 +854,12 @@ const LaunchViewportConfig = struct {
 pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
     const resolved = nonBlockingLaunchCursor(cfg);
     if (resolved.provisional) {
-        const reserve_rows = @min(cfg.startup_min_body_rows, cfg.shell.layout.content_bottom);
-        const provisional_row = if (reserve_rows > 0)
-            cfg.shell.layout.content_bottom - reserve_rows + 1
-        else
-            cfg.shell.layout.content_bottom;
-        try cfg.shell.initViewportWithReservedRows(cfg.metrics, provisional_row, cfg.startup_min_body_rows);
-        cfg.shell.launch_provisional_top_row = if (cfg.takes_over_screen) null else cfg.shell.owned_top_row;
+        if (cfg.takes_over_screen) {
+            cfg.shell.provisional_launch = null;
+            try cfg.shell.initViewportWithReservedRows(cfg.metrics, 1, cfg.startup_min_body_rows);
+        } else {
+            try cfg.shell.initProvisionalLaunchViewport(cfg.metrics, cfg.startup_min_body_rows);
+        }
         return;
     }
 
@@ -886,21 +885,23 @@ pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
         &launch_start_row,
         cfg.startup_min_body_rows,
     );
-    cfg.shell.launch_provisional_top_row = null;
+    cfg.shell.provisional_launch = null;
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
 }
 
 /// Applies a launch cursor reply that arrived in the event loop after
-/// `finishLaunchViewport` opened a provisional viewport. Before the first frame
-/// commits, this pushes scrollback if the shell was near the bottom; after the
-/// first frame commits, it reanchors inline if nothing has scrolled yet.
+/// `finishLaunchViewport` opened a provisional relative viewport. Before the
+/// first frame commits, this pushes scrollback if the shell was near the
+/// bottom; after the first frame commits, it shifts `shadow_vt` and
+/// `owned_top_row` onto the true physical row without flickering or losing
+/// shell lines.
 pub fn applyLateLaunchCursorPosition(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     cursor: CursorPosition,
     takes_over_screen: bool,
 ) !void {
-    if (shell.launch_provisional_top_row == null) return;
+    if (shell.provisional_launch == null) return;
     const start_row = shell_runtime.normalizeStartCursor(shell.layout, cursor).row;
     if (cursor.row == 0 or cursor.row > shell.layout.rows) {
         debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
@@ -921,11 +922,11 @@ pub fn applyLateLaunchCursorPosition(
             &launch_start_row,
             shell.min_visible_viewport_rows,
         );
-        shell.launch_provisional_top_row = null;
+        shell.provisional_launch = null;
         try shell.initViewportWithReservedRows(metrics, launch_start_row, effective_min);
         return;
     }
-    _ = shell.reanchorLaunchViewport(metrics, start_row);
+    _ = shell.settleProvisionalLaunchWithRow(metrics, start_row);
 }
 
 /// Traces `launch_cursor_unknown` once when the launch cursor listener gives up
@@ -1969,7 +1970,20 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     }
 
     var cursor_buf: [32]u8 = undefined;
-    if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
+    if (shell.provisional_launch) |state| {
+        if (state.band_rows > 0) {
+            const target_rel: u16 = shutdownCleanupRow(shell) -| 1;
+            if (state.cursor_rel_row > target_rel) {
+                const move = std.fmt.bufPrint(&cursor_buf, "\x1b[{d}A\r", .{state.cursor_rel_row - target_rel}) catch "\r";
+                _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+            } else if (target_rel > state.cursor_rel_row) {
+                const move = std.fmt.bufPrint(&cursor_buf, "\x1b[{d}B\r", .{target_rel - state.cursor_rel_row}) catch "\r";
+                _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+            } else {
+                _ = writeLifecycleTerminalBytes(shell, metrics, "\r") catch {};
+            }
+        }
+    } else if (ui_terminal.moveCursorSequence(&cursor_buf, shutdownCleanupRow(shell), 1)) |cursor| {
         _ = writeLifecycleTerminalBytes(shell, metrics, cursor) catch {};
     } else |_| {}
     const cleanup = "\x1b[J\x1b[?25h";
@@ -3188,7 +3202,8 @@ test "finishLaunchViewport does not wait for a silent terminal before the first 
 
     try std.testing.expect(elapsed_ms < 200);
     try std.testing.expect(launch.waiting());
-    try std.testing.expectEqual(@as(u16, 44), shell.owned_top_row);
+    try std.testing.expect(shell.provisional_launch != null);
+    try std.testing.expectEqual(@as(u16, 1), shell.owned_top_row);
     try std.testing.expectEqualStrings("", bytes);
 }
 

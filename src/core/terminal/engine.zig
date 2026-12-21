@@ -2908,6 +2908,76 @@ pub const Grid = struct {
         }
     }
 
+    /// Returns true if `row` (1-based) contains any non-blank cell.
+    pub fn rowHasContent(self: Grid, row: u16) bool {
+        if (row == 0 or row > self.rows) return false;
+        return lastWrittenColumn(self, row) > 0;
+    }
+
+    /// Writes a single row from column 1 to its last non-blank column without
+    /// emitting any absolute cursor row address (`CUP`), for provisional
+    /// launch frames rendered relative to the shell's cursor.
+    pub fn writeRowRelative(self: Grid, row: u16, out: *std.Io.Writer) !void {
+        try out.writeAll("\r\x1b[0m\x1b[K");
+        if (row == 0 or row > self.rows) return;
+        const last = lastWrittenColumn(self, row);
+        if (last == 0) return;
+
+        const base = self.rowBase(row);
+        var cur_style: Style = .{};
+        var cur_hyperlink: u32 = 0;
+        var col: u16 = 1;
+        var after_regional_indicator = false;
+        while (col <= last) {
+            const cell = self.cells[base + col - 1];
+            if (cell.width == 0) {
+                col += 1;
+                continue;
+            }
+            if (!cell.style.eql(cur_style)) {
+                try emitSgrTransition(out, cell.style);
+                cur_style = cell.style;
+            }
+            if (cell.style.hyperlink_id != cur_hyperlink) {
+                try emitHyperlinkTransition(out, self, cur_hyperlink, cell.style.hyperlink_id);
+                cur_hyperlink = cell.style.hyperlink_id;
+            }
+            if (cell.codepoint == '│') try out.print("\x1b[{d}G", .{col});
+            if (after_regional_indicator and display_width.isRegionalIndicator(cell.codepoint)) {
+                try out.print("\x1b[{d}G", .{col});
+            }
+            const suffix = self.combiningSuffix(cell.combining_suffix_id);
+            const guard_margin_suffix = !self.autowrap and
+                cell.width == 2 and
+                col + 1 == self.cols and
+                suffix != null;
+            if (guard_margin_suffix) try out.writeAll("\x1b[?7h");
+            const disputed_width = suffix != null and hasVariationSelector(suffix.?);
+            if (disputed_width and cell.width == 2) try out.writeAll("\x1b[2X");
+            try emitCodepoint(out, cell.codepoint);
+            after_regional_indicator = display_width.isRegionalIndicator(cell.codepoint);
+            if (suffix) |bytes| {
+                try out.writeAll(bytes);
+            }
+            if (guard_margin_suffix) try out.writeAll("\x1b[?7l");
+            col += cell.width;
+            if (col <= last and disputed_width) {
+                try out.print("\x1b[{d}G", .{col});
+            }
+        }
+        if (!cur_style.eql(.{})) try out.writeAll("\x1b[0m");
+        if (cur_hyperlink != 0) try out.writeAll("\x1b]8;;\x1b\\");
+    }
+
+    /// Shifts every row down by `shift` rows, clearing the top `shift` rows,
+    /// and shifts the cursor row by the same amount. Used when a provisional
+    /// launch settles onto its true physical `owned_top_row`.
+    pub fn shiftRowsDown(self: *Grid, shift: u16) void {
+        if (shift == 0 or self.rows == 0) return;
+        self.scrollDown(1, self.rows, shift);
+        self.cursor_row = @min(self.rows, self.cursor_row +| shift);
+    }
+
     /// Dump the full grid as `| row |\n` lines for golden assertions.
     pub fn snapshot(self: Grid, out: *std.ArrayList(u8)) !void {
         var r: u16 = 1;

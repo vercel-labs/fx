@@ -177,6 +177,12 @@ const SurfaceFrameShell = struct {
     ) !void {
         try self.invalidation_owner.recordFrameInvalidation(range);
     }
+
+    pub fn provisionalLaunchState(
+        self: *SurfaceFrameShell,
+    ) ?*?render_engine.terminal_diff.ProvisionalRelativeState {
+        return self.output.provisionalLaunchState();
+    }
 };
 
 const RenderReconciliation = union(enum) {
@@ -876,17 +882,18 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
                 @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
             }
-            if (from_launch_probe and !switching and comptime @hasDecl(@TypeOf(app.shell), "canRepaintLaunchThemeInline")) {
-                if (app.shell.canRepaintLaunchThemeInline()) {
-                    app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
-                        debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason=launch_theme_probe", .{@errorName(err)});
-                    };
-                    if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
-                        @import("app_agents_runtime.zig").Runtime(App).redrawHiddenTranscripts(app);
-                    }
-                    app.shell.repaintInlineInActiveStyles();
-                    return resolved_target != null;
+            if (from_launch_probe and !switching and comptime @hasDecl(@TypeOf(app.shell), "repaintInlineInActiveStyles")) {
+                // A late launch background probe reply must never emit
+                // `ESC[2J ESC[3J` and wipe pre-fx shell scrollback: repaint
+                // the visible viewport inline in the new styles instead.
+                app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
+                    debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason=launch_theme_probe", .{@errorName(err)});
+                };
+                if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
+                    @import("app_agents_runtime.zig").Runtime(App).redrawHiddenTranscripts(app);
                 }
+                app.shell.repaintInlineInActiveStyles();
+                return resolved_target != null;
             }
             try redrawTranscriptsInNewStyles(app, "transcript_redrawn_in_new_theme");
             return resolved_target != null;
@@ -1412,8 +1419,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
             // Apply any launch background probe reply that arrived during the
-            // first pass's input read before painting frame 1, and fit short
-            // provisional resumes so frame 1 does not scroll blank rows.
+            // first pass's input read before painting frame 1.
             if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
                 if (!app.shell.has_committed_frame) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
@@ -1426,9 +1432,6 @@ pub fn Runtime(comptime App: type) type {
                                 try applyThemeUpdateWithOrigin(app, update.light, update.rgb, update.from_launch_probe);
                             }
                         }
-                    }
-                    if (comptime @hasDecl(@TypeOf(app.shell), "adjustProvisionalLaunchTopBeforeFirstFrame")) {
-                        app.shell.adjustProvisionalLaunchTopBeforeFirstFrame();
                     }
                 }
             }
@@ -3794,6 +3797,73 @@ const RetintRecordingShell = struct {
     pub fn markTranscriptContentDirty(_: *RetintRecordingShell) void {}
     pub fn requestTerminalReset(_: *RetintRecordingShell, _: anytype) !void {}
 };
+
+test "late launch theme reply after scrollback repaints inline without requesting a terminal reset" {
+    const saved = shared_theme.current();
+    const saved_source = shared_theme.currentSource();
+    const saved_bg = ui_render.activeTerminalBackground();
+    const saved_light = ui_render.is_light;
+    defer {
+        shared_theme.restoreSource(saved_source);
+        ui_render.applyTheme(saved, saved_bg);
+        ui_render.is_light = saved_light;
+    }
+
+    const alloc = std.testing.allocator;
+    shared_theme.setSource(null, .none);
+    ui_render.initTheme(false, null);
+
+    var shell = transcript_runtime.TranscriptRuntime{
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{ .top_row = 1, .bottom_row = 20, .start_line = 10, .partial_skip_rows = 0, .line_count = 20 },
+        .visual_offset = 10,
+        .history_visual_offset = 10,
+        .total_visual_rows = 30,
+        .flow = &.{},
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+    } };
+    shell.detached_commit_alloc = alloc;
+
+    const LaunchThemeApp = struct {
+        alloc: std.mem.Allocator,
+        shell: transcript_runtime.TranscriptRuntime,
+        metrics: types.Metrics = .{},
+        pacer: struct {
+            pub fn retintForTheme(_: *@This(), _: std.mem.Allocator, _: shared_theme.Theme, _: shared_theme.Theme) !void {}
+        } = .{},
+    };
+    var app = LaunchThemeApp{ .alloc = alloc, .shell = shell };
+    // Avoid double-deinit of the moved struct; `app.shell` now owns it.
+    shell = .{};
+    defer app.shell.deinit(alloc);
+
+    try Runtime(LaunchThemeApp).applyThemeUpdateWithOrigin(
+        &app,
+        true,
+        .{ .r = 0xff, .g = 0xff, .b = 0xff },
+        true,
+    );
+    try std.testing.expect(ui_render.is_light);
+    try std.testing.expect(!app.shell.terminal_reset_pending);
+}
 
 /// Answers the background read a switch out of a pinned theme wrote:
 /// `replies` (the background reply, a report, or none) with the fence, then

@@ -1027,12 +1027,14 @@ OthersUnchanged == UNCHANGED <<screen, sb, preLost, ledger, live, liveFinal, car
                    /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
 
 \* First frame draws immediately without waiting for the launch cursor answer:
-\* fx opens a provisional band at the footer row (`Max(P, S - 1)`) without
-\* scrolling the shell, and keeps listening for the late answer.
+\* in `launch_design`, fx renders relative to the shell's cursor right below
+\* the `P` shell rows (`pres' = P`), never overwriting shell text or inventing
+\* blank rows (`terminal_diff.zig` `flushProvisionalRelativeFrame`). The mutant
+\* draws at the absolute fallback row `Max(P, S - 1)` and forgets to reanchor.
 ProvisionalFirstFrame ==
     /\ LaunchNonBlocking
     /\ launch = "asking" /\ ~fenced /\ sb = <<>>
-    /\ LET provPres == Max(P, S - 1)
+    /\ LET provPres == IF Variant = "mutant_launch_no_reanchor" THEN Max(P, S - 1) ELSE P
            provOwned == S - provPres
        IN /\ launch' = "provisional"
           /\ pres' = provPres
@@ -1079,11 +1081,17 @@ LateCursorReply ==
     /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
 
 \* No answer within cursor_reply_deadline_ms, as from a terminal that
-\* ignores the query: fx guesses, and the design traces it.
+\* ignores the query: fx traces `launch_cursor_unknown`; a relative provisional
+\* launch (`launch_design` in `"provisional"`) keeps its shell-relative rows
+\* with zero invented blank rows.
 NoCursorReply ==
     /\ launch \in {"asking", "provisional"}
     /\ answered' = FALSE
-    /\ Guess(Variant \in {"launch_design", "launch_before_fence", "mutant_fence_drops_answer", "mutant_launch_no_reanchor"})
+    /\ IF Variant = "launch_design" /\ launch = "provisional"
+       THEN /\ launch' = "guessed"
+            /\ traced' = TRUE
+            /\ UNCHANGED <<pres, invented>>
+       ELSE Guess(Variant \in {"launch_design", "launch_before_fence", "mutant_fence_drops_answer", "mutant_launch_no_reanchor"})
     /\ UNCHANGED fenced /\ OthersUnchanged
 
 \* The terminal ignores the cursor query and answers the theme probe's
@@ -1093,7 +1101,11 @@ FenceFirst ==
     /\ launch \in {"asking", "provisional"} /\ ~fenced
     /\ fenced' = TRUE /\ answered' = FALSE
     /\ IF FenceEndsWait
-       THEN Guess(TRUE)
+       THEN IF Variant = "launch_design" /\ launch = "provisional"
+            THEN /\ launch' = "guessed"
+                 /\ traced' = TRUE
+                 /\ UNCHANGED <<pres, invented>>
+            ELSE Guess(TRUE)
        ELSE UNCHANGED <<launch, pres, invented, traced>>
     /\ OthersUnchanged
 
