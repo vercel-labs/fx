@@ -21,6 +21,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
+const credential_authority = @import("../auth/credential_authority.zig");
 const session_usage = @import("../session_usage/session_usage.zig");
 const session_adapter = @import("session_adapter.zig");
 const session_codec = @import("session_codec.zig");
@@ -729,6 +730,24 @@ pub const SessionSink = union(enum) {
         };
     }
 
+    /// Persists the session's v2 credential authority digest in its sidecar
+    /// file when backed by the native session log. Deferred until the session
+    /// is saved on disk. No-op on other stores.
+    pub fn setCredentialIdentity(self: SessionSink, identity: ?credential_authority.Identity) !void {
+        switch (self) {
+            .none, .snapshot_store, .journal => {},
+            .v2 => |log| try log.setCredentialIdentity(identity),
+        }
+    }
+
+    /// The session's persisted v2 credential authority digest, or null.
+    pub fn savedCredentialIdentity(self: SessionSink) ?credential_authority.Identity {
+        return switch (self) {
+            .none, .snapshot_store, .journal => null,
+            .v2 => |log| log.savedCredentialIdentity(),
+        };
+    }
+
     /// The session's preferences changed to `preferences`.
     pub fn preferencesChanged(self: SessionSink, preferences: session_codec.DurableSessionPreferences) !void {
         switch (self) {
@@ -1420,7 +1439,7 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
     next.permission_state = permission_state;
     next.context_history_start = 0;
     next.conversation_language = runtime.languageSnapshot();
-    next.credential_identity = runtime.lastCredentialIdentity() orelse runtime.savedCredentialIdentity();
+    next.credential_identity = runtime.savedCredentialIdentity();
     next.updated_at_ms = live.now_ms;
     const choices = session_codec.runChoices(.{
         // A model the session chose is kept only with a provider that
@@ -1712,8 +1731,7 @@ test "a snapshot store saves a speed change as the session log does, whatever th
     }
 }
 
-test "snapshot sink takeLive copies runtime credential identity and round-trips through session_codec" {
-    const credential_authority = @import("../auth/credential_authority.zig");
+test "snapshot sink takeLive copies runtime saved credential identity without emitting it in codec" {
     const alloc = std.testing.allocator;
     const Saves = struct {
         fn commit(a: Allocator, _: session_codec.DurableSessionState, _: ?[]const u8) anyerror![]u8 {
@@ -1725,12 +1743,6 @@ test "snapshot sink takeLive copies runtime credential identity and round-trips 
         .account_id = "acct_saved",
         .grant_id = null,
         .team_id = "team_1",
-    }).?;
-    const last = credential_authority.deriveFor(.{
-        .source = .fx_login,
-        .account_id = "acct_last",
-        .grant_id = null,
-        .team_id = "team_2",
     }).?;
 
     var sink = init_sink: {
@@ -1771,27 +1783,23 @@ test "snapshot sink takeLive copies runtime credential identity and round-trips 
         .now_ms = 3,
     };
 
-    // Absent when runtime has neither last nor saved identity.
+    // Absent when runtime has no saved identity.
     try sink.wholeSessionChanged(&runtime, live);
     try std.testing.expect(sink.savedSnapshot().?.credential_identity == null);
 
-    // Falls back to savedCredentialIdentity when lastCredentialIdentity is null.
+    // Copies savedCredentialIdentity in memory; session_codec omits it on encode.
     runtime.setSavedCredentialIdentity(saved);
     try sink.wholeSessionChanged(&runtime, live);
     try std.testing.expect(sink.savedSnapshot().?.credential_identity.?.eql(saved));
 
-    // Prefers lastCredentialIdentity over savedCredentialIdentity and round-trips through codec.
-    runtime.setLastCredentialIdentity(last);
-    try sink.wholeSessionChanged(&runtime, live);
-    try std.testing.expect(sink.savedSnapshot().?.credential_identity.?.eql(last));
-
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
     _ = try session_codec.encodeState(sink.savedSnapshot().?.*, &encoded.writer);
+    try std.testing.expect(std.mem.find(u8, encoded.written(), "\"credential_identity\"") == null);
     var reader = std.Io.Reader.fixed(encoded.written());
     var decoded = try session_codec.decodeState(alloc, &reader, .{});
     defer decoded.deinit(alloc);
-    try std.testing.expect(decoded.credential_identity.?.eql(last));
+    try std.testing.expect(decoded.credential_identity == null);
 }
 
 test "a journal sink writes each fact as its journal event, and its store waits for the host" {

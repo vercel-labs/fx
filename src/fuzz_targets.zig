@@ -198,7 +198,6 @@ test {
     _ = @import("core/auth/credential_authority.zig");
     _ = @import("core/auth/jwt_claims.zig");
     _ = @import("core/auth/oauth_transport.zig");
-    _ = @import("core/auth/storage_namespace.zig");
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/shared/profile_paths.zig");
 }

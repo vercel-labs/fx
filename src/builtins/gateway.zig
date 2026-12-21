@@ -3516,7 +3516,7 @@ fn fetchModelCatalogResponse(
     );
     defer alloc.free(model_catalog_url);
 
-    const file = gateway_endpoint.requestFile();
+    const file = if (access != .host_managed) gateway_endpoint.requestFile() else null;
     const fresh = if (access == .authenticated and gateway_endpoint.isSet())
         try gateway_endpoint.loadKey(alloc)
     else if (file) |name|

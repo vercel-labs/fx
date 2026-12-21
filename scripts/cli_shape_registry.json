@@ -339,10 +339,6 @@
       "job": "test",
       "stability": "internal"
     },
-    "FX_TEST_KEYCHAIN_PATH": {
-      "job": "test",
-      "stability": "internal"
-    },
     "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
       "job": "test",
       "stability": "internal"

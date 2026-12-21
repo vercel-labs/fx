@@ -162,9 +162,7 @@ test {
     _ = @import("core/app/usage_host.zig");
     _ = @import("core/auth/api_key_validator.zig");
     _ = @import("core/auth/auth_runtime.zig");
-    _ = @import("core/auth/auth_service.zig");
     _ = @import("core/auth/auth_transition.zig");
-    _ = @import("core/auth/auth_vault.zig");
     _ = @import("core/auth/browser_callback.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
     _ = @import("core/auth/chatgpt_session.zig");

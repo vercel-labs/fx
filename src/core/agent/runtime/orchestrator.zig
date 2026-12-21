@@ -6693,27 +6693,8 @@ fn deriveCredentialIdentity(
     });
 }
 
-fn savedCredentialIdentity(
-    lifecycle: LifecycleContext,
-    config: Config,
-    job: QueuedPrompt,
-    agent: *const runtime_agent.Agent,
-) ?credential_authority.Identity {
-    _ = .{ &lifecycle, &config, &job, agent };
-    if (comptime @hasField(LifecycleContext, "saved_credential_identity")) {
-        return lifecycle.saved_credential_identity;
-    }
-    if (comptime @hasField(Config, "saved_credential_identity")) {
-        return config.saved_credential_identity;
-    }
-    if (comptime @hasField(QueuedPrompt, "saved_credential_identity")) {
-        return job.saved_credential_identity;
-    }
-    if (comptime @hasField(runtime_agent.Agent, "saved_credential_identity")) {
-        return agent.saved_credential_identity;
-    }
-    if (job.resumed.checkpoint) |checkpoint| return checkpoint.authority.credential_identity;
-    return null;
+fn savedCredentialIdentity(lifecycle: LifecycleContext) ?credential_authority.Identity {
+    return lifecycle.saved_credential_identity;
 }
 
 /// Returns the session ID sent on a provider request. Rotates the ID into `buf`
@@ -14703,7 +14684,7 @@ fn processQueuedPromptLoop(
                     const compaction_session_id = requestSessionIdForAuthority(
                         &compaction_session_id_buf,
                         lifecycle.scope.session_id,
-                        savedCredentialIdentity(lifecycle, config, job, agent),
+                        savedCredentialIdentity(lifecycle),
                         deriveCredentialIdentity(job.credential_source, job.account_id, job.gateway_team),
                     );
                     var summary_model: runtime_text_completion.CompactorCaller = .{
@@ -15102,7 +15083,7 @@ fn processQueuedPromptLoop(
             const request_session_id = requestSessionIdForAuthority(
                 &scoped_session_id_buf,
                 lifecycle.scope.session_id,
-                savedCredentialIdentity(lifecycle, config, job, agent),
+                savedCredentialIdentity(lifecycle),
                 deriveCredentialIdentity(job.credential_source, job.account_id, job.gateway_team),
             );
             var model_request = agent_stream_provider.ModelRequest{

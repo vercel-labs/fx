@@ -670,6 +670,9 @@ fn command_arg(owned: Allocator, value: std.json.Value, is_program: bool, mod_di
 const denied_env_names = [_][]const u8{
     "AI_GATEWAY_API_KEY",
     "VERCEL_OIDC_TOKEN",
+    "VERCEL_TOKEN",
+    "VERCEL_AUTH_TOKEN",
+    "TYPESAFE_API_KEY",
     "GEMINI_API_KEY",
     "FX_AI_GATEWAY_API_KEY",
     "FX_GEMINI_API_KEY",
@@ -1232,9 +1235,15 @@ test "configured provider denies fx's own credential env vars while allowing FX_
     for ([_][]const u8{
         "AI_GATEWAY_API_KEY",
         "VERCEL_OIDC_TOKEN",
+        "VERCEL_TOKEN",
+        "VERCEL_AUTH_TOKEN",
+        "TYPESAFE_API_KEY",
+        "GEMINI_API_KEY",
         "FX_AI_GATEWAY_API_KEY",
         "FX_GEMINI_API_KEY",
         "FX_API_KEY",
+        "vercel_token",
+        "gemini_api_key",
     }) |denied| {
         const bearer_json = try alloc.print(
             "{{\"custom\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"bearer\",\"env\":\"{s}\"}}}}}}",

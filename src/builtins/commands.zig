@@ -38,7 +38,7 @@ fn inCatalogOrder(comptime docs: []const command_specs.SubcommandDoc) [provider_
     return ordered;
 }
 
-pub const login_usage = "login [" ++ provider_catalog.slug_choices ++ "] [--api-key] [--api-key-stdin] [--skip-verify]";
+pub const login_usage = "login [" ++ provider_catalog.slug_choices ++ "] [--api-key]";
 pub const logout_usage = "logout [" ++ provider_catalog.slug_choices ++ "] [--disconnect]";
 
 const login_providers = inCatalogOrder(&.{
@@ -50,8 +50,6 @@ const login_providers = inCatalogOrder(&.{
 
 const login_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--api-key", .description = "Paste an AI Gateway or Gemini API key instead of signing in through the browser" },
-    .{ .flag = "--api-key-stdin", .description = "Read an AI Gateway API key from stdin without a terminal" },
-    .{ .flag = "--skip-verify", .description = "Save an AI Gateway API key without verifying it online" },
 };
 
 const google_login_options = [_]command_specs.OptionDoc{
@@ -566,7 +564,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .teams,
         .token = "teams",
-        .usage = "teams [slug]",
+        .usage = "teams",
         .summary = "Choose the Vercel team used by AI Gateway",
     },
     .{
@@ -734,7 +732,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .kind = .models, .usage = "models" },
     } },
     .{ .entries = &.{
-        .{ .kind = .teams, .usage = "teams [slug]", .summary = "Choose a Vercel AI Gateway team" },
+        .{ .kind = .teams, .usage = "teams", .summary = "Choose a Vercel AI Gateway team" },
         .{ .kind = .credits, .usage = "credits|balance", .summary = "Show Vercel AI Gateway credits" },
     } },
     .{ .entries = &.{

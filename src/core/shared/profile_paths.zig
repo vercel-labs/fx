@@ -152,8 +152,9 @@ fn statDevIno(io: std.Io, path: []const u8) ?CanonicalPath.DevIno {
     }
 }
 
-/// Canonicalizes an absolute path by resolving `realpath` on POSIX (or on the
-/// deepest existing ancestor when the leaf does not yet exist) together with
+/// Canonicalizes an absolute path by resolving `realpath` on POSIX (or walking
+/// components left-to-right from `/` when the leaf does not yet exist, so `..`
+/// pops from a preceding symlink's target rather than its parent) together with
 /// its optional `(dev, ino)` identity. On non-POSIX targets such as
 /// `wasm32-wasi`, returns the lexically resolved path only. Caller owns the
 /// returned `CanonicalPath` and must call `deinit(alloc)`.
@@ -173,45 +174,47 @@ fn canonicalizePath(alloc: Allocator, io: std.Io, raw: []const u8) !CanonicalPat
         else => return err,
     }
 
-    const lexical = try std.Io.Dir.path.resolveAlloc(alloc, &.{raw});
-    defer alloc.free(lexical);
+    var current = try alloc.dupe(u8, "/");
+    errdefer alloc.free(current);
+    var exists = true;
 
-    var tail: std.ArrayList([]const u8) = .empty;
-    defer tail.deinit(alloc);
-
-    var cursor: []const u8 = lexical;
-    while (true) {
-        if (io_mod.realpathAlloc(alloc, cursor)) |real_ancestor| {
-            if (tail.items.len == 0) {
-                return .{
-                    .path = real_ancestor,
-                    .dev_ino = statDevIno(io, real_ancestor),
-                };
+    var it = std.mem.splitScalar(u8, raw, '/');
+    while (it.next()) |segment| {
+        if (segment.len == 0 or std.mem.eql(u8, segment, ".")) continue;
+        if (std.mem.eql(u8, segment, "..")) {
+            if (std.mem.eql(u8, current, "/")) continue;
+            const parent = std.Io.Dir.path.dirname(current) orelse "/";
+            const next = try alloc.dupe(u8, parent);
+            alloc.free(current);
+            current = next;
+            continue;
+        }
+        const candidate = try std.Io.Dir.path.join(alloc, &.{ current, segment });
+        if (exists) {
+            if (io_mod.realpathAlloc(alloc, candidate)) |resolved| {
+                alloc.free(candidate);
+                alloc.free(current);
+                current = resolved;
+            } else |err| switch (err) {
+                error.FileNotFound => {
+                    exists = false;
+                    alloc.free(current);
+                    current = candidate;
+                },
+                else => {
+                    alloc.free(candidate);
+                    return err;
+                },
             }
-            defer alloc.free(real_ancestor);
-            var parts: std.ArrayList([]const u8) = .empty;
-            defer parts.deinit(alloc);
-            try parts.ensureTotalCapacity(alloc, 1 + tail.items.len);
-            parts.appendAssumeCapacity(real_ancestor);
-            var i = tail.items.len;
-            while (i > 0) {
-                i -= 1;
-                parts.appendAssumeCapacity(tail.items[i]);
-            }
-            return .{
-                .path = try std.Io.Dir.path.join(alloc, parts.items),
-                .dev_ino = null,
-            };
-        } else |err| switch (err) {
-            error.FileNotFound => {
-                const parent = std.Io.Dir.path.dirname(cursor) orelse return error.FileNotFound;
-                const base = std.Io.Dir.path.basename(cursor);
-                if (base.len > 0) try tail.append(alloc, base);
-                cursor = parent;
-            },
-            else => return err,
+        } else {
+            alloc.free(current);
+            current = candidate;
         }
     }
+    return .{
+        .path = current,
+        .dev_ino = if (exists) statDevIno(io, current) else null,
+    };
 }
 
 /// Returns whether two absolute paths refer to the same canonical location,
@@ -764,6 +767,38 @@ test "canonicalizePath resolves symlink ancestors, missing leaves, and default F
     try std.testing.expect(!(try isCanonicalFxHomeHomeOrAncestor(alloc, io, link_parent, null)));
 }
 
+test "canonicalizePath pops dot-dot after resolving preceding symlink target" {
+    if (comptime !is_posix_fs or !builtin.link_libc) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "other/sub");
+    try tmp.dir.createDirPath(io, "holder");
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    const target = try std.Io.Dir.path.join(alloc, &.{ base, "other", "sub" });
+    defer alloc.free(target);
+    tmp.dir.symLink(io, target, "holder/link", .{ .is_directory = true }) catch |err| {
+        if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
+        return err;
+    };
+
+    const raw = try std.Io.Dir.path.join(alloc, &.{ base, "holder", "link", "..", ".fx" });
+    defer alloc.free(raw);
+    const expected = try std.Io.Dir.path.join(alloc, &.{ base, "other", ".fx" });
+    defer alloc.free(expected);
+    const wrong = try std.Io.Dir.path.join(alloc, &.{ base, "holder", ".fx" });
+    defer alloc.free(wrong);
+
+    const canon = try canonicalizePath(alloc, io, raw);
+    defer canon.deinit(alloc);
+    try std.testing.expectEqualStrings(expected, canon.path);
+    try std.testing.expect(!std.mem.eql(u8, wrong, canon.path));
+    try std.testing.expect(canon.dev_ino == null);
+}
+
 const fx_home_canonical_alias_buffer_bytes = 256;
 
 fn checkFxHomeFuzzCase(alloc: Allocator, value: []const u8, home: ?[]const u8) !void {
@@ -824,5 +859,5 @@ test "fx_home_canonical_alias: useFxHome rejects home and ancestor aliases on fu
         "/a/b/c/..\x00/a/b/d",
         "/a/b/c2\x00/a/b/c",
     });
-    try std.testing.fuzz({}, fuzzFxHomeCanonicalAlias, .{ .corpus = &seeds });
+    try std.testing.fuzz({}, fuzzFxHomeCanonicalAlias, .{ .corpus = &(seeds ++ @import("fuzz_corpus").fx_home_canonical_alias.*) });
 }

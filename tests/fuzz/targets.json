@@ -267,7 +267,6 @@
     {"name": "settings_partial_recovery", "module": "fx", "test": "settings_partial_recovery: partial settings recovery never fails fatally on fuzzed JSON", "iterations": 100000},
     {"name": "credential_roundtrip_size", "module": "fx", "test": "credential_roundtrip_size: serialized session validation and round-trip hold on fuzzed bytes", "iterations": 100000},
     {"name": "fx_home_canonical_alias", "module": "fx", "test": "fx_home_canonical_alias: useFxHome rejects home and ancestor aliases on fuzzed paths", "iterations": 200000},
-    {"name": "storage_key_injective", "module": "fx", "test": "storage_key_injective: StorageKey encoding is deterministic and collision-free on fuzzed keys", "iterations": 200000},
     {"name": "jwt_claims_parse", "module": "fx", "test": "jwt_claims_parse: JWT claims parser decodes or refuses fuzzed tokens cleanly", "iterations": 200000},
     {"name": "oauth_discovery_and_opener_url", "module": "fx", "test": "oauth_discovery_and_opener_url: OAuth endpoint and opener URL checks stay safe on fuzzed URLs", "iterations": 200000},
     {"name": "redaction_unicode_escapes", "module": "fx", "test": "redaction_unicode_escapes: ASCII unicode escape decoding stays bounded on fuzzed bytes", "iterations": 200000},

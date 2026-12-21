@@ -461,23 +461,28 @@ function createRuntime(options) {
       return buf.length > limit ? null : buf;
     }
     const reader = response.body.getReader();
+    const onAbort = () => { void cancelReader(reader); };
+    if (signal?.aborted) { onAbort(); return new Uint8Array(0); }
+    signal?.addEventListener("abort", onAbort, { once: true });
     const chunks = [];
     let total = 0;
     try {
       for (;;) {
-        if (signal.aborted) { void cancelReader(reader); return new Uint8Array(0); }
+        if (signal?.aborted) { onAbort(); return new Uint8Array(0); }
         const { done, value } = await reader.read();
         if (done) break;
         if (!value?.byteLength) continue;
         const chunk = value instanceof Uint8Array
           ? value
           : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-        if ((total += chunk.byteLength) > limit) { void cancelReader(reader); return null; }
+        if ((total += chunk.byteLength) > limit) { onAbort(); return null; }
         chunks.push(chunk);
       }
     } catch (error) {
-      void cancelReader(reader);
+      onAbort();
       throw error;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
     }
     if (chunks.length === 1) return chunks[0];
     const out = new Uint8Array(total);

@@ -59,31 +59,12 @@ pub const Paths = struct {
     }
 };
 
-const CredentialSources = struct {
-    gateway: ?types.CredentialSource = null,
-    google: ?types.CredentialSource = null,
-
-    pub fn get(self: CredentialSources, provider: model_provider.ProviderId) ?types.CredentialSource {
-        return switch (provider) {
-            .gateway => self.gateway,
-            .google => self.google,
-            .codex, .grok, .configured => null,
-        };
-    }
-
-    pub fn merge(self: *CredentialSources, incoming: CredentialSources) void {
-        if (incoming.gateway) |value| self.gateway = value;
-        if (incoming.google) |value| self.google = value;
-    }
-};
-
 pub const Settings = struct {
     providers: ?configured_provider.Registry = null,
     models: model_preferences.Preferences = .{},
     provider: ?model_provider.ProviderId = null,
     permission_mode: ?types.PermissionMode = null,
     credential_source: ?types.CredentialSource = null,
-    credential_sources: CredentialSources = .{},
     yolo_acknowledged: ?bool = null,
     max_agent_steps: ?usize = null,
     max_tool_result_bytes: ?usize = null,
@@ -1876,7 +1857,6 @@ fn isSkippedFallbackKey(key: []const u8) bool {
 
 fn isSplitableUserObject(key: []const u8) bool {
     return std.mem.eql(u8, key, "models") or
-        std.mem.eql(u8, key, "credential_sources") or
         std.mem.eql(u8, key, "status_line") or
         std.mem.eql(u8, key, "sound") or
         std.mem.eql(u8, key, "experimental");
@@ -2408,27 +2388,9 @@ fn sourceBelongsToProvider(provider: model_provider.ProviderId, source: types.Cr
 }
 
 fn credentialSourceFromJsonObject(object: std.json.ObjectMap, provider: model_provider.ProviderId) ?types.CredentialSource {
-    if (object.get("credential_sources")) |sources_value| {
-        if (sources_value == .object) {
-            const slot_key: ?[]const u8 = switch (provider) {
-                .gateway => "gateway",
-                .google => "google",
-                .codex, .grok, .configured => null,
-            };
-            if (slot_key) |key| {
-                if (sources_value.object.get(key)) |entry| {
-                    if (entry == .string) {
-                        if (types.parseCredentialSource(entry.string)) |parsed| {
-                            if (sourceBelongsToProvider(provider, parsed)) return parsed;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (object.get("credential_source")) |legacy_value| {
-        if (legacy_value == .string) {
-            if (types.parseCredentialSource(legacy_value.string)) |parsed| {
+    if (object.get("credential_source")) |value| {
+        if (value == .string) {
+            if (types.parseCredentialSource(value.string)) |parsed| {
                 if (sourceBelongsToProvider(provider, parsed)) return parsed;
             }
         }
@@ -2453,22 +2415,16 @@ fn readUserSettingsJsonBestEffort(alloc: Allocator, home: []const u8) ?std.json.
     return parsed;
 }
 
-/// Returns the preferred credential source for `provider` from merged `settings`,
-/// checking `credential_sources[provider]` first and falling back to legacy
-/// `credential_source` only when it belongs to `provider`.
+/// Returns the preferred credential source for `provider` from merged `settings`
+/// when `credential_source` belongs to `provider`.
 pub fn credentialSourceForProvider(settings: Settings, provider: model_provider.ProviderId) ?types.CredentialSource {
-    if (settings.credential_sources.get(provider)) |source| {
-        if (sourceBelongsToProvider(provider, source)) return source;
-    }
-    if (settings.credential_source) |legacy| {
-        if (sourceBelongsToProvider(provider, legacy)) return legacy;
-    }
-    return null;
+    const source = settings.credential_source orelse return null;
+    return if (sourceBelongsToProvider(provider, source)) source else null;
 }
 
 /// Reads the current user's `settings.json` best-effort and returns its saved
-/// AI Gateway credential source from `credential_sources.gateway` or legacy
-/// `credential_source` when it belongs to Gateway.
+/// AI Gateway credential source from `credential_source` when it belongs to
+/// Gateway.
 pub fn savedGatewayCredentialSource(alloc: std.mem.Allocator) ?types.CredentialSource {
     const home = io_mod.homeDir() orelse return null;
     var parsed = readUserSettingsJsonBestEffort(alloc, home) orelse return null;
@@ -2476,9 +2432,9 @@ pub fn savedGatewayCredentialSource(alloc: std.mem.Allocator) ?types.CredentialS
     return credentialSourceFromJsonObject(parsed.value.object, .gateway);
 }
 
-/// Clears `credential_sources.gateway` and legacy `credential_source` only when
-/// currently set to `.fx_login`, preserving all other providers and sources.
-/// Returns `true` when `settings.json` was modified.
+/// Clears `credential_source` only when currently set to `.fx_login`,
+/// preserving all other sources. Returns `true` when `settings.json` was
+/// modified.
 pub fn clearSavedGatewayFxLoginSource(alloc: std.mem.Allocator) !bool {
     const home = io_mod.homeDir() orelse return false;
     var read_store = try settings_store.Store.initFromHome(alloc, home, .read_only);
@@ -2489,7 +2445,7 @@ pub fn clearSavedGatewayFxLoginSource(alloc: std.mem.Allocator) !bool {
     var store = try settings_store.Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
     var outcome = try store.applyUserPatch(alloc, .{
-        .clear_credential_source_provider = .gateway,
+        .clear_credential_source = true,
         .clear_credential_source_if = .fx_login,
     });
     defer outcome.deinit(alloc);
@@ -3224,30 +3180,6 @@ fn parseProfileOnlyFields(
             return error.InvalidCredentialSource;
     }
 
-    if (root.object.get("credential_sources")) |credential_sources_value| {
-        if (credential_sources_value != .object) return error.InvalidCredentialSourcesType;
-        var iterator = credential_sources_value.object.iterator();
-        while (iterator.next()) |entry| {
-            const key = entry.key_ptr.*;
-            const value = entry.value_ptr.*;
-            if (std.mem.eql(u8, key, "gateway")) {
-                if (value != .string) return error.InvalidCredentialSourceType;
-                const parsed = types.parseCredentialSource(value.string) orelse
-                    return error.InvalidCredentialSource;
-                if (!sourceBelongsToProvider(.gateway, parsed)) return error.InvalidCredentialSource;
-                settings.credential_sources.gateway = parsed;
-            } else if (std.mem.eql(u8, key, "google")) {
-                if (value != .string) return error.InvalidCredentialSourceType;
-                const parsed = types.parseCredentialSource(value.string) orelse
-                    return error.InvalidCredentialSource;
-                if (!sourceBelongsToProvider(.google, parsed)) return error.InvalidCredentialSource;
-                settings.credential_sources.google = parsed;
-            } else {
-                return error.InvalidCredentialSourceProvider;
-            }
-        }
-    }
-
     if (root.object.get("yolo_acknowledged")) |acknowledged_value| {
         if (acknowledged_value != .bool) return error.InvalidYoloAcknowledgedType;
         settings.yolo_acknowledged = acknowledged_value.bool;
@@ -3683,7 +3615,6 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.provider) |value| target.provider = value;
     if (incoming.permission_mode) |value| target.permission_mode = value;
     if (incoming.credential_source) |value| target.credential_source = value;
-    target.credential_sources.merge(incoming.credential_sources);
     if (incoming.yolo_acknowledged) |value| target.yolo_acknowledged = value;
     if (incoming.max_agent_steps) |value| target.max_agent_steps = value;
     if (incoming.max_tool_result_bytes) |value| target.max_tool_result_bytes = value;
@@ -7508,10 +7439,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
         // A bad `shortcuts` value is reported and skipped, not refused: the
         // shortcut tests check that, so the whole-file refusal below doesn't apply.
         if (key.kind == .shortcuts) continue;
-        // `provider_order` and `provider_strict` are parsed as profile-only;
-        // treat them as `.profile` here until `settings_keys.zig` updates `.where`.
-        const is_profile_routing = std.mem.eql(u8, key.name, "provider_order") or std.mem.eql(u8, key.name, "provider_strict");
-        const layer: SettingsLayer = if (key.where == .project_safe and !is_profile_routing) .project else .profile;
+        const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
         // A bad `gateway_endpoint` fails only itself: the Gateway credential
         // says why, and the rest of the profile still loads.
         if (std.mem.eql(u8, key.name, "gateway_endpoint")) {
@@ -7554,7 +7482,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
             try expectSettingForTest(layer, key.name, right, true);
         }
         // A project file that sets a profile key is ignored, not refused.
-        if (key.where == .profile or is_profile_routing) try expectSettingForTest(.project, key.name, wrong, true);
+        if (key.where == .profile) try expectSettingForTest(.project, key.name, wrong, true);
 
         // A map's values are checked by its own tests; a plain string key
         // takes each listed value as its whole value.
@@ -8444,7 +8372,7 @@ test "user settings with malformed JSON return defaults and a whole-file diagnos
     }
 }
 
-test "credential_sources precedence, legacy fallback, partial recovery, and cross-provider helpers" {
+test "credential_source precedence, partial recovery, conditional clear, and cross-provider helpers" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -8462,7 +8390,7 @@ test "credential_sources precedence, legacy fallback, partial recovery, and cros
     try std.testing.expect(!(try clearSavedGatewayFxLoginSource(alloc)));
     try std.testing.expect(!workspaceOverridesCredentialSource(alloc, workspace_root, .gateway, .fx_login));
 
-    // Legacy credential_source falls back only for its owning provider.
+    // credential_source applies only to its owning provider.
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"gemini_api_key\"}\n");
     {
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
@@ -8472,7 +8400,7 @@ test "credential_sources precedence, legacy fallback, partial recovery, and cros
         try std.testing.expectEqual(@as(?types.CredentialSource, null), savedGatewayCredentialSource(alloc));
     }
 
-    // Subscriptions match their own legacy providers only.
+    // Subscriptions match their own providers only.
     {
         const codex_only: Settings = .{ .credential_source = .chatgpt_subscription };
         try std.testing.expectEqual(@as(?types.CredentialSource, .chatgpt_subscription), credentialSourceForProvider(codex_only, .codex));
@@ -8482,20 +8410,20 @@ test "credential_sources precedence, legacy fallback, partial recovery, and cros
         try std.testing.expectEqual(@as(?types.CredentialSource, null), credentialSourceForProvider(grok_only, .google));
     }
 
-    // Global + workspace precedence, with credential_sources beating legacy and
-    // project .fx.json credential_sources ignored with a diagnostic.
+    // Global + workspace precedence, with workspace beating global and
+    // project .fx.json credential_source ignored with a diagnostic.
     const layered = try alloc.print(
-        "{{\"credential_source\":\"vercel_oidc_token\",\"credential_sources\":{{\"gateway\":\"fx_login\",\"google\":\"gemini_api_key\"}},\"workspaces\":{{\"{s}\":{{\"credential_sources\":{{\"gateway\":\"stored_key\"}}}}}}}}\n",
+        "{{\"credential_source\":\"fx_login\",\"workspaces\":{{\"{s}\":{{\"credential_source\":\"stored_key\"}}}}}}\n",
         .{workspace_root},
     );
     defer alloc.free(layered);
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", layered);
-    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"credential_sources\":{\"gateway\":\"ai_gateway_api_key\"}}\n");
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"credential_source\":\"ai_gateway_api_key\"}\n");
     {
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
         try std.testing.expectEqual(@as(?types.CredentialSource, .stored_key), credentialSourceForProvider(detailed.settings, .gateway));
-        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), credentialSourceForProvider(detailed.settings, .google));
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), credentialSourceForProvider(detailed.settings, .google));
         try std.testing.expectEqual(@as(?types.CredentialSource, .fx_login), savedGatewayCredentialSource(alloc));
         try std.testing.expect(workspaceOverridesCredentialSource(alloc, workspace_root, .gateway, .fx_login));
         try std.testing.expect(!workspaceOverridesCredentialSource(alloc, workspace_root, .gateway, .stored_key));
@@ -8504,48 +8432,40 @@ test "credential_sources precedence, legacy fallback, partial recovery, and cros
         for (detailed.diagnostics) |diagnostic| {
             if (diagnostic.layer == .project and diagnostic.cause == .ignored_project_user_only_setting) {
                 if (diagnostic.setting_key) |key| {
-                    if (std.mem.eql(u8, key, "credential_sources")) saw_ignored_project = true;
+                    if (std.mem.eql(u8, key, "credential_source")) saw_ignored_project = true;
                 }
             }
         }
         try std.testing.expect(saw_ignored_project);
     }
 
-    // Per-field User #5 tolerance: invalid sub-key skips only that sub-key.
+    // Per-field tolerance: invalid credential_source value skips only credential_source.
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{}\n");
-    try writeFixtureFile(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"credential_sources\":{\"gateway\":\"gemini_api_key\",\"google\":\"gemini_api_key\"},\"fast_mode\":true}\n",
-    );
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"bogus\",\"fast_mode\":true}\n");
     {
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
-        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_sources.gateway);
-        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), detailed.settings.credential_sources.google);
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_source);
         try std.testing.expectEqual(@as(?bool, true), detailed.settings.fast_mode);
         try std.testing.expectEqual(@as(usize, 1), detailed.diagnostics.len);
         try std.testing.expect(!detailed.diagnostics[0].ignoresFile());
-        try std.testing.expectEqualStrings("credential_sources.gateway", detailed.diagnostics[0].setting_key.?);
+        try std.testing.expectEqualStrings("credential_source", detailed.diagnostics[0].setting_key.?);
     }
 
-    // Non-object credential_sources skips only credential_sources.
-    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_sources\":\"fx_login\",\"fast_mode\":true}\n");
+    // Non-string credential_source skips only credential_source.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":123,\"fast_mode\":true}\n");
     {
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_source);
         try std.testing.expectEqual(@as(?bool, true), detailed.settings.fast_mode);
         try std.testing.expectEqual(@as(usize, 1), detailed.diagnostics.len);
         try std.testing.expect(!detailed.diagnostics[0].ignoresFile());
-        try std.testing.expectEqualStrings("credential_sources", detailed.diagnostics[0].setting_key.?);
+        try std.testing.expectEqualStrings("credential_source", detailed.diagnostics[0].setting_key.?);
     }
 
-    // clearSavedGatewayFxLoginSource clears only fx_login and keeps google + non-fx_login sources.
-    try writeFixtureFile(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"credential_source\":\"fx_login\",\"credential_sources\":{\"gateway\":\"fx_login\",\"google\":\"gemini_api_key\"}}\n",
-    );
+    // clearSavedGatewayFxLoginSource clears only fx_login and keeps other sources.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"fx_login\"}\n");
     try std.testing.expect(try clearSavedGatewayFxLoginSource(alloc));
     try std.testing.expectEqual(@as(?types.CredentialSource, null), savedGatewayCredentialSource(alloc));
     try std.testing.expect(!(try clearSavedGatewayFxLoginSource(alloc)));
@@ -8553,33 +8473,22 @@ test "credential_sources precedence, legacy fallback, partial recovery, and cros
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
         try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_source);
-        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_sources.gateway);
-        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), detailed.settings.credential_sources.google);
     }
 
     for ([_]types.CredentialSource{ .stored_key, .ai_gateway_api_key, .vercel_oidc_token }) |kept| {
-        const text = try alloc.print(
-            "{{\"credential_source\":\"{s}\",\"credential_sources\":{{\"gateway\":\"{s}\",\"google\":\"gemini_api_key\"}}}}\n",
-            .{ @tagName(kept), @tagName(kept) },
-        );
+        const text = try alloc.print("{{\"credential_source\":\"{s}\"}}\n", .{@tagName(kept)});
         defer alloc.free(text);
         try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
         try std.testing.expect(!(try clearSavedGatewayFxLoginSource(alloc)));
         try std.testing.expectEqual(@as(?types.CredentialSource, kept), savedGatewayCredentialSource(alloc));
     }
 
-    try writeFixtureFile(
-        tmp.dir,
-        "home/.fx/settings.json",
-        "{\"credential_source\":\"gemini_api_key\",\"credential_sources\":{\"gateway\":\"fx_login\",\"google\":\"gemini_api_key\"}}\n",
-    );
-    try std.testing.expect(try clearSavedGatewayFxLoginSource(alloc));
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"gemini_api_key\"}\n");
+    try std.testing.expect(!(try clearSavedGatewayFxLoginSource(alloc)));
     {
         var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
         defer detailed.deinit(alloc);
         try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), detailed.settings.credential_source);
-        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_sources.gateway);
-        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), detailed.settings.credential_sources.google);
     }
 }
 
@@ -8661,12 +8570,12 @@ test "settings_partial_recovery: partial settings recovery never fails fatally o
         "[]",
         "null",
         "{not json",
-        "{\"credential_sources\":\"fx_login\",\"effort\":\"high\"}",
-        "{\"credential_sources\":{\"gateway\":\"bogus\",\"google\":\"gemini_api_key\",\"extra\":1}}",
-        "{\"credential_source\":\"fx_login\",\"credential_sources\":{\"gateway\":\"gemini_api_key\"}}",
+        "{\"credential_source\":\"bogus\",\"effort\":\"high\"}",
+        "{\"credential_source\":123,\"fast_mode\":true}",
+        "{\"credential_source\":\"fx_login\",\"provider\":\"gateway\"}",
         "{\"models\":{\"gateway\":\" invalid \",\"codex\":\"gpt-5\"},\"effort\":42,\"fast_mode\":true}",
-        "{\"workspaces\":{\"/workspace\":{\"credential_sources\":{\"gateway\":\"stored_key\"},\"effort\":42}}}",
+        "{\"workspaces\":{\"/workspace\":{\"credential_source\":\"stored_key\",\"effort\":42}}}",
         "{\"workspaces\":123,\"provider_order\":\"bad\",\"provider_strict\":\"no\"}",
     });
-    try std.testing.fuzz({}, fuzzSettingsPartialRecovery, .{ .corpus = &seeds });
+    try std.testing.fuzz({}, fuzzSettingsPartialRecovery, .{ .corpus = &(seeds ++ @import("fuzz_corpus").settings_partial_recovery.*) });
 }

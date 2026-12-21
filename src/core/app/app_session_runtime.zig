@@ -65,6 +65,7 @@ const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const credential_authority = @import("../auth/credential_authority.zig");
 const resume_folder = @import("../session/resume_folder.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_store = @import("../session/session_store.zig");
@@ -1457,7 +1458,7 @@ pub fn Runtime(comptime App: type) type {
             );
             var permission_state = try agent.session.snapshotPermissionState(app.alloc);
             defer permission_state.deinit(app.alloc);
-            agent.session_persistence.v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
+            const v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
                 .preferences = preferences,
                 .language = agent.session.languageSnapshot(),
                 .permission_state = permission_state,
@@ -1465,6 +1466,8 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            agent.session_persistence.v2 = v2;
+            seedSessionCredentialIdentity(app, agent, v2);
             agent.session_persistence.history_ran_here = true;
         }
 
@@ -3141,6 +3144,7 @@ pub fn Runtime(comptime App: type) type {
             defer setSavedCallsRoot(app, null);
             const previous_provider = provider_runtime.providerOf(app, agent);
             try restoreResumedAgentState(app, agent, resumed.state, resume_model);
+            seedSessionCredentialIdentity(app, agent, v2);
             if (comptime @hasDecl(App, "beginResumeProjection")) {
                 const held = replay.?;
                 if (held.display.present) try setCachedSessionTitle(app, agent, held.display.title);
@@ -3435,6 +3439,7 @@ pub fn Runtime(comptime App: type) type {
             setSavedCallsRoot(app, if (agent.session_persistence.history_ran_here) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
             try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
+            seedSessionCredentialIdentity(app, agent, v2);
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
             // A fork is a new session: it continues nothing on its own.
@@ -4355,6 +4360,7 @@ pub fn Runtime(comptime App: type) type {
                 v2.close();
             }
             try restoreChildState(app, agent, resumed.state);
+            seedSessionCredentialIdentity(app, agent, v2);
             if (resumed.title) |title| if (cachedSessionTitle(agent) == null) try setCachedSessionTitle(app, agent, title);
             if (comptime @hasDecl(@TypeOf(agent.session), "configureWebFetchArtifactBlobs")) {
                 if (v2.childCapability()) |capability| {
@@ -4367,6 +4373,34 @@ pub fn Runtime(comptime App: type) type {
             // Its own subagents' state lives in its own log, as main's does.
             enableSubagentHostV2(app, agent, v2);
             syncAcceptedInputHooks(agent);
+        }
+
+        fn currentCredentialIdentity(app: *App) ?credential_authority.Identity {
+            if (comptime !@hasField(App, "auth")) return null;
+            const Auth = @TypeOf(app.auth);
+            if (comptime !@hasDecl(Auth, "credentialSource")) return null;
+            const source = app.auth.credentialSource() orelse return null;
+            return credential_authority.deriveFor(.{
+                .source = source,
+                .account_id = if (comptime @hasDecl(Auth, "accountId")) app.auth.accountId() else null,
+                .grant_id = null,
+                .team_id = if (comptime @hasDecl(Auth, "gatewayTeam")) app.auth.gatewayTeam() else null,
+            });
+        }
+
+        /// Seeds `v2` with `app.auth`'s current credential authority only when
+        /// `v2` has none yet, so resuming under a different authority preserves
+        /// the saved identity and keeps rotating `x-session-id`.
+        fn seedSessionCredentialIdentity(app: *App, agent: *AppAgent, v2: *session_adapter.Session) void {
+            if (v2.savedCredentialIdentity() != null) return;
+            const id = currentCredentialIdentity(app) orelse return;
+            v2.setCredentialIdentity(id) catch |err| {
+                debug_trace.logf("session", "failed to persist credential identity err={s}", .{@errorName(err)});
+                return;
+            };
+            if (comptime @hasDecl(@TypeOf(agent.session), "setSavedCredentialIdentity")) {
+                agent.session.setSavedCredentialIdentity(id);
+            }
         }
 
         /// The session-state half of `hydrateResumedSession`, for a subagent.
@@ -5433,6 +5467,7 @@ pub fn Runtime(comptime App: type) type {
             ids: CommitIds,
             defer_save_notice: bool,
         ) !?anyerror {
+            seedSessionCredentialIdentity(app, agent, v2);
             const failure: anyerror = saved: {
                 v2.prepareTurnOf(ids.host, prepared) catch |err| break :saved err;
                 const captures = &agent.session_persistence.turn_capture;

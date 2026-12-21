@@ -4956,7 +4956,7 @@ describe("cli: status", () => {
         expect(result.code).toBe(0);
         const lines = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
         expect(lines).toEqual([
-          "fx: warning: FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+          "fx: warning: FX_GATEWAY_BASE_URL=https://example.com is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
         ]);
         if (args.includes("--json")) expect(JSON.parse(result.stdout).kind).toBe("status");
       }
@@ -8988,7 +8988,7 @@ describe("cli: setup", () => {
       expect(noTerminal.code).toBe(1);
       expect(noTerminal.stderr).toBe("fx login: an interactive terminal is required to paste an API key\n");
 
-      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key] [--api-key-stdin] [--skip-verify]\n";
+      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key]\n";
       const cases: [string[], string][] = [
         [["login", "codex", "--api-key"], "fx login: --api-key works only with vercel or google\n"],
         [["login", "--bogus"], "fx login: unknown flag --bogus\n" + usage],

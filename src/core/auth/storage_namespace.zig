@@ -1,4 +1,4 @@
-//! Secret storage backend isolation and case-safe storage key encoding.
+//! Secret storage backend isolation.
 //!
 //! When `FX_HOME` points outside the canonical `$HOME/.fx` profile directory
 //! (or when `FX_HOME` is active without an explicit absolute `HOME`), secrets
@@ -43,10 +43,12 @@ fn isCustomFxHome(alloc: Allocator) bool {
     return !same;
 }
 
-/// Stack-backed wrapper around `isCustomFxHome` with an inline fast path when
-/// `FX_HOME` is not active. Only macOS Keychain isolation consults it, so WASM
-/// and non-macOS `libfx` builds short-circuit without pulling in path resolution.
-pub fn isCustomFxHomeStack() bool {
+/// Stack-backed wrapper around `isCustomFxHome` with a fast path when `FX_HOME`
+/// is not active. Only macOS Keychain isolation consults it, so WASM and
+/// `libfx_kernel` builds (`isWasm() or build_options.libfx_kernel`) short-circuit
+/// without pulling in path resolution. Kept `noinline` so the 8 KiB scratch
+/// buffer is not hoisted into callers.
+pub noinline fn isCustomFxHomeStack() bool {
     if (comptime builtin.target.cpu.arch.isWasm() or build_options.libfx_kernel) return true;
     if (!profile_paths.fxHomeActive()) return false;
     var buf: [fx_home_stack_scratch_bytes]u8 = undefined;
@@ -77,52 +79,6 @@ pub fn secretBackend() SecretBackend {
     );
 }
 
-/// Encodes storage keys so uppercase, oversized, or reserved-prefix keys cannot
-/// collide on case-insensitive filesystems or exceed filename limits.
-pub const StorageKey = struct {
-    pub const max_plain_len: usize = 200;
-    pub const encoded_prefix = "k2_";
-    pub const encoded_len: usize = encoded_prefix.len + 64;
-
-    pub fn hasEncodedPrefix(name: []const u8) bool {
-        return std.mem.startsWith(u8, name, encoded_prefix);
-    }
-
-    pub fn needsEncoding(key: []const u8) bool {
-        if (key.len == 0 or key.len > max_plain_len or hasEncodedPrefix(key)) return true;
-        if (std.mem.eql(u8, key, ".") or std.mem.eql(u8, key, "..")) return true;
-        for (key) |byte| {
-            const allowed = (byte >= 'a' and byte <= 'z') or
-                (byte >= '0' and byte <= '9') or
-                byte == '.' or byte == '_' or byte == '-';
-            if (!allowed) return true;
-        }
-        return false;
-    }
-
-    /// Writes `key` unchanged into `buf` when `!needsEncoding(key)`, otherwise
-    /// writes `k2_<lowercase-sha256-hex>`. Returns the written slice of `buf`.
-    pub fn encode(buf: []u8, key: []const u8) error{NoSpaceLeft}![]const u8 {
-        if (!needsEncoding(key)) {
-            if (buf.len < key.len) return error.NoSpaceLeft;
-            @memcpy(buf[0..key.len], key);
-            return buf[0..key.len];
-        }
-        if (buf.len < encoded_len) return error.NoSpaceLeft;
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(key, &digest, .{});
-        const hex = std.fmt.bytesToHex(digest, .lower);
-        @memcpy(buf[0..encoded_prefix.len], encoded_prefix);
-        @memcpy(buf[encoded_prefix.len..encoded_len], &hex);
-        return buf[0..encoded_len];
-    }
-};
-
-/// Returns whether two distinct strings differ only in ASCII letter case.
-fn asciiCaseCollision(a: []const u8, b: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(a, b) and !std.mem.eql(u8, a, b);
-}
-
 test "secretBackendFor allows macOS Keychain only on default profile with switch off" {
     try std.testing.expectEqual(SecretBackend.macos_keychain, secretBackendFor(.macos, null, false));
     try std.testing.expectEqual(SecretBackend.macos_keychain, secretBackendFor(.macos, "0", false));
@@ -133,49 +89,6 @@ test "secretBackendFor allows macOS Keychain only on default profile with switch
     try std.testing.expectEqual(SecretBackend.profile_file, secretBackendFor(.linux, null, false));
     try std.testing.expectEqual(SecretBackend.profile_file, secretBackendFor(.windows, null, false));
     try std.testing.expectEqual(SecretBackend.profile_file, secretBackendFor(.wasi, null, false));
-}
-
-test "StorageKey encodes uppercase, oversized, empty, and reserved-prefix keys without collision" {
-    var buf_a: [StorageKey.max_plain_len]u8 = undefined;
-    var buf_b: [StorageKey.max_plain_len]u8 = undefined;
-
-    try std.testing.expect(!StorageKey.needsEncoding("user_ab-1.0"));
-    try std.testing.expectEqualStrings("user_ab-1.0", try StorageKey.encode(&buf_a, "user_ab-1.0"));
-
-    const at_limit: [StorageKey.max_plain_len]u8 = @splat('a');
-    try std.testing.expect(!StorageKey.needsEncoding(&at_limit));
-    try std.testing.expectEqualStrings(&at_limit, try StorageKey.encode(&buf_a, &at_limit));
-
-    const over_limit: [StorageKey.max_plain_len + 1]u8 = @splat('a');
-    try std.testing.expect(StorageKey.needsEncoding(&over_limit));
-    const encoded_over = try StorageKey.encode(&buf_a, &over_limit);
-    try std.testing.expectEqual(StorageKey.encoded_len, encoded_over.len);
-    try std.testing.expect(StorageKey.hasEncodedPrefix(encoded_over));
-
-    try std.testing.expect(StorageKey.needsEncoding("user_Ab"));
-    const encoded_upper = try StorageKey.encode(&buf_a, "user_Ab");
-    const encoded_lower = try StorageKey.encode(&buf_b, "user_ab");
-    try std.testing.expect(StorageKey.hasEncodedPrefix(encoded_upper));
-    try std.testing.expect(!std.ascii.eqlIgnoreCase(encoded_upper, encoded_lower));
-
-    try std.testing.expect(StorageKey.needsEncoding("k2_foo"));
-    const encoded_prefixed = try StorageKey.encode(&buf_a, "k2_foo");
-    try std.testing.expectEqual(StorageKey.encoded_len, encoded_prefixed.len);
-    try std.testing.expect(StorageKey.hasEncodedPrefix(encoded_prefixed));
-    try std.testing.expect(!std.mem.eql(u8, "k2_foo", encoded_prefixed));
-
-    try std.testing.expect(StorageKey.needsEncoding(""));
-    const encoded_empty = try StorageKey.encode(&buf_a, "");
-    try std.testing.expectEqual(StorageKey.encoded_len, encoded_empty.len);
-
-    var tiny: [StorageKey.encoded_len - 1]u8 = undefined;
-    try std.testing.expectError(error.NoSpaceLeft, StorageKey.encode(&tiny, "User_Ab"));
-}
-
-test "asciiCaseCollision matches only distinct strings equal modulo ASCII case" {
-    try std.testing.expect(asciiCaseCollision("user_Ab", "user_ab"));
-    try std.testing.expect(!asciiCaseCollision("user_ab", "user_ab"));
-    try std.testing.expect(!asciiCaseCollision("user_a", "user_b"));
 }
 
 test "isCustomFxHome distinguishes default, symlinked default, custom, and unset HOME" {
@@ -230,53 +143,4 @@ test "isCustomFxHome distinguishes default, symlinked default, custom, and unset
 
     try profile_paths.useFxHome(custom_fx, home);
     try std.testing.expect(isCustomFxHome(alloc));
-}
-
-fn fuzzStorageKeyInjective(_: void, smith: *std.testing.Smith) anyerror!void {
-    var raw: [1024]u8 = undefined;
-    const len: usize = @intCast(smith.slice(&raw));
-    const data = raw[0..len];
-    const split: usize = if (data.len <= 1) 0 else @as(usize, data[0]) % data.len;
-    const payload = if (data.len == 0) data else data[1..];
-    const cut = @min(split, payload.len);
-    const key_a = payload[0..cut];
-    const key_b = payload[cut..];
-
-    var buf_a: [StorageKey.max_plain_len]u8 = undefined;
-    var buf_a2: [StorageKey.max_plain_len]u8 = undefined;
-    var buf_b: [StorageKey.max_plain_len]u8 = undefined;
-    const enc_a = try StorageKey.encode(&buf_a, key_a);
-    const enc_a2 = try StorageKey.encode(&buf_a2, key_a);
-    const enc_b = try StorageKey.encode(&buf_b, key_b);
-
-    try std.testing.expectEqualStrings(enc_a, enc_a2);
-    for ([_][]const u8{ enc_a, enc_b }) |enc| {
-        try std.testing.expect(enc.len > 0 and enc.len <= StorageKey.max_plain_len);
-        try std.testing.expect(!std.mem.eql(u8, enc, ".") and !std.mem.eql(u8, enc, ".."));
-        for (enc) |byte| {
-            const ok = (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') or byte == '.' or byte == '_' or byte == '-';
-            try std.testing.expect(ok);
-        }
-    }
-    if (!StorageKey.needsEncoding(key_a)) {
-        try std.testing.expectEqualStrings(key_a, enc_a);
-    } else {
-        try std.testing.expectEqual(StorageKey.encoded_len, enc_a.len);
-        try std.testing.expect(StorageKey.hasEncodedPrefix(enc_a));
-    }
-    if (!std.mem.eql(u8, key_a, key_b)) {
-        try std.testing.expect(!std.ascii.eqlIgnoreCase(enc_a, enc_b));
-    }
-}
-
-test "storage_key_injective: StorageKey encoding is deterministic and collision-free on fuzzed keys" {
-    try std.testing.fuzz({}, fuzzStorageKeyInjective, .{
-        .corpus = &@import("fuzz_seed").slices(.{
-            "",
-            "\x07user_Abuser_ab",
-            "\x06k2_fook2_bar",
-            "\x01...",
-            "\x04same_key",
-        }),
-    });
 }

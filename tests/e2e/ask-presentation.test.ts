@@ -586,7 +586,7 @@ describe("fx ask presentation", () => {
     expect(result.code).toBe(0);
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toEqual([
-      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
     ]);
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
@@ -720,7 +720,7 @@ describe("fx ask presentation", () => {
     expect(result.code).toBe(0);
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toEqual([
-      "fx ask: warning: FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted]#sig=[redacted] is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://[redacted]@example.com is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
     ]);
     expect(result.stderr).not.toContain("tok_test_");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
@@ -745,7 +745,7 @@ describe("fx ask presentation", () => {
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toStartWith(
-      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1?next=https://[redacted]@other.com/x#HTTP://[redacted]@o.com/ is ignored:",
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com is ignored:",
     );
     expect(result.stderr).not.toContain("tok_test_");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
@@ -755,35 +755,35 @@ describe("fx ask presentation", () => {
   // never show their secret.
   test("a FX_GATEWAY_BASE_URL warning hides a URL joined to the next one by `;`, and nested user info that holds a `&`", async () => {
     const cases = [
-      { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com/v1?a=[redacted]" },
-      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=https://a.com/x;token=[redacted]" },
-      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/v1?a=[redacted]" },
-      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
+      { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com" },
+      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com" },
+      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com" },
+      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com" },
       { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
       // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
       // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret.
       { value: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
-      { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
-      { value: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
-      { value: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
-      { value: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
-      { value: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
-      { value: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
-      { value: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
-      { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
-      { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "https://a.com:443/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com" },
+      { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com" },
+      { value: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com" },
+      { value: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com" },
+      { value: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com" },
+      { value: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:" },
+      { value: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:" },
+      { value: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:" },
+      { value: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com" },
+      { value: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com" },
+      { value: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com" },
+      { value: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com" },
+      { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com" },
+      { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "https://a.com:443" },
       // Nested user info that a `&` cuts runs past a `/` or `?` to an `@` in the fragment, or past an earlier `@` to
       // the last one.
-      { value: "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", shown: "https://example.com/p?next=[redacted]" },
-      { value: "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", shown: "https://example.com/p?next=[redacted]" },
+      { value: "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", shown: "https://example.com" },
+      { value: "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", shown: "https://example.com" },
+      { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "https://example.com" },
+      { value: "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", shown: "https://example.com" },
+      { value: "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", shown: "https://example.com" },
     ];
     for (const { value, shown } of cases) {
       const root = createRoot();
@@ -830,7 +830,7 @@ describe("fx ask presentation", () => {
   // A control byte makes the value unreadable, so the warning shows none of it; a space in a path still reads.
   for (const [name, path, shownPath] of [
     ["a CR LF", "/v1\r\nX-Injected: 1", null],
-    ["a space", "/v1 x", "/v1 x"],
+    ["a space", "/v1 x", ""],
   ] as const) {
     test(`a loopback FX_GATEWAY_BASE_URL with ${name} in its path warns once and the ask still answers`, async () => {
       const root = createRoot();

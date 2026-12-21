@@ -471,13 +471,6 @@ fn dupeJsonNotices(alloc: Allocator, notices: []const JsonNotice) ![]JsonNotice 
     return out;
 }
 
-const CredentialAuthFailure = struct {
-    code: []const u8,
-    source: []const u8,
-    message: []const u8,
-    owned_message: ?[]u8 = null,
-};
-
 pub const PromptRunResult = struct {
     exit_code: u8,
     assistant_output: []u8,
@@ -508,9 +501,6 @@ pub const PromptRunResult = struct {
     served_model: []u8 = &.{},
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
-    /// Structured secret-free credential load/preparation failure emitted as
-    /// `auth_failure` when no HTTP `FailureSnapshot` is set.
-    credential_auth_failure: ?CredentialAuthFailure = null,
     recovery: ?types.RouteRecoveryStatus = null,
     usage: types.Usage = .{},
     /// Owned. What each subagent that did work in the run used, in the order
@@ -535,9 +525,6 @@ pub const PromptRunResult = struct {
         if (self.resolved_provider.len > 0) alloc.free(self.resolved_provider);
         if (self.served_model.len > 0) alloc.free(self.served_model);
         if (self.session_id.len > 0) alloc.free(self.session_id);
-        if (self.credential_auth_failure) |failure| {
-            if (failure.owned_message) |message| alloc.free(message);
-        }
         freeJsonNoticeTexts(alloc, self.notices);
         if (self.notices.len > 0) alloc.free(self.notices);
         freeToolCallRecords(alloc, self.tool_calls);
@@ -820,9 +807,6 @@ const RunOptions = struct {
     /// Set to the index in `images` of the image that capture refused as
     /// too large, so the caller can name it.
     refused_image: ?*?usize = null,
-    /// Set to the underlying credential load failure when `runPromptInternal`
-    /// exits via an auth preparation error, so `--json` can emit `auth_failure`.
-    credential_failure: ?*?credentials.LoadFailure = null,
     deps: RunDeps,
 };
 
@@ -945,6 +929,21 @@ const OwnedCatalogAccess = struct {
     }
 };
 
+/// Persists `current_id` into `v2` only when no credential identity has been
+/// recorded yet, so repeated `--resume` runs under a different authority keep
+/// the original authority in the sidecar and continue rotating session IDs.
+fn recordInitialCredentialIdentity(
+    v2: *session_adapter.Session,
+    current_id: ?credential_authority.Identity,
+) void {
+    if (v2.savedCredentialIdentity() != null) return;
+    if (current_id) |id| {
+        v2.setCredentialIdentity(id) catch |err| {
+            debug_trace.logf("session", "failed to persist credential identity err={s}", .{@errorName(err)});
+        };
+    }
+}
+
 fn bindAskRoute(
     binding: *oauth_session.RouteBinding,
     account_id: ?[]const u8,
@@ -983,11 +982,11 @@ const AskContext = struct {
     credential_source: ?types.CredentialSource = null,
     account_id: ?[]const u8 = null,
     refreshed_credential: ?credentials.Credential = null,
-    /// Per-run OAuth route binding owned by this prompt context (or borrowed
-    /// from the enclosing `runPromptInternal` stack frame so it stays pinned
-    /// across startup loading without process-global state).
-    owned_route_binding: oauth_session.RouteBinding = .init(),
-    route_binding_override: ?*oauth_session.RouteBinding = null,
+    /// Per-run OAuth route binding borrowed from the enclosing
+    /// `runPromptInternal` stack frame so it stays pinned across startup
+    /// loading without duplicating `RouteBinding` on the stack or using
+    /// process-global state.
+    route_binding: ?*oauth_session.RouteBinding = null,
     provider: model_provider.ProviderId = .gateway,
     model_catalog_access: credentials.CatalogAccess = .{ .public_only = .no_credential },
     model: []const u8 = "",
@@ -1458,11 +1457,7 @@ const AskContext = struct {
                 restored.permission_state orelse .{},
             );
             self.session.setSavedCredentialIdentity(restored.credential_identity);
-            if (self.currentCredentialIdentity()) |current_id| {
-                v2.setCredentialIdentity(current_id) catch |err| {
-                    debug_trace.logf("session", "failed to persist updated credential identity err={s}", .{@errorName(err)});
-                };
-            }
+            recordInitialCredentialIdentity(v2, self.currentCredentialIdentity());
             updateStaleShellHandles(self, restored.history);
             if (restored.preferences) |preferences| {
                 self.v2_preferences = preferences;
@@ -1537,8 +1532,8 @@ const AskContext = struct {
         self.subagent_host.?.resumeReports(v2);
     }
 
-    fn routeBinding(self: *AskContext) *oauth_session.RouteBinding {
-        return self.route_binding_override orelse &self.owned_route_binding;
+    fn routeBinding(self: *AskContext) ?*oauth_session.RouteBinding {
+        return self.route_binding;
     }
 
     /// Builds a tool context borrowing this context's credential slices.
@@ -1908,22 +1903,10 @@ fn writeErrorResultOutput(
     err_name: []const u8,
     exit_code: u8,
 ) !void {
-    return writeErrorResultOutputWithAuthFailure(alloc, deps, stream_events, err_name, exit_code, null);
-}
-
-fn writeErrorResultOutputWithAuthFailure(
-    alloc: Allocator,
-    deps: RunDeps,
-    stream_events: bool,
-    err_name: []const u8,
-    exit_code: u8,
-    credential_auth_failure: ?CredentialAuthFailure,
-) !void {
     const encoded = try renderResultObject(alloc, .{
         .exit_code = exit_code,
         .assistant_output = &.{},
         .error_code = err_name,
-        .credential_auth_failure = credential_auth_failure,
     }, stream_events);
     defer alloc.free(encoded);
     try deps.write_stdout(deps.stdout_ctx, encoded);
@@ -2169,7 +2152,6 @@ fn runWithParsedOptions(
         .no_color = no_color,
     });
     var refused_image: ?usize = null;
-    var credential_failure: ?credentials.LoadFailure = null;
     const result = runPromptInternal(alloc, options.prompt, options.agent.permission, effective_cfg, .{
         .output_mode = output_mode,
         .prompt_permissions = options.prompt_permissions,
@@ -2188,7 +2170,6 @@ fn runWithParsedOptions(
         .settings_overrides = options.settings_overrides.items,
         .older_config_words = options.older_config_words,
         .refused_image = &refused_image,
-        .credential_failure = &credential_failure,
         .deps = deps,
     }) catch |err| {
         if (interrupt_scope.requested()) return interruptStreamResultExitCode(options.stream_events);
@@ -2263,20 +2244,7 @@ fn runWithParsedOptions(
             }
         }
         if (options.json_output or options.stream_events) {
-            const code = askErrorCode(err);
-            const cred_auth_failure: ?CredentialAuthFailure = if (credential_failure) |failed| blk: {
-                const classified = auth_runtime.classifyCredentialFailure(failed.source, failed.err);
-                break :blk .{
-                    .code = code,
-                    .source = credentials.sourceLabel(classified.source),
-                    .message = auth_notice orelse @errorName(err),
-                };
-            } else if (auth_notice) |notice| .{
-                .code = code,
-                .source = "unknown",
-                .message = notice,
-            } else null;
-            try writeErrorResultOutputWithAuthFailure(alloc, deps, options.stream_events, code, 1, cred_auth_failure);
+            try writeErrorResultOutput(alloc, deps, options.stream_events, askErrorCode(err), 1);
         }
         return 1;
     };
@@ -2421,8 +2389,7 @@ fn missingCredentialResult(
     };
     const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
     const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
-    var message_owned = true;
-    defer if (message_owned) alloc.free(message);
+    defer alloc.free(message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
@@ -2439,26 +2406,10 @@ fn missingCredentialResult(
         freeJsonNoticeTexts(alloc, notices);
         if (notices.len > 0) alloc.free(notices);
     }
-    const assistant_output = try alloc.dupe(u8, "");
-    errdefer alloc.free(assistant_output);
-    const credential_auth_failure: ?CredentialAuthFailure = if (failure) |failed| blk: {
-        const code = if (auth_runtime.preparationError(failed)) |prep_err|
-            askErrorCode(prep_err)
-        else
-            @errorName(load_failure.?.err);
-        message_owned = false;
-        break :blk .{
-            .code = code,
-            .source = credentials.sourceLabel(failed.source),
-            .message = message,
-            .owned_message = message,
-        };
-    } else null;
     return .{
         .exit_code = 1,
-        .assistant_output = assistant_output,
+        .assistant_output = try alloc.dupe(u8, ""),
         .error_code = "MissingCredentials",
-        .credential_auth_failure = credential_auth_failure,
         .notices = notices,
     };
 }
@@ -2687,7 +2638,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         options.resume_target == null and startup.credential == null and scope.startup_read == null)
     {
         if (startup.credential_load_failure) |failure| {
-            if (options.credential_failure) |slot| slot.* = failure;
             if (failure.err == error.GoogleSignInRequired) return error.GoogleSignInRequired;
             if (failure.source == .google_subscription and auth_runtime.isGoogleSessionDamagedError(failure.err)) {
                 return error.GoogleSessionDamaged;
@@ -2701,7 +2651,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     var presenter: ?ask_presentation.Runtime = null;
     scope.presenter = &presenter;
     var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
-    ctx.route_binding_override = &route_binding;
+    ctx.route_binding = &route_binding;
     scope.ctx = &ctx;
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
@@ -2902,9 +2852,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             // Why the read found no credential, when it knows, for the
             // message: such as an older fx that changed the shared fx login.
             var read_failure: ?credentials.LoadFailure = null;
-            errdefer if (options.credential_failure) |slot| {
-                if (read_failure) |failure| slot.* = failure;
-            };
             routed_credential = if (startup_read) |*read| prepared: {
                 read_failure = read.failure;
                 break :prepared try auth_runtime.prepareReadCredential(alloc, ctx.provider, read);
@@ -2952,7 +2899,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         // before the Token Pass check or the image catalog starts.
         try ctx.checkCancellation();
         if (credential.source == .fx_login) {
-            bindAskRoute(ctx.routeBinding(), credential.accountId(), credential.team_id, credential.team_slug);
+            if (ctx.routeBinding()) |binding| {
+                bindAskRoute(binding, credential.accountId(), credential.team_id, credential.team_slug);
+            }
         }
         {
             ctx.credential_mutex.lockUncancelable(io_mod.getIo());
@@ -2964,17 +2913,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             ctx.model_catalog_access = modelCatalogAccessForAsk(ctx.provider, startup.credential_source_preference, credential);
         }
     }
-    // Persist the resolved v2 credential identity into the v2 session log (which
-    // was opened before credential resolution). On `--resume`, `ctx.session`
-    // keeps the prior run's `savedCredentialIdentity()` so the resumed turn
-    // rotates gateway trace headers when `(source, account_id, team_id)` changes,
-    // while disk records the latest identity for subsequent resumes (User #17).
+    // Persist the resolved v2 credential identity into the v2 session sidecar
+    // when none has been saved yet (for example, a new session opened before
+    // credential resolution). On `--resume`, keeping an already-saved identity
+    // preserves the original authority across subsequent resumes so gateway
+    // trace headers stay rotated when `(source, account_id, team_id)` changes.
     if (ctx.v2) |v2| {
-        if (ctx.currentCredentialIdentity()) |current_id| {
-            v2.setCredentialIdentity(current_id) catch |err| {
-                debug_trace.logf("session", "failed to persist credential identity err={s}", .{@errorName(err)});
-            };
-        }
+        recordInitialCredentialIdentity(v2, ctx.currentCredentialIdentity());
     }
 
     // A team with Token Pass starts a new session on the Token Pass default
@@ -6856,14 +6801,6 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     if (result.auth_failure) |failure| {
         try writer.writeAll(",\"auth_failure\":");
         try failure.writeJson(writer);
-    } else if (result.credential_auth_failure) |failure| {
-        try writer.writeAll(",\"auth_failure\":{\"code\":");
-        try text_utils.writeJsonCompact(failure.code, writer);
-        try writer.writeAll(",\"source\":");
-        try text_utils.writeJsonCompact(failure.source, writer);
-        try writer.writeAll(",\"message\":");
-        try text_utils.writeJsonCompact(failure.message, writer);
-        try writer.writeByte('}');
     }
     if (result.recovery) |recovery| {
         var label_buf: [types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
@@ -15877,8 +15814,7 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
     ctx.cli_prompt_mutex = .init;
     ctx.credential_mutex = .init;
     ctx.gateway_team = null;
-    ctx.owned_route_binding = .init();
-    ctx.route_binding_override = null;
+    ctx.route_binding = null;
     ctx.alloc = alloc;
     ctx.cfg = testConfig();
     ctx.worker = .{};
@@ -16109,17 +16045,21 @@ test "OwnedCatalogAccess snapshot survives refresh replacement and isolates rout
     try std.testing.expectEqualStrings("acct_ask_1", snap.access.authenticated.account_id.?);
     try std.testing.expect(snap.access.authenticated.authority == .explicit);
 
-    try std.testing.expect(!ctx.routeBinding().isBound());
-    bindAskRoute(ctx.routeBinding(), "acct_ask_1", "team_ask_1", null);
-    try std.testing.expect(ctx.routeBinding().isBound());
-    const bound_key = (try ctx.routeBinding().keyAlloc(alloc)).?;
+    try std.testing.expect(ctx.routeBinding() == null);
+    var route_binding: oauth_session.RouteBinding = .init();
+    ctx.route_binding = &route_binding;
+    try std.testing.expect(!ctx.routeBinding().?.isBound());
+    bindAskRoute(ctx.routeBinding().?, "acct_ask_1", "team_ask_1", null);
+    try std.testing.expect(ctx.routeBinding().?.isBound());
+    const bound_key = (try ctx.routeBinding().?.keyAlloc(alloc)).?;
     defer alloc.free(bound_key);
     try std.testing.expectEqualStrings("acct_ask_1.team_ask_1", bound_key);
 
-    // Override binding replaces owned binding without mutating the owned one.
+    // Replacing the borrowed binding does not mutate the previous one.
     var override_binding: oauth_session.RouteBinding = .init();
-    ctx.route_binding_override = &override_binding;
-    try std.testing.expect(!ctx.routeBinding().isBound());
+    ctx.route_binding = &override_binding;
+    try std.testing.expect(!ctx.routeBinding().?.isBound());
+    try std.testing.expect(route_binding.isBound());
 }
 
 test "AskContext lifecycleContext forwards session savedCredentialIdentity" {
@@ -16147,53 +16087,54 @@ test "AskContext lifecycleContext forwards session savedCredentialIdentity" {
     try std.testing.expect(ctx.lifecycleContext().saved_credential_identity.?.eql(saved));
 }
 
-test "fx ask JSON emits auth_failure for credential load failures and keeps stderr diagnostic" {
+test "recordInitialCredentialIdentity sets identity once and preserves an already-saved identity" {
     const alloc = std.testing.allocator;
-    const Stubs = struct {
-        fn oldLogin(alloc_in: Allocator, t: oauth_transport.Provider, s: host.SecretStore, m: []const u8, l: usize, p: ?model_provider.ProviderId, mo: ?[]const u8, o: []const config_runtime.SettingOverride) !startup_state.StartupState {
-            var state = try testMissingKeyStartup(alloc_in, t, s, m, l, p, mo, o);
-            state.credential_load_failure = .{ .source = .fx_login, .err = error.OldFxLoginChanged };
-            return state;
-        }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
 
-        fn accountCheckUnavailable(alloc_in: Allocator, t: oauth_transport.Provider, s: host.SecretStore, m: []const u8, l: usize, p: ?model_provider.ProviderId, mo: ?[]const u8, o: []const config_runtime.SettingOverride) !startup_state.StartupState {
-            var state = try testMissingKeyStartup(alloc_in, t, s, m, l, p, mo, o);
-            state.credential_load_failure = .{ .source = .fx_login, .err = error.UserInfoUnavailable };
-            return state;
-        }
-    };
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+    defer ctx.deinit();
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var permission_state = try ctx.session.snapshotPermissionState(alloc);
+    defer permission_state.deinit(alloc);
+    const v2 = try session_adapter.Session.create(alloc, &store, workspace, .ask, .{
+        .preferences = .{ .provider = .gateway, .model = @constCast("model"), .effort = .auto, .fast_mode = false, .ultrafast_mode = false },
+        .language = ctx.session.languageSnapshot(),
+        .permission_state = permission_state,
+    });
+    defer v2.close();
 
-    {
-        var stdout_capture: TestCapture = .{};
-        defer stdout_capture.deinit(alloc);
-        var stderr_capture: TestCapture = .{};
-        defer stderr_capture.deinit(alloc);
-        const exit_code = try runWithDeps(alloc, &.{ "--json", "hello" }, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, Stubs.oldLogin));
-        try std.testing.expectEqual(@as(u8, 1), exit_code);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stdout_capture.bytes.items, .{});
-        defer parsed.deinit();
-        try std.testing.expectEqualStrings("MissingCredentials", parsed.value.object.get("error").?.string);
-        const af = parsed.value.object.get("auth_failure").?.object;
-        try std.testing.expectEqualStrings("OldFxLoginChanged", af.get("code").?.string);
-        try std.testing.expectEqualStrings("fx login", af.get("source").?.string);
-        try std.testing.expectEqualStrings(credentials.older_fx_changed_login_cli_message, af.get("message").?.string);
-        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, credentials.older_fx_changed_login_cli_message) != null);
-    }
+    const id_a = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_a",
+        .grant_id = null,
+        .team_id = "team_a",
+    }).?;
+    const id_b = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_b",
+        .grant_id = null,
+        .team_id = "team_b",
+    }).?;
+    try std.testing.expect(!id_a.eql(id_b));
 
-    {
-        var stdout_capture: TestCapture = .{};
-        defer stdout_capture.deinit(alloc);
-        var stderr_capture: TestCapture = .{};
-        defer stderr_capture.deinit(alloc);
-        const exit_code = try runWithDeps(alloc, &.{ "--json", "hello" }, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, Stubs.accountCheckUnavailable));
-        try std.testing.expectEqual(@as(u8, 1), exit_code);
-        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, stdout_capture.bytes.items, .{});
-        defer parsed.deinit();
-        try std.testing.expectEqualStrings("CredentialTemporarilyUnavailable", parsed.value.object.get("error").?.string);
-        const af = parsed.value.object.get("auth_failure").?.object;
-        try std.testing.expectEqualStrings("CredentialTemporarilyUnavailable", af.get("code").?.string);
-        try std.testing.expectEqualStrings("fx login", af.get("source").?.string);
-        try std.testing.expectEqualStrings(credentials.account_check_unavailable_cli_message, af.get("message").?.string);
-        try std.testing.expectEqualStrings("fx ask: " ++ credentials.account_check_unavailable_cli_message ++ "\n", stderr_capture.bytes.items);
-    }
+    recordInitialCredentialIdentity(v2, null);
+    try std.testing.expect(v2.savedCredentialIdentity() == null);
+
+    recordInitialCredentialIdentity(v2, id_a);
+    try std.testing.expect(v2.savedCredentialIdentity().?.eql(id_a));
+
+    recordInitialCredentialIdentity(v2, id_b);
+    try std.testing.expect(v2.savedCredentialIdentity().?.eql(id_a));
 }

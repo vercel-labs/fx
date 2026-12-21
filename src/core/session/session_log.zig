@@ -370,7 +370,6 @@ fn load_conversation_state_at_boundary(
         .last_subagent_work_id = last_work_id,
         .recovery_checkpoint = recovery_checkpoint,
         .subagent_child = metadata.value.subagent_child,
-        .credential_identity = metadata.value.credentialIdentity(),
     };
 }
 

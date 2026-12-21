@@ -224,7 +224,8 @@ const Task = struct {
         errdefer if (credential) |value| secret.zeroAndFree(alloc, value);
         const tenant = if (input.tenant) |value| try alloc.dupe(u8, value) else null;
         errdefer if (tenant) |value| alloc.free(value);
-        const account_id = if (renewal) |value| if (value.account_id) |id| try alloc.dupe(u8, id) else null else null;
+        const raw_account_id = (if (renewal) |value| value.account_id else null) orelse input.account_id;
+        const account_id = if (raw_account_id) |id| try alloc.dupe(u8, id) else null;
         errdefer if (account_id) |id| alloc.free(id);
         task.* = .{
             .provider = provider,
@@ -742,4 +743,67 @@ test "credits lookup 401 retry rejects tenant mismatch and identical token, and 
     try std.testing.expectEqual(@as(usize, 2), stub_match.calls.load(.seq_cst));
     try std.testing.expectEqualStrings("99", res_match.snapshot.balance.?);
     try std.testing.expectEqualStrings("team_a", res_match.renewed.?.gatewayTeam().?);
+}
+
+test "credits lookup 401 retry scopes reload by input.account_id when renewal is null" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const oauth_session = @import("../auth/oauth_session.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const alloc = std.testing.allocator;
+    const StubProvider = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn provider(self: *@This()) gateway_provider.CreditsProvider {
+            return .{ .context = self, .fetch_fn = fetch };
+        }
+
+        fn fetch(raw: ?*anyopaque, a: std.mem.Allocator, input: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            if (std.mem.eql(u8, input.credential orelse "", "tok-fresh-acct1")) {
+                return .{ .balance = a.dupe(u8, "99") catch null };
+            }
+            return .{ .err_message = a.dupe(u8, "API access denied · HTTP 401") catch null };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    var buf: [512]u8 = undefined;
+    const json = try std.mem.print(&buf, "{{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+        "\"access_token\":\"tok-fresh-acct1\",\"refresh_token\":\"refresh\",\"expires_at_ms\":{d}," ++
+        "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_a\",\"account_id\":\"acct_test_1\"}}", .{stored_login_testing.far_future_ms});
+    try oauth_session.seedLoginForTest(alloc, null, json);
+
+    // Different account_id must not trigger a retry.
+    var stub_other: StubProvider = .{};
+    var lookup_other: Lookup = .{};
+    defer lookup_other.deinit();
+    try std.testing.expectEqual(Start.started, try lookup_other.start(stub_other.provider(), .{
+        .credential = "tok-old",
+        .credential_source = .fx_login,
+        .account_id = "acct_test_2",
+        .tenant = "team_a",
+    }, null, 0));
+    var res_other = takeWhenDone(&lookup_other);
+    defer res_other.deinit();
+    try std.testing.expectEqual(@as(usize, 1), stub_other.calls.load(.seq_cst));
+    try std.testing.expect(res_other.renewed == null);
+
+    // Matching input.account_id retries once even with renewal == null.
+    var stub_match: StubProvider = .{};
+    var lookup_match: Lookup = .{};
+    defer lookup_match.deinit();
+    try std.testing.expectEqual(Start.started, try lookup_match.start(stub_match.provider(), .{
+        .credential = "tok-old",
+        .credential_source = .fx_login,
+        .account_id = "acct_test_1",
+        .tenant = "team_a",
+    }, null, 0));
+    var res_match = takeWhenDone(&lookup_match);
+    defer res_match.deinit();
+    try std.testing.expectEqual(@as(usize, 2), stub_match.calls.load(.seq_cst));
+    try std.testing.expectEqualStrings("99", res_match.snapshot.balance.?);
+    try std.testing.expectEqualStrings("acct_test_1", res_match.renewed.?.accountId().?);
 }

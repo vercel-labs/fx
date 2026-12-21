@@ -1100,15 +1100,17 @@ test("ACP load and resume negotiate hooks and clear them when omitted", async ()
   } finally { await client.close(); fixture.close(); }
 }, 30000);
 
-test("configured provider ACP skips a refused setting without blocking initialize", async () => {
+test("configured provider ACP rejects initialize when the selected provider is broken", async () => {
   const fixture = createConfiguredProviderFixture();
   (fixture.settings.providers.local.model_metadata as Record<string, any>)["local-model"].request = { messages: [] };
   fixture.save();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
   try {
     const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
-    // User #5: a single broken field in settings.json never blocks startup.
-    expect(initialized.error).toBeUndefined();
+    expect(initialized.error).toEqual({
+      code: -32600,
+      message: "Configured provider settings are invalid; repair profile settings and restart fx.",
+    });
     expect(fixture.requests).toHaveLength(0);
   } finally { await client.close(); fixture.close(); }
 }, 30000);
@@ -10940,7 +10942,7 @@ describe("acp: model-independent", () => {
       expect(update.sessionUpdate).toBe("notice");
       expect(update.severity).toBe("warning");
       expect(update.title).toBe(
-        "FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted] is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+        "FX_GATEWAY_BASE_URL=https://[redacted]@example.com is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
       );
     } finally {
       gateway.stop();
@@ -11061,7 +11063,7 @@ describe("acp: model-independent", () => {
     all_proxy: undefined,
   };
   const REFUSED_BASE_URL_NOTE =
-    "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.";
+    "FX_GATEWAY_BASE_URL=https://example.com is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.";
 
   test("ACP sends an ignored proxy note once, as a warning notice on the first session", async () => {
     const root = createIsolatedRoot("fx-acp-proxy-note-");

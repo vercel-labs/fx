@@ -18378,9 +18378,9 @@ tmuxTest("/login opens on a saved team past the first 128 teams and keeps it on 
 }, 60_000);
 
 /** `fx teams` on a saved team that AI Gateway answers `status` (503 by
- * default) for. Non-TTY runs with multiple teams require an explicit `slug`
- * (J-08); omitting it exits 2. */
-async function runTeamsOnBusyTeam(provider: "gateway" | "codex", status = 503, slug?: string) {
+ * default) for. Runs inside a real PTY (`TmuxSession`) when `interactive` is
+ * true so the picker renders; non-TTY runs with multiple teams exit 2. */
+async function runTeamsOnBusyTeam(provider: "gateway" | "codex", status = 503, interactive = true) {
   home = mkdtempSync(join(tmpdir(), "fx-cli-teams-busy-"));
   gateway = startFakeGateway([], {
     models: (request) => new URL(request.url).searchParams.get("teamId") === "team_busy"
@@ -18395,51 +18395,80 @@ async function runTeamsOnBusyTeam(provider: "gateway" | "codex", status = 503, s
   writeFileSync(settingsPath, JSON.stringify({ provider, models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" } }));
   const beforeAuth = fxLoginStoreSnapshot(home);
   const tracePath = join(home, "trace.log");
-  const result = await runFx(slug ? ["teams", slug] : ["teams"], {
-    env: {
-      HOME: home,
-      FX_TRACE_LOG: tracePath,
-      FX_TRACE_SCOPES: "auth",
-      AI_GATEWAY_API_KEY: ENV_TOKEN,
-      VERCEL_OIDC_TOKEN: undefined,
-      FX_DISABLE_KEYCHAIN: "1",
-      FX_TEST_SKIP_ONBOARDING: "1",
-      FX_AUTO_UPGRADE: "0",
-      FX_GATEWAY_BASE_URL: gateway.baseUrl,
-      FX_TEST_GATEWAY_MODELS_URL: undefined,
-      FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
-      FX_MODEL: undefined,
-      FX_SOUND: "0",
-    },
-    stdin: slug ? undefined : "\n",
-    timeoutMs: TIMEOUT,
-  });
+  const env = {
+    HOME: home,
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "auth",
+    AI_GATEWAY_API_KEY: ENV_TOKEN,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_TEST_GATEWAY_MODELS_URL: undefined,
+    FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+    FX_MODEL: undefined,
+    FX_SOUND: "0",
+  };
+  let result: { code: number | null; stdout: string; stderr: string };
+  if (interactive) {
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    session = await TmuxSession.create({
+      cmd: [FX_BIN, "teams"].map(shellQuote).join(" "),
+      env,
+      stderrPath,
+      remainOnExit: true,
+      width: 120,
+      height: 30,
+    });
+    const ready = status === 403
+      ? (pane: string) => /busy-team.*no access/.test(pane) && /› 2\. Ok Team/.test(pane)
+      : (pane: string) => /› 1\. Busy Team/.test(pane) && /busy-team.*AI Gateway busy/.test(pane);
+    await session.waitForPane(ready, TIMEOUT);
+    // Enter takes the default row: the saved team when busy, or the usable team when refused.
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => {
+      const exited = session!.recordedExitStatus();
+      return exited !== null && (exited !== 0 || pane.includes("Selected Vercel team:"));
+    }, TIMEOUT);
+    result = {
+      code: session.recordedExitStatus(),
+      stdout: await session.captureFullScrollback(),
+      stderr: readFileSync(stderrPath, "utf8"),
+    };
+  } else {
+    result = await runFx(["teams"], { env, stdin: "\n", timeoutMs: TIMEOUT });
+  }
   // The pick's own check keeps the HTTP status in the trace.
   const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
   const traced = trace.includes("team catalog failed category=gateway_unavailable http_status=503");
   return { result, beforeAuth, settingsPath, traced, trace };
 }
 
-test("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
-  const { result, traced } = await runTeamsOnBusyTeam("gateway", 503, "busy-team");
+tmuxTest("fx teams switches to a team AI Gateway is only busy for, with a warning", async () => {
+  const { result, traced } = await runTeamsOnBusyTeam("gateway");
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
   expect(traced).toBe(true);
+  expect(result.stdout).toContain("Busy Team (busy-team) (AI Gateway busy)");
   expect(result.stdout).toContain("Selected Vercel team: Busy Team (busy-team).");
   expect(result.stderr).toContain("AI Gateway did not answer for busy-team (HTTP 503). fx switched to it and retries on your next prompt.");
   expect(savedTeamId(home!)).toBe("team_busy");
   expect(savedCredentialSource(home!)).toBe("fx_login");
 }, 60_000);
 
-test("fx teams writes the list check's refusal to FX_TRACE_LOG", async () => {
-  const { result, trace } = await runTeamsOnBusyTeam("gateway", 403, "ok-team");
+tmuxTest("fx teams writes the list check's refusal to FX_TRACE_LOG", async () => {
+  const { result, trace } = await runTeamsOnBusyTeam("gateway", 403);
+  // The list refuses the saved team, so Enter takes the team AI Gateway serves.
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+  expect(result.stdout).toContain("Busy Team (busy-team) (no access");
   expect(savedTeamId(home!)).toBe("team_ok");
   // The row names the team by its place in the list, never by its id or name.
   expect(trace).toContain("team check team=1 outcome=refused reason=no_access http_status=403 tries=1");
 }, 60_000);
 
-test("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {
-  const { result, beforeAuth, settingsPath, traced } = await runTeamsOnBusyTeam("codex", 503, "busy-team");
+tmuxTest("fx teams keeps the team and the provider when the switch to AI Gateway gets no answer", async () => {
+  const { result, beforeAuth, settingsPath, traced } = await runTeamsOnBusyTeam("codex");
   expect(result.code).toBe(1);
   expect(traced).toBe(true);
   expect(result.stderr).toContain("fx teams: AI Gateway did not answer for busy-team (HTTP 503), so fx did not switch to AI Gateway. Try again in a moment. The current team and provider are unchanged.");
@@ -18447,10 +18476,10 @@ test("fx teams keeps the team and the provider when the switch to AI Gateway get
   expect(JSON.parse(readFileSync(settingsPath, "utf8")).provider).toBe("codex");
 }, 60_000);
 
-test("fx teams exits 2 without a terminal when multiple teams exist and no slug is given", async () => {
-  const { result, beforeAuth } = await runTeamsOnBusyTeam("gateway");
+test("fx teams exits 2 without a terminal when multiple teams exist", async () => {
+  const { result, beforeAuth } = await runTeamsOnBusyTeam("gateway", 503, false);
   expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(2);
-  expect(result.stderr).toContain("fx teams: an interactive terminal is required to choose from multiple teams; pass a team slug or ID");
+  expect(result.stderr).toContain("fx teams: an interactive terminal is required to choose from multiple teams");
   expect(fxLoginStoreSnapshot(home!)).toEqual(beforeAuth);
 }, 60_000);
 

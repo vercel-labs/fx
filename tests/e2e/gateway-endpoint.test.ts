@@ -421,13 +421,12 @@ describe("gateway endpoint setting", () => {
     const closed = await closedLoopbackPort();
     const { fixture, gateway } = await setUp();
     gateway.plan();
-    const override = { FX_GATEWAY_BASE_URL: `http://127.0.0.1:${closed}/p/vck_tok_path1234567890?token=tok_query#tok_fragment` };
+    const override = { FX_GATEWAY_BASE_URL: `http://127.0.0.1:${closed}/p/tok_path?token=tok_query#tok_fragment` };
     const status = await fx(fixture, ["status"], override);
     expect(status.code, status.stderr).toBe(0);
-    // Refused override leaves the configured endpoint unchanged and never leaks the query or token.
+    // Refused override leaves the configured endpoint unchanged and never leaks the path, query, or fragment.
     expect(status.stdout).not.toContain(`http://127.0.0.1:${closed}`);
-    expect(status.stdout + status.stderr).not.toContain("tok_query");
-    expect(status.stdout + status.stderr).not.toContain("tok_path");
+    expect(status.stdout + status.stderr).not.toContain("tok_");
     expect(status.stderr).toContain("FX_GATEWAY_BASE_URL=");
     expect(status.stderr).toContain("is ignored");
     // A valid origin-only override moves the endpoint as expected.
@@ -435,6 +434,7 @@ describe("gateway endpoint setting", () => {
     expect(valid.code, valid.stderr).toBe(0);
     expect(valid.stdout).toContain(`[status] provider_endpoint=http://127.0.0.1:${closed}\n`);
     expect(gateway.routes).toEqual([]);
+    expectOnlyTheEndpoint(fixture);
   }, TIMEOUT);
 
   test.skipIf(!ipv6LoopbackAvailable())("an endpoint on [::1] serves models and ask", async () => {

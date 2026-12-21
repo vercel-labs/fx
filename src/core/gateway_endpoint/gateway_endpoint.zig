@@ -193,8 +193,9 @@ pub fn validateKey(bytes: []const u8) LoadError![]const u8 {
 
 /// The setting found in the profile `settings.json` bytes, with the
 /// environment's base URL override, or `.off` when the profile object omits
-/// it. Malformed JSON or a non-object root returns `.unusable` with
-/// `error.GatewayEndpointInvalid`. The addresses are allocated from `alloc`.
+/// it. Malformed JSON or a non-object root returns `.off` so `fx` stays usable
+/// with defaults (the config loader emits a failure diagnostic). The addresses
+/// are allocated from `alloc`.
 fn fromSettings(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const u8) Allocator.Error!Setting {
     return fromProfile(alloc, bytes, base_url_override, null);
 }
@@ -723,7 +724,7 @@ fn fuzzDecoders(_: void, smith: *std.testing.Smith) anyerror!void {
     }
 }
 
-test "readSetting returns off only when absent or omitted, and unusable on malformed or unreadable profiles" {
+test "readSetting returns off when absent, omitted, malformed, or unreadable, and unusable on invalid gateway_endpoint" {
     if (comptime build_options.libfx) return;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

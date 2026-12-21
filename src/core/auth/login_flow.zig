@@ -28,7 +28,6 @@ const sign_in_trace = @import("sign_in_trace.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
 const save_gate = @import("save_gate.zig");
-const auth_service = @import("auth_service.zig");
 const uncommitted_grant = @import("uncommitted_grant.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
@@ -57,11 +56,14 @@ const max_team_pages: usize = 50;
 const max_total_teams: usize = max_team_pages * teams_page_limit;
 /// Maximum byte length accepted for a `pagination.next` cursor.
 const max_team_cursor_bytes: usize = 1024;
+/// Maximum byte length accepted for a team's display name before falling back
+/// to its slug.
+const max_team_name_bytes: usize = 256;
 /// Maximum teams probed lazily when loading the team list (`team_readiness.max_checked_teams`).
 const max_probed_teams: usize = team_readiness.max_checked_teams;
 /// Advisory warning shown when `/v2/teams` returned a partial list (page cap,
-/// cursor loop, or a failure on page 2+).
-pub const truncated_teams_warning: []const u8 = "Showing a partial list of Vercel teams; pass a team slug to `fx teams <slug>` if yours is missing.";
+/// team cap, cursor loop, or a failure on page 2+).
+pub const truncated_teams_warning: []const u8 = "Showing the first 5,000 Vercel teams; some teams may be omitted.";
 const poll_wait_slice_ms: u64 = 100;
 const poll_request_timeout_ms: i64 = 15_000;
 const max_transient_poll_backoff_ms: u64 = 30 * std.time.ms_per_s;
@@ -101,11 +103,6 @@ pub fn formatSsoAccountMismatch(
     );
 }
 
-const GrantMode = enum {
-    shared,
-    sso_grant,
-};
-
 /// An uncommitted SSO sign-in whose returned account did not match the caller's
 /// expected account. Callers resolve it via `SignInRuntime.confirmSsoAccountMismatch`
 /// or `SignInRuntime.declineSsoAccountMismatch`.
@@ -113,30 +110,16 @@ pub const PendingAccountMismatch = struct {
     selection: TeamSelection,
     expected_account_id: []u8,
     actual_account_id: ?[]u8,
-    team_id: ?[]u8,
-    team_slug: ?[]u8,
-    grant_mode: GrantMode,
-    grant_id: ?login_store.CredentialBuffer = null,
 
     pub fn deinit(self: *PendingAccountMismatch, alloc: Allocator) void {
         self.selection.deinit(alloc);
         alloc.free(self.expected_account_id);
         if (self.actual_account_id) |value| alloc.free(value);
-        if (self.team_id) |value| alloc.free(value);
-        if (self.team_slug) |value| alloc.free(value);
         self.* = undefined;
-    }
-
-    pub fn session(self: *const PendingAccountMismatch) ?oauth_session.Session {
-        return self.selection.session;
     }
 
     pub fn actualDisplay(self: *const PendingAccountMismatch) []const u8 {
         return self.actual_account_id orelse unknown_account_label;
-    }
-
-    pub fn formatMessage(self: *const PendingAccountMismatch, alloc: Allocator) Allocator.Error![]u8 {
-        return formatSsoAccountMismatch(alloc, self.expected_account_id, self.actualDisplay());
     }
 };
 
@@ -559,16 +542,13 @@ fn expectNoRawEscapes(text: []const u8) !void {
     try std.testing.expect(std.mem.find(u8, text, "\u{202e}") == null);
 }
 
-test "team picker rows and the selected-team line draw escapes in a team's name and slug as text" {
+test "team picker rows draw escapes in a team's name and slug as text" {
     const alloc = std.testing.allocator;
     const plain: Team = .{ .id = @constCast("team_h"), .slug = @constCast("labs\u{009b}"), .name = @constCast("Labs\x1b]0;t\x07\u{202e}") };
     var refused = plain;
     refused.state = .{ .refused = .{ .reason = .no_models, .http_status = 0 } };
     const shown = "Labs\\x1b]0;t\\x07\\u{202e} (labs\\u{009b})";
 
-    const selected = try selectedTeamText(alloc, plain);
-    defer alloc.free(selected);
-    try std.testing.expectEqualStrings("Selected Vercel team: " ++ shown ++ ".\n", selected);
     for ([_]struct { team: Team, current: bool }{ .{ .team = plain, .current = true }, .{ .team = refused, .current = false } }) |case| {
         const row = try teamPickerRow(alloc, case.team, case.current);
         defer alloc.free(row);
@@ -629,39 +609,6 @@ pub const TeamValidationResult = enum {
     /// answer: nothing is saved.
     unanswered,
 };
-
-const TeamValidator = struct {
-    context: ?*anyopaque = null,
-    validate_fn: *const fn (
-        ?*anyopaque,
-        credentials.Credential,
-    ) std.mem.Allocator.Error!TeamValidationResult,
-
-    pub fn validate(
-        self: TeamValidator,
-        credential: credentials.Credential,
-    ) std.mem.Allocator.Error!TeamValidationResult {
-        return self.validate_fn(self.context, credential);
-    }
-};
-
-/// Validates the proposed token/team authority before the existing selection
-/// mutation acquires its lock and commits durable state.
-fn validateAndSelectTeam(
-    alloc: Allocator,
-    selection: *const TeamSelection,
-    selected_index: usize,
-    validator: TeamValidator,
-) !SelectedTeam {
-    var candidate = try selection.validationCredential(alloc, selected_index);
-    defer candidate.deinit(alloc);
-    switch (try validator.validate(candidate)) {
-        .accepted => {},
-        .rejected => return error.TeamValidationFailed,
-        .unanswered => return error.TeamUnanswered,
-    }
-    return selection.select(alloc, selected_index);
-}
 
 const SignInState = enum {
     idle,
@@ -1159,11 +1106,6 @@ pub const SignInRuntime = struct {
     /// null leaves the sign-in transient (standalone CLI behavior). Borrowed
     /// and must outlive active sign-in attempts.
     route_binding: ?*oauth_session.RouteBinding = null,
-    /// Optional team checker for plain fx login sign-ins (`start`). When set,
-    /// `completeFxSignIn` checks the new login's teams and applies
-    /// `team_readiness.afterSignIn` before persisting. Borrowed and must outlive
-    /// active sign-in attempts.
-    team_checker: ?TeamChecker = null,
     /// True once when the last non-SSO save replaced a credential shared with
     /// other teams on the same account. Guarded by `mutex`.
     replaced_shared_credential: bool = false,
@@ -1179,13 +1121,10 @@ pub const SignInRuntime = struct {
         alloc: Allocator,
         transport: oauth_transport.Provider,
     ) !bool {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        const checker = self.team_checker;
-        self.mutex.unlock(io_mod.getIo());
         const context = try alloc.create(FxSignInContext);
         context.* = .{
             .runtime = self,
-            .checker = checker,
+            .checker = null,
             .cancel_flag = undefined,
         };
         const deps: SignInRuntimeDeps = .{
@@ -1307,27 +1246,15 @@ pub const SignInRuntime = struct {
         defer pending.deinit(alloc);
 
         const session = pending.selection.session orelse return LoginError.NoSession;
-        switch (pending.grant_mode) {
-            .sso_grant => {
-                pending.grant_id = oauth_session.saveSsoGrantWith(alloc, session, save_gate.open, binding) catch |err| {
-                    debug_trace.logf("auth", "confirmed SSO mismatch save failed err={s}", .{@errorName(err)});
-                    if (comptime !host_target.is_wasm) keepUnsavedSession(alloc, session, err);
-                    return signInPersistenceError(err);
-                };
-            },
-            .shared => {
-                const outcome = oauth_session.saveNewSessionGatedDetailedWith(alloc, session, save_gate.open, binding) catch |err| {
-                    debug_trace.logf("auth", "confirmed account mismatch save failed err={s}", .{@errorName(err)});
-                    if (comptime !host_target.is_wasm) keepUnsavedSession(alloc, session, err);
-                    return signInPersistenceError(err);
-                };
-                if (outcome.replaced_shared_credential) {
-                    self.mutex.lockUncancelable(io_mod.getIo());
-                    self.replaced_shared_credential = true;
-                    self.mutex.unlock(io_mod.getIo());
-                }
-            },
+        if (pending.selection.teams.items.len == 0) {
+            if (comptime !host_target.is_wasm) keepUnsavedSession(alloc, session, LoginError.NoTeams);
+            return LoginError.NoTeams;
         }
+        _ = oauth_session.saveSsoGrantWith(alloc, session, save_gate.open, binding) catch |err| {
+            debug_trace.logf("auth", "confirmed SSO mismatch save failed err={s}", .{@errorName(err)});
+            if (comptime !host_target.is_wasm) keepUnsavedSession(alloc, session, err);
+            return signInPersistenceError(err);
+        };
         self.mutex.lockUncancelable(io_mod.getIo());
         self.saved_token_digest = tokenDigest(session.access_token);
         self.mutex.unlock(io_mod.getIo());
@@ -2157,9 +2084,6 @@ fn buildPendingAccountMismatch(
     alloc: Allocator,
     selection: *TeamSelection,
     expected_account_id: []const u8,
-    target: ?*const Team,
-    fallback_team_id: ?[]const u8,
-    grant_mode: GrantMode,
 ) Allocator.Error!PendingAccountMismatch {
     const expected = try alloc.dupe(u8, expected_account_id);
     errdefer alloc.free(expected);
@@ -2167,19 +2091,10 @@ fn buildPendingAccountMismatch(
         if (s.account_id) |id| try alloc.dupe(u8, id) else null
     else
         null;
-    errdefer if (actual) |value| alloc.free(value);
-    const team_id_src: ?[]const u8 = if (target) |team| team.id else fallback_team_id;
-    const team_id = if (team_id_src) |value| try alloc.dupe(u8, value) else null;
-    errdefer if (team_id) |value| alloc.free(value);
-    const team_slug = if (target) |team| try alloc.dupe(u8, team.slug) else null;
-    errdefer if (team_slug) |value| alloc.free(value);
     return .{
         .selection = selection.take(),
         .expected_account_id = expected,
         .actual_account_id = actual,
-        .team_id = team_id,
-        .team_slug = team_slug,
-        .grant_mode = grant_mode,
     };
 }
 
@@ -2274,7 +2189,7 @@ fn completeSignInWithBinding(
         }
     }
 
-    if (auth_service.shouldSaveSignIn(selection.teams.items.len, saves_new_login) != .save) {
+    if (selection.teams.items.len == 0 or !saves_new_login) {
         try dropUnsavedLogin(alloc, transport, &selection, cancel_flag, .sign_in);
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
     }
@@ -2351,18 +2266,6 @@ fn completeTeamSignIn(
     const target: ?*const Team = if (target_index) |index| &selection.teams.items[index] else null;
     selection.session = try take_login_session(alloc, issuer_url, client_id, token, target, io_mod.milliTimestamp());
     errdefer if (comptime !host_target.is_wasm) if (selection.session) |unsaved| if (context.account_mismatch == null) keepUnsavedSession(alloc, unsaved, error.TeamRequestFailed);
-    if (accountMismatches(context.expected_account_id, selection.session.?.account_id)) {
-        context.account_mismatch = try buildPendingAccountMismatch(
-            alloc,
-            &selection,
-            context.expected_account_id.?,
-            target,
-            context.team_id,
-            .sso_grant,
-        );
-        sign_in_trace.record(.team_sso, true, "outcome=account_mismatch", .{});
-        return LoginError.FxLoginAccountChanged;
-    }
     if (context.checker) |checker| {
         // The save rests on the team itself, so fx asks about it first, by
         // itself, with every try and no list time limit: a team past the
@@ -2377,10 +2280,23 @@ fn completeTeamSignIn(
     }
 
     const plan = team_readiness.afterTeamSignIn(if (target_index) |index| selection.teams.items[index].state else null);
-    sign_in_trace.record(.team_sso, !team_readiness.savesNewLogin(plan), "outcome=signed_in plan={t}", .{plan});
-    if (team_readiness.savesNewLogin(plan)) return .{ .vercel = selection };
+    const saves = selection.teams.items.len > 0 and team_readiness.savesNewLogin(plan);
+    sign_in_trace.record(.team_sso, !saves, "outcome=signed_in plan={t}", .{plan});
+    if (!saves) {
+        try dropUnsavedLogin(alloc, transport, &selection, context.cancel_flag, .team_sso);
+        return .{ .vercel = selection };
+    }
 
-    try dropUnsavedLogin(alloc, transport, &selection, context.cancel_flag, .team_sso);
+    if (accountMismatches(context.expected_account_id, selection.session.?.account_id)) {
+        context.account_mismatch = try buildPendingAccountMismatch(
+            alloc,
+            &selection,
+            context.expected_account_id.?,
+        );
+        sign_in_trace.record(.team_sso, true, "outcome=account_mismatch", .{});
+        return LoginError.FxLoginAccountChanged;
+    }
+
     return .{ .vercel = selection };
 }
 
@@ -2560,10 +2476,6 @@ pub const LoginCheck = struct {
     /// Gets why fx kept the saved login when `runLogin` returns
     /// `error.NewLoginKept`. The caller owns the text.
     kept_text: ?*?[]u8 = null,
-    /// When set, requires the signed-in account to match this account id; a
-    /// mismatch prompts on an interactive TTY or fails with
-    /// `error.FxLoginAccountChanged` non-interactively.
-    expected_account_id: ?[]const u8 = null,
 };
 
 /// Formats the CLI device-authorization prompt with terminal-safe escaping on
@@ -2605,7 +2517,17 @@ pub fn runLogin(
         &browser_prompt,
         url_opener,
     );
+    try finishCliLogin(alloc, transport, prepared.metadata, prepared.client_id, raw_token, check);
+}
 
+fn finishCliLogin(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    metadata: oauth.Metadata,
+    client_id: []const u8,
+    raw_token: oauth.TokenSet,
+    check: LoginCheck,
+) !void {
     // Install interrupt/hang-up handling immediately after token issuance and
     // wrap the raw token in `UncommittedGrant` so any failure before
     // `take_login_session` eagerly attempts `POST /oauth/revoke` (when not
@@ -2624,15 +2546,15 @@ pub fn runLogin(
         alloc,
         raw_token,
         grant_transport,
-        prepared.metadata.revocation_endpoint,
-        prepared.metadata.issuer,
-        prepared.client_id,
+        metadata.revocation_endpoint,
+        metadata.issuer,
+        client_id,
     );
     grant.cancel_flag = cancel_flag;
     defer grant.deinit();
     const token = grant.tokenSet();
 
-    var fetched = fetchTeamsForSignIn(alloc, grant_transport, token.access_token, prepared.metadata.issuer) catch |err| {
+    var fetched = fetchTeamsForSignIn(alloc, grant_transport, token.access_token, metadata.issuer) catch |err| {
         if (signals.caught().stopError()) |stop_err| {
             cancel_flag.store(true, .seq_cst);
             return stop_err;
@@ -2654,6 +2576,12 @@ pub fn runLogin(
     if (signals.caught().stopError()) |stop_err| return stop_err;
 
     const saved = savedLogin(alloc, selection.teams.items);
+    const checker = if (saved.present) check.checker else null;
+    if (selection.teams.items.len == 0 and checker == null) {
+        // Return before `take_login_session` so `grant.deinit` revokes the new
+        // tokens (or queues them) without persisting a login under `_`.
+        return LoginError.NoTeams;
+    }
     const preserve_for_replacement_check = saved.present and
         check.checker != null and
         selection.teams.items.len == 1 and
@@ -2679,8 +2607,8 @@ pub fn runLogin(
     // of 0, fails here before the session takes the tokens; `grant.deinit` queues it.
     selection.session = try take_login_session(
         alloc,
-        prepared.metadata.issuer,
-        prepared.client_id,
+        metadata.issuer,
+        client_id,
         token,
         selected_team,
         now_ms,
@@ -2700,7 +2628,6 @@ pub fn runLogin(
     // the saved login, keeps the new one to revoke, and exits 130 or 129
     // (`tests/e2e/cli.test.ts` "Ctrl+C during the new login's team check keeps
     // the earlier login, keeps the new one to revoke, and exits 130").
-    const checker = if (saved.present) check.checker else null;
     if (checker) |team_checker| {
         checkBeforeReplacing(alloc, grant_transport, &selection, selected_team_index, team_checker, cancel_flag, check.kept_text, &signals) catch |err| {
             // `checkBeforeReplacing` already queued or dropped the unsaved session.
@@ -2713,18 +2640,6 @@ pub fn runLogin(
         session_committed = true;
         return err;
     }
-
-    if (check.expected_account_id) |expected| {
-        if (accountMismatches(expected, session.account_id)) {
-            confirmSsoAccountMismatchCli(alloc, expected, session.account_id) catch |err| {
-                if (signals.caught().stopError()) |stop_err| return stop_err;
-                try revokeOrKeepUnsavedSession(alloc, grant_transport, session, err);
-                session_committed = true;
-                return err;
-            };
-        }
-    }
-    if (signals.caught().stopError()) |err| return err;
 
     const outcome = oauth_session.saveNewSessionGatedDetailedWith(alloc, session, save_gate.open, null) catch |err| {
         debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
@@ -2739,78 +2654,6 @@ pub fn runLogin(
             debug_trace.logf("auth", "shared credential notice write failed err={s}", .{@errorName(err)});
         };
     }
-}
-
-/// Handles a cross-account SSO mismatch on the CLI using the shared
-/// `formatSsoAccountMismatch` wording (`RULES.md` R1.4, R5.2). On an
-/// interactive TTY, prompts `"Continue with this account? [y/N] "` and returns
-/// `error.AccountMismatchDeclined` unless answered `y`/`yes`. Without a TTY,
-/// writes the message to stderr without reading stdin and returns
-/// `error.FxLoginAccountChanged`.
-fn confirmSsoAccountMismatchCli(
-    alloc: Allocator,
-    expected_account_id: []const u8,
-    actual_account_id: ?[]const u8,
-) !void {
-    const interactive = if (comptime host_target.is_wasm) false else canUseInteractiveTeamPicker();
-    if (comptime !host_target.is_wasm) {
-        if (interactive) {
-            try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
-        }
-    }
-    return confirmSsoAccountMismatchWithIo(
-        alloc,
-        expected_account_id,
-        actual_account_id,
-        interactive,
-        std.Io.File.stdin(),
-        .{ .ctx = null, .write = writeStdoutSink },
-        .{ .ctx = null, .write = writeStderrSink },
-    );
-}
-
-fn confirmSsoAccountMismatchWithIo(
-    alloc: Allocator,
-    expected_account_id: []const u8,
-    actual_account_id: ?[]const u8,
-    interactive: bool,
-    file: std.Io.File,
-    out_sink: TeamSink,
-    err_sink: TeamSink,
-) !void {
-    const message = try formatSsoAccountMismatch(alloc, expected_account_id, actual_account_id orelse unknown_account_label);
-    defer alloc.free(message);
-    if (!interactive) {
-        const line = try alloc.print("{s}\n", .{message});
-        defer alloc.free(line);
-        try err_sink.write(err_sink.ctx, line);
-        return LoginError.FxLoginAccountChanged;
-    }
-    const prompt = try alloc.print("{s}\nContinue with this account? [y/N] ", .{message});
-    defer alloc.free(prompt);
-    try out_sink.write(out_sink.ctx, prompt);
-    var read_buf: [256]u8 = undefined;
-    var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
-    const input = try readTeamLine(alloc, file, &reader);
-    defer alloc.free(input);
-    const trimmed = std.mem.trim(u8, input, " \t\r\n");
-    if (std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes")) return;
-    return LoginError.AccountMismatchDeclined;
-}
-
-fn revokeOrKeepUnsavedSession(
-    alloc: Allocator,
-    transport: oauth_transport.Provider,
-    session: oauth_session.Session,
-    reason: anyerror,
-) Allocator.Error!void {
-    revokeLoggedOutSession(alloc, transport, session) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (comptime !host_target.is_wasm) {
-            if (pending_revocation.retryable(err)) keepUnsavedSession(alloc, session, reason);
-        }
-        debug_trace.logf("auth", "declined sign-in revocation failed reason={s} err={s}", .{ @errorName(reason), @errorName(err) });
-    };
 }
 
 /// Checks the team at `target_index`, the person's pick, with the new login
@@ -3018,27 +2861,6 @@ fn take_login_session(
     return session;
 }
 
-/// Whether `fx teams` stops before its next step: the caller set
-/// `cancel_flag`, or `stdout` is a terminal that hung up. The caller's watch
-/// looks at stdout only every 50 ms, so this looks too, and sets the flag for
-/// the requests after it: a hang-up in that window sends no team check
-/// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-fn teamsStopped(cancel_flag: *std.atomic.Value(bool), stdout: std.posix.fd_t) bool {
-    if (cancel_flag.load(.seq_cst)) return true;
-    if (comptime host_target.is_wasm) return false;
-    failIfTerminalHungUp(null, stdout) catch {
-        cancel_flag.store(true, .seq_cst);
-        return true;
-    };
-    return false;
-}
-
-/// The line `fx teams` prints for the team it switched to. The name and
-/// slug come from Vercel. The caller owns the returned text.
-fn selectedTeamText(alloc: Allocator, team: Team) Allocator.Error![]u8 {
-    return alloc.print("Selected Vercel team: {f} ({f}).\n", .{ text_utils.terminalSafe(team.name), text_utils.terminalSafe(team.slug) });
-}
-
 pub fn loadTeamSelection(
     alloc: Allocator,
     transport: oauth_transport.Provider,
@@ -3132,12 +2954,6 @@ pub const LocalLogout = struct {
     kept: ?pending_revocation.Lease = null,
 };
 
-/// Deletes the saved fx login session without contacting the issuer. Revoke
-/// the returned session with `revokeLoggedOutSession`, then release it.
-pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
-    return logoutLocallyImpl(alloc, null, true);
-}
-
 fn logoutLocallyWith(
     alloc: Allocator,
     binding: ?*oauth_session.RouteBinding,
@@ -3182,10 +2998,12 @@ fn logoutLocallyImpl(
             .local_cleanup_failed = true,
         };
         // Signing out forgets the team fx kept for the next sign-in.
-        if (mutation.forgetTeam()) |forgotten| {
-            if (forgotten) debug_trace.logf("auth", "kept team forgotten reason=logout", .{});
-        } else |err| {
-            debug_trace.logf("auth", "kept team not forgotten err={s}", .{@errorName(err)});
+        if (deleted.session_deleted) {
+            if (mutation.forgetTeam()) |forgotten| {
+                if (forgotten) debug_trace.logf("auth", "kept team forgotten reason=logout", .{});
+            } else |err| {
+                debug_trace.logf("auth", "kept team not forgotten err={s}", .{@errorName(err)});
+            }
         }
         break :blk deleted;
     };
@@ -3194,10 +3012,15 @@ fn logoutLocallyImpl(
     if (forget_token_pass and delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
         token_pass_check.forgetSignedOut(alloc, home, .fx_login, null, gone.account_id, gone.team_id orelse gone.team_slug);
     };
-    if (kept != null and !delete_result.session_deleted) {
-        // The login is still saved, so its tokens must not be revoked later.
-        pending_revocation.forget(alloc, .fx_login, session.?.refresh_token);
-        kept = null;
+    if (!delete_result.session_deleted) {
+        if (kept != null) {
+            // The login is still saved, so its tokens must not be revoked later.
+            pending_revocation.forget(alloc, .fx_login, session.?.refresh_token);
+            kept = null;
+        }
+        // The login is still saved, so callers must not revoke its remote tokens.
+        if (session) |*s| s.deinit(alloc);
+        session = null;
     }
     return .{
         .result = .{
@@ -3727,7 +3550,8 @@ fn fetchTeamsWithMeta(
         };
         // The page can quote the access token (R4.8).
         defer secret.zeroAndFree(alloc, body);
-        const next = parseTeamsPageWithSeen(alloc, body, &teams, &seen_ids) catch |err| {
+        var hit_cap = false;
+        const next = parseTeamsPageWithSeen(alloc, body, &teams, &seen_ids, &hit_cap) catch |err| {
             const any_err: anyerror = err;
             if (page == 0 or any_err == error.OutOfMemory) return err;
             debug_trace.logf("auth", "team list page {d} parse failed err={s}; keeping {d} teams", .{ page + 1, @errorName(err), teams.items.len });
@@ -3735,13 +3559,19 @@ fn fetchTeamsWithMeta(
             break;
         };
         pages = page + 1;
-        if (teams.items.len >= max_total_teams) {
+        if (hit_cap) {
             if (next) |cursor| secret.zeroAndFree(alloc, cursor);
             debug_trace.logf("auth", "team list cut at {d} teams page={d}", .{ max_total_teams, pages });
             truncated = true;
             break;
         }
         const cursor = next orelse break;
+        if (teams.items.len >= max_total_teams) {
+            secret.zeroAndFree(alloc, cursor);
+            debug_trace.logf("auth", "team list cut at {d} teams page={d}", .{ max_total_teams, pages });
+            truncated = true;
+            break;
+        }
         if (containsCursor(seen_cursors.items, cursor)) {
             secret.zeroAndFree(alloc, cursor);
             debug_trace.logf("auth", "team list cursor loop detected page={d} teams={d}", .{ pages, teams.items.len });
@@ -3824,7 +3654,7 @@ fn fetchTeamsPage(
 /// of the page's `pagination.next` cursor, or null on the last page. Caller
 /// frees a non-null cursor with `alloc.free` (or `secret.zeroAndFree`).
 fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !?[]u8 {
-    return parseTeamsPageWithSeen(alloc, bytes, teams, null);
+    return parseTeamsPageWithSeen(alloc, bytes, teams, null, null);
 }
 
 fn parseTeamsPageWithSeen(
@@ -3832,6 +3662,7 @@ fn parseTeamsPageWithSeen(
     bytes: []const u8,
     teams: *std.ArrayList(Team),
     seen_ids: ?*std.StringHashMapUnmanaged(void),
+    hit_cap: ?*bool,
 ) !?[]u8 {
     // The page can quote the access token, and a JSON escape decodes it
     // only in the parse, so the parse lives on a scratch arena that is wiped
@@ -3849,7 +3680,6 @@ fn parseTeamsPageWithSeen(
     if (teams_value != .array) return error.InvalidTeamsResponse;
 
     for (teams_value.array.items) |entry| {
-        if (teams.items.len >= max_total_teams) break;
         if (entry != .object) continue;
         const id = entry.object.get("id") orelse continue;
         const slug = entry.object.get("slug") orelse continue;
@@ -3863,10 +3693,15 @@ fn parseTeamsPageWithSeen(
         if (seen_ids) |seen| {
             if (seen.contains(id.string)) continue;
         }
+        if (teams.items.len >= max_total_teams) {
+            if (hit_cap) |flag| flag.* = true;
+            break;
+        }
         // The picker and the team notices show the name, so a name that
-        // would not draw as it is shows as the slug.
+        // exceeds the cap or would not draw as it is shows as the slug.
         const name_value = entry.object.get("name");
         const name = if (name_value != null and name_value.? == .string and name_value.?.string.len > 0 and
+            name_value.?.string.len <= max_team_name_bytes and
             text_utils.isTerminalSafe(name_value.?.string))
             name_value.?.string
         else
@@ -3934,17 +3769,6 @@ fn nextPageCursor(alloc: Allocator, page: std.json.ObjectMap) Allocator.Error!?[
     };
 }
 
-/// Finds the first team whose `id` or `slug` matches trimmed `query` exactly,
-/// or `null` when `query` is empty or matches no team.
-pub fn findTeamIndexByQuery(teams: []const Team, query: []const u8) ?usize {
-    const trimmed = std.mem.trim(u8, query, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    for (teams, 0..) |team, i| {
-        if (std.mem.eql(u8, team.id, trimmed) or std.mem.eql(u8, team.slug, trimmed)) return i;
-    }
-    return null;
-}
-
 fn canAutoSelectSingleTeam(team: Team) bool {
     if (team.listed.limited) return false;
     return switch (team.state) {
@@ -3977,11 +3801,11 @@ fn selectTeam(alloc: Allocator, teams: []const Team, current: ?[]const u8) !?usi
     }
     const index = if (interactive)
         selectTeamInteractive(alloc, teams, default_index, current_index) catch |err| switch (err) {
-            error.NotATerminal => try selectTeamByLine(alloc, teams, default_index, null),
+            error.NotATerminal => try selectTeamByLine(alloc, teams, default_index),
             else => return err,
         }
     else
-        try selectTeamByLine(alloc, teams, default_index, null);
+        try selectTeamByLine(alloc, teams, default_index);
     return index;
 }
 
@@ -3993,10 +3817,7 @@ fn currentTeamIndex(teams: []const Team, current: ?[]const u8) ?usize {
     return null;
 }
 
-fn selectTeamByLine(alloc: Allocator, teams: []const Team, default_index: usize, requested_team: ?[]const u8) !usize {
-    if (requested_team) |query| {
-        return findTeamIndexByQuery(teams, query) orelse LoginError.InvalidTeamSelection;
-    }
+fn selectTeamByLine(alloc: Allocator, teams: []const Team, default_index: usize) !usize {
     return pickTeamFromLines(alloc, teams, default_index, std.Io.File.stdin(), .{ .ctx = null, .write = writeStdoutSink });
 }
 
@@ -4007,10 +3828,6 @@ const TeamSink = struct {
 
 fn writeStdoutSink(_: ?*anyopaque, text: []const u8) anyerror!void {
     try writeStdout(text);
-}
-
-fn writeStderrSink(_: ?*anyopaque, text: []const u8) anyerror!void {
-    try writeStderr(text);
 }
 
 fn pickTeamFromLines(alloc: Allocator, teams: []const Team, default_index: usize, file: std.Io.File, sink: TeamSink) !usize {
@@ -4869,41 +4686,6 @@ test "team selection stages an owned validation credential before commit" {
     try std.testing.expectEqualStrings("team_old", selection.currentTeam().?);
 }
 
-test "team validation failure prevents the durable selection commit" {
-    const alloc = std.testing.allocator;
-    var selection = TeamSelection{ .session = .{
-        .issuer = try alloc.dupe(u8, "https://vercel.com"),
-        .client_id = try alloc.dupe(u8, "client"),
-        .access_token = try alloc.dupe(u8, "access-token"),
-        .refresh_token = try alloc.dupe(u8, "refresh-token"),
-        .expires_at_ms = 100_000,
-        .scope = try alloc.dupe(u8, "openid offline_access"),
-        .token_type = try alloc.dupe(u8, "Bearer"),
-        .team_id = try alloc.dupe(u8, "team_old"),
-        .team_slug = try alloc.dupe(u8, "old-team"),
-    } };
-    defer selection.deinit(alloc);
-    try selection.teams.append(alloc, .{
-        .id = try alloc.dupe(u8, "team_new"),
-        .slug = try alloc.dupe(u8, "new-team"),
-        .name = try alloc.dupe(u8, "New Team"),
-    });
-
-    const Reject = struct {
-        fn validate(
-            _: ?*anyopaque,
-            _: credentials.Credential,
-        ) std.mem.Allocator.Error!TeamValidationResult {
-            return .rejected;
-        }
-    };
-    try std.testing.expectError(
-        error.TeamValidationFailed,
-        validateAndSelectTeam(alloc, &selection, 0, .{ .validate_fn = Reject.validate }),
-    );
-    try std.testing.expectEqualStrings("team_old", selection.currentTeam().?);
-}
-
 test "login session transfer cleans up allocation failures" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, check_take_login_session_allocation_failures, .{});
 }
@@ -4938,16 +4720,6 @@ fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
         if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
-        return err;
-    };
-}
-
-fn writeStderr(text: []const u8) !void {
-    std.Io.File.stderr().writeStreamingAll(io_mod.getIo(), text) catch |err| {
-        if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (comptime !host_target.is_wasm) {
-            if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
-        }
         return err;
     };
 }
@@ -5362,23 +5134,6 @@ test "a sign-in whose team list fails does not complete" {
     try std.testing.expectError(error.Cancelled, completeSignIn(null, alloc, cancelled.provider(), "https://vercel.test", "client", &token));
     var out_of_memory: FailingTeamsTransport = .{ .err = error.OutOfMemory };
     try std.testing.expectError(error.OutOfMemory, completeSignIn(null, alloc, out_of_memory.provider(), "https://vercel.test", "client", &token));
-}
-
-test "fx teams stops before its next step once stdout hung up, before the caller's watch looks again" {
-    const test_pty = @import("../shared/test_pty.zig");
-    if (!test_pty.supports_test_pty) return error.SkipZigTest;
-    const pty = try test_pty.TestPty.open();
-    var master: ?std.posix.fd_t = pty.master;
-    defer if (master) |fd| test_pty.closeTestFd(fd);
-    defer test_pty.closeTestFd(pty.slave);
-    var cancel_flag = std.atomic.Value(bool).init(false);
-    try std.testing.expect(!teamsStopped(&cancel_flag, pty.slave));
-
-    test_pty.closeTestFd(pty.master);
-    master = null;
-    try std.testing.expect(teamsStopped(&cancel_flag, pty.slave));
-    // The look set the flag, so the requests after it stop too.
-    try std.testing.expect(cancel_flag.load(.seq_cst));
 }
 
 test "a sign-in whose team request fails in the transport fails as a team request failure" {
@@ -8008,7 +7763,6 @@ test "SSO step-up mismatch holds token uncommitted and revokes on decline" {
     const pending = runtime.pendingAccountMismatch() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("acct_test_1", pending.expected_account_id);
     try std.testing.expectEqualStrings("acct_test_2", pending.actual_account_id.?);
-    try std.testing.expectEqual(GrantMode.sso_grant, pending.grant_mode);
     // Nothing was written to disk before confirmation.
     try std.testing.expect((try oauth_session.loadWith(alloc, &binding)) == null);
     try std.testing.expectEqual(@as(usize, 0), transport.revocations);
@@ -8017,30 +7771,6 @@ test "SSO step-up mismatch holds token uncommitted and revokes on decline" {
     try std.testing.expect(runtime.pendingAccountMismatch() == null);
     try std.testing.expectEqual(@as(usize, 2), transport.revocations);
     try std.testing.expect((try oauth_session.loadWith(alloc, &binding)) == null);
-
-    // CLI helper uses the shared message interactively and non-interactively.
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "yes.txt", .data = "y\n" });
-    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "no.txt", .data = "n\n" });
-    var out_buf: [512]u8 = undefined;
-    var err_buf: [512]u8 = undefined;
-    var out = std.Io.Writer.fixed(&out_buf);
-    var err_out = std.Io.Writer.fixed(&err_buf);
-    const expected_msg = try formatSsoAccountMismatch(alloc, "acct_test_1", "acct_test_2");
-    defer alloc.free(expected_msg);
-
-    const yes_file = try tmp.dir.openFile(std.testing.io, "yes.txt", .{});
-    defer yes_file.close(std.testing.io);
-    try confirmSsoAccountMismatchWithIo(alloc, "acct_test_1", "acct_test_2", true, yes_file, .{ .ctx = &out, .write = writeTeamOutputForTest }, .{ .ctx = &err_out, .write = writeTeamOutputForTest });
-    try std.testing.expect(std.mem.find(u8, out.buffered(), expected_msg) != null);
-    try std.testing.expect(std.mem.find(u8, out.buffered(), "Continue with this account? [y/N] ") != null);
-
-    const no_file = try tmp.dir.openFile(std.testing.io, "no.txt", .{});
-    defer no_file.close(std.testing.io);
-    try std.testing.expectError(LoginError.AccountMismatchDeclined, confirmSsoAccountMismatchWithIo(alloc, "acct_test_1", "acct_test_2", true, no_file, .{ .ctx = &out, .write = writeTeamOutputForTest }, .{ .ctx = &err_out, .write = writeTeamOutputForTest }));
-
-    err_out = std.Io.Writer.fixed(&err_buf);
-    try std.testing.expectError(LoginError.FxLoginAccountChanged, confirmSsoAccountMismatchWithIo(alloc, "acct_test_1", "acct_test_2", false, yes_file, .{ .ctx = &out, .write = writeTeamOutputForTest }, .{ .ctx = &err_out, .write = writeTeamOutputForTest }));
-    try std.testing.expect(std.mem.find(u8, err_out.buffered(), expected_msg) != null);
 }
 
 test "SSO step-up save writes an isolated grant and preserves sibling team credential" {
@@ -8274,18 +8004,6 @@ test "autoSelectSingleTeam skips limited, needs_team_sign_in, and refused teams"
     try std.testing.expectEqual(@as(?usize, null), autoSelectSingleTeam(&.{ ok, ok }));
 }
 
-test "findTeamIndexByQuery matches trimmed exact id or slug and rejects empty" {
-    const teams = testTeams();
-    try std.testing.expectEqual(@as(?usize, 0), findTeamIndexByQuery(&teams, "team_a"));
-    try std.testing.expectEqual(@as(?usize, 0), findTeamIndexByQuery(&teams, "  alpha \n"));
-    try std.testing.expectEqual(@as(?usize, 1), findTeamIndexByQuery(&teams, "team_b"));
-    try std.testing.expectEqual(@as(?usize, 1), findTeamIndexByQuery(&teams, "beta"));
-    try std.testing.expectEqual(@as(?usize, null), findTeamIndexByQuery(&teams, ""));
-    try std.testing.expectEqual(@as(?usize, null), findTeamIndexByQuery(&teams, "   "));
-    try std.testing.expectEqual(@as(?usize, null), findTeamIndexByQuery(&teams, "alp"));
-    try std.testing.expectEqual(@as(?usize, null), findTeamIndexByQuery(&teams, "unknown"));
-}
-
 test "withTeamQuery does not duplicate an existing team_id query parameter" {
     const alloc = std.testing.allocator;
     const already = try withTeamQuery(alloc, "https://vercel.com/oauth/device?user_code=U&team_id=team_1#frag", "team_2");
@@ -8369,4 +8087,220 @@ test "SignInRuntime.endFailedSave preserves discarded tokens on .failed so calle
     defer discarded.deinit(alloc);
     try std.testing.expectEqualStrings("access", discarded.access_token);
     try std.testing.expectEqualStrings("refresh", discarded.refresh_token.?);
+}
+
+test "fetchTeamsWithMeta does not warn truncated at exact max_total_teams without next cursor" {
+    const alloc = std.testing.allocator;
+    const PagedTransport = struct {
+        total_pages: usize,
+        per_page: usize,
+        seen_pages: usize = 0,
+        never_end: bool = false,
+
+        fn provider(self: *@This()) oauth_transport.Provider {
+            return .{ .context = self, .execute_fn = execute };
+        }
+
+        fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const page = self.seen_pages;
+            self.seen_pages += 1;
+            var out: std.Io.Writer.Allocating = .init(a);
+            errdefer out.deinit();
+            try out.writer.writeAll("{\"teams\":[");
+            for (0..self.per_page) |i| {
+                const idx = page * self.per_page + i;
+                if (i > 0) try out.writer.writeByte(',');
+                try out.writer.print("{{\"id\":\"team_{d}\",\"slug\":\"slug-{d}\",\"name\":\"Team {d}\"}}", .{ idx, idx, idx });
+            }
+            if (self.never_end or page + 1 < self.total_pages) {
+                try out.writer.print("],\"pagination\":{{\"next\":{d}}}}}", .{page + 1});
+            } else {
+                try out.writer.writeAll("],\"pagination\":{\"next\":null}}");
+            }
+            return .{ .disposition = .accepted, .status = 200, .body = try out.toOwnedSlice() };
+        }
+    };
+
+    var exact: PagedTransport = .{ .total_pages = max_team_pages, .per_page = teams_page_limit };
+    var fetched_exact = try fetchTeamsWithMeta(alloc, exact.provider(), "tok", "https://vercel.test");
+    defer freeTeams(alloc, &fetched_exact.teams);
+    try std.testing.expectEqual(max_total_teams, fetched_exact.teams.items.len);
+    try std.testing.expect(!fetched_exact.truncated);
+
+    // At exactly max_total_teams, a duplicate entry does not set hit_cap,
+    // while a valid non-duplicate entry (5,001st team) does.
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    for (fetched_exact.teams.items) |team| try seen.put(alloc, team.id, {});
+
+    var hit_cap = false;
+    try std.testing.expectEqual(@as(?[]u8, null), try parseTeamsPageWithSeen(
+        alloc,
+        "{\"teams\":[{\"id\":\"team_0\",\"slug\":\"slug-0\",\"name\":\"Dup\"}]}",
+        &fetched_exact.teams,
+        &seen,
+        &hit_cap,
+    ));
+    try std.testing.expect(!hit_cap);
+    try std.testing.expectEqual(max_total_teams, fetched_exact.teams.items.len);
+
+    try std.testing.expectEqual(@as(?[]u8, null), try parseTeamsPageWithSeen(
+        alloc,
+        "{\"teams\":[{\"id\":\"team_5000\",\"slug\":\"slug-5000\",\"name\":\"Extra\"}]}",
+        &fetched_exact.teams,
+        &seen,
+        &hit_cap,
+    ));
+    try std.testing.expect(hit_cap);
+    try std.testing.expectEqual(max_total_teams, fetched_exact.teams.items.len);
+
+    var more: PagedTransport = .{ .total_pages = max_team_pages, .per_page = teams_page_limit, .never_end = true };
+    var fetched_more = try fetchTeamsWithMeta(alloc, more.provider(), "tok", "https://vercel.test");
+    defer freeTeams(alloc, &fetched_more.teams);
+    try std.testing.expectEqual(max_total_teams, fetched_more.teams.items.len);
+    try std.testing.expect(fetched_more.truncated);
+}
+
+test "parseTeams caps team name at max_team_name_bytes and falls back to slug" {
+    const alloc = std.testing.allocator;
+    const ok_name: [max_team_name_bytes]u8 = @splat('a');
+    const long_name: [max_team_name_bytes + 1]u8 = @splat('b');
+    const body = try alloc.print(
+        "{{\"teams\":[{{\"id\":\"team_1\",\"slug\":\"slug-ok\",\"name\":\"{s}\"}},{{\"id\":\"team_2\",\"slug\":\"slug-long\",\"name\":\"{s}\"}}]}}",
+        .{ ok_name[0..], long_name[0..] },
+    );
+    defer alloc.free(body);
+    var teams = try parseTeams(alloc, body);
+    defer freeTeams(alloc, &teams);
+    try std.testing.expectEqual(@as(usize, 2), teams.items.len);
+    try std.testing.expectEqualStrings(ok_name[0..], teams.items[0].name);
+    try std.testing.expectEqualStrings("slug-long", teams.items[1].name);
+}
+
+test "logoutLocallyImpl returns session null when session_deleted is false" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var keychain: oauth_session.FakeOAuthKeychain = .{
+        .alloc = alloc,
+        .value = try alloc.dupe(u8, oauth_session.test_keychain_login_json),
+        .fail_delete = true,
+    };
+    defer keychain.deinit();
+    keychain.install();
+    defer oauth_session.FakeOAuthKeychain.uninstall();
+
+    var local = try logoutLocallyImpl(alloc, null, true);
+    defer if (local.session) |*s| s.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), keychain.delete_calls);
+    try std.testing.expect(!local.result.session_deleted);
+    try std.testing.expect(local.result.local_durability_failed);
+    try std.testing.expect(local.session == null);
+    try std.testing.expect(local.kept == null);
+}
+
+test "completeTeamSignIn rejects unusable SSO mismatch without stashing pending mismatch or overwriting saved login" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const saved: oauth_session.Session = .{
+        .issuer = @constCast("https://vercel.com"),
+        .client_id = @constCast("client"),
+        .access_token = @constCast("existing-access"),
+        .refresh_token = @constCast("existing-refresh"),
+        .expires_at_ms = 4_102_444_800_000,
+        .scope = @constCast(oauth.default_scope),
+        .token_type = @constCast("Bearer"),
+        .team_id = @constCast("team_1"),
+        .account_id = @constCast("acct_test_1"),
+    };
+    try oauth_session.saveNewSession(alloc, saved);
+
+    const cases = [_]struct {
+        teams_body: []const u8,
+        refused: bool = false,
+    }{
+        .{ .teams_body = "{\"teams\":[]}" },
+        .{ .teams_body = "{\"teams\":[{\"id\":\"team_other\",\"slug\":\"other\",\"name\":\"Other\"}]}" },
+        .{ .teams_body = "{\"teams\":[{\"id\":\"team_saml\",\"slug\":\"saml\",\"name\":\"SAML\",\"limited\":true,\"saml\":{\"enforced\":true}}]}" },
+        .{ .teams_body = "{\"teams\":[{\"id\":\"team_saml\",\"slug\":\"saml\",\"name\":\"SAML\"}]}", .refused = true },
+    };
+    for (cases) |case| {
+        const answers: TeamAnswers = if (case.refused)
+            .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }} }
+        else
+            .{ .answers = &.{} };
+        var transport: TeamSignInTransport = .{ .teams_body = case.teams_body };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
+        defer TeamSignInContext.deinit(context, alloc);
+        context.expected_account_id = try alloc.dupe(u8, "acct_test_1");
+
+        var token = try testTokenSet(alloc);
+        defer token.deinit(alloc);
+        token.account_id = try alloc.dupe(u8, "acct_test_2");
+
+        var completion = try completeTeamSignIn(context, alloc, transport.provider(), "https://vercel.test", "client", &token);
+        defer completion.deinit(alloc);
+        try std.testing.expect(context.account_mismatch == null);
+        try std.testing.expect(completion.vercel.session == null);
+        try std.testing.expectEqual(@as(usize, 2), transport.revocations);
+    }
+
+    var current = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
+    defer current.deinit(alloc);
+    try std.testing.expectEqualStrings("acct_test_1", current.account_id.?);
+    try std.testing.expectEqualStrings("existing-access", current.access_token);
+}
+
+test "finishCliLogin revokes tokens and returns NoTeams when team list is empty without checker" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var metadata = try oauth.parseMetadata(
+        alloc,
+        "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\",\"revocation_endpoint\":\"https://vercel.test/revoke\"}",
+    );
+    defer metadata.deinit(alloc);
+
+    var transport: TeamSignInTransport = .{ .teams_body = "{\"teams\":[]}" };
+    const token = try testTokenSet(alloc);
+    try std.testing.expectError(
+        LoginError.NoTeams,
+        finishCliLogin(alloc, transport.provider(), metadata, "client", token, .{}),
+    );
+    try std.testing.expectEqual(@as(usize, 2), transport.revocations);
+    var saved = try oauth_session.load(alloc);
+    defer if (saved) |*s| s.deinit(alloc);
+    try std.testing.expect(saved == null);
 }

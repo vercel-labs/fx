@@ -320,30 +320,6 @@ fn nativeKeychainDelete(_: ?*anyopaque, alloc: Allocator) KeychainError!bool {
     return native_keychain.deleteGoogleSession(alloc);
 }
 
-fn selectStorageBackendForNamespace(
-    os_tag: std.Target.Os.Tag,
-    disable_switch: ?[]const u8,
-    custom_fx_home: bool,
-) StorageBackend {
-    return if (native_keychain.mayUseKeychainForNamespace(os_tag, disable_switch, custom_fx_home)) .macos_keychain else .profile_file;
-}
-
-fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) StorageBackend {
-    return selectStorageBackendForNamespace(os_tag, disable_switch, false);
-}
-
-fn selectStoresInKeychainForNamespace(
-    os_tag: std.Target.Os.Tag,
-    disable_switch: ?[]const u8,
-    custom_fx_home: bool,
-) bool {
-    return selectStorageBackendForNamespace(os_tag, disable_switch, custom_fx_home) == .macos_keychain;
-}
-
-pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
-}
-
 /// Whether Google logins are kept in the macOS Keychain rather than the profile file.
 pub fn storesInKeychain() bool {
     if (comptime host_target.is_wasm) return false;
@@ -1499,19 +1475,6 @@ test "Google session beginMutation and beginExistingMutation return InvalidGoogl
 
     try testing.expectError(error.InvalidGoogleSession, beginExistingMutation(alloc));
     try testing.expectError(error.InvalidGoogleSession, beginMutation(alloc));
-}
-
-test "Google session backend selection uses Keychain on macOS only when enabled" {
-    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, null));
-    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackend(.macos, "0"));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "1"));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.macos, "true"));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, null));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackend(.linux, "1"));
-    try testing.expectEqual(StorageBackend.macos_keychain, selectStorageBackendForNamespace(.macos, null, false));
-    try testing.expectEqual(StorageBackend.profile_file, selectStorageBackendForNamespace(.macos, null, true));
-    try testing.expect(selectStoresInKeychainForNamespace(.macos, null, false));
-    try testing.expect(!selectStoresInKeychainForNamespace(.macos, null, true));
 }
 
 test "Google session reads each text only from a JSON string" {

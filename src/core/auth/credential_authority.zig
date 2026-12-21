@@ -5,7 +5,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 /// Full credential identity with no defaulted fields so callers must supply
 /// every component explicitly.
-pub const CredentialIdentity = struct {
+const CredentialIdentity = struct {
     source: types.CredentialSource,
     account_id: ?[]const u8,
     grant_id: ?[]const u8,
@@ -324,12 +324,12 @@ fn fuzzCredentialAuthorityV2(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "credential_authority_v2: v2 authority derivation and hex round-trip hold on fuzzed inputs" {
     try std.testing.fuzz({}, fuzzCredentialAuthorityV2, .{
-        .corpus = &@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "\x00\x09acct\x05g1\x05g2\x09teamsess_1",
             "\x02\x00\x00\x00\x00",
             "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
-        }),
+        }) ++ @import("fuzz_corpus").credential_authority_v2.*),
     });
 }

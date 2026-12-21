@@ -37,7 +37,6 @@ const authority_keys = [_][]const u8{
     "yolo_acknowledged",
     "gateway_endpoint",
     "credential_source",
-    "credential_sources",
     "sandbox_team",
     "sandbox_project",
     "auto_upgrade",

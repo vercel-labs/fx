@@ -3,7 +3,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
-const credential_authority = @import("credential_authority.zig");
 const gemini_api_key = @import("gemini_api_key.zig");
 const google_oauth = @import("google_oauth.zig");
 const google_session = @import("google_session.zig");
@@ -446,15 +445,6 @@ pub const Credential = struct {
         return self.account_id;
     }
 
-    pub fn identity(self: Credential) credential_authority.CredentialIdentity {
-        return .{
-            .source = self.source,
-            .account_id = self.account_id,
-            .grant_id = null,
-            .team_id = self.gatewayTeam(),
-        };
-    }
-
     pub fn needsRefreshAt(self: Credential, now_ms: i64) bool {
         const refresh_after_ms = self.refresh_after_ms orelse return false;
         return refresh_after_ms <= now_ms;
@@ -475,25 +465,6 @@ pub const FxLoginReadStatus = enum {
     not_attempted,
     absent,
     unavailable,
-};
-
-/// Closed outcome of probing one credential source without silently crossing
-/// across failure or authority boundaries.
-const SourceProbe = union(enum) {
-    absent,
-    present_valid: Credential,
-    present_unverified,
-    present_ended,
-    present_unreadable: anyerror,
-    unavailable: anyerror,
-
-    pub fn deinit(self: *SourceProbe, alloc: std.mem.Allocator) void {
-        switch (self.*) {
-            .present_valid => |*credential| credential.deinit(alloc),
-            .absent, .present_unverified, .present_ended, .present_unreadable, .unavailable => {},
-        }
-        self.* = .absent;
-    }
 };
 
 pub const LoadFailure = struct {
@@ -658,7 +629,7 @@ fn resolvePreferringWith(
     }
     if (preferred) |source| {
         if (source == .fx_login) {
-            return resolutionFromFxLoginProbe(try probeFxLoginWith(alloc, transport, mode, binding));
+            return probeFxLoginWith(alloc, transport, mode, binding);
         }
         const chosen = loadPreferredSourceWith(alloc, transport, secret_store, mode, source, binding) catch |err| {
             if (err == error.OutOfMemory or err == error.Cancelled) return err;
@@ -681,8 +652,8 @@ fn resolvePreferringWith(
     // offline, 429, `OldFxLoginChanged`, `FxLoginVerificationRequired`,
     // `InvalidGrant`, or unreadable storage): never silently fall back to
     // `stored_key` across credential boundaries.
-    const fx_probe = try probeFxLoginWith(alloc, transport, mode, binding);
-    if (fx_probe != .absent) return resolutionFromFxLoginProbe(fx_probe);
+    const fx_resolution = try probeFxLoginWith(alloc, transport, mode, binding);
+    if (fx_resolution.credential != null or fx_resolution.fx_login_status != .absent) return fx_resolution;
 
     const fx_login_status: FxLoginReadStatus = .absent;
     var status: StoredKeyReadStatus = .not_found;
@@ -717,68 +688,25 @@ fn envPreemptedResolutionWith(
     };
 }
 
-fn resolutionFromFxLoginProbe(probe: SourceProbe) Resolution {
-    return switch (probe) {
-        .present_valid => |credential| .{ .credential = credential },
-        .absent => .{ .fx_login_status = .absent },
-        .present_unverified => .{
-            .fx_login_status = .unavailable,
-            .failure = .{ .source = .fx_login, .err = error.FxLoginVerificationRequired },
-        },
-        .present_ended => .{
-            .fx_login_status = .unavailable,
-            .failure = .{ .source = .fx_login, .err = error.InvalidGrant },
-        },
-        .present_unreadable, .unavailable => |err| .{
-            .fx_login_status = .unavailable,
-            .failure = .{ .source = .fx_login, .err = err },
-        },
-    };
-}
-
-fn classifyFxLoginError(err: anyerror) SourceProbe {
-    return switch (err) {
-        error.FxLoginVerificationRequired => .present_unverified,
-        error.InvalidGrant => .present_ended,
-        error.InvalidAuthSession,
-        error.InvalidOAuthKeychainSession,
-        error.InvalidOAuthStorageState,
-        error.CredentialStorageUnavailable,
-        error.DurablePathUnsafe,
-        error.InsecureAuthFile,
-        error.KeychainItemNotFound,
-        error.KeychainReadFailed,
-        error.KeychainReadTimedOut,
-        error.KeychainReplyTooLarge,
-        => .{ .present_unreadable = err },
-        else => .{ .unavailable = err },
-    };
-}
-
 /// Probes the saved fx login without contacting the issuer, preserving the
 /// distinction between absent, valid, unverified legacy `.verify`, ended,
-/// unreadable, and unavailable states. Caller owns any `.present_valid`
-/// credential and must call `SourceProbe.deinit`.
-fn probeStoredFxLogin(alloc: std.mem.Allocator) std.mem.Allocator.Error!SourceProbe {
-    return probeStoredFxLoginWith(alloc, null);
-}
-
+/// unreadable, and unavailable states. Caller owns any returned `credential`.
 fn probeStoredFxLoginWith(
     alloc: std.mem.Allocator,
     binding: ?*oauth_session.RouteBinding,
-) std.mem.Allocator.Error!SourceProbe {
-    requireSourceStorageWith(.fx_login, binding) catch |err| return .{ .present_unreadable = err };
+) std.mem.Allocator.Error!Resolution {
+    requireSourceStorageWith(.fx_login, binding) catch |err| return unavailableExplicitResolution(.fx_login, err);
     var session = switch (oauth_session.loadCheckedWith(alloc, binding) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return classifyFxLoginError(err);
+        return unavailableExplicitResolution(.fx_login, err);
     }) {
-        .none => return .absent,
+        .none => return .{ .fx_login_status = .absent },
         .use, .learn => |found| found,
-        .verify => return .present_unverified,
-        .changed => return .{ .unavailable = error.OldFxLoginChanged },
+        .verify => return unavailableExplicitResolution(.fx_login, error.FxLoginVerificationRequired),
+        .changed => return unavailableExplicitResolution(.fx_login, error.OldFxLoginChanged),
     };
     defer session.deinit(alloc);
-    return .{ .present_valid = takeCredentialFromSession(&session, null) };
+    return .{ .credential = takeCredentialFromSession(&session, null) };
 }
 
 fn probeFxLoginWith(
@@ -786,17 +714,17 @@ fn probeFxLoginWith(
     transport: oauth_transport.Provider,
     mode: LoadMode,
     binding: ?*oauth_session.RouteBinding,
-) !SourceProbe {
+) !Resolution {
     return switch (mode) {
         .stored => try probeStoredFxLoginWith(alloc, binding),
         .refresh_if_needed => blk: {
             const loaded = loadFxLoginCredentialWith(alloc, transport, binding) catch |err| {
                 if (err == error.OutOfMemory or err == error.Cancelled) return err;
                 debug_trace.logf("auth", "fx login load failed mode={t} err={t}; failing closed", .{ mode, err });
-                break :blk classifyFxLoginError(err);
+                break :blk unavailableExplicitResolution(.fx_login, err);
             };
-            if (loaded) |credential| break :blk .{ .present_valid = credential };
-            break :blk .absent;
+            if (loaded) |credential| break :blk .{ .credential = credential };
+            break :blk .{ .fx_login_status = .absent };
         },
     };
 }
@@ -934,20 +862,14 @@ pub fn sourceExists(
         .vercel_oidc_token => nonEmptyEnvValue("VERCEL_OIDC_TOKEN") != null,
         .ai_gateway_api_key => nonEmptyEnvValue("AI_GATEWAY_API_KEY") != null,
         .fx_login => blk: {
-            var probe = try probeStoredFxLogin(alloc);
-            defer probe.deinit(alloc);
-            break :blk switch (probe) {
-                .present_valid, .present_unverified => true,
-                .absent => false,
-                .present_ended => {
-                    debug_trace.logf("auth", "source probe failed source=fx_login err=InvalidGrant", .{});
-                    break :blk false;
-                },
-                .present_unreadable, .unavailable => |err| {
-                    debug_trace.logf("auth", "source probe failed source=fx_login err={t}", .{err});
-                    break :blk false;
-                },
-            };
+            var resolution = try probeStoredFxLoginWith(alloc, null);
+            defer if (resolution.credential) |*credential| credential.deinit(alloc);
+            if (resolution.credential != null) break :blk true;
+            if (resolution.failure) |failure| {
+                if (failure.err == error.FxLoginVerificationRequired) break :blk true;
+                debug_trace.logf("auth", "source probe failed source=fx_login err={t}", .{failure.err});
+            }
+            break :blk false;
         },
         .chatgpt_subscription => chatgpt_oauth.sourceExists(alloc) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1038,10 +960,6 @@ fn sourcePresenceWith(
 /// `sourcePresence`, except that Google accounts saved with none active read
 /// as missing: there is no Google plan login to use until the person picks
 /// one by signing in.
-pub fn credentialPresence(alloc: std.mem.Allocator, secret_store: host.SecretStore, source: Source) host.SecretStorePresence {
-    return credentialPresenceWith(alloc, secret_store, source, null);
-}
-
 pub fn credentialPresenceWith(
     alloc: std.mem.Allocator,
     secret_store: host.SecretStore,
@@ -1328,13 +1246,6 @@ pub const turn_account_unproven_message = "fx could not confirm the login's acco
 pub const turn_account_unproven_restored_message = turn_account_unproven_message ++ "\nYour prompt is back in the composer. Send it again to continue.";
 pub const turn_account_unproven_kept_message = turn_account_unproven_message ++ "\nIts completed work is kept. Send a message to continue.";
 
-fn loadFxLoginCredential(
-    alloc: std.mem.Allocator,
-    transport: oauth_transport.Provider,
-) !?Credential {
-    return loadFxLoginCredentialWith(alloc, transport, null);
-}
-
 fn loadFxLoginCredentialWith(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -1382,22 +1293,15 @@ fn loadStoredFxLoginCredentialWith(
     alloc: std.mem.Allocator,
     binding: ?*oauth_session.RouteBinding,
 ) !?Credential {
-    return switch (try probeStoredFxLoginWith(alloc, binding)) {
-        .present_valid => |credential| credential,
-        .absent => null,
-        .present_unverified => error.FxLoginVerificationRequired,
-        .present_ended => error.InvalidGrant,
-        .present_unreadable, .unavailable => |err| err,
-    };
+    const resolution = try probeStoredFxLoginWith(alloc, binding);
+    if (resolution.credential) |credential| return credential;
+    if (resolution.failure) |failure| return failure.err;
+    return null;
 }
 
 /// Reads the stored credential of a source fx can refresh, as saved, and
 /// never calls the issuer, even for an expired one. Null for every other
 /// source and when nothing is stored. The caller owns the result.
-fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
-    return loadStoredSourceWith(alloc, source, null);
-}
-
 pub fn loadStoredSourceWith(
     alloc: std.mem.Allocator,
     source: Source,
@@ -1417,14 +1321,6 @@ pub fn loadStoredSourceWith(
 /// The login rotates only while it still holds that token or is past its
 /// refresh deadline; when another fx already replaced it, the saved login is
 /// returned as it is. Null rotates it whatever it holds.
-fn refreshFxLoginCredential(
-    alloc: std.mem.Allocator,
-    transport: oauth_transport.Provider,
-    rejected_token: ?[]const u8,
-) !?Credential {
-    return refreshFxLoginCredentialWith(alloc, transport, null, rejected_token, true, null);
-}
-
 pub fn refreshFxLoginCredentialWith(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -1672,7 +1568,7 @@ pub fn readyOldLoginForPick(
             if (check.learn) {
                 // A renewal's discovery already said where userinfo is, or
                 // that there is none; only a pick without one asks for it.
-                try learnOldLoginAccount(alloc, transport, mutation, session, if (renewed) userinfo else null);
+                try learnOldLoginAccountWith(alloc, transport, mutation, session, if (renewed) userinfo else null, null);
             } else {
                 _ = try checkOldLoginAccount(alloc, transport, mutation, session, check, renewed);
             }
@@ -1761,17 +1657,6 @@ fn namedAccount(
 /// to compare (`OldLoginCheck.learn`). It asks the userinfo endpoint the
 /// renewal's discovery named, with the fresh token, and never fails the
 /// renewal: a login fx cannot learn the account of is used as it is.
-fn learnOldLoginAccount(
-    alloc: std.mem.Allocator,
-    transport: oauth_transport.Provider,
-    mutation: *oauth_session.Mutation,
-    session: *oauth_session.Session,
-    /// The renewal's userinfo endpoint; null asks discovery for it.
-    userinfo: ?UserInfoEndpoint,
-) !void {
-    return learnOldLoginAccountWith(alloc, transport, mutation, session, userinfo, null);
-}
-
 fn learnOldLoginAccountWith(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
@@ -2124,6 +2009,26 @@ fn credentialRefreshAfterMs(expires_at_ms: i64, refreshed_at_ms: ?i64) i64 {
     return expires_at_ms;
 }
 
+/// Display label shown in diagnostics when authentication is host-managed.
+pub const host_managed_auth_label: []const u8 = "host managed";
+
+/// Returns a static warning naming the non-empty AI Gateway environment
+/// variable(s) still present after logout, or `null` when neither is set.
+pub fn remainingGatewayEnvWarning() ?[]const u8 {
+    const has_api_key = if (io_mod.getenv("AI_GATEWAY_API_KEY")) |value| value.len > 0 else false;
+    const has_oidc = if (io_mod.getenv("VERCEL_OIDC_TOKEN")) |value| value.len > 0 else false;
+    if (has_api_key and has_oidc) {
+        return "AI_GATEWAY_API_KEY and VERCEL_OIDC_TOKEN are still set in the environment and will continue to authenticate AI Gateway requests.";
+    }
+    if (has_api_key) {
+        return "AI_GATEWAY_API_KEY is still set in the environment and will continue to authenticate AI Gateway requests.";
+    }
+    if (has_oidc) {
+        return "VERCEL_OIDC_TOKEN is still set in the environment and will continue to authenticate AI Gateway requests.";
+    }
+    return null;
+}
+
 pub fn sourceLabel(source: Source) []const u8 {
     return switch (source) {
         .vercel_oidc_token => "VERCEL_OIDC_TOKEN",
@@ -2137,7 +2042,7 @@ pub fn sourceLabel(source: Source) []const u8 {
         .grok_subscription => "Grok subscription",
         .gemini_api_key => "Gemini API key",
         .google_subscription => "Google AI Ultra plan",
-        .host_managed => "host managed",
+        .host_managed => host_managed_auth_label,
         .configured => "configured provider",
     };
 }
@@ -2797,7 +2702,7 @@ test "the stored fx login is read as saved, without a refresh" {
     defer fixture.deinit();
 
     // The session is expired, and the issuer is unreachable: a refresh would fail.
-    var stored = (try loadStoredSource(alloc, .fx_login)).?;
+    var stored = (try loadStoredSourceWith(alloc, .fx_login, null)).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("access", stored.token);
     try std.testing.expectEqual(Source.fx_login, stored.source);
@@ -2808,7 +2713,7 @@ test "the stored fx login is read as saved, without a refresh" {
     try std.testing.expectEqualStrings("rejected-refresh", persisted.refresh_token);
 
     for ([_]Source{ .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured }) |source| {
-        try std.testing.expect((try loadStoredSource(alloc, source)) == null);
+        try std.testing.expect((try loadStoredSourceWith(alloc, source, null)) == null);
     }
 }
 
@@ -2901,7 +2806,7 @@ fn expectReplaceRejected(fixture: *const SavedLoginFixture, saved: []const u8, r
     const before = try fixture.readSaved();
     defer alloc.free(before);
     var refresh = FxLoginRefreshProbe{ .token_body = rotated_fx_login_body };
-    var credential = (try refreshFxLoginCredential(alloc, refresh.provider(), rejected)) orelse return error.TestUnexpectedResult;
+    var credential = (try refreshFxLoginCredentialWith(alloc, refresh.provider(), null, rejected, true, null)) orelse return error.TestUnexpectedResult;
     defer credential.deinit(alloc);
     const after = try fixture.readSaved();
     defer alloc.free(after);
@@ -3256,7 +3161,7 @@ test "an invalid fx login refresh retires the rejected session" {
 
     try std.testing.expectError(
         error.InvalidGrant,
-        refreshFxLoginCredential(alloc, refresh.provider(), null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
 
@@ -3281,7 +3186,7 @@ test "an fx login refresh refused with a 429 or a 5xx keeps the saved login, wha
         defer sign_in_trace.reset();
         try std.testing.expectError(
             error.OAuthRequestFailed,
-            refreshFxLoginCredential(alloc, refresh.provider(), null),
+            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
         );
         try std.testing.expectEqual(@as(usize, 2), refresh.calls);
         const kept = try fixture.readSaved();
@@ -3305,7 +3210,7 @@ test "an fx login refresh without a rotated refresh token keeps the saved login"
     // deletes the login if the issuer spent the saved token.
     try std.testing.expectError(
         error.InvalidOAuthResponse,
-        refreshFxLoginCredential(alloc, refresh.provider(), null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
     const after = try fixture.readSaved();
@@ -3334,7 +3239,7 @@ test "a successful fx login refresh reply without its token fields keeps the ses
 
         try std.testing.expectError(
             error.InvalidOAuthResponse,
-            refreshFxLoginCredential(alloc, refresh.provider(), null),
+            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
         );
         try std.testing.expectEqual(@as(usize, 2), refresh.calls);
         const after = try fixture.readSaved();
@@ -3363,7 +3268,7 @@ test "an fx login refresh that rotates the token but gives an unusable lifetime 
 
         try std.testing.expectError(
             error.InvalidOAuthResponse,
-            refreshFxLoginCredential(alloc, refresh.provider(), null),
+            refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
         );
         var persisted = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
         defer persisted.deinit(alloc);
@@ -3388,7 +3293,7 @@ test "an fx login refresh keeps the saved login when durable replacement fails" 
     defer sign_in_trace.reset();
     try std.testing.expectError(
         error.CredentialRefreshPersistenceUncertain,
-        refreshFxLoginCredential(alloc, refresh.provider(), null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
 
@@ -3413,7 +3318,7 @@ test "an fx login refresh whose first save fails keeps the login with the rotate
     // The kept login can refresh again, so fx says the refresh failed for now.
     try std.testing.expectError(
         error.CredentialRefreshNotSaved,
-        refreshFxLoginCredential(alloc, refresh.provider(), null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 0), oauth_session.test_failing_saves);
     var persisted = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
@@ -3437,7 +3342,7 @@ test "an fx login refresh whose every save fails says the login was not deleted"
     defer sign_in_trace.reset();
     try std.testing.expectError(
         error.CredentialRefreshPersistenceUncertain,
-        refreshFxLoginCredential(alloc, refresh.provider(), null),
+        refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null),
     );
     try std.testing.expectEqual(@as(usize, 2), refresh.calls);
     try expectIssuerFailure("step=save err=CredentialRefreshPersistenceUncertain", "login_deleted=false");
@@ -3515,7 +3420,7 @@ test "a cancel while an fx login refresh is on the wire never cuts it off, and t
     var issuer: CancelDuringFxLoginRefresh = .{ .cancel = &cancel };
     var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel };
 
-    var credential = (try refreshFxLoginCredential(alloc, cancellable.provider(), null)).?;
+    var credential = (try refreshFxLoginCredentialWith(alloc, cancellable.provider(), null, null, true, null)).?;
     defer credential.deinit(alloc);
     try std.testing.expect(cancel.load(.seq_cst));
     try std.testing.expectEqualStrings("renewed-access", credential.token);
@@ -3579,7 +3484,7 @@ test "a cancel before the fx login issuer sends records outcome=cancelled at bot
     var cancel = std.atomic.Value(bool).init(false);
     var issuer: CancelBeforeFxLoginSend = .{ .cancel = &cancel };
     var cancellable: oauth_transport.Cancellable = .{ .inner = issuer.provider(), .cancel_flag = &cancel, .cancel_until_sent = true };
-    try std.testing.expectError(error.Cancelled, refreshFxLoginCredential(alloc, cancellable.provider(), null));
+    try std.testing.expectError(error.Cancelled, refreshFxLoginCredentialWith(alloc, cancellable.provider(), null, null, true, null));
 
     var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
     const count = sign_in_trace.snapshot(&events);
@@ -3888,7 +3793,7 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     try std.testing.expectEqualStrings(no_active_google_account_interactive_message, missingGoogleInteractiveMessage(alloc));
     // The file is there, but no Google plan login is ready to use.
     try std.testing.expectEqual(host.SecretStorePresence.present, sourcePresence(host.unavailable_secret_store, .google_subscription));
-    try std.testing.expectEqual(host.SecretStorePresence.missing, credentialPresence(alloc, host.unavailable_secret_store, .google_subscription));
+    try std.testing.expectEqual(host.SecretStorePresence.missing, credentialPresenceWith(alloc, host.unavailable_secret_store, .google_subscription, null));
     try std.testing.expect(!(try sourceExists(alloc, host.unavailable_secret_store, .google_subscription)));
 }
 
@@ -3929,7 +3834,7 @@ test "the gateway endpoint setting beats every Gateway source and has no stand-i
         var credential = (try loadSource(alloc, oauth_transport.unavailable_provider, store.provider(), source)).?;
         defer credential.deinit(alloc);
         try std.testing.expectEqualStrings("vck_endpoint", credential.token);
-        try std.testing.expect(try loadStoredSource(alloc, source) == null);
+        try std.testing.expect(try loadStoredSourceWith(alloc, source, null) == null);
     }
     try std.testing.expectEqualStrings("gateway endpoint", sourceLabel(gateway_endpoint_source));
     // Only the key goes to the Gateway; any other sign-in waits.
@@ -4052,7 +3957,7 @@ test "a read never asks the issuer for the old login's account" {
     var fixture = try SavedLoginFixture.install(alloc, "auth.json", .{ .version = 1 });
     defer fixture.deinit();
     try writeOldFxRecord(&fixture, "access", "refresh", "team_a");
-    var credential = (try loadFxLoginCredential(alloc, oauth_transport.unavailable_provider)).?;
+    var credential = (try loadFxLoginCredentialWith(alloc, oauth_transport.unavailable_provider, null)).?;
     defer credential.deinit(alloc);
     try std.testing.expectEqualStrings("access", credential.token);
     try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
@@ -4499,7 +4404,7 @@ test "ambient env preemption sets env_preempted only when unpinned over another 
     }
 }
 
-test "expired legacy verify session returns FxLoginVerificationRequired without refreshing, and probeStoredFxLogin returns present_unverified" {
+test "expired legacy verify session returns FxLoginVerificationRequired without refreshing, and probeStoredFxLoginWith returns unavailable" {
     const alloc = std.testing.allocator;
     var fixture = try installOldFxRecord(alloc, "team_a");
     defer fixture.deinit();
@@ -4512,8 +4417,9 @@ test "expired legacy verify session returns FxLoginVerificationRequired without 
     try fixture.writeProfileFile("auth.json", expired_text);
 
     var probe = try probeStoredFxLoginWith(alloc, &binding);
-    defer probe.deinit(alloc);
-    try std.testing.expect(probe == .present_unverified);
+    defer if (probe.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expectEqual(FxLoginReadStatus.unavailable, probe.fx_login_status);
+    try std.testing.expectEqual(@as(anyerror, error.FxLoginVerificationRequired), probe.failure.?.err);
 
     try std.testing.expectError(error.FxLoginVerificationRequired, loadFxLoginCredentialWith(alloc, issuer.provider(), &binding));
     // No refresh ran after learning the account.
@@ -4565,7 +4471,7 @@ test "fx login refresh preserves prior scope when omitted or empty and retires o
         var home = try AccountLoginHome.install(alloc, &.{}, 1, "openid email offline_access");
         defer home.deinit();
         var refresh = FxLoginRefreshProbe{ .token_body = reply };
-        var credential = (try refreshFxLoginCredential(alloc, refresh.provider(), null)).?;
+        var credential = (try refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null)).?;
         defer credential.deinit(alloc);
         var saved = (try oauth_session.load(alloc)).?;
         defer saved.deinit(alloc);
@@ -4585,7 +4491,7 @@ test "fx login refresh preserves prior scope when omitted or empty and retires o
         var home = try AccountLoginHome.install(alloc, &.{}, 1, "openid offline_access");
         defer home.deinit();
         var refresh = FxLoginRefreshProbe{ .token_status = case.status, .token_body = case.body };
-        try std.testing.expectError(case.expected, refreshFxLoginCredential(alloc, refresh.provider(), null));
+        try std.testing.expectError(case.expected, refreshFxLoginCredentialWith(alloc, refresh.provider(), null, null, true, null));
         var saved = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
         defer saved.deinit(alloc);
         try std.testing.expectEqualStrings("acct_test_1", saved.account_id.?);
@@ -4619,10 +4525,33 @@ test "catalogAccessForCredentialAndAccount preserves fx_login account_id" {
 
     const from_cred = catalogAccessAt(cred, 0);
     try std.testing.expectEqualStrings("acct_test_1", from_cred.accountId().?);
+}
 
-    const id = cred.identity();
-    try std.testing.expectEqual(Source.fx_login, id.source);
-    try std.testing.expectEqualStrings("acct_test_1", id.account_id.?);
-    try std.testing.expectEqual(@as(?[]const u8, null), id.grant_id);
-    try std.testing.expectEqualStrings("team_1", id.team_id.?);
+test "remainingGatewayEnvWarning reports non-empty gateway env variables" {
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    try std.testing.expectEqual(@as(?[]const u8, null), remainingGatewayEnvWarning());
+
+    try env.put("AI_GATEWAY_API_KEY", "");
+    try env.put("VERCEL_OIDC_TOKEN", "");
+    try std.testing.expectEqual(@as(?[]const u8, null), remainingGatewayEnvWarning());
+
+    try env.put("AI_GATEWAY_API_KEY", "test-key");
+    const key_warn = remainingGatewayEnvWarning().?;
+    try std.testing.expect(std.mem.find(u8, key_warn, "AI_GATEWAY_API_KEY") != null);
+    try std.testing.expect(std.mem.find(u8, key_warn, "VERCEL_OIDC_TOKEN") == null);
+
+    try env.put("VERCEL_OIDC_TOKEN", "test-oidc");
+    const both_warn = remainingGatewayEnvWarning().?;
+    try std.testing.expect(std.mem.find(u8, both_warn, "AI_GATEWAY_API_KEY") != null);
+    try std.testing.expect(std.mem.find(u8, both_warn, "VERCEL_OIDC_TOKEN") != null);
+
+    try env.put("AI_GATEWAY_API_KEY", "");
+    const oidc_warn = remainingGatewayEnvWarning().?;
+    try std.testing.expect(std.mem.find(u8, oidc_warn, "AI_GATEWAY_API_KEY") == null);
+    try std.testing.expect(std.mem.find(u8, oidc_warn, "VERCEL_OIDC_TOKEN") != null);
 }

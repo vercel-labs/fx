@@ -14,8 +14,6 @@ const credentials = @import("../auth/credentials.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const submission_state = @import("../session/submission_state.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
-const auth_service = @import("../auth/auth_service.zig");
-const auth_vault = @import("../auth/auth_vault.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const oauth_session = @import("../auth/oauth_session.zig");
@@ -641,7 +639,6 @@ const HeldCredential = struct {
     configured_for: ?model_provider.ProviderId = null,
     account_id: ?[]const u8 = null,
     team_id: ?[]const u8 = null,
-    expected_source: ?credentials.Source = null,
     expected_source_name: ?[]const u8 = null,
     expected_account_id: ?[]const u8 = null,
     expected_team_id: ?[]const u8 = null,
@@ -656,9 +653,6 @@ const HeldCredential = struct {
 /// waiting prompt records an admitted source, account, or team, any drift or disappearance also fails the check.
 fn credentialCheckHolds(provider: model_provider.ProviderId, held: HeldCredential, view: submission_state.PromptView) bool {
     if (!model_provider.authorizesCredential(provider, held.source)) return false;
-    if (held.expected_source) |expected| {
-        if (held.source != expected) return false;
-    }
     if (held.expected_source_name) |expected_name| {
         const actual = held.source orelse return false;
         if (!std.mem.eql(u8, expected_name, @tagName(actual))) return false;
@@ -716,11 +710,6 @@ pub fn Runtime(comptime App: type) type {
 
         /// `credentialCheckHolds` for `agent`'s waiting prompt and the credential `app.auth` holds now.
         pub fn waitingPromptCredentialHolds(app: *App, agent: *AppAgent, view: submission_state.PromptView) bool {
-            const expected_source: ?credentials.Source = if (comptime agents.hasAgentField(App, "submission")) blk: {
-                const Pending = @typeInfo(@FieldType(@FieldType(AppAgent, "submission"), "pending")).optional.child;
-                if (comptime !@hasField(Pending, "admitted_source")) break :blk null;
-                break :blk if (agent.submission.pending) |pending| pending.admitted_source else null;
-            } else null;
             const expected_source_name: ?[]const u8 = if (comptime agents.hasAgentField(App, "submission")) blk: {
                 const Pending = @typeInfo(@FieldType(@FieldType(AppAgent, "submission"), "pending")).optional.child;
                 if (comptime !@hasField(Pending, "admitted_source_name")) break :blk null;
@@ -741,7 +730,6 @@ pub fn Runtime(comptime App: type) type {
                 .configured_for = if (comptime @hasDecl(@TypeOf(app.auth), "configuredCredentialFor")) app.auth.configuredCredentialFor() else null,
                 .account_id = if (comptime @hasDecl(@TypeOf(app.auth), "accountId")) app.auth.accountId() else null,
                 .team_id = if (comptime @hasDecl(@TypeOf(app.auth), "gatewayTeam")) app.auth.gatewayTeam() else null,
-                .expected_source = expected_source,
                 .expected_source_name = expected_source_name,
                 .expected_account_id = expected_account_id,
                 .expected_team_id = expected_team_id,
@@ -998,9 +986,9 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             defer if (hold_turn_start) agent.worker.releaseTurnStartHold();
-            // A gateway sign-out must wait while any VaultLease or other agent's gateway turn is active;
+            // A gateway sign-out must wait while another agent's gateway turn is active;
             // signing out of Codex/Grok/Google while on `.gateway` stays allowed.
-            if (logout_provider == .gateway and (activeGatewayLeaseCount(app) > 0 or otherAgentActiveOnGateway(app, agent))) {
+            if (logout_provider == .gateway and otherAgentActiveOnGateway(app, agent)) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
             }
@@ -1597,11 +1585,11 @@ pub fn Runtime(comptime App: type) type {
             // Logging out is an explicit rejection of that credential, so a
             // remembered pointer to it would silently reactivate on next login.
             // Clear only when the session was actually deleted, and never wipe a
-            // non-fx-login source; this also clears `credential_sources.gateway`
+            // non-fx-login source; this also clears `credential_source`
             // when `/logout vercel` runs while another provider is active (`F-018a`, `F-018b`).
             if (comptime !host_target.is_wasm) {
                 const saved_gateway = if (result.session_deleted) config_runtime.savedGatewayCredentialSource(app.alloc) else null;
-                if (auth_service.shouldClearSavedGatewaySource(saved_gateway, result.session_deleted)) {
+                if (saved_gateway == .fx_login) {
                     const cleared = config_runtime.clearSavedGatewayFxLoginSource(app.alloc) catch |err| blk: {
                         debug_trace.logf("auth", "gateway fx_login credential source not cleared err={s}", .{@errorName(err)});
                         break :blk false;
@@ -1646,7 +1634,7 @@ pub fn Runtime(comptime App: type) type {
                     .body = login_flow.remote_revocation_warning,
                 });
             }
-            if (auth_service.remainingGatewayEnvWarning()) |warning| {
+            if (credentials.remainingGatewayEnvWarning()) |warning| {
                 try writeAuthNotice(app, .{
                     .topic = "auth",
                     .tone = .warning,
@@ -1792,20 +1780,40 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        const cancel_while_saving_notice = "Sign-in is already saving; cancel recorded while waiting for save to finish.";
+
         /// Whether the sign-in or key picker takes `action` as its key. A
         /// paste marker is never its key: the paste is captured whole for the
         /// picker's entry (`pasteCaptureTarget`), so no pasted byte acts as a
         /// key, and a lone end marker is no key at all.
         pub fn routeAuthPickerEscapeAction(app: *App, action: anytype) bool {
             if (!app.auth.signInEntryActive() and !app.auth.apiKeyEntryActive()) return false;
-            if (app.auth.signInEntryActive() and action == .escape and signInIsSaving(app)) {
-                recordCancelWhileSaving(app);
-                return true;
-            }
             return switch (action) {
                 .escape, .remapped_byte, .paste_start, .paste_end => false,
                 else => true,
             };
+        }
+
+        /// Handles `Esc` while the sign-in picker is showing: declines a
+        /// pending SSO account mismatch, or records a deferred cancel with a
+        /// status note when the sign-in is already saving. Returns `false` so
+        /// normal escape handling closes or steps back the picker otherwise.
+        pub fn handleSignInEscape(app: *App, agent: *AppAgent) !bool {
+            if (!app.auth.signInEntryActive()) return false;
+            if (pendingSsoAccountMismatch(app) != null) {
+                try declinePendingSsoAccountMismatch(app, agent);
+                return true;
+            }
+            if (signInIsSaving(app)) {
+                recordCancelWhileSaving(app);
+                try status_note.showOn(app, .{
+                    .topic = "auth",
+                    .tone = .neutral,
+                    .body = cancel_while_saving_notice,
+                });
+                return true;
+            }
+            return false;
         }
 
         /// Opens the code entry of a sign-in that takes a code, so a paste
@@ -1817,9 +1825,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn signInIsSaving(app: *App) bool {
             const Auth = @TypeOf(app.auth);
-            if (comptime @hasDecl(Auth, "isSaving")) {
-                if (app.auth.isSaving()) return true;
-            }
             if (comptime @hasField(Auth, "sign_in_flow")) {
                 const Flow = @TypeOf(app.auth.sign_in_flow);
                 if (comptime @hasDecl(Flow, "isSaving")) {
@@ -1852,7 +1857,7 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "auth",
                     .tone = .neutral,
-                    .body = "Sign-in is already saving; cancel recorded while waiting for save to finish.",
+                    .body = cancel_while_saving_notice,
                 });
                 return;
             }
@@ -5040,7 +5045,7 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn invalidateVault(app: *App, source: ?credentials.Source, event: auth_vault.Event) void {
+        fn invalidateVault(app: *App, source: ?credentials.Source, event: auth_runtime.VaultEvent) void {
             if (comptime !@hasDecl(@TypeOf(app.auth), "invalidateVault")) return;
             _ = app.auth.invalidateVault(source, event);
         }
@@ -5070,25 +5075,16 @@ pub fn Runtime(comptime App: type) type {
             const AgentType = @TypeOf(agent.*);
             if (comptime !@hasField(AgentType, "session")) return;
             const Session = @FieldType(AgentType, "session");
-            if (comptime @hasDecl(Session, "disarmCacheWarmer")) {
-                agent.session.disarmCacheWarmer("auth_changed");
-            } else if (comptime @hasDecl(Session, "disarmCacheWarming")) {
-                agent.session.disarmCacheWarming("auth_changed");
-            } else if (comptime @hasField(Session, "cache_warmer")) {
+            if (comptime @hasField(Session, "cache_warmer")) {
                 if (comptime !host_target.is_wasm) {
                     if (agent.session.cache_warmer) |warmer| warmer.disarm("auth_changed");
                 }
             }
         }
 
-        fn activeGatewayLeaseCount(app: *App) usize {
-            if (comptime !@hasDecl(@TypeOf(app.auth), "activeGatewayLeaseCount")) return 0;
-            return app.auth.activeGatewayLeaseCount();
-        }
-
         fn otherAgentActiveOnGateway(app: *App, current: *const AppAgent) bool {
             if (comptime !@hasField(App, "child_agents") or !@hasField(App, "main_agent")) return false;
-            if (comptime !@hasField(AppAgent, "stream")) return false;
+            if (comptime !@hasField(AppAgent, "stream") and !@hasField(AppAgent, "worker")) return false;
             if (&app.main_agent != current and agentActiveOnGateway(app, &app.main_agent)) return true;
             for (app.child_agents.items) |child| {
                 if (&child.agent != current and agentActiveOnGateway(app, &child.agent)) return true;
@@ -5097,7 +5093,14 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn agentActiveOnGateway(app: *App, candidate: *AppAgent) bool {
-            if (!candidate.stream.active) return false;
+            const stream_active = if (comptime @hasField(AppAgent, "stream")) candidate.stream.active else false;
+            const worker_busy = if (comptime @hasField(AppAgent, "worker")) blk: {
+                const Worker = @FieldType(AppAgent, "worker");
+                const processing = if (comptime @hasDecl(Worker, "isProcessing")) candidate.worker.isProcessing() else false;
+                const queued = if (comptime @hasDecl(Worker, "queuedPromptCount")) candidate.worker.queuedPromptCount() > 0 else false;
+                break :blk processing or queued;
+            } else false;
+            if (!stream_active and !worker_busy) return false;
             // A hidden turn parked waiting for a sign-in is not actively
             // sending a Gateway request and must not block `/logout`.
             if (requestWaitsForSignIn(app, candidate)) return false;
@@ -5107,9 +5110,6 @@ pub fn Runtime(comptime App: type) type {
 
         fn startupVaultEpochChanged(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.auth), "vaultEpoch")) return false;
-            if (comptime @hasDecl(@TypeOf(app.auth), "startupCredentialEpoch")) {
-                return app.auth.vaultEpoch() != app.auth.startupCredentialEpoch();
-            }
             if (comptime @hasField(@TypeOf(app.auth), "startup_credential_epoch")) {
                 return app.auth.vaultEpoch() != app.auth.startup_credential_epoch;
             }
@@ -6704,17 +6704,12 @@ const TestAuth = struct {
     provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
     preparation_activates_gateway: bool = false,
     preparation_cancelled: bool = false,
-    gateway_lease_count: usize = 0,
     vault_epoch: u64 = 0,
     last_invalidated_source: ?credentials.Source = null,
-    last_invalidated_event: ?auth_vault.Event = null,
+    last_invalidated_event: ?auth_runtime.VaultEvent = null,
     invalidation_count: usize = 0,
 
-    pub fn activeGatewayLeaseCount(self: *const TestAuth) usize {
-        return self.gateway_lease_count;
-    }
-
-    pub fn invalidateVault(self: *TestAuth, source: ?credentials.Source, event: auth_vault.Event) u64 {
+    pub fn invalidateVault(self: *TestAuth, source: ?credentials.Source, event: auth_runtime.VaultEvent) u64 {
         self.vault_epoch += 1;
         self.invalidation_count += 1;
         self.last_invalidated_source = source;
@@ -10176,7 +10171,7 @@ test "credentialCheckHolds rejects source, account, and team drift when expected
         .source = .fx_login,
         .account_id = "acct_alpha",
         .team_id = "team_alpha",
-        .expected_source = .fx_login,
+        .expected_source_name = "fx_login",
         .expected_account_id = "acct_alpha",
         .expected_team_id = "team_alpha",
     };
@@ -10204,7 +10199,7 @@ test "credentialCheckHolds rejects source, account, and team drift when expected
     try std.testing.expect(!credentialCheckHolds(.gateway, missing_team, .on_screen));
 }
 
-test "gateway logout is blocked by active stream, failed turn-start hold, or active vault lease while codex logout stays allowed" {
+test "gateway logout is blocked by active stream or failed turn-start hold while codex logout stays allowed" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10227,18 +10222,8 @@ test "gateway logout is blocked by active stream, failed turn-start hold, or act
         var app: TestApp = .{};
         defer app.deinit();
         app.main_agent.stream.active = true;
-        app.auth.gateway_lease_count = 2;
         try R.runLogoutCommand(&app, (&app).agent(), "codex");
         try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
-    }
-    // Active gateway VaultLease blocks gateway logout even when the stream is idle, and releases the turn-start hold.
-    {
-        var app: TestApp = .{};
-        defer app.deinit();
-        app.auth.gateway_lease_count = 1;
-        try R.runLogoutCommand(&app, (&app).agent(), "");
-        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
-        try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.hold_releases);
     }
     // Failed tryHoldTurnStart blocks gateway logout.
     {
@@ -10263,14 +10248,17 @@ test "applyTeamChoice skips catalog validation fetch when gateway_endpoint refus
 }
 
 test "credential invalidation fans out to cache warmers, credits lookup, usage dashboard, and vault epoch" {
-    const FakeSession = struct {
+    const FakeWarmer = struct {
         disarms: usize = 0,
         last_why: []const u8 = "",
 
-        pub fn disarmCacheWarmer(self: *@This(), why: []const u8) void {
+        pub fn disarm(self: *@This(), why: []const u8) void {
             self.disarms += 1;
             self.last_why = why;
         }
+    };
+    const FakeSession = struct {
+        cache_warmer: ?*FakeWarmer = null,
     };
     const FakeAgent = struct {
         session: FakeSession = .{},
@@ -10287,7 +10275,7 @@ test "credential invalidation fans out to cache warmers, credits lookup, usage d
             refreshes_cancelled: usize = 0,
             invalidations: usize = 0,
             last_source: ?credentials.Source = null,
-            last_event: ?auth_vault.Event = null,
+            last_event: ?auth_runtime.VaultEvent = null,
 
             pub fn credentialSource(self: *const @This()) ?credentials.Source {
                 return self.active_source;
@@ -10307,7 +10295,7 @@ test "credential invalidation fans out to cache warmers, credits lookup, usage d
                 return true;
             }
 
-            pub fn invalidateVault(self: *@This(), source: ?credentials.Source, event: auth_vault.Event) u64 {
+            pub fn invalidateVault(self: *@This(), source: ?credentials.Source, event: auth_runtime.VaultEvent) u64 {
                 self.invalidations += 1;
                 self.last_source = source;
                 self.last_event = event;
@@ -10347,32 +10335,34 @@ test "credential invalidation fans out to cache warmers, credits lookup, usage d
     defer alloc.free(home);
     const env = try StartupCredentialTestEnv.install(alloc, &.{.{ "HOME", home }});
     defer env.deinit(alloc);
-    var child: FakeChild = .{};
-    var app: FanOutApp = .{};
+    var main_warmer: FakeWarmer = .{};
+    var child_warmer: FakeWarmer = .{};
+    var child: FakeChild = .{ .agent = .{ .session = .{ .cache_warmer = &child_warmer } } };
+    var app: FanOutApp = .{ .main_agent = .{ .session = .{ .cache_warmer = &main_warmer } } };
     defer app.child_agents.deinit(alloc);
     try app.child_agents.append(alloc, &child);
 
     const R = Runtime(FanOutApp);
     try std.testing.expect(try R.selectCredentialSource(&app, .stored_key));
-    try std.testing.expectEqual(@as(usize, 1), app.main_agent.session.disarms);
-    try std.testing.expectEqualStrings("auth_changed", app.main_agent.session.last_why);
-    try std.testing.expectEqual(@as(usize, 1), child.agent.session.disarms);
+    try std.testing.expectEqual(@as(usize, 1), main_warmer.disarms);
+    try std.testing.expectEqualStrings("auth_changed", main_warmer.last_why);
+    try std.testing.expectEqual(@as(usize, 1), child_warmer.disarms);
     try std.testing.expectEqual(@as(usize, 1), app.credits_lookup.cancels);
     try std.testing.expectEqual(@as(usize, 1), app.usage_dashboard.forgets);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.reset_count);
     try std.testing.expectEqual(@as(usize, 1), app.warmups);
-    try std.testing.expectEqual(@as(?auth_vault.Event, .switched), app.auth.last_event);
+    try std.testing.expectEqual(@as(?auth_runtime.VaultEvent, .switched), app.auth.last_event);
     try std.testing.expectEqual(@as(?credentials.Source, .stored_key), app.auth.last_source);
 
     // Logout clearing the active credential skips restarting model cache warmup.
     try R.applyLogoutResult(&app, .{ .session_deleted = true, .local_durability_failed = false, .remote_revocation_failed = false });
-    try std.testing.expectEqual(@as(usize, 2), app.main_agent.session.disarms);
-    try std.testing.expectEqual(@as(usize, 2), child.agent.session.disarms);
+    try std.testing.expectEqual(@as(usize, 2), main_warmer.disarms);
+    try std.testing.expectEqual(@as(usize, 2), child_warmer.disarms);
     try std.testing.expectEqual(@as(usize, 2), app.credits_lookup.cancels);
     try std.testing.expectEqual(@as(usize, 2), app.usage_dashboard.forgets);
     try std.testing.expectEqual(@as(usize, 2), app.model_cache.reset_count);
     try std.testing.expectEqual(@as(usize, 1), app.warmups);
-    try std.testing.expectEqual(@as(?auth_vault.Event, .signed_out), app.auth.last_event);
+    try std.testing.expectEqual(@as(?auth_runtime.VaultEvent, .signed_out), app.auth.last_event);
     try std.testing.expectEqual(@as(?credentials.Source, .fx_login), app.auth.last_source);
 }
 
@@ -10690,12 +10680,12 @@ test "logout stays signed out, clears only fx_login gateway preference, and emit
     defer alloc.free(home);
     try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
 
-    // Seed gateway=fx_login and google=gemini_api_key; logout deletes session -> clears gateway only,
+    // Seed credential_source=fx_login; logout deletes session -> clears it,
     // stays signed out (does not keep auto-activated stored_key), and warns about AI_GATEWAY_API_KEY.
     {
         var file = try tmp.dir.createFile(io_mod.getIo(), ".fx/settings.json", .{});
         defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), "{\"credential_source\":\"fx_login\",\"credential_sources\":{\"gateway\":\"fx_login\",\"google\":\"gemini_api_key\"}}\n");
+        try file.writeStreamingAll(io_mod.getIo(), "{\"credential_source\":\"fx_login\"}\n");
     }
     const env = try StartupCredentialTestEnv.install(alloc, &.{
         .{ "HOME", home },
@@ -10711,11 +10701,11 @@ test "logout stays signed out, clears only fx_login gateway preference, and emit
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "AI_GATEWAY_API_KEY") != null);
     try std.testing.expectEqual(@as(?credentials.Source, null), config_runtime.savedGatewayCredentialSource(alloc));
 
-    // When stored_key is saved as gateway preference, logout must not wipe it.
+    // When stored_key is saved as credential_source, logout must not wipe it.
     {
         var file = try tmp.dir.createFile(io_mod.getIo(), ".fx/settings.json", .{});
         defer file.close(io_mod.getIo());
-        try file.writeStreamingAll(io_mod.getIo(), "{\"credential_sources\":{\"gateway\":\"stored_key\"}}\n");
+        try file.writeStreamingAll(io_mod.getIo(), "{\"credential_source\":\"stored_key\"}\n");
     }
     app.auth.active_source = .chatgpt_subscription;
     app.auth.reconcile_activates = .chatgpt_subscription;
@@ -10774,4 +10764,127 @@ test "waitingPromptCredentialHolds detects admitted_source_name, account, and te
     try std.testing.expect(!R.waitingPromptCredentialHolds(&app, &app.main_agent, .on_screen));
     app.auth.team_id = null;
     try std.testing.expect(!R.waitingPromptCredentialHolds(&app, &app.main_agent, .on_screen));
+}
+
+test "agentActiveOnGateway checks worker processing and queued prompts while ignoring sign-in waits" {
+    const BusyAgent = struct {
+        stream: struct { active: bool = false } = .{},
+        worker: struct {
+            processing: bool = false,
+            queued: usize = 0,
+            pub fn isProcessing(self: *const @This()) bool {
+                return self.processing;
+            }
+            pub fn queuedPromptCount(self: *const @This()) usize {
+                return self.queued;
+            }
+        } = .{},
+        waits_for_sign_in: bool = false,
+    };
+    const BusyApp = struct {
+        main_agent: BusyAgent = .{},
+        pub fn agentWaitsForSignIn(_: *@This(), candidate: *BusyAgent) bool {
+            return candidate.waits_for_sign_in;
+        }
+    };
+    const R = Runtime(BusyApp);
+    var app: BusyApp = .{};
+    try std.testing.expect(!R.agentActiveOnGateway(&app, &app.main_agent));
+
+    app.main_agent.worker.processing = true;
+    try std.testing.expect(R.agentActiveOnGateway(&app, &app.main_agent));
+
+    app.main_agent.waits_for_sign_in = true;
+    try std.testing.expect(!R.agentActiveOnGateway(&app, &app.main_agent));
+
+    app.main_agent.waits_for_sign_in = false;
+    app.main_agent.worker.processing = false;
+    app.main_agent.worker.queued = 1;
+    try std.testing.expect(R.agentActiveOnGateway(&app, &app.main_agent));
+}
+
+test "handleSignInEscape defers cancel during saving and declines pending SSO mismatch" {
+    const mismatch_storage: login_flow.PendingAccountMismatch = undefined;
+    const EscapeAgent = struct {
+        retry_after_auth: bool = true,
+    };
+    const EscapeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: EscapeAgent = .{},
+        shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+        status_notes: std.ArrayList(u8) = .empty,
+        notices: std.ArrayList(u8) = .empty,
+        auth: struct {
+            sign_in_active: bool = true,
+            mismatch: ?*const login_flow.PendingAccountMismatch = null,
+            declined_count: usize = 0,
+            pop_count: usize = 0,
+            team_sign_in: ?struct { cancel_requested: bool = false } = .{ .cancel_requested = false },
+            sign_in_flow: struct {
+                saving: bool = false,
+                pub fn isSaving(self: *const @This()) bool {
+                    return self.saving;
+                }
+            } = .{},
+
+            pub fn signInEntryActive(self: *const @This()) bool {
+                return self.sign_in_active;
+            }
+            pub fn pendingSsoAccountMismatch(self: *const @This()) ?*const login_flow.PendingAccountMismatch {
+                return self.mismatch;
+            }
+            pub fn declineSsoAccountMismatch(self: *@This(), _: std.mem.Allocator) !void {
+                self.declined_count += 1;
+                self.mismatch = null;
+            }
+            pub fn popPickerStage(self: *@This(), _: std.mem.Allocator) bool {
+                self.pop_count += 1;
+                self.sign_in_active = false;
+                return true;
+            }
+        } = .{},
+
+        pub fn showStatusNote(self: *@This(), notice: types.SemanticNotice) !void {
+            try self.status_notes.appendSlice(self.alloc, notice.body);
+        }
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            try self.notices.appendSlice(self.alloc, notice.body);
+        }
+        pub fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+        pub fn cancelPromptRetryAfterAuth(_: *@This(), agent: *EscapeAgent) void {
+            agent.retry_after_auth = false;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const R = Runtime(EscapeApp);
+
+    // 1. Esc during `.saving` records deferred cancel, shows status note, and keeps picker open.
+    {
+        var app: EscapeApp = .{};
+        defer app.status_notes.deinit(alloc);
+        defer app.notices.deinit(alloc);
+        app.auth.sign_in_flow.saving = true;
+
+        try std.testing.expect(try R.handleSignInEscape(&app, &app.main_agent));
+        try std.testing.expect(app.auth.sign_in_active);
+        try std.testing.expectEqual(@as(usize, 0), app.auth.pop_count);
+        try std.testing.expect(app.auth.team_sign_in.?.cancel_requested);
+        try std.testing.expect(std.mem.find(u8, app.status_notes.items, "Sign-in is already saving; cancel recorded while waiting for save to finish.") != null);
+    }
+
+    // 2. Esc on pending SSO account mismatch declines, revokes via hook, and writes neutral notice.
+    {
+        var app: EscapeApp = .{};
+        defer app.status_notes.deinit(alloc);
+        defer app.notices.deinit(alloc);
+        app.auth.mismatch = &mismatch_storage;
+
+        try std.testing.expect(try R.handleSignInEscape(&app, &app.main_agent));
+        try std.testing.expect(!app.auth.sign_in_active);
+        try std.testing.expectEqual(@as(usize, 1), app.auth.declined_count);
+        try std.testing.expectEqual(@as(usize, 1), app.auth.pop_count);
+        try std.testing.expect(!app.main_agent.retry_after_auth);
+        try std.testing.expect(std.mem.find(u8, app.notices.items, "Declined sign-in from the different Vercel account.") != null);
+    }
 }

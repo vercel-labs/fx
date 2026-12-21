@@ -1517,8 +1517,6 @@ pub const SessionRuntime = struct {
     /// Persisted v2 credential authority digest restored from the saved session,
     /// compared against the current credential to decide whether to rotate trace IDs.
     saved_credential_identity: ?credential_authority.Identity = null,
-    /// Most recent v2 credential authority digest observed for a turn in this session.
-    last_credential_identity: ?credential_authority.Identity = null,
     /// Count limit for owned model-context snapshots; canonical history is not truncated.
     max_history_turns: usize,
     /// In-memory boundary for handle-free history loaded without writer
@@ -2003,24 +2001,10 @@ pub const SessionRuntime = struct {
         self.saved_credential_identity = identity;
     }
 
-    pub fn lastCredentialIdentity(self: *const SessionRuntime) ?credential_authority.Identity {
-        const mutable: *SessionRuntime = @constCast(self);
-        mutable.credential_identity_lock.lockUncancelable(io_mod.getIo());
-        defer mutable.credential_identity_lock.unlock(io_mod.getIo());
-        return mutable.last_credential_identity;
-    }
-
-    pub fn setLastCredentialIdentity(self: *SessionRuntime, identity: ?credential_authority.Identity) void {
-        self.credential_identity_lock.lockUncancelable(io_mod.getIo());
-        defer self.credential_identity_lock.unlock(io_mod.getIo());
-        self.last_credential_identity = identity;
-    }
-
     fn clearCredentialIdentities(self: *SessionRuntime) void {
         self.credential_identity_lock.lockUncancelable(io_mod.getIo());
         defer self.credential_identity_lock.unlock(io_mod.getIo());
         self.saved_credential_identity = null;
-        self.last_credential_identity = null;
     }
 
     fn setConversationLanguage(self: *SessionRuntime, language: ConversationLanguage) void {
@@ -2037,7 +2021,7 @@ test "session initInto preserves runtime defaults" {
     try std.testing.expectEqualDeep(SessionRuntime.init(17), actual);
 }
 
-test "SessionRuntime tracks saved and last credential identities and clears them on reset and restore" {
+test "SessionRuntime tracks saved credential identity and clears it on reset and restore" {
     const alloc = std.testing.allocator;
     const saved = credential_authority.deriveFor(.{
         .source = .fx_login,
@@ -2045,32 +2029,20 @@ test "SessionRuntime tracks saved and last credential identities and clears them
         .grant_id = null,
         .team_id = "team_1",
     }).?;
-    const current = credential_authority.deriveFor(.{
-        .source = .fx_login,
-        .account_id = "acct_test_2",
-        .grant_id = null,
-        .team_id = "team_1",
-    }).?;
 
     var runtime = SessionRuntime.init(4);
     defer runtime.deinit(alloc);
     try std.testing.expect(runtime.savedCredentialIdentity() == null);
-    try std.testing.expect(runtime.lastCredentialIdentity() == null);
 
     runtime.setSavedCredentialIdentity(saved);
-    runtime.setLastCredentialIdentity(current);
     try std.testing.expect(runtime.savedCredentialIdentity().?.eql(saved));
-    try std.testing.expect(runtime.lastCredentialIdentity().?.eql(current));
 
     runtime.reset(alloc);
     try std.testing.expect(runtime.savedCredentialIdentity() == null);
-    try std.testing.expect(runtime.lastCredentialIdentity() == null);
 
     runtime.setSavedCredentialIdentity(saved);
-    runtime.setLastCredentialIdentity(current);
     try runtime.restore(alloc, ConversationLanguage.literal("en"), &.{});
     try std.testing.expect(runtime.savedCredentialIdentity() == null);
-    try std.testing.expect(runtime.lastCredentialIdentity() == null);
 }
 
 fn appendHistoryCopies(

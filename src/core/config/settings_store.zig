@@ -107,17 +107,11 @@ pub const UserSettingsPatch = struct {
     provider: ?model_provider.ProviderId = null,
     permission_mode: ?types.PermissionMode = null,
     credential_source: ?types.CredentialSource = null,
-    /// Removes the key entirely so resolution returns to plain precedence.
+    /// Removes `credential_source` so resolution returns to plain precedence.
     /// Distinct from a null `credential_source`, which means "leave unchanged".
-    /// When `provider` or `clear_credential_source_provider` is also set, clears
-    /// only that provider's entry and legacy `credential_source` when it belongs
-    /// to the same provider.
     clear_credential_source: bool = false,
-    /// Clears only this provider's entry under `credential_sources` and the legacy
-    /// `credential_source` key when it belongs to this provider.
-    clear_credential_source_provider: ?model_provider.ProviderId = null,
-    /// When non-null, clears `credential_sources[provider]` and legacy
-    /// `credential_source` only when their saved value equals this source.
+    /// When non-null, clears `credential_source` only when its saved string
+    /// value equals this source.
     clear_credential_source_if: ?types.CredentialSource = null,
     yolo_acknowledged: ?bool = null,
     effort: ?types.ReasoningEffort = null,
@@ -188,7 +182,6 @@ pub const UserSettingsPatch = struct {
             self.permission_mode == null and
             self.credential_source == null and
             !self.clear_credential_source and
-            self.clear_credential_source_provider == null and
             self.clear_credential_source_if == null and
             self.yolo_acknowledged == null and
             self.effort == null and
@@ -1526,27 +1519,17 @@ fn applyUserPatchToRootFor(
     }
     if (patch.provider) |value| application.changed = try putString(arena, &root.object, "provider", value.label()) or application.changed;
     if (patch.permission_mode) |value| application.changed = try putString(arena, &root.object, "permission_mode", value.label()) or application.changed;
-    if (patch.credential_source) |value| {
-        application.changed = try putCredentialSource(arena, &root.object, value) or application.changed;
-    }
-    const clear_target: ?model_provider.ProviderId = patch.clear_credential_source_provider orelse
-        if (patch.clear_credential_source_if) |expected|
-            credentialSourceOwner(expected)
-        else if (patch.clear_credential_source)
-            patch.provider
-        else
-            null;
-    if (clear_target) |target_provider| {
-        application.changed = clearProviderCredentialSource(&root.object, target_provider, patch.clear_credential_source_if) or application.changed;
-    } else if (patch.clear_credential_source) {
-        if (root.object.contains("credential_source")) {
-            _ = root.object.orderedRemove("credential_source");
-            application.changed = true;
+    if (patch.credential_source) |value| application.changed = try putString(arena, &root.object, "credential_source", @tagName(value)) or application.changed;
+    if (patch.clear_credential_source_if) |expected| {
+        if (root.object.get("credential_source")) |existing| {
+            if (existing == .string and std.mem.eql(u8, existing.string, @tagName(expected))) {
+                _ = root.object.orderedRemove("credential_source");
+                application.changed = true;
+            }
         }
-        if (root.object.contains("credential_sources")) {
-            _ = root.object.orderedRemove("credential_sources");
-            application.changed = true;
-        }
+    } else if (patch.clear_credential_source and root.object.contains("credential_source")) {
+        _ = root.object.orderedRemove("credential_source");
+        application.changed = true;
     }
     if (patch.yolo_acknowledged) |value| application.changed = try putBool(arena, &root.object, "yolo_acknowledged", value) or application.changed;
     if (patch.effort) |value| application.changed = try putString(arena, &root.object, "effort", value.label()) or application.changed;
@@ -2260,99 +2243,6 @@ fn ensureGroup(arena: Allocator, root: *std.json.ObjectMap, name: []const u8, ch
     return &root.getPtr(name).?.object;
 }
 
-fn credentialSourceOwner(source: types.CredentialSource) ?model_provider.ProviderId {
-    return switch (source) {
-        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key => .gateway,
-        .gemini_api_key, .google_subscription => .google,
-        .chatgpt_subscription => .codex,
-        .grok_subscription => .grok,
-        .host_managed, .configured => null,
-    };
-}
-
-fn credentialSourceSlotKey(source: types.CredentialSource) ?[]const u8 {
-    return switch (source) {
-        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key => "gateway",
-        .gemini_api_key, .google_subscription => "google",
-        .chatgpt_subscription, .grok_subscription, .host_managed, .configured => null,
-    };
-}
-
-fn sameProvider(left: ?model_provider.ProviderId, right: model_provider.ProviderId) bool {
-    const provider = left orelse return false;
-    return provider.eql(right);
-}
-
-fn putCredentialSource(
-    arena: Allocator,
-    root: *std.json.ObjectMap,
-    value: types.CredentialSource,
-) !bool {
-    var changed = false;
-    const owner = credentialSourceOwner(value);
-    if (credentialSourceSlotKey(value)) |slot_key| {
-        const sources = try ensureGroup(arena, root, "credential_sources", &changed);
-        changed = try putString(arena, sources, slot_key, @tagName(value)) or changed;
-    }
-    const update_legacy = if (root.get("credential_source")) |existing| blk: {
-        if (existing != .string) break :blk false;
-        const parsed = types.parseCredentialSource(existing.string) orelse break :blk false;
-        const target = owner orelse break :blk false;
-        break :blk sameProvider(credentialSourceOwner(parsed), target);
-    } else true;
-    if (update_legacy) {
-        changed = try putString(arena, root, "credential_source", @tagName(value)) or changed;
-    }
-    return changed;
-}
-
-fn clearProviderCredentialSource(
-    object: *std.json.ObjectMap,
-    target_provider: model_provider.ProviderId,
-    expected_source: ?types.CredentialSource,
-) bool {
-    var changed = false;
-    const slot_key: ?[]const u8 = switch (target_provider) {
-        .gateway => "gateway",
-        .google => "google",
-        .codex, .grok, .configured => null,
-    };
-    if (slot_key) |key| {
-        if (object.getPtr("credential_sources")) |sources_val| {
-            if (sources_val.* == .object) {
-                if (sources_val.object.get(key)) |entry| {
-                    const matches = if (expected_source) |expected|
-                        entry == .string and std.mem.eql(u8, entry.string, @tagName(expected))
-                    else
-                        true;
-                    if (matches) {
-                        _ = sources_val.object.orderedRemove(key);
-                        if (sources_val.object.count() == 0) {
-                            _ = object.orderedRemove("credential_sources");
-                        }
-                        changed = true;
-                    }
-                }
-            }
-        }
-    }
-    if (object.get("credential_source")) |legacy_val| {
-        if (legacy_val == .string) {
-            if (types.parseCredentialSource(legacy_val.string)) |legacy| {
-                const matches = if (expected_source) |expected|
-                    legacy == expected
-                else
-                    sameProvider(credentialSourceOwner(legacy), target_provider);
-                if (matches) {
-                    _ = object.orderedRemove("credential_source");
-                    changed = true;
-                }
-            }
-        }
-    }
-    return changed;
-}
-
 fn putModelPreference(
     arena: Allocator,
     root: *std.json.ObjectMap,
@@ -2692,25 +2582,6 @@ fn validateKnownSettingsObject(
     if (object.get("credential_source")) |value| {
         if (value != .string or types.parseCredentialSource(value.string) == null) {
             return error.InvalidSettingsFormat;
-        }
-    }
-    if (object.get("credential_sources")) |value| {
-        if (value != .object) return error.InvalidSettingsFormat;
-        var iterator = value.object.iterator();
-        while (iterator.next()) |entry| {
-            const key = entry.key_ptr.*;
-            const expected_provider: model_provider.ProviderId = if (std.mem.eql(u8, key, "gateway"))
-                .gateway
-            else if (std.mem.eql(u8, key, "google"))
-                .google
-            else
-                return error.InvalidSettingsFormat;
-            if (entry.value_ptr.* != .string) return error.InvalidSettingsFormat;
-            const parsed = types.parseCredentialSource(entry.value_ptr.string) orelse
-                return error.InvalidSettingsFormat;
-            if (!sameProvider(credentialSourceOwner(parsed), expected_provider)) {
-                return error.InvalidSettingsFormat;
-            }
         }
     }
     if (object.get("max_agent_steps")) |value| {
@@ -5698,51 +5569,58 @@ test "stable patches refuse experimental writes and preserve existing dev profil
     try std.testing.expectEqualStrings("web", root.object.get("sandbox_project").?.string);
 }
 
-test "credential source patches isolate providers and preserve unrelated legacy values" {
+test "credential source patches support conditional and unconditional clears" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
 
-    // Starting from legacy gateway fx_login, saving gemini_api_key writes
-    // credential_sources.google without clobbering legacy credential_source.
+    // Writing a new credential_source updates the field directly; repeating is a no-op.
     var root = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"credential_source\":\"fx_login\"}", .{});
     var app = try applyUserPatchToRoot(a, &root, .{ .credential_source = .gemini_api_key });
     try std.testing.expect(app.changed);
-    try std.testing.expectEqualStrings("fx_login", root.object.get("credential_source").?.string);
-    try std.testing.expectEqualStrings("gemini_api_key", root.object.get("credential_sources").?.object.get("google").?.string);
-    try std.testing.expect(root.object.get("credential_sources").?.object.get("gateway") == null);
+    try std.testing.expectEqualStrings("gemini_api_key", root.object.get("credential_source").?.string);
 
-    // Repeating the same write is idempotent.
     app = try applyUserPatchToRoot(a, &root, .{ .credential_source = .gemini_api_key });
     try std.testing.expect(!app.changed);
 
-    // Updating gateway to stored_key updates credential_sources.gateway and same-provider legacy.
-    app = try applyUserPatchToRoot(a, &root, .{ .credential_source = .stored_key });
-    try std.testing.expect(app.changed);
-    try std.testing.expectEqualStrings("stored_key", root.object.get("credential_source").?.string);
-    try std.testing.expectEqualStrings("stored_key", root.object.get("credential_sources").?.object.get("gateway").?.string);
-    try std.testing.expectEqualStrings("gemini_api_key", root.object.get("credential_sources").?.object.get("google").?.string);
-
-    // Conditional clear for fx_login does not wipe stored_key or gemini_api_key.
+    // Conditional clear with a mismatched source preserves the saved value even when
+    // clear_credential_source is also true.
     app = try applyUserPatchToRoot(a, &root, .{
-        .clear_credential_source_provider = .gateway,
+        .clear_credential_source = true,
         .clear_credential_source_if = .fx_login,
     });
     try std.testing.expect(!app.changed);
-    try std.testing.expectEqualStrings("stored_key", root.object.get("credential_source").?.string);
-    try std.testing.expectEqualStrings("gemini_api_key", root.object.get("credential_sources").?.object.get("google").?.string);
+    try std.testing.expectEqualStrings("gemini_api_key", root.object.get("credential_source").?.string);
 
-    // Scoped google clear (with provider = .google) preserves gateway.
-    app = try applyUserPatchToRoot(a, &root, .{ .provider = .google, .clear_credential_source = true });
-    try std.testing.expect(app.changed);
-    try std.testing.expectEqualStrings("stored_key", root.object.get("credential_source").?.string);
-    try std.testing.expectEqualStrings("stored_key", root.object.get("credential_sources").?.object.get("gateway").?.string);
-    try std.testing.expect(root.object.get("credential_sources").?.object.get("google") == null);
-
-    // Clearing the last gateway entry drops empty credential_sources and same-provider legacy.
-    app = try applyUserPatchToRoot(a, &root, .{ .clear_credential_source_provider = .gateway });
+    // Conditional clear without clear_credential_source set still matches and removes it.
+    app = try applyUserPatchToRoot(a, &root, .{ .clear_credential_source_if = .gemini_api_key });
     try std.testing.expect(app.changed);
     try std.testing.expect(!root.object.contains("credential_source"));
-    try std.testing.expect(!root.object.contains("credential_sources"));
+
+    // Conditional clear with clear_credential_source = true removes a matching value.
+    app = try applyUserPatchToRoot(a, &root, .{ .credential_source = .fx_login });
+    try std.testing.expect(app.changed);
+    app = try applyUserPatchToRoot(a, &root, .{
+        .clear_credential_source = true,
+        .clear_credential_source_if = .fx_login,
+    });
+    try std.testing.expect(app.changed);
+    try std.testing.expect(!root.object.contains("credential_source"));
+
+    // Unconditional clear removes credential_source regardless of its current value.
+    app = try applyUserPatchToRoot(a, &root, .{ .credential_source = .stored_key });
+    try std.testing.expect(app.changed);
+    app = try applyUserPatchToRoot(a, &root, .{ .clear_credential_source = true });
+    try std.testing.expect(app.changed);
+    try std.testing.expect(!root.object.contains("credential_source"));
+
+    // Non-string values are preserved by conditional clear.
+    var non_string = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"credential_source\":123}", .{});
+    app = try applyUserPatchToRoot(a, &non_string, .{
+        .clear_credential_source = true,
+        .clear_credential_source_if = .fx_login,
+    });
+    try std.testing.expect(!app.changed);
+    try std.testing.expect(non_string.object.contains("credential_source"));
 }

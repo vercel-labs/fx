@@ -289,12 +289,7 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
     else
         copy;
     const pre_masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, raw_for_contextual));
-    if (std.mem.find(u8, pre_masked, "\\u00") == null) {
-        return alloc.dupe(u8, pre_masked);
-    }
-    const pre_mut = try work.dupe(u8, pre_masked);
-    const decoded = try decodePrintableAsciiUnicodeEscapes(work, pre_mut);
-    if (decoded.ptr != pre_mut.ptr) {
+    if (try decodePrintableAsciiUnicodeEscapes(work, pre_masked)) |decoded| {
         try maskHeldForms(work, decoded, forms);
         return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, decoded)));
     }
@@ -302,8 +297,9 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
 }
 
 fn maskHeldFormsAcrossUnicodeEscapes(work: Allocator, copy: []u8, forms: []const []const u8) Allocator.Error![]u8 {
+    std.debug.assert(copy.len <= std.math.maxInt(u32));
     const decoded = try work.alloc(u8, copy.len);
-    const src_start = try work.alloc(usize, copy.len);
+    const src_start = try work.alloc(u32, copy.len);
     const src_len = try work.alloc(u8, copy.len);
     var read: usize = 0;
     var write: usize = 0;
@@ -315,7 +311,7 @@ fn maskHeldFormsAcrossUnicodeEscapes(work: Allocator, copy: []u8, forms: []const
                 const value: u8 = (hi << 4) | lo;
                 if (value >= 0x20 and value <= 0x7e) {
                     decoded[write] = value;
-                    src_start[write] = read;
+                    src_start[write] = @intCast(read);
                     src_len[write] = 6;
                     write += 1;
                     read += 6;
@@ -324,7 +320,7 @@ fn maskHeldFormsAcrossUnicodeEscapes(work: Allocator, copy: []u8, forms: []const
             };
         }
         decoded[write] = copy[read];
-        src_start[write] = read;
+        src_start[write] = @intCast(read);
         src_len[write] = 1;
         write += 1;
         read += 1;
@@ -347,7 +343,8 @@ fn maskHeldFormsAcrossUnicodeEscapes(work: Allocator, copy: []u8, forms: []const
             out[out_len] = '*';
             out_len += 1;
         } else {
-            const span = copy[src_start[idx] .. src_start[idx] + src_len[idx]];
+            const start: usize = src_start[idx];
+            const span = copy[start .. start + src_len[idx]];
             @memcpy(out[out_len .. out_len + span.len], span);
             out_len += span.len;
         }
@@ -367,9 +364,9 @@ fn hexValue(byte: u8) ?u8 {
 /// Decodes `\u00XX` escapes for printable ASCII (`0x20..=0x7e`) into `work`
 /// (backed by `secret.Wiping`) so non-JSON or double-escaped error bodies
 /// cannot hide a secret from matching. Other escapes, control bytes, and
-/// non-ASCII code points stay untouched.
-fn decodePrintableAsciiUnicodeEscapes(work: Allocator, text: []u8) Allocator.Error![]u8 {
-    if (std.mem.find(u8, text, "\\u00") == null) return text;
+/// non-ASCII code points stay untouched. Returns `null` when nothing decoded.
+fn decodePrintableAsciiUnicodeEscapes(work: Allocator, text: []const u8) Allocator.Error!?[]u8 {
+    if (std.mem.find(u8, text, "\\u00") == null) return null;
     const out = try work.alloc(u8, text.len);
     var read: usize = 0;
     var write: usize = 0;
@@ -391,6 +388,7 @@ fn decodePrintableAsciiUnicodeEscapes(work: Allocator, text: []u8) Allocator.Err
         write += 1;
         read += 1;
     }
+    if (write == text.len) return null;
     return out[0..write];
 }
 
@@ -753,6 +751,21 @@ test "redact_error_detail decodes printable ASCII unicode escapes in non-JSON an
     defer alloc.free(split_held);
     try std.testing.expect(std.mem.find(u8, split_held, "0123456789") == null);
     try std.testing.expect(std.mem.find(u8, split_held, "ABCD") == null);
+
+    // Mid-line quoted password fields following a prefixed token are masked in both text and JSON bodies.
+    const midline_cases = [_][]const u8{
+        "err vcr_CANARY1234567890abcdef password: 'secret'",
+        "err vcr_CANARY1234567890abcdef password: 'secret\\u0027suffix'",
+        "{\"error\":{\"message\":\"failed with vcr_CANARY1234567890abcdef and password: 'secret'\"}}",
+        "{\"error\":{\"message\":\"failed with vcr_CANARY1234567890abcdef and password: 'secret\\\\u0027suffix'\"}}",
+    };
+    for (midline_cases) |case| {
+        const masked = try redact_error_detail(alloc, case, &.{});
+        defer alloc.free(masked);
+        try std.testing.expect(std.mem.find(u8, masked, "vcr_CANARY") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "secret") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "suffix") == null);
+    }
 }
 
 test "redact_error_detail masks the active host-managed token slot and stops after clear" {
@@ -4370,11 +4383,10 @@ fn fuzzRedactionUnicodeEscapes(_: void, smith: *std.testing.Smith) anyerror!void
     defer scratch.deinit();
     const work = scratch.allocator();
 
-    const copy = try work.dupe(u8, bounded);
-    const decoded = try decodePrintableAsciiUnicodeEscapes(work, copy);
+    const decoded: []const u8 = (try decodePrintableAsciiUnicodeEscapes(work, bounded)) orelse bounded;
     try std.testing.expect(decoded.len <= bounded.len);
 
-    const decoded_again = try decodePrintableAsciiUnicodeEscapes(work, decoded);
+    const decoded_again: []const u8 = (try decodePrintableAsciiUnicodeEscapes(work, decoded)) orelse decoded;
     try std.testing.expect(decoded_again.len <= decoded.len);
 
     const forms = [_][]const u8{"fxsentinel-fuzz-secret-token"};
@@ -4384,18 +4396,19 @@ fn fuzzRedactionUnicodeEscapes(_: void, smith: *std.testing.Smith) anyerror!void
 }
 
 test "redaction_unicode_escapes: ASCII unicode escape decoding stays bounded on fuzzed bytes" {
+    const seeds = @import("fuzz_seed").slices(.{
+        "",
+        "\\u0041\\u007a",
+        "\\u001f\\u0020\\u007e\\u007f",
+        "\\u00",
+        "\\u00zz",
+        "\\u0066xsentinel-fuzz-secret-token",
+        "\\\\u0041",
+        "password: 'secret\\u0027suffix'",
+        "password: \"secret\\u0022suffix\"",
+        "vcr_0123456789\\u0041\\u0042\\u0043\\u0044",
+    });
     try std.testing.fuzz({}, fuzzRedactionUnicodeEscapes, .{
-        .corpus = &@import("fuzz_seed").slices(.{
-            "",
-            "\\u0041\\u007a",
-            "\\u001f\\u0020\\u007e\\u007f",
-            "\\u00",
-            "\\u00zz",
-            "\\u0066xsentinel-fuzz-secret-token",
-            "\\\\u0041",
-            "password: 'secret\\u0027suffix'",
-            "password: \"secret\\u0022suffix\"",
-            "vcr_0123456789\\u0041\\u0042\\u0043\\u0044",
-        }),
+        .corpus = &(seeds ++ @import("fuzz_corpus").redaction_unicode_escapes.*),
     });
 }

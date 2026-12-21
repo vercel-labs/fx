@@ -1,6 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const bounded_process = @import("../shared/bounded_process.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
@@ -158,8 +159,6 @@ pub const Error = error{
     KeychainDeleteFailed,
 };
 
-const test_keychain_path_env = "FX_TEST_KEYCHAIN_PATH";
-
 fn containsControlByte(value: []const u8) bool {
     for (value) |byte| {
         if (byte < 0x20 or byte == 0x7f) return true;
@@ -177,87 +176,21 @@ fn validatePromptValue(value: []const u8) Error!void {
     if (containsControlByte(value)) return error.KeychainValueUnsupported;
 }
 
-/// Pure check for `FX_TEST_KEYCHAIN_PATH`: trims surrounding ASCII whitespace,
-/// returns `null` when absent or empty, requires an absolute path (so it
-/// cannot begin with `-` and be parsed as a `/usr/bin/security` flag), rejects
-/// `..` traversal segments, and rejects any ASCII control byte (`< 0x20` or
-/// `0x7f`).
-fn parseTestKeychainPath(raw: ?[]const u8) Error!?[]const u8 {
-    const value = raw orelse return null;
-    const trimmed = std.mem.trim(u8, value, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    if (trimmed[0] != '/') return error.KeychainValueUnsupported;
-    if (containsControlByte(trimmed)) return error.KeychainValueUnsupported;
-    var it = std.mem.splitScalar(u8, trimmed, '/');
-    while (it.next()) |segment| {
-        if (std.mem.eql(u8, segment, "..")) return error.KeychainValueUnsupported;
-    }
-    return trimmed;
-}
-
-fn testKeychainPath() Error!?[]const u8 {
-    return parseTestKeychainPath(io_mod.getenv(test_keychain_path_env));
-}
-
-fn Argv(comptime cap: usize) type {
-    return struct {
-        items: [cap][]const u8 = undefined,
-        len: usize = 0,
-
-        fn init(base: []const []const u8, extra: ?[]const u8) @This() {
-            var argv: @This() = .{};
-            std.debug.assert(base.len + @intFromBool(extra != null) <= cap);
-            @memcpy(argv.items[0..base.len], base);
-            argv.len = base.len;
-            if (extra) |arg| {
-                argv.items[argv.len] = arg;
-                argv.len += 1;
-            }
-            return argv;
-        }
-
-        fn initWithOperand(base: []const []const u8, operand: ?[]const u8) @This() {
-            var argv: @This() = .{};
-            std.debug.assert(base.len + (if (operand != null) @as(usize, 2) else 0) <= cap);
-            @memcpy(argv.items[0..base.len], base);
-            argv.len = base.len;
-            if (operand) |arg| {
-                argv.items[argv.len] = "--";
-                argv.items[argv.len + 1] = arg;
-                argv.len += 2;
-            }
-            return argv;
-        }
-
-        fn slice(self: *const @This()) []const []const u8 {
-            return self.items[0..self.len];
-        }
-    };
-}
-
-/// Pure decision: whether a raw `FX_DISABLE_KEYCHAIN` value turns off Keychain use.
-fn switchDisablesKeychain(env_value: ?[]const u8) bool {
-    return storage_namespace.switchDisablesKeychain(env_value);
-}
-
-/// Pure decision: whether the macOS Keychain may be used for `os_tag`,
-/// `FX_DISABLE_KEYCHAIN` value `disable_switch`, and `custom_fx_home`.
-pub fn mayUseKeychainForNamespace(
-    os_tag: std.Target.Os.Tag,
-    disable_switch: ?[]const u8,
-    custom_fx_home: bool,
-) bool {
-    return storage_namespace.secretBackendFor(os_tag, disable_switch, custom_fx_home) == .macos_keychain;
-}
+/// Whether macOS Keychain child-process paths are compiled into this build.
+/// Disabled on non-macOS targets and in `libfx` kernel builds (`libfx.node`,
+/// `fx-core.wasm`), except in unit tests where `test_child_argv` replaces
+/// `security` / `osascript` with a fake child.
+const keychain_children_enabled = (builtin.target.os.tag == .macos or builtin.is_test) and !build_options.libfx_kernel;
 
 /// Pure decision: whether the macOS Keychain may be used for `os_tag` and
 /// `FX_DISABLE_KEYCHAIN` value `disable_switch` on the default profile.
 pub fn mayUseKeychainFor(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-    return mayUseKeychainForNamespace(os_tag, disable_switch, false);
+    return storage_namespace.secretBackendFor(os_tag, disable_switch, false) == .macos_keychain;
 }
 
 /// Whether this process may use the macOS Keychain.
 pub fn mayUseKeychain() bool {
+    if (comptime builtin.target.os.tag != .macos or build_options.libfx_kernel) return false;
     return storage_namespace.secretBackend() == .macos_keychain;
 }
 
@@ -266,7 +199,10 @@ fn requireKeychainAllowed() Error!void {
         if (test_child_argv != null) return;
     }
     if (mayUseKeychain()) return;
-    if (switchDisablesKeychain(io_mod.getenv("FX_DISABLE_KEYCHAIN")) or storage_namespace.isCustomFxHomeStack()) {
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) {
+        return error.KeychainDisabled;
+    }
+    if (storage_namespace.switchDisablesKeychain(io_mod.getenv("FX_DISABLE_KEYCHAIN"))) {
         return error.KeychainDisabled;
     }
     return error.UnsupportedPlatform;
@@ -281,6 +217,7 @@ fn effectiveServiceName(comptime prod_name: []const u8) []const u8 {
 }
 
 pub fn userDefaultKeychainAvailable(alloc: std.mem.Allocator) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return userDefaultKeychainAvailableControlled(alloc, null);
 }
 
@@ -295,6 +232,7 @@ fn userDefaultKeychainAvailableControlled(
     alloc: std.mem.Allocator,
     cancel_flag: ?*const std.atomic.Value(bool),
 ) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     return userDefaultKeychainAvailableForCommand(
         alloc,
@@ -352,7 +290,7 @@ fn accountName(buf: *AccountBuffer) Error![]const u8 {
 }
 
 fn osAccountName(buf: *AccountBuffer) ?[]const u8 {
-    if (comptime builtin.target.os.tag == .macos) return posixAccountName(buf);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return posixAccountName(buf);
     return null;
 }
 
@@ -370,12 +308,14 @@ fn posixAccountName(buf: *AccountBuffer) ?[]const u8 {
     return buf[0..name.len];
 }
 
-pub fn load(alloc: std.mem.Allocator) !?[]u8 {
+pub fn load(alloc: std.mem.Allocator) (Error || std.mem.Allocator.Error)!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return loadFromService(alloc, effectiveServiceName(service_name));
 }
 
 /// Caller owns the returned slice and must zero and free it via `secret.zeroAndFree`.
-pub fn loadGeminiApiKey(alloc: std.mem.Allocator) !?[]u8 {
+pub fn loadGeminiApiKey(alloc: std.mem.Allocator) (Error || std.mem.Allocator.Error)!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return loadFromService(alloc, effectiveServiceName(gemini_api_key_service_name));
 }
 
@@ -452,8 +392,9 @@ fn parseScriptStatus(stderr: []const u8) ?i32 {
 }
 
 fn containsService(service: []const u8) Error!host.SecretStorePresence {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag != .macos) return error.UnsupportedPlatform;
+    if (comptime builtin.target.os.tag != .macos or build_options.libfx_kernel) return error.UnsupportedPlatform;
     if (service.len == 0 or service.len > max_login_entry_service_bytes) {
         return error.KeychainReadFailed;
     }
@@ -490,25 +431,23 @@ fn containsService(service: []const u8) Error!host.SecretStorePresence {
     return mapPresenceStatus(status);
 }
 
-pub fn loadOAuthSession(alloc: std.mem.Allocator) !?[]u8 {
+pub fn loadOAuthSession(alloc: std.mem.Allocator) Error!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return loadMcpValueMacControlled(alloc, effectiveServiceName(oauth_session_service_name), null);
 }
 
 pub fn loadGoogleSession(alloc: std.mem.Allocator) Error!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return loadMcpValueMacControlled(alloc, effectiveServiceName(google_session_service_name), null);
 }
 
-fn loadServiceArgv(account: []const u8, service: []const u8, keychain_path: ?[]const u8) Argv(9) {
-    return Argv(9).initWithOperand(&.{ "/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w" }, keychain_path);
-}
-
-fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
+fn loadFromService(alloc: std.mem.Allocator, service: []const u8) (Error || std.mem.Allocator.Error)!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const argv = loadServiceArgv(account, service, try testKeychainPath());
-    return loadFromChild(alloc, argv.slice());
+    return loadFromChild(alloc, &.{ "/usr/bin/security", "find-generic-password", "-a", account, "-s", service, "-w" });
 }
 
 /// Runs `argv`, a Keychain read that prints the secret, and returns its
@@ -516,13 +455,15 @@ fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
 /// `max_key_reply_bytes` via `bounded_process.run`. The caller owns the result
 /// and frees it with `secret.zeroAndFree` and `alloc`. Public for
 /// `native_keychain_reply_tests.zig`, which runs a fake child in its place.
-pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) !?[]u8 {
+pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) (Error || std.mem.Allocator.Error)!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return loadFromChildWithTimeout(alloc, argv, @intCast(keychain_call_ms));
 }
 
 /// Same as `loadFromChild` with an explicit timeout in milliseconds so tests
 /// can exercise the deadline without waiting the full `keychain_call_ms`.
-pub fn loadFromChildWithTimeout(alloc: std.mem.Allocator, argv: []const []const u8, timeout_ms: u64) !?[]u8 {
+pub fn loadFromChildWithTimeout(alloc: std.mem.Allocator, argv: []const []const u8, timeout_ms: u64) (Error || std.mem.Allocator.Error)!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     // The reply buffer grows by realloc as the child prints, and on timeout or
     // output-cap refusal it is freed unread, so every block goes through an
     // allocator that wipes what it releases. Its blocks come straight from `alloc`.
@@ -628,20 +569,11 @@ const mcp_keychain_script =
     \\ObjC.import("Security");
     \\ObjC.import("Foundation");
     \\const object = (value) => ObjC.castRefToObject(value);
-    \\function openKeychain(path) {
-    \\    const ref = Ref();
-    \\    const status = $.SecKeychainOpen(path, ref);
-    \\    if (status !== 0) failed(status);
-    \\    return object(ref[0]);
-    \\}
-    \\function query(account, service, keychain) {
+    \\function query(account, service) {
     \\    const value = $.NSMutableDictionary.alloc.init;
     \\    value.setObjectForKey(object($.kSecClassGenericPassword), object($.kSecClass));
     \\    value.setObjectForKey($(account), object($.kSecAttrAccount));
     \\    value.setObjectForKey($(service), object($.kSecAttrService));
-    \\    if (keychain) {
-    \\        value.setObjectForKey($.NSArray.arrayWithObject(keychain), object($.kSecMatchSearchList));
-    \\    }
     \\    return value;
     \\}
     \\function failed(status) {
@@ -649,9 +581,7 @@ const mcp_keychain_script =
     \\}
     \\function run(argv) {
     \\    const operation = argv[0];
-    \\    const keychainPath = argv.length > 3 ? argv[3] : "";
-    \\    const keychain = keychainPath.length > 0 ? openKeychain(keychainPath) : null;
-    \\    const value = query(argv[1], argv[2], keychain);
+    \\    const value = query(argv[1], argv[2]);
     \\    if (operation === "load") {
     \\        value.setObjectForKey($.NSNumber.numberWithBool(true), object($.kSecReturnData));
     \\        value.setObjectForKey(object($.kSecMatchLimitOne), object($.kSecMatchLimit));
@@ -676,10 +606,6 @@ const mcp_keychain_script =
     \\        const updateStatus = $.SecItemUpdate(value, update);
     \\        if (updateStatus === 0) return;
     \\        if (updateStatus !== -25300) failed(updateStatus);
-    \\        if (keychain) {
-    \\            value.removeObjectForKey(object($.kSecMatchSearchList));
-    \\            value.setObjectForKey(keychain, object($.kSecUseKeychain));
-    \\        }
     \\        value.setObjectForKey(secret, object($.kSecValueData));
     \\        const addStatus = $.SecItemAdd(value, null);
     \\        if (addStatus !== 0) failed(addStatus);
@@ -700,17 +626,13 @@ fn storeValueArgv() [3][]const u8 {
 }
 
 /// The returned argv borrows `account_buf`, which must outlive it.
-/// macOS `security add-generic-password` uses `getopt` option `w:`, so any
-/// argument after `-w` is treated as the password rather than a keychain path
-/// and would write to the default keychain; refuse interactive prompts while
-/// `FX_TEST_KEYCHAIN_PATH` is set.
 fn storeInteractiveArgv(account_buf: *AccountBuffer) Error![8][]const u8 {
     try requireKeychainAllowed();
-    if ((try testKeychainPath()) != null) return error.KeychainValueUnsupported;
     return storeArgv(try accountName(account_buf));
 }
 
 pub fn storeInteractive() Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
 
     // Let macOS prompt for the secret; do not put it in argv.
@@ -720,8 +642,8 @@ pub fn storeInteractive() Error!void {
 
 /// The Gemini API key item, prompted the same way as `storeInteractive`.
 pub fn storeGeminiApiKeyInteractive() Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
-    if ((try testKeychainPath()) != null) return error.KeychainValueUnsupported;
 
     var account_buf: AccountBuffer = undefined;
     return runInteractiveStore(geminiStoreArgv(try accountName(&account_buf)));
@@ -732,6 +654,7 @@ fn geminiStoreArgv(account: []const u8) [8][]const u8 {
 }
 
 fn runInteractiveStore(argv: [8][]const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     const keychain = KeychainChild.begin();
     defer keychain.end();
     const spawned = keychain.spawn(.{
@@ -747,26 +670,30 @@ fn runInteractiveStore(argv: [8][]const u8) Error!void {
 }
 
 pub fn storeValue(value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     try validatePromptValue(value);
 
-    if (comptime builtin.target.os.tag == .macos) return storeValueMac(effectiveServiceName(service_name), value);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return storeValueMac(effectiveServiceName(service_name), value);
     return error.UnsupportedPlatform;
 }
 
 pub fn storeGeminiApiKey(value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     try validatePromptValue(value);
 
-    if (comptime builtin.target.os.tag == .macos) return storeValueMac(effectiveServiceName(gemini_api_key_service_name), value);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return storeValueMac(effectiveServiceName(gemini_api_key_service_name), value);
     return error.UnsupportedPlatform;
 }
 
 pub fn deleteGeminiApiKey(alloc: std.mem.Allocator) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return deleteServiceItem(alloc, effectiveServiceName(gemini_api_key_service_name));
 }
 
 pub fn storeOAuthSession(value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_oauth_session_bytes) {
         return error.KeychainWriteFailed;
@@ -775,6 +702,7 @@ pub fn storeOAuthSession(value: []const u8) Error!void {
 }
 
 pub fn deleteOAuthSession(alloc: std.mem.Allocator) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return deleteMcpValueMac(alloc, effectiveServiceName(oauth_session_service_name));
 }
 
@@ -806,11 +734,13 @@ const LoginEntryService = struct {
 };
 
 pub fn loadLoginEntry(alloc: std.mem.Allocator, key: []const u8) Error!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     const service = LoginEntryService.of(key) orelse return error.KeychainReadFailed;
     return loadMcpValueMacControlled(alloc, service.slice(), null);
 }
 
 pub fn storeLoginEntry(key: []const u8, value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_oauth_session_bytes) return error.KeychainWriteFailed;
     const service = LoginEntryService.of(key) orelse return error.KeychainWriteFailed;
@@ -818,16 +748,19 @@ pub fn storeLoginEntry(key: []const u8, value: []const u8) Error!void {
 }
 
 pub fn deleteLoginEntry(alloc: std.mem.Allocator, key: []const u8) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     const service = LoginEntryService.of(key) orelse return error.KeychainDeleteFailed;
     return deleteMcpValueMac(alloc, service.slice());
 }
 
 pub fn loginEntryPresence(key: []const u8) Error!host.SecretStorePresence {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     const service = LoginEntryService.of(key) orelse return error.KeychainReadFailed;
     return containsService(service.slice());
 }
 
 pub fn storeGoogleSession(value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_google_session_bytes) {
         return error.KeychainWriteFailed;
@@ -836,84 +769,96 @@ pub fn storeGoogleSession(value: []const u8) Error!void {
 }
 
 pub fn deleteGoogleSession(alloc: std.mem.Allocator) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return deleteMcpValueMac(alloc, effectiveServiceName(google_session_service_name));
 }
 
 /// Returns error.KeychainItemNotFound when no sign-out is kept.
 pub fn loadOAuthPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(oauth_pending_revocations_service_name), null);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return loadMcpValueMacControlled(alloc, effectiveServiceName(oauth_pending_revocations_service_name), null);
     return error.UnsupportedPlatform;
 }
 
 pub fn storeOAuthPendingRevocations(value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
         return error.KeychainWriteFailed;
     }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(oauth_pending_revocations_service_name), value);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return storeMcpValueMac(effectiveServiceName(oauth_pending_revocations_service_name), value);
     return error.UnsupportedPlatform;
 }
 
 pub fn deleteOAuthPendingRevocations(alloc: std.mem.Allocator) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(oauth_pending_revocations_service_name));
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return deleteMcpValueMac(alloc, effectiveServiceName(oauth_pending_revocations_service_name));
     return error.UnsupportedPlatform;
 }
 
 /// Returns error.KeychainItemNotFound when no Google sign-out is kept.
 pub fn loadGooglePendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(google_pending_revocations_service_name), null);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return loadMcpValueMacControlled(alloc, effectiveServiceName(google_pending_revocations_service_name), null);
     return error.UnsupportedPlatform;
 }
 
 pub fn storeGooglePendingRevocations(value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
         return error.KeychainWriteFailed;
     }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(google_pending_revocations_service_name), value);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return storeMcpValueMac(effectiveServiceName(google_pending_revocations_service_name), value);
     return error.UnsupportedPlatform;
 }
 
 pub fn deleteGooglePendingRevocations(alloc: std.mem.Allocator) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(google_pending_revocations_service_name));
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return deleteMcpValueMac(alloc, effectiveServiceName(google_pending_revocations_service_name));
     return error.UnsupportedPlatform;
 }
 
 /// Returns error.KeychainItemNotFound when no MCP sign-out is kept.
 pub fn loadMcpPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(mcp_pending_revocations_service_name), null);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return loadMcpValueMacControlled(alloc, effectiveServiceName(mcp_pending_revocations_service_name), null);
     return error.UnsupportedPlatform;
 }
 
 pub fn storeMcpPendingRevocations(value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
         return error.KeychainWriteFailed;
     }
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(mcp_pending_revocations_service_name), value);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return storeMcpValueMac(effectiveServiceName(mcp_pending_revocations_service_name), value);
     return error.UnsupportedPlatform;
 }
 
 pub fn deleteMcpPendingRevocations(alloc: std.mem.Allocator) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
-    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(mcp_pending_revocations_service_name));
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return deleteMcpValueMac(alloc, effectiveServiceName(mcp_pending_revocations_service_name));
     return error.UnsupportedPlatform;
 }
 
 /// Returns error.KeychainItemNotFound when nothing was stored yet.
 pub fn loadMcpHostCredentials(alloc: std.mem.Allocator) Error!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     return loadMcpValueMacControlled(alloc, effectiveServiceName(mcp_host_credentials_service_name), null);
 }
 
 pub fn storeMcpHostCredentials(value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     if (value.len == 0 or value.len > max_mcp_credentials_bytes) return error.KeychainWriteFailed;
-    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(mcp_host_credentials_service_name), value);
+    if (comptime builtin.target.os.tag == .macos and !build_options.libfx_kernel) return storeMcpValueMac(effectiveServiceName(mcp_host_credentials_service_name), value);
     return error.UnsupportedPlatform;
 }
 
@@ -932,13 +877,9 @@ fn writeFailedTerm(step: []const u8, term: std.process.Child.Term) Error {
 }
 
 fn storeValueMac(service: []const u8, value: []const u8) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     try validatePromptValue(value);
-    // macOS `security add-generic-password` uses `getopt` option `w:`, so a
-    // trailing keychain path after `-w` would be stored as the password in the
-    // default keychain. Route custom test keychains through the JXA Security
-    // path (`kSecUseKeychain` / `kSecMatchSearchList`) over stdin instead.
-    if ((try testKeychainPath()) != null) return storeMcpValueMac(service, value);
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = storeValueArgv();
@@ -981,9 +922,8 @@ fn mcpScriptArgv(
     operation: []const u8,
     account: []const u8,
     service: []const u8,
-    keychain_path: ?[]const u8,
-) Argv(9) {
-    return Argv(9).init(&.{
+) [8][]const u8 {
+    return .{
         "/usr/bin/osascript",
         "-l",
         "JavaScript",
@@ -992,7 +932,7 @@ fn mcpScriptArgv(
         operation,
         account,
         service,
-    }, keychain_path);
+    };
 }
 
 fn loadMcpValueMac(
@@ -1007,14 +947,15 @@ fn loadMcpValueMacControlled(
     service: []const u8,
     cancel_flag: ?*const std.atomic.Value(bool),
 ) Error!?[]u8 {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const argv = mcpScriptArgv("load", account, service, try testKeychainPath());
+    const argv = mcpScriptArgv("load", account, service);
     const result = runMcpKeychainProcess(
         alloc,
-        argv.slice(),
+        &argv,
         cancel_flag,
         .limited(max_mcp_credentials_bytes + 1),
     ) catch |err| {
@@ -1119,6 +1060,7 @@ pub fn runMcpKeychainProcess(
     cancel_flag: ?*const std.atomic.Value(bool),
     stdout_limit: std.Io.Limit,
 ) anyerror!std.process.RunResult {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     const flag = cancel_flag orelse return runMcpKeychainChild(&.{
         .alloc = alloc,
         .argv = argv,
@@ -1306,17 +1248,18 @@ fn storeMcpValueMacControlled(
     value: []const u8,
     cancel_flag: ?*const std.atomic.Value(bool),
 ) Error!void {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const argv = mcpScriptArgv("store", account, service, try testKeychainPath());
+    const argv = mcpScriptArgv("store", account, service);
     // One deadline for the call: writing the value and waiting for the child.
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration);
     // Through the write and the wait, whose give-up cancels them.
     const keychain = KeychainChild.begin();
     defer keychain.end();
     const spawned = keychain.spawn(.{
-        .argv = argv.slice(),
+        .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -1342,14 +1285,15 @@ fn deleteMcpValueMac(
     alloc: std.mem.Allocator,
     service: []const u8,
 ) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const argv = mcpScriptArgv("delete", account, service, try testKeychainPath());
+    const argv = mcpScriptArgv("delete", account, service);
     const keychain = KeychainChild.begin();
     const started = keychain.runChild(alloc, .{
-        .argv = argv.slice(),
+        .argv = &argv,
         .stdout_limit = .limited(16),
         .stderr_limit = .limited(4096),
         .timeout = keychain_process_timeout,
@@ -1371,29 +1315,25 @@ fn deleteMcpValueMac(
     return error.KeychainDeleteFailed;
 }
 
-fn deleteServiceArgv(account: []const u8, service: []const u8, keychain_path: ?[]const u8) Argv(8) {
-    return Argv(8).initWithOperand(&.{
-        "/usr/bin/security",
-        "delete-generic-password",
-        "-a",
-        account,
-        "-s",
-        service,
-    }, keychain_path);
-}
-
 fn deleteServiceItem(
     alloc: std.mem.Allocator,
     service: []const u8,
 ) Error!bool {
+    if (comptime !keychain_children_enabled) return error.UnsupportedPlatform;
     try requireKeychainAllowed();
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const argv = deleteServiceArgv(account, service, try testKeychainPath());
     const keychain = KeychainChild.begin();
     const outcome = keychain.boundedRun(alloc, .{
-        .argv = argv.slice(),
+        .argv = &.{
+            "/usr/bin/security",
+            "delete-generic-password",
+            "-a",
+            account,
+            "-s",
+            service,
+        },
         .stdout_limit = max_key_stderr_bytes,
         .stderr_limit = max_key_stderr_bytes,
         .timeout_ms = delete_timeout_ms,
@@ -1476,14 +1416,14 @@ test "mayUseKeychainFor allows only macOS with FX_DISABLE_KEYCHAIN off" {
     const on_values = [_]?[]const u8{ "1", "true", "TRUE", "True" };
 
     for (off_values) |val| {
-        try std.testing.expect(!switchDisablesKeychain(val));
+        try std.testing.expect(!storage_namespace.switchDisablesKeychain(val));
         try std.testing.expect(mayUseKeychainFor(.macos, val));
         try std.testing.expect(!mayUseKeychainFor(.linux, val));
         try std.testing.expect(!mayUseKeychainFor(.windows, val));
         try std.testing.expect(!mayUseKeychainFor(.wasi, val));
     }
     for (on_values) |val| {
-        try std.testing.expect(switchDisablesKeychain(val));
+        try std.testing.expect(storage_namespace.switchDisablesKeychain(val));
         try std.testing.expect(!mayUseKeychainFor(.macos, val));
         try std.testing.expect(!mayUseKeychainFor(.linux, val));
         try std.testing.expect(!mayUseKeychainFor(.windows, val));
@@ -1889,14 +1829,6 @@ test "validatePromptValue rejects all ASCII control bytes including 0x01, 0x09, 
     try validatePromptValue(" ~printable-09AZaz!");
 }
 
-test "mayUseKeychainForNamespace disables Keychain for custom FX_HOME" {
-    try std.testing.expect(mayUseKeychainForNamespace(.macos, null, false));
-    try std.testing.expect(!mayUseKeychainForNamespace(.macos, null, true));
-    try std.testing.expect(!mayUseKeychainForNamespace(.macos, "1", false));
-    try std.testing.expect(!mayUseKeychainForNamespace(.linux, null, false));
-    try std.testing.expect(!mayUseKeychainForNamespace(.wasi, null, false));
-}
-
 test "OSStatus and MCP read error mapping preserves distinct failure causes" {
     try std.testing.expectEqual(host.SecretStorePresence.present, try mapPresenceStatus(err_sec_success));
     try std.testing.expectEqual(host.SecretStorePresence.missing, try mapPresenceStatus(err_sec_item_not_found));
@@ -1937,80 +1869,6 @@ test "loadMcpValueMacControlled distinguishes a present 0-byte item from missing
 
     test_child_argv = &.{ "/bin/sh", "-c", "exit 44" };
     try std.testing.expectError(error.KeychainItemNotFound, loadMcpValueMacControlled(alloc, test_mcp_service, null));
-}
-
-test "FX_TEST_KEYCHAIN_PATH trims whitespace, ignores empty, rejects control bytes, and threads into argv" {
-    try std.testing.expectEqual(@as(?[]const u8, null), try parseTestKeychainPath(null));
-    try std.testing.expectEqual(@as(?[]const u8, null), try parseTestKeychainPath(""));
-    try std.testing.expectEqual(@as(?[]const u8, null), try parseTestKeychainPath("  \t\r\n "));
-    try std.testing.expectEqualStrings(
-        "/Users/example/tmp/my [test].keychain-db",
-        (try parseTestKeychainPath("  /Users/example/tmp/my [test].keychain-db \n")).?,
-    );
-    const long_path = "/" ++ text_utils.repeat("k", max_prompt_value_bytes + 32) ++ ".keychain-db";
-    try std.testing.expectEqualStrings(long_path, (try parseTestKeychainPath(long_path)).?);
-
-    for ([_][]const u8{
-        "/tmp/a\x00b.keychain-db",
-        "/tmp/a\x01b.keychain-db",
-        "/tmp/a\x1bb.keychain-db",
-        "/tmp/a\x1fb.keychain-db",
-        "/tmp/a\x7fb.keychain-db",
-        "/tmp/a\nb.keychain-db",
-        "/tmp/a\rb.keychain-db",
-        "relative.keychain-db",
-        "-a",
-        "-sfoo",
-        "/tmp/../etc/passwd",
-        "/tmp/..",
-    }) |bad| {
-        try std.testing.expectError(error.KeychainValueUnsupported, parseTestKeychainPath(bad));
-    }
-
-    const custom = "/Users/example/tmp/fx-isolated.keychain-db";
-    const load_default = loadServiceArgv("acct", "svc", null);
-    try std.testing.expectEqual(@as(usize, 7), load_default.slice().len);
-    const load_custom = loadServiceArgv("acct", "svc", custom);
-    try std.testing.expectEqual(@as(usize, 9), load_custom.slice().len);
-    try std.testing.expectEqualStrings("--", load_custom.slice()[7]);
-    try std.testing.expectEqualStrings(custom, load_custom.slice()[8]);
-
-    const del_default = deleteServiceArgv("acct", "svc", null);
-    try std.testing.expectEqual(@as(usize, 6), del_default.slice().len);
-    const del_custom = deleteServiceArgv("acct", "svc", custom);
-    try std.testing.expectEqual(@as(usize, 8), del_custom.slice().len);
-    try std.testing.expectEqualStrings("--", del_custom.slice()[6]);
-    try std.testing.expectEqualStrings(custom, del_custom.slice()[7]);
-
-    const mcp_default = mcpScriptArgv("load", "acct", "svc", null);
-    try std.testing.expectEqual(@as(usize, 8), mcp_default.slice().len);
-    const mcp_custom = mcpScriptArgv("store", "acct", "svc", custom);
-    try std.testing.expectEqual(@as(usize, 9), mcp_custom.slice().len);
-    try std.testing.expectEqualStrings(custom, mcp_custom.slice()[8]);
-    // Keychain path stays in argv and is never interpolated into the JXA script.
-    try std.testing.expect(std.mem.find(u8, mcp_custom.slice()[4], custom) == null);
-    try std.testing.expect(std.mem.find(u8, mcp_keychain_script, "SecKeychainOpen") != null);
-    try std.testing.expect(std.mem.find(u8, mcp_keychain_script, "kSecMatchSearchList") != null);
-    try std.testing.expect(std.mem.find(u8, mcp_keychain_script, "kSecUseKeychain") != null);
-
-    // Interactive add-generic-password refuses FX_TEST_KEYCHAIN_PATH (without calling `security`),
-    // and storeValueMac rejects control bytes and routes valid paths through the JXA helper.
-    const alloc = std.testing.allocator;
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("USER", "fx-keychain-test");
-    try env.put(test_keychain_path_env, custom);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-    test_child_argv = &.{ "/bin/sh", "-c", "cat >/dev/null" };
-    defer test_child_argv = null;
-    var account_buf: AccountBuffer = undefined;
-    try std.testing.expectError(error.KeychainValueUnsupported, storeInteractiveArgv(&account_buf));
-    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
-        try storeValueMac(test_service_name, "fxsentinel-j10-value");
-    }
-    try env.put(test_keychain_path_env, "/tmp/bad\x07.keychain-db");
-    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, "fxsentinel-j10-value"));
 }
 
 test {

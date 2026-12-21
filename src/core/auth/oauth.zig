@@ -1787,7 +1787,7 @@ fn fuzzOAuthDiscoveryAndOpenerUrl(_: void, smith: *std.testing.Smith) anyerror!v
 
 test "oauth_discovery_and_opener_url: OAuth endpoint and opener URL checks stay safe on fuzzed URLs" {
     try std.testing.fuzz({}, fuzzOAuthDiscoveryAndOpenerUrl, .{
-        .corpus = &@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "https://vercel.com/oauth/token",
             "http://127.0.0.1:8080/callback",
@@ -1798,6 +1798,6 @@ test "oauth_discovery_and_opener_url: OAuth endpoint and opener URL checks stay 
             "https://user:pass@example.com/token",
             "https://example.com/\r\nX-Injected: 1",
             "--open-flag",
-        }),
+        }) ++ @import("fuzz_corpus").oauth_discovery_and_opener_url.*),
     });
 }

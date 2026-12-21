@@ -4629,11 +4629,12 @@ const password_field_type_words = [_][]const u8{ "str", "string", "bool", "boole
 const min_bare_password_field_bytes = 4;
 
 /// The value of a `password: value` field, as YAML or JSON writes it: a key
-/// that holds `password`, at the start of a line or in quotes. A sentence
-/// such as `Your password: must have 8 characters` has its key in the middle
-/// of a line, so it stays as it is. An unquoted value is one word that ends
-/// the line, or the quoted string the field starts, and is not a template
-/// such as `{pw}` or `%s`, so code such as `password: []const u8,`,
+/// that holds `password`, at the start of a line or in quotes, or mid-line when
+/// its value starts with a quote that does not close the enclosing string. A
+/// sentence such as `Your password: must have 8 characters` has an unquoted
+/// value in the middle of a line, so it stays as it is. An unquoted value is
+/// one word that ends the line, or the quoted string the field starts, and is
+/// not a template such as `{pw}` or `%s`, so code such as `password: []const u8,`,
 /// `password: str`, or `print(f"password: {pw}")` stays as it is too.
 fn matchesPasswordField(rule: RuleAt) ?SecretSpan {
     const seg = rule.seg;
@@ -4659,15 +4660,20 @@ fn matchesPasswordField(rule: RuleAt) ?SecretSpan {
     }
     if (after_key != ':') return null;
     const at = key_end + seg.unitAt(key_end).len;
+    if (at >= seg.end or !isLineSpace(seg.unitAt(at).byte)) return null;
+    const value_at = seg.skipLineSpace(at);
     const line_start = rule.line_start orelse return null;
     const open = openQuoteAt(seg, line_start, rule.at);
     const indent = seg.indentEnd(if (open) |quote| quote.begin else line_start);
     if (indent > rule.at) return null;
     var before_buf: [max_field_line_bytes]u8 = undefined;
     const before = trimEndSpaceAndEscapes(seg.decode(indent, rule.at, &before_buf));
-    if (before.len != 0 and !std.mem.eql(u8, before, "-")) return null;
-    if (at >= seg.end or !isLineSpace(seg.unitAt(at).byte)) return null;
-    const span = valueSpan(seg, seg.skipLineSpace(at), open, "password_field", false) orelse return null;
+    if (before.len != 0 and !std.mem.eql(u8, before, "-")) {
+        const value_quote = quoteAt(seg, value_at) orelse return null;
+        if (open != null and open.?.char == value_quote.char) return null;
+        return valueSpan(seg, value_at, open, "password_field", false);
+    }
+    const span = valueSpan(seg, value_at, open, "password_field", false) orelse return null;
     if (span.quote != null) return span;
     var value_buf: [16]u8 = undefined;
     const value = decodedValue(seg, span, &value_buf);
@@ -6630,6 +6636,10 @@ test "maskSecrets masks a password field written with a colon" {
         .{ .input = "{\"user\": \"app\", \"password\": \"hunter2\"}", .want = "{\"user\": \"app\", \"password\": \"[redacted]\"}" },
         .{ .input = "- DB_PASSWORD: 'p w'", .want = "- DB_PASSWORD: '[redacted]'" },
         .{ .input = "printf 'password: Summer2026!' | app", .want = "printf 'password: [redacted]' | app" },
+        .{ .input = "err vcr_CANARY1234567890abcdef password: 'secret'", .want = "err [redacted] password: '[redacted]'" },
+        .{ .input = "err vcr_CANARY1234567890abcdef password: 'secret\\u0027suffix'", .want = "err [redacted] password: '[redacted]'" },
+        .{ .input = "{\"error\":{\"message\":\"failed with vcr_CANARY1234567890abcdef and password: 'secret'\"}}", .want = "{\"error\":{\"message\":\"failed with [redacted] and password: '[redacted]'\"}}" },
+        .{ .input = "{\"error\":{\"message\":\"failed with vcr_CANARY1234567890abcdef and password: 'secret\\\\u0027suffix'\"}}", .want = "{\"error\":{\"message\":\"failed with [redacted] and password: '[redacted]'\"}}" },
     };
     for (cases) |case| try std.testing.expectEqualStrings(case.want, try maskSecrets(arena, case.input));
 
@@ -6666,6 +6676,7 @@ test "maskSecrets leaves ordinary text with password, -p, and cookie words alone
         "  password: string;",
         "  password: z",
         "print(\"password: \" + pw)",
+        "print(\"err password: \" + pw)",
         "print(f\"password: {pw}\")",
         "log.info('password: %s', pw)",
         "echo 'machine learning, password reset'",

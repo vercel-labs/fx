@@ -1,8 +1,8 @@
 //! RAII guard for a freshly minted OAuth `TokenSet` that has not yet been
-//! durably committed to storage. If `deinit` runs before `markCommitted` or
-//! `takeCommitted`, the guard revokes the grant (or queues a Vercel refresh
-//! token via `pending_revocation` on failure or when no endpoint/transport is
-//! supplied) and wipes the token bytes (`RULES.md` R3.9, R4.8).
+//! durably committed to storage. If `deinit` runs before `markCommitted`, the
+//! guard revokes the grant (or queues a Vercel refresh token via
+//! `pending_revocation` on failure or when no endpoint/transport is supplied)
+//! and wipes the token bytes (`RULES.md` R3.9, R4.8).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -17,20 +17,12 @@ const secret = @import("secret.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Provider-specific revocation hook used by `UncommittedGrant.initCustom`
-/// (for example Codex, Grok, or Google sign-ins).
-const CustomRevoke = struct {
-    ctx: ?*anyopaque = null,
-    revoke_fn: *const fn (?*anyopaque, Allocator, *const oauth.TokenSet) void,
-};
-
 pub const UncommittedGrant = struct {
     const Self = @This();
 
     alloc: Allocator,
     token: oauth.TokenSet,
     committed: bool = false,
-    taken: bool = false,
     provider_label: []const u8,
     transport: ?oauth_transport.Provider = null,
     revoke_endpoint: ?[]const u8 = null,
@@ -40,7 +32,6 @@ pub const UncommittedGrant = struct {
     /// revocation is skipped and any Vercel refresh token is queued directly
     /// into `pending_revocation` (preserving quiet shutdown/hang-up semantics).
     cancel_flag: ?*const std.atomic.Value(bool) = null,
-    custom_revoke: ?CustomRevoke = null,
     queue_vercel_on_failure: bool = false,
 
     /// Takes ownership of `token` for a Vercel OAuth grant. Borrowed string
@@ -68,22 +59,6 @@ pub const UncommittedGrant = struct {
         };
     }
 
-    /// Takes ownership of `token` with a caller-supplied revocation hook.
-    pub fn initCustom(
-        alloc: Allocator,
-        token: oauth.TokenSet,
-        provider_label: []const u8,
-        custom_revoke: ?CustomRevoke,
-    ) Self {
-        return .{
-            .alloc = alloc,
-            .token = token,
-            .provider_label = provider_label,
-            .custom_revoke = custom_revoke,
-            .queue_vercel_on_failure = false,
-        };
-    }
-
     /// Marks the grant as durably committed so `deinit` only wipes and frees
     /// the wrapped `TokenSet` without revoking or queueing it.
     pub fn markCommitted(self: *Self) void {
@@ -95,24 +70,11 @@ pub const UncommittedGrant = struct {
         return &self.token;
     }
 
-    /// Marks the grant committed and transfers ownership of its `TokenSet` to
-    /// the caller, who must call `TokenSet.deinit(alloc)`.
-    pub fn takeCommitted(self: *Self) oauth.TokenSet {
-        self.committed = true;
-        self.taken = true;
-        const owned = self.token;
-        self.token = undefined;
-        return owned;
-    }
-
     /// Revokes (or queues) the wrapped grant when still uncommitted and non-empty,
-    /// then wipes and frees the wrapped `TokenSet` unless taken.
+    /// then wipes and frees the wrapped `TokenSet`.
     pub fn deinit(self: *Self) void {
-        if (!self.taken) {
-            if (!self.committed) self.revokeIfPresent();
-            self.token.deinit(self.alloc);
-            self.taken = true;
-        }
+        if (!self.committed) self.revokeIfPresent();
+        self.token.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -129,10 +91,6 @@ pub const UncommittedGrant = struct {
 
     fn revokeIfPresent(self: *Self) void {
         if (!self.hasTokens()) return;
-        if (self.custom_revoke) |custom| {
-            custom.revoke_fn(custom.ctx, self.alloc, &self.token);
-            return;
-        }
 
         const cancelled = self.isCancelled();
         var should_queue = false;
@@ -234,7 +192,7 @@ const RevokeRecorder = struct {
     }
 };
 
-test "UncommittedGrant.markCommitted and takeCommitted skip revocation" {
+test "UncommittedGrant.markCommitted skips revocation" {
     const alloc = std.testing.allocator;
     var recorder: RevokeRecorder = .{};
 
@@ -244,16 +202,6 @@ test "UncommittedGrant.markCommitted and takeCommitted skip revocation" {
         defer grant.deinit();
         try std.testing.expectEqualStrings("acc-1", grant.tokenSet().access_token);
         grant.markCommitted();
-    }
-    try std.testing.expectEqual(@as(usize, 0), recorder.calls);
-
-    {
-        const tok = try makeTestToken(alloc, "acc-2", "ref-2");
-        var grant = UncommittedGrant.initVercel(alloc, tok, recorder.provider(), "https://vercel.test/oauth/revoke", "https://vercel.test", "client");
-        defer grant.deinit();
-        var taken = grant.takeCommitted();
-        defer taken.deinit(alloc);
-        try std.testing.expectEqualStrings("acc-2", taken.access_token);
     }
     try std.testing.expectEqual(@as(usize, 0), recorder.calls);
 }
@@ -297,30 +245,4 @@ test "UncommittedGrant uncommitted deinit revokes and queues Vercel refresh toke
         try std.testing.expectEqual(@as(usize, 0), cancelled_recorder.calls);
         try pending_revocation.expectKept(pending_revocation.Place.of(.fx_login), &.{ "ref-fail", "ref-cancel" });
     }
-}
-
-test "UncommittedGrant.initCustom invokes callback only when uncommitted" {
-    const alloc = std.testing.allocator;
-    const Hook = struct {
-        calls: usize = 0,
-        fn revoke(raw: ?*anyopaque, _: Allocator, tok: *const oauth.TokenSet) void {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (tok.access_token.len > 0) self.calls += 1;
-        }
-    };
-    var hook: Hook = .{};
-    {
-        const tok = try makeTestToken(alloc, "acc-custom-1", "ref-custom-1");
-        var grant = UncommittedGrant.initCustom(alloc, tok, "codex", .{ .ctx = &hook, .revoke_fn = Hook.revoke });
-        grant.markCommitted();
-        grant.deinit();
-    }
-    try std.testing.expectEqual(@as(usize, 0), hook.calls);
-
-    {
-        const tok = try makeTestToken(alloc, "acc-custom-2", "ref-custom-2");
-        var grant = UncommittedGrant.initCustom(alloc, tok, "codex", .{ .ctx = &hook, .revoke_fn = Hook.revoke });
-        grant.deinit();
-    }
-    try std.testing.expectEqual(@as(usize, 1), hook.calls);
 }

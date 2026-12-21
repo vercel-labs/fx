@@ -27,18 +27,6 @@ pub const Backend = enum {
     profile_file,
 };
 
-pub fn selectBackendForNamespace(
-    os_tag: std.Target.Os.Tag,
-    disable_switch: ?[]const u8,
-    custom_fx_home: bool,
-) Backend {
-    return if (keychain.mayUseKeychainForNamespace(os_tag, disable_switch, custom_fx_home)) .macos_keychain else .profile_file;
-}
-
-pub fn selectBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) Backend {
-    return selectBackendForNamespace(os_tag, disable_switch, false);
-}
-
 fn activeBackend() Backend {
     return if (keychain.mayUseKeychain()) .macos_keychain else .profile_file;
 }
@@ -247,12 +235,6 @@ fn writeUnsupported(step: []const u8, err: anyerror) StoreError {
 }
 
 test "stored key backend selection picks profile file when FX_DISABLE_KEYCHAIN is on" {
-    try std.testing.expectEqual(Backend.macos_keychain, selectBackend(.macos, null));
-    try std.testing.expectEqual(Backend.macos_keychain, selectBackend(.macos, "0"));
-    try std.testing.expectEqual(Backend.profile_file, selectBackend(.macos, "1"));
-    try std.testing.expectEqual(Backend.profile_file, selectBackend(.macos, "true"));
-    try std.testing.expectEqual(Backend.profile_file, selectBackend(.linux, null));
-    try std.testing.expectEqual(Backend.profile_file, selectBackend(.linux, "1"));
     try std.testing.expectEqualStrings("macOS Keychain", labelForBackend(.macos_keychain));
     try std.testing.expectEqualStrings("profile file", labelForBackend(.profile_file));
 
@@ -262,9 +244,6 @@ test "stored key backend selection picks profile file when FX_DISABLE_KEYCHAIN i
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
     try std.testing.expectEqualStrings("profile file", provider.backendLabel());
-
-    try std.testing.expectEqual(Backend.macos_keychain, selectBackendForNamespace(.macos, null, false));
-    try std.testing.expectEqual(Backend.profile_file, selectBackendForNamespace(.macos, null, true));
 
     var home_env = std.process.Environ.Map.init(std.testing.allocator);
     defer home_env.deinit();

@@ -20,14 +20,6 @@ fn usesKeychain() bool {
     return native_keychain.mayUseKeychain();
 }
 
-fn selectUsesKeychainForNamespace(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8, custom_fx_home: bool) bool {
-    return native_keychain.mayUseKeychainForNamespace(os_tag, disable_switch, custom_fx_home);
-}
-
-fn selectUsesKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-    return selectUsesKeychainForNamespace(os_tag, disable_switch, false);
-}
-
 pub const keychain_label = "macOS Keychain";
 const profile_label = "profile file";
 
@@ -371,17 +363,6 @@ test "gemini key save trims the key and refuses an empty or whitespace-only valu
     const read_back = (try load(alloc)) orelse return error.TestUnexpectedMissingGeminiKey;
     defer secret.zeroAndFree(alloc, read_back);
     try std.testing.expectEqualStrings("hand-edited-gemini-key", read_back);
-}
-
-test "gemini key backend selection uses keychain on macos only when enabled" {
-    try std.testing.expect(selectUsesKeychain(.macos, null));
-    try std.testing.expect(selectUsesKeychain(.macos, "0"));
-    try std.testing.expect(!selectUsesKeychain(.macos, "1"));
-    try std.testing.expect(!selectUsesKeychain(.macos, "true"));
-    try std.testing.expect(!selectUsesKeychain(.linux, null));
-    try std.testing.expect(!selectUsesKeychain(.linux, "1"));
-    try std.testing.expect(selectUsesKeychainForNamespace(.macos, null, false));
-    try std.testing.expect(!selectUsesKeychainForNamespace(.macos, null, true));
 }
 
 test "gemini key backend label names the store that keeps the key" {

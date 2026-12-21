@@ -26,9 +26,6 @@ pub const max_key_bytes = 2 * 128 + 1;
 pub const max_index_keys = 64;
 /// The largest index: `max_index_keys` of the longest key, quoted.
 pub const max_index_bytes = 24 * 1024;
-/// The stack bytes a read of the index uses before it asks the heap, enough
-/// for a usual index. Reading the largest index takes more.
-pub const max_index_read_bytes = 4 * max_index_bytes;
 const index_version: i64 = 2;
 const entry_version: i64 = 2;
 pub const max_entry_bytes = 2048;

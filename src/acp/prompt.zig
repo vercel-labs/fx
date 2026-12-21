@@ -3184,6 +3184,10 @@ pub fn handlePromptWithInputId(
         }
     }
 
+    // Seed the v2 credential-identity sidecar before the first turn writes to
+    // disk when a deferred startup credential arrived after session activation.
+    server.seedSessionCredentialIdentity(state, session.sink);
+
     // A saved prompt opens its turn before the model is asked, so a full or
     // read-only disk fails the prompt without a model call, and a journal
     // stores the prompt before the model sees it.
@@ -8868,13 +8872,13 @@ test "pushHttpError invalidates refreshable credentials on 401 and leaves others
     server.adoptServerCredential(&state, &fx_cred);
     state.subagent_authority_mutex.unlock(io_mod.getIo());
 
-    const epoch_before_403 = state.auth_vault.currentEpoch();
+    const epoch_before_403 = state.authEpoch();
     try pushHttpError(@ptrCast(&ctx), .forbidden, "denied", .fx_login);
-    try std.testing.expectEqual(epoch_before_403, state.auth_vault.currentEpoch());
+    try std.testing.expectEqual(epoch_before_403, state.authEpoch());
     try std.testing.expectEqualStrings("tok_fx", state.api_key);
 
     try pushHttpError(@ptrCast(&ctx), .unauthorized, "rejected", .fx_login);
-    try std.testing.expect(state.auth_vault.currentEpoch() > epoch_before_403);
+    try std.testing.expect(state.authEpoch() > epoch_before_403);
     try std.testing.expectEqual(@as(usize, 0), state.api_key.len);
     try std.testing.expect(state.credential_source == null);
     try std.testing.expect(state.account_id == null);
@@ -8896,9 +8900,9 @@ test "pushHttpError invalidates refreshable credentials on 401 and leaves others
     server.adoptServerCredential(&state, &key_cred);
     state.subagent_authority_mutex.unlock(io_mod.getIo());
 
-    const epoch_before_key_401 = state.auth_vault.currentEpoch();
+    const epoch_before_key_401 = state.authEpoch();
     try pushHttpError(@ptrCast(&ctx), .unauthorized, "bad key", .ai_gateway_api_key);
-    try std.testing.expectEqual(epoch_before_key_401, state.auth_vault.currentEpoch());
+    try std.testing.expectEqual(epoch_before_key_401, state.authEpoch());
     try std.testing.expectEqualStrings("tok_key", state.api_key);
     try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, state.credential_source.?);
 }

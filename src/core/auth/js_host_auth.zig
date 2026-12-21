@@ -177,7 +177,11 @@ fn executeRequest(
     try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
     const response_buffer = try alloc.alloc(u8, options.max_response_bytes);
-    defer secret.zeroAndFree(alloc, response_buffer);
+    var written: usize = 0;
+    defer {
+        if (written > 0) std.crypto.secureZero(u8, response_buffer[0..written]);
+        alloc.free(response_buffer);
+    }
     var empty_response_slot: [1]u8 = undefined;
     const response_ptr: [*]u8 = if (response_buffer.len == 0) &empty_response_slot else response_buffer.ptr;
     const headers_bytes = headers_json.written();
@@ -197,7 +201,11 @@ fn executeRequest(
         response_ptr,
         response_buffer.len,
     );
+    if (raw_len == -2 or (raw_len > 0 and @as(usize, @intCast(raw_len)) > response_buffer.len)) {
+        written = response_buffer.len;
+    }
     const len = try mapHttpResponseLength(raw_len, response_buffer.len);
+    written = len;
     const owned_body = try alloc.dupe(u8, response_buffer[0..len]);
     return .{
         .disposition = if (status == 200) .accepted else .rejected,

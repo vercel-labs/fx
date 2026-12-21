@@ -81,9 +81,8 @@ pub const Response = struct {
     /// Owned bytes allocated with the allocator passed to `Provider.execute`.
     body: []u8,
     /// The HTTP status, or 0 when the transport doesn't say. Every transport
-    /// fx sends requests through sets it, so `redirected` sees each 3xx and
-    /// `refusedByIssuer` each refusal. A caller that takes any 2xx, as an
-    /// RFC 7009 revocation does, reads it.
+    /// fx sends requests through sets it, so `redirected` sees each 3xx. A
+    /// caller that takes any 2xx, as an RFC 7009 revocation does, reads it.
     status: u16 = 0,
     /// Optional `DPoP-Nonce` response header, owned by `Response`.
     dpop_nonce: ?[]u8 = null,
@@ -105,24 +104,6 @@ pub const Response = struct {
     /// `status == 0` returns false.
     pub fn redirected(self: Response) bool {
         return self.status >= 300 and self.status <= 399;
-    }
-
-    /// True when the response was accepted and carries an explicit HTTP 200
-    /// status. `status == 0` (unspecified status) is never accepted.
-    pub fn isAccepted(self: Response) bool {
-        return self.disposition == .accepted and self.status == 200;
-    }
-
-    /// True for a 4xx other than 429 (`status == 0` returns false). Refresh
-    /// retirement is further restricted by each provider: Vercel and Grok
-    /// require HTTP 400 with parsed JSON `error == "invalid_grant"`, and Codex
-    /// requires HTTP 400 or 401 with a parsed terminal JSON error code. A 3xx,
-    /// a 429, or a 5xx can be a proxy's or a CDN's page and passes on a retry,
-    /// so the login stays whatever its body says. MCP logins keep the same rule
-    /// in `src/mcp/auth/oauth.zig` `refreshRefusal`, since `src/mcp/` imports
-    /// only `std` and its own files.
-    pub fn refusedByIssuer(self: Response) bool {
-        return self.status >= 400 and self.status <= 499 and self.status != 429;
     }
 
     /// Transfers ownership of `body` to the caller.
@@ -421,24 +402,6 @@ pub const unavailable_provider = Provider{
     .execute_fn = unavailable,
 };
 
-test "only a 4xx other than 429 is a refusal by the issuer" {
-    const cases = [_]struct { status: u16, refused: bool }{
-        .{ .status = 0, .refused = false },
-        .{ .status = 200, .refused = false },
-        .{ .status = 399, .refused = false },
-        .{ .status = 400, .refused = true },
-        .{ .status = 428, .refused = true },
-        .{ .status = 429, .refused = false },
-        .{ .status = 430, .refused = true },
-        .{ .status = 499, .refused = true },
-        .{ .status = 500, .refused = false },
-    };
-    for (cases) |case| {
-        const response: Response = .{ .disposition = .rejected, .body = &.{}, .status = case.status };
-        try std.testing.expectEqual(case.refused, response.refusedByIssuer());
-    }
-}
-
 test "response transfers owned bytes exactly once" {
     var response = Response{
         .disposition = .accepted,
@@ -456,22 +419,12 @@ test "response transfers owned bytes exactly once" {
     try std.testing.expectEqualStrings("secret", body);
 }
 
-test "status zero is never redirected, refusedByIssuer, or accepted" {
+test "status zero is never redirected" {
     const accepted_zero: Response = .{ .disposition = .accepted, .body = &.{}, .status = 0 };
     try std.testing.expect(!accepted_zero.redirected());
-    try std.testing.expect(!accepted_zero.refusedByIssuer());
-    try std.testing.expect(!accepted_zero.isAccepted());
 
     const rejected_zero: Response = .{ .disposition = .rejected, .body = &.{}, .status = 0 };
     try std.testing.expect(!rejected_zero.redirected());
-    try std.testing.expect(!rejected_zero.refusedByIssuer());
-    try std.testing.expect(!rejected_zero.isAccepted());
-
-    const accepted_ok: Response = .{ .disposition = .accepted, .body = &.{}, .status = 200 };
-    try std.testing.expect(accepted_ok.isAccepted());
-
-    const accepted_mismatch: Response = .{ .disposition = .accepted, .body = &.{}, .status = 403 };
-    try std.testing.expect(!accepted_mismatch.isAccepted());
 }
 
 test "parseOAuthErrorCode extracts bounded top-level and nested codes and wipes intermediate memory" {
@@ -535,13 +488,13 @@ fn fuzzOAuthErrorClassify(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "oauth_error_classify: OAuth error codes parse or refuse on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzOAuthErrorClassify, .{
-        .corpus = &@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "{}",
             "{\"error\":\"invalid_grant\"}",
             "{\"error\":{\"code\":\"refresh_token_expired\"}}",
             "<html>\"invalid_grant\"</html>",
             "{\"error\":400}",
-        }),
+        }) ++ @import("fuzz_corpus").oauth_error_classify.*),
     });
 }

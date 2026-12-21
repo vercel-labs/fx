@@ -72,6 +72,7 @@ pub const CliModelCatalogProvider = struct {
 pub const CreditsLookupInput = struct {
     credential: ?[]const u8,
     credential_source: ?credentials.Source = null,
+    account_id: ?[]const u8 = null,
     tenant: ?[]const u8,
     /// Setting it ends an in-flight lookup early with an error snapshot.
     cancel_flag: ?*std.atomic.Value(bool) = null,

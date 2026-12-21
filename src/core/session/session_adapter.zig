@@ -2642,7 +2642,7 @@ pub const Session = struct {
             // Every child starts with its preferences (`appendSeed`).
             const raw = state.prefs orelse return error.InvalidSessionFormat;
             self.instructions = try decodeInstructions(alloc, raw);
-            self.credential_identity = readCredentialIdentitySidecar(scratch.allocator(), store.home, self.id()) orelse try decodeCredentialIdentity(alloc, raw);
+            self.credential_identity = readCredentialIdentitySidecar(scratch.allocator(), store.home, self.id());
             if (seed.instructions.len > 0 and !std.mem.eql(u8, seed.instructions, self.childInstructions())) {
                 var preferences = try decodePreferences(alloc, raw);
                 defer preferences.deinit(alloc);
@@ -2778,14 +2778,6 @@ pub const Session = struct {
         self.opened_last_seq = state.last_seq;
         self.last_seq = state.last_seq;
         self.credential_identity = readCredentialIdentitySidecar(alloc, store.home, self.id());
-        if (self.credential_identity == null) {
-            if (state.prefs) |raw| {
-                self.credential_identity = decodeCredentialIdentity(alloc, raw) catch |err| switch (err) {
-                    error.OutOfMemory => return error.OutOfMemory,
-                    else => null,
-                };
-            }
-        }
         if (clean) cleanLeftovers(store, alloc, self.id(), &state);
         traceWiring("Open", self.id(), "", self.store.pid);
         return self;
@@ -8524,10 +8516,7 @@ fn settingsFrom(alloc: Allocator, sa: Allocator, state: sm.State) !Restored {
     };
     errdefer restored.deinit(alloc);
     if (state.title) |raw| restored.title = try alloc.dupe(u8, try decodeSavedText(sa, raw));
-    if (state.prefs) |raw| {
-        restored.preferences = try decodePreferences(alloc, raw);
-        restored.credential_identity = try decodeCredentialIdentity(sa, raw);
-    }
+    if (state.prefs) |raw| restored.preferences = try decodePreferences(alloc, raw);
     if (state.permissions) |raw| restored.permission_state = try session_codec.decodePermissionState(alloc, raw);
     return restored;
 }
@@ -11611,7 +11600,6 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     if (decodeInstructions(gpa, data)) |instructions| {
         if (instructions) |text| gpa.free(text);
     } else |err| if (err == error.OutOfMemory) return err;
-    if (decodeCredentialIdentity(gpa, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
     // The permission rules a resume restores.
     if (session_codec.decodePermissionState(gpa, data)) |permissions| {
         var owned = permissions;
@@ -11806,7 +11794,6 @@ fn jsonString(alloc: Allocator, value: []const u8) ![]u8 {
 /// as its label, the provider in its saved form.
 /// A child's `prefs` also hold its instructions under this key (D34).
 const instructions_key = "instructions";
-const credential_identity_key = "credential_identity";
 const credential_identity_file_name = "credential-identity";
 
 fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSessionPreferences, instructions: ?[]const u8) ![]u8 {
@@ -11834,26 +11821,9 @@ fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSession
 fn decodePreferences(alloc: Allocator, raw: []const u8) !session_codec.DurableSessionPreferences {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    // v1's codec knows every field but a child's instructions and legacy inline credential identity.
-    if (parsed.value == .object) {
-        _ = parsed.value.object.swapRemove(instructions_key);
-        _ = parsed.value.object.swapRemove(credential_identity_key);
-    }
+    // v1's codec knows every field but a child's instructions.
+    if (parsed.value == .object) _ = parsed.value.object.swapRemove(instructions_key);
     return session_codec.parse_preferences(alloc, parsed.value);
-}
-
-/// The session's persisted credential authority digest from a legacy inline
-/// `prefs` entry, or null when absent or explicitly null (older sessions, R3.5).
-fn decodeCredentialIdentity(alloc: Allocator, raw: []const u8) !?credential_authority.Identity {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSessionFormat;
-    const value = parsed.value.object.get(credential_identity_key) orelse return null;
-    return switch (value) {
-        .null => null,
-        .string => |hex| credential_authority.Identity.fromHex(hex) orelse error.InvalidDurableField,
-        else => error.InvalidDurableField,
-    };
 }
 
 fn optionalIdentityEql(left: ?credential_authority.Identity, right: ?credential_authority.Identity) bool {
@@ -11913,11 +11883,7 @@ fn readCredentialIdentitySidecar(alloc: Allocator, home: []const u8, id: []const
     const n = reader.interface.readSliceShort(&raw) catch return null;
     if (n == raw.len) return null;
     const trimmed = std.mem.trim(u8, raw[0..n], " \t\r\n");
-    if (trimmed.len != 64) return null;
-    const identity = credential_authority.Identity.fromHex(trimmed) orelse return null;
-    const canonical = identity.toHex();
-    if (!std.mem.eql(u8, &canonical, trimmed)) return null;
-    return identity;
+    return credential_authority.Identity.fromHex(trimmed);
 }
 
 /// A child's instructions from its `prefs`, or null. Caller owns.
@@ -12363,22 +12329,6 @@ test "v2 session prefs persist and restore credential_identity across resume whi
         const a = arena.allocator();
         const encoded = try encodePreferences(a, .{ .model = &model, .effort = .auto, .fast_mode = false }, null);
         try testing.expect(std.mem.find(u8, encoded, "\"credential_identity\"") == null);
-        try testing.expect((try decodeCredentialIdentity(alloc, encoded)) == null);
-
-        // Legacy inline `credential_identity` in `prefs` still decodes as a fallback
-        // and is stripped before calling v1's preference parser.
-        const legacy_with_id = try a.print("{{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false,\"credential_identity\":\"{s}\"}}", .{&first_hex});
-        try testing.expect((try decodeCredentialIdentity(alloc, legacy_with_id)).?.eql(first));
-        var prefs = try decodePreferences(alloc, legacy_with_id);
-        defer prefs.deinit(alloc);
-        try testing.expectEqualStrings("vendor/model-1", prefs.model);
-
-        const explicit_null = "{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false,\"credential_identity\":null}";
-        try testing.expect((try decodeCredentialIdentity(alloc, explicit_null)) == null);
-        const invalid_hex = "{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false,\"credential_identity\":\"not-hex\"}";
-        try testing.expectError(error.InvalidDurableField, decodeCredentialIdentity(alloc, invalid_hex));
-        const uppercase_hex = "{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false,\"credential_identity\":\"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\"}";
-        try testing.expectError(error.InvalidDurableField, decodeCredentialIdentity(alloc, uppercase_hex));
     }
 
     var t: TestHome = undefined;

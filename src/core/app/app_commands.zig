@@ -2107,6 +2107,10 @@ pub fn Handlers(comptime App: type) type {
                 else
                     null,
                 .tenant = app.auth.gatewayTeam(),
+                .account_id = if (comptime @hasDecl(@TypeOf(app.auth), "accountId"))
+                    app.auth.accountId()
+                else
+                    null,
             };
             var snapshot = app.creditsProvider().fetch(app.alloc, input);
             defer snapshot.deinit(app.alloc);
@@ -2135,6 +2139,7 @@ pub fn Handlers(comptime App: type) type {
                     .credential = if (queued) |credential| credential.api_key else null,
                     .credential_source = source,
                     .tenant = if (queued) |credential| credential.gateway_team else null,
+                    .account_id = app.auth.accountId(),
                 },
                 .renewal = renewal,
             };

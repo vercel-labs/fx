@@ -579,14 +579,6 @@ pub const Place = struct {
     /// by tests.
     parent: ?std.Io.Dir = null,
 
-    pub fn selectUsesKeychain(source: Source, os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-        return switch (source) {
-            .fx_login => oauth_session.selectStoresInKeychain(os_tag, disable_switch),
-            .google => google_session.selectStoresInKeychain(os_tag, disable_switch),
-            .codex, .grok, .mcp => false,
-        };
-    }
-
     fn keychainBackendFor(source: Source) ?KeychainBackend {
         return switch (source) {
             .fx_login => native_keychain_backend,
@@ -605,7 +597,7 @@ pub const Place = struct {
 
     pub fn of(source: Source) Place {
         // libfx hosts keep logins themselves; the Keychain code is macOS-only.
-        if (comptime host_target.is_wasm) return .{ .source = source };
+        if (comptime without_kept_store) return .{ .source = source };
         const login_in_keychain = switch (source) {
             .fx_login => oauth_session.storesInKeychain(),
             .google => google_session.storesInKeychain(),
@@ -2022,27 +2014,16 @@ test "an MCP Keychain record has its own marker, apart from the fx login's" {
 }
 
 test "pending revocation backend selection uses profile file when FX_DISABLE_KEYCHAIN is on" {
-    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, null));
-    try testing.expect(Place.selectUsesKeychain(.fx_login, .macos, "0"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "1"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .macos, "true"));
-    try testing.expect(!Place.selectUsesKeychain(.fx_login, .linux, null));
-    try testing.expect(!Place.selectUsesKeychain(.codex, .macos, null));
-
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     try env.put("FX_DISABLE_KEYCHAIN", "1");
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
+    try testing.expect(!native_keychain.mayUseKeychain());
     try testing.expect(mcpPlace("/Users/example", true).keychain == null);
 }
 
-test "google kept sign-outs select Keychain on macOS with switch off and profile file with switch on" {
-    try testing.expect(Place.selectUsesKeychain(.google, .macos, null));
-    try testing.expect(Place.selectUsesKeychain(.google, .macos, "0"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "1"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .macos, "true"));
-    try testing.expect(!Place.selectUsesKeychain(.google, .linux, null));
+test "google kept sign-outs attach the Google Keychain backend only when the login uses Keychain" {
     try testing.expectEqualStrings("google-revocations.keychain", Source.google.files().keychain_marker);
 
     const kc = Place.ofWithLoginInKeychain(.google, true);

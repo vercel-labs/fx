@@ -30,7 +30,8 @@ const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
-const auth_vault = @import("../core/auth/auth_vault.zig");
+const credential_authority = @import("../core/auth/credential_authority.zig");
+const oauth_session = @import("../core/auth/oauth_session.zig");
 const google_oauth = @import("../core/auth/google_oauth.zig");
 const startup_credential_read = @import("../core/auth/startup_credential_read.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
@@ -443,7 +444,8 @@ pub const ServerState = struct {
     credential_refresh_after_ms: ?i64 = null,
     account_id: ?[]u8 = null,
     gateway_team: ?[]u8 = null,
-    auth_vault: auth_vault.AuthVault = .init(),
+    auth_epoch: std.atomic.Value(usize) = .init(0),
+    route_binding: oauth_session.RouteBinding = .init(),
     selected_model: []u8 = &.{},
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
@@ -559,6 +561,27 @@ pub const ServerState = struct {
     /// prompter its running prompt turn lends them.
     mcp_call_lease: mcp_call_lease.TurnLease = .{},
 
+    pub fn authEpoch(self: *const ServerState) u64 {
+        return self.auth_epoch.load(.acquire);
+    }
+
+    fn bumpAuthEpoch(self: *ServerState) void {
+        _ = self.auth_epoch.fetchAdd(1, .acq_rel);
+    }
+
+    pub fn activeCredentialIdentity(self: *const ServerState) ?credential_authority.Identity {
+        const mutable: *ServerState = @constCast(self);
+        mutable.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer mutable.subagent_authority_mutex.unlock(io_mod.getIo());
+        const source = mutable.credential_source orelse return null;
+        return credential_authority.deriveFor(.{
+            .source = source,
+            .account_id = mutable.account_id,
+            .grant_id = null,
+            .team_id = mutable.gateway_team,
+        });
+    }
+
     /// The hooks runtime this connection owns, or null (also on Wasm, which runs none).
     pub fn hooksRuntime(self: *ServerState) ?*runtime_lifecycle.UserHooksRuntime {
         if (comptime !experiment_build.included or host_target.is_wasm) {
@@ -634,7 +657,6 @@ pub const ServerState = struct {
         if (self.api_key.len > 0) secret.zeroAndFree(self.alloc, self.api_key);
         self.api_key = &.{};
         secret.clearActiveHostManagedToken();
-        self.auth_vault.deinit(self.alloc);
         if (self.gateway_team) |team| self.alloc.free(team);
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
@@ -747,7 +769,7 @@ fn clearToHostManagedLocked(state: *ServerState) void {
     state.gateway_team = null;
     if (previous_source) |src| {
         if (src != .host_managed) {
-            _ = state.auth_vault.invalidate(src, .switched);
+            state.bumpAuthEpoch();
             disarmActiveCacheWarmer(state, "auth_changed");
         }
     }
@@ -765,7 +787,7 @@ pub fn invalidateCredentialAfterUnauthorized(state: *ServerState, source: types.
     state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
     defer state.subagent_authority_mutex.unlock(io_mod.getIo());
 
-    _ = state.auth_vault.invalidate(source, .invalidated);
+    state.bumpAuthEpoch();
 
     var cleared_key: []u8 = &.{};
     var cleared_team: ?[]u8 = null;
@@ -838,9 +860,9 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
         active.credential_refresh_after_ms = state.credential_refresh_after_ms;
         active.account_id = state.account_id;
     }
-    if (previous_source) |src| {
+    if (previous_source != null) {
         if (switched) {
-            _ = state.auth_vault.invalidate(src, .switched);
+            state.bumpAuthEpoch();
             disarmActiveCacheWarmer(state, "auth_changed");
         } else if (token_changed) {
             disarmActiveCacheWarmer(state, "auth_changed");
@@ -1005,7 +1027,7 @@ fn prepareBoundCredential(
         .refresh_if_needed,
         provider,
         preferred,
-        state.auth_vault.routeBinding(),
+        &state.route_binding,
     ));
 }
 
@@ -1052,8 +1074,8 @@ test "ACP credential preparation preserves the existing borrowed credential" {
     var state: ServerState = undefined;
     state.alloc = alloc;
     state.subagent_authority_mutex = .init;
-    state.auth_vault = .init();
-    defer state.auth_vault.deinit(alloc);
+    state.auth_epoch = .init(0);
+    state.route_binding = .init();
     state.cfg.auth_mode = .local;
     state.cfg.credential_override = "next-token";
     state.active_session = null;
@@ -1074,8 +1096,8 @@ test "ACP provider routes are host-managed only when configured and never leak i
     var state: ServerState = undefined;
     state.alloc = alloc;
     state.subagent_authority_mutex = .init;
-    state.auth_vault = .init();
-    defer state.auth_vault.deinit(alloc);
+    state.auth_epoch = .init(0);
+    state.route_binding = .init();
     state.cfg.auth_mode = .local;
     state.cfg.provider_auth_mode = .host_managed;
     state.cfg.credential_override = "gateway-key";
@@ -1158,7 +1180,7 @@ pub fn refreshModelCredential(
         expected_account_id,
         expected_team,
         rejected_token,
-        state.auth_vault.routeBinding(),
+        &state.route_binding,
     )) orelse return null;
     defer refreshed.deinit(state.alloc);
 
@@ -1232,6 +1254,18 @@ fn publishRefreshedCredential(
 
 /// The native session store; null when it could not open (no `HOME`). The
 /// wasm host keeps sessions in the JS host's snapshot store instead.
+/// Persists the server's active v2 credential identity into `sink`'s sidecar
+/// when the session has none yet. Never overwrites an already-saved identity.
+/// Caller must not hold `subagent_authority_mutex`.
+pub fn seedSessionCredentialIdentity(state: *const ServerState, sink: session_sink.SessionSink) void {
+    if (!sink.keeps(.preferences)) return;
+    if (sink.savedCredentialIdentity() != null) return;
+    const identity = state.activeCredentialIdentity() orelse return;
+    sink.setCredentialIdentity(identity) catch |err| {
+        debug_trace.logf("session", "failed to persist credential identity err={s}", .{@errorName(err)});
+    };
+}
+
 pub fn sessionsStore(state: *ServerState) ?*session_adapter.Store {
     return if (state.sessions_v2) |*store| store else null;
 }
@@ -4690,6 +4724,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         });
     };
     defer startup.deinit(alloc);
+    if (startup.model_requests_blocked) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Configured provider settings are invalid; repair profile settings and restart fx.",
+        });
+    }
     if (state.cfg.auth_mode == .local and startup.credential == null and
         !(startup.provider == .gateway and state.cfg.credential_override != null))
     {
@@ -7477,7 +7517,6 @@ test "ACP initialize reads configOptionUpdates as listed only for true under cli
 
 test "ACP initialize reads the fx login from the Keychain once, and every later read still reaches it" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
-    const oauth_session = @import("../core/auth/oauth_session.zig");
     const alloc = std.testing.allocator;
     const FailingCatalog = struct {
         fn fetch(_: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
@@ -7561,7 +7600,6 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
 /// The client's input is a pipe the test writes to and can close. The state
 /// points into the fixture, so it stays where `init` put it.
 const HeldKeychainFixture = struct {
-    const oauth_session = @import("../core/auth/oauth_session.zig");
     home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome,
     keychain: oauth_session.FakeOAuthKeychain,
     replies: std.ArrayList(u8),
@@ -7952,7 +7990,7 @@ const ModelsCatalog = struct {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
         if (input.connected) |connected| connected.store(true, .release);
         const limit: std.Io.Timeout = .{ .duration = .{
-            .raw = .fromMilliseconds(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms),
+            .raw = .fromMilliseconds(oauth_session.FakeOAuthKeychain.hold_limit_ms),
             .clock = .awake,
         } };
         self.released.waitTimeout(io_mod.getIo(), limit) catch return .{ .failure = .{ .category = .runtime } };
@@ -8045,7 +8083,7 @@ test "a catalog load that ends between the ACP loop's send and its wait still wa
     // shows it ended.
     catalog.released.set(io);
     var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try std.testing.expect(fixture.state.capability_resolver.loadEnded());
     // Its byte is gone, as when the loop's last wait read it.
     catalog_update.drainWakeForTest(&fixture.state);
@@ -8198,7 +8236,7 @@ test "a catalog update that waits for working subagents goes out when they go qu
     const subagent_test_host = @import("../core/subagent/tool_host.zig");
     const io = io_mod.getIo();
     const limit: std.Io.Timeout = .{ .duration = .{
-        .raw = .fromMilliseconds(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms),
+        .raw = .fromMilliseconds(oauth_session.FakeOAuthKeychain.hold_limit_ms),
         .clock = .awake,
     } };
     const End = enum { completes, fails, stopped };
@@ -8237,7 +8275,7 @@ test "a catalog update that waits for working subagents goes out when they go qu
         // The load ends while the subagent works, and the loop cannot take it.
         catalog.released.set(io);
         var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(oauth_session.FakeOAuthKeychain.hold_limit_ms)));
         catalog_update.drainWakeForTest(&fixture.state);
         catalog_update.sendLanded(&fixture.state, std.testing.allocator);
         try std.testing.expect(!sentConfigOptionUpdate(fixture.replies.items));
@@ -8272,7 +8310,7 @@ test "a catalog update that waits for working subagents goes out when they go qu
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     const limit: std.Io.Timeout = .{ .duration = .{
-        .raw = .fromMilliseconds(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms),
+        .raw = .fromMilliseconds(oauth_session.FakeOAuthKeychain.hold_limit_ms),
         .clock = .awake,
     } };
     const Quiet = enum { while_the_loop_waits, before_the_loop_waits };
@@ -8324,7 +8362,7 @@ test "a catalog update that waits for working subagents goes out when they go qu
                 // byte is gone, as when an earlier wait read it.
                 held.release();
                 var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-                try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+                try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(oauth_session.FakeOAuthKeychain.hold_limit_ms)));
                 catalog_update.drainWakeForTest(&fixture.state);
                 try loopUntilConfigOptionUpdate(&fixture);
                 // The round at once ended the follow-up: the next wait reads input.
@@ -8395,7 +8433,7 @@ test "a session/load while subagents work keeps the catalog update for a load th
     // The load ends while the subagent works, so nothing takes it.
     catalog.released.set(io);
     var wake = [_]std.posix.pollfd{.{ .fd = fixture.state.catalog_wake.fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     catalog_update.drainWakeForTest(&fixture.state);
     try std.testing.expect(fixture.state.capability_resolver.loadEnded());
 
@@ -8406,7 +8444,7 @@ test "a session/load while subagents work keeps the catalog update for a load th
     try std.testing.expect(fixture.state.catalog_follow_up != null);
 
     held.release();
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(oauth_session.FakeOAuthKeychain.hold_limit_ms)));
     try loopUntilConfigOptionUpdate(&fixture);
     try std.testing.expect(std.mem.find(u8, fixture.replies.items, "test/later-model") != null);
 }
@@ -8552,12 +8590,11 @@ test "the Keychain read wakes the ACP request loop with one byte on its pipe whe
     fixture.awaitReadEnded();
     // The byte goes out just after the read says it ended.
     wake[0].revents = 0;
-    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(HeldKeychainFixture.oauth_session.FakeOAuthKeychain.hold_limit_ms)));
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, @intCast(oauth_session.FakeOAuthKeychain.hold_limit_ms)));
 }
 
 test "with no request after initialize, the ACP request loop takes the fx login when the Keychain read ends and starts the catalog load" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
-    const oauth_session = HeldKeychainFixture.oauth_session;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
@@ -8718,6 +8755,12 @@ test "ACP initialize with no saved credential offers the terminal login, and a s
     try fixture.init();
     defer fixture.deinit();
     fixture.keychain.forgetAll();
+    {
+        var home_dir = try std.Io.Dir.openDirAbsolute(std.testing.io, fixture.home.home, .{});
+        defer home_dir.close(std.testing.io);
+        home_dir.deleteTree(std.testing.io, ".fx/logins") catch {};
+        home_dir.deleteFile(std.testing.io, ".fx/logins.json") catch {};
+    }
     fixture.state.cfg.model_override = "test-model";
 
     // The registry's auth check marks terminal auth in `_meta`, as clients
@@ -8855,7 +8898,7 @@ test "a Keychain fx login that initialize reads for --fast and finds unusable st
     fixture.keychain.hold_loads.store(false, .release);
     // A login with no team sends no request, so it is no sign-in. A new
     // fx's sign-in saves it as the last login, which a new process takes.
-    try HeldKeychainFixture.oauth_session.seedLoginForTest(alloc, &fixture.keychain, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+    try oauth_session.seedLoginForTest(alloc, &fixture.keychain, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
         "\"access_token\":\"keychain-access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}");
     fixture.state.cfg.fast_override = true;
@@ -9221,7 +9264,6 @@ test "startSkillsLoad under the minimal kernel starts no load and touches no ski
 
 test "ACP initialize reads the fx login once when settings prefer a sign-in of another provider" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
-    const oauth_session = @import("../core/auth/oauth_session.zig");
     const alloc = std.testing.allocator;
     const FailingCatalog = struct {
         fn fetch(_: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
@@ -10037,8 +10079,8 @@ test "ACP publishes an account-bound refreshed Codex token for later prompts" {
     var state: ServerState = undefined;
     state.alloc = alloc;
     state.subagent_authority_mutex = .init;
-    state.auth_vault = .init();
-    defer state.auth_vault.deinit(alloc);
+    state.auth_epoch = .init(0);
+    state.route_binding = .init();
     state.web_search_runtime = web_search_runtime.Runtime.init(.{});
     state.cfg.credential_override = null;
     state.cfg.gateway_retry_count = 0;
@@ -10093,8 +10135,8 @@ test "ACP rejects a refreshed Gateway login for another team and takes one for t
     var state: ServerState = undefined;
     state.alloc = alloc;
     state.subagent_authority_mutex = .init;
-    state.auth_vault = .init();
-    defer state.auth_vault.deinit(alloc);
+    state.auth_epoch = .init(0);
+    state.route_binding = .init();
     state.web_search_runtime = web_search_runtime.Runtime.init(.{});
     state.cfg.credential_override = null;
     state.cfg.gateway_retry_count = 0;
@@ -10138,8 +10180,8 @@ test "ACP rejects refreshed Codex tokens for another account" {
     var state: ServerState = undefined;
     state.alloc = alloc;
     state.subagent_authority_mutex = .init;
-    state.auth_vault = .init();
-    defer state.auth_vault.deinit(alloc);
+    state.auth_epoch = .init(0);
+    state.route_binding = .init();
     state.cfg.credential_override = null;
     state.api_key = try alloc.dupe(u8, "stale-token");
     state.account_id = try alloc.dupe(u8, "acct-1");
@@ -10168,13 +10210,13 @@ test "ACP rejects refreshed Codex tokens for another account" {
     try std.testing.expectEqualStrings("stale-token", state.api_key);
 }
 
-test "ACP invalidates auth_vault, clears live credential on 401, and syncs host-managed redaction slot" {
+test "ACP bumps auth_epoch, clears live credential on 401, and syncs host-managed redaction slot" {
     const alloc = std.testing.allocator;
     var state: ServerState = undefined;
     state.alloc = alloc;
     state.subagent_authority_mutex = .init;
-    state.auth_vault = .init();
-    defer state.auth_vault.deinit(alloc);
+    state.auth_epoch = .init(0);
+    state.route_binding = .init();
     defer secret.clearActiveHostManagedToken();
     state.web_search_runtime = web_search_runtime.Runtime.init(.{});
     state.cfg.credential_override = "override-secret";
@@ -10210,7 +10252,7 @@ test "ACP invalidates auth_vault, clears live credential on 401, and syncs host-
     defer secret.zeroAndFree(alloc, copied_override);
     try std.testing.expectEqualStrings("override-secret", copied_override);
 
-    const epoch_before_switch = state.auth_vault.currentEpoch();
+    const epoch_before_switch = state.authEpoch();
     const fx_token = try alloc.dupe(u8, "fx-access-token");
     errdefer secret.zeroAndFree(alloc, fx_token);
     const fx_account = try alloc.dupe(u8, "acct_1");
@@ -10225,21 +10267,21 @@ test "ACP invalidates auth_vault, clears live credential on 401, and syncs host-
     };
     defer fx_cred.deinit(alloc);
     adoptServerCredential(&state, &fx_cred);
-    try std.testing.expect(state.auth_vault.currentEpoch() > epoch_before_switch);
+    try std.testing.expect(state.authEpoch() > epoch_before_switch);
     try std.testing.expect((try secret.copyActiveHostManagedToken(alloc)) == null);
     try std.testing.expect(liveCredentialFits(&state, .gateway));
 
-    // A 401 for another source bumps the vault epoch without clearing the active fx_login.
-    const epoch_before_other = state.auth_vault.currentEpoch();
+    // A 401 for another source bumps the auth epoch without clearing the active fx_login.
+    const epoch_before_other = state.authEpoch();
     invalidateCredentialAfterUnauthorized(&state, .chatgpt_subscription);
-    try std.testing.expect(state.auth_vault.currentEpoch() > epoch_before_other);
+    try std.testing.expect(state.authEpoch() > epoch_before_other);
     try std.testing.expectEqualStrings("fx-access-token", state.api_key);
     try std.testing.expect(liveCredentialFits(&state, .gateway));
 
     // A 401 for the active source bumps the epoch, clears server and session, and rejects live reuse.
-    const epoch_before_401 = state.auth_vault.currentEpoch();
+    const epoch_before_401 = state.authEpoch();
     invalidateCredentialAfterUnauthorized(&state, .fx_login);
-    try std.testing.expect(state.auth_vault.currentEpoch() > epoch_before_401);
+    try std.testing.expect(state.authEpoch() > epoch_before_401);
     try std.testing.expectEqual(@as(usize, 0), state.api_key.len);
     try std.testing.expect(state.credential_source == null);
     try std.testing.expect(state.account_id == null);
@@ -10874,4 +10916,113 @@ test "ACP initialize defers non-Google invalid_storage, account_check_unavailabl
     const methods = parsed.value.object.get("result").?.object.get("authMethods").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), methods.len);
     try std.testing.expectEqualStrings(acp_types.terminal_auth_method_id, methods[0].object.get("id").?.string);
+}
+
+test "ACP initialize rejects broken configured provider instead of falling back to gateway" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    if (io_mod.getenv("FX_PROVIDER") != null) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/settings.json",
+        .data = "{\"provider\":\"local\",\"providers\":\"invalid\"}",
+    });
+    fixture.keychain.hold_loads.store(false, .release);
+    fixture.state.cfg.auth_mode = .local;
+    fixture.state.cfg.provider_override = null;
+
+    var msg = try jsonrpc.parseMessage(alloc, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}");
+    defer jsonrpc.freeMessage(alloc, &msg);
+    fixture.state.handled_request = &msg;
+    defer fixture.state.handled_request = null;
+
+    try handleInitialize(&fixture.state, alloc, &msg);
+    try std.testing.expect(!fixture.state.initialized);
+    try fixture.expectErrorReply(1, ErrorCode.invalid_request, "Configured provider settings are invalid; repair profile settings and restart fx.");
+}
+
+test "ACP seedSessionCredentialIdentity writes once for unset v2 sessions without overwriting" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const store = if (fixture.state.sessions_v2) |*s| s else return error.SkipZigTest;
+    const workspace = try io_mod.realpathAlloc(alloc, ".");
+    defer alloc.free(workspace);
+
+    const first = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_first",
+        .grant_id = null,
+        .team_id = "team_first",
+    }).?;
+    var cred1 = blk: {
+        const tok1 = try alloc.dupe(u8, "tok_first");
+        errdefer secret.zeroAndFree(alloc, tok1);
+        const acct1 = try alloc.dupe(u8, "acct_first");
+        errdefer alloc.free(acct1);
+        const team1 = try alloc.dupe(u8, "team_first");
+        break :blk credentials.Credential{
+            .token = tok1,
+            .source = .fx_login,
+            .account_id = acct1,
+            .team_id = team1,
+        };
+    };
+    defer cred1.deinit(alloc);
+    {
+        fixture.state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer fixture.state.subagent_authority_mutex.unlock(io_mod.getIo());
+        adoptServerCredential(&fixture.state, &cred1);
+    }
+
+    const session_id = blk: {
+        const sink = try session_sink.SessionSink.createLog(alloc, store, workspace, .acp, .{
+            .preferences = .{ .provider = .gateway, .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = session_runtime.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        defer sink.close();
+        try std.testing.expect(sink.savedCredentialIdentity() == null);
+        seedSessionCredentialIdentity(&fixture.state, sink);
+        try std.testing.expect(sink.savedCredentialIdentity().?.eql(first));
+        try sink.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("hi") },
+            .assistant = @constCast("hello"),
+        } }, types.ConversationLanguage.default());
+        break :blk try alloc.dupe(u8, sink.id().?);
+    };
+    defer alloc.free(session_id);
+
+    var cred2 = blk: {
+        const tok2 = try alloc.dupe(u8, "tok_second");
+        errdefer secret.zeroAndFree(alloc, tok2);
+        const acct2 = try alloc.dupe(u8, "acct_second");
+        errdefer alloc.free(acct2);
+        const team2 = try alloc.dupe(u8, "team_second");
+        break :blk credentials.Credential{
+            .token = tok2,
+            .source = .fx_login,
+            .account_id = acct2,
+            .team_id = team2,
+        };
+    };
+    defer cred2.deinit(alloc);
+    {
+        fixture.state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer fixture.state.subagent_authority_mutex.unlock(io_mod.getIo());
+        adoptServerCredential(&fixture.state, &cred2);
+    }
+
+    const reopened = try session_sink.SessionSink.openLog(alloc, store, session_id, workspace, .acp);
+    defer reopened.close();
+    try std.testing.expect(reopened.savedCredentialIdentity().?.eql(first));
+    seedSessionCredentialIdentity(&fixture.state, reopened);
+    try std.testing.expect(reopened.savedCredentialIdentity().?.eql(first));
+    var durable = try reopened.durableState(alloc, workspace);
+    defer durable.deinit(alloc);
+    try std.testing.expect(durable.state.credential_identity.?.eql(first));
 }

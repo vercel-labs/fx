@@ -1561,22 +1561,12 @@ fn authLoginStorageStatus(app: anytype, is_host_managed: bool) []const u8 {
     }
     if (active_source != .fx_login) return "none";
     if (comptime @hasDecl(Auth, "routeBinding") and !@typeInfo(@TypeOf(app)).pointer.attrs.@"const") {
-        const binding = app.auth.routeBinding();
-        const home = io_mod.homeDir();
-        const io = io_mod.getIo();
-        binding.mutex.lockUncancelable(io);
-        const is_bound = if (home) |dir|
-            binding.bound and std.mem.eql(u8, binding.home[0..binding.home_len], dir)
-        else
-            false;
-        const is_legacy = is_bound and (binding.old_account != null or
-            binding.old_account_uncheckable or
-            binding.old_team.id != null or
-            binding.old_team.slug != null or
-            std.mem.eql(u8, binding.key.slice(), "_"));
-        binding.mutex.unlock(io);
-        if (is_legacy) return "legacy";
-        if (is_bound) return "keyed";
+        return switch (app.auth.routeBinding().tryStorageKind()) {
+            .legacy => "legacy",
+            .keyed => "keyed",
+            .busy => "unavailable",
+            .unbound => "legacy",
+        };
     }
     return "legacy";
 }
@@ -1589,8 +1579,6 @@ fn writeAuthState(r: *Records, app: anytype) !void {
     const auth_view = app.auth.view();
     const is_host_managed = if (comptime @hasDecl(Auth, "isHostManaged"))
         app.auth.isHostManaged()
-    else if (comptime @hasDecl(Auth, "authMode"))
-        app.auth.authMode() == .host_managed
     else
         false;
     try r.writeObject("auth", .{

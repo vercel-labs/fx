@@ -81,26 +81,6 @@ pub const Store = struct {
     home: []const u8,
     backend: Backend,
 
-    pub fn selectBackendForNamespace(
-        os_tag: std.Target.Os.Tag,
-        disable_switch: ?[]const u8,
-        custom_fx_home: bool,
-        default_keychain_available: bool,
-    ) Backend {
-        return if (native_keychain.mayUseKeychainForNamespace(os_tag, disable_switch, custom_fx_home) and default_keychain_available)
-            .keychain
-        else
-            .file;
-    }
-
-    pub fn selectBackend(
-        os_tag: std.Target.Os.Tag,
-        disable_switch: ?[]const u8,
-        default_keychain_available: bool,
-    ) Backend {
-        return selectBackendForNamespace(os_tag, disable_switch, false, default_keychain_available);
-    }
-
     /// The Keychain on macOS unless it is turned off, isolated by a custom
     /// `FX_HOME`, or unusable, else the file.
     pub fn detect(alloc: Allocator, home: []const u8) Store {
@@ -855,21 +835,17 @@ test "the store is the one no older fx opens" {
     try testing.expectEqualStrings("/srv/fx-profile/mcp-credentials/credentials-v3.json", (Store{ .home = "/Users/example", .backend = .file }).place(&buffer));
 }
 
-test "MCP credential backend selection uses file when FX_DISABLE_KEYCHAIN is on" {
-    try testing.expectEqual(Backend.keychain, Store.selectBackend(.macos, null, true));
-    try testing.expectEqual(Backend.keychain, Store.selectBackend(.macos, "0", true));
-    try testing.expectEqual(Backend.file, Store.selectBackend(.macos, "1", true));
-    try testing.expectEqual(Backend.file, Store.selectBackend(.macos, "true", true));
-    try testing.expectEqual(Backend.file, Store.selectBackend(.macos, null, false));
-    try testing.expectEqual(Backend.file, Store.selectBackend(.linux, null, true));
-    try testing.expectEqual(Backend.keychain, Store.selectBackendForNamespace(.macos, null, false, true));
-    try testing.expectEqual(Backend.file, Store.selectBackendForNamespace(.macos, null, true, true));
-
+test "MCP credential backend selection uses file when FX_DISABLE_KEYCHAIN is on or FX_HOME is custom" {
     var env = std.process.Environ.Map.init(testing.allocator);
     defer env.deinit();
     try env.put("HOME", "/Users/example");
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
+    try testing.expect(!native_keychain.mayUseKeychain());
+    try testing.expectEqual(Backend.file, Store.detect(testing.allocator, "/Users/example").backend);
+
+    _ = env.swapRemove("FX_DISABLE_KEYCHAIN");
     try profile_paths.useFxHome("/srv/fx-custom", "/Users/example");
     defer profile_paths.resetFxHomeForTest();
     try testing.expectEqual(Backend.file, Store.detect(testing.allocator, "/Users/example").backend);

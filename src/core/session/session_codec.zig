@@ -1140,8 +1140,9 @@ pub const DurableSessionState = struct {
     /// Active control state. It is never projected into model history and a
     /// restored checkpoint requires explicit host authority before any send.
     recovery_checkpoint: ?RecoveryCheckpoint = null,
-    /// Optional v2 credential authority digest persisted for the session.
-    /// Omitted when null so schema-compatible older readers continue to decode it.
+    /// Optional in-memory v2 credential authority digest loaded from the
+    /// session's `credential-identity` sidecar. Never emitted by `writeState`
+    /// so schema-compatible older readers continue to decode saved state.
     credential_identity: ?credential_authority.Identity = null,
 
     pub fn deinit(self: *DurableSessionState, alloc: Allocator) void {
@@ -1239,13 +1240,6 @@ pub const SessionMetadata = struct {
     ultrafast_mode: ?bool = null,
     title: ?[]const u8 = null,
     subagent_child: bool = false,
-    /// Omitted when null so schema-v4 headers remain readable by old binaries.
-    credential_identity: ?[]const u8 = null,
-
-    pub fn credentialIdentity(self: SessionMetadata) ?credential_authority.Identity {
-        const hex = self.credential_identity orelse return null;
-        return parseCredentialIdentityHex(hex);
-    }
 };
 
 pub const DecodedSessionMetadata = std.json.Parsed(SessionMetadata);
@@ -1264,7 +1258,7 @@ pub fn decodeSessionMetadata(
     // not fx's.
     var parsed = json_decode.text_only.parseFromSlice(SessionMetadata, alloc, bytes, .{
         .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
+        .ignore_unknown_fields = false,
         .max_value_len = max_session_metadata_bytes,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1346,16 +1340,6 @@ fn validateSessionMetadata(metadata: SessionMetadata) !void {
             return error.InvalidSessionMetadata;
         }
     }
-    if (metadata.credential_identity) |hex| {
-        if (parseCredentialIdentityHex(hex) == null) return error.InvalidSessionMetadata;
-    }
-}
-
-fn parseCredentialIdentityHex(hex: []const u8) ?credential_authority.Identity {
-    const identity = credential_authority.Identity.fromHex(hex) orelse return null;
-    const canonical = identity.toHex();
-    if (!std.mem.eql(u8, &canonical, hex)) return null;
-    return identity;
 }
 
 const EncodeSummary = struct {
@@ -2136,11 +2120,6 @@ fn writeState(writer: *std.Io.Writer, state: DurableSessionState) !void {
         try writer.writeAll(",\"recovery_checkpoint\":");
         try writeRecoveryCheckpoint(writer, checkpoint);
     }
-    if (state.credential_identity) |identity| {
-        const hex = identity.toHex();
-        try writer.writeAll(",\"credential_identity\":");
-        try writeJsonString(writer, &hex);
-    }
     try writer.writeByte('}');
 }
 
@@ -2351,7 +2330,6 @@ const DecodedStateTail = struct {
     last_subagent_work_id: ?[]u8,
     subagent_child: bool,
     recovery_checkpoint: ?RecoveryCheckpoint,
-    credential_identity: ?credential_authority.Identity,
 
     fn deinit(self: *DecodedStateTail, alloc: Allocator) void {
         if (self.recovery_checkpoint) |*checkpoint| checkpoint.deinit(alloc);
@@ -2413,13 +2391,11 @@ fn decodeStateTail(
     var subagent_child_seen = false;
     var recovery_checkpoint: ?RecoveryCheckpoint = null;
     errdefer if (recovery_checkpoint) |*checkpoint| checkpoint.deinit(alloc);
-    var credential_identity: ?credential_authority.Identity = null;
-    var credential_identity_seen = false;
     while (try json_reader.peekNextTokenType() != .object_end) {
         const key = try readStringOwned(json_reader, alloc, 64);
         defer mem_utils.free(alloc, key);
         if (std.mem.eql(u8, key, "context_history_start")) {
-            if (context_seen or permission_state_seen or usage_seen or last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null or credential_identity_seen) {
+            if (context_seen or permission_state_seen or usage_seen or last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null) {
                 return error.InvalidSessionFormat;
             }
             const raw = try readU64(json_reader, alloc);
@@ -2427,7 +2403,7 @@ fn decodeStateTail(
                 return error.InvalidSessionFormat;
             context_seen = true;
         } else if (std.mem.eql(u8, key, "permission_state")) {
-            if (permission_state_seen or usage_seen or last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null or credential_identity_seen) {
+            if (permission_state_seen or usage_seen or last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null) {
                 return error.InvalidSessionFormat;
             }
             var arena = std.heap.ArenaAllocator.init(alloc);
@@ -2442,19 +2418,19 @@ fn decodeStateTail(
         } else if (std.mem.eql(u8, key, "usage")) {
             // Sessions saved before /usage read provider reports kept their
             // own usage here. It is skipped, in the place it always had.
-            if (usage_seen or last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null or credential_identity_seen) return error.InvalidSessionFormat;
+            if (usage_seen or last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null) return error.InvalidSessionFormat;
             try json_reader.skipValue();
             usage_seen = true;
         } else if (std.mem.eql(u8, key, "last_subagent_work_id")) {
-            if (last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null or credential_identity_seen) return error.InvalidSessionFormat;
+            if (last_subagent_work_id != null or subagent_child_seen or recovery_checkpoint != null) return error.InvalidSessionFormat;
             last_subagent_work_id = try readStringOwned(json_reader, alloc, 128);
         } else if (std.mem.eql(u8, key, "subagent_child")) {
-            if (subagent_child_seen or recovery_checkpoint != null or credential_identity_seen) return error.InvalidSessionFormat;
+            if (subagent_child_seen or recovery_checkpoint != null) return error.InvalidSessionFormat;
             subagent_child = try readBool(json_reader);
             if (!subagent_child) return error.InvalidDurableField;
             subagent_child_seen = true;
         } else if (std.mem.eql(u8, key, "recovery_checkpoint")) {
-            if (recovery_checkpoint != null or credential_identity_seen) return error.InvalidSessionFormat;
+            if (recovery_checkpoint != null) return error.InvalidSessionFormat;
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const value = try std.json.Value.jsonParse(arena.allocator(), json_reader, .{
@@ -2463,20 +2439,7 @@ fn decodeStateTail(
                 .parse_numbers = false,
             });
             recovery_checkpoint = try parseRecoveryCheckpoint(alloc, value);
-        } else if (std.mem.eql(u8, key, "credential_identity")) {
-            if (credential_identity_seen) return error.InvalidSessionFormat;
-            if (try json_reader.peekNextTokenType() == .null) {
-                try expectToken(try json_reader.next(), .null);
-            } else {
-                const hex = try readStringOwned(json_reader, alloc, 64);
-                defer mem_utils.free(alloc, hex);
-                credential_identity = parseCredentialIdentityHex(hex) orelse return error.InvalidDurableField;
-            }
-            credential_identity_seen = true;
-        } else {
-            // Skip unknown optional tail fields so newer saved states stay readable (R3.5).
-            try json_reader.skipValue();
-        }
+        } else return error.InvalidSessionFormat;
     }
     try expectToken(try json_reader.next(), .object_end);
     try expectToken(try json_reader.next(), .end_of_document);
@@ -2488,7 +2451,6 @@ fn decodeStateTail(
         .last_subagent_work_id = last_subagent_work_id,
         .subagent_child = subagent_child,
         .recovery_checkpoint = recovery_checkpoint,
-        .credential_identity = credential_identity,
     };
 }
 
@@ -2550,7 +2512,6 @@ fn decodeStateImpl(alloc: Allocator, source: *std.Io.Reader, limits: DecodeLimit
         .last_subagent_work_id = tail.last_subagent_work_id,
         .subagent_child = tail.subagent_child,
         .recovery_checkpoint = tail.recovery_checkpoint,
-        .credential_identity = tail.credential_identity,
     };
     try validateStateWithPermissionMigration(state, true);
     return state;
@@ -2748,7 +2709,7 @@ fn parseTurnAuthority(alloc: Allocator, value: std.json.Value) !TurnAuthority {
     } else return error.InvalidSessionFormat;
     const credential_identity = if (object.get("credential_identity")) |identity| switch (identity) {
         .null => null,
-        .string => |hex| parseCredentialIdentityHex(hex) orelse return error.InvalidDurableField,
+        .string => |hex| credential_authority.Identity.fromHex(hex) orelse return error.InvalidDurableField,
         else => return error.InvalidDurableField,
     } else return error.InvalidSessionFormat;
     if (credential_identity != null and credential_source == null) {
@@ -7871,7 +7832,7 @@ test "recovery checkpoint round trips while legacy state stays absent" {
     try std.testing.expectEqual(@as(?credential_authority.Identity, null), legacy_state.credential_identity);
 }
 
-test "session credential identity round trips and stays backwards compatible when absent" {
+test "session credential identity stays in memory and is omitted from encoded durable state" {
     const alloc = std.testing.allocator;
     const identity = credential_authority.deriveFor(.{
         .source = .fx_login,
@@ -7899,57 +7860,35 @@ test "session credential identity round trips and stays backwards compatible whe
         .total_output_tokens = 0,
         .credential_identity = identity,
     };
-    var encoded: std.Io.Writer.Allocating = .init(alloc);
-    defer encoded.deinit();
-    _ = try encodeState(state, &encoded.writer);
-    try std.testing.expect(std.mem.find(u8, encoded.written(), "\"credential_identity\":\"") != null);
-    var source = std.Io.Reader.fixed(encoded.written());
-    var decoded = try decodeState(alloc, &source, .{});
-    defer decoded.deinit(alloc);
-    try std.testing.expect(decoded.credential_identity.?.eql(identity));
-
-    var duped = try decoded.dupe(alloc);
+    var duped = try state.dupe(alloc);
     defer duped.deinit(alloc);
     try std.testing.expect(duped.credential_identity.?.eql(identity));
 
-    // Omitted when null; explicit null, missing field, and unknown tail fields decode cleanly (R3.5).
-    var without = state;
-    without.credential_identity = null;
-    var omitted: std.Io.Writer.Allocating = .init(alloc);
-    defer omitted.deinit();
-    _ = try encodeState(without, &omitted.writer);
-    try std.testing.expect(std.mem.find(u8, omitted.written(), "\"credential_identity\"") == null);
+    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded.deinit();
+    _ = try encodeState(state, &encoded.writer);
+    try std.testing.expect(std.mem.find(u8, encoded.written(), "\"credential_identity\"") == null);
+    var source = std.Io.Reader.fixed(encoded.written());
+    var decoded = try decodeState(alloc, &source, .{});
+    defer decoded.deinit(alloc);
+    try std.testing.expect(decoded.credential_identity == null);
 
-    const explicit_null =
-        "{\"id\":\"null-auth\",\"origin_workspace_root\":\"/tmp/origin\",\"workspace_root\":\"/tmp/current\",\"created_at_ms\":1,\"updated_at_ms\":2,\"conversation_language\":\"en\",\"preferences\":{\"model\":\"openai/gpt-test\",\"effort\":\"auto\",\"fast_mode\":false},\"history\":[],\"total_input_tokens\":0,\"total_output_tokens\":0,\"credential_identity\":null,\"future_field\":{\"ok\":true}}";
-    var null_source = std.Io.Reader.fixed(explicit_null);
-    var null_decoded = try decodeState(alloc, &null_source, .{});
-    defer null_decoded.deinit(alloc);
-    try std.testing.expect(null_decoded.credential_identity == null);
-
-    const invalid_hex =
-        "{\"id\":\"bad-auth\",\"origin_workspace_root\":\"/tmp/origin\",\"workspace_root\":\"/tmp/current\",\"created_at_ms\":1,\"updated_at_ms\":2,\"conversation_language\":\"en\",\"preferences\":{\"model\":\"openai/gpt-test\",\"effort\":\"auto\",\"fast_mode\":false},\"history\":[],\"total_input_tokens\":0,\"total_output_tokens\":0,\"credential_identity\":\"not-hex\"}";
-    var invalid_source = std.Io.Reader.fixed(invalid_hex);
-    try std.testing.expectError(error.InvalidDurableField, decodeState(alloc, &invalid_source, .{}));
+    // Strict decoding rejects unknown tail fields in both state and metadata.
+    const with_tail_field =
+        "{\"id\":\"bad-auth\",\"origin_workspace_root\":\"/tmp/origin\",\"workspace_root\":\"/tmp/current\",\"created_at_ms\":1,\"updated_at_ms\":2,\"conversation_language\":\"en\",\"preferences\":{\"model\":\"openai/gpt-test\",\"effort\":\"auto\",\"fast_mode\":false},\"history\":[],\"total_input_tokens\":0,\"total_output_tokens\":0,\"credential_identity\":null}";
+    var tail_source = std.Io.Reader.fixed(with_tail_field);
+    try std.testing.expectError(error.InvalidSessionFormat, decodeState(alloc, &tail_source, .{}));
 
     const meta_with_id = try alloc.print(
-        "{{\"schema_version\":4,\"id\":\"s1\",\"origin_workspace_root\":\"/o\",\"workspace_root\":\"/w\",\"created_at_ms\":1,\"updated_at_ms\":1,\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":false,\"subagent_child\":false,\"credential_identity\":\"{s}\",\"future_meta\":1}}",
+        "{{\"schema_version\":4,\"id\":\"s1\",\"origin_workspace_root\":\"/o\",\"workspace_root\":\"/w\",\"created_at_ms\":1,\"updated_at_ms\":1,\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":false,\"subagent_child\":false,\"credential_identity\":\"{s}\"}}",
         .{&hex},
     );
     defer alloc.free(meta_with_id);
-    var parsed_meta = try decodeSessionMetadata(alloc, meta_with_id);
-    defer parsed_meta.deinit();
-    try std.testing.expect(parsed_meta.value.credentialIdentity().?.eql(identity));
+    try std.testing.expectError(error.InvalidSessionMetadata, decodeSessionMetadata(alloc, meta_with_id));
 
-    const meta_missing =
-        "{\"schema_version\":4,\"id\":\"s1\",\"origin_workspace_root\":\"/o\",\"workspace_root\":\"/w\",\"created_at_ms\":1,\"updated_at_ms\":1,\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":false,\"credential_identity\":null}";
-    var parsed_missing = try decodeSessionMetadata(alloc, meta_missing);
-    defer parsed_missing.deinit();
-    try std.testing.expect(parsed_missing.value.credentialIdentity() == null);
-
-    const meta_bad =
-        "{\"schema_version\":4,\"id\":\"s1\",\"origin_workspace_root\":\"/o\",\"workspace_root\":\"/w\",\"created_at_ms\":1,\"updated_at_ms\":1,\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":false,\"credential_identity\":\"zzzz\"}";
-    try std.testing.expectError(error.InvalidSessionMetadata, decodeSessionMetadata(alloc, meta_bad));
+    const meta_unknown =
+        "{\"schema_version\":4,\"id\":\"s1\",\"origin_workspace_root\":\"/o\",\"workspace_root\":\"/w\",\"created_at_ms\":1,\"updated_at_ms\":1,\"conversation_language\":\"en\",\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":false,\"future_meta\":1}";
+    try std.testing.expectError(error.InvalidSessionMetadata, decodeSessionMetadata(alloc, meta_unknown));
 }
 
 test "recovery checkpoint accepts the exact composer byte limit" {

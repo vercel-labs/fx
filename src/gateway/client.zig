@@ -5,7 +5,6 @@ const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const experiment_build = @import("../core/config/experiment_build.zig");
-const credential_authority = @import("../core/auth/credential_authority.zig");
 const secret = @import("../core/auth/secret.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
@@ -3110,23 +3109,6 @@ fn isGatewayTraceId(id: []const u8) bool {
     return true;
 }
 
-/// Returns the session/trace ID to send in `x-session-id`, `x-session-affinity`,
-/// and `x-ai-trace-id`. Preserves `session_id` verbatim when `saved_authority`
-/// is absent or matches `current_authority` (J-16); otherwise derives a fresh,
-/// deterministic `isGatewayTraceId`-valid ID in `buf`.
-fn gatewaySessionIdForAuthority(
-    buf: *[64]u8,
-    session_id: []const u8,
-    saved_authority: ?credential_authority.Identity,
-    current_authority: ?credential_authority.Identity,
-) []const u8 {
-    const saved = saved_authority orelse return session_id;
-    if (current_authority) |current| {
-        if (saved.eql(current)) return session_id;
-    }
-    return credential_authority.deriveScopedSessionId(buf, session_id, current_authority);
-}
-
 /// The session id names the agent that sends the request: the main agent and
 /// each subagent have their own session, so it doubles as AI Gateway's trace id.
 fn gatewayExtraHeaders(
@@ -3271,61 +3253,6 @@ test "gateway extra headers name the main agent's trace" {
     try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-ai-trace-id").?);
     try std.testing.expectEqualStrings("main", headerValue(headers, "x-ai-trace-kind").?);
     try std.testing.expect(headerValue(headers, "x-ai-parent-trace-id") == null);
-}
-
-test "gatewaySessionIdForAuthority preserves session_id until authority changes" {
-    const acct_1 = credential_authority.deriveFor(.{
-        .source = .fx_login,
-        .account_id = "acct_test_1",
-        .grant_id = "grant_1",
-        .team_id = "team_1",
-    }).?;
-    const acct_1_refreshed = credential_authority.deriveFor(.{
-        .source = .fx_login,
-        .account_id = "acct_test_1",
-        .grant_id = "grant_2",
-        .team_id = "team_1",
-    }).?;
-    const acct_2 = credential_authority.deriveFor(.{
-        .source = .fx_login,
-        .account_id = "acct_test_2",
-        .grant_id = "grant_1",
-        .team_id = "team_1",
-    }).?;
-    const acct_1_team_2 = credential_authority.deriveFor(.{
-        .source = .fx_login,
-        .account_id = "acct_test_1",
-        .grant_id = "grant_1",
-        .team_id = "team_2",
-    }).?;
-
-    var buf_1: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("session_123", gatewaySessionIdForAuthority(&buf_1, "session_123", null, null));
-    try std.testing.expectEqualStrings("session_123", gatewaySessionIdForAuthority(&buf_1, "session_123", null, acct_1));
-    try std.testing.expectEqualStrings("session_123", gatewaySessionIdForAuthority(&buf_1, "session_123", acct_1, acct_1));
-    try std.testing.expectEqualStrings("session_123", gatewaySessionIdForAuthority(&buf_1, "session_123", acct_1, acct_1_refreshed));
-
-    var buf_2: [64]u8 = undefined;
-    var buf_3: [64]u8 = undefined;
-    var buf_4: [64]u8 = undefined;
-    const rotated_acct = gatewaySessionIdForAuthority(&buf_1, "session_123", acct_1, acct_2);
-    const rotated_acct_again = gatewaySessionIdForAuthority(&buf_2, "session_123", acct_1, acct_2);
-    const rotated_team = gatewaySessionIdForAuthority(&buf_3, "session_123", acct_1, acct_1_team_2);
-    const rotated_none = gatewaySessionIdForAuthority(&buf_4, "session_123", acct_1, null);
-
-    try std.testing.expect(!std.mem.eql(u8, "session_123", rotated_acct));
-    try std.testing.expectEqualStrings(rotated_acct, rotated_acct_again);
-    try std.testing.expect(!std.mem.eql(u8, rotated_acct, rotated_team));
-    try std.testing.expect(!std.mem.eql(u8, "session_123", rotated_none));
-    try std.testing.expect(isGatewayTraceId(rotated_acct));
-    try std.testing.expect(isGatewayTraceId(rotated_team));
-    try std.testing.expect(isGatewayTraceId(rotated_none));
-
-    var header_buf: [gateway_extra_headers_max]std.http.Header = undefined;
-    const headers = gatewayExtraHeaders(&header_buf, "test/model", "team_1", rotated_acct, .{ .kind = .main });
-    try std.testing.expectEqualStrings(rotated_acct, headerValue(headers, "x-session-id").?);
-    try std.testing.expectEqualStrings(rotated_acct, headerValue(headers, "x-session-affinity").?);
-    try std.testing.expectEqualStrings(rotated_acct, headerValue(headers, "x-ai-trace-id").?);
 }
 
 test "gateway extra headers link a subagent's trace to its parent" {

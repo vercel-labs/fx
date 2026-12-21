@@ -75,6 +75,8 @@ fn scopeDigest(scope: []const u8, access: model_catalog.AccessMetadata) [Sha256.
     digest.update(if (access.source) |source| @tagName(source) else "");
     digest.update(&.{0});
     digest.update(if (access.public_only_reason) |reason| @tagName(reason) else "");
+    digest.update(&.{0});
+    digest.update(&access.scope_digest);
     var sum: [Sha256.digest_length]u8 = undefined;
     digest.final(&sum);
     return sum;
@@ -384,14 +386,17 @@ test "a catalog copy decode frees everything when an allocation fails" {
 
 test "each place, team, and kind of access gets its own copy file" {
     const authenticated: model_catalog.AccessMetadata = .{ .level = .authenticated, .source = .fx_login, .public_only_reason = null, .private_models_may_be_hidden = false };
+    const other_scope: model_catalog.AccessMetadata = .{ .level = .authenticated, .source = .fx_login, .public_only_reason = null, .private_models_may_be_hidden = false, .scope_digest = @splat(1) };
     const public: model_catalog.AccessMetadata = .{ .level = .public_only, .source = null, .public_only_reason = .no_credential, .private_models_may_be_hidden = true };
     const a = fileName("https://gateway/a\nteam_1", authenticated);
     const same = fileName("https://gateway/a\nteam_1", authenticated);
     const other_team = fileName("https://gateway/a\nteam_2", authenticated);
     const other_access = fileName("https://gateway/a\nteam_1", public);
+    const other_digest = fileName("https://gateway/a\nteam_1", other_scope);
     try testing.expectEqualStrings(&a, &same);
     try testing.expect(!std.mem.eql(u8, &a, &other_team));
     try testing.expect(!std.mem.eql(u8, &a, &other_access));
+    try testing.expect(!std.mem.eql(u8, &a, &other_digest));
     try testing.expect(std.mem.endsWith(u8, &a, ".json"));
 }
 

@@ -3,7 +3,6 @@ const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const builtin = @import("builtin");
 const api_key_validator = @import("api_key_validator.zig");
 const auth_transition = @import("auth_transition.zig");
-const auth_vault = @import("auth_vault.zig");
 const credentials = @import("credentials.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const chatgpt_oauth = @import("chatgpt_oauth.zig");
@@ -43,6 +42,8 @@ const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
 
 pub const SourceSet = std.EnumSet(credentials.Source);
+
+pub const VaultEvent = enum { switched, refreshed, signed_out, invalidated };
 
 pub const CredentialRefreshMode = enum {
     if_needed,
@@ -331,8 +332,8 @@ pub fn refreshCredentialForAccount(
 
 /// `refreshCredentialForAccount` scoped to an explicit `binding` and optional
 /// `expected_team`. When `source == .fx_login` and `expected_team` is non-null,
-/// a refreshed credential for a missing or different gateway team fails with
-/// `error.CredentialAuthorityChanged`.
+/// a refreshed credential whose `team_id` and `team_slug` are missing or match
+/// neither fails with `error.CredentialAuthorityChanged`.
 pub fn refreshCredentialForRoute(
     transport: oauth_transport.Provider,
     alloc: Allocator,
@@ -375,17 +376,27 @@ pub fn refreshCredentialForRoute(
     }
     if (source == .fx_login) {
         if (expected_team) |team| {
-            const actual_team = credential.gatewayTeam() orelse {
+            if (credential.gatewayTeam() == null) {
                 debug_trace.logf("auth", "credential refresh rejected stage=team_missing source={t}", .{source});
                 return error.CredentialAuthorityChanged;
-            };
-            if (!std.mem.eql(u8, team, actual_team)) {
+            }
+            if (!credentialMatchesExpectedTeam(credential, team)) {
                 debug_trace.logf("auth", "credential refresh rejected stage=team_changed source={t}", .{source});
                 return error.CredentialAuthorityChanged;
             }
         }
     }
     return credential;
+}
+
+fn credentialMatchesExpectedTeam(credential: credentials.Credential, expected_team: []const u8) bool {
+    if (credential.team_id) |team_id| {
+        if (std.mem.eql(u8, expected_team, team_id)) return true;
+    }
+    if (credential.team_slug) |team_slug| {
+        if (std.mem.eql(u8, expected_team, team_slug)) return true;
+    }
+    return false;
 }
 
 fn accountChangedError(source: credentials.Source) error{ GoogleAccountChanged, GrokAccountChanged, FxLoginAccountChanged, ChatGptAccountChanged } {
@@ -441,17 +452,18 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
 /// owns the result. The read never waits for the store's lock: writers replace
 /// the login in one step, so it gets the login from before or after a write.
 pub fn readStoredCredential(alloc: Allocator, sign_in: SharedSignIn) Allocator.Error!?credentials.Credential {
-    var binding: oauth_session.RouteBinding = .init();
-    var use_binding = false;
-    if (sign_in.source == .fx_login) {
+    const loaded = if (sign_in.source == .fx_login) blk: {
+        var binding: oauth_session.RouteBinding = .init();
+        var use_binding = false;
         var key_buf: login_store.KeyBuffer = .{};
         if (login_store.keyFor(&key_buf, sign_in.account_id, sign_in.team, null)) |_| {
             if (binding.bind(key_buf.slice())) |_| {
                 use_binding = true;
             } else |_| {}
         } else |_| {}
-    }
-    var stored = (credentials.loadStoredSourceWith(alloc, sign_in.source, if (use_binding) &binding else null) catch |err| {
+        break :blk credentials.loadStoredSourceWith(alloc, .fx_login, if (use_binding) &binding else null);
+    } else credentials.loadStoredSourceWith(alloc, sign_in.source, null);
+    var stored = (loaded catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("auth", "stored credential read failed source={t} err={s}", .{ sign_in.source, @errorName(err) });
         return null;
@@ -1784,12 +1796,12 @@ const StartupCredentialOutcome = union(enum) {
 };
 
 /// Runs the launch credential resolution on a worker so the first frame does
-/// not wait for Keychain reads. Only the worker writes `outcome`; the main
-/// thread reads it after the release/acquire completion and join.
+/// not wait for Keychain reads. Only the worker writes `outcome` and `binding`;
+/// the main thread reads them after the release/acquire completion and join.
 const StartupCredentialTask = struct {
     secret_store: host.SecretStore,
     request: StartupCredentialRequest,
-    binding: ?*oauth_session.RouteBinding = null,
+    binding: oauth_session.RouteBinding = .init(),
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = .init(false),
     outcome: StartupCredentialOutcome = .{ .resolved = .{} },
@@ -1797,12 +1809,13 @@ const StartupCredentialTask = struct {
     fn start(
         secret_store: host.SecretStore,
         request: StartupCredentialRequest,
-        binding: ?*oauth_session.RouteBinding,
+        initial_binding: ?*oauth_session.RouteBinding,
     ) !*StartupCredentialTask {
         const alloc = std.heap.c_allocator;
         const task = try alloc.create(StartupCredentialTask);
         errdefer alloc.destroy(task);
-        task.* = .{ .secret_store = secret_store, .request = request, .binding = binding };
+        task.* = .{ .secret_store = secret_store, .request = request };
+        if (initial_binding) |src| task.binding.copyFrom(src);
         task.thread = try std.Thread.spawn(.{}, workerMain, .{task});
         return task;
     }
@@ -1817,7 +1830,7 @@ const StartupCredentialTask = struct {
             .stored,
             self.request.provider,
             self.request.preferred,
-            self.binding,
+            &self.binding,
         ) catch |err| {
             self.outcome = .{ .failed = err };
             return;
@@ -1825,9 +1838,10 @@ const StartupCredentialTask = struct {
         self.outcome = .{ .resolved = resolution };
     }
 
-    fn takeOutcome(self: *StartupCredentialTask) StartupCredentialOutcome {
+    fn takeOutcome(self: *StartupCredentialTask, out_binding: ?*oauth_session.RouteBinding) StartupCredentialOutcome {
         if (self.thread) |thread| joinWorker(thread, &self.done);
         self.thread = null;
+        if (out_binding) |dst| dst.copyFrom(&self.binding);
         const outcome = self.outcome;
         self.outcome = .{ .resolved = .{} };
         std.heap.c_allocator.destroy(self);
@@ -1837,7 +1851,7 @@ const StartupCredentialTask = struct {
     /// Waits for the worker: a Keychain read cannot be interrupted, so this
     /// joins the same way an abandoned prompt credential refresh does.
     fn deinit(self: *StartupCredentialTask) void {
-        var outcome = self.takeOutcome();
+        var outcome = self.takeOutcome(null);
         outcome.deinit();
     }
 };
@@ -3363,8 +3377,9 @@ pub const Runtime = struct {
     /// reads it (`workerRefreshDecision`). The main thread is its only writer,
     /// so its own reads need no lock.
     selection_mutex: std.Io.Mutex = .init,
-    /// Per-runtime credential vault and route binding (`J-19`, PR 12).
-    vault: auth_vault.AuthVault = .init(),
+    /// Per-runtime credential epoch and route binding.
+    auth_epoch: std.atomic.Value(usize) = .init(0),
+    route_binding: oauth_session.RouteBinding = .init(),
     /// Vault epoch when the current deferred startup credential lookup began (`F-055b`).
     /// Set on an explicit Gateway `/logout` so the session stays signed out
     /// instead of silently falling back to `stored_key` (`PCQ-6`). Cleared when
@@ -3501,7 +3516,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 56) {
+            if (@typeInfo(Self).@"struct".field_names.len != 57) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3512,7 +3527,8 @@ pub const Runtime = struct {
         storage.auth_mode = auth_mode;
         storage.selected_credential = null;
         storage.selection_mutex = .init;
-        storage.vault = .init();
+        storage.auth_epoch = .init(0);
+        storage.route_binding = .init();
         storage.gateway_signed_out = false;
         storage.startup_credential_epoch = 0;
         storage.configured_for = null;
@@ -3621,30 +3637,27 @@ pub const Runtime = struct {
         self.team_query.deinit(alloc);
         if (self.selected_credential) |*credential| credential.deinit(alloc);
         secret.clearActiveHostManagedToken();
-        self.vault.deinit(alloc);
         self.* = .{};
     }
 
     pub fn routeBinding(self: *Self) *oauth_session.RouteBinding {
-        return self.vault.routeBinding();
+        return &self.route_binding;
     }
 
-    pub fn vaultEpoch(self: *Self) u64 {
-        return self.vault.currentEpoch();
+    pub fn vaultEpoch(self: *const Self) u64 {
+        return self.auth_epoch.load(.acquire);
     }
 
-    pub fn invalidateVault(self: *Self, source: ?credentials.Source, event: auth_vault.Event) u64 {
-        return self.vault.invalidate(source, event);
+    pub fn invalidateVault(self: *Self, source: ?credentials.Source, event: VaultEvent) u64 {
+        _ = source;
+        _ = event;
+        return self.auth_epoch.fetchAdd(1, .acq_rel) + 1;
     }
 
     /// Returns `login_flow.shared_credential_updated_notice` once when the most
     /// recent non-SSO sign-in replaced a credential shared with sibling teams.
     pub fn takeReplacedSharedCredentialNotice(self: *Self) ?[]const u8 {
         return self.sign_in_flow.takeReplacedSharedCredentialNotice();
-    }
-
-    pub fn activeGatewayLeaseCount(self: *const Self) usize {
-        return self.vault.activeGatewayLeaseCount();
     }
 
     pub fn pendingSsoAccountMismatch(self: *const Self) ?*const login_flow.PendingAccountMismatch {
@@ -5124,10 +5137,6 @@ pub const Runtime = struct {
         if (change == .authority) _ = self.cancelProviderPreparation();
         self.cancelPromptCredentialRefresh();
         const source = credential.source;
-        const vault_event: auth_vault.Event = switch (change) {
-            .authority => .switched,
-            .secret_only, .none => .refreshed,
-        };
         {
             self.selection_mutex.lockUncancelable(io_mod.getIo());
             defer self.selection_mutex.unlock(io_mod.getIo());
@@ -5155,34 +5164,14 @@ pub const Runtime = struct {
             } else if (previous_source == .host_managed) {
                 secret.clearActiveHostManagedToken();
             }
-            if (change == .authority) {
-                if (previous_source) |prev| {
-                    _ = self.vault.invalidate(prev, .switched);
-                }
-            }
-            if (adopted.source == .fx_login and !self.vault.routeBinding().isBound()) {
+            if (adopted.source == .fx_login and !self.route_binding.isBound()) {
                 var key_buf: login_store.KeyBuffer = .{};
                 if (login_store.keyFor(&key_buf, adopted.account_id, adopted.team_id, adopted.team_slug)) |_| {
                     // Best-effort initial pin when startup resolved the credential before Runtime existed.
-                    self.vault.routeBinding().bind(key_buf.slice()) catch {};
+                    self.route_binding.bind(key_buf.slice()) catch {};
                 } else |_| {}
             }
-            if (self.vault.put(
-                alloc,
-                adopted.source,
-                adopted.token,
-                adopted.account_id,
-                null,
-                adopted.team_id,
-                adopted.team_slug,
-                adopted.refresh_after_ms,
-                vault_event,
-            )) |_| {} else |err| {
-                // `adoptPreparedCredential` is infallible; fail closed by clearing
-                // the vault slot so no stale lease outlives the replacement (R3.1).
-                debug_trace.logf("auth", "vault sync failed source={t} err={s}", .{ adopted.source, @errorName(err) });
-                _ = self.vault.invalidate(adopted.source, .invalidated);
-            }
+            _ = self.auth_epoch.fetchAdd(1, .acq_rel);
         }
         return change;
     }
@@ -5554,7 +5543,12 @@ pub const Runtime = struct {
         const task = self.startup_credential_task orelse return null;
         if (!task.done.load(.acquire)) return null;
         self.startup_credential_task = null;
-        return task.takeOutcome();
+        var task_binding: oauth_session.RouteBinding = .init();
+        const outcome = task.takeOutcome(&task_binding);
+        if (self.vaultEpoch() == self.startup_credential_epoch) {
+            self.route_binding.adoptIfUnbound(&task_binding);
+        }
+        return outcome;
     }
 
     pub fn refreshSelectedCredentialIfNeeded(
@@ -5600,7 +5594,7 @@ pub const Runtime = struct {
         self.dropSelectedCredentialWithEvent(alloc, .invalidated);
     }
 
-    fn dropSelectedCredentialWithEvent(self: *Self, alloc: Allocator, event: auth_vault.Event) void {
+    fn dropSelectedCredentialWithEvent(self: *Self, alloc: Allocator, event: VaultEvent) void {
         var previous_source: ?credentials.Source = null;
         {
             self.selection_mutex.lockUncancelable(io_mod.getIo());
@@ -5614,7 +5608,7 @@ pub const Runtime = struct {
         self.configured_for = null;
         self.credential_failure = null;
         secret.clearActiveHostManagedToken();
-        _ = self.vault.invalidate(previous_source, event);
+        _ = self.invalidateVault(previous_source, event);
     }
 
     /// Drops the current selection and re-runs precedence after the user clears
@@ -5661,7 +5655,7 @@ pub const Runtime = struct {
         if (was_active) {
             self.dropSelectedCredentialWithEvent(alloc, .signed_out);
         } else {
-            _ = self.vault.invalidate(.chatgpt_subscription, .signed_out);
+            _ = self.invalidateVault(.chatgpt_subscription, .signed_out);
         }
         try self.refreshSourceInventory(alloc);
         return was_active or was_available;
@@ -5673,7 +5667,7 @@ pub const Runtime = struct {
         if (was_active) {
             self.dropSelectedCredentialWithEvent(alloc, .signed_out);
         } else {
-            _ = self.vault.invalidate(.grok_subscription, .signed_out);
+            _ = self.invalidateVault(.grok_subscription, .signed_out);
         }
         try self.refreshSourceInventory(alloc);
         return was_active or was_available;
@@ -5687,8 +5681,8 @@ pub const Runtime = struct {
         if (was_active) {
             self.dropSelectedCredentialWithEvent(alloc, .signed_out);
         }
-        _ = self.vault.invalidate(.google_subscription, .signed_out);
-        _ = self.vault.invalidate(.gemini_api_key, .signed_out);
+        _ = self.invalidateVault(.google_subscription, .signed_out);
+        _ = self.invalidateVault(.gemini_api_key, .signed_out);
         try self.refreshSourceInventory(alloc);
         return was_active or was_available;
     }
@@ -5713,7 +5707,7 @@ pub const Runtime = struct {
         if (login_was_active) {
             self.dropSelectedCredentialWithEvent(alloc, .signed_out);
         } else {
-            _ = self.vault.invalidate(.fx_login, .signed_out);
+            _ = self.invalidateVault(.fx_login, .signed_out);
         }
 
         try self.refreshSourceInventoryWithProbe(alloc, ctx, probe);
@@ -10359,4 +10353,137 @@ test "dropTeamSignIn keeps team_sign_in attached with cancel_requested while sav
     try std.testing.expectEqualStrings("team_sso", taken.target.id);
     try std.testing.expect(taken.cancel_requested);
     try std.testing.expect(runtime.team_sign_in == null);
+}
+
+test "StartupCredentialTask stays valid when Runtime moves by value before takeStartupCredentialLoad" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const GateSecretStore = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn secretStore(self: *@This()) host.SecretStore {
+            var store = host.unavailable_secret_store;
+            store.context = self;
+            store.load_fn = load;
+            return store;
+        }
+
+        fn load(raw: ?*anyopaque, _: Allocator) host.SecretStoreLoadError!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.started.store(true, .release);
+            while (!self.release.load(.acquire)) std.Thread.yield() catch {};
+            return null;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    const request: StartupCredentialRequest = .{ .provider = .gateway, .preferred = .stored_key };
+
+    {
+        var gate: GateSecretStore = .{};
+        var moved: Runtime = blk: {
+            var initial: Runtime = .{ .secret_store = gate.secretStore() };
+            errdefer {
+                gate.release.store(true, .release);
+                initial.deinit(alloc);
+            }
+            try std.testing.expect(initial.beginStartupCredentialLoad(request));
+            try waitForPreparationTest(&gate.started);
+            const copy = initial;
+            initial = .{};
+            break :blk copy;
+        };
+        defer moved.deinit(alloc);
+        defer gate.release.store(true, .release);
+
+        gate.release.store(true, .release);
+        try waitForPreparationTest(&moved.startup_credential_task.?.done);
+        var outcome = moved.takeStartupCredentialLoad() orelse return error.TestUnexpectedResult;
+        defer outcome.deinit();
+        try std.testing.expect(!moved.startupCredentialPending());
+    }
+
+    {
+        var gate: GateSecretStore = .{};
+        var moved: Runtime = blk: {
+            var initial: Runtime = .{ .secret_store = gate.secretStore() };
+            errdefer {
+                gate.release.store(true, .release);
+                initial.deinit(alloc);
+            }
+            try std.testing.expect(initial.beginStartupCredentialLoad(request));
+            try waitForPreparationTest(&gate.started);
+            const copy = initial;
+            initial = .{};
+            break :blk copy;
+        };
+        gate.release.store(true, .release);
+        moved.deinit(alloc);
+    }
+}
+
+test "refreshCredentialForRoute accepts expected_team matching team_slug when team_id differs" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    var binding: oauth_session.RouteBinding = .init();
+    const session: oauth_session.Session = .{
+        .issuer = @constCast("https://vercel.com"),
+        .client_id = @constCast("client"),
+        .access_token = @constCast("tok-slug"),
+        .refresh_token = @constCast("refresh-slug"),
+        .expires_at_ms = stored_login_testing.far_future_ms,
+        .scope = @constCast(oauth.default_scope),
+        .token_type = @constCast("Bearer"),
+        .team_id = @constCast("team_1"),
+        .team_slug = @constCast("team-one"),
+        .account_id = @constCast("acct_test_1"),
+    };
+    try oauth_session.saveNewSessionWith(alloc, session, &binding);
+
+    var by_slug = (try refreshCredentialForRoute(
+        oauth_transport.unavailable_provider,
+        alloc,
+        .fx_login,
+        .stored,
+        "acct_test_1",
+        "team-one",
+        null,
+        &binding,
+    )) orelse return error.TestUnexpectedResult;
+    defer by_slug.deinit(alloc);
+    try std.testing.expectEqualStrings("tok-slug", by_slug.token);
+
+    var by_id = (try refreshCredentialForRoute(
+        oauth_transport.unavailable_provider,
+        alloc,
+        .fx_login,
+        .stored,
+        "acct_test_1",
+        "team_1",
+        null,
+        &binding,
+    )) orelse return error.TestUnexpectedResult;
+    defer by_id.deinit(alloc);
+    try std.testing.expectEqualStrings("tok-slug", by_id.token);
+
+    try std.testing.expectError(
+        error.CredentialAuthorityChanged,
+        refreshCredentialForRoute(
+            oauth_transport.unavailable_provider,
+            alloc,
+            .fx_login,
+            .stored,
+            "acct_test_1",
+            "team-two",
+            null,
+            &binding,
+        ),
+    );
 }

@@ -6,9 +6,7 @@ const io_mod = @import("../shared/io.zig");
 const mcp_call_client = @import("../mcp_host/mcp_call_client.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const startup_state = @import("../config/startup_state.zig");
-const api_key_validator = @import("../auth/api_key_validator.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
-const auth_service = @import("../auth/auth_service.zig");
 const chatgpt_oauth = @import("../auth/chatgpt_oauth.zig");
 const google_oauth = @import("../auth/google_oauth.zig");
 const grok_oauth = @import("../auth/grok_oauth.zig");
@@ -82,11 +80,6 @@ const child_env = @import("../child_env/child_env.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
-const default_api_key_validator: api_key_validator.Provider = if (host_target.is_wasm or builtin.is_test)
-    api_key_validator.unavailable_provider
-else
-    @import("../../builtins/gateway.zig").api_key_validator;
-
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -364,7 +357,6 @@ pub const Config = struct {
     process_provider: execution_process_provider.Provider = execution_process_provider.unavailable_provider,
     url_opener: host.UrlOpener,
     secret_store: host.SecretStore,
-    api_key_validator: api_key_validator.Provider = default_api_key_validator,
     prompt_policy: prompt_policy.Policy,
     skill_root_policy: skill_contract.RootPolicy,
     ignored_list_entries: []const []const u8,
@@ -395,28 +387,13 @@ const LoginArgs = struct {
     provider: ?model_provider.ProviderId = null,
     /// Paste an AI Gateway or Gemini API key instead of signing in through the browser.
     api_key: bool = false,
-    /// Read an AI Gateway API key from stdin without requiring a terminal.
-    api_key_stdin: bool = false,
-    /// Store the AI Gateway API key without verifying it online first.
-    skip_verify: bool = false,
-
-    fn usesApiKey(self: LoginArgs) bool {
-        return self.api_key or self.api_key_stdin;
-    }
 };
 
-const LoginFlag = enum { api_key, api_key_stdin, skip_verify };
+const LoginFlag = enum { api_key };
 const login_flag_ids = cli_flags.idTable(LoginFlag, builtin_commands.login_options);
 
-const ParseLoginArgsError = error{
-    InvalidLoginProviderArgs,
-    ApiKeyNeedsVercelOrGoogle,
-    ApiKeyOptionNeedsVercel,
-    SkipVerifyNeedsApiKey,
-};
-
-/// `fx login [<provider>] [--api-key] [--api-key-stdin] [--skip-verify]`, in any order.
-fn parseLoginArgs(rest: []const [:0]const u8) ParseLoginArgsError!LoginArgs {
+/// `fx login [<provider>] [--api-key]`, in either order.
+fn parseLoginArgs(rest: []const [:0]const u8) error{ InvalidLoginProviderArgs, ApiKeyNeedsVercelOrGoogle }!LoginArgs {
     var parsed: LoginArgs = .{};
     var provider_arg: ?[]const u8 = null;
     var parser: cli_flags.Parser = .init(builtin_commands.login_options, rest);
@@ -427,8 +404,6 @@ fn parseLoginArgs(rest: []const [:0]const u8) ParseLoginArgsError!LoginArgs {
         },
         .option => |match| switch (login_flag_ids[match.index].?) {
             .api_key => parsed.api_key = true,
-            .api_key_stdin => parsed.api_key_stdin = true,
-            .skip_verify => parsed.skip_verify = true,
         },
     };
     if (provider_arg) |name| {
@@ -436,35 +411,17 @@ fn parseLoginArgs(rest: []const [:0]const u8) ParseLoginArgsError!LoginArgs {
     }
     const provider = parsed.provider orelse .gateway;
     if (parsed.api_key and provider != .gateway and provider != .google) return error.ApiKeyNeedsVercelOrGoogle;
-    if ((parsed.api_key_stdin or parsed.skip_verify) and provider != .gateway) return error.ApiKeyOptionNeedsVercel;
-    if (parsed.skip_verify and !parsed.usesApiKey()) return error.SkipVerifyNeedsApiKey;
     return parsed;
-}
-
-const TeamsArgs = struct {
-    query: ?[]const u8 = null,
-};
-
-fn parseTeamsArgs(rest: []const [:0]const u8) error{InvalidTeamsArgs}!TeamsArgs {
-    if (rest.len == 0) return .{};
-    if (rest.len > 1) return error.InvalidTeamsArgs;
-    const arg = rest[0];
-    if (arg.len == 0 or arg[0] == '-') return error.InvalidTeamsArgs;
-    return .{ .query = arg };
 }
 
 const TeamPickOutcome = union(enum) {
     selected: usize,
-    not_found,
     empty,
     needs_terminal,
     interactive,
 };
 
-fn chooseCliTeam(teams: []const login_flow.Team, query: ?[]const u8, is_tty: bool) TeamPickOutcome {
-    if (query) |slug| {
-        return if (login_flow.findTeamIndexByQuery(teams, slug)) |idx| .{ .selected = idx } else .not_found;
-    }
+fn chooseCliTeam(teams: []const login_flow.Team, is_tty: bool) TeamPickOutcome {
     if (teams.len == 0) return .empty;
     if (teams.len == 1) return .{ .selected = 0 };
     if (!is_tty) return .needs_terminal;
@@ -472,12 +429,12 @@ fn chooseCliTeam(teams: []const login_flow.Team, query: ?[]const u8, is_tty: boo
 }
 
 /// The provider `fx login` signs in to. With none named, fx asks in a terminal,
-/// as `/login` does in the TUI. `--api-key`, `--api-key-stdin`, pipes, and
-/// scripts keep Vercel, so a run with no terminal never waits on the question
-/// (R5.2). Null when the person leaves the question without a choice.
+/// as `/login` does in the TUI. `--api-key`, pipes, and scripts keep Vercel,
+/// so a run with no terminal never waits on the question (R5.2). Null when
+/// the person leaves the question without a choice.
 fn loginProvider(alloc: Allocator, deps: RunDeps, args: LoginArgs) !?model_provider.ProviderId {
     if (args.provider) |provider| return provider;
-    if (args.usesApiKey()) return .gateway;
+    if (args.api_key) return .gateway;
     return switch (try deps.pick_login_provider(deps.setup_ctx, alloc)) {
         .no_terminal => .gateway,
         .cancelled => null,
@@ -718,7 +675,6 @@ const LoadCatalogStartupStateWithAuthModeFn = *const fn (Allocator, host.SecretS
 const LoadStartupStatusWithAuthModeFn = *const fn (Allocator, host.SecretStore, []const u8, usize, credentials.AuthMode) anyerror!startup_state.StartupStatus;
 const EnvironMapFn = *const fn (?*anyopaque) ?*const std.process.Environ.Map;
 const ReadMaskedKeyFn = *const fn (?*anyopaque, Allocator, WriteFn, ?*anyopaque) anyerror![]u8;
-const ReadStdinKeyFn = *const fn (?*anyopaque, Allocator) anyerror![]u8;
 const SetupTerminalAvailableFn = *const fn (?*anyopaque) error{TerminalHungUp}!bool;
 const StdioHungUpFn = *const fn () bool;
 const LoginProviderChoice = union(enum) {
@@ -748,7 +704,6 @@ const RunDeps = struct {
     summarize_hooks: doctor_runtime.HookSummaryFn = hook_verbs.loadSummary,
     environ_map: EnvironMapFn = environMapDefault,
     read_masked_key: ReadMaskedKeyFn = readMaskedKeyDefault,
-    read_stdin_key: ReadStdinKeyFn = readStdinKeyDefault,
     setup_terminal_available: SetupTerminalAvailableFn = setupTerminalAvailableDefault,
     /// Whether the terminal that stdout or stderr writes to hung up, asked before each `fx mod` change. Tests stand in for it.
     stdio_hung_up: StdioHungUpFn = stdioHungUpDefault,
@@ -1721,10 +1676,6 @@ fn finishFxLogout(
     return if (result.local_durability_failed or clear_failed) .handled_failure else .handled_success;
 }
 
-fn statusAuthLabel(host_managed: bool, auth: auth_runtime.StatusSnapshot) []const u8 {
-    return auth_service.diagnosticsAuthLabel(host_managed, auth.activeSourceLabel());
-}
-
 fn saveGatewayCredentialChoice(
     alloc: Allocator,
     deps: RunDeps,
@@ -1785,7 +1736,6 @@ fn runCliTeams(
     alloc: Allocator,
     cfg: Config,
     deps: RunDeps,
-    query: ?[]const u8,
     validation_context: *CliTeamValidationContext,
     checker: ?login_flow.TeamChecker,
     cancel_flag: *std.atomic.Value(bool),
@@ -1807,8 +1757,7 @@ fn runCliTeams(
         false
     else
         (std.Io.File.stdin().isTty(io_mod.getIo()) catch false) and stdoutIsTerminal(deps);
-    const selected_index: usize = switch (chooseCliTeam(selection.teams.items, query, is_tty)) {
-        .not_found => return error.TeamNotFound,
+    const selected_index: usize = switch (chooseCliTeam(selection.teams.items, is_tty)) {
         .empty => return error.NoTeams,
         .needs_terminal => {
             if (comptime !host_target.is_wasm) {
@@ -2232,6 +2181,7 @@ fn writeProviderLoginFailure(alloc: Allocator, deps: RunDeps, provider: model_pr
         error.ClientIdMissing => "missing FX_OAUTH_CLIENT_ID; configure the fx Vercel App client id first",
         error.AccessDenied, error.ChatGptAuthorizationFailed, error.GrokAuthorizationFailed => "authorization denied",
         error.ExpiredToken, error.LoginTimedOut, error.ChatGptLoginTimedOut, error.GrokLoginTimedOut => "authorization expired; run fx login again",
+        error.NoTeams => "no Vercel teams found",
         error.TeamRequestFailed => "Vercel teams could not be loaded; the current credential is unchanged",
         else => null,
     };
@@ -3039,7 +2989,7 @@ fn runNonInteractiveWithDeps(
                 result,
                 clear_failed,
                 gateway_endpoint.logoutNote(),
-                auth_service.remainingGatewayEnvWarning(),
+                credentials.remainingGatewayEnvWarning(),
             );
             if (!result.remote_revocation_failed and !clear_failed) {
                 try retryKeptSignOuts(alloc, cfg, deps, &hangup_watch, .gateway);
@@ -3047,10 +2997,10 @@ fn runNonInteractiveWithDeps(
             return outcome;
         },
         .teams => |rest| {
-            const teams_args = parseTeamsArgs(rest) catch {
-                try writeStderr(deps, "usage: fx teams [slug]\n");
+            if (rest.len != 0) {
+                try writeStderr(deps, "usage: fx teams\n");
                 return usage_failure;
-            };
+            }
             if (cfg.auth_mode == .host_managed) {
                 try writeHostManagedAuthResult(deps);
                 return .handled_success;
@@ -3077,7 +3027,6 @@ fn runNonInteractiveWithDeps(
                 alloc,
                 cfg,
                 deps,
-                teams_args.query,
                 &validation_context,
                 if (team_check) |*check| check.checker() else null,
                 &hangup_watch.cancel,
@@ -3090,14 +3039,8 @@ fn runNonInteractiveWithDeps(
                 if (hangup_watch.hungUp()) return error.TerminalHungUp;
                 if (isTerminalOrOutputGone(err)) return err;
                 if (err == error.TeamsRequireTerminal) {
-                    try writeStderr(deps, "fx teams: an interactive terminal is required to choose from multiple teams; pass a team slug or ID\nusage: fx teams [slug]\n");
+                    try writeStderr(deps, "fx teams: an interactive terminal is required to choose from multiple teams\n");
                     return usage_failure;
-                }
-                if (err == error.TeamNotFound) {
-                    const text = try alloc.print("fx teams: Vercel team \"{f}\" not found\n", .{text_utils.terminalSafe(teams_args.query.?)});
-                    defer alloc.free(text);
-                    try writeStderr(deps, text);
-                    return .handled_failure;
                 }
                 const message = switch (err) {
                     error.NoSession => "fx teams: run fx login first\n",
@@ -3184,7 +3127,7 @@ fn runNonInteractiveWithDeps(
                 try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .status, "status", err, rest);
                 return usage_failure;
             };
-            const host_managed = cfg.auth_mode == .host_managed or auth_service.hostManagedFromEnv();
+            const host_managed = cfg.auth_mode == .host_managed or (credentials.parseAuthMode(io_mod.getenv("FX_AUTH_MODE")) catch .local) == .host_managed;
             var startup = if (host_managed)
                 try deps.load_startup_status_with_auth_mode(
                     alloc,
@@ -3989,12 +3932,6 @@ fn writeStderr(deps: RunDeps, text: []const u8) !void {
     try deps.write_stderr(deps.stderr_ctx, text);
 }
 
-const PasteSetupOptions = struct {
-    from_stdin: bool = false,
-    skip_verify: bool = false,
-    validator: api_key_validator.Provider = default_api_key_validator,
-};
-
 /// Reads and stores an AI Gateway API key, then activates `stored_key`.
 /// `command` names the command in failure messages, such as `fx login`.
 fn runPasteSetup(
@@ -4002,60 +3939,33 @@ fn runPasteSetup(
     secret_store: host.SecretStore,
     deps: RunDeps,
     command: []const u8,
-    options: PasteSetupOptions,
 ) !bool {
-    var stored_interactively = false;
-    if (!options.from_stdin) {
-        if (!try deps.setup_terminal_available(deps.setup_ctx)) {
-            try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
-            return false;
-        }
+    if (!try deps.setup_terminal_available(deps.setup_ctx)) {
+        try writePasteFailure(alloc, deps, command, "an interactive terminal is required to paste an API key");
+        return false;
+    }
 
-        try writeStderr(deps, "Paste AI Gateway API key (input hidden): ");
-        stored_interactively = secret_store.storeInteractive() catch |err| {
+    try writeStderr(deps, "Paste AI Gateway API key (input hidden): ");
+    const stored_interactively = secret_store.storeInteractive() catch |err| {
+        if (isTerminalOrOutputGone(err)) return err;
+        try writeStderr(deps, "\n");
+        try writePasteFailure(alloc, deps, command, "API key was not saved");
+        return false;
+    };
+    if (!stored_interactively) {
+        const key = deps.read_masked_key(
+            deps.setup_ctx,
+            alloc,
+            deps.write_stderr,
+            deps.stderr_ctx,
+        ) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             try writeStderr(deps, "\n");
             try writePasteFailure(alloc, deps, command, "API key was not saved");
             return false;
         };
-    }
-    if (!stored_interactively) {
-        const key = (if (options.from_stdin)
-            deps.read_stdin_key(deps.setup_ctx, alloc)
-        else
-            deps.read_masked_key(
-                deps.setup_ctx,
-                alloc,
-                deps.write_stderr,
-                deps.stderr_ctx,
-            )) catch |err| {
-            if (isTerminalOrOutputGone(err)) return err;
-            if (!options.from_stdin) try writeStderr(deps, "\n");
-            try writePasteFailure(alloc, deps, command, "API key was not saved");
-            return false;
-        };
         defer secret.zeroAndFree(alloc, key);
-        if (!options.from_stdin) try writeStderr(deps, "\n");
-        if (!gateway_endpoint.isSet() and !options.skip_verify) {
-            switch (options.validator.validate(alloc, key)) {
-                .accepted => {},
-                .refused => {
-                    try writePasteFailure(alloc, deps, command, "the AI Gateway refused that API key; nothing was stored");
-                    return false;
-                },
-                .unavailable => |cause| {
-                    const reason = if (cause) |err| auth_runtime.signInFailureReason(.stored_key, err) else null;
-                    if (reason) |text| {
-                        const detail = try alloc.print("could not verify that API key with AI Gateway: {s}; nothing was stored (pass --skip-verify to save anyway)", .{text});
-                        defer alloc.free(detail);
-                        try writePasteFailure(alloc, deps, command, detail);
-                    } else {
-                        try writePasteFailure(alloc, deps, command, "could not verify that API key with AI Gateway; nothing was stored (pass --skip-verify to save anyway)");
-                    }
-                    return false;
-                },
-            }
-        }
+        try writeStderr(deps, "\n");
         secret_store.store(alloc, key) catch |err| {
             if (isTerminalOrOutputGone(err)) return err;
             if (err == error.StoredKeyUnsupportedForKeychain) {
@@ -4152,8 +4062,6 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
     const login_args = parseLoginArgs(rest) catch |err| {
         switch (err) {
             error.ApiKeyNeedsVercelOrGoogle => try writeStderr(deps, "fx login: --api-key works only with vercel or google\n"),
-            error.ApiKeyOptionNeedsVercel => try writeStderr(deps, "fx login: --api-key-stdin and --skip-verify work only with vercel\n"),
-            error.SkipVerifyNeedsApiKey => try writeStderr(deps, "fx login: --skip-verify requires --api-key or --api-key-stdin\n"),
             error.InvalidLoginProviderArgs => {
                 try writeFlagFailure(alloc, deps, .login, rest);
                 try writeStderr(deps, "usage: fx " ++ builtin_commands.login_usage ++ "\n");
@@ -4169,15 +4077,11 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
         try writeStderr(deps, "fx login: no provider selected\n");
         return .handled_failure;
     };
-    if (login_args.usesApiKey()) {
+    if (login_args.api_key) {
         const saved = if (login_provider == .google)
             try runGeminiPasteSetup(alloc, deps, "fx login google")
         else
-            try runPasteSetup(alloc, cfg.secret_store, deps, "fx login", .{
-                .from_stdin = login_args.api_key_stdin,
-                .skip_verify = login_args.skip_verify,
-                .validator = cfg.api_key_validator,
-            });
+            try runPasteSetup(alloc, cfg.secret_store, deps, "fx login");
         if (saved and login_provider != .google) {
             try writeNoteLine(deps, gateway_endpoint.inUseNote());
             try warnIfWorkspaceOverridesCredentialSource(alloc, deps, .gateway, .stored_key);
@@ -4546,37 +4450,6 @@ fn setupTerminalAvailableDefault(_: ?*anyopaque) error{TerminalHungUp}!bool {
         error.TerminalHungUp => return error.TerminalHungUp,
     };
     return true;
-}
-
-fn readStdinKeyDefault(_: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
-    return readStdinKeyFromFile(alloc, std.Io.File.stdin());
-}
-
-fn readStdinKeyFromFile(alloc: Allocator, file: std.Io.File) anyerror![]u8 {
-    // Allow slightly more than max_key_bytes so a trailing CRLF on an 8 KiB key still fits.
-    const read_limit = gateway_endpoint.max_key_bytes + 4;
-    const buf = try alloc.alloc(u8, read_limit + 1);
-    defer secret.zeroAndFree(alloc, buf);
-    const io = io_mod.getIo();
-    var len: usize = 0;
-    while (len < buf.len) {
-        const n = file.readStreaming(io, &.{buf[len..]}) catch |err| {
-            if (comptime builtin.target.os.tag != .windows) {
-                if (terminal_hangup.terminalGone(file.handle, err)) return error.TerminalHungUp;
-            }
-            return err;
-        };
-        if (n == 0) break;
-        len += n;
-    }
-    if (len == buf.len) return error.SetupKeyTooLong;
-    const trimmed = std.mem.trim(u8, buf[0..len], " \t\r\n");
-    if (trimmed.len == 0) return error.SetupCancelled;
-    if (trimmed.len > gateway_endpoint.max_key_bytes) return error.SetupKeyTooLong;
-    for (trimmed) |byte| {
-        if (byte < 0x20 or byte == 0x7f) return error.InvalidApiKey;
-    }
-    return try alloc.dupe(u8, trimmed);
 }
 
 fn readMaskedKeyDefault(
@@ -7463,7 +7336,7 @@ const DoctorProbes = struct {
         const probe_alloc = std.heap.c_allocator;
         const startup = try probe_alloc.create(startup_state.StartupState);
         var sign_in_transport = self.hangup_watch.signInTransport(cfg.gateway_provider.oauth_transport);
-        const host_managed = cfg.auth_mode == .host_managed or auth_service.hostManagedFromEnv();
+        const host_managed = cfg.auth_mode == .host_managed or (credentials.parseAuthMode(io_mod.getenv("FX_AUTH_MODE")) catch .local) == .host_managed;
         startup.* = (if (host_managed)
             deps.load_catalog_startup_state_with_auth_mode(probe_alloc, cfg.secret_store, cfg.default_model, cfg.default_agent_step_limit, .host_managed, null, null)
         else
@@ -7813,7 +7686,7 @@ fn runDoctor(alloc: Allocator, cfg: Config, deps: RunDeps, opts: DoctorOptions) 
             .areas = opts.areas,
             .tools = cfg.tool_set.registry,
             .mcp_servers = mcp_servers,
-            .auth_mode = if (cfg.auth_mode == .host_managed or auth_service.hostManagedFromEnv()) .host_managed else .local,
+            .auth_mode = if (cfg.auth_mode == .host_managed or (credentials.parseAuthMode(io_mod.getenv("FX_AUTH_MODE")) catch .local) == .host_managed) .host_managed else .local,
         },
     );
     defer snapshot.deinit(alloc);
@@ -11627,13 +11500,11 @@ const CaptureOutput = struct {
     stderr: std.Io.Writer.Allocating,
     setup_store_calls: usize = 0,
     setup_read_calls: usize = 0,
-    setup_stdin_read_calls: usize = 0,
     setup_value_matched: bool = false,
     setup_interactive_store: bool = false,
     setup_terminal: bool = true,
     setup_terminal_hung_up: bool = false,
     setup_key_override: ?[]const u8 = null,
-    setup_stdin_key_override: ?[]const u8 = null,
     setup_store_err: ?host.SecretStoreWriteError = null,
     gemini_interactive: bool = false,
     gemini_interactive_calls: usize = 0,
@@ -11662,7 +11533,6 @@ const CaptureOutput = struct {
             .write_stdout = captureStdout,
             .write_stderr = captureStderr,
             .read_masked_key = captureReadMaskedKey,
-            .read_stdin_key = captureReadStdinKey,
             .status_hooks = statusHooksNotChecked,
             .summarize_hooks = summarizeHooksNone,
             .setup_terminal_available = captureSetupTerminalAvailable,
@@ -11727,15 +11597,6 @@ fn captureReadMaskedKey(
     const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
     capture.setup_read_calls += 1;
     return alloc.dupe(u8, capture.setup_key_override orelse "paste-only-test-key");
-}
-
-fn captureReadStdinKey(
-    ctx: ?*anyopaque,
-    alloc: Allocator,
-) ![]u8 {
-    const capture: *CaptureOutput = @ptrCast(@alignCast(ctx.?));
-    capture.setup_stdin_read_calls += 1;
-    return alloc.dupe(u8, capture.setup_stdin_key_override orelse capture.setup_key_override orelse "paste-only-test-key");
 }
 
 fn captureSecretStoreLoad(
@@ -11969,10 +11830,6 @@ fn unexpectedAcpRunForTest(_: ?*anyopaque, _: Allocator, _: acp_runner.Config) a
     return error.TestUnexpectedAcpRun;
 }
 
-fn acceptApiKeyForTest(_: ?*anyopaque, _: Allocator, _: []const u8) api_key_validator.Result {
-    return .accepted;
-}
-
 fn testConfig() Config {
     return .{
         .version = "0.0.0",
@@ -11986,7 +11843,6 @@ fn testConfig() Config {
         .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
         .url_opener = host.unavailable_url_opener,
         .secret_store = host.unavailable_secret_store,
-        .api_key_validator = .{ .validate_fn = acceptApiKeyForTest },
         .prompt_policy = .{ .system_prompt = "system" },
         .skill_root_policy = .{ .managed_root_source = .global_fx },
         .ignored_list_entries = &.{},
@@ -12553,88 +12409,19 @@ test "promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on ev
     try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave, &one_shot));
 }
 
-test "parseLoginArgs supports --api-key-stdin and --skip-verify for vercel only" {
-    try std.testing.expectEqual(LoginArgs{ .api_key_stdin = true }, try parseLoginArgs(&.{"--api-key-stdin"}));
-    try std.testing.expectEqual(LoginArgs{ .provider = .gateway, .api_key_stdin = true, .skip_verify = true }, try parseLoginArgs(&.{ "vercel", "--api-key-stdin", "--skip-verify" }));
-    try std.testing.expectEqual(LoginArgs{ .api_key = true, .skip_verify = true }, try parseLoginArgs(&.{ "--skip-verify", "--api-key" }));
-    try std.testing.expectError(error.SkipVerifyNeedsApiKey, parseLoginArgs(&.{"--skip-verify"}));
-    try std.testing.expectError(error.ApiKeyOptionNeedsVercel, parseLoginArgs(&.{ "google", "--api-key-stdin" }));
-    try std.testing.expectError(error.ApiKeyOptionNeedsVercel, parseLoginArgs(&.{ "google", "--api-key", "--skip-verify" }));
-    try std.testing.expectError(error.ApiKeyOptionNeedsVercel, parseLoginArgs(&.{ "codex", "--api-key-stdin" }));
-}
-
-test "login --api-key-stdin validates online without a terminal and honors --skip-verify" {
+test "fx teams rejects extra args and chooseCliTeam gates non-TTY after single-team" {
     const alloc = std.testing.allocator;
-    const Validator = struct {
-        calls: usize = 0,
-        result: api_key_validator.Result = .accepted,
-
-        fn validate(raw: ?*anyopaque, _: Allocator, _: []const u8) api_key_validator.Result {
-            const self: *@This() = @ptrCast(@alignCast(raw.?));
-            self.calls += 1;
-            return self.result;
-        }
-    };
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    var environ = std.process.Environ.Map.init(alloc);
-    defer environ.deinit();
-    try putGeminiTestHome(&environ, home);
-    defer io_mod.resetEnvironForTest();
-
-    // Refused key is not stored.
-    {
+    for ([_][]const [:0]const u8{
+        &.{ "teams", "team-alpha" },
+        &.{ "teams", "a", "b" },
+        &.{ "teams", "--bogus" },
+    }) |args| {
         var capture = CaptureOutput.init(alloc);
         defer capture.deinit();
-        capture.setup_terminal = false;
-        capture.setup_interactive_store = true;
-        capture.setup_stdin_key_override = "vck_bad_test_key";
-        var validator: Validator = .{ .result = .refused };
-        var cfg = testConfig();
-        cfg.secret_store = capture.secretStore();
-        cfg.api_key_validator = .{ .context = &validator, .validate_fn = Validator.validate };
-
-        const result = try runIfRequestedWithDeps(alloc, &.{ "login", "vercel", "--api-key-stdin" }, cfg, capture.deps());
-        try std.testing.expectEqual(RunResult.handled_failure, result);
-        try std.testing.expectEqual(@as(usize, 1), validator.calls);
-        try std.testing.expectEqual(@as(usize, 1), capture.setup_stdin_read_calls);
-        try std.testing.expectEqual(@as(usize, 0), capture.setup_read_calls);
-        try std.testing.expectEqual(@as(usize, 0), capture.setup_store_calls);
-        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "refused") != null);
-        try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "vck_bad_test_key") == null);
+        const result = try runIfRequestedWithDeps(alloc, args, testConfig(), capture.deps());
+        try std.testing.expectEqual(usage_failure, result);
+        try std.testing.expectEqualStrings("usage: fx teams\n", capture.stderr.written());
     }
-
-    // --skip-verify skips the validator and saves without a terminal.
-    {
-        var capture = CaptureOutput.init(alloc);
-        defer capture.deinit();
-        capture.setup_terminal = false;
-        capture.setup_interactive_store = true;
-        capture.setup_key_override = "vck_skip_test_key";
-        capture.setup_stdin_key_override = "vck_skip_test_key";
-        var validator: Validator = .{ .result = .refused };
-        var cfg = testConfig();
-        cfg.secret_store = capture.secretStore();
-        cfg.api_key_validator = .{ .context = &validator, .validate_fn = Validator.validate };
-
-        const result = try runIfRequestedWithDeps(alloc, &.{ "login", "vercel", "--api-key-stdin", "--skip-verify" }, cfg, capture.deps());
-        try std.testing.expectEqual(RunResult.handled_success, result);
-        try std.testing.expectEqual(@as(usize, 0), validator.calls);
-        try std.testing.expectEqual(@as(usize, 1), capture.setup_store_calls);
-        try std.testing.expect(capture.setup_value_matched);
-        try std.testing.expectEqualStrings("", capture.stderr.written());
-    }
-}
-
-test "parseTeamsArgs and chooseCliTeam gate non-TTY after single-team and explicit slug" {
-    try std.testing.expectEqual(TeamsArgs{}, try parseTeamsArgs(&.{}));
-    try std.testing.expectEqualStrings("team-alpha", (try parseTeamsArgs(&.{"team-alpha"})).query.?);
-    try std.testing.expectError(error.InvalidTeamsArgs, parseTeamsArgs(&.{ "a", "b" }));
-    try std.testing.expectError(error.InvalidTeamsArgs, parseTeamsArgs(&.{"--bogus"}));
-    try std.testing.expectError(error.InvalidTeamsArgs, parseTeamsArgs(&.{""}));
 
     const one = [_]login_flow.Team{
         .{ .id = @constCast("team_1"), .slug = @constCast("alpha"), .name = @constCast("Alpha") },
@@ -12643,13 +12430,10 @@ test "parseTeamsArgs and chooseCliTeam gate non-TTY after single-team and explic
         .{ .id = @constCast("team_1"), .slug = @constCast("alpha"), .name = @constCast("Alpha") },
         .{ .id = @constCast("team_2"), .slug = @constCast("beta"), .name = @constCast("Beta") },
     };
-    try std.testing.expectEqual(TeamPickOutcome.empty, chooseCliTeam(&.{}, null, false));
-    try std.testing.expectEqual(TeamPickOutcome.not_found, chooseCliTeam(&.{}, "alpha", false));
-    try std.testing.expectEqual(TeamPickOutcome{ .selected = 0 }, chooseCliTeam(&one, null, false));
-    try std.testing.expectEqual(TeamPickOutcome{ .selected = 1 }, chooseCliTeam(&two, "beta", false));
-    try std.testing.expectEqual(TeamPickOutcome.not_found, chooseCliTeam(&two, "missing", true));
-    try std.testing.expectEqual(TeamPickOutcome.needs_terminal, chooseCliTeam(&two, null, false));
-    try std.testing.expectEqual(TeamPickOutcome.interactive, chooseCliTeam(&two, null, true));
+    try std.testing.expectEqual(TeamPickOutcome.empty, chooseCliTeam(&.{}, false));
+    try std.testing.expectEqual(TeamPickOutcome{ .selected = 0 }, chooseCliTeam(&one, false));
+    try std.testing.expectEqual(TeamPickOutcome.needs_terminal, chooseCliTeam(&two, false));
+    try std.testing.expectEqual(TeamPickOutcome.interactive, chooseCliTeam(&two, true));
 }
 
 test "finishFxLogout emits remote revocation warning before returning handled_failure on clear error and prints remaining env warning" {
@@ -12676,9 +12460,6 @@ test "finishFxLogout emits remote revocation warning before returning handled_fa
 
 test "status reports host managed label when auth_mode is host_managed" {
     const alloc = std.testing.allocator;
-    try std.testing.expectEqualStrings(auth_service.host_managed_auth_label, statusAuthLabel(true, .{}));
-    try std.testing.expectEqualStrings("missing", statusAuthLabel(false, .{}));
-
     const Stub = struct {
         fn load(a: Allocator, store: host.SecretStore, model: []const u8, limit: usize, _: credentials.AuthMode) !startup_state.StartupStatus {
             return stubLoadStartupStatus(a, store, model, limit);

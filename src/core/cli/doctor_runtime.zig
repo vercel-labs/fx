@@ -6,7 +6,6 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
 const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
-const auth_service = @import("../auth/auth_service.zig");
 const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -214,7 +213,7 @@ pub fn collect(
         mutable_paths.deinit(alloc);
     }
 
-    const host_managed = options.auth_mode == .host_managed or auth_service.hostManagedFromEnv();
+    const host_managed = options.auth_mode == .host_managed or (credentials.parseAuthMode(io_mod.getenv("FX_AUTH_MODE")) catch .local) == .host_managed;
     var detailed = config_runtime.loadMergedSettingsDetailed(alloc, snapshot.workspace_root) catch |err| {
         // Settings are unreadable, so no remembered choice is available to honour.
         snapshot.auth = if (host_managed)
@@ -564,7 +563,7 @@ fn appendAuthCheck(
         try checks.append(alloc, .{
             .name = .auth,
             .status = .ok,
-            .detail = auth_service.diagnosticsAuthLabel(true, auth.activeSourceLabel()),
+            .detail = credentials.host_managed_auth_label,
         });
         return;
     }
@@ -2428,14 +2427,14 @@ test "doctor reports host managed auth as ok in snapshot checks and JSON" {
     defer snapshot.deinit(alloc);
 
     try std.testing.expectEqual(credentials.Source.host_managed, snapshot.auth.active_source.?);
-    try std.testing.expectEqualStrings(auth_service.host_managed_auth_label, snapshot.auth.activeSourceLabel());
+    try std.testing.expectEqualStrings(credentials.host_managed_auth_label, snapshot.auth.activeSourceLabel());
 
     var saw_auth = false;
     for (snapshot.checks) |entry| {
         if (entry.name == .auth) {
             saw_auth = true;
             try std.testing.expectEqual(CheckStatus.ok, entry.status);
-            try std.testing.expectEqualStrings(auth_service.host_managed_auth_label, entry.detail);
+            try std.testing.expectEqualStrings(credentials.host_managed_auth_label, entry.detail);
             try std.testing.expectEqual(@as(?[]const u8, null), entry.fix);
         }
     }

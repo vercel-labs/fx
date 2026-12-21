@@ -70,7 +70,7 @@ describe("TUI gateway base URL", () => {
         const value = "https://user:tok_test_W0@example.com/v1?q=zig&token=tok_test_W1";
         tui = await TmuxSession.create({ cwd: workspace, env: tuiEnv(home, gateway, value), width: 240, height: 30 });
         await tui.waitForText(
-          "FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted] is ignored: it is not an http:// address",
+          "FX_GATEWAY_BASE_URL=https://[redacted]@example.com is ignored: it is not an http:// address",
           20000,
         );
         await tui.waitForComposer(15000);

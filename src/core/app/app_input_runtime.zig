@@ -3467,8 +3467,12 @@ pub fn Runtime(comptime App: type) type {
             // (`composer_menu.SignInPicker.place`): an edit it never saw
             // does not close it.
             if (composer_menus.signInPlace(app, agent) == .hidden) return false;
-            cancelPromptRetryAfterAuth(app, agent);
+            // Capture the sign-in target before closing, and close before
+            // cancelling auth retry so `.change_team` does not leave
+            // `retry_after_auth` stuck (`cancelPromptRetryAfterAuth`).
+            const target_agent = signInAgent(app, agent);
             app.auth.closePicker(app.alloc);
+            cancelPromptRetryAfterAuth(app, target_agent);
             // Now, not at the next tick: Ctrl+X over a prompt that covers the
             // key field opens the agent list next, which would set the line
             // aside as the draft.
@@ -5260,6 +5264,16 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeClear(app);
                 _ = disarmEscapeInterrupt(app, "fork_question");
                 return;
+            }
+            if (comptime @hasField(App, "auth")) {
+                if (authPickerShows(app, agent) and
+                    try app_auth_runtime.Runtime(App).handleSignInEscape(app, signInAgent(app, agent)))
+                {
+                    _ = disarmEscapeClear(app);
+                    _ = disarmEscapeInterrupt(app, "sign_in");
+                    app.shell.render_requests.request(.footer);
+                    return;
+                }
             }
             if (was_cancel_pending) {
                 if (prompt_shows and agent.question_prompt.isActive()) {
@@ -29925,4 +29939,43 @@ test "active paste fast path reconciles file picker, model picker, and restored 
         try std.testing.expect(fc.active);
         try std.testing.expectEqualStrings("src/main", fc.raw_query[0..fc.raw_len]);
     }
+}
+
+test "dismissAuthPickerForComposerEdit closes picker before cancelling retry_after_auth on change_team" {
+    const Stage = enum { root, change_team };
+    const DismissAgent = struct {
+        retry_after_auth: bool = true,
+    };
+    const DismissApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: DismissAgent = .{},
+        sub_agent: DismissAgent = .{},
+        closed_before_cancel: bool = false,
+        auth: struct {
+            active: bool = true,
+            stage: Stage = .change_team,
+
+            pub fn pickerView(self: *const @This()) struct { active: bool, stage: Stage } {
+                return .{ .active = self.active, .stage = self.stage };
+            }
+            pub fn closePicker(self: *@This(), _: std.mem.Allocator) void {
+                self.active = false;
+            }
+        } = .{},
+
+        pub fn signInAgentFor(self: *@This(), _: *DismissAgent) *DismissAgent {
+            return if (self.auth.active) &self.sub_agent else &self.main_agent;
+        }
+        pub fn cancelPromptRetryAfterAuth(self: *@This(), target: *DismissAgent) void {
+            if (self.auth.active and self.auth.stage == .change_team) return;
+            self.closed_before_cancel = !self.auth.active;
+            target.retry_after_auth = false;
+        }
+    };
+    var app: DismissApp = .{};
+    try std.testing.expect(Runtime(DismissApp).dismissAuthPickerForComposerEdit(&app, &app.main_agent));
+    try std.testing.expect(!app.auth.active);
+    try std.testing.expect(app.closed_before_cancel);
+    try std.testing.expect(!app.sub_agent.retry_after_auth);
+    try std.testing.expect(app.main_agent.retry_after_auth);
 }

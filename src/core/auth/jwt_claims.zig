@@ -79,13 +79,13 @@ fn fuzzJwtClaimsParse(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "jwt_claims_parse: JWT claims parser decodes or refuses fuzzed tokens cleanly" {
     try std.testing.fuzz({}, fuzzJwtClaimsParse, .{
-        .corpus = &@import("fuzz_seed").slices(.{
+        .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "a.b",
             "a.b.c",
             "a.b.c.d",
             "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhY2N0XzEifQ.sig",
             "eyJhbGciOiJSUzI1NiJ9.W10.sig",
-        }),
+        }) ++ @import("fuzz_corpus").jwt_claims_parse.*),
     });
 }
