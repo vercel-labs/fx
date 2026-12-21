@@ -100,19 +100,26 @@ const Read = union(enum) {
     none,
     /// The data has a block that fx would not have written.
     invalid,
+    /// The data has a block from the retired `mod` source; callers fail closed
+    /// so resuming cannot drop saved restrictions by reloading another profile
+    /// of the same name.
+    retired,
     started: StartedWith,
 };
 
 /// The block in a spawn line's `data`, if fx wrote it. What it accepts is a
 /// block whose parsed value is what `encode` gives for what it says: the same
 /// keys in the same order with values fx can write. Another JSON spelling of
-/// that value, with spaces or `\u` escapes, reads the same. Anything else, such
-/// as a version fx does not know, an unknown key, a mode on a repository's
-/// profile, or a repeated key anywhere in the data, reads as `.invalid`, and
-/// the child is treated as if it had none. A repeated key is the one way saved
-/// data fails to parse and still gets here: data cut short breaks its log line,
-/// which fx refuses with the whole session, and a repeated key in a field the
-/// child's own load reads fails that load first. The result belongs to `arena`.
+/// that value, with spaces or `\u` escapes, reads the same. A block from the
+/// retired `mod` source reads as `.retired` so callers leave the child out
+/// instead of reloading a same-named profile from another source. Anything
+/// else, such as a version fx does not know, an unknown key, a mode on a
+/// repository's profile, or a repeated key anywhere in the data, reads as
+/// `.invalid`, and the child is treated as if it had none. A repeated key is
+/// the one way saved data fails to parse and still gets here: data cut short
+/// breaks its log line, which fx refuses with the whole session, and a
+/// repeated key in a field the child's own load reads fails that load first.
+/// The result belongs to `arena`.
 pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     const root = std.json.parseFromSliceLeaky(std.json.Value, arena, spawn_data, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -120,6 +127,7 @@ pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     };
     if (root != .object) return .none;
     const block = root.object.get(key) orelse return .none;
+    if (isRetiredSource(block)) return .retired;
     const started = (try extract(arena, block)) orelse return .invalid;
     const canonical = try encode(arena, started);
     if (!fits(canonical)) return .invalid;
@@ -127,6 +135,12 @@ pub fn read(arena: Allocator, spawn_data: []const u8) Allocator.Error!Read {
     text_utils.writeJsonCompact(block, &again.writer) catch return error.OutOfMemory;
     if (!std.mem.eql(u8, again.written(), canonical)) return .invalid;
     return .{ .started = started };
+}
+
+fn isRetiredSource(block: std.json.Value) bool {
+    if (block != .object) return false;
+    const from = block.object.get("from") orelse return false;
+    return from == .string and std.mem.eql(u8, from.string, "mod");
 }
 
 fn extract(arena: Allocator, block: std.json.Value) Allocator.Error!?StartedWith {
@@ -280,7 +294,6 @@ test "a block fx would not write reads as invalid" {
         // No source, or one fx does not have.
         "{\"v\":1}",
         "{\"v\":1,\"from\":\"elsewhere\"}",
-        "{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\"}",
         // A key fx does not write.
         "{\"v\":1,\"from\":\"home\",\"model\":\"openai/gpt-5\"}",
         // A repository's or fx's own profile never sets a mode.
@@ -318,6 +331,20 @@ test "a block fx would not write reads as invalid" {
     // without one.
     try testing.expectEqual(Read.invalid, try read(arena, "{\"extra\":1,\"extra\":2,\"started_with\":{\"v\":1,\"from\":\"home\"}}"));
     try testing.expectEqual(Read.none, try read(arena, "{\"extra\":1,\"extra\":2}"));
+}
+
+test "a block from the retired mod source reads as retired" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\"}",
+        "{\"v\":1,\"from\":\"m\\u006fd\",\"mod\":\"alpha\",\"tools\":[\"read_file\"]}",
+        "{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"mcp_servers\":[\"github\"]}",
+    }) |block| {
+        const spawn = try arena.print("{{\"fingerprint\":\"ab\",\"started_with\":{s}}}", .{block});
+        try testing.expectEqual(Read.retired, try read(arena, spawn));
+    }
 }
 
 test "a block spelled with spaces or escapes reads as the block it says, and is written back as fx writes it" {
@@ -371,7 +398,7 @@ fn fuzzRead(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [subagent_started_with_buffer_bytes]u8 = undefined;
     const spawn = buffer[0..smith.slice(&buffer)];
     switch (try read(arena, spawn)) {
-        .none, .invalid => {},
+        .none, .invalid, .retired => {},
         .started => |started| {
             // What is accepted is what `encode` writes: it fits, a mode only
             // comes with a profile of the user's own, and fx's own set no lists.
