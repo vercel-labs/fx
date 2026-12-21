@@ -9,6 +9,7 @@ import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
 const { bunSpawnFx } = await import("./fx-spawn");
+const { makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const checkpointMarker = "fx-compactor-v1\n";
 
 // A final reply with no usage. fakeGatewayFinalText reports 3 input tokens,
@@ -144,7 +145,7 @@ const BIG_REPLY = Array.from({ length: 14_000 }, (_, n) => `Reference line ${n}:
 type Script = (request: any, raw: string, phase: string) => Response;
 
 async function toolboxRun(model: string, label: string, phases: { phase: string; prompt: string; resume: boolean; env?: Record<string, string>; before?: (home: string) => void }[], script: Script, exitCode = 0) {
-  const root = mkdtempSync(join(tmpdir(), "fx-toolbox-menu-")), home = join(root, "home"), cwd = join(root, "workspace");
+  const root = makeSkillFixtureRoot(), home = join(root, "home"), cwd = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   mkdirSync(cwd, { mode: 0o700 });
   writeFileSync(join(cwd, "notes.txt"), "TOOLBOX_MENU_NOTES\n");

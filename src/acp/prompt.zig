@@ -2625,6 +2625,7 @@ fn handleManualCompact(
             .trace_ctx = .{ .turn_id = ctx.user_turn_id },
             .toolbox_menu = toolbox_menu,
             .toolbox_name = toolbox.call_name,
+            .toolbox_opened = toolbox.resultKind,
             .fold_every_turn = refold != null,
         },
     }) catch |err| {

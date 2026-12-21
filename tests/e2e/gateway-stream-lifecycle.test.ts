@@ -22,7 +22,7 @@ import {
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
   AMBIGUOUS_CAPABILITY_CLAUSES,
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -158,12 +158,12 @@ type FixtureRoot = {
 
 type GatewayFixture = ReturnType<typeof startDynamicFakeGateway>;
 
-function createFixtureRoot(label: string): FixtureRoot {
+function createFixtureRoot(_label: string, workspaceName = "workspace"): FixtureRoot {
   // Keep the root under /tmp with a short prefix so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", `fx-gw-${label}-`)));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   try {
     const home = join(root, "home");
-    const workspace = join(root, "workspace");
+    const workspace = join(root, workspaceName);
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace, { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
@@ -1463,8 +1463,8 @@ describe("gateway stream lifecycle", () => {
       expect(mixed).not.toContain("tool call");
       await tui.sendKeys("C-o");
       await tui.waitForText("Could not load status-duplicate", 5_000);
-      const details = await tui.waitForText("duplicate-a", 5_000);
       // At 48 columns a long path wraps inside itself under the indent.
+      const details = await tui.waitForPane((pane) => pane.replace(/\n {4}/g, "").includes("duplicate-a"), 5_000);
       expect(details.replace(/\n {4}/g, "")).toContain("duplicate-b");
       await tui.sendKeys("C-o");
       await tui.waitForComposer(5_000);
@@ -3187,21 +3187,26 @@ describe("gateway stream lifecycle", () => {
         expect(gateway.requests).toHaveLength(2);
 
         await tui.sendKeys("C-o");
-        const full = await tui.waitForPane(
-          (text) =>
-            text.includes(" (too large); ") &&
-            text.includes(" (too many files apply); "),
+        const normalize = (text: string) => text.replace(/\s+/g, " ");
+        const full = normalize(await tui.waitForPane(
+          (text) => {
+            const flat = normalize(text);
+            return flat.includes(" (too large); ") &&
+              flat.includes(" (too many files apply); ");
+          },
           15_000,
-        );
+        ));
         expect(full.indexOf(" (too large); ")).toBeLessThan(
           full.indexOf(" (too many files apply); "),
         );
         await tui.sendKeys("C-o");
         await tui.waitForPane(
-          (text) =>
-            text.includes("PROJECT_OMISSION_TUI_COMPLETE") &&
-            !text.includes(" (too large); ") &&
-            !text.includes(" (too many files apply); "),
+          (text) => {
+            const flat = normalize(text);
+            return flat.includes("PROJECT_OMISSION_TUI_COMPLETE") &&
+              !flat.includes(" (too large); ") &&
+              !flat.includes(" (too many files apply); ");
+          },
           15_000,
         );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -4151,6 +4156,7 @@ describe("gateway stream lifecycle", () => {
 
   test("dynamic model-context values stay data", async () => {
     const root = createFixtureRoot(
+      "dynamic-context",
       "dynamic-context<workspace>\ninjected_workspace",
     );
     const tracePath = join(root.root, "trace.log");
@@ -10689,7 +10695,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
                 { type: "reasoning-start", id: "retained_reasoning" },
                 { type: "reasoning-end", id: "retained_reasoning", providerMetadata: { openai: { reasoningEncryptedContent: replaySignature } } },
                 { type: "tool-call", toolCallId: "retrieval-follow-up", toolName: "read_file", input: { path: "small.txt" } },
-                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 120000 }, outputTokens: { total: 10 } } } : {}) },
+                // Past the compaction point of the 128,000-token window, which
+                // keeps an eighth for the reply with no output limit, and with
+                // room after the conversation for the summary request.
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 100000 }, outputTokens: { total: 10 } } } : {}) },
               ]);
             }
             case 3:

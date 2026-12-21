@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -122,7 +123,53 @@ export interface EvalOptions {
 
 const PREFIX = "fx-eval-";
 const HOME_PREFIX = "fx-eval-home-";
-const TEST_HOME_PREFIX = "fx-test-home-";
+const TEST_HOME_PREFIX = "0-";
+const SKILL_FIXTURE_PREFIX = /^[0-9-]*$/;
+
+let digitTempDirSeq = 0;
+
+/**
+ * Creates a unique directory under `baseDir` with a short digit-and-hyphen
+ * suffix (`<prefix><pid>-<seq>`, appending timestamp and attempt only on
+ * collision). Unlike `mkdtempSync`, the generated name holds no random ASCII
+ * letters so skill path search (`skillMatch` in
+ * `src/core/skills/skill_runtime.zig`) cannot accidentally match it.
+ */
+function makeDigitTempDir(baseDir: string, prefix: string, resolveRealpath: boolean): string {
+  const base = resolveRealpath ? realpathSync(baseDir) : baseDir;
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = ++digitTempDirSeq;
+    const suffix = attempt === 0 ? `${process.pid}-${seq}` : `${process.pid}-${Date.now()}-${seq}-${attempt}`;
+    const candidate = join(base, `${prefix}${suffix}`);
+    try {
+      mkdirSync(candidate, { mode: 0o700 });
+      return resolveRealpath ? realpathSync(candidate) : candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+  }
+  throw new Error(`Could not create unique directory for ${prefix}`);
+}
+
+/**
+ * Creates a unique temp root for fixtures that install `SKILL.md` files.
+ *
+ * Skill search also matches `Skill.path` (`skillMatch` in
+ * `src/core/skills/skill_runtime.zig`), so both descriptive words in a prefix
+ * (such as `fx-skills-menu-many-` holding `man`) and a random alphanumeric
+ * `mkdtempSync` suffix (such as `hJfMaN` or `1InPuT`) can make a query match
+ * unrelated fixture skills. Both prefix and suffix hold only digits and hyphens
+ * so no alphabetic skill query can match the fixture folder's name.
+ */
+export function makeSkillFixtureRoot(prefix = "0-", baseDir = "/tmp"): string {
+  if (!SKILL_FIXTURE_PREFIX.test(prefix)) {
+    throw new Error(
+      `makeSkillFixtureRoot prefix ${JSON.stringify(prefix)} must hold only digits and hyphens so skill path search cannot match it`,
+    );
+  }
+  return makeDigitTempDir(baseDir, prefix, true);
+}
 
 export function createWorkDir(): string {
   return mkdtempSync(join(tmpdir(), PREFIX));
@@ -136,7 +183,8 @@ export function cleanupWorkDir(dir: string): void {
 
 export function createIsolatedTestHome(): string {
   // Keep test homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  return mkdtempSync(join("/tmp", TEST_HOME_PREFIX));
+  // Use digits and hyphens only so skill path search cannot match the home folder's name.
+  return makeDigitTempDir("/tmp", TEST_HOME_PREFIX, false);
 }
 
 export function cleanupIsolatedTestHome(home: string): void {

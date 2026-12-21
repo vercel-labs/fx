@@ -12227,11 +12227,12 @@ test "compaction stays below a learned context window only where the catalog giv
 
     agent.learnContextWindow("gateway\x00private/model", 100_000);
     const learned = compactionSize(&agent, .{}, 80, .gateway, "private/model");
-    try std.testing.expectEqual(@as(?usize, 80_000), learned.compact_at_tokens);
+    // With no output limit, an eighth of the window stays for the reply.
+    try std.testing.expectEqual(@as(?usize, 70_000), learned.compact_at_tokens);
     // It sets when to compact, never a size that stops a send.
     try std.testing.expectEqual(@as(?usize, null), learned.usable_tokens);
     // The catalog's window wins, and another model learned nothing.
-    try std.testing.expectEqual(@as(?usize, 400_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
+    try std.testing.expectEqual(@as(?usize, 350_000), compactionSize(&agent, .{ .context_window = 500_000 }, 80, .gateway, "private/model").compact_at_tokens);
     try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
 }
 
@@ -12816,6 +12817,7 @@ test "compaction activity transaction settles only after publication and preserv
                 .history = &turns,
                 .append_messages = session_runtime.appendHistoryChatMessages,
                 .toolbox_name = toolbox.call_name,
+                .toolbox_opened = toolbox.resultKind,
                 .size = .{ .compact_at_tokens = 5_000, .usable_tokens = 10_000 },
                 .caller = summary_model.caller(),
                 .records = result_store.compactorStore(&capability),
@@ -14512,6 +14514,7 @@ fn processQueuedPromptLoop(
                                 &.{},
                             .toolbox_menu = try agent.compactionToolboxMenu(lifecycle.outcome_allocator, arena, compaction_history),
                             .toolbox_name = toolbox.call_name,
+                            .toolbox_opened = toolbox.resultKind,
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,

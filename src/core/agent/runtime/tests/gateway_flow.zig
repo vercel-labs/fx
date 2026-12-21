@@ -8295,7 +8295,11 @@ test "retained context automatic compaction archives oversized parallel results 
     const model = "provider/retained-context";
     const old_tokens = estimateTextTokens(old_text);
     const recent_tokens = estimateTextTokens(result_a) + estimateTextTokens(result_b);
-    const context_window = (old_tokens + recent_tokens / 2) * 5 / 4;
+    // The input room the window leaves, with 100 more tokens for the notes
+    // request's own instructions, so one request notes both turns; with no
+    // output limit the window keeps an eighth of itself for the reply.
+    const usable = (old_tokens + recent_tokens / 2) * 5 / 4 + 100;
+    const context_window = usable * 8 / 7;
     const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
     hooks.available_capability_overrides = &capabilities;
     hooks.permission_decisions = &.{ .once, .once };
@@ -8311,10 +8315,10 @@ test "retained context automatic compaction archives oversized parallel results 
     try runFakePrompt(&gateway, &hooks, config, job);
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     const measurement_request = agent_stream_provider.RequestData{ .model = model, .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    try std.testing.expect((try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[0], measurement_request)).estimated_input_tokens < context_window * 4 / 5);
+    try std.testing.expect((try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[0], measurement_request)).estimated_input_tokens < usable * 4 / 5);
     const continued_tokens = (try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[2], measurement_request)).estimated_input_tokens;
     // An oversized newest exchange is compacted too; its results stay saved unchanged.
-    try std.testing.expect(continued_tokens < context_window / 4);
+    try std.testing.expect(continued_tokens < usable / 4);
     try expectBodyContains(&gateway, 1, "OLDER_HISTORY_SENTINEL");
     try expectBodyContains(&gateway, 1, "RECENT_EXACT_A");
     try expectBodyContains(&gateway, 1, "RECENT_EXACT_B");
@@ -8379,7 +8383,10 @@ test "a turn whose step a compaction summarized hands the session its whole turn
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         const model = "provider/retained-context";
-        const context_window = (estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4;
+        // 100 more tokens for the notes request's own instructions, so one
+        // request notes both turns; with no output limit, an eighth of the
+        // window stays for the reply.
+        const context_window = ((estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4 + 100) * 8 / 7;
         const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
         hooks.available_capability_overrides = &capabilities;
         hooks.permission_decisions = &.{ .once, .once };
@@ -8615,8 +8622,10 @@ test "interruption after automatic compaction retains the recent and new executi
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
     hooks.permission_decisions = &.{ .once, .once };
+    // The first read is larger than the room after compaction, so the
+    // compaction covers it; a newest step that fits would stay.
     hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = text_utils.repeat("x", 10 * 1024) } },
+        .{ .result = .{ .model_output = text_utils.repeat("x", 32 * 1024) } },
         .{ .result = .{ .model_output = "later result" } },
     };
     var fixture = PromptFixture{};
@@ -8638,7 +8647,7 @@ test "interruption after automatic compaction retains the recent and new executi
     const interrupted = hooks.history_turns.items[1].interrupted;
     try std.testing.expectEqual(@as(usize, 1), interrupted.execution.tool_steps.len);
     try std.testing.expectEqualStrings("after-checkpoint", interrupted.execution.tool_steps[0].tool_calls[0].id);
-    try std.testing.expectEqualStrings(text_utils.repeat("x", 10 * 1024), hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_results[0].output);
+    try std.testing.expectEqualStrings(text_utils.repeat("x", 32 * 1024), hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_results[0].output);
     try std.testing.expectEqual(@as(usize, 2), interrupted.execution.files.len);
     try std.testing.expectEqual(@as(usize, 2), hooks.successful_effect_count.load(.seq_cst));
     try std.testing.expectEqualStrings("before-checkpoint", hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_calls[0].id);
@@ -8670,8 +8679,10 @@ test "context overflow after automatic compaction retries with new execution" {
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
     hooks.permission_decisions = &.{ .once, .once };
+    // The first read is larger than the room after compaction, so the
+    // compaction covers it; a newest step that fits would stay.
     hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = text_utils.repeat("x", 10 * 1024) } },
+        .{ .result = .{ .model_output = text_utils.repeat("x", 32 * 1024) } },
         .{ .result = .{ .model_output = "later result" } },
     };
     var fixture = PromptFixture{};
@@ -8697,6 +8708,52 @@ test "context overflow after automatic compaction retries with new execution" {
     try std.testing.expectEqual(@as(usize, 2), hooks.successful_effect_count.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), hooks.compaction_prefixes.items.len);
     try std.testing.expectEqualStrings("before-checkpoint", hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_calls[0].id);
+}
+
+test "automatic compaction inside a turn keeps the newest step's results the model has not answered" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const calls = [_]ToolCall{toolCall("unanswered-read", "read_file", "{\"path\":\"data.txt\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "Answered from the read." },
+    });
+    defer gateway.deinit();
+    const model = "provider/compaction-keeps-newest";
+    // About 15,000 tokens of input room: with no output limit, an eighth of
+    // the window stays for the reply.
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 17_143 } }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.permission_decisions = &.{.once};
+    const read = "UNANSWERED_RESULT " ++ text_utils.repeat("x", 10 * 1024);
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = read } }};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("earlier work") },
+        .assistant = @constCast(text_utils.repeat("o", 40_000)),
+    } }};
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The earlier turn is compacted; the read the model has not answered
+    // reaches it word for word, as a tool result, after the summary.
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "compacted_conversation");
+    try expectBodyContains(&gateway, 1, read);
+    try expectBodyContains(&gateway, 1, "unanswered-read");
+    try std.testing.expectEqualStrings("Answered from the read.", hooks.finish_assistant_text.?);
+    try std.testing.expectEqual(@as(usize, 1), hooks.compaction_prefixes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.successful_effect_count.load(.seq_cst));
 }
 
 test "compaction summarizes a truncated result that has no saved copy" {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { createConfiguredProviderFixture } from "../e2e/fixtures/chat-completions";
@@ -21,6 +21,7 @@ import {
   fxEnvChanges,
   fxPaneEnvArgs,
   isFxChildEnv,
+  makeSkillFixtureRoot,
   PANE_OWN_ENV_KEYS,
   runEval,
   runTeardown,
@@ -382,7 +383,8 @@ describe("eval helpers", () => {
       isolatedHome = createIsolatedTestHome();
       evalHome = createEvalHome();
 
-      expect(isolatedHome.startsWith("/tmp/fx-test-home-")).toBe(true);
+      expect(isolatedHome.startsWith("/tmp/0-")).toBe(true);
+      expect(basename(isolatedHome)).toMatch(/^[0-9-]+$/);
       expect(evalHome.startsWith("/tmp/fx-eval-home-")).toBe(true);
       expect(evalHomes().has(basename(evalHome))).toBe(true);
       expect(homesBefore.has(basename(evalHome))).toBe(false);
@@ -464,9 +466,11 @@ describe("eval helpers", () => {
   test("fixture helpers remove temp roots and stop servers on a setup throw", async () => {
     const origServe = Bun.serve;
 
-    // 1. createConfiguredProviderFixture: throw in Bun.serve cleans /tmp/fx-test-home-*
+    const homeTag = `0-${process.pid}-`;
+
+    // 1. createConfiguredProviderFixture: throw in Bun.serve cleans /tmp/0-<pid>-*
     {
-      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-")));
+      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith(homeTag)));
       (Bun as unknown as { serve: typeof Bun.serve }).serve = (() => {
         throw new Error("forced-chat-completions-serve-fail");
       }) as unknown as typeof Bun.serve;
@@ -475,14 +479,14 @@ describe("eval helpers", () => {
       } finally {
         (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
       }
-      expect(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-") && !before.has(n))).toEqual([]);
+      expect(readdirSync("/tmp").filter((n) => n.startsWith(homeTag) && !before.has(n))).toEqual([]);
     }
 
-    // 2. Profile constructor (shell-sessions.ts): throw in mkdirSync cleans /tmp/fx-test-home-*
+    // 2. Profile constructor (shell-sessions.ts): throw in mkdirSync cleans /tmp/0-<pid>-*
     {
-      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-")));
+      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith(homeTag)));
       expect(() => new Profile("bad/nested/label")).toThrow("ENOENT");
-      expect(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-") && !before.has(n))).toEqual([]);
+      expect(readdirSync("/tmp").filter((n) => n.startsWith(homeTag) && !before.has(n))).toEqual([]);
     }
 
     // 3. startRemoteSetupFixture: throw after startFakeVercelApi closes server port and removes dir
@@ -510,6 +514,53 @@ describe("eval helpers", () => {
         expect(open).toBe(false);
       }
       expect(readdirSync(tmpdir()).filter((n) => n.startsWith("fx-remote-setup-") && !before.has(n))).toEqual([]);
+    }
+  });
+
+  test("makeSkillFixtureRoot uses 0o700 digit-only /tmp dirs within macOS socket limits and rejects lettered prefixes", () => {
+    const previousTmpdir = process.env.TMPDIR;
+    const previousUmask = process.umask(0o002);
+    const longTmp = mkdtempSync("/tmp/fx-eval-helpers-long-tmpdir-0123456789abcdef-");
+    process.env.TMPDIR = longTmp;
+    const created: string[] = [];
+    try {
+      const first = makeSkillFixtureRoot();
+      created.push(first);
+      const seq = Number(basename(first).split("-").at(-1));
+      const blocker = join("/tmp", `0-${process.pid}-${seq + 1}`);
+      mkdirSync(blocker, { mode: 0o700 });
+      created.push(blocker);
+      const fallback = makeSkillFixtureRoot();
+      created.push(fallback);
+      const second = makeSkillFixtureRoot("1-");
+      created.push(second);
+      const home = createIsolatedTestHome();
+      created.push(home);
+
+      expect(first).not.toBe(fallback);
+      expect(first).not.toBe(second);
+      expect(basename(first)).toMatch(/^0-[0-9]+-[0-9]+$/);
+      expect(basename(fallback)).toMatch(/^0-[0-9]+-[0-9]{13,}-[0-9]+-1$/);
+      expect(basename(second)).toMatch(/^1-[0-9-]+$/);
+      expect(basename(home)).toMatch(/^0-[0-9-]+$/);
+
+      for (const dir of [first, fallback, second, home]) {
+        expect(existsSync(dir)).toBe(true);
+        expect(dir.startsWith("/tmp/") || dir.startsWith("/private/tmp/")).toBe(true);
+        expect(statSync(dir).mode & 0o777).toBe(0o700);
+        const macSocketPath = join("/private/tmp", basename(dir), "home", ".fx", "run", "mcp-owner-0123456789.sock");
+        expect(macSocketPath.length).toBeLessThan(104);
+        expect(macSocketPath.length).toBeLessThanOrEqual(MAX_MACOS_OWNER_SOCKET_PATH);
+      }
+
+      expect(() => makeSkillFixtureRoot("fx-skills-menu-many-")).toThrow(/digits and hyphens/);
+      expect(() => makeSkillFixtureRoot("fx-rename-menu-")).toThrow(/digits and hyphens/);
+    } finally {
+      process.umask(previousUmask);
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+      for (const dir of created) rmSync(dir, { recursive: true, force: true });
+      rmSync(longTmp, { recursive: true, force: true });
     }
   });
 });
