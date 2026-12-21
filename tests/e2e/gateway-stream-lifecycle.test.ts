@@ -40,6 +40,7 @@ import { completion as configuredCompletion, createConfiguredProviderFixture } f
 import { completion as responsesCompletion, path as responsesPath } from "./fixtures/responses";
 import { completion as anthropicCompletion, path as anthropicPath } from "./fixtures/anthropic-messages";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { startPeerResetServer } from "./fixtures/peer-reset-server";
 import {
   anthropicCall,
   anthropicFinishToolCalls,
@@ -11543,71 +11544,64 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 30_000);
 
+  test("peer reset fixture sends a TCP RST instead of a clean FIN", async () => {
+    const server = await startPeerResetServer([{ kind: "reset" }]);
+    try {
+      const probe = execFileSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import errno, socket, sys",
+            "c = socket.create_connection(('127.0.0.1', int(sys.argv[1])))",
+            "try:",
+            "    data = c.recv(1024)",
+            "    print(f'EOF:{len(data)}')",
+            "except OSError as err:",
+            "    print(f'ERR:{errno.errorcode.get(err.errno, err.errno)}')",
+            "finally:",
+            "    c.close()",
+          ].join("\n"),
+          String(server.port),
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      expect(probe).toBe("ERR:ECONNRESET");
+      await server.stop();
+      expect(server.connections()).toBe(1);
+      expect(server.failure()).toBeUndefined();
+    } finally {
+      await server.stop();
+    }
+  }, 15_000);
+
   test("default fx ask recovers after an immediate peer reset", async () => {
     const expectedOutput = "Recovered after immediate peer reset.";
     const responseBody = await fakeGatewayFinalText(expectedOutput).text();
+    const okResponse =
+      "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: text/event-stream\r\n" +
+      `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      responseBody;
 
     for (let iteration = 1; iteration <= 12; iteration += 1) {
       const root = createFixtureRoot(`immediate-peer-reset-${iteration}`);
       const tracePath = join(root.root, "trace.log");
-      const sockets = new Set<Socket>();
-      let connections = 0;
-      let requests = 0;
-      let socketFailure: Error | undefined;
-      const server = createServer((socket) => {
-        sockets.add(socket);
-        socket.on("close", () => sockets.delete(socket));
-        socket.on("error", (error) => {
-          socketFailure ??= error;
-        });
-        connections += 1;
-        // The first connection is usually the one fx warms at launch. A
-        // pooled connection reset before use is resent silently on a fresh
-        // connection, so the second reset is the one that lands on a fresh
-        // connection, which fx reports and the turn retries.
-        if (connections <= 2) {
-          socket.resetAndDestroy();
-          return;
-        }
-
-        let request = Buffer.alloc(0);
-        let requestHandled = false;
-        socket.on("data", (chunk) => {
-          if (requestHandled) return;
-          if (request.length + chunk.length > 1024 * 1024) {
-            socketFailure ??= new Error("reset fixture request exceeded 1 MiB");
-            socket.destroy();
-            return;
-          }
-          request = Buffer.concat([request, chunk]);
-          const headerEnd = request.indexOf("\r\n\r\n");
-          if (headerEnd < 0) return;
-          const headers = request.subarray(0, headerEnd).toString("utf8");
-          const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
-          const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
-          if (request.length < headerEnd + 4 + contentLength) return;
-
-          requestHandled = true;
-          requests += 1;
-          const response =
-            "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: text/event-stream\r\n" +
-            `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
-            "Connection: close\r\n\r\n" +
-            responseBody;
-          socket.end(response);
-        });
-      });
+      // The first connection is the one fx warms at launch. A pooled connection
+      // reset before any response byte is resent silently on a fresh
+      // connection, so the second reset is the one that lands on a fresh
+      // connection, which fx reports and the turn retries. Use SO_LINGER(1, 0)
+      // on first request byte via startPeerResetServer rather than Bun's
+      // socket.resetAndDestroy(), which closes with a clean FIN when the
+      // receive buffer is empty.
+      const server = await startPeerResetServer([
+        { kind: "reset_on_data" },
+        { kind: "reset_on_data" },
+        { kind: "response", raw: okResponse },
+      ]);
 
       try {
-        await new Promise<void>((resolve, reject) => {
-          server.once("error", reject);
-          server.listen(0, "127.0.0.1", resolve);
-        });
-        const address = server.address();
-        if (address === null || typeof address === "string") {
-          throw new Error("missing reset fixture address");
-        }
         const result = await runFx(
           ["ask", "--json", "--auto", "--no-save", "Recover after the immediate reset."],
           {
@@ -11617,7 +11611,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key",
               VERCEL_OIDC_TOKEN: undefined,
               FX_TEST_GATEWAY_CHAT_URL:
-                `http://127.0.0.1:${address.port}/v1/ai/chat/completions`,
+                `http://127.0.0.1:${server.port}/v1/ai/chat/completions`,
               FX_MODEL: MODEL,
               FX_TRACE_LOG: tracePath,
               FX_TRACE_SCOPES: "agent,core,gateway,stream",
@@ -11648,9 +11642,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(json.exit_code).toBe(0);
         expect(json.output).toBe(expectedOutput);
         expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
-        expect(connections).toBe(3);
-        expect(requests).toBe(1);
-        expect(socketFailure).toBeUndefined();
+        await server.stop();
+        expect(server.connections()).toBe(3);
+        expect(server.requests()).toBe(1);
+        expect(server.failure()).toBeUndefined();
         expect(opens).toHaveLength(3);
         expect(occurrenceCount(trace, "event=stale_connection_retry")).toBe(1);
         // The silent resend is the gateway's second try within the first
@@ -11660,10 +11655,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(trace).toContain("recovery=retry_request");
         expect(trace).toContain("event=stream_complete");
       } finally {
-        for (const socket of sockets) socket.destroy();
-        if (server.listening) {
-          await new Promise<void>((resolve) => server.close(() => resolve()));
-        }
+        await server.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     }
@@ -11970,75 +11962,33 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const tracePath = join(root.root, "trace.log");
     const expectedOutput = "Recovered after mixed provider and network failures.";
     const responseBody = await fakeGatewayFinalText(expectedOutput).text();
-    const sockets = new Set<Socket>();
-    let connections = 0;
-    let requests = 0;
-    let socketFailure: Error | undefined;
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", (error) => {
-        socketFailure ??= error;
-      });
-      connections += 1;
-      if (connections === 6) {
-        socket.resetAndDestroy();
-        return;
-      }
-
-      let request = Buffer.alloc(0);
-      let requestHandled = false;
-      socket.on("data", (chunk) => {
-        if (requestHandled) return;
-        if (request.length + chunk.length > 1024 * 1024) {
-          socketFailure ??= new Error("mixed retry fixture request exceeded 1 MiB");
-          socket.destroy();
-          return;
-        }
-        request = Buffer.concat([request, chunk]);
-        const headerEnd = request.indexOf("\r\n\r\n");
-        if (headerEnd < 0) return;
-        const headers = request.subarray(0, headerEnd).toString("utf8");
-        const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
-        const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
-        if (request.length < headerEnd + 4 + contentLength) return;
-
-        requestHandled = true;
-        requests += 1;
-        if (connections < 6) {
-          const body = JSON.stringify({
-            error: { message: "provider temporarily unavailable" },
-          });
-          socket.end(
-            "HTTP/1.1 503 Service Unavailable\r\n" +
-              "Content-Type: application/json\r\n" +
-              "Retry-After: 1\r\n" +
-              `Content-Length: ${Buffer.byteLength(body)}\r\n` +
-              "Connection: close\r\n\r\n" +
-              body,
-          );
-          return;
-        }
-
-        socket.end(
-          "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: text/event-stream\r\n" +
-            `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
-            "Connection: close\r\n\r\n" +
-            responseBody,
-        );
-      });
+    const retryBody = JSON.stringify({
+      error: { message: "provider temporarily unavailable" },
     });
+    const retryResponse =
+      "HTTP/1.1 503 Service Unavailable\r\n" +
+      "Content-Type: application/json\r\n" +
+      "Retry-After: 1\r\n" +
+      `Content-Length: ${Buffer.byteLength(retryBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      retryBody;
+    const okResponse =
+      "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: text/event-stream\r\n" +
+      `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      responseBody;
+    const server = await startPeerResetServer([
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "reset_on_data" },
+      { kind: "response", raw: okResponse },
+    ]);
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolve);
-      });
-      const address = server.address();
-      if (address === null || typeof address === "string") {
-        throw new Error("missing mixed retry fixture address");
-      }
       const result = await runFx(
         ["ask", "--auto", "--no-save", "Recover after mixed provider and network failures."],
         {
@@ -12048,7 +11998,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key",
             VERCEL_OIDC_TOKEN: undefined,
             FX_TEST_GATEWAY_CHAT_URL:
-              `http://127.0.0.1:${address.port}/v1/ai/chat/completions`,
+              `http://127.0.0.1:${server.port}/v1/ai/chat/completions`,
             FX_MODEL: MODEL,
             FX_TRACE_LOG: tracePath,
             FX_TRACE_SCOPES: "agent,core,gateway,stream",
@@ -12068,17 +12018,15 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying in 1s \(try 7\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying \(try 7\)$/m);
       expect(result.stderr).not.toMatch(/retrying in (?:[2-9]|\d\d)s/);
-      expect(connections).toBe(7);
-      expect(requests).toBe(6);
-      expect(socketFailure).toBeUndefined();
-      expect(trace).toContain("event=receive_head_error");
+      await server.stop();
+      expect(server.connections()).toBe(7);
+      expect(server.requests()).toBe(6);
+      expect(server.failure()).toBeUndefined();
+      expect(trace).toMatch(/event=(?:request_send_error|receive_head_error)[^\n]*socket_err=ConnectionResetByPeer/);
       expect(trace).toContain(" attempt=6 saw_content=");
       expect(trace).toContain("recovery=retry_request");
     } finally {
-      for (const socket of sockets) socket.destroy();
-      if (server.listening) {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-      }
+      await server.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 20_000);
