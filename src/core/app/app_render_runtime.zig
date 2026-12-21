@@ -928,6 +928,7 @@ pub fn Runtime(comptime App: type) type {
             shimmer_pos: i16,
             steering: *const SteeringProjection,
         ) render_input.RenderContext {
+            const side_owns = if (comptime @hasDecl(App, "sideChatOwnsInput")) app.sideChatOwnsInput() else false;
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
             // A switch ends a wait for the person's answer, so its pickers show during the turn.
@@ -1177,7 +1178,7 @@ pub fn Runtime(comptime App: type) type {
                 .has_api_key = app.auth.credentialSource() != null or
                     (if (comptime @hasDecl(@TypeOf(app.auth), "startupCredentialPending")) app.auth.startupCredentialPending() else false),
                 .model = visible_model,
-                .pending_images = agent.pending_images.items,
+                .pending_images = if (side_owns) &.{} else agent.pending_images.items,
                 // The agent on screen's own mode.
                 .permission_mode = app_permission_runtime.Runtime(App).currentMode(app),
                 .steering_messages = steering.messages,
@@ -1188,7 +1189,7 @@ pub fn Runtime(comptime App: type) type {
                 .ctrl_c_pending = app.input_runtime.gestures.ctrlCExitArmed(),
                 .shimmer_pos = shimmer_pos,
                 .now_ms = now_ms,
-                .model_query_active = copy_query != null or (model_query != null and !effort_command_without_levels),
+                .model_query_active = !side_owns and (copy_query != null or (model_query != null and !effort_command_without_levels)),
                 .copy_query_active = copy_query != null,
                 .model_picker_stage = model_picker_stage,
                 .model_completions_loading = if (model_query != null and model_picker_stage == .model) app.isModelCacheLoading() else false,
@@ -1197,7 +1198,7 @@ pub fn Runtime(comptime App: type) type {
                 .model_completion_index = picker_index,
                 .model_completion_window_start = picker_window_start,
                 .model_completion_anchor = picker_anchor,
-                .provider_query_active = provider_query != null,
+                .provider_query_active = !side_owns and provider_query != null,
                 .provider_picker_stage = provider_stage,
                 .provider_picker_completions = provider_picker_items,
                 .provider_picker_annotations = provider_picker_annotations,
@@ -1205,7 +1206,7 @@ pub fn Runtime(comptime App: type) type {
                 .provider_picker_completion_index = provider_picker_index,
                 .provider_picker_completion_window_start = provider_picker_window_start,
                 .provider_picker_completion_anchor = provider_picker_anchor,
-                .file_query_active = file_query != null,
+                .file_query_active = !side_owns and file_query != null,
                 .file_completions = file_view.items,
                 .file_completion_index = file_selection orelse 0,
                 .file_completion_has_selection = file_selection != null,
@@ -1214,7 +1215,7 @@ pub fn Runtime(comptime App: type) type {
                 .file_completion_anchor = file_anchor,
                 .file_completions_loading = file_view.status == .loading,
                 .file_completions_failed = file_view.status == .unavailable,
-                .inline_completion_suffix = if (inline_completion) |completion|
+                .inline_completion_suffix = if (if (side_owns) null else inline_completion) |completion|
                     completion.suffix()
                 else
                     "",
@@ -1336,7 +1337,14 @@ pub fn Runtime(comptime App: type) type {
                 .wait_card = shownWaitCard(app, agent),
                 .statusline = statusline,
                 .activity = activityProjection(app),
-                .input = &app.input_runtime,
+                .input = if (comptime @hasField(App, "side_chat"))
+                    (if (side_owns) &app.side_chat.composer else &app.input_runtime)
+                else
+                    &app.input_runtime,
+                .side_chat = if (comptime @hasField(App, "side_chat"))
+                    (if (side_owns) app.side_chat.view() else null)
+                else
+                    null,
             };
         }
 

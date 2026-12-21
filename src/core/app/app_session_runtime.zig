@@ -3396,6 +3396,28 @@ pub fn Runtime(comptime App: type) type {
             return @hasDecl(App, "openForkInInstance") and @hasDecl(App, "agentWaitsForSignIn");
         }
 
+        /// Make a separate conversation from the current committed prefix and append only the explicitly forked turns.
+        /// The source instance keeps its turn and its permissions; this does not start a model turn in the fork.
+        pub fn forkWithExtraTurns(app: *App, agent: *AppAgent, turns: []const types.HistoryTurn) !void {
+            if (comptime !opensForksInInstances() or !runtime_profile.allows(App, .durable_sessions)) return error.SessionPersistenceUnavailable;
+            const source = agent.session_persistence.v2 orelse return error.SessionStoreUnavailable;
+            const source_id = try app.alloc.dupe(u8, source.id());
+            defer app.alloc.free(source_id);
+            const fork_id = blk: {
+                const fork = try source.fork(app.alloc, .{
+                    .at = .now,
+                    .workspace = app.workspace_root,
+                    .host = .app,
+                    .title = cachedSessionTitle(agent),
+                });
+                defer fork.close();
+                for (turns) |turn| try fork.commitTurn(turn, agent.session.languageSnapshot());
+                break :blk try app.alloc.dupe(u8, fork.id());
+            };
+            defer app.alloc.free(fork_id);
+            try app.openForkInInstance(agent, fork_id, source_id);
+        }
+
         /// Opens fork `fork_id` of `source_id` in `agent`, a new instance's,
         /// with the fork's notice, as an in-place fork shows it.
         pub fn resumeForkById(app: *App, agent: *AppAgent, fork_id: []const u8, source_id: []const u8) !void {
