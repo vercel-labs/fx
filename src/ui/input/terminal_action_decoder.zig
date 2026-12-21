@@ -18,6 +18,10 @@ pub const Decoder = struct {
     param: u16 = 0,
     param2: u16 = 0,
     started_ms: i64 = 0,
+    /// Absolute timestamp when the current control-string introducer arrived;
+    /// never refreshed by payload bytes so continuous typing cannot extend a
+    /// hold past `timeout_ms`.
+    control_string_started_ms: i64 = 0,
     cancel_pending: bool = false,
     late_marker: LateMarker = .{},
     alt_string_replay: AltStringReplay = .{},
@@ -255,6 +259,7 @@ pub const Decoder = struct {
             const chord = if (names_chord) report_chord else null;
 
             if (!escape_parser.isControlStringStage(prior_stage) and escape_parser.isControlStringStage(self.stage)) {
+                self.control_string_started_ms = context.now_ms;
                 self.alt_string_replay = .{
                     .alt_chord = if (names_chord) escape_parser.controlStringAltChord(self.stage, byte) else null,
                     .active = true,
@@ -308,6 +313,9 @@ pub const Decoder = struct {
     /// Whether a sequence has waited past its timeout, so `flush` would act on it.
     pub fn flushDue(self: *const Decoder, now_ms: i64, timeout_ms: i64) bool {
         if (self.stage == 0) return self.late_marker.holds() and now_ms >= self.late_marker.until_ms;
+        if (escape_parser.isControlStringStage(self.stage)) {
+            return now_ms - self.control_string_started_ms >= timeout_ms;
+        }
         // Digits of a paste's start marker wait a stall's time, as a paste's
         // next block does, so a split marker never ends as keys. A lone Esc
         // or `ESC [` keeps its timeout, and `LateMarker` takes their rest.
@@ -318,6 +326,31 @@ pub const Decoder = struct {
         else
             timeout_ms;
         return now_ms - self.started_ms >= effective_timeout_ms;
+    }
+
+    /// Immediately flushes an unclosed control-string candidate at the end of a
+    /// read delivery when no terminal query that answers with a control string
+    /// is outstanding, leaving bare Esc and CSI sequences untouched.
+    pub fn flushPendingControlString(self: *Decoder) input_action.TerminalInputIngress {
+        var ingress = input_action.TerminalInputIngress{};
+        if (!escape_parser.isControlStringStage(self.stage)) return ingress;
+        self.flushControlString(&ingress);
+        return ingress;
+    }
+
+    fn flushControlString(self: *Decoder, ingress: *input_action.TerminalInputIngress) void {
+        if (escape_parser.isControlStringEscapeStage(self.stage)) {
+            self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
+            self.alt_string_replay.len += 1;
+        }
+        if (self.alt_string_replay.len > 0) {
+            self.beginAltStringGiveBack(ingress, null);
+            return;
+        }
+        const was_cancel_pending = self.cancel_pending;
+        const alt_chord = self.alt_string_replay.alt_chord;
+        self.reset();
+        appendAction(ingress, .ignore, was_cancel_pending, alt_chord);
     }
 
     pub fn flush(
@@ -353,18 +386,7 @@ pub const Decoder = struct {
         }
 
         if (escape_parser.isControlStringStage(self.stage)) {
-            if (escape_parser.isControlStringEscapeStage(self.stage)) {
-                self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
-                self.alt_string_replay.len += 1;
-            }
-            if (self.alt_string_replay.len > 0) {
-                self.beginAltStringGiveBack(&ingress, null);
-                return ingress;
-            }
-            const was_cancel_pending = self.cancel_pending;
-            const alt_chord = self.alt_string_replay.alt_chord;
-            self.reset();
-            appendAction(&ingress, .ignore, was_cancel_pending, alt_chord);
+            self.flushControlString(&ingress);
             return ingress;
         }
 
@@ -987,7 +1009,7 @@ test "complete terminal replies never insert text or fire shortcuts" {
         .{ .name = "dcs-xtversion", .seq = "\x1bP>|tmux 3.6\x1b\\" },
         .{ .name = "pm-string", .seq = "\x1b^private\x1b\\" },
         .{ .name = "sos-string", .seq = "\x1bXstring\x1b\\" },
-        .{ .name = "da1-long", .seq = "\x1b[?62;1;2;4;6;7;8;9;15;16;17;18;21;22;28;29;52c" },
+        .{ .name = "da1", .seq = "\x1b[?62;22;52c" },
         .{ .name = "da2", .seq = "\x1b[>0;276;0c" },
         .{ .name = "da3", .seq = "\x1b[=0c" },
         .{ .name = "dsr", .seq = "\x1b[0n" },
@@ -1301,11 +1323,11 @@ fn fuzzInputEscapeParser(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expect(!action_fired);
         }
 
-        // Complete private CSI replies (up to 128 parameter/intermediate bytes)
-        // never leak regardless of split within the escape timeout.
-        const csi_len = @min(bytes.len, 120);
+        // Complete private CSI replies within the 32-byte discard cap never leak
+        // regardless of split within the escape timeout.
+        const csi_len = @min(bytes.len, 30);
         const csi_split = @as(usize, bytes[0]) % (csi_len + 1);
-        var csi_params: [120]u8 = undefined;
+        var csi_params: [30]u8 = undefined;
         for (bytes[0..csi_len], 0..) |b, i| csi_params[i] = 0x20 + (b & 0x1F);
         {
             var decoder = Decoder{};
@@ -1462,5 +1484,59 @@ test "unterminated replies and Alt introducer follow-ups never drop user typing"
             try std.testing.expect(saw_chord);
             try std.testing.expectEqualStrings(edge.follow, raw_buf[0..raw_len]);
         }
+    }
+
+    // F-T7176c-01: unterminated private CSI (`ESC[?`, `ESC[>`, `ESC[=`) over 32 bytes
+    // must match main's 32-byte cap and never drop the first typed letter ('h').
+    for ([_][]const u8{ "\x1b[?", "\x1b[>", "\x1b[=" }) |lead| {
+        for ([_]usize{ 43, 63, 103, 129 }) |total_len| {
+            var seq_buf: [140]u8 = undefined;
+            @memcpy(seq_buf[0..lead.len], lead);
+            for (lead.len..total_len) |i| seq_buf[i] = if ((i - lead.len) % 2 == 0) '1' else ';';
+            const seq = seq_buf[0..total_len];
+            for ([_]i64{ 0, 10, 50, 100 }) |gap_ms| {
+                var decoder = Decoder{};
+                var raw_buf: [256]u8 = undefined;
+                var shortcut_fired = false;
+                const raw = collectDecodedRawText(&decoder, &.{
+                    .{ .bytes = seq, .delay_ms = 0 },
+                    .{ .bytes = "hello", .delay_ms = gap_ms },
+                    .{ .bytes = "", .delay_ms = 45 },
+                }, &raw_buf, &shortcut_fired);
+                try std.testing.expect(std.mem.endsWith(u8, raw, "hello"));
+                try std.testing.expect(!shortcut_fired);
+            }
+        }
+    }
+
+    // F-T7176c-02: delivery-end flush settles unclosed control strings with zero delay,
+    // and even without delivery-end flush (active query), the deadline is absolute from
+    // the introducer and never resets per typed byte.
+    for ([_][]const u8{ "\x1b]", "\x1bP", "\x1b_" }) |intro| {
+        var decoder = Decoder{};
+        var raw_buf: [32]u8 = undefined;
+        var raw_len: usize = 0;
+        var action_fired = false;
+        const t0: i64 = 100;
+        for (intro) |byte| {
+            try drainDecoderIngress(&decoder, decoder.feed(byte, .{ .now_ms = t0, .paste_active = false, .cancel_pending = false }), t0, &raw_buf, &raw_len, &action_fired);
+        }
+        for ("hello") |byte| {
+            try drainDecoderIngress(&decoder, decoder.feed(byte, .{ .now_ms = t0, .paste_active = false, .cancel_pending = false }), t0, &raw_buf, &raw_len, &action_fired);
+        }
+        // Immediate delivery-end flush emits "hello" at t0 (0 ms added delay).
+        try drainDecoderIngress(&decoder, decoder.flushPendingControlString(), t0, &raw_buf, &raw_len, &action_fired);
+        try std.testing.expectEqualStrings("hello", raw_buf[0..raw_len]);
+        try std.testing.expect(!decoder.hasPending());
+    }
+    {
+        // Absolute non-resetting deadline: typing at 20 ms intervals after `ESC P`
+        // must become flushDue at t0 + 30 ms, not t0 + 110 ms.
+        var decoder = Decoder{};
+        const t0: i64 = 100;
+        for ("\x1bPh") |byte| _ = decoder.feed(byte, .{ .now_ms = t0, .paste_active = false, .cancel_pending = false });
+        _ = decoder.feed('e', .{ .now_ms = t0 + 20, .paste_active = false, .cancel_pending = false });
+        try std.testing.expect(!decoder.flushDue(t0 + 29, 30));
+        try std.testing.expect(decoder.flushDue(t0 + 30, 30));
     }
 }

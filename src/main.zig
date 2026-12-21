@@ -5475,7 +5475,16 @@ const App = struct {
                     if (try self.routeActivePasteTransportByte(byte)) return;
                     try self.handleCursorDeferredInputByte(byte);
                 },
-                .theme_monitor => try self.handleAfterThemeMonitorByte(byte),
+                .theme_monitor => {
+                    try self.handleAfterThemeMonitorByte(byte);
+                    if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
+                        try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
+                            self,
+                            input_limits,
+                            max_prompt_history,
+                        );
+                    }
+                },
             }
             return;
         }
@@ -5519,6 +5528,11 @@ const App = struct {
         try self.terminal_input_runtime.markDeferredSessionDeliveryEpoch(self.alloc);
         defer self.terminal_input_runtime.noteDeliverySettled();
         try InputAppRuntime.settleLatePasteAtDeliveryEnd(self);
+        try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
+            self,
+            input_limits,
+            max_prompt_history,
+        );
         if (!InputAppRuntime.terminalPasteActive(self)) return;
         try InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(
             self,

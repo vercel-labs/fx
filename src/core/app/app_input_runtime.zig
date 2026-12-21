@@ -1315,6 +1315,25 @@ pub fn Runtime(comptime App: type) type {
             try settleLatePasteAtDeliveryEnd(app);
         }
 
+        /// When no terminal query that answers with a control string is in
+        /// flight, settle any unclosed control-string candidate at the end of
+        /// a read delivery so `Alt+]`/`Alt+P`/`Alt+_`/`Alt+^`/`Alt+X` and
+        /// following typing incur zero added latency while complete replies in
+        /// the same read stay discarded.
+        pub fn settlePendingControlStringAtDeliveryEnd(
+            app: *App,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            if (terminalPasteActive(app)) return;
+            if (app.terminal_input_runtime.expectsControlStringReply()) return;
+            const ingress = app.terminal_input_runtime.flushPendingControlString(
+                agents.screenAgentOf(app).question_prompt.isFreeformSelected(),
+            );
+            if (ingress.event == null and ingress.replay_byte_after_routing == null) return;
+            try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
+        }
+
         /// The input loop's tick for a sequence its timeout may end, as the
         /// native and browser terminal loops run it.
         fn flushPendingEscape(app: *App, agent: *AppAgent, input_escape_timeout_ms: i64) !void {

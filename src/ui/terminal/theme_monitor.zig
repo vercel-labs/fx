@@ -311,6 +311,12 @@ pub const Monitor = struct {
         };
     }
 
+    /// Whether an OSC 11 background query is currently in flight whose reply
+    /// arrives as a control string (`ESC ] 11 ; ...`).
+    pub fn expectsControlStringReply(self: *const Monitor) bool {
+        return self.enabled and self.query_state == .awaiting_background;
+    }
+
     /// The image query went out (`image_protocol.query`): its answer is
     /// taken until it comes.
     pub fn expectImageReply(self: *Monitor) void {
