@@ -1856,16 +1856,17 @@ pub fn Runtime(comptime App: type) type {
                 });
                 return;
             }
-            const cancels_on_close = if (comptime @hasDecl(@TypeOf(app.auth), "pickerView")) blk: {
-                const stage = app.auth.pickerView().stage;
-                break :blk stage == .root or stage == .api_key;
-            } else true;
+            const Auth = @TypeOf(app.auth);
+            const from_provider_picker = if (comptime @hasDecl(Auth, "pickerView") and @hasDecl(Auth, "signInFromProviderPicker"))
+                app.auth.pickerView().stage == .sign_in and app.auth.signInFromProviderPicker()
+            else
+                false;
             const popped = app.auth.popPickerStage(app.alloc);
-            const still_open = if (comptime @hasDecl(@TypeOf(app.auth), "pickerView"))
+            const still_open = if (comptime @hasDecl(Auth, "pickerView"))
                 app.auth.pickerView().active
             else
                 false;
-            if (popped and cancels_on_close and !still_open) cancelPromptRetryAfterAuth(app, agent);
+            if (popped and !from_provider_picker and !still_open) cancelPromptRetryAfterAuth(app, agent);
         }
 
         pub fn collectSignInFacts(app: *App, agent: *AppAgent) !void {
@@ -4118,7 +4119,11 @@ pub fn Runtime(comptime App: type) type {
         /// screen the user came from.
         pub fn beginSignInForProviderPicker(app: *App, agent: *AppAgent) !void {
             noteProviderChoice(app);
-            _ = try beginSignIn(app, agent, false);
+            if (try beginSignIn(app, agent, false)) {
+                if (comptime @hasDecl(@TypeOf(app.auth), "setSignInFromProviderPicker")) {
+                    app.auth.setSignInFromProviderPicker(true);
+                }
+            }
         }
 
         fn validateTeamCredential(

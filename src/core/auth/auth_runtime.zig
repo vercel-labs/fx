@@ -3408,6 +3408,7 @@ pub const Runtime = struct {
     sign_in_flow: login_flow.SignInRuntime = .{},
     sign_in_source: credentials.Source = .fx_login,
     sign_in_returns_to_root: bool = false,
+    sign_in_from_provider_picker: bool = false,
     sign_in_code_visible: bool = false,
     sign_in_code_input: std.ArrayList(u8) = .empty,
     api_key_input: std.ArrayList(u8) = .empty,
@@ -3500,7 +3501,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 55) {
+            if (@typeInfo(Self).@"struct".field_names.len != 56) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3535,6 +3536,7 @@ pub const Runtime = struct {
         storage.sign_in_flow = .{};
         storage.sign_in_source = .fx_login;
         storage.sign_in_returns_to_root = false;
+        storage.sign_in_from_provider_picker = false;
         storage.sign_in_code_visible = false;
         storage.sign_in_code_input = .empty;
         storage.api_key_input = .empty;
@@ -4488,6 +4490,7 @@ pub const Runtime = struct {
         self.picker_selection = null;
         self.sign_in_source = source;
         self.sign_in_returns_to_root = returns_to_root;
+        self.sign_in_from_provider_picker = false;
         self.sign_in_code_visible = false;
         return true;
     }
@@ -4526,6 +4529,7 @@ pub const Runtime = struct {
         self.picker_selection = null;
         self.sign_in_source = .fx_login;
         self.sign_in_returns_to_root = false;
+        self.sign_in_from_provider_picker = false;
         self.sign_in_code_visible = false;
         if (self.team_sign_in) |*stale| stale.deinit(alloc);
         self.team_sign_in = owned;
@@ -4853,6 +4857,14 @@ pub const Runtime = struct {
         return std.hash.Wyhash.hash(0, &flags);
     }
 
+    pub fn signInFromProviderPicker(self: *const Self) bool {
+        return self.sign_in_from_provider_picker;
+    }
+
+    pub fn setSignInFromProviderPicker(self: *Self, value: bool) void {
+        self.sign_in_from_provider_picker = value;
+    }
+
     pub fn popPickerStage(self: *Self, alloc: Allocator) bool {
         if (!self.picker_active) return false;
         const stage = self.picker_stage;
@@ -4876,6 +4888,7 @@ pub const Runtime = struct {
             self.dropTeamSignIn(alloc, self.cancelSignIn(alloc));
             self.clearSignInCodeInput(alloc, .cancel);
             self.sign_in_returns_to_root = false;
+            self.sign_in_from_provider_picker = false;
             if (!returns_to_root) {
                 self.picker_active = false;
                 self.picker_stage = .root;
@@ -5065,6 +5078,7 @@ pub const Runtime = struct {
         self.dropTeamSignIn(alloc, self.cancelSignIn(alloc));
         self.clearSignInCodeInput(alloc, .screen_replacement);
         self.sign_in_returns_to_root = false;
+        self.sign_in_from_provider_picker = false;
     }
 
     fn clearSignInCodeInput(self: *Self, alloc: Allocator, reason: ManualCodeClearReason) void {

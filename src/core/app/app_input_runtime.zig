@@ -3480,15 +3480,19 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "auth")) return false;
             const picker = app.auth.pickerView();
             if (!picker.active) return false;
+            const Auth = @TypeOf(app.auth);
             const closing_root = picker.stage == .root;
-            const cancels_on_close = closing_root or picker.stage == .api_key;
+            const from_provider_picker = if (comptime @hasDecl(Auth, "signInFromProviderPicker"))
+                picker.stage == .sign_in and app.auth.signInFromProviderPicker()
+            else
+                false;
             if (closing_root and picker.include_skip) app.auth.skipOnboarding();
             const popped = app.auth.popPickerStage(app.alloc);
             // Keep pending and held prompts intact when stepping back inside a
             // staged picker or pressing a single Esc on `.sign_in` launched from
-            // `/login`; cancel auth retry when closing `.root` or a standalone
-            // `.api_key` field completely (R3.8).
-            if (popped and cancels_on_close and !app.auth.pickerView().active) {
+            // `/login`; cancel auth retry when closing `.root`, a standalone
+            // `.api_key` field, or a standalone repair `.sign_in` completely (R3.8).
+            if (popped and !from_provider_picker and !app.auth.pickerView().active) {
                 cancelPromptRetryAfterAuth(app, agent);
             }
             return popped;
@@ -7205,7 +7209,7 @@ test "Ctrl+C and Ctrl+D on whatever the footer's menu block shows over a running
                         const back = routingPickerStageBack(stage);
                         try std.testing.expectEqual(back != null, app.auth.pickerView().active);
                         if (back) |back_stage| try std.testing.expectEqual(back_stage, app.auth.pickerView().stage);
-                        try std.testing.expectEqual(back != null or (stage != .root and stage != .api_key), app.prompt_retry_after_auth);
+                        try std.testing.expectEqual(back != null, app.prompt_retry_after_auth);
                     },
                     else => try std.testing.expect(!routingSurfaceOpen(&app, surface)),
                 }
