@@ -317,8 +317,10 @@ pub const StreamChunkContext = struct {
         }
         if (self.raw_text.items.len > 0) {
             try flushAssistantStream(self);
+            const restarted_notice = "\n\n↻ Restarted the answer\n\n";
+            const leading_newlines: usize = @min(self.trailing_newline_count, 2);
             try self.hooks.push_text(self.hooks.ctx, .{
-                .assistant_restarted = "\n\n↻ Restarted the answer\n\n",
+                .assistant_restarted = restarted_notice[leading_newlines..],
             });
             debug_trace.logf("agent", "restarting response preview_bytes={d} superseded_preview_bytes={d}", .{
                 self.raw_text.items.len,
@@ -431,6 +433,7 @@ pub const StreamChunkContext = struct {
         if (already_presented) {
             try self.raw_text.appendSlice(self.alloc, source);
             self.response_language_accepted = true;
+            self.recordTextOutput(source);
             return;
         }
         try streamAssistantChunk(self, source);
@@ -1997,6 +2000,123 @@ test "recovery starts a fresh response while retaining interrupted evidence" {
     try std.testing.expectEqualStrings("2. A complete replacement.", stream_ctx.interruption_source_or(""));
     try streamAssistantChunk(&stream_ctx, "2. A complete replacement.");
     try std.testing.expectEqualStrings("2. A complete replacement.", stream_ctx.accepted_source());
+}
+
+test "restart notice keeps one blank row before and after regardless of partial trailing newlines" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        partial: []const u8,
+        expected_notice: []const u8,
+        expected_rendered: []const u8,
+        expected_raw: []const u8,
+    }{
+        .{
+            .name = "no trailing newline",
+            .partial = "partial",
+            .expected_notice = "\n\n↻ Restarted the answer\n\n",
+            .expected_rendered = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "one trailing newline",
+            .partial = "partial\n",
+            .expected_notice = "\n↻ Restarted the answer\n\n",
+            .expected_rendered = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "two trailing newlines",
+            .partial = "partial\n\n",
+            .expected_notice = "↻ Restarted the answer\n\n",
+            .expected_rendered = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "partial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "multiline ending with no newline",
+            .partial = "line 1\npartial",
+            .expected_notice = "\n\n↻ Restarted the answer\n\n",
+            .expected_rendered = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "multiline ending with one newline",
+            .partial = "line 1\npartial\n",
+            .expected_notice = "\n↻ Restarted the answer\n\n",
+            .expected_rendered = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+        .{
+            .name = "multiline ending with two newlines",
+            .partial = "line 1\npartial\n\n",
+            .expected_notice = "↻ Restarted the answer\n\n",
+            .expected_rendered = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+            .expected_raw = "line 1\npartial\n\n↻ Restarted the answer\n\nReplacement.",
+        },
+    };
+
+    for (cases) |case| {
+        // Rendered path (TUI and `fx ask` terminal).
+        {
+            errdefer std.debug.print("failed rendered case: {s}\n", .{case.name});
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            try streamAssistantChunk(&stream_ctx, case.partial);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[capture.text_spans.items.len - 1]);
+            try streamAssistantChunk(&stream_ctx, "Replacement.");
+            try flushAssistantStream(&stream_ctx);
+
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(alloc);
+            for (capture.text_spans.items) |span| try joined.appendSlice(alloc, span);
+            try std.testing.expectEqualStrings(case.expected_rendered, joined.items);
+        }
+
+        // Source-only path (piped `fx ask` text output).
+        {
+            errdefer std.debug.print("failed raw case: {s}\n", .{case.name});
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            hook_set.render_assistant_text = false;
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            try streamAssistantChunk(&stream_ctx, case.partial);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqual(@as(usize, 1), capture.text_spans.items.len);
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[0]);
+            try streamAssistantChunk(&stream_ctx, "Replacement.");
+            try flushAssistantStream(&stream_ctx);
+
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(alloc);
+            try joined.appendSlice(alloc, capture.source_spans.items[0]);
+            try joined.appendSlice(alloc, capture.text_spans.items[0]);
+            try joined.appendSlice(alloc, capture.source_spans.items[1]);
+            try std.testing.expectEqualStrings(case.expected_raw, joined.items);
+        }
+
+        // Checkpoint resume where the surface already showed the partial preview.
+        {
+            errdefer std.debug.print("failed restored case: {s}\n", .{case.name});
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            try stream_ctx.restoreRecoverySource(case.partial, true);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqual(@as(usize, 1), capture.text_spans.items.len);
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[0]);
+        }
+    }
 }
 
 test "interruption source retains accepted preview until a valid replacement" {
