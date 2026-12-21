@@ -260,7 +260,7 @@ pub const Layout = struct {
 
 /// Whether a server's screen shows its last error; a login it needs is
 /// already its status.
-pub fn showsError(row: Row) bool {
+fn showsError(row: Row) bool {
     return row.status.last_error != null and !row.status.needs_login;
 }
 

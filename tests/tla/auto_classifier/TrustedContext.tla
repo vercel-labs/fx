@@ -23,7 +23,7 @@
 (* Design selects who builds the context:                                  *)
 (*   "today"         each host builds it when it queues the message: the   *)
 (*                   TUI puts back an agent message's context and keeps a  *)
-(*                   continuation's author (#3357), the ACP continuation   *)
+(*                   continuation's author, the ACP continuation           *)
 (*                   and the queue refresh after each finished turn take   *)
 (*                   the opener's text as the user's                       *)
 (*   "today-3382"    "today", and the ACP continuation keeps the author    *)

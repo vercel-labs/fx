@@ -199,9 +199,9 @@ class PublishQueueTests(unittest.TestCase):
         self.assertFalse(keeps_every_waiting_publish(deeper))
 
     def test_the_concurrency_reader_reads_only_the_whole_top_level_header(self) -> None:
-        # The deep review of #6384: `^concurrency:\n` missed a header with a
-        # comment after it, so a workflow GitHub reads well failed. A `#`
-        # glued to the colon is no such key, as YAML reads it.
+        # A header with a comment after it is still the concurrency header,
+        # so a workflow GitHub reads well passes. A `#` glued to the colon is
+        # no such key, as YAML reads it.
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertIn("\nconcurrency:\n", workflow)
         self.assertTrue(keeps_every_waiting_publish(workflow.replace("\nconcurrency:\n", "\nconcurrency: # one queue\n", 1)))
@@ -490,8 +490,8 @@ class StableTagDispatchTests(unittest.TestCase):
         self.assertTrue(checkout_reads_requested_tag(self.job))
 
     def test_a_comment_that_names_the_tag_is_not_the_checkout_ref(self) -> None:
-        # The deep review of #6122: the checkout's ref lost the input, and a
-        # comment before the step still named it.
+        # A comment before the step that still names the input does not
+        # stand in for a checkout ref that lost it.
         resolve = step_index(self.job, RESOLVE_STEP)
         before, after = self.job[:resolve], self.job[resolve:]
         broken = before.replace("inputs.tag", "github.ref") + "      # The checkout reads inputs.tag.\n" + after

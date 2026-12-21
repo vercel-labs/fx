@@ -14,7 +14,7 @@ const std = @import("std");
 const manifest = @import("manifest.zig");
 
 pub const default_lock_deadline_ms: u64 = 2_000;
-pub const default_max_resolve_attempts: usize = 8;
+const default_max_resolve_attempts: usize = 8;
 pub const lock_poll_interval_ms: u64 = 5;
 pub const token_hex_bytes: usize = 16;
 
@@ -92,7 +92,7 @@ pub fn formatVersionFolder(
 
 /// Checks that `target` has the store link shape `.store/<name>-<16 hex>` and
 /// returns the 16-byte lowercase hex token.
-pub fn parseLinkTarget(target: []const u8, mod_name: []const u8) ?[token_hex_bytes]u8 {
+fn parseLinkTarget(target: []const u8, mod_name: []const u8) ?[token_hex_bytes]u8 {
     const prefix = store_dir_name ++ "/";
     if (!std.mem.startsWith(u8, target, prefix)) return null;
     const folder = target[prefix.len..];

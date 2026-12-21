@@ -188,9 +188,9 @@ class MergeGroupTests(unittest.TestCase):
         self.assertIn("event_name", job_condition(workflow, "Shellcheck"))
 
     def test_a_job_header_with_a_comment_is_its_own_job(self) -> None:
-        # The deep review of #6161: the jobs were split only at a header with
-        # nothing after its colon, so a commented header joined the job above,
-        # and that job's `if:` stood in for the check's own.
+        # A header with a comment after its colon starts its own job, so it
+        # does not join the job above, whose `if:` would stand in for the
+        # check's own.
         jobs = (
             "  setup:\n    if: always()\n    runs-on: x\n"
             "  lint: # the required check\n    name: Shellcheck\n    if: github.event_name != 'merge_group'\n    runs-on: x\n"
@@ -200,8 +200,8 @@ class MergeGroupTests(unittest.TestCase):
                 self.assertIn("event_name", job_condition(f"on:\n  merge_group:\n{header}{jobs}", "Shellcheck"))
 
     def test_the_condition_reader_reads_the_value_without_its_comment(self) -> None:
-        # The deep review of #6760: `^    if: (.+)$` read a comment as part
-        # of the condition and missed a condition after a tab.
+        # A comment is no part of the condition, and a condition after a tab
+        # still reads.
         def workflow(line: str) -> str:
             return f"on:\n  merge_group:\njobs:\n  lint:\n    name: Shellcheck\n{line}\n    runs-on: x\n"
 
@@ -214,8 +214,8 @@ class MergeGroupTests(unittest.TestCase):
 
 
     def test_the_trigger_reader_reads_only_whole_header_lines(self) -> None:
-        # The deep review of #6193: `  merge_group:#note` read as merge_group,
-        # though YAML reads no such key, and `on: # note` read as no on: block.
+        # `  merge_group:#note` is no merge_group key, as YAML reads it, and
+        # `on: # note` still opens the on: block.
         with self.assertRaisesRegex(AssertionError, "no trigger header"):
             triggers("on:\n  merge_group:#note\njobs:\n")
         self.assertEqual({"merge_group", "push"}, triggers("on: # note\n  merge_group: # queue\n  push:\njobs:\n"))
@@ -265,10 +265,10 @@ class MergeGroupTests(unittest.TestCase):
                 self.assertFalse(cancels_in_progress(workflow, "workflow_dispatch"))
 
     def test_the_concurrency_readers_read_only_the_whole_top_level_header(self) -> None:
-        # The deep review of #6384: `^concurrency:\n` missed a header with a
-        # comment after it, so cancels_in_progress failed a workflow GitHub
-        # reads well, and the check over every workflow skipped it unseen. A
-        # `#` glued to the colon is no such key, as YAML reads it.
+        # A header with a comment after it is still the concurrency header,
+        # so cancels_in_progress passes a workflow GitHub reads well, and the
+        # check over every workflow never skips it unseen. A `#` glued to the
+        # colon is no such key, as YAML reads it.
         commented = "on:\n  push:\nconcurrency: # wait\n  group: g\n  cancel-in-progress: true\n\njobs:\n"
         self.assertEqual("g", concurrency_group(commented))
         self.assertTrue(cancels_in_progress(commented, "push"))
@@ -280,8 +280,8 @@ class MergeGroupTests(unittest.TestCase):
             cancels_in_progress(glued, "push")
 
     def test_the_concurrency_readers_read_no_comment_as_part_of_a_value(self) -> None:
-        # The deep review of #6524: a comment that named github.sha read as
-        # part of the group, so the cancel check skipped the workflow.
+        # A comment that names github.sha is no part of the group, so the
+        # cancel check does not skip the workflow.
         workflow = "on:\n  push:\nconcurrency:\n  # group: decoy\n  group: real # not github.sha\n  cancel-in-progress: false # wait\njobs:\n"
         self.assertEqual("real", concurrency_group(workflow))
         self.assertFalse(cancels_in_progress(workflow, "push"))
@@ -290,8 +290,8 @@ class MergeGroupTests(unittest.TestCase):
             cancels_in_progress("concurrency:\n  group: g\n  cancel-in-progress: # none\njobs:\n", "push")
 
     def test_the_job_name_reader_reads_only_each_jobs_own_name(self) -> None:
-        # The deep review of #6524: `^    name: (.+)$` anywhere in the file
-        # read a name inside a comment, and a comment after a name failed it.
+        # Only each job's own name line counts: a name inside a comment does
+        # not, and a comment after a name does not fail it.
         workflow = (
             "on:\n  merge_group:\n  workflow_call:\n    inputs:\n      x:\n        description: d\n"
             "jobs:\n"

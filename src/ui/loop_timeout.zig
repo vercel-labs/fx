@@ -1,7 +1,7 @@
 const std = @import("std");
 
 pub const active_ms: i32 = 8;
-pub const focused_ms: i32 = 1;
+const focused_ms: i32 = 1;
 pub const idle_ms: i32 = 250;
 pub const idle_wasm_ms: i32 = 16;
 

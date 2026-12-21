@@ -69,6 +69,7 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(u32, "build_number", build_number);
     build_options.addOption([]const u8, "app_version", app_version);
     build_options.addOption([]const u8, "update_channel", @tagName(update_channel));
+    build_options.addOption(bool, "include_experiments", update_channel == .dev);
     build_options.addOption(WasmSurface, "wasm_surface", .none);
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.
@@ -921,7 +922,7 @@ fn readFuzzCorpora(b: *std.Build) []const FuzzCorpus {
 /// as one more saved input of the target that `selected` names, after its
 /// own. A caller such as scripts/fuzz_nightly.py replays an input this way
 /// without writing it into tests/fuzz/corpus/, where a run stopped before
-/// its cleanup would leave it for every later build to replay (FXC-4208).
+/// its cleanup would leave it for every later build to replay.
 /// The file needs a selected target to join, and is held to a saved input's
 /// size limit.
 fn withFuzzExtraInput(

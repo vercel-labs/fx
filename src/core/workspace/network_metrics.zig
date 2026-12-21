@@ -13,18 +13,18 @@ const types = @import("../shared/types.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
 pub const max_model_len: usize = 64;
-pub const max_error_len: usize = 48;
-pub const max_stop_reason_len: usize = 48;
-pub const max_gateway_schema_diagnostic_len: usize = 160;
-pub const max_gateway_request_shape_len: usize = 512;
+const max_error_len: usize = 48;
+const max_stop_reason_len: usize = 48;
+const max_gateway_schema_diagnostic_len: usize = 160;
+const max_gateway_request_shape_len: usize = 512;
 /// The gateway's own words for a failed call, so a trace says why it failed.
-pub const max_gateway_error_message_len: usize = 200;
+const max_gateway_error_message_len: usize = 200;
 /// The gateway's generation ID and the provider that served the call, cut to
 /// the same limit a model call record uses.
-pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
-pub const max_served_by_len: usize = types.model_call_text_max_bytes;
+const max_generation_id_len: usize = types.model_call_text_max_bytes;
+const max_served_by_len: usize = types.model_call_text_max_bytes;
 /// The reasoning effort the request sent, cut to the name limit.
-pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
+const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
 /// Fits a custom connection's id (`configured_provider.max_id_bytes`, checked
 /// where the agent runtime records a call).
 pub const max_provider_len: usize = 64;
@@ -71,6 +71,10 @@ pub const NetworkCall = struct {
     /// (`types.classifyProviderCompletion`); null for a call that returned
     /// no reply, which `status` and `error` describe.
     disposition: ?types.ProviderCompletionDisposition = null,
+    /// How the gateway classed the provider's error, such as `non_retryable`,
+    /// which decides whether fx sends the request again; null when the reply
+    /// carried no provider error.
+    failure_cause: ?types.ProviderFailureCause = null,
     /// Steering cancelled the call and the turn went on with it
     /// (`markReplacedBySteering`): the call was replaced, not failed.
     replaced_by_steering: bool = false,

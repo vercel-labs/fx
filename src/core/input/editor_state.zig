@@ -20,13 +20,13 @@ pub const SelectionRange = struct {
     end: usize,
 };
 
-pub const SelectionEdge = enum {
+const SelectionEdge = enum {
     start,
     end,
 };
 
 /// Why the picker list the text would show is hidden (`picker_state`).
-pub const ListHideReason = enum { escape, history_recall };
+const ListHideReason = enum { escape, history_recall };
 
 const HiddenList = struct {
     text_revision: u64,
@@ -34,7 +34,7 @@ const HiddenList = struct {
 };
 
 /// Where a paste whose clipboard read still runs goes in (`markPasteAnchor`).
-pub const PasteAnchor = struct {
+const PasteAnchor = struct {
     /// The clipboard read it is for.
     read: u64,
     /// The cursor, or the start of the selection, at the paste key, moved by

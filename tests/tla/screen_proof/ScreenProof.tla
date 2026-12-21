@@ -20,10 +20,9 @@
 \*                     after a cut (the planned endpoint, the view top), and
 \*                     clears the rows below the area of the last frame the
 \*                     terminal took whole (`committed_frame_layout`).
-\*   "current_layout"  design A's run, but the clears read that kept layout
-\*                     (FXC-3545).
+\*   "current_layout"  design A's run, but the clears read that kept layout.
 \*   "mutant_derive_by_identity"  design A that compares rows by identity
-\*                     alone, not by their cells (#5141 review, B2).
+\*                     alone, not by their cells.
 \*   "mutant_kept_stale"  design B with no clear on a rewrite.
 \*   "mutant_trust_stale_shadow"  design A that reads the shadow also
 \*                     where it is known not to follow the terminal.

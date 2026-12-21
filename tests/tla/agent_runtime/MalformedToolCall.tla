@@ -171,7 +171,7 @@ MalformedReply(k) ==
                      /\ Finish("review")
        ELSE IF Bug = "today"
          \* fx before the change: a server failure. A streamed local call
-         \* is proven unexecuted (PR #1857); a bare reply shows nothing.
+         \* is proven unexecuted; a bare reply shows nothing.
          THEN /\ UNCHANGED count
               /\ evidence' = IF k = "malformed" THEN "unexecuted" ELSE evidence
               /\ Resend(evidence')

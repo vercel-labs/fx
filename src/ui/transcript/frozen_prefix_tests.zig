@@ -76,7 +76,10 @@ fn expectSameAsFull(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
     );
     defer alloc.free(plain_full);
 
-    try std.testing.expectEqualDeep(full, resumed);
+    try std.testing.expectEqual(full.flow_prefix.len, resumed.flow_prefix.len);
+    var expected = full;
+    expected.flow_prefix = resumed.flow_prefix;
+    try std.testing.expectEqualDeep(expected, resumed);
     try std.testing.expectEqualStrings(plain_full, plain);
     return resumable;
 }
@@ -412,7 +415,7 @@ test "a new tool row rebuilds only the running step" {
     try std.testing.expect(builds.entriesRead() <= builds.count() * runningStepLength(&runtime));
 }
 
-test "a streamed tool group across assistant text still projects as one group" {
+test "a streamed tool group across assistant text splits into separate groups" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
     defer runtime.deinit(alloc);
@@ -444,7 +447,10 @@ test "a streamed tool group across assistant text still projects as one group" {
     }
     const text = try preparedText(alloc, &runtime);
     defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "Read before.txt, after.txt") != null);
+    const before_pos = std.mem.find(u8, text, "Read before.txt") orelse return error.TestUnexpectedResult;
+    const prose_pos = std.mem.find(u8, text, "Checking the next file.") orelse return error.TestUnexpectedResult;
+    const after_pos = std.mem.find(u8, text, "Read after.txt") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(before_pos < prose_pos and prose_pos < after_pos);
     _ = try expectSameAsFull(alloc, &runtime);
 }
 

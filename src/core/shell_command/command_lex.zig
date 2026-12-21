@@ -3,14 +3,14 @@ const std = @import("std");
 /// The shell's blanks and newline. A `\r` is part of a word, as the shell reads it.
 pub const whitespace = " \t\n";
 
-pub const LexError = error{
+const LexError = error{
     EmbeddedNul,
     InvalidUtf8,
     MalformedEscape,
     UnbalancedQuote,
 };
 
-pub const PipeSegment = struct {
+const PipeSegment = struct {
     text: []const u8,
     start: usize,
     end: usize,
@@ -24,7 +24,7 @@ pub const ArgvToken = struct {
     quoted: bool = false,
 };
 
-pub const Argv = struct {
+const Argv = struct {
     tokens: []ArgvToken = &.{},
 
     pub fn deinit(self: *Argv, alloc: std.mem.Allocator) void {
@@ -34,7 +34,7 @@ pub const Argv = struct {
     }
 };
 
-pub const RedirectionKind = enum {
+const RedirectionKind = enum {
     read_path,
     write_path,
     read_write_path,

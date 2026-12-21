@@ -369,7 +369,7 @@ pub fn Adapter(comptime Host: type) type {
     };
 }
 
-pub fn HostRuntime(comptime Host: type) type {
+fn HostRuntime(comptime Host: type) type {
     return struct {
         workspace_info: ?Info = null,
 

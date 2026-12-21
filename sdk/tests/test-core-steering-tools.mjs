@@ -107,7 +107,7 @@ const cases = {
   // tool, then joins the turn's next request with both results. The steer
   // settles only once the turn takes it, after both tools, so the first tool
   // starts it and the case awaits it after the prompt: a tool that awaited
-  // it would wait for itself (#5706).
+  // it would wait for itself.
   async steer() {
     const steerText = "STEER_SENT_DURING_WORK_1";
     let steered = null;
@@ -160,11 +160,10 @@ const cases = {
     }
   },
 
-  // From #6780's deep review (FXC-5049): the web core hears a user cancel
-  // only as closed steering, so a cancel after a handoff the turn had noted
-  // was saved as the handoff, and the next request told the model nothing
-  // was cancelled. The cancel comes as the second tool's result goes out,
-  // with no tool running.
+  // The web core hears a user cancel only as closed steering, so a cancel
+  // after a handoff the turn has noted is saved as a cancel, not as the
+  // handoff, and the next request tells the model so. The cancel comes as
+  // the second tool's result goes out, with no tool running.
   async handoffThenCancel() {
     let cancelled = false;
     const run = await twoToolAgent(

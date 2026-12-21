@@ -36,10 +36,13 @@ HOSTILE_SHOWN = "a\\x1b[31m\\u202e\\x0ab\\xff"
 
 
 class GitRepo:
-    """A throwaway git repository for one fixture."""
+    """A throwaway git repository for one fixture, in a `repo` folder inside
+    the private temporary folder it is given, so a file a test keeps beside
+    the repository (`root.parent`) stays in that private folder."""
 
-    def __init__(self, root: pathlib.Path) -> None:
-        self.root = root
+    def __init__(self, folder: pathlib.Path) -> None:
+        self.root = folder / "repo"
+        self.root.mkdir()
         self.git("init", "-q", "-b", "main")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.com")
@@ -77,6 +80,12 @@ class RepoTestCase(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.repo = GitRepo(pathlib.Path(folder.name))
+
+
+class GitRepoTests(unittest.TestCase):
+    def test_a_file_beside_the_repository_stays_in_its_private_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(pathlib.Path(folder), GitRepo(pathlib.Path(folder)).root.parent)
 
 
 def check_file(state: str, *checks: dict) -> str:
@@ -798,6 +807,109 @@ class MovePathRuleTests(RepoTestCase):
         changes = pr_rules.diff_changes(self.repo.root, base, self.repo.commit())
         with self.assertRaises(ValueError):
             pr_rules.kind_problems("move", changes)
+
+
+class ModuleMoveRuleTests(RepoTestCase):
+    """A move into a folder that is a Zig module of its own
+    (scripts/named_modules.py) changes lines only as scripts/arch-move.py
+    writes them (FXC-5181): an outside import of the moved file becomes
+    `@import("protocol").<name>`, the front door gets its `pub const` and its
+    test line, and src/unit_test_files.zig drops it. Each fixture goes
+    through the runner, as CI runs it."""
+
+    DOOR = '//! The front door.\n\npub const schema = 1;\n\ntest {\n    _ = @import("spec.zig");\n}\n'
+    LIST = 'test {\n    _ = @import("acp/codec.zig");\n    _ = @import("acp/transport.zig");\n}\n'
+    MOVES = {"src/acp/codec.zig": "src/protocol/codec.zig"}
+
+    def zig(self, n: int, *lines: str) -> str:
+        return "".join(f"{line}\n" for line in lines) + f"const id = {n};\n" * 5
+
+    def files(self) -> dict[str, str]:
+        return {
+            "src/protocol/protocol.zig": self.DOOR,
+            "src/protocol/spec.zig": self.zig(20),
+            "src/acp/codec.zig": self.zig(21, 'const std = @import("std");'),
+            "src/acp/transport.zig": self.zig(22, 'const codec = @import("codec.zig");'),
+            "src/acp/other.zig": self.zig(23, "const x = 1;"),
+            "src/unit_test_files.zig": self.LIST,
+        }
+
+    def written(self) -> dict[str, str]:
+        """What scripts/arch-move.py writes for MOVES."""
+        return {
+            "src/acp/transport.zig": self.zig(22, 'const codec = @import("protocol").codec;'),
+            "src/protocol/protocol.zig": self.DOOR.replace("= 1;\n", '= 1;\npub const codec = @import("codec.zig");\n').replace(
+                'spec.zig");\n', 'spec.zig");\n    _ = @import("codec.zig");\n'
+            ),
+            "src/unit_test_files.zig": self.LIST.replace('    _ = @import("acp/codec.zig");\n', ""),
+        }
+
+    def check(self, files: dict[str, str], moves: dict[str, str], writes: dict[str, str]) -> list[str]:
+        for path, text in files.items():
+            self.repo.write(path, text)
+        base = self.repo.commit()
+        for old, new in moves.items():
+            self.repo.move(old, new)
+        for path, text in writes.items():
+            self.repo.write(path, text)
+        head = self.repo.commit()
+        _, _, failures = run.architecture_report(self.repo.root, base, head, GOOD_BODY)
+        return failures
+
+    def test_the_lines_the_move_script_writes_pass(self) -> None:
+        self.assertEqual([], self.check(self.files(), self.MOVES, self.written()))
+        # The move script makes the same lines: each file it changes here.
+        with tempfile.TemporaryDirectory() as folder:
+            self.repo = GitRepo(pathlib.Path(folder))
+            for path, text in self.files().items():
+                self.repo.write(path, text)
+            self.repo.commit()
+            (self.repo.root.parent / "map.txt").write_text("src/acp/codec.zig -> src/protocol/codec.zig\n", encoding="utf-8")
+            done = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "arch-move.py"), str(self.repo.root.parent / "map.txt"), "--no-zig", "--repo", str(self.repo.root)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(0, done.returncode, done.stderr)
+            for path, text in self.written().items():
+                self.assertEqual(text, (self.repo.root / path).read_text(encoding="utf-8"), path)
+
+    def test_planted_lines_the_move_script_does_not_write_fail(self) -> None:
+        written = self.written()
+        door, transport, listed = written["src/protocol/protocol.zig"], written["src/acp/transport.zig"], written["src/unit_test_files.zig"]
+        planted = (
+            ("src/acp/transport.zig", transport.replace(").codec;", ").other;")),
+            # The path the move script wrote before FXC-5181, which src/protocol/ refuses.
+            ("src/acp/transport.zig", transport.replace('@import("protocol").codec;', '@import("../protocol/codec.zig");')),
+            ("src/acp/transport.zig", transport.replace(").codec;", ").codec; // note")),
+            ("src/acp/other.zig", self.zig(23, 'const x = @import("protocol").codec;')),
+            ("src/protocol/protocol.zig", door.replace("pub const codec", "pub const wire")),
+            ("src/protocol/protocol.zig", door.replace('    _ = @import("codec.zig");\n', "")),
+            ("src/protocol/protocol.zig", door.replace("pub const codec", "pub const extra = 2;\npub const codec")),
+            ("src/protocol/protocol.zig", door.replace('pub const codec = @import("codec.zig");\n', "") + 'pub const codec = @import("codec.zig");\n'),
+            ("src/protocol/protocol.zig", door + "pub const extra = 2;\n"),
+            ("src/protocol/protocol.zig", door + "\n"),
+            ("src/unit_test_files.zig", listed.replace('    _ = @import("acp/transport.zig");\n', "")),
+            ("src/unit_test_files.zig", listed + "// extra\n"),
+            ("src/unit_test_files.zig", self.LIST.replace("acp/codec.zig", "protocol/codec.zig")),
+        )
+        for path, text in planted:
+            with self.subTest(path=path, text=text), tempfile.TemporaryDirectory() as folder:
+                self.repo = GitRepo(pathlib.Path(folder))
+                self.assertEqual([f"{path}: a move PR changes only path lines"], self.check(self.files(), self.MOVES, {**written, path: text}))
+
+    def test_a_door_line_for_a_file_that_moves_elsewhere_fails(self) -> None:
+        moves = {"src/acp/codec.zig": "src/host/codec.zig"}
+        writes = {"src/acp/transport.zig": self.zig(22, 'const codec = @import("../host/codec.zig");'), "src/protocol/protocol.zig": self.written()["src/protocol/protocol.zig"]}
+        self.assertEqual(["src/protocol/protocol.zig: a move PR changes only path lines"], self.check(self.files(), moves, writes))
+
+    def test_without_its_door_the_folder_keeps_the_path_rule(self) -> None:
+        files = {path: text for path, text in self.files().items() if path != "src/protocol/protocol.zig"}
+        by_path = {"src/acp/transport.zig": self.zig(22, 'const codec = @import("../protocol/codec.zig");'), "src/unit_test_files.zig": self.LIST.replace("acp/codec.zig", "protocol/codec.zig")}
+        self.assertEqual([], self.check(files, self.MOVES, by_path))
+        with tempfile.TemporaryDirectory() as folder:
+            self.repo = GitRepo(pathlib.Path(folder))
+            self.assertEqual(["src/acp/transport.zig: a move PR changes only path lines"], self.check(files, self.MOVES, {"src/acp/transport.zig": self.written()["src/acp/transport.zig"]}))
 
 
 class MoveRuleEdgeTests(RepoTestCase):

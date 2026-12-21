@@ -45,7 +45,7 @@ pub const Drained = struct {
     v2_input_ids: []?u64 = &.{},
 };
 
-pub const QueuedRequest = struct {
+const QueuedRequest = struct {
     v2_input_id: ?u64 = null,
 };
 
@@ -629,7 +629,7 @@ pub const Runtime = struct {
     }
 };
 
-pub fn freeDrained(alloc: Allocator, drained: Drained) void {
+fn freeDrained(alloc: Allocator, drained: Drained) void {
     for (drained.texts) |text| alloc.free(text);
     if (drained.texts.len > 0) alloc.free(drained.texts);
     for (drained.request_ids) |maybe_id| if (maybe_id) |id| freeRequestId(alloc, id);

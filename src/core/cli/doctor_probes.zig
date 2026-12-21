@@ -42,6 +42,7 @@ const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -57,7 +58,7 @@ const ChildStatusReader = child_status.ChildStatusReader;
 const appendCheck = doctor_runtime.appendCheckOwnedFix;
 const appendStaticFix = doctor_runtime.appendCheckOwnedStaticFix;
 
-const default_deadline_ms: i64 = 5_000;
+const default_deadline_ms: i64 = doctor_areas.default_deadline_ms;
 const max_test_deadline_ms: i64 = 60_000;
 /// After the deadline kills the children still running, how long their
 /// waiters get to reap them before `wait` cancels the ones still blocked.
@@ -209,6 +210,9 @@ pub const ProcessProbe = struct {
     /// had run by then. Doctor's own thread only.
     started_at: i64 = 0,
     stopped_after_ms: i64 = 0,
+    /// Whether `waitWithProgress` has already accounted for this probe finishing
+    /// or failing to start. Doctor's own thread only.
+    reported: bool = false,
 
     /// A check of `argv` that has not started. The caller adds it to the
     /// list `wait` stops before it spawns it.
@@ -663,6 +667,21 @@ fn allDone(catalog: ?*CatalogProbe, processes: []const *ProcessProbe) bool {
     return true;
 }
 
+/// One probe that finished before doctor's deadline, for incremental progress.
+pub const Completion = struct {
+    kind: enum { provider, mcp_server, gh },
+    /// The MCP server's name for `.mcp_server`; empty otherwise.
+    name: []const u8 = "",
+    done: usize,
+    total: usize,
+};
+
+/// Called on doctor's own thread once per probe that completes in time.
+pub const Progress = struct {
+    context: *anyopaque,
+    report: *const fn (context: *anyopaque, event: Completion) void,
+};
+
 /// Waits until every probe is done, the deadline passes, an ending signal
 /// arrives, or the terminal hangs up (`hung_up`), starting queued server
 /// checks as slots free, then stops and
@@ -674,10 +693,41 @@ fn allDone(catalog: ?*CatalogProbe, processes: []const *ProcessProbe) bool {
 /// removes the signal handler and returns the signal that arrived, if one
 /// did, for `endBySignal`.
 pub fn wait(deadline: i64, catalog: ?*CatalogProbe, processes: []const *ProcessProbe, waiters: *std.Io.Group, servers: ?*ServerChecks, hung_up: *const std.atomic.Value(bool)) ?std.posix.SIG {
+    return waitWithProgress(deadline, catalog, processes, processes.len, waiters, servers, hung_up, null);
+}
+
+/// Like `wait`, also reporting each probe that completes before `deadline` and
+/// before an ending signal or hang-up. `processes[0..server_children]` are MCP
+/// server checks; entries after them are `gh`.
+pub fn waitWithProgress(
+    deadline: i64,
+    catalog: ?*CatalogProbe,
+    processes: []const *ProcessProbe,
+    server_children: usize,
+    waiters: *std.Io.Group,
+    servers: ?*ServerChecks,
+    hung_up: *const std.atomic.Value(bool),
+    progress: ?Progress,
+) ?std.posix.SIG {
     const io = io_mod.getIo();
+    var catalog_reported = if (catalog) |c| c.start_error != null else true;
+    var total: usize = @intFromBool(!catalog_reported);
+    for (processes) |p| {
+        if (p.not_started or p.spawn_error != null) {
+            p.reported = true;
+        } else if (!p.reported) {
+            total += 1;
+        }
+    }
+    var completed: usize = 0;
     while (true) {
         if (servers) |queue| queue.startMore(waiters, deadline);
-        if (io_mod.milliTimestamp() >= deadline or allDone(catalog, processes) or stopping(hung_up)) break;
+        const stop_now = stopping(hung_up);
+        const timed_out = io_mod.milliTimestamp() >= deadline;
+        if (!stop_now and !timed_out) {
+            if (progress) |hook| reportCompleted(hook, catalog, &catalog_reported, processes, server_children, &completed, total);
+        }
+        if (timed_out or allDone(catalog, processes) or stop_now) break;
         io_mod.sleep(poll_ms * std.time.ns_per_ms);
     }
     const reason: DropReason = if (stopRequested()) .signal else if (hung_up.load(.seq_cst)) .hang_up else .limit;
@@ -740,6 +790,45 @@ pub fn waitNotice(alloc: Allocator, waiting: Waiting, deadline_ms: i64) Allocato
         1 => try fmt_rt.allocPrint(alloc, "checking {s} (up to {d} s)...\n", .{ p[0], limit }),
         2 => try fmt_rt.allocPrint(alloc, "checking {s} and {s} (up to {d} s)...\n", .{ p[0], p[1], limit }),
         else => try fmt_rt.allocPrint(alloc, "checking {s}, {s}, and {s} (up to {d} s)...\n", .{ p[0], p[1], p[2], limit }),
+    };
+}
+
+fn reportCompleted(
+    hook: Progress,
+    catalog: ?*CatalogProbe,
+    catalog_reported: *bool,
+    processes: []const *ProcessProbe,
+    server_children: usize,
+    completed: *usize,
+    total: usize,
+) void {
+    if (!catalog_reported.*) if (catalog) |c| if (c.done.load(.acquire)) {
+        catalog_reported.* = true;
+        completed.* += 1;
+        hook.report(hook.context, .{ .kind = .provider, .done = completed.*, .total = total });
+    };
+    for (processes, 0..) |p, i| {
+        if (p.reported or !p.done.load(.acquire)) continue;
+        p.reported = true;
+        if (p.not_started or p.spawn_error != null or p.stopped.load(.acquire)) continue;
+        completed.* += 1;
+        hook.report(hook.context, .{
+            .kind = if (i < server_children) .mcp_server else .gh,
+            .name = if (i < server_children) p.name else "",
+            .done = completed.*,
+            .total = total,
+        });
+    }
+}
+
+/// One line for stderr when a single probe finishes in time, such as
+/// `checked MCP server slack (1/13)\n`. Outside names are escaped for terminal
+/// safety (RULES.md R4.6). The caller owns it.
+pub fn completionNotice(alloc: Allocator, event: Completion, provider: model_provider.ProviderId) Allocator.Error![]u8 {
+    return switch (event.kind) {
+        .provider => fmt_rt.allocPrint(alloc, "checked {s} ({d}/{d})\n", .{ providerLabel(provider), event.done, event.total }),
+        .mcp_server => alloc.print("checked MCP server {f} ({d}/{d})\n", .{ text_utils.terminalSafe(event.name), event.done, event.total }),
+        .gh => fmt_rt.allocPrint(alloc, "checked gh ({d}/{d})\n", .{ event.done, event.total }),
     };
 }
 
@@ -823,7 +912,7 @@ pub fn catalogChecks(
 }
 
 fn seconds(ms: i64) i64 {
-    return @max(1, @divCeil(ms, 1000));
+    return doctor_areas.deadlineSeconds(ms);
 }
 
 /// One line for each MCP server checked by a child, read after `wait`, and
@@ -1219,12 +1308,12 @@ fn groupProbeSettled(err: std.posix.KillError) !bool {
     };
 }
 
-test "FXC-2261: doctor group probe retries PermissionDenied and settles on ProcessNotFound" {
+test "doctor group probe retries PermissionDenied and settles on ProcessNotFound" {
     try std.testing.expectEqual(false, try groupProbeSettled(error.PermissionDenied));
     try std.testing.expectEqual(true, try groupProbeSettled(error.ProcessNotFound));
 }
 
-test "FXC-2431: doctor group probe reports an unexpected kill error instead of settling" {
+test "doctor group probe reports an unexpected kill error instead of settling" {
     try std.testing.expectError(error.Unexpected, groupProbeSettled(error.Unexpected));
 }
 
@@ -2097,6 +2186,76 @@ test "the wait notice names each network check doctor started and the limit" {
         defer if (notice) |text| alloc.free(text);
         if (case.want) |want| try std.testing.expectEqualStrings(want, notice.?) else try std.testing.expect(notice == null);
     }
+}
+
+test "completionNotice formats each probe kind and escapes hostile server names" {
+    const alloc = std.testing.allocator;
+    const provider_line = try completionNotice(alloc, .{ .kind = .provider, .done = 1, .total = 3 }, .gateway);
+    defer alloc.free(provider_line);
+    try std.testing.expectEqualStrings("checked AI Gateway (1/3)\n", provider_line);
+
+    const server_line = try completionNotice(alloc, .{ .kind = .mcp_server, .name = "s\x1b[31m1\n", .done = 2, .total = 3 }, .gateway);
+    defer alloc.free(server_line);
+    try std.testing.expectEqualStrings("checked MCP server s\\x1b[31m1\\x0a (2/3)\n", server_line);
+
+    const gh_line = try completionNotice(alloc, .{ .kind = .gh, .done = 3, .total = 3 }, .gateway);
+    defer alloc.free(gh_line);
+    try std.testing.expectEqualStrings("checked gh (3/3)\n", gh_line);
+}
+
+test "waitWithProgress reports each probe that finishes in time once and skips dropped or late ones" {
+    const alloc = std.testing.allocator;
+    const Log = struct {
+        alloc: Allocator,
+        lines: std.ArrayList([]u8) = .empty,
+        fn deinit(self: *@This()) void {
+            for (self.lines.items) |line| self.alloc.free(line);
+            self.lines.deinit(self.alloc);
+        }
+        fn report(context: *anyopaque, event: Completion) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const line = completionNotice(self.alloc, event, .gateway) catch unreachable;
+            self.lines.append(self.alloc, line) catch unreachable;
+        }
+    };
+
+    var done_catalog = CatalogProbe{
+        .provider = .{ .context = null, .fetch_fn = struct {
+            fn fetch(_: ?*anyopaque, _: Allocator, _: gateway_provider.CliModelCatalogInput) gateway_provider.CliModelCatalogResult {
+                unreachable;
+            }
+        }.fetch },
+        .access = .{ .public_only = .no_credential },
+        .endpoint = "",
+        .model = "",
+        .done = .init(true),
+    };
+    var mcp_gh = ProcessProbe{ .name = "gh", .done = .init(true) };
+    var skipped = ProcessProbe{ .name = "cut", .not_started = true, .done = .init(true) };
+    var failed_spawn = ProcessProbe{ .name = "bad", .spawn_error = error.FileNotFound, .done = .init(true) };
+    var gh_proc = ProcessProbe{ .name = "gh", .done = .init(true) };
+    const procs = [_]*ProcessProbe{ &mcp_gh, &skipped, &failed_spawn, &gh_proc };
+
+    var waiters: std.Io.Group = .init;
+    var log: Log = .{ .alloc = alloc };
+    defer log.deinit();
+    const far = io_mod.milliTimestamp() + 60_000;
+    try std.testing.expect(waitWithProgress(far, &done_catalog, &procs, 3, &waiters, null, &terminal_open, .{ .context = &log, .report = Log.report }) == null);
+    try std.testing.expectEqual(@as(usize, 3), log.lines.items.len);
+    try std.testing.expectEqualStrings("checked AI Gateway (1/3)\n", log.lines.items[0]);
+    try std.testing.expectEqualStrings("checked MCP server gh (2/3)\n", log.lines.items[1]);
+    try std.testing.expectEqualStrings("checked gh (3/3)\n", log.lines.items[2]);
+
+    // When the terminal already hung up or the deadline already expired, nothing reports.
+    var late_proc = ProcessProbe{ .name = "late", .done = .init(true) };
+    var silent_log: Log = .{ .alloc = alloc };
+    defer silent_log.deinit();
+    try std.testing.expect(waitWithProgress(0, null, &.{&late_proc}, 1, &waiters, null, &terminal_open, .{ .context = &silent_log, .report = Log.report }) == null);
+    try std.testing.expectEqual(@as(usize, 0), silent_log.lines.items.len);
+
+    var hung = std.atomic.Value(bool).init(true);
+    try std.testing.expect(waitWithProgress(far, null, &.{&late_proc}, 1, &waiters, null, &hung, .{ .context = &silent_log, .report = Log.report }) == null);
+    try std.testing.expectEqual(@as(usize, 0), silent_log.lines.items.len);
 }
 
 /// The entries in `dir`, for tests.

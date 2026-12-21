@@ -40,7 +40,7 @@ pub const auth_file_name = profile_paths.google_auth_file_name;
 pub const lock_file_name = "google-auth.lock";
 pub const schema_version: i64 = 1;
 pub const max_record_bytes: usize = 256 * 1024;
-pub const max_accounts: usize = 16;
+const max_accounts: usize = 16;
 const max_field_bytes: usize = 8 * 1024;
 const max_scopes_per_account: usize = 32;
 
@@ -1623,16 +1623,18 @@ const google_session_parse_buffer_bytes = 8192;
 fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     var buffer: [google_session_parse_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
-    const alloc = testing.allocator;
+    try checkRecordRoundTrip(testing.allocator, buffer[0..len]);
+}
 
-    var record = parse(alloc, buffer[0..len]) catch |err| switch (err) {
+fn checkRecordRoundTrip(alloc: Allocator, bytes: []const u8) !void {
+    var record = parse(alloc, bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidGoogleSession, error.GoogleSessionTooLarge, error.GoogleSessionTooManyAccounts => return,
     };
     defer record.deinit(alloc);
 
     try testing.expect(record.accounts.items.len >= 1 and record.accounts.items.len <= max_accounts);
-    try testing.expect(record.activeAccount() != null);
+    try testing.expectEqual(record.active_account_sub != null, record.activeAccount() != null);
 
     const text = try stringify(alloc, record);
     defer secret.zeroAndFree(alloc, text);
@@ -1641,7 +1643,10 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
     var again = try parse(alloc, text);
     defer again.deinit(alloc);
     try testing.expectEqual(record.schema_version, again.schema_version);
-    try testing.expectEqualStrings(record.active_account_sub.?, again.active_account_sub.?);
+    try testing.expectEqual(record.active_account_sub != null, again.active_account_sub != null);
+    if (record.active_account_sub) |want_active| {
+        try testing.expectEqualStrings(want_active, again.active_account_sub.?);
+    }
     try testing.expectEqual(record.accounts.items.len, again.accounts.items.len);
     for (record.accounts.items, again.accounts.items) |want, got| {
         try testing.expectEqualStrings(want.subject, got.subject);
@@ -1658,6 +1663,20 @@ fn fuzzRecord(_: void, smith: *testing.Smith) !void {
         for (want.granted_scopes, got.granted_scopes) |ws, gs| {
             try testing.expectEqualStrings(ws, gs);
         }
+    }
+}
+
+test "a Google session record with no active account round-trips through the fuzz check" {
+    const cases = [_][]const u8{
+        // Omitted active_account_sub (same shape as google_session_parse-b761cce9ef59).
+        "{\"schema_version\":1,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+        // Explicit null active_account_sub.
+        "{\"schema_version\":1,\"active_account_sub\":null,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+        // Named fallback account with active_account_picked=false.
+        "{\"schema_version\":1,\"active_account_sub\":\"1\",\"active_account_picked\":false,\"accounts\":{\"1\":{\"subject\":\"1\",\"email\":\"u@example.com\",\"client_id\":\"c\",\"refresh_token\":\"r\",\"refresh_token_expires_at_s\":10,\"access_token\":\"a\",\"access_token_expires_at_s\":5,\"dpop_private_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE\",\"granted_scopes\":[]}}}",
+    };
+    for (cases) |bytes| {
+        try checkRecordRoundTrip(testing.allocator, bytes);
     }
 }
 

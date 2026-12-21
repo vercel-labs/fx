@@ -23,6 +23,7 @@ import { LARGE_TOOL, OTHER_TOOL, SMALL_TOOL, runPaths, seen, type PathName, type
 import { createHeldSseStream, sseData } from "./fixtures/tool-stream-parity";
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import {
+  buildChannel,
   fakeGatewayFinalText,
   fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
@@ -568,25 +569,32 @@ describe("modern MCP stdio compatibility", () => {
       }
       // The tool's own rows; the load before them names the tool definition.
       const toolRows = (pane: string) => pane.split("\n").filter((line) => /^[●├└] /.test(line) && line.includes(TOOL_ROW));
-      // Before any arguments arrive, the third request shows Preparing a tool call
-      // without claiming execution or altering the two completed calls.
-      const beforeTarget = await tui.waitForPane(
-        (pane) => sendTarget !== undefined && pane.includes("Preparing a tool call"),
-        20_000,
-      );
-      expect(beforeTarget).toContain("└ Preparing a tool call · 2 completed");
-      expect(toolRows(beforeTarget)).toEqual([]);
+      // Before any arguments arrive, the third request has no row and nothing
+      // counts it: the tool's row keeps its two completed calls, and nothing
+      // claims execution.
+      await tui.waitForPane(() => sendTarget !== undefined, 20_000);
+      const beforeTarget = await tui.waitForSteadyPane((pane) => /^└ /m.test(pane), 20_000);
+      expect(toolRows(beforeTarget)).toEqual([`└ Used ${TOOL_ROW} ×2`]);
+      expect(beforeTarget).not.toContain("Preparing");
+      expect(beforeTarget).not.toContain("preparing");
       expect(beforeTarget.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
 
-      // Once arguments name the MCP tool, that same pending row updates in
-      // place to the resolved MCP label without leaving a separate toolbox row
-      // or claiming execution before finish.
+      // Once arguments name the MCP tool, the tool's row updates in place to
+      // count the pending call, without a separate toolbox row or claiming
+      // execution before finish.
       sendTarget?.();
       await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Preparing to use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        expect(pane).toContain("· preparing 1 call");
-        expect(pane.split("\n").filter((line) => /^[●├└] Preparing\b/.test(line))).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
+        const groupRows = pane.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
+        // The pending call is shown on its visible row and is not double-counted
+        // as `· preparing 1 call` in the header (UI-4.1, UI-4.14).
+        expect(groupRows).toEqual([
+          "● Used MCP tools, loaded a tool",
+          "├ Loaded Fixture echo tool",
+          `└ Preparing to use ${TOOL_ROW} · 2 completed`,
+        ]);
+        expect(pane).not.toContain("· preparing ");
         expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
         expect(toolRows(pane)).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
         expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
@@ -2078,7 +2086,7 @@ describe("modern MCP stdio compatibility", () => {
   ];
   for (const imageCase of inlineImageCases) {
     test.skipIf(process.platform === "win32")(
-      `a terminal ${imageCase.name}`,
+      `${imageCase.experiment ? "[dev-experiment:inline_tool_images] " : ""}a terminal ${imageCase.name}`,
       async () => {
         const png = solidPng(300, 200);
         const { root, pty, tempDir, imageFolders } = await runImageTurn({ label: "inline-image", experiment: imageCase.experiment, terminal: imageCase.terminal, png });
@@ -2109,8 +2117,11 @@ describe("modern MCP stdio compatibility", () => {
             const color = `\x1b[38;2;${imageId >> 16};${(imageId >> 8) & 0xff};${imageId & 0xff}m`;
             const painted = out.slice(out.indexOf(transmits[0]![0]));
             const rowMarks = ["\u0305", "\u030D", "\u030E", "\u0310", "\u0312", "\u033D", "\u033E", "\u033F", "\u0346", "\u034A"];
+            // Each row is exactly thirty cells: no placeholder cell follows its thirtieth, whatever bytes do.
             for (const mark of rowMarks) {
-              expect(painted).toContain(`${color}${`\u{10EEEE}${mark}`.repeat(30)}\x1b[0m`);
+              const row = `\u{10EEEE}${mark}`.repeat(30);
+              expect(painted).toContain(`${color}${row}`);
+              expect(painted).not.toContain(`${row}\u{10EEEE}`);
             }
             expect(painted).not.toContain("\u{10EEEE}\u034B");
             // The terminal's answer never reaches the composer.
@@ -2153,7 +2164,7 @@ describe("modern MCP stdio compatibility", () => {
   ];
   for (const closeCase of imageCloseCases) {
     test.skipIf(process.platform === "win32")(
-      `tool images leave no file behind when ${closeCase.name}`,
+      `[dev-experiment:inline_tool_images] tool images leave no file behind when ${closeCase.name}`,
       async () => {
         const { pty, imageFolders } = await runImageTurn({ label: "inline-image-close", experiment: true, terminal: GHOSTTY, png: solidPng(300, 200) });
         try {
@@ -2170,7 +2181,7 @@ describe("modern MCP stdio compatibility", () => {
   }
 
   test.skipIf(process.platform === "win32")(
-    "tool images that a killed fx left behind go when the next fx makes its own folder, and a running fx's stay",
+    "[dev-experiment:inline_tool_images] tool images that a killed fx left behind go when the next fx makes its own folder, and a running fx's stay",
     async () => {
       const shared = realpathSync(mkdtempSync(join("/tmp", "fx-images-shared-")));
       cleanupRoots.push(shared);
@@ -3838,7 +3849,6 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     },
     60_000,
   );
-
 
   test.skipIf(!tmuxAvailable())(
     "the TUI and the trace name the rejected arguments when an MCP server refuses a call's parameters",
@@ -6780,7 +6790,7 @@ describe("fx mcp call", () => {
   const callTo = (outFile: string, text = "hello") =>
     `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${outFile} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${outFile} | tr -d ' ')"`;
 
-  test("with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
     const root = bridgeRoot("bridge-session-info", { experimental: { child_cooperation: true } });
     const seen = await runBridgeCommand(root, `"${FX_BIN}" session info --json > info.json; echo "info=$?"; ${callTo("out.txt")}`);
     expect(seen).toContain("info=0");
@@ -6792,7 +6802,7 @@ describe("fx mcp call", () => {
     expect(info.agent).toBeNull();
   }, 120_000);
 
-  test("with experimental.child_cooperation on, a command that speaks the protocol itself hears hello's answer, and another version or a forged token is refused", async () => {
+  test("[dev-experiment:child_cooperation] with experimental.child_cooperation on, a command that speaks the protocol itself hears hello's answer, and another version or a forged token is refused", async () => {
     const root = bridgeRoot("bridge-session-hello", { experimental: { child_cooperation: true } });
     // Each request on its own connection, as the wire has it; each reply printed as one JSON string.
     const speaker = [
@@ -7545,7 +7555,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       const socketPath = await waitForFileValue(join(root.workspace, "socket.txt"), 20_000);
       const token = await waitForFileValue(join(root.workspace, "token.txt"), 5_000);
       // The shell creates each pid file before it writes the pid: wait for
-      // the whole line (FXC-4311).
+      // the whole line.
       pids.push(await pidWrittenTo(join(root.workspace, "command.pid"), { timeoutMs: 5_000 }));
       const childPid = await pidWrittenTo(join(root.workspace, "child.pid"), { timeoutMs: 5_000 });
       pids.push(childPid);
@@ -7916,13 +7926,15 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       expect(seen).not.toContain(outer.FX_TOKEN);
     }
 
-    // With the experiment on, the same access also goes under FX_SOCKET and
+    // Only dev honors the opt-in. There the same access also goes under FX_SOCKET and
     // FX_TOKEN, and an outer fx's values under them never pass through.
     const told = bridgeRoot("bridge-outer-access-told", { experimental: { child_cooperation: true } });
     for (const seen of await runShellCalls(told, calls, outer)) {
       const match = seen.match(/socket=(\S*fx-mcp-[0-9a-f]+\/s) token=([0-9a-f]{64}) new=([^|]*)\|(\S*) end/);
       expect(match).not.toBeNull();
-      expect({ socket: match![3], token: match![4] }).toEqual({ socket: match![1], token: match![2] });
+      expect({ socket: match![3], token: match![4] }).toEqual(
+        buildChannel === "dev" ? { socket: match![1], token: match![2] } : { socket: "unset", token: "unset" },
+      );
       expect(seen).not.toContain(outer.FX_SOCKET);
       expect(seen).not.toContain(outer.FX_TOKEN);
     }
@@ -9153,8 +9165,8 @@ describe("MCP deny rules by permission mode", () => {
     const full = await runPaths({ bin: FX_BIN, mode: "full", rules: {}, down: true, readOnly: true, label: "down-full" });
     ok(auto);
     ok(full);
-    // A server that exits at start is not in the menu: the same words in both modes.
-    expect(seen(auto, "open_small", SMALL_TOOL).text).toContain("Nothing named fixture is in the toolbox menu.");
+    // A listed server that exits at start reports its startup failure: the same words in both modes.
+    expect(seen(auto, "open_small", SMALL_TOOL).text).toContain("MCP server 'fixture' is unavailable:");
     for (const path of ["search", "open_small", "open_tool"] as const) {
       expect([path, seen(full, path, SMALL_TOOL).text]).toEqual([path, seen(auto, path, SMALL_TOOL).text]);
     }

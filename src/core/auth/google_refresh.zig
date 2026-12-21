@@ -9,9 +9,9 @@ const std = @import("std");
 /// Refresh when 300 seconds or fewer remain on the access token.
 pub const refresh_margin_s: i64 = 300;
 /// Cap `use_dpop_nonce` retries at one per refresh (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` NonceRetryAtMostOnce).
-pub const max_nonce_retries: u8 = 1;
+const max_nonce_retries: u8 = 1;
 /// Cap `invalid_dpop_proof` clock-sync retries at one per refresh.
-pub const max_clock_retries: u8 = 1;
+const max_clock_retries: u8 = 1;
 
 pub const SavedAccess = struct {
     access_token: []const u8,
@@ -47,7 +47,7 @@ pub fn decideForAccount(
 }
 
 /// Which account is active after a sign-out, decided inside google-auth.lock.
-pub const ActiveAfterSignOut = enum {
+const ActiveAfterSignOut = enum {
     /// The active account stays active.
     keep,
     /// No account is active until the person picks one by signing in.
@@ -99,7 +99,7 @@ pub const Attempt = struct {
     }
 };
 
-pub const HttpResponse = struct {
+const HttpResponse = struct {
     status: u16,
     error_code: ?[]const u8 = null,
     dpop_nonce: ?[]const u8 = null,

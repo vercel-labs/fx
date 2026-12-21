@@ -553,9 +553,8 @@ test "leftover cells go to the open prose column, not to a settled token-heavy c
     try std.testing.expectEqualSlices(usize, &.{ 16, 10, 3 }, &widths);
 }
 
-// From #6652's deep review (FXC-4926): the pass for a cell's widest line
-// counted nothing for an empty line, so a huge cell of line breaks ran that
-// pass between two polls (R2.1).
+// The pass for a cell's widest line counts each empty line too, so a huge
+// cell of line breaks does not run that pass between two polls (R2.1).
 test "a column counts each line of a cell as it measures the cell's widest line" {
     const Probe = struct {
         polls: usize = 0,

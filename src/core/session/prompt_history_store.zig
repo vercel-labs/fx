@@ -1480,7 +1480,7 @@ test "first append creates only private prompt history layout and reports layout
     );
 }
 
-test "FXC-2736: a FIFO history file fails a read-only load at once, and the load never waits for a writer" {
+test "a FIFO history file fails a read-only load at once, and the load never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

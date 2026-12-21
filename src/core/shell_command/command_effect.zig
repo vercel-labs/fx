@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
 const safe_git = @import("safe_git.zig");
@@ -120,7 +121,7 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (std.mem.eql(u8, executable, "zig")) {
         return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
     }
-    if (std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
+    if (experiment_build.included and std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
     return false;
 }
 
@@ -1751,6 +1752,16 @@ test "planner pins read-only git inspection to hardened argv and environment" {
         "core.hooksPath=/dev/null",
         "-c",
         "log.showSignature=false",
+        "-c",
+        "format.pretty=medium",
+        "-c",
+        "gpg.program=false",
+        "-c",
+        "gpg.openpgp.program=false",
+        "-c",
+        "gpg.ssh.program=false",
+        "-c",
+        "gpg.x509.program=false",
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -2280,7 +2291,7 @@ const ParityShell = struct {
     flags: []const []const u8,
     guards_special_builtins: bool,
     /// Runs before anything else in the script. fx turns off zsh's `equals`
-    /// option before every command (`zsh_command_prelude` in
+    /// and `nomatch` options before every command (`zsh_command_prelude` in
     /// `src/core/terminal/shell_resolver.zig`), so zsh here does too.
     prelude: []const u8 = "",
     /// Whether this shell stands in for options a user's startup files can
@@ -2307,14 +2318,14 @@ const parity_shells = [_]ParityShell{
         .paths = &.{ "/bin/zsh", "/usr/bin/zsh" },
         .flags = &.{ "-f", "-c" },
         .guards_special_builtins = true,
-        .prelude = "\\builtin unsetopt equals\n",
+        .prelude = "\\builtin unsetopt equals nomatch\n",
     },
     .{
         .name = "zsh with extendedglob",
         .paths = &.{ "/bin/zsh", "/usr/bin/zsh" },
         .flags = &.{ "-f", "-c" },
         .guards_special_builtins = true,
-        .prelude = "\\builtin unsetopt equals\n\\builtin setopt extendedglob\n",
+        .prelude = "\\builtin unsetopt equals nomatch\n\\builtin setopt extendedglob\n",
         .user_options = true,
     },
 };

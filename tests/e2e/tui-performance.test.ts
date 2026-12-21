@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
 import { tapeHoldsText, writtenBytes, writtenBytesHolding } from "./tape-writes";
 import { tapeBytes } from "./render-lab/joined-stdout";
@@ -136,7 +136,7 @@ function summary(values: readonly number[]) {
 
 function stripTerminalEscapes(text: string): string {
   // CSI and OSC first, then every other ECMA-35 escape, such as ESC 7 or
-  // ESC ( B, so no byte of one is left as text (FXC-4133).
+  // ESC ( B, so no byte of one is left as text.
   return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -\/]*[0-~]/g, "");
 }
 
@@ -405,7 +405,7 @@ function longTranscript(): string {
 }
 
 function createFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-performance-")));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillsRoot = join(workspace, ".agents", "skills");
@@ -1343,9 +1343,8 @@ describe("tape helpers", () => {
     }
   });
 
-  // FXC-4196: two checks that a secret never reached the terminal searched
-  // the tape file, where a frame header sits between two writes, so a secret
-  // that fx wrote in two writes passed them unseen.
+  // In the tape file a frame header sits between two writes, so a check that
+  // searched only the file would miss a secret that fx wrote in two writes.
   test("tapeHoldsText finds a text that two writes split, and one in a frame of another kind", () => {
     const dir = mkdtempSync(join(tmpdir(), "tape-helpers-secret-"));
     try {
@@ -1406,9 +1405,9 @@ describe("tape helpers", () => {
     }
   });
 
-  // fx records a write after the terminal takes it, so a test that read the
-  // tape once right after the screen showed a state could miss the write that
-  // drew it (FXC-4296).
+  // fx records a write after the terminal takes it, so a test that reads the
+  // tape once right after the screen shows a state can miss the write that
+  // drew it.
   test("writtenBytesHolding waits for a write fx records late, and names what never came", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
     const timers: ReturnType<typeof setTimeout>[] = [];

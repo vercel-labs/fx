@@ -251,7 +251,7 @@ fn parseSettings(alloc: Allocator, text: []const u8) !fast_talker.Settings {
 }
 
 /// The main agent's request, run as its own task.
-pub const MainStream = struct {
+const MainStream = struct {
     future: std.Io.Future(MainResult) = undefined,
 
     /// Waits for the main request's text. The caller frees it.

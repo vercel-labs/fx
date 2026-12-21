@@ -30,7 +30,7 @@ pub fn reconcile(state: *State, stamp: ?profile_shortcuts.Stamp, load: profile_s
 /// names the failing chord when the parser found one. `active` is how many
 /// shortcuts the app keeps; the notice says they stay active only when there
 /// are some.
-pub fn formatInvalidNotice(writer: *std.Io.Writer, invalid: profile_shortcuts.Invalid, active: usize) !void {
+fn formatInvalidNotice(writer: *std.Io.Writer, invalid: profile_shortcuts.Invalid, active: usize) !void {
     const outcome: []const u8 = if (active == 0) "no shortcuts are active" else "your previous shortcuts stay active";
     if (invalid.chord().len == 0) {
         return writer.print("profile shortcuts could not be read; {s}", .{outcome});

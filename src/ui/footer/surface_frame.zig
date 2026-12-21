@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const composer_menu = @import("../../core/app/composer_menu.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -58,7 +59,7 @@ const FooterPlannerInput = footer_paint_plan.FooterPlannerInput;
 const FooterTranscriptState = footer_paint_plan.FooterTranscriptState;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
-pub const SurfaceFooterReservation = struct {
+const SurfaceFooterReservation = struct {
     bottom_reserved_rows: u16 = 0,
     place_mid_line_active: bool = false,
     precomputed: bool = false,
@@ -398,7 +399,7 @@ fn openMenuBlockSurfaces(ctx: RenderContext) composer_menu.SurfaceSet {
     open.setPresent(.agents, ctx.agents_menu.active());
     open.setPresent(.settings, ctx.settings_menu.active);
     open.setPresent(.mcp, ctx.mcp_host_menu.active());
-    open.setPresent(.monitors, ctx.monitor_menu.active());
+    if (comptime experiment_build.included) open.setPresent(.monitors, ctx.monitor_menu.active());
     open.setPresent(.help, ctx.help_menu.active);
     open.setPresent(.sessions, ctx.session_menu.active);
     open.setPresent(.fork_question, ctx.fork_menu.active() and ctx.fork_menu.question != null);
@@ -449,7 +450,7 @@ fn buildFooterSurfaceProjection(
     const show_auth_picker = top_surface == .sign_in;
     const show_settings_menu = top_surface == .settings;
     const show_mcp_menu = top_surface == .mcp;
-    const show_monitor_menu = top_surface == .monitors;
+    const show_monitor_menu = experiment_build.included and top_surface == .monitors;
     const show_help_menu = top_surface == .help;
     const show_session_menu = top_surface == .sessions;
     // The fork menu draws its question in place of its list.
@@ -777,7 +778,7 @@ fn buildFooterSurfaceProjection(
         else
             null,
     };
-    const picker_extra: u16 = if (modal_active) picker_rows else if (show_picker) picker_rows + 1 else 0;
+    const picker_extra: u16 = footer_layout.pickerBlockRows(input_visible, picker_rows);
     return .{
         .active_label = active_label,
         .activity_projection = activity_projection,
@@ -1076,12 +1077,7 @@ pub const SurfaceFooterMeasurement = struct {
 
     pub noinline fn frameLayoutMeasurement(self: *const SurfaceFooterMeasurement) render_engine.frame_layout.FooterMeasurement {
         const banner_rows: u16 = if (self.banner_rows > 0) self.banner_rows else if (self.banner_active) 1 else 0;
-        const picker_block_rows: u16 = if (!self.input_visible)
-            self.picker_rows
-        else if (self.show_picker)
-            self.picker_rows +| 1
-        else
-            0;
+        const picker_block_rows: u16 = footer_layout.pickerBlockRows(self.input_visible, self.picker_rows);
         const input_rows: u16 = if (self.transcript_viewer_active)
             footer_layout.transcript_viewer_rows
         else if (self.input_visible)
@@ -1432,7 +1428,7 @@ pub noinline fn currentSurfaceFooterTranscriptState(shell: *const TranscriptRunt
     };
 }
 
-pub noinline fn resolveSurfaceFooterReservation(
+noinline fn resolveSurfaceFooterReservation(
     alloc: Allocator,
     shell: *TranscriptRuntime,
     force_redraw: *bool,
@@ -1510,7 +1506,7 @@ pub noinline fn resolveSurfaceFooterReservation(
     };
 }
 
-pub noinline fn prepareSurfaceFooterFrameWithReservation(
+noinline fn prepareSurfaceFooterFrameWithReservation(
     alloc: Allocator,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -1828,7 +1824,7 @@ test "surface footer frame snapshots the thinking blink from the frame clock" {
     }
 }
 
-test "a wait's grace paints its bullet whatever animation phase the last animated row left" {
+test "a waiting prompt's first frame paints its bullet whatever animation phase the last animated row left" {
     const shimmer_runtime = @import("../transcript/shimmer_runtime.zig");
     const vt_emulator = @import("../../core/terminal/engine.zig");
     const alloc = std.testing.allocator;
@@ -1839,16 +1835,17 @@ test "a wait's grace paints its bullet whatever animation phase the last animate
     var metrics = Metrics{};
     var force_redraw = false;
     // A prompt sent while "waiting on 1 subagent" was animating, at a phase
-    // in the bullet's off half.
+    // in the bullet's off half. Its clock starts at that Enter.
     var ctx = surfaceTestContext(&input);
     ctx.pending_prompt_activity = true;
+    ctx.waiting_clock = .{ .started_ms = 20_000 };
     ctx.now_ms = 20_000;
     ctx.shimmer_pos = 4;
     try std.testing.expect(!render_request.markerBlinkVisible(ctx.shimmer_pos));
 
     var frame = try prepareSurfaceFooterFrameWithReservation(alloc, &shell, &metrics, &force_redraw, null, ctx, .{}, FrameInvalidationSet.empty());
     defer frame.deinit(alloc);
-    try std.testing.expectEqualStrings("• Working", frame.label());
+    try std.testing.expectEqualStrings("• Working (0s)", frame.label());
 
     var shadow = try vt_emulator.Grid.init(alloc, 80, 24);
     defer shadow.deinit();
@@ -4030,4 +4027,33 @@ test "file approval preparation over active subagent view keeps a valid footer i
         approval_ui.fileApprovalPickerRows(prompt.request.?.file.?),
         shell.extra_input_rows,
     );
+}
+
+test "surface footer measurement matches footer layout when an active inline picker has zero rows" {
+    const alloc = std.testing.allocator;
+    var shell = surfaceTestShell(11, 60);
+    defer shell.deinit(alloc);
+    const measurement = SurfaceFooterMeasurement{
+        .input_visible = true,
+        .composer_top_chrome_rows = 0,
+        .show_picker = true,
+        .picker_rows = 0,
+        .footer_extra = 0,
+    };
+    const neutral = measurement.frameLayoutMeasurement();
+    const solved = render_engine.frame_layout.solve(.{
+        .terminal = shell.layout,
+        .owned_top = 1,
+        .footer = neutral,
+        .transcript = .{ .natural_visual_rows = 0 },
+    });
+    const footer_rows = measurement.frameLayoutRows(shell.layout.rows, solved.footer_area.top);
+    const plan = solved.toPaintPlan(.{
+        .footer_rows = footer_rows,
+        .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
+        .activity = .none,
+        .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
+    });
+    try plan.validate();
+    try std.testing.expectEqual(neutral.natural_rows, footer_rows.total_rows);
 }

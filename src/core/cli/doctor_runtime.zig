@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -23,7 +24,7 @@ const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const config_file = @import("../mcp_host/config_file.zig");
 const project_config = @import("../mcp/project_config.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods_mod = if (build_options.libfx or !experiment_build.included) struct {} else @import("../mods/mods.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const types = @import("../shared/types.zig");
 const control_names = @import("../tooling/control_names.zig");
@@ -49,9 +50,11 @@ pub const CheckStatus = enum {
 
 pub const Area = doctor_areas.Area;
 pub const Selection = doctor_areas.Selection;
+pub const default_deadline_ms = doctor_areas.default_deadline_ms;
+pub const deadlineSeconds = doctor_areas.deadlineSeconds;
 
 /// The name each check line shows, which also places it in its area.
-pub const CheckName = enum {
+const CheckName = enum {
     workspace,
     install,
     config,
@@ -208,14 +211,16 @@ pub fn collect(
         }
         if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, null);
         if (areas.contains(.config)) {
-            try appendCheckOwnedStaticFix(
-                &checks,
-                alloc,
-                .hooks,
-                .warn,
-                try alloc.dupe(u8, "not checked: the settings could not be read, so whether hooks run is unknown"),
-                profile_paths.displayText("fix ~/.fx/settings.json, then " ++ Area.again(.config)),
-            );
+            if (comptime experiment_build.included) {
+                try appendCheckOwnedStaticFix(
+                    &checks,
+                    alloc,
+                    .hooks,
+                    .warn,
+                    try alloc.dupe(u8, "not checked: the settings could not be read, so whether hooks run is unknown"),
+                    profile_paths.displayText("fix ~/.fx/settings.json, then " ++ Area.again(.config)),
+                );
+            }
             try appendConfigLoadFailureCheck(&checks, alloc, .startup, "failed to resolve startup settings", err);
         }
         try appendWorkspaceChecks(&snapshot, &checks, alloc, paths.home_fx_dir, options);
@@ -245,19 +250,26 @@ pub fn collect(
         try appendMcpIssueChecks(&checks, alloc, mcp_issues);
     }
     if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
-    if (areas.contains(.config)) try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
-    if (areas.contains(.config) and experiments.on(.remove_env_secrets)) try appendEnvSecretsCheck(&checks, alloc, detailed.settings.env_allow orelse &.{});
+    if (comptime experiment_build.included) {
+        if (areas.contains(.config)) try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
+        if (areas.contains(.config) and experiments.on(.remove_env_secrets)) try appendEnvSecretsCheck(&checks, alloc, detailed.settings.env_allow orelse &.{});
+    }
     const selection = config_runtime.selectProviderModel(
         default_model,
         &detailed.settings,
         null,
         config_runtime.modelEnvOverride(),
     );
-    try appendResolvedStartupCheck(&snapshot, if (areas.contains(.config)) &checks else null, alloc, selection, .{
+    const blocked = !experiment_build.included and detailed.unsupported_isolation.any();
+    if (areas.contains(.config) and blocked) {
+        const detail = try formatConfigLoadFailure(alloc, "cannot start fx", error.UnsupportedIsolationSetting);
+        try appendCheckOwned(&checks, alloc, .startup, .fail, detail);
+    }
+    try appendResolvedStartupCheck(&snapshot, if (areas.contains(.config) and !blocked) &checks else null, alloc, selection, .{
         .permission_mode = detailed.settings.permission_mode,
         .max_agent_steps = detailed.settings.max_agent_steps,
     }, default_agent_step_limit);
-    if (areas.contains(.config) and experiments.on(.live_steering) and snapshot.model.len > 0) {
+    if (experiment_build.included and areas.contains(.config) and experiments.on(.live_steering) and snapshot.model.len > 0) {
         try appendFastTalkerCheck(&checks, alloc, &detailed.settings.fast_talker, snapshot.provider, snapshot.model);
     }
     try appendWorkspaceChecks(&snapshot, &checks, alloc, paths.home_fx_dir, options);
@@ -320,10 +332,12 @@ fn appendConfigDiagnosticChecks(
     diagnostics: []const config_runtime.ConfigDiagnostic,
 ) !void {
     for (diagnostics) |diagnostic| {
-        if (diagnostic.cause == .mod_provider_problem) {
-            const detail = try alloc.dupe(u8, diagnostic.message orelse "mod provider problem");
-            try appendCheckOwnedStaticFix(checks, alloc, .config, .warn, detail, "fix, disable, or remove that mod, then " ++ Area.again(.config));
-            continue;
+        if (comptime experiment_build.included) {
+            if (diagnostic.cause == .mod_provider_problem) {
+                const detail = try alloc.dupe(u8, diagnostic.message orelse "mod provider problem");
+                try appendCheckOwnedStaticFix(checks, alloc, .config, .warn, detail, "fix, disable, or remove that mod, then " ++ Area.again(.config));
+                continue;
+            }
         }
         // The cause is an environment variable, not a settings file.
         if (diagnostic.cause == .unsupported_proxy) {
@@ -490,14 +504,19 @@ pub fn loginCommand(provider: model_provider.ProviderId) []const u8 {
         .codex => "fx login codex",
         .grok => "fx login grok",
         .google => credentials.google_login_options,
-        .configured => profile_paths.displayText("check the connection's auth in ~/.fx/settings.json or its mod"),
+        .configured => profile_paths.displayText(if (comptime experiment_build.included)
+            "check the connection's auth in ~/.fx/settings.json or its mod"
+        else
+            "check the connection's auth in ~/.fx/settings.json"),
     };
 }
 
 /// The fix for a connection whose definition is known: its mod when a mod
 /// provides it, else settings.json. Caller owns the text.
 fn connectionAuthFix(alloc: Allocator, definition: *const configured_provider.Definition) ![]u8 {
-    if (definition.mod_name) |mod| return fmt_rt.allocPrint(alloc, "check the connection's auth in mod {s}", .{mod});
+    if (comptime experiment_build.included) {
+        if (definition.mod_name) |mod| return fmt_rt.allocPrint(alloc, "check the connection's auth in mod {s}", .{mod});
+    }
     return alloc.dupe(u8, profile_paths.displayText("check the connection's auth in ~/.fx/settings.json"));
 }
 
@@ -576,14 +595,16 @@ fn appendConfiguredAuthCheck(
                 try appendCheckOwned(checks, alloc, .auth, .ok, detail);
             } else {
                 const detail = try fmt_rt.allocPrint(alloc, "connection {s} uses auth type command ({s}, not found or not executable)", .{ definition.id, shown_program });
-                if (definition.mod_name) |mod| {
-                    try appendCheckPrintedFix(checks, alloc, .auth, .fail, detail, "check providers.{s}.auth.command in mod {s} or PATH", .{ definition.id, mod });
-                } else {
-                    try appendCheckPrintedFix(checks, alloc, .auth, .fail, detail, "check providers.{s}.auth.command in {s} or PATH", .{
-                        definition.id,
-                        profile_paths.displayText("~/.fx/settings.json"),
-                    });
+                if (comptime experiment_build.included) {
+                    if (definition.mod_name) |mod| {
+                        try appendCheckPrintedFix(checks, alloc, .auth, .fail, detail, "check providers.{s}.auth.command in mod {s} or PATH", .{ definition.id, mod });
+                        return;
+                    }
                 }
+                try appendCheckPrintedFix(checks, alloc, .auth, .fail, detail, "check providers.{s}.auth.command in {s} or PATH", .{
+                    definition.id,
+                    profile_paths.displayText("~/.fx/settings.json"),
+                });
             }
         },
     }
@@ -956,9 +977,11 @@ fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, d
 /// The place a skill diagnostic names. A mod's skill names its mod, so the
 /// person knows which install to fix. The caller owns the result.
 fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnostic) ![]u8 {
-    if (diagnostic.source == .mod) {
-        if (skill_runtime.modNameOfVersionPath(diagnostic.path)) |name| {
-            return fmt_rt.allocPrint(alloc, "mod {s}: {s}", .{ name, diagnostic.path });
+    if (comptime experiment_build.included) {
+        if (diagnostic.source == .mod) {
+            if (skill_runtime.modNameOfVersionPath(diagnostic.path)) |name| {
+                return fmt_rt.allocPrint(alloc, "mod {s}: {s}", .{ name, diagnostic.path });
+            }
         }
     }
     return alloc.dupe(u8, diagnostic.path);
@@ -969,19 +992,23 @@ fn skillDiagnosticPlace(alloc: Allocator, diagnostic: skill_runtime.SkillDiagnos
 fn appendModAssetChecks(checks: *std.ArrayList(Check), alloc: Allocator, home_fx_dir: ?[]const u8, areas: Selection) !void {
     if (comptime build_options.libfx) return;
     // While mods are off, only the user's own theme files are checked.
-    const mods_on = experiments.on(.mods);
+    const mods_on = if (comptime experiment_build.included) experiments.on(.mods) else false;
     const fx_dir = home_fx_dir orelse {
         // With no profile folder there are no theme files to read, and the
         // area the person named still gets its line.
         if (areas.contains(.themes)) try appendCheckOwnedStaticFix(checks, alloc, .themes, .warn, try alloc.dupe(u8, "not checked: " ++ io_mod.no_home_dir_reason), "set HOME, then " ++ Area.again(.themes));
         return;
     };
+    const user_themes = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "themes" });
+    defer alloc.free(user_themes);
+    if (comptime !experiment_build.included) {
+        if (areas.contains(.themes)) try appendThemeChecks(checks, alloc, user_themes, null);
+        return;
+    }
     const mods_dir = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "mods" });
     defer alloc.free(mods_dir);
     const home_agents = if (io_mod.homeDir()) |h| try profile_paths.agentsDir(alloc, h) else null;
     defer if (home_agents) |dir| alloc.free(dir);
-    const user_themes = try std.Io.Dir.path.join(alloc, &.{ fx_dir, "themes" });
-    defer alloc.free(user_themes);
 
     if (mods_on and areas.contains(.config)) {
         const profile_clashes = try profiles.findModClashesIn(alloc, home_agents, mods_dir);
@@ -1339,12 +1366,14 @@ fn appendMcpConfigCheck(
 /// does, so one bad entry never fails the file (`appendMcpConfigCheck`).
 fn appendMcpIssueChecks(checks: *std.ArrayList(Check), alloc: Allocator, issues: []const mcp_health.ConfigurationIssue) !void {
     for (issues) |issue| {
-        if (issue.mod_name) |mod_name| {
-            try appendCheckPrintedFix(checks, alloc, .mcp_config, .fail, try alloc.dupe(u8, issue.message), "fix {s}/mods/{s}/mod.json, then " ++ Area.again(.mcp), .{ profile_paths.displayRoot(), mod_name });
-        } else {
-            const fix = if (issue.profile) profile_paths.displayText("fix ~/.fx/mcp.json, then " ++ Area.again(.mcp)) else "fix .mcp.json, then " ++ Area.again(.mcp);
-            try appendCheckOwnedStaticFix(checks, alloc, .mcp_config, .fail, try alloc.dupe(u8, issue.message), fix);
+        if (comptime experiment_build.included) {
+            if (issue.mod_name) |mod_name| {
+                try appendCheckPrintedFix(checks, alloc, .mcp_config, .fail, try alloc.dupe(u8, issue.message), "fix {s}/mods/{s}/mod.json, then " ++ Area.again(.mcp), .{ profile_paths.displayRoot(), mod_name });
+                continue;
+            }
         }
+        const fix = if (issue.profile) profile_paths.displayText("fix ~/.fx/mcp.json, then " ++ Area.again(.mcp)) else "fix .mcp.json, then " ++ Area.again(.mcp);
+        try appendCheckOwnedStaticFix(checks, alloc, .mcp_config, .fail, try alloc.dupe(u8, issue.message), fix);
     }
 }
 

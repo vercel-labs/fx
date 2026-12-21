@@ -18,19 +18,19 @@ pub const response_idle_timeout_ms: i64 = 75;
 /// (`tests/tla/theme/ThemeReads.tla` Deadline). A terminal that ignores the
 /// query waits it out, as the report its scheme request asks for comes
 /// after the fence.
-pub const background_response_timeout_ms: i64 = 1_000;
+const background_response_timeout_ms: i64 = 1_000;
 /// How long a guess waits for a color-scheme report while fx asks nothing,
 /// as the terminal shows fx's background. Only a terminal with DEC mode
 /// 2031 sends one, so most terminals never answer, and this wait delays
 /// the guess.
-pub const report_timeout_ms: i64 = 200;
+const report_timeout_ms: i64 = 200;
 /// The WebAssembly hosts never ask the terminal for the clipboard, so their
 /// monitor does not look for its replies.
 const clipboard_replies = builtin.target.os.tag != .wasi;
 
 const max_candidate_bytes = 64;
 
-pub const ThemeUpdate = struct {
+const ThemeUpdate = struct {
     light: bool,
     rgb: ?theme_protocol.Rgb = null,
 };
@@ -79,7 +79,7 @@ const QueryState = union(enum) {
 };
 
 /// What `startBackgroundRead` asks of the caller.
-pub const BackgroundRead = enum {
+const BackgroundRead = enum {
     /// The monitor is not started: nothing reads the terminal.
     not_started,
     /// Write the background query now (`theme_background_query_with_fence`).
@@ -787,7 +787,7 @@ test "a background read is written at once, nothing before start, and waits for 
     try std.testing.expectEqual(BackgroundRead.not_started, stopped.startBackgroundRead(true, true, 0));
     try std.testing.expect(stopped.takeQueryRequest(0) == null);
 
-    // From #5298's deep review: while the terminal shows fx's background,
+    // While the terminal shows fx's background,
     // a query would read fx's color, so fx asks nothing, and the guess
     // waits the read's deadline for a report instead of settling at once.
     var owned = Monitor{};
@@ -843,10 +843,10 @@ test "a background read is written at once, nothing before start, and waits for 
 }
 
 test "a report of the reply's mode keeps the reply, in either order, when fx then sets its background in tmux" {
-    // From #5298's deep review: in a light tmux pane, `/theme holly-dark`
-    // out of a pin got the light reply and tmux's light report. The report
-    // replaced the reply, and once the frame set holly's background the
-    // report settled as fx's own echo and was dropped, so holly stayed dark.
+    // In a light tmux pane, `/theme holly-dark` out of a pin gets the light
+    // reply and tmux's light report. The report must not replace the reply:
+    // once the frame sets holly's background, the report would settle as
+    // fx's own echo and be dropped, so holly would stay dark.
     const light_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
     const light_report = "\x1b[?997;2n";
     for ([_]bool{ true, false }) |reply_first| {
@@ -860,7 +860,7 @@ test "a report of the reply's mode keeps the reply, in either order, when fx the
         } else {
             for (light_report ++ light_reply ++ response_fence) |byte| _ = monitor.feed(byte, 1);
         }
-        // From #5329's deep review: the read is done in either order, so the
+        // The read is done in either order, so the
         // monitor asks nothing more, before fx sets its background as after.
         try std.testing.expect(monitor.takeQueryRequest(2) == null);
         monitor.noteOwnBackground(true);
@@ -882,9 +882,9 @@ test "a report of the reply's mode keeps the reply, in either order, when fx the
 }
 
 test "a report of the reply's mode that comes before the reply leaves one query and an idle monitor" {
-    // From #5329's deep review: the report marked the read dirty, the reply
-    // settled, and the mark stayed, so a theme without its own background
-    // sent a second fence and OSC 11 query.
+    // The reply that settles clears the mark the report set on the read, so
+    // a theme without its own background sends no second fence and OSC 11
+    // query.
     var monitor = Monitor{};
     monitor.start();
     try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
@@ -898,10 +898,10 @@ test "a report of the reply's mode that comes before the reply leaves one query 
 }
 
 test "a reply that a report of its mode came before also ends the read a paste left to the loop" {
-    // From #5740's deep review (follow-up 2): a read was out when a switch
-    // during a paste left its read to the loop, and a report of the reply's
-    // mode came first. The reply settled and cleared the mark, but the
-    // switch's read stayed owed, with nothing left to start it.
+    // A read is out when a switch during a paste leaves its read to the
+    // loop, and a report of the reply's mode comes first. The reply settles
+    // and clears the mark, and the switch's read must not stay owed with
+    // nothing left to start it.
     var monitor = Monitor{};
     monitor.start();
     try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
@@ -917,9 +917,9 @@ test "a reply that a report of its mode came before also ends the read a paste l
 }
 
 test "a report of the other mode that comes while a read waits wins over the read's reply" {
-    // From #5329's deep review: a second switch out of a pin, while the
-    // first read waited, cleared the report's mark, so the read's stale
-    // reply settled over the newer report (`tests/tla/theme/TerminalColors.tla`
+    // A second switch out of a pin, while the first read waits, keeps the
+    // report's mark, so the read's stale reply never settles over the newer
+    // report (`tests/tla/theme/TerminalColors.tla`
     // Follows).
     var monitor = Monitor{};
     monitor.start();
@@ -935,9 +935,8 @@ test "a report of the other mode that comes while a read waits wins over the rea
 }
 
 test "a read that starts while a fence is out waits for it, so a reply from before the fence never settles" {
-    // From #5329's deep review: a switch's read replaced the fence that was
-    // out, so an old OSC 11 reply still on the wire before that fence took
-    // the read's place and settled.
+    // A switch's read never replaces the fence that is out, so an old OSC 11
+    // reply still on the wire before that fence never takes the read's place.
     var monitor = Monitor{};
     monitor.start();
     for (dark_response) |byte| _ = monitor.feed(byte, 0);
@@ -973,9 +972,9 @@ test "a read's deadline during a paste keeps a switch's guess until the scheme r
 }
 
 test "a read's deadline during a paste leaves a held switch's read to the loop, also with no guess" {
-    // From #5367's deep review (follow-up 2): with no COLORFGBG, or a mode
-    // fx already learned, the read's deadline in the paste cleared the mark,
-    // so a terminal that sends no report was never read after the paste.
+    // With no COLORFGBG, or a mode fx already learned, the read's deadline in
+    // the paste keeps the mark, so a terminal that sends no report is still
+    // read after the paste.
     var monitor = Monitor{};
     monitor.start();
     try std.testing.expectEqual(BackgroundRead.write_query, monitor.startBackgroundRead(null, true, 0));
@@ -1008,10 +1007,10 @@ test "a read's deadline after the loop sent a held switch's request still leaves
 }
 
 test "a read's deadline after the loop sent a held switch's request keeps the switch's guess until that read ends" {
-    // From #5740's deep review (B1): the earlier read's deadline came after
-    // the loop sent the held request, while the switch's read was still owed
-    // to the loop, and settled COLORFGBG's dark guess before that read could
-    // find a light terminal.
+    // The earlier read's deadline comes after the loop sent the held
+    // request, while the switch's read is still owed to the loop, and must
+    // not settle COLORFGBG's dark guess before that read can find a light
+    // terminal.
     for ([_]bool{ true, false }) |terminal_answers| {
         errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
         var monitor = Monitor{};
@@ -1041,9 +1040,8 @@ test "a read's deadline after the loop sent a held switch's request keeps the sw
 }
 
 test "a monitor that is not started asks nothing when fx gives its background back" {
-    // From #5367's deep review (follow-up 3): giving the background back
-    // marks the read, and a stopped monitor then wrote a fence whose reply
-    // nothing reads.
+    // Giving the background back marks the read, and a stopped monitor must
+    // not write a fence whose reply nothing reads.
     var stopped = Monitor{};
     stopped.noteOwnBackground(true);
     stopped.noteOwnBackground(false);
@@ -1051,9 +1049,8 @@ test "a monitor that is not started asks nothing when fx gives its background ba
 }
 
 test "a terminal that answers a held read's fence and query late is still read" {
-    // From #5441's gate (F2): the fence's reply came 800 ms late, the read
-    // ended at its 200 ms deadline, and a light terminal settled on
-    // COLORFGBG's dark guess.
+    // The fence's reply comes 800 ms late, after the read's 200 ms deadline,
+    // and a light terminal must not settle on COLORFGBG's dark guess.
     const late_ms: i64 = 800;
     var monitor = Monitor{};
     monitor.start();
@@ -1103,9 +1100,9 @@ test "a guess that waits for a report reads the terminal once fx gives its backg
 }
 
 test "frames keep the terminal's background until a held read's query is out, then owe one frame" {
-    // From #5367's gate (F1): the frames of a switch held by a paste gave the
-    // terminal fx's background, so the read after the paste asked nothing
-    // and settled on the guess (`tests/tla/theme/ThemeReads.tla` FrameBg,
+    // The frames of a switch held by a paste keep the terminal's background,
+    // so the read after the paste still asks and does not settle on the guess
+    // (`tests/tla/theme/ThemeReads.tla` FrameBg,
     // ReadsTerminal).
     var monitor = Monitor{};
     try std.testing.expect(!monitor.keepsTerminalBackground());
@@ -1144,11 +1141,11 @@ test "frames keep the terminal's background until a held read's query is out, th
 }
 
 test "a read owed again while a query is out keeps the terminal's background until the loop asks again" {
-    // From #5441's deep review: fx gave its background back, or a switch
-    // came during a paste, while a read's query was out. The monitor drops
-    // that query's reply for the read owed since, but a frame gave the
-    // terminal fx's background first, so the read asked nothing and the
-    // switch kept a theme of the wrong mode (`tests/tla/theme/ThemeReads.tla`
+    // fx gives its background back, or a switch comes during a paste, while a
+    // read's query is out. The monitor drops that query's reply for the read
+    // owed since, so no frame may give the terminal fx's background first:
+    // the read would ask nothing and the switch would keep a theme of the
+    // wrong mode (`tests/tla/theme/ThemeReads.tla`
     // FrameBg, ReadsTerminal).
     const frame = struct {
         /// What the app's frame does: keep the terminal's background for a
@@ -1196,9 +1193,9 @@ test "a read owed again while a query is out keeps the terminal's background unt
 }
 
 test "a background read settles its guess only when the terminal answers neither its query nor with a report" {
-    // From #5298's gate: a switch out of a pinned theme took COLORFGBG's
-    // mode before the terminal answered, so a stale COLORFGBG drew a theme
-    // that the terminal's reply then changed.
+    // A switch out of a pinned theme waits for the terminal's answer before
+    // it takes COLORFGBG's mode, so a stale COLORFGBG never draws a theme
+    // that the terminal's reply then changes.
     const dark_reply = "\x1b]11;rgb:0000/0000/0000\x1b\\";
     const Case = struct { name: []const u8, replies: []const u8, report: ?[]const u8, light: ?bool };
     for ([_]Case{

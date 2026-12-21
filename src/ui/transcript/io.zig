@@ -628,7 +628,7 @@ pub fn oweFrameTail(shell: anytype, alloc: Allocator, bytes: []const u8) bool {
 /// True unless the last write stopped because the terminal would block and
 /// a poll that does not wait shows it still would. A terminal that hung up
 /// counts as ready, so the next write ends fx as a hang-up does.
-pub fn terminalTakesBytes(shell: anytype) bool {
+fn terminalTakesBytes(shell: anytype) bool {
     if (!shell.terminal_owed.would_block) return true;
     if (comptime builtin.target.os.tag == .wasi) return true;
     var fds = [_]std.posix.pollfd{.{ .fd = shell.stdout_file.handle, .events = std.posix.POLL.OUT, .revents = 0 }};
@@ -1280,8 +1280,8 @@ test "a frame may go out only once the tail of the last one went out, as the TUI
 }
 
 test "the shadow terminal reads past a link or a mark flood longer than the engine reads" {
-    // From #4644's deep review: the shadow reads every byte the transcript
-    // writes, and failed on such a link or flood.
+    // The shadow reads every byte the transcript writes, such a link or
+    // flood too.
     const Shell = struct {
         layout: struct { cols: u16 = 20, rows: u16 = 2 } = .{},
         shadow_vt: ?*vt_emulator.Grid = null,

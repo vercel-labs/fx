@@ -104,9 +104,9 @@ function buildLab(out: string, name: string, mutation?: { from: string; to: stri
   const dir = join(out, `${name}-module`);
   mkdirSync(dir, { recursive: true });
   let source = readFileSync(join(ModuleDir, "session_usage.zig"), "utf8");
-  const bound = "pub const max_open = 16;";
+  const bound = "const max_open = 16;";
   if (!source.includes(bound)) fail(2, `the module no longer declares \`${bound}\``);
-  source = source.replace(bound, `pub const max_open = ${MaxOpen};`);
+  source = source.replace(bound, `const max_open = ${MaxOpen};`);
   if (mutation) {
     if (!source.includes(mutation.from)) fail(2, `planted bug ${name} no longer matches the module`);
     source = source.replace(mutation.from, mutation.to);

@@ -6,7 +6,8 @@
 // adversarial cases the design names; the random ones mix every event with
 // the faults the model allows: a crash at any step (the process is killed),
 // a request delivered twice, a reply that is lost (the next turn starts
-// first), stale, or duplicated, and a catalog that is down, missing the
+// first or the person picks another model), stale, or duplicated, a model
+// picked in the middle of a turn, and a catalog that is down, missing the
 // model, or flapping between answers.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -40,6 +41,7 @@ for (let bits = 0; bits < 64; bits += 1) {
 const turn = (view: View): Event => ({ event: "turn_started", view });
 const ready = (flags: Partial<Request>): Event => ({ event: "request_ready", req: req(flags) });
 const reply = (view: View): Event => ({ event: "capabilities_resolved", view });
+const pickModel = (view: View): Event => ({ event: "model_changed", view });
 const crash: Event = { event: "crash" };
 
 /// The adversarial cases, by name.
@@ -80,6 +82,27 @@ export const scripted: Record<string, Event[]> = {
   "earlier image with no route": [turn(listed(false, false)), ready({ earlier_images: true })],
   // Earlier images go inline again once the catalog lists vision.
   "earlier image after the catalog recovers": [turn(missing), ready({ earlier_images: true }), reply(missing), turn(visionOnly), ready({ earlier_images: true })],
+  // A vision model refuses the request and the person picks one without
+  // vision: the waiting image goes through the vision tool, or fails with
+  // no tool, and never goes inline to the picked model.
+  "vision model replaced by one without vision": [
+    turn(visionOnly), ready({ user_images: true, pending_images: true, fallback: true }),
+    pickModel(listed(false, true)), ready({ user_images: true, pending_images: true, fallback: true }), ready({ user_images: true, pending_images: true }),
+  ],
+  // A model without vision refuses the request and the person picks one
+  // with vision: the image goes inline, without the vision tool.
+  "model without vision replaced by a vision model": [
+    turn(listed(false, false)), ready({ user_images: true, pending_images: true, fallback: true }),
+    pickModel(visionOnly), ready({ user_images: true, pending_images: true, fallback: true, tool_images: true }),
+  ],
+  // While the catalog is down, the picked model is asked about once more,
+  // and the user heard about the catalog once this turn.
+  "model picked while the catalog is down": [
+    turn(down), ready({ tool_images: true, catalog_down: true }), reply(down),
+    pickModel(down), ready({ tool_images: true, catalog_down: true }), reply(down), ready({ tool_images: true, catalog_down: true }),
+  ],
+  // A pick while a reply is owed drops it, and the late reply is stale.
+  "model picked while a reply is owed": [turn(missing), ready({ earlier_images: true }), pickModel(visionOnly), reply(down), ready({ earlier_images: true })],
 };
 
 function randomEvents(random: () => number, length: number): Event[] {
@@ -91,8 +114,9 @@ function randomEvents(random: () => number, length: number): Event[] {
     const previous = events[events.length - 1]!;
     if (roll < 0.1 && previous.event === "request_ready") events.push(previous);
     else if (roll < 0.5) events.push({ event: "request_ready", req: pick(requests) });
-    else if (roll < 0.75) events.push(reply(pickView()));
-    else if (roll < 0.93) events.push(turn(pickView()));
+    else if (roll < 0.72) events.push(reply(pickView()));
+    else if (roll < 0.82) events.push(pickModel(pickView()));
+    else if (roll < 0.94) events.push(turn(pickView()));
     else events.push(crash);
   }
   return events;

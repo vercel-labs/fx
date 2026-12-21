@@ -7,7 +7,7 @@ import { writeChatGptLogin, writeGrokLogin } from "./usage-fakes";
 import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { answeredToolRun, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 
@@ -24,7 +24,7 @@ type Root = { root: string; home: string; workspace: string; bin: string };
 
 function makeRoot(): Root {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-doctor-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   cleanups.push(() => cleanupIsolatedTestHome(root));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -343,13 +343,13 @@ describe("fx doctor areas", () => {
     expect(bare.stdout).toBe("");
     expect(bare.stderr).toStartWith("fx doctor: name what to check, or use --all\n\n");
     for (const area of AREAS) expect(bare.stderr).toMatch(new RegExp(`^  ${area} +\\S.* (local|network|starts servers)$`, "m"));
-    expect(bare.stderr).toEndWith("\nExample: fx doctor mcp sessions\n");
+    expect(bare.stderr).toEndWith("\nChecks share a 5 s time limit (except --deep). 1 MCP server configured.\nExample: fx doctor mcp sessions\n");
 
     const json = await doctor(s.r, s.environment, ["--json"]);
     expect(json.code).toBe(2);
     expect(json.stderr).toBe("");
     const failure = JSON.parse(json.stdout);
-    expect(failure).toMatchObject({ kind: "doctor", code: "DoctorAreaMissing", error: "name what to check, or use --all" });
+    expect(failure).toMatchObject({ kind: "doctor", code: "DoctorAreaMissing", error: "name what to check, or use --all", deadline_ms: 5_000, mcp_servers: 1 });
     expect(failure.areas.map((area: any) => area.name)).toEqual(AREAS);
     expect(failure.areas.find((area: any) => area.name === "mcp").reaches).toBe("servers");
     expect(s.requests()).toBe(0);
@@ -363,6 +363,52 @@ describe("fx doctor areas", () => {
     expect(s.requests()).toBeGreaterThan(0);
     expect(s.serverStarted()).toBe(true);
     expect(s.ghRan()).toBe(true);
+  }, TIMEOUT);
+
+  test("flag-shaped area names suggest the positional area and list areas without starting checks", async () => {
+    const s = markedSetup();
+    const flagText = await doctor(s.r, s.environment, ["--mcps"]);
+    expect(flagText.code).toBe(2);
+    expect(flagText.stdout).toBe("");
+    expect(flagText.stderr).toStartWith("fx doctor: unknown flag --mcps; areas are not flags (did you mean mcp?)\n\n");
+    for (const area of AREAS) expect(flagText.stderr).toMatch(new RegExp(`^  ${area} +\\S.* (local|network|starts servers)$`, "m"));
+    expect(flagText.stderr).toEndWith("\nChecks share a 5 s time limit (except --deep). 1 MCP server configured.\nExample: fx doctor mcp sessions\n");
+
+    const flagJson = await doctor(s.r, s.environment, ["--install", "--json"]);
+    expect(flagJson.code).toBe(2);
+    expect(flagJson.stderr).toBe("");
+    const parsed = JSON.parse(flagJson.stdout);
+    expect(parsed).toMatchObject({
+      kind: "doctor",
+      code: "DoctorAreaFlag",
+      error: "unknown flag --install; areas are not flags (did you mean install?)",
+      deadline_ms: 5_000,
+      mcp_servers: 1,
+    });
+    expect(parsed.areas.map((area: any) => area.name)).toEqual(AREAS);
+
+    // Real-flag typos still suggest the flag via the standard parser.
+    const realTypo = await doctor(s.r, s.environment, ["--al"]);
+    expect(realTypo.code).toBe(2);
+    expect(realTypo.stderr).toContain("unknown flag --al (did you mean --all?)");
+    expect([s.requests(), s.serverStarted(), s.ghRan()]).toEqual([0, false, false]);
+
+    // Unreadable MCP config omits mcp_servers from the usage error instead of failing differently.
+    writeFileSync(join(s.r.home, ".fx", "mcp.json"), "{invalid json\n");
+    const broken = await doctor(s.r, s.environment, ["--json"]);
+    expect(broken.code).toBe(2);
+    expect(broken.stderr).toBe("");
+    expect(JSON.parse(broken.stdout).mcp_servers).toBeUndefined();
+  }, TIMEOUT);
+
+  test("fx doctor --help shows reach labels and the shared 5 s time limit", async () => {
+    const r = makeRoot();
+    const help = await doctor(r, env(r), ["--help"]);
+    expect(help.code).toBe(0);
+    expect(help.stderr).toBe("");
+    for (const area of AREAS) expect(help.stdout).toMatch(new RegExp(`^  ${area} +\\S.* \\((local|network|starts servers)\\)$`, "m"));
+    expect(help.stdout).toContain("--all");
+    expect(help.stdout).toContain("5 s");
   }, TIMEOUT);
 
   test("each area starts only its own outside checks", async () => {
@@ -591,8 +637,6 @@ describe("fx doctor exit code and output", () => {
     }
   }, TIMEOUT);
 
-  // From #5639's deep review (FXC-4027): a mark that the wrap left alone in a
-  // header value drew a line of only its indent.
   test.skipIf(!tmuxAvailable())("a header value draws no line for a mark that the wrap leaves alone", async () => {
     const r = makeRoot();
     // The folder's name puts a mark between two spaces right where the
@@ -718,10 +762,9 @@ describe("fx doctor exit code and output", () => {
 });
 
 describe("fx doctor local checks", () => {
-  test("a rule, a profile, or a hook written with a name fx no longer uses, or naming no tool, is a warning with what to write", async () => {
+  test("a rule or a profile written with a name fx no longer uses, or naming no tool, is a warning with what to write", async () => {
     const r = makeRoot();
     writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({
-      experimental: { hooks: true },
       permission: { capability_search: "deny", read_fil: "deny", read_file: "allow", mcp_select_tool: { a: "deny" } },
     }));
     // Two servers whose tools' names can start the same way, so the advice for `a` names `a_b` too.
@@ -729,7 +772,6 @@ describe("fx doctor local checks", () => {
     writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({ mcp: { a: server, a_b: server } }));
     mkdirSync(join(r.home, ".fx", "agents", "worker"), { recursive: true });
     writeFileSync(join(r.home, ".fx", "agents", "worker", "profile.json"), JSON.stringify({ description: "Works", tools: ["read_file", "toolbox", "toolbx", "mcp_select_tool", "!capability_search", "exa_search"] }));
-    writeFileSync(join(r.home, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "mcp_select_tool|shell", hooks: [{ type: "command", command: "true" }] }] } }));
     const { stdout, code } = await doctor(r, env(r), ["config"]);
     expect(code).toBe(0);
     const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
@@ -741,8 +783,23 @@ describe("fx doctor local checks", () => {
       "profiles: Profile worker lists mcp_select_tool, a name fx no longer uses; fx reads it as before. Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.",
       "profiles: Profile worker lists !capability_search, a name fx no longer uses; fx reads it as before, so the agent still can't search skills and tools. No other entry keeps only searches from the agent. To keep MCP tools out of search, leave their servers out of mcp_servers. To keep the agent from searching and opening skills and tools, write !toolbox: that also keeps the main agent from running tools that way, but a subagent can still run the MCP tools of the servers its profile allows.",
       "profiles: Profile worker lists exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write web_search instead.",
-      expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
     ]);
+  });
+
+  describe("[dev-experiment:hooks]", () => {
+    test("a hook written with a name fx no longer uses is a warning with what to write", async () => {
+      const r = makeRoot();
+      writeFileSync(join(r.home, ".fx", "settings.json"), JSON.stringify({
+        experimental: { hooks: true },
+      }));
+      writeFileSync(join(r.home, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "mcp_select_tool|shell", hooks: [{ type: "command", command: "true" }] }] } }));
+      const { stdout, code } = await doctor(r, env(r), ["config"]);
+      expect(code).toBe(0);
+      const warnings = stdout.split("\n").filter((line) => /^  ! /.test(line)).map((line) => line.replace(/^  ! (\S+) +/, "$1: "));
+      expect(warnings).toEqual([
+        expect.stringMatching(/^hooks: .*hooks\.json: Hook \S+ matches mcp_select_tool, which is never a tool's name, so that name never makes it run\. Match toolbox, which hooks match for every search and open\.$/),
+      ]);
+    });
   });
 
   // A profile reads whole tool names and * on its own, and never decides MCP tools, so it ignores patterns, !*, and
@@ -1104,11 +1161,51 @@ describe("fx doctor MCP", () => {
         await session.waitForText("DOCTOR-ENDED", 15_000);
         const screen = await session.captureFullScrollback();
         expect(screen).not.toContain("checking ");
+        expect(screen).not.toContain("checked ");
         expect(screen).not.toContain("(up to");
         if (!args) expect(screen).toContain("fx doctor");
       } finally {
         await session.kill();
       }
+    }
+  }, TIMEOUT);
+
+  test("when piped, text mode writes plain upfront and per-completion progress on stderr while --json stays quiet", async () => {
+    const s = markedSetup();
+    const text = await doctor(s.r, s.environment, ["--all"]);
+    expect(text.code).toBe(0);
+    expect(text.stderr).not.toContain("\x1b");
+    expect(text.stdout).not.toContain("checking ");
+    expect(text.stdout).not.toContain("checked ");
+    const lines = text.stderr.trim().split("\n");
+    expect(lines[0]).toBe("checking AI Gateway, 1 MCP server, and gh (up to 5 s)...");
+    const completions = lines.slice(1);
+    expect(completions).toHaveLength(3);
+    expect(completions.map((line, i) => line.endsWith(` (${i + 1}/3)`))).toEqual([true, true, true]);
+    const labels = completions.map((line) => line.replace(/ \(\d+\/3\)$/, "")).sort();
+    expect(labels).toEqual(["checked AI Gateway", "checked MCP server ready1", "checked gh"]);
+
+    const json = await doctor(s.r, s.environment, ["--all", "--json"]);
+    expect(json.code).toBe(0);
+    expect(json.stderr).toBe("");
+    expect(JSON.parse(json.stdout).kind).toBe("doctor");
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("on a terminal, per-completion progress lines are erased before the report", async () => {
+    const r = makeRoot();
+    writeFileSync(join(r.home, ".fx", "mcp.json"), JSON.stringify({
+      mcp: { fast: { command: [process.execPath, MODERN_FIXTURE] } },
+    }));
+    const cmd = `/bin/sh -c ${JSON.stringify(`${JSON.stringify(FX_BIN)} doctor mcp; echo DOCTOR-ENDED`)}`;
+    const session = await TmuxSession.create({ cmd, cwd: r.workspace, env: env(r), remainOnExit: true, width: 120 });
+    try {
+      await session.waitForText("DOCTOR-ENDED", 15_000);
+      const screen = await session.captureFullScrollback();
+      expect(screen).not.toContain("checking ");
+      expect(screen).not.toContain("checked ");
+      expect(screen).toContain("fast ready");
+    } finally {
+      await session.kill();
     }
   }, TIMEOUT);
 

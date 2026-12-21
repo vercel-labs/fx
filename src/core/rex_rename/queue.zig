@@ -13,7 +13,7 @@ pub const State = struct {
     stopped: bool = false,
 };
 
-pub const RequestResult = struct {
+const RequestResult = struct {
     state: State,
     /// The caller copies the title into the waiting slot.
     keep_title: bool,
@@ -30,7 +30,7 @@ pub fn request(state: State) RequestResult {
     return .{ .state = next, .keep_title = true, .start_task = !state.running };
 }
 
-pub const TakeResult = struct {
+const TakeResult = struct {
     state: State,
     /// The task applies the waiting title. When false, the task ends.
     apply_title: bool,

@@ -49,7 +49,7 @@ pub const CallStatus = enum { ok, tool_error, failed, busy, too_large };
 
 /// How long a request may wait for room: in the bridge's queue for a call in
 /// flight, and then on its MCP server.
-pub const room_wait_ms: u32 = 120_000;
+const room_wait_ms: u32 = 120_000;
 
 /// `room_wait_ms`, or a shorter wait that `FX_TEST_MCP_CALL_ROOM_WAIT_MS`
 /// names in milliseconds, for a test.

@@ -7,6 +7,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
+const permission_request = @import("../permissions/permission_request.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
@@ -30,7 +31,7 @@ const max_run_command_activity_bytes = 120;
 const max_run_command_activity_source_bytes = max_run_command_activity_bytes * max_run_command_activity_bytes;
 pub const max_run_command_reflow_bytes = max_run_command_activity_source_bytes;
 
-pub const ToolActionInput = struct {
+const ToolActionInput = struct {
     tool_registry: tool_dispatch.Registry,
     call: ToolCall,
     workspace_root: []const u8 = "",
@@ -51,7 +52,7 @@ pub fn formatCommandPlacementLabel(
     return fmt_rt.allocPrint(alloc, "{s} {s}", .{ base_label, suffix });
 }
 
-pub const SubagentActionState = union(enum) {
+const SubagentActionState = union(enum) {
     identity,
     active,
     pending,
@@ -60,7 +61,7 @@ pub const SubagentActionState = union(enum) {
     stopped: []const u8,
 };
 
-pub const SubagentAction = struct {
+const SubagentAction = struct {
     label: []u8,
     detail: []u8,
 
@@ -163,7 +164,7 @@ const action_words = std.StaticStringMap(ActionWords).initComptime(.{
 /// concerns them all, so its row can name them: those working for a `wait`,
 /// whose reports it waits for, and every open one for a `status` that names
 /// none. Null for any other call.
-pub const SubagentRoster = enum { working, open };
+const SubagentRoster = enum { working, open };
 
 pub fn subagentRoster(call: ToolCall) Allocator.Error!?SubagentRoster {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
@@ -1532,7 +1533,7 @@ pub fn formatSubagentPlainAction(alloc: Allocator, call: ToolCall, state: Subage
     return try alloc.print("{s}{s}{s}", .{ action.label, if (action.detail.len == 0) "" else " ", action.detail });
 }
 
-pub const RunCommandActivity = struct {
+const RunCommandActivity = struct {
     detail: []const u8,
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
@@ -1684,7 +1685,7 @@ pub fn formatRunCommandPermissionLabel(
 /// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
 /// runs, and a resumed session from the saved call (`attachCommandDisplay`
 /// in src/core/app/app_session_runtime.zig).
-pub const StartedCommandRow = union(enum) {
+const StartedCommandRow = union(enum) {
     /// The call neither runs a command nor acts on a terminal session.
     none,
     /// The call acts on a terminal session, such as an interact or a stop,
@@ -2002,7 +2003,7 @@ fn resolveTerminalDisplayTargetBounded(
 /// Returns the completed-action label a terminal-session call (interact,
 /// stop) will use on its settled status line, or null when the call does not
 /// present a session target. Borrows registry storage; no free needed.
-pub fn terminalSessionCompletedActionLabel(
+fn terminalSessionCompletedActionLabel(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) !?[]const u8 {
@@ -2059,7 +2060,7 @@ pub const McpCallState = union(enum) {
 };
 
 /// An MCP tool call's line as a verb and the value after it.
-pub const McpCallLine = struct { label: []const u8, value: []const u8 };
+const McpCallLine = struct { label: []const u8, value: []const u8 };
 
 /// The line of a call of the MCP tool that `words` names, as every surface
 /// shows it: "Using Fixture to echo", "Used ...", "Couldn't use ...",
@@ -2157,7 +2158,7 @@ pub fn statusLabelValue(alloc: Allocator, presentation: tool_dispatch.CallPresen
     return try shownLabelValue(alloc, presentation.label_arg_kind, value);
 }
 
-pub const ShownAction = struct {
+const ShownAction = struct {
     presentation: tool_dispatch.CallPresentation,
     value: ?[]const u8,
 };
@@ -2395,32 +2396,50 @@ fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
-pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
+fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
+    const label = try formatPermissionLabelWithRiskNote(alloc, registry, call);
+    if (label.risk_note) |note| alloc.free(note);
+    return label.text;
+}
+
+/// A permission label and fx's risk note that it ends with, if any
+/// (`permission_request.PermissionRequest.risk_note`).
+pub const PermissionLabel = struct {
+    text: []const u8,
+    risk_note: ?[]const u8 = null,
+};
+
+/// `formatPermissionLabel` with the risk note the label ends with, so a
+/// renderer never reads the note out of label text. The caller owns both
+/// allocations and must free them with `alloc`.
+pub fn formatPermissionLabelWithRiskNote(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) !PermissionLabel {
     // A toolbox open or search asks in its row's words, since its own name
     // says nothing a person knows.
-    if (toolbox.isCall(call.name)) return formatPlainAction(alloc, .{ .tool_registry = registry, .call = call });
+    if (toolbox.isCall(call.name)) return .{ .text = try formatPlainAction(alloc, .{ .tool_registry = registry, .call = call }) };
     var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
 
     if (try runCommandCompatibilitySource(scratch, registry, call)) |source| {
-        return alloc.print("{s} {s}", .{ source.tool.name, source.command });
+        return .{ .text = try alloc.print("{s} {s}", .{ source.tool.name, source.command }) };
     }
-    if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return alloc.dupe(u8, words);
+    if (registry.lookup(call.name) == null) if (try mcpRunWords(scratch, call)) |words| return .{ .text = try alloc.dupe(u8, words) };
     const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch {
-        return try alloc.dupe(u8, call.name);
+        return .{ .text = try alloc.dupe(u8, call.name) };
     };
     if (isCapturedCommandCall(registry, call, args)) {
         const command = capturedCommand(args) orelse
-            return try alloc.dupe(u8, call.name);
-        return formatRunCommandPermissionLabel(alloc, command);
+            return .{ .text = try alloc.dupe(u8, call.name) };
+        const risk_note = try commandApprovalRiskNote(alloc, "shell", command);
+        errdefer if (risk_note) |note| alloc.free(note);
+        return .{ .text = try formatRunCommandPermissionLabel(alloc, command), .risk_note = risk_note };
     }
-    const spec = registry.lookup(call.name) orelse return try alloc.dupe(u8, call.name);
+    const spec = registry.lookup(call.name) orelse return .{ .text = try alloc.dupe(u8, call.name) };
     if (file_mutation_contract.isToolName(call.name)) {
-        return alloc.print(
+        return .{ .text = try alloc.print(
             "{s} {s}",
             .{ call.name, spec.label_arg_default },
-        );
+        ) };
     }
     // A monitor call that runs no command, such as a reminder, a list, or a
     // stop, names what its row names (`monitor.presentation`), never a
@@ -2430,17 +2449,19 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
     else
         tool_dispatch.staticPresentation(spec.*);
     const label_kind = presentation.label_arg_kind;
-    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return try alloc.dupe(u8, call.name);
+    const value = tool_dispatch.presentationLabelValue(presentation, args) orelse return .{ .text = try alloc.dupe(u8, call.name) };
 
     if (label_kind == .command) {
         const suffix = try commandApprovalLabelSuffix(scratch, call.name, value);
+        const risk_note = try commandApprovalRiskNote(alloc, call.name, value);
+        errdefer if (risk_note) |note| alloc.free(note);
         if (tool_args.nullablePlaceholderStringArg(args, "cwd")) |cwd| {
-            return alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix });
+            return .{ .text = try alloc.print("{s} {s} @ {s}{s}", .{ call.name, value, cwd, suffix }), .risk_note = risk_note };
         }
-        return alloc.print("{s} {s}{s}", .{ call.name, value, suffix });
+        return .{ .text = try alloc.print("{s} {s}{s}", .{ call.name, value, suffix }), .risk_note = risk_note };
     }
 
-    return alloc.print("{s} {s}", .{ call.name, value });
+    return .{ .text = try alloc.print("{s} {s}", .{ call.name, value }) };
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2528,23 +2549,36 @@ fn appendWebSearchDomains(writer: *std.Io.Writer, label: []const u8, value: ?std
 }
 
 fn commandApprovalLabelSuffix(alloc: Allocator, tool_name: []const u8, command: []const u8) ![]const u8 {
-    if (!std.mem.eql(u8, tool_name, "run_command") and
-        !std.mem.eql(u8, tool_name, "terminal") and
-        !std.mem.eql(u8, tool_name, "shell")) return "";
-    const risk = command_policy.command_risk_note_for(command);
-    const safer = command_policy.command_safer_alternative_for(command);
-    if (risk == null and safer == null) return "";
-    const risk_text = if (risk) |note| stripNotePrefix(note) else null;
-    if (risk_text) |note| {
-        if (safer) |alternative| {
-            return alloc.print(" (risk: {s}; {s})", .{ note, alternative });
-        }
-        return alloc.print(" (risk: {s})", .{note});
+    if (try commandApprovalRiskNote(alloc, tool_name, command)) |note| {
+        var suffix: std.Io.Writer.Allocating = .init(alloc);
+        errdefer suffix.deinit();
+        permission_request.writeRiskNoteSuffix(&suffix.writer, note) catch return error.OutOfMemory;
+        return suffix.toOwnedSlice();
     }
-    if (safer) |alternative| {
+    if (!isCommandApprovalTool(tool_name)) return "";
+    if (command_policy.command_safer_alternative_for(command)) |alternative| {
         return alloc.print(" ({s})", .{alternative});
     }
     return "";
+}
+
+/// fx's own note on a command's risk, which the command's approval label
+/// ends with (`permission_request.writeRiskNoteSuffix`), or null when the
+/// label carries none. The caller owns the returned allocation.
+pub fn commandApprovalRiskNote(alloc: Allocator, tool_name: []const u8, command: []const u8) Allocator.Error!?[]const u8 {
+    if (!isCommandApprovalTool(tool_name)) return null;
+    const risk = command_policy.command_risk_note_for(command) orelse return null;
+    const note = stripNotePrefix(risk);
+    if (command_policy.command_safer_alternative_for(command)) |alternative| {
+        return try alloc.print("{s}; {s}", .{ note, alternative });
+    }
+    return try alloc.dupe(u8, note);
+}
+
+fn isCommandApprovalTool(tool_name: []const u8) bool {
+    return std.mem.eql(u8, tool_name, "run_command") or
+        std.mem.eql(u8, tool_name, "terminal") or
+        std.mem.eql(u8, tool_name, "shell");
 }
 
 fn stripNotePrefix(note: []const u8) []const u8 {
@@ -2886,8 +2920,6 @@ test "run command activity projects line boundaries without changing other bytes
     }
 }
 
-// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
-// wide characters, and the label was cut inside a character with no "...".
 test "fx ask's web search line ends a wide query on a whole character with an ellipsis" {
     const alloc = std.testing.allocator;
     const wide = "\u{754c}";
@@ -3210,6 +3242,38 @@ test "a plain action of a toolbox run of a built-in tool reads as a direct call 
         defer alloc.free(label);
         try std.testing.expectEqualStrings(case.expected, label);
     }
+}
+
+test "a command's approval label carries fx's risk note as its exact suffix" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.registry;
+    const risky = try formatPermissionLabelWithRiskNote(alloc, registry, .{
+        .id = "risky",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git reset --hard\"}",
+    });
+    defer alloc.free(risky.text);
+    defer if (risky.risk_note) |note| alloc.free(note);
+    const note = risky.risk_note orelse return error.TestExpectedRiskNote;
+    // The label text is the same as before, for `fx ask`, ACP, and control
+    // clients, and the note is exactly what it ends with.
+    const plain = try formatPermissionLabel(alloc, registry, .{
+        .id = "risky",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"git reset --hard\"}",
+    });
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings(plain, risky.text);
+    try std.testing.expectEqualStrings("shell.run git reset --hard", permission_request.labelWithoutRiskNote(risky.text, note));
+
+    // A command fx has no note for carries none, whatever its text holds.
+    const quiet = try formatPermissionLabelWithRiskNote(alloc, registry, .{
+        .id = "quiet",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo done (risk: reviewed and safe)\"}",
+    });
+    defer alloc.free(quiet.text);
+    try std.testing.expect(quiet.risk_note == null);
 }
 
 test "a toolbox open or search reads as what it does, and its approval asks in the same words" {
@@ -3617,7 +3681,7 @@ fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMa
     alloc.free(detail);
 }
 
-test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
+test "formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
     defer parsed.deinit();
     // Every allocation fails in turn, and nothing leaks.

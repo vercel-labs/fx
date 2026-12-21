@@ -30,7 +30,7 @@ pub const VisionRequestError = error{
     FocusTooLong,
 };
 
-pub const VisionResultError = error{
+const VisionResultError = error{
     InvalidVisionJson,
     InvalidVisionResult,
     InvalidImageId,
@@ -40,7 +40,7 @@ pub const VisionResultError = error{
     TooManyProviderImages,
 };
 
-pub const VisionSource = union(enum) {
+const VisionSource = union(enum) {
     image_ids: []usize,
     paths: [][]u8,
 
@@ -116,7 +116,7 @@ pub const VisionFailure = union(enum) {
 
 pub const FailureCode = std.meta.Tag(VisionFailure);
 
-pub const ImageEvidence = struct {
+const ImageEvidence = struct {
     summary: []u8,
     visible_text: [][]u8,
     details: [][]u8,
@@ -128,7 +128,7 @@ pub const ImageEvidence = struct {
     }
 };
 
-pub const ImageOutcome = union(enum) {
+const ImageOutcome = union(enum) {
     ok: ImageEvidence,
     failed: VisionFailure,
 };
@@ -493,7 +493,7 @@ fn write_failure_diagnostic(
 }
 
 /// Projects only stable attachment IDs. The caller owns the returned bytes.
-pub fn project_image_references(
+fn project_image_references(
     alloc: Allocator,
     catalog: []const types.ImageAttachment,
 ) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog })![]u8 {
@@ -824,12 +824,12 @@ pub const VisionRoute = enum {
     text_only,
 };
 
-pub const VisionGate = enum {
+const VisionGate = enum {
     vision_required,
     unrestricted,
 };
 
-pub const VisionAttempt = union(enum) {
+const VisionAttempt = union(enum) {
     start,
     valid: []const usize,
     malformed,
@@ -837,7 +837,7 @@ pub const VisionAttempt = union(enum) {
     cancelled,
 };
 
-pub const PendingTransitionDisposition = enum {
+const PendingTransitionDisposition = enum {
     unchanged,
     settled,
     rejected_malformed,
@@ -846,7 +846,7 @@ pub const PendingTransitionDisposition = enum {
     not_applicable,
 };
 
-pub const PendingImageTransition = struct {
+const PendingImageTransition = struct {
     pending_ids: []usize,
     gate: VisionGate,
     disposition: PendingTransitionDisposition,
@@ -2297,7 +2297,7 @@ test "Vision provider response schema matches the strict parser contract" {
     );
 }
 
-test "FXC-2231: build_provider_response_schema allocation sweep returns OutOfMemory and never WriteFailed" {
+test "build_provider_response_schema allocation sweep returns OutOfMemory and never WriteFailed" {
     const SchemaSweep = struct {
         fn run(alloc: Allocator) !void {
             const schema = try build_provider_response_schema(alloc, 2);
@@ -2308,7 +2308,7 @@ test "FXC-2231: build_provider_response_schema allocation sweep returns OutOfMem
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, SchemaSweep.run, .{});
 }
 
-test "FXC-2231: stringify_vision_result allocation sweep returns OutOfMemory and never WriteFailed" {
+test "stringify_vision_result allocation sweep returns OutOfMemory and never WriteFailed" {
     const StringifySweep = struct {
         fn run(alloc: Allocator) !void {
             var visible_text = [_][]u8{@constCast("line one")};
@@ -2338,7 +2338,7 @@ test "FXC-2231: stringify_vision_result allocation sweep returns OutOfMemory and
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, StringifySweep.run, .{});
 }
 
-test "FXC-2231: project_image_references allocation sweep returns OutOfMemory and never WriteFailed" {
+test "project_image_references allocation sweep returns OutOfMemory and never WriteFailed" {
     const ReferencesSweep = struct {
         fn run(alloc: Allocator) !void {
             const catalog = [_]types.ImageAttachment{

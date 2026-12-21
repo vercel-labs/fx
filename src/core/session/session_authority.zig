@@ -111,7 +111,7 @@ fn isPreparedCreationOrphan(
 /// Reads and validates `authority.json` if present. Returns null when absent;
 /// `error.InvalidSessionFormat` on a malformed or wrong-schema marker. Caller
 /// owns the returned marker.
-pub fn loadAuthorityMarkerOptional(
+fn loadAuthorityMarkerOptional(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
 ) !?AuthorityMarker {

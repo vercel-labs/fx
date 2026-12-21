@@ -881,8 +881,7 @@ test "minimal stdout tape replays to final grid snapshot" {
 }
 
 test "a tape with a link longer than the engine reads replays its text unlinked" {
-    // From FXC-3395: such a tape, from an older fx or a program in a hosted
-    // terminal, failed to replay.
+    // Such a tape comes from an older fx or a program in a hosted terminal.
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1567,7 +1566,7 @@ test "a replayed tape parses or is refused on fuzzed bytes, what parses writes b
             seedTapeHeader(80, 24) ++ seedTapeFrame(1, "hi \x1b[31mred\x1b[0m\r\n"),
             seedTapeHeader(80, 24) ++ seedTapeFrame(3, "\x78\x00\x1e\x00") ++ seedTapeFrame(1, "wide \u{4f60}"),
             // A wide character in the last of the most columns, with and
-            // without autowrap (#5419).
+            // without autowrap.
             seedTapeHeader(65534, 4) ++ seedTapeFrame(1, "\x1b[1;65534H\u{4f60}\x1b[?7l\x1b[3;65534H\u{4f60}"),
             seedTapeHeader(4, 65534) ++ seedTapeFrame(1, "\x1b[65534;1Hlast"),
             seedTapeHeader(80, 24) ++ seedTapeFrame(3, "\xff\xff\x04\x00") ++ seedTapeFrame(1, "after"),

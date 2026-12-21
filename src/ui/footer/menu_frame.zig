@@ -32,7 +32,7 @@ const tab_gap = "   ";
 /// Returns the text of one cell. The result may point into `buf`, into the
 /// caller's data, or at static text, and must stay valid until the next call
 /// for the same column.
-pub const CellFn = *const fn (ctx: *const anyopaque, item: usize, column: usize, buf: []u8) []const u8;
+const CellFn = *const fn (ctx: *const anyopaque, item: usize, column: usize, buf: []u8) []const u8;
 
 pub const Spec = struct {
     title: []const u8,

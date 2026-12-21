@@ -126,7 +126,7 @@ test("Two URLs: fx calls again only once the server completes both, ignoring the
     await waitFor("the second tools/call", () => calls() >= 2, 20_000);
     push("complete", { url: 2 });
     push("call", { n: 2 });
-    // The reply starts at the screen's top after the prompt (FXC-3850), so
+    // The reply starts at the screen's top after the prompt, so
     // tmux's dead-pane line can scroll it off the pane.
     await tui.waitForScrollbackText(DONE, 20_000);
     push("result");
@@ -159,7 +159,7 @@ test("One URL, then Cancel: the call ends with the server's error and is not sen
     await snap("waiting");
     await tui.sendText("2");
     push("cancel");
-    // The reply starts at the screen's top after the prompt (FXC-3850), so
+    // The reply starts at the screen's top after the prompt, so
     // tmux's dead-pane line can scroll it off the pane.
     await tui.waitForScrollbackText(DONE, 20_000);
     await Bun.sleep(300);

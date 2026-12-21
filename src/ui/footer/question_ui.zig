@@ -329,8 +329,7 @@ fn writeRowWithEllipsis(writer: *std.Io.Writer, row: []const u8, row_budget: usi
 
     // Spaces before the cut are dropped, and with them the sequences that go
     // with them. The row leaves out a close that closes nothing and an
-    // opener after its last cell (`link_rows.writeRowText`, #5352's deep
-    // review).
+    // opener after its last cell (`link_rows.writeRowText`).
     const drawn = row[0..text_end];
     var held: ?[]const u8 = null;
     // On a blank row the ellipsis stands at the question's indent.
@@ -370,7 +369,6 @@ fn writeSequences(writer: *std.Io.Writer, text: []const u8, held: *?[]const u8) 
 }
 
 test "a question row cut before its ellipsis closes only a link it holds, at every width" {
-    // From #5352's deep review: the row wrote a close with no link open.
     const alloc = std.testing.allocator;
     for (link_rows.test_texts) |case| {
         // A question row is one line.
@@ -735,7 +733,7 @@ fn questionOptionLabelWidths(
 /// cursor, and any unit with no width, such as a pasted control drawn as
 /// nothing, up to and with the next one that has width, so the cursor shows
 /// on the cell it stands before. It reads each unit once.
-const CursorCell = struct { end: usize, has_width: bool };
+const CursorCell = struct { end: usize, cell_width: usize };
 
 fn cursorCell(buffer: []const u8, cursor: usize, end: usize) CursorCell {
     const line = buffer[0..end];
@@ -743,9 +741,17 @@ fn cursorCell(buffer: []const u8, cursor: usize, end: usize) CursorCell {
     while (cell_end < end) {
         const unit = display_width.displayUnitAt(line, cell_end);
         cell_end = @min(cell_end + @max(unit.byte_len, 1), end);
-        if (unit.cell_width > 0) return .{ .end = cell_end, .has_width = true };
+        if (unit.cell_width > 0) return .{ .end = cell_end, .cell_width = unit.cell_width };
     }
-    return .{ .end = cell_end, .has_width = false };
+    return .{ .end = cell_end, .cell_width = 0 };
+}
+
+fn writeFreeformCursorContinuationRow(writer: *std.Io.Writer, prefix_width: usize) !void {
+    try writer.splatByteAll(' ', prefix_width);
+    try writer.writeAll(reverse_style);
+    try writer.writeByte(' ');
+    try writer.writeAll(ui_render.reset_style);
+    try writer.writeByte('\n');
 }
 
 fn writeSelectedFreeformOptionLines(
@@ -791,17 +797,27 @@ fn writeSelectedFreeformOptionLines(
             try writer.writeAll(ui_render.selected_completion_style);
         }
 
+        var overflow_cursor_row = false;
         if (cursor >= start and cursor < end) {
             try text_utils.writeWithoutControls(writer, buffer[start..cursor]);
-            try writer.writeAll(ui_render.reset_style);
-            try writer.writeAll(reverse);
             const cell = cursorCell(buffer, cursor, end);
             const cursor_end = cell.end;
-            try text_utils.writeWithoutControls(writer, buffer[cursor..cursor_end]);
-            if (!cell.has_width and last_width < content_width) {
-                try writer.writeByte(' ');
+            if (cell.cell_width == 0 and last_width >= content_width) {
+                try text_utils.writeWithoutControls(writer, buffer[cursor..cursor_end]);
+                overflow_cursor_row = true;
+            } else {
+                try writer.writeAll(ui_render.reset_style);
+                try writer.writeAll(reverse);
+                if (cell.cell_width > content_width) {
+                    try writer.writeByte(' ');
+                } else {
+                    try text_utils.writeWithoutControls(writer, buffer[cursor..cursor_end]);
+                    if (cell.cell_width == 0) {
+                        try writer.writeByte(' ');
+                    }
+                }
+                try writer.writeAll(ui_render.reset_style);
             }
-            try writer.writeAll(ui_render.reset_style);
             if (cursor_end < end) {
                 try writer.writeAll(ui_render.selected_completion_style);
                 try text_utils.writeWithoutControls(writer, buffer[cursor_end..end]);
@@ -811,9 +827,13 @@ fn writeSelectedFreeformOptionLines(
         }
 
         if (cursor == end and line.hard_break) {
-            try writer.writeAll(ui_render.reset_style);
-            try writer.writeAll(reverse);
-            try writer.writeByte(' ');
+            if (last_width < content_width) {
+                try writer.writeAll(ui_render.reset_style);
+                try writer.writeAll(reverse);
+                try writer.writeByte(' ');
+            } else {
+                overflow_cursor_row = true;
+            }
         } else if (line.next_start == buffer.len and !line.hard_break and cursor == buffer.len and last_width < content_width) {
             try writer.writeAll(ui_render.reset_style);
             try writer.writeAll(reverse);
@@ -822,16 +842,23 @@ fn writeSelectedFreeformOptionLines(
         try writer.writeAll(ui_render.reset_style);
         try writer.writeByte('\n');
 
+        if (overflow_cursor_row) {
+            try writeFreeformCursorContinuationRow(writer, prefix_width);
+        }
+
         first = false;
         start = line.next_start;
     }
 
-    if (trailing_hard_break or (cursor == buffer.len and last_width == content_width)) {
-        try writer.splatByteAll(' ', prefix_width);
-        try writer.writeAll(reverse);
-        try writer.writeByte(' ');
-        try writer.writeAll(ui_render.reset_style);
-        try writer.writeByte('\n');
+    if (trailing_hard_break) {
+        if (cursor == buffer.len) {
+            try writeFreeformCursorContinuationRow(writer, prefix_width);
+        } else {
+            try writer.splatByteAll(' ', prefix_width);
+            try writer.writeByte('\n');
+        }
+    } else if (cursor == buffer.len and last_width >= content_width) {
+        try writeFreeformCursorContinuationRow(writer, prefix_width);
     }
 }
 
@@ -876,7 +903,7 @@ pub fn resolvedAnswers(
 }
 
 /// Terminal block rendered after a completed question batch resolves.
-pub const composeResolvedQuestionAnswers = question_resolution.compose;
+const composeResolvedQuestionAnswers = question_resolution.compose;
 
 fn writeCancelledResolution(writer: *std.Io.Writer) !void {
     try writeCancelResolution(writer, "Cancelled");
@@ -904,10 +931,9 @@ pub fn composeCancelResolution(alloc: std.mem.Allocator, label: []const u8) ![]u
 const unbounded_rows = std.math.maxInt(u16);
 
 test "a question panel row draws no mark on the blanks before its text" {
-    // From #4750's ship gate (FXC-3447): a row whose text starts with a
-    // zero-width mark, such as a question that starts with one or a row that
-    // a wrap starts after a space, drew the mark on its indent, which has no
-    // character of the row's own to mark.
+    // A row whose text starts with a zero-width mark, such as a question
+    // that starts with one or a row that a wrap starts after a space, draws
+    // no mark on its indent, which has no character of the row's own to mark.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
     const options = [_]types.QuestionOption{
@@ -941,21 +967,21 @@ test "a question panel row draws no mark on the blanks before its text" {
 }
 
 test "a question panel draws no mark on a blank before an option label or its description" {
-    // From #4788's review (FXC-3467): the panel left out the marks before a
-    // row's first character, but an option label after its ordinal and a
-    // description after its padding start past it, so their marks joined the
-    // blank before them. The windowed panel, for a short footer, too.
+    // An option label after its ordinal and a description after its padding
+    // start past the row's first character, so the panel leaves out their
+    // marks too, which would join the blank before them. The windowed panel,
+    // for a short footer, too.
     const alloc = std.testing.allocator;
     const vt_emulator = @import("../../core/terminal/engine.zig");
-    // From #4844's ship gate: a label that starts with a space, a no-break
-    // space, or an ideographic space and then a mark kept the mark on it.
+    // Labels that start with a space, a no-break space, or an ideographic
+    // space and then a mark.
     const options = [_]types.QuestionOption{
         .{ .label = "\u{0301}Yes", .description = "\u{0301}go ahead" },
         .{ .label = "\u{0301}No" },
         .{ .label = "Later" },
         .{ .label = " \u{0301}Maybe", .description = " \u{0301}not now" },
         .{ .label = "\u{00A0}\u{0301}Sure", .description = "\u{3000}\u{0301}fine" },
-        // From #4844's deep review: the other Unicode spaces kept the mark.
+        // The other Unicode spaces.
         .{ .label = "\u{202F}\u{0301}Narrow", .description = "\u{2003}\u{0301}em" },
         .{ .label = "\u{205F}\u{0301}Math", .description = "\u{1680}\u{0301}ogham" },
     };
@@ -1003,10 +1029,6 @@ fn columnOfForTest(alloc: Allocator, row: []const u8, cols: u16, codepoint: u21)
     return null;
 }
 
-// From #5544's ship gate (FXC-3840): each wrap of the question panel starts
-// a row at `content_start`, past the zero-width characters that a break left
-// alone. Started at the row's own start, the row drew them, or the break
-// space after them as a blank before its text.
 test "each question panel wrap starts a row past the marks that a break left alone" {
     const alloc = std.testing.allocator;
     const bold = ui_render.bold_style;
@@ -1059,7 +1081,7 @@ test "each question panel wrap starts a row past the marks that a break left alo
 }
 
 test "a question row leaves out raw zero-width controls before its text and keeps everything after it" {
-    // From #4788's review: the row filter's own cases.
+    // The row filter's own cases.
     const alloc = std.testing.allocator;
     const Case = struct { rows: []const u8, want: []const u8 };
     for ([_]Case{
@@ -1266,9 +1288,8 @@ test "tall question panel counts the options outside its window" {
 }
 
 test "a tall question panel's scroll markers fit a narrow terminal" {
-    // From #4844's ship gate: a marker such as `    ↓ 2 more` is 12 columns
-    // wide, and it was never cut, so a windowed panel under 12 columns drew
-    // a row wider than the terminal.
+    // A marker such as `    ↓ 2 more` is 12 columns wide, so a windowed
+    // panel under 12 columns cuts it to keep each row inside the terminal.
     const alloc = std.testing.allocator;
     const Case = struct { question: []const u8, labels: []const []const u8 };
     for ([_]Case{
@@ -1284,7 +1305,7 @@ test "a tall question panel's scroll markers fit a narrow terminal" {
         try prompt.syncFrom(alloc, &entries);
         var markers: usize = 0;
         // Under 8 columns an option row is wider than the panel too, its
-        // indent and ordinal alone (FXC-3560), so the check starts at 8.
+        // indent and ordinal alone, so the check starts at 8.
         var cols: u16 = 8;
         while (cols <= 20) : (cols += 1) {
             const text = try composeQuestionPanelText(alloc, prompt.projection().?, cols, 4);
@@ -1531,8 +1552,8 @@ test "a cut question row closes its link and keeps its indent" {
 }
 
 test "a cut question row with only a mark before its cut is blank" {
-    // From #4712's deep review: a zero-width mark counted as the row's text,
-    // so the row drew it alone before the ellipsis, or on its indent.
+    // A zero-width mark does not count as the row's text, so the row never
+    // draws it alone before the ellipsis, or on its indent.
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     for ([_]struct { row: []const u8, budget: usize }{
@@ -1551,8 +1572,8 @@ test "a cut question row with only a mark before its cut is blank" {
 }
 
 test "a cut question row drops the blank before its cut with the mark after it" {
-    // From #4844's deep review: a mark after a blank the cut drops counted as
-    // text, so the blank came back before the ellipsis with the mark on it.
+    // A mark after a blank the cut drops does not count as text, so the
+    // blank never comes back before the ellipsis with the mark on it.
     // A no-break space and an ideographic space are blanks too.
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -1640,7 +1661,7 @@ test "a cut question row writes no sequence of the text it leaves out" {
 
     // A link that opens at the end of a row that fits holds no cell, so it
     // is left out and the ellipsis stays out of it, with no empty link
-    // pair (FXC-3739).
+    // pair.
     out.clearRetainingCapacity();
     try writeRowWithEllipsis(&out.writer, "  ab\x1b]8;;https://fx.sh\x1b\\", 40);
     try std.testing.expectEqualStrings("  ab…" ++ ui_render.reset_style, out.written());
@@ -2388,9 +2409,9 @@ test "pasted freeform newlines render as measured continuation rows" {
 }
 
 test "the question panel draws the control bytes of a question, its labels and descriptions as text" {
-    // From FXC-3645 (R4.6): the panel drew a plain question, each label and a
-    // plain description as they came, so an escape in one reached the
-    // terminal. `ask_user_question` makes its own text safe, but fx's own
+    // The panel draws a plain question, each label and a plain description
+    // as text, so no escape in one reaches the terminal (R4.6).
+    // `ask_user_question` makes its own text safe, but fx's own
     // questions can hold outside text, such as the daily limit's model name.
     const alloc = std.testing.allocator;
     const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";
@@ -2413,6 +2434,148 @@ test "the question panel draws the control bytes of a question, its labels and d
         for ([_][]const u8{ "\\x1b[2J", "\\u{009b}31m" }) |shown| {
             errdefer std.debug.print("no {s} in {f}\n", .{ shown, std.zig.fmtString(text) });
             try std.testing.expect(std.mem.count(u8, text, shown) >= 3);
+        }
+    }
+}
+
+fn countRenderedPanelReverseCursors(alloc: Allocator, text: []const u8, cols: u16) !usize {
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    const row_text = @import("row_text.zig");
+    var total: usize = 0;
+    var line_start: usize = 0;
+    while (line_start < text.len) {
+        const line = nextPanelLine(text, &line_start);
+        var clipped: std.ArrayList(u8) = .empty;
+        defer clipped.deinit(alloc);
+        try row_text.appendClipped(alloc, &clipped, line, cols);
+        try clipped.appendSlice(alloc, ui_render.reset_style);
+
+        var grid = try vt_emulator.Grid.init(alloc, cols, 1);
+        defer grid.deinit();
+        try grid.feed(clipped.items);
+        var col: u16 = 1;
+        while (col <= cols) : (col += 1) {
+            const cell = grid.cellAt(1, col).?;
+            if (cell.style.flags.reverse and cell.codepoint != 0) total += 1;
+        }
+    }
+    return total;
+}
+
+test "freeform answer shows one cursor after moving off a trailing newline" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{
+        .{ .label = "Alpha", .description = "first" },
+        .{ .label = "Beta", .description = "second" },
+    };
+    for ([_][]const u8{ "abc\n", "abc\ndef\n" }) |draft| {
+        var prompt = question_prompt.QuestionPrompt{};
+        defer prompt.deinit(alloc);
+        const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+        try prompt.syncFrom(alloc, &entries);
+        prompt.moveChoice(-1);
+        _ = try prompt.insertFreeformSlice(alloc, draft, 256);
+
+        // At the end of the trailing newline: one cursor on the empty row.
+        const at_end = try composeQuestionPanelText(alloc, prompt.projection().?, 80, unbounded_rows);
+        defer alloc.free(at_end);
+        try std.testing.expectEqual(@as(usize, 1), try countRenderedPanelReverseCursors(alloc, at_end, 80));
+
+        // Moving Up onto the line before the trailing newline must leave one cursor.
+        const entry = &prompt.entries.items[0];
+        const moved = question_freeform_layout.moveCursor(
+            entry.freeform_buffer.items,
+            entry.freeform_cursor,
+            question_freeform_layout.contentWidth(entry.choice_index, 80),
+            .up,
+            null,
+        );
+        try std.testing.expect(moved.moved);
+        prompt.applyFreeformCursorMove(moved.cursor, moved.preferred_column);
+
+        const after_up = try composeQuestionPanelText(alloc, prompt.projection().?, 80, unbounded_rows);
+        defer alloc.free(after_up);
+        errdefer std.debug.print("draft {f} after up:\n{s}\n", .{ std.zig.fmtString(draft), after_up });
+        try std.testing.expectEqual(@as(usize, 1), try countRenderedPanelReverseCursors(alloc, after_up, 80));
+
+        // Moving Left onto the newline itself must also leave one cursor.
+        prompt.freeformCursorEnd();
+        prompt.freeformCursorLeft();
+        const after_left = try composeQuestionPanelText(alloc, prompt.projection().?, 80, unbounded_rows);
+        defer alloc.free(after_left);
+        errdefer std.debug.print("draft {f} after left:\n{s}\n", .{ std.zig.fmtString(draft), after_left });
+        try std.testing.expectEqual(@as(usize, 1), try countRenderedPanelReverseCursors(alloc, after_left, 80));
+    }
+}
+
+test "freeform answer shows one cursor at every offset, wrap boundary, and narrow width" {
+    const alloc = std.testing.allocator;
+    const options = [_]types.QuestionOption{
+        .{ .label = "Alpha", .description = "first" },
+        .{ .label = "Beta", .description = "second" },
+    };
+    const drafts = [_][]const u8{
+        "",
+        "a",
+        "abc\n",
+        "abc\ndef\n",
+        "\n",
+        "\n\n",
+        "abcd\n",
+        "abcd\nef",
+        "界",
+        "a界\n",
+        "aaaa\u{0301}",
+        "ab\u{85}\n",
+    };
+    const widths = [_]u16{ 8, 9, 11, 24, 80 };
+    const heights = [_]u16{ 5, 6, unbounded_rows };
+
+    var prompt = question_prompt.QuestionPrompt{};
+    defer prompt.deinit(alloc);
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+    try prompt.syncFrom(alloc, &entries);
+
+    // Non-freeform choice renders no reverse cursor.
+    const choice_text = try composeQuestionPanelText(alloc, prompt.projection().?, 80, unbounded_rows);
+    defer alloc.free(choice_text);
+    try std.testing.expectEqual(@as(usize, 0), try countRenderedPanelReverseCursors(alloc, choice_text, 80));
+
+    prompt.moveChoice(-1);
+    for (drafts) |draft| {
+        prompt.entries.items[0].freeform_buffer.clearRetainingCapacity();
+        prompt.applyFreeformCursorMove(0, 0);
+        if (draft.len > 0) {
+            _ = try prompt.insertFreeformSlice(alloc, draft, 256);
+        }
+        var cursor: usize = 0;
+        while (cursor <= draft.len) : (cursor += 1) {
+            if (cursor < draft.len and (draft[cursor] & 0b1100_0000) == 0b1000_0000) continue;
+            prompt.applyFreeformCursorMove(cursor, 0);
+            for (widths) |cols| {
+                for (heights) |max_rows| {
+                    const text = try composeQuestionPanelText(alloc, prompt.projection().?, cols, max_rows);
+                    defer alloc.free(text);
+                    errdefer std.debug.print(
+                        "draft={f} cursor={d} cols={d} max_rows={d}:\n{s}\n",
+                        .{ std.zig.fmtString(draft), cursor, cols, max_rows, text },
+                    );
+                    try std.testing.expectEqual(@as(usize, 1), try countRenderedPanelReverseCursors(alloc, text, cols));
+                    if (max_rows == unbounded_rows) {
+                        var line_start: usize = 0;
+                        while (line_start < text.len) {
+                            const line = nextPanelLine(text, &line_start);
+                            // A single oversized wide char at 1-column content width
+                            // can still overflow when the cursor is elsewhere; every
+                            // row that holds the cursor fits within cols.
+                            if (std.mem.find(u8, line, reverse_style) != null) {
+                                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+                            }
+                        }
+                        try expectQuestionPanelRowsMatch(&prompt, cols);
+                    }
+                }
+            }
         }
     }
 }

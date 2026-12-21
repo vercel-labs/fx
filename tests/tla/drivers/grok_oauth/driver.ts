@@ -3,7 +3,7 @@
 //
 // Each run is `fx login grok`, `fx login grok` then `fx ask`, or `fx ask` on a
 // saved login, on a fresh profile, against a local fake xAI issuer. The issuer
-// follows what the reporters of #461 describe, which cannot be checked here
+// follows the reported Team sign-in behavior, which cannot be checked here
 // without a Team account: a Team access token names the Team in its
 // principal_type and principal_id claims, /oauth2/userinfo answers 403 for a
 // Team token, and a refresh with no principal fields returns a token for the

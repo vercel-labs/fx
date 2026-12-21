@@ -1,8 +1,8 @@
 const std = @import("std");
+const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
-const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
@@ -42,6 +42,7 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
+const turn_clock = @import("../output/turn_clock.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -82,7 +83,7 @@ fn set_transcript_assistant_tail_writable(
     );
 }
 
-pub const VisualEpochResetTrigger = enum {
+const VisualEpochResetTrigger = enum {
     native_clear_probe,
     ctrl_l,
 };
@@ -270,18 +271,23 @@ fn pendingCardLeadingAdvanceRows(cursor_col: u16) u16 {
     );
 }
 
+fn pendingPromptAwaitingPresentation(comptime App: type, app: *const App) bool {
+    if (comptime !agents.hasAgentField(App, "submission")) return false;
+    const pending = agents.screenAgentOf(app).submission.pending orelse return false;
+    return switch (pending.phase) {
+        .awaiting_frame, .awaiting_adoption => true,
+        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => false,
+    };
+}
+
 fn buildPendingCardProjection(
     comptime App: type,
     app: *App,
     presentation_shell: *const transcript_runtime.TranscriptRuntime,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !?PendingCardProjection {
-    if (comptime !agents.hasAgentField(App, "submission")) return null;
-    const pending = agents.screenAgentOf(app).submission.pending orelse return null;
-    switch (pending.phase) {
-        .awaiting_frame, .awaiting_adoption => {},
-        .adopted, .awaiting_auth, .awaiting_hook_check, .queued => return null,
-    }
+    if (!pendingPromptAwaitingPresentation(App, app)) return null;
+    const pending = agents.screenAgentOf(app).submission.pending.?;
 
     const spans = pending.draft.skill_display_spans;
     const skill_tokens: []registered_entities.SkillTokenSpan = if (spans.len == 0)
@@ -906,6 +912,14 @@ pub fn Runtime(comptime App: type) type {
         var effort_picker_labels_buf: [types.ReasoningEffort.max_options + 1][]const u8 = undefined;
         var speed_picker_column: input_completion_runtime.CompletionRuntime(App).SpeedColumn = .{};
         var provider_picker_column: provider_picker_runtime.ColumnBuffer = .{};
+        /// The clock of `agent`'s waiting row while no turn of its own shows:
+        /// its waiting prompt's from Enter, or, with no prompt, the clock of a
+        /// provider or team switch the person started (`PromptRow.clockOr`).
+        /// The footer and the event loop's beat both read it.
+        pub fn waitingRowClock(app: *App, agent: *AppAgent) ?turn_clock.Marks {
+            return agents.waitingRowOf(agent).clockOr(app_auth_runtime.Runtime(App).switchPreparationStartedMs(app));
+        }
+
         noinline fn footerContext(
             app: *App,
             agent: *AppAgent,
@@ -1072,8 +1086,12 @@ pub fn Runtime(comptime App: type) type {
                 visible_capabilities.intrinsic_fast or
                     (model_supports_fast and pickerSpeedPreview(app, model_query.?, visible_capabilities).fast_mode)
             else
-                visible_capabilities.intrinsic_fast or
-                    (session_commands.Commands(App).fastModeOf(app, agent) and active_fast_mode_model_bound);
+                model_capabilities.fastMarkShown(
+                    visible_capabilities,
+                    provider_runtime.providerOf(app, agent),
+                    session_commands.Commands(App).fastModeOf(app, agent),
+                    active_fast_mode_model_bound,
+                );
 
             const upgrade_label = app.upgrader.statusLabel(upgrade_status_buf);
             const yolo_warning_active =
@@ -1115,7 +1133,6 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
 
-            const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
             if (comptime agents.hasAgentField(App, "routed_model")) {
                 if (pending_model == null) {
@@ -1153,8 +1170,7 @@ pub fn Runtime(comptime App: type) type {
                 .stream = visible_stream,
                 .compaction = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{},
                 .pending_prompt_activity = pendingPromptActivityVisible(app),
-                .shown_wait = wait.shown(&waits, now_ms),
-                .wait_pending = wait.shown(&waits, now_ms) == null and wait.oldest(&waits) != null,
+                .waiting_clock = waitingRowClock(app, agent),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
                 // A launch credential still loading must not flash "run /login".
@@ -1219,7 +1235,7 @@ pub fn Runtime(comptime App: type) type {
                     .marker_phase = shimmer_pos,
                     .reloading = app.mcp.reloading(),
                 } else .{},
-                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                .monitor_menu = if (comptime monitor_supported and @hasField(App, "monitor_menu")) .{
                     .state = app.monitor_menu,
                     .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
@@ -1770,12 +1786,14 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal.alternate_frame_layout
             else
                 app.shell.committed_frame_layout;
-            var pending_card = if (!render_reconciliation.alternate_screen_owns_rendering)
+            const pending_prompt_awaiting_frame = presentation_commits_transcript and
+                pendingPromptAwaitingPresentation(App, app);
+            var pending_card = if (pending_prompt_awaiting_frame)
                 try buildPendingCardProjection(App, app, presentation_shell, checkpoint)
             else
                 null;
             const pending_submission_card = pending_card != null;
-            if (pending_card == null and !render_reconciliation.alternate_screen_owns_rendering) {
+            if (pending_card == null and !pending_prompt_awaiting_frame and presentation_commits_transcript) {
                 pending_card = try buildPendingSteeringCardProjection(app.alloc, presentation_shell, steering, checkpoint);
             }
             defer if (pending_card) |*card| card.deinit(app.alloc);
@@ -2232,10 +2250,6 @@ pub fn Runtime(comptime App: type) type {
                 )
             else
                 null;
-            // A band too short for the preview below the flow endpoint defers it
-            // the same way: adoption writes the real card.
-            const pending_preview_deferred = pending_submission_card and
-                prepared_transcript != null and pending_paint_ctx == null;
             if (pending_paint_ctx) |paint_ctx| switch (transcript_body) {
                 .paint => {},
                 .retain => |retained_source| {
@@ -2387,7 +2401,10 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
-                    if (comptime @hasDecl(App, "noteScreenRepainted")) app.noteScreenRepainted();
+                    // A paint keeps the terminal's status records; only a full reset (RIS) removes them.
+                    if (app.shell.history_reset_uses_ris) {
+                        if (comptime @hasDecl(App, "noteStatusRecordsReset")) app.noteStatusRecordsReset();
+                    }
                 }
                 if (transcript_transition == null) {
                     presentation_shell.committed_frame_layout = render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
@@ -2413,14 +2430,17 @@ pub fn Runtime(comptime App: type) type {
             }
             return .{
                 .shadow_state = result.state(),
-                // A wait row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
+                // A waiting row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
                 .animation_visible = (frame_ctx.activity_result.painted and !render_input.waitHoldsRow(footer_ctx)) or
                     footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
-                // The committed pending UI permits adoption even when its preview
-                // would overwrite the flow endpoint. Adoption writes the real card.
-                .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
+                // Any committed inline frame permits adoption while a prompt
+                // awaits presentation, even when its preview cannot be painted
+                // (mid-line endpoint, short or empty transcript band, or width
+                // under 3 columns where the card rail and text do not fit).
+                // Adoption stores the canonical turn and wider frames render it.
+                .pending_prompt_presented = pending_prompt_awaiting_frame,
                 .approval_receipt = if (result.is_committed())
                     inlineApprovalReceipt(
                         visible_approval,
@@ -3613,8 +3633,6 @@ test "freeing the kept themes records that the named theme no longer shows" {
     try std.testing.expect(!shared_theme.sourceShown());
 }
 
-// From #6064's deep review: past the exit's handover, a closed agent's
-// finalize still ran and read the named theme while the exit freed it.
 test "the kept themes stay while a handed-off finalize still reads them, and go once it ended" {
     const alloc = std.testing.allocator;
     const FakeApp = struct {
@@ -3809,9 +3827,9 @@ const PinExitTestApp = struct {
 };
 
 test "a switch out of a pinned theme during a paste or the native clear probe writes no theme byte until it ends" {
-    // From #5329's deep review: a settings change that left a pin during a
-    // bracketed paste wrote the theme notifications and the color-scheme
-    // request, and the terminal's `CSI ?997;1n` went into the paste (R3.8).
+    // A settings change that leaves a pin during a bracketed paste holds the
+    // theme notifications and the color-scheme request, so the terminal's
+    // `CSI ?997;1n` never goes into the paste (R3.8).
     // After the paste the loop sends what the switch held, and then the read's
     // query, so the read's guess waits for the report.
     const alloc = std.testing.allocator;
@@ -3857,12 +3875,11 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
 }
 
 test "a switch whose query cannot be written while a paste's switch holds its scheme request still reads the terminal for the guess" {
-    // From #5860's deep review: a switch during a paste held its scheme
-    // request, and after the paste a second switch's background query failed
-    // to write before that switch sent the held request. The failed read kept
-    // COLORFGBG's guess for the request's report but cleared the mark, so the
-    // loop never read the terminal again and nothing settled the guess
-    // (`tests/tla/theme/ThemeReads.tla` Deadline).
+    // A switch during a paste holds its scheme request, and after the paste a
+    // second switch's background query fails to write before that switch
+    // sends the held request. The failed read keeps COLORFGBG's guess for the
+    // request's report, and the loop still reads the terminal again, so the
+    // guess settles (`tests/tla/theme/ThemeReads.tla` Deadline).
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3912,7 +3929,7 @@ test "a switch whose query cannot be written while a paste's switch holds its sc
 }
 
 test "a switch out of a pinned theme writes no theme byte while nothing reads the terminal's replies" {
-    // From #5329's deep review: with the monitor not started, a reply would
+    // With the monitor not started, a reply would
     // be typed into the composer, and the loop never turns the notifications
     // on for such a terminal either.
     const alloc = std.testing.allocator;
@@ -3937,7 +3954,7 @@ test "a switch out of a pinned theme writes no theme byte while nothing reads th
 }
 
 test "a switch out of a pinned theme whose redraw fails notes no terminal mode" {
-    // From #5298's first follow-up: COLORFGBG settles at once with no
+    // COLORFGBG settles at once with no
     // terminal to read, but the failed redraw puts the pin back, so the mode
     // stays unknown (`redrawLeavingPin`).
     const alloc = std.testing.allocator;
@@ -3959,10 +3976,10 @@ test "a switch out of a pinned theme whose redraw fails notes no terminal mode" 
 }
 
 test "a switch out of a pinned theme takes the mode fx learned, else the terminal's, else COLORFGBG's, else the pinned theme's" {
-    // From FXC-3652: a launch with the theme pinned never learns the
-    // terminal's mode, so a switch out of the pin took the pinned theme's,
-    // and in a light terminal `/theme geist` showed geist's dark variant.
-    // From #5298's gate: COLORFGBG waits for the terminal, which may answer.
+    // A launch with the theme pinned never learns the terminal's mode, so a
+    // switch out of the pin that took the pinned theme's would show geist's
+    // dark variant for `/theme geist` in a light terminal.
+    // COLORFGBG waits for the terminal, which may answer.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4003,10 +4020,10 @@ test "a switch out of a pinned theme takes the mode fx learned, else the termina
 }
 
 test "a switch out of a pinned theme in a dark terminal with a light COLORFGBG draws only the dark variant" {
-    // From #5298's gate: COLORFGBG said light, so the switch drew geist's
-    // light variant, and the terminal's dark reply then retinted it. In 256
-    // colors that retint cannot tell inline code from the slots that share
-    // its light color, so the code kept a wrong color.
+    // COLORFGBG says light, but the switch waits for the terminal's dark
+    // reply and draws only geist's dark variant: in 256 colors a retint
+    // cannot tell inline code from the slots that share its light color, so
+    // the code would keep a wrong color.
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4100,11 +4117,11 @@ test "a switch out of a pinned theme follows the terminal's background reply, wh
 }
 
 test "a switch out of a pinned theme into a pair with its own background reads the terminal's background, not fx's" {
-    // From #5298's deep review: the switch only marked the read, the frame
-    // gave the terminal holly's own background, and the next tick then
-    // asked nothing and took COLORFGBG at once. A dark terminal with a
-    // stale light COLORFGBG swapped to holly-light, a light terminal stayed
-    // on holly-dark, and a late dark report drew dark, light, then dark.
+    // The frame gives the terminal holly's own background, so the switch
+    // reads the terminal's background before that frame, not after it and
+    // not from COLORFGBG. Else a dark terminal with a stale light COLORFGBG
+    // swaps to holly-light, a light terminal stays on holly-dark, and a late
+    // dark report draws dark, light, then dark.
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4309,6 +4326,104 @@ test "pending prompt projection waits for a paintable terminal width" {
     )).?;
     defer projection.deinit(alloc);
     try std.testing.expect(projection.paint_row_count > 0);
+}
+
+test "pending prompt commits at narrow widths and renders after resize" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 1, .rows = 24 },
+        .{ .cols = 2, .rows = 24 },
+        .{ .cols = 1, .rows = 5 },
+        .{ .cols = 2, .rows = 5 },
+        .{ .cols = 80, .rows = 5 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "pending-narrow-width.log", .{ .read = true });
+        defer file.close(std.testing.io);
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = .{
+                    .cols = case.cols,
+                    .rows = case.rows,
+                    .content_bottom = case.rows - 4,
+                    .divider_top_row = case.rows - 3,
+                    .input_row = case.rows - 2,
+                    .divider_bottom_row = case.rows - 1,
+                    .hint_row = case.rows,
+                },
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        var physical = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(first);
+        try feedRewritePublicationFrame(alloc, &physical, &history, first);
+
+        const prompt = "NARROW_PROMPT_TEXT";
+        app.agent().submission.pending = .{ .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        } };
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const pending_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(pending_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, pending_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        // Adoption stores the canonical UserTurn even when the card is hidden
+        // at 1-2 columns; a subsequent reply streams cleanly and resizing back
+        // to 80x24 restores both prompt and reply in the rendered view.
+        app.agent().submission.pending.?.phase = .adopted;
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        const reply = "NARROW_REPLY_TEXT";
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, reply, .unknown_raw);
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const reply_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(reply_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, reply_bytes);
+        // Once adopted, later frames do not fire notePendingFrameCommitted again.
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        try @import("../../ui/resize_runtime.zig").applyResizeWithLayout(&app.shell, &app.metrics, .{
+            .cols = 80,
+            .rows = 24,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        }, true);
+        try physical.resize(80, 24);
+        history.clearRetainingCapacity();
+        app.shell.render_requests.request(.resize);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const wide_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(wide_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, wide_bytes);
+        const restored = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(restored);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, prompt));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, reply));
+    }
 }
 
 test "pending steering cards preserve feedback order and tool waiting placement" {
@@ -4662,12 +4777,16 @@ fn expectPendingCardFramesAfter(
     for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
 
     switch (kind) {
-        .submitted_prompt => app.agent().submission.pending = .{ .draft = .{
-            .turn_id = 1,
-            .prompt = try alloc.dupe(u8, message),
-            .images = &.{},
-            .skill_display_spans = &.{},
-        } },
+        // Its clock starts at its Enter, as `installPendingSubmission` starts it.
+        .submitted_prompt => app.agent().submission.pending = .{
+            .draft = .{
+                .turn_id = 1,
+                .prompt = try alloc.dupe(u8, message),
+                .images = &.{},
+                .skill_display_spans = &.{},
+            },
+            .clock = .start(1, io_mod.milliTimestamp()),
+        },
         .steering => {
             app.agent().stream.active = true;
             app.agent().stream.phase = .thinking;
@@ -4701,12 +4820,11 @@ fn expectPendingCardFramesAfter(
 }
 
 /// The activity row under a pending card: a submitted prompt that waits to
-/// start says Working from its first frame, also before its wait has lasted
-/// the grace (`wait.wait_grace_ms`), and steering shows the word of the turn
-/// it joins, here one whose model thinks.
+/// start says Working with its seconds from its first frame, and steering
+/// shows the word of the turn it joins, here one whose model thinks.
 inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
     return switch (kind) {
-        .submitted_prompt => "• Working",
+        .submitted_prompt => "• Working (0s)",
         .steering => "• Thinking",
     };
 }
@@ -5230,12 +5348,16 @@ fn expectTallPendingPromptReachesScrollback(rows: u16, preview_tail: usize) !voi
     const first_line = "FIRST_PROMPT_LINE";
     const last_line = "LAST_PROMPT_LINE";
     const prompt = first_line ++ "\n" ++ text_utils.repeat("PASTE_BODY\n", 60) ++ last_line;
-    app.agent().submission.pending = .{ .draft = .{
-        .turn_id = 1,
-        .prompt = try alloc.dupe(u8, prompt),
-        .images = &.{},
-        .skill_display_spans = &.{},
-    } };
+    // Its clock starts at its Enter, as `installPendingSubmission` starts it, so its Working row takes a row.
+    app.agent().submission.pending = .{
+        .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        },
+        .clock = .start(1, io_mod.milliTimestamp()),
+    };
     _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
     try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
     try std.testing.expect(app.shell.transcript_commit_state == .stable);
@@ -5740,10 +5862,6 @@ fn approvalCommitForTest(request_id: u64) interaction_state.ApprovalScreenCommit
     };
 }
 
-// From #6337's deep review (FXC-4655): the shown approval is what the
-// terminal holds now. A frame that drew no approval, such as the agent
-// list over it, or a write that may have reached the terminal in part,
-// takes it away; a frame stopped for input before it wrote leaves it.
 test "an approval stays shown only until a frame that does not show it reaches the terminal" {
     for ([_]CoordinatorFault{ .committed, .preparation_error, .input_pending, .terminal_partial_write, .shadow_feed_failed }) |fault| {
         var app: CoordinatorFaultTestApp = .{};
@@ -6252,7 +6370,7 @@ const CoordinatorTestApp = struct {
     terminal: shell_runtime.TerminalState = .{},
     /// The pipe whose read end `init` makes the terminal's stdin, so no test
     /// reads the test process's own: at end of file it always reads as input
-    /// waiting, and a frame stopped before it drew (FXC-3654). No end is
+    /// waiting, and a frame stopped before it drew. No end is
     /// written, so the terminal stays idle; `deinit` closes both.
     idle_input: [2]std.posix.fd_t = .{ -1, -1 },
     shell: transcript_runtime.TranscriptRuntime,
@@ -6280,6 +6398,7 @@ const CoordinatorTestApp = struct {
     model_cache: model_cache_runtime.Runtime = model_cache_runtime.Runtime.init(std.testing.allocator, "/v1/models"),
     model_cache_loading: bool = false,
     fast_mode: bool = false,
+    fast_mode_model_bound: bool = true,
     hidden_fast_mode: bool = false,
     statusline_context: bool = false,
     intrinsic_fast_model: ?[]const u8 = null,
@@ -6381,6 +6500,10 @@ const CoordinatorTestApp = struct {
         return if (who == &self.main_agent) self.fast_mode else self.hidden_fast_mode;
     }
 
+    pub fn fastModeModelBound(self: *const CoordinatorTestApp, _: *const @FieldType(CoordinatorTestApp, "main_agent")) bool {
+        return self.fast_mode_model_bound;
+    }
+
     pub fn resolvedModelCapabilities(self: *CoordinatorTestApp, model: []const u8) model_capabilities.Capabilities {
         self.capability_reads += 1;
         var fallback = model_capabilities.Capabilities{
@@ -6417,10 +6540,10 @@ const CoordinatorTestApp = struct {
 };
 
 test "CoordinatorTestApp.init gives the app an idle stdin of its own" {
-    // From #5295's deep review (FXC-3669): under `zig build test` stdin is
+    // Under `zig build test` stdin is
     // an open pipe, so no other test there would see a fixture that reads
     // the test process's own stdin, which at end of file reads as input
-    // waiting and stops each frame before it draws (FXC-3654).
+    // waiting and stops each frame before it draws.
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var app = try CoordinatorTestApp.init(.{ .alloc = std.testing.allocator, .shell = .{} });
     defer app.deinit();
@@ -7056,6 +7179,8 @@ test "core.app_render_runtime footer fast indicator follows the agent in context
         .alloc = alloc,
         .shell = .{},
         .statusline_context = true,
+        .gateway_metadata_model = "anthropic/claude-opus-4.8",
+        .gateway_metadata = .{ .supports_fast_mode = true },
     });
     defer app.deinit();
     try app.selected_model.appendSlice(alloc, "anthropic/claude-opus-4.8");
@@ -7235,30 +7360,59 @@ test "core.app_render_runtime keeps Kimi fast indicator stable across catalog hy
     }
 }
 
-test "core.app_render_runtime keeps a bound fast preference stable after catalog hydration" {
-    var app = try CoordinatorTestApp.init(.{
-        .alloc = std.testing.allocator,
-        .shell = .{},
-        .fast_mode = true,
-        .gateway_metadata_model = "anthropic/claude-fable-5",
-    });
-    defer app.deinit();
-    try app.selected_model.appendSlice(std.testing.allocator, "anthropic/claude-fable-5");
+test "core.app_render_runtime fast indicator follows the catalog once it lists the model, and the model binding only before" {
+    const model = "anthropic/claude-fable-5";
+    const cases = [_]struct {
+        label: []const u8,
+        catalog_loading: bool,
+        listed: bool,
+        supports_fast_mode: bool,
+        model_bound: bool,
+        expected_indicator: bool,
+    }{
+        // A resumed session whose binding no longer matches the settings, on a model the catalog lists with fast mode.
+        .{ .label = "listed fast, unbound", .catalog_loading = false, .listed = true, .supports_fast_mode = true, .model_bound = false, .expected_indicator = true },
+        .{ .label = "listed fast, bound", .catalog_loading = false, .listed = true, .supports_fast_mode = true, .model_bound = true, .expected_indicator = true },
+        // Requests to a listed model without fast mode never run fast, whatever was bound before.
+        .{ .label = "listed without fast, bound", .catalog_loading = false, .listed = true, .supports_fast_mode = false, .model_bound = true, .expected_indicator = false },
+        .{ .label = "listed without fast, unbound", .catalog_loading = false, .listed = true, .supports_fast_mode = false, .model_bound = false, .expected_indicator = false },
+        // While the catalog loads, the binding stands in for the model's support, so the mark does not flicker.
+        .{ .label = "loading, bound", .catalog_loading = true, .listed = false, .supports_fast_mode = false, .model_bound = true, .expected_indicator = true },
+        .{ .label = "loading, unbound", .catalog_loading = true, .listed = false, .supports_fast_mode = false, .model_bound = false, .expected_indicator = false },
+        // A catalog that finished without the model cannot confirm fast mode, so requests do not ask for it.
+        .{ .label = "unlisted after load, bound", .catalog_loading = false, .listed = false, .supports_fast_mode = false, .model_bound = true, .expected_indicator = false },
+    };
 
-    var upgrade_status_buf: [64]u8 = undefined;
+    for (cases) |case| {
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = std.testing.allocator,
+            .shell = .{},
+            .fast_mode = true,
+            .fast_mode_model_bound = case.model_bound,
+            .model_cache_loading = case.catalog_loading,
+            .gateway_metadata_model = if (case.listed) model else null,
+            .gateway_metadata = .{ .supports_fast_mode = case.supports_fast_mode },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(std.testing.allocator, model);
 
-    var waiting_note_buf: [128]u8 = undefined;
-    const steering: SteeringProjection = .{};
-    const ctx = Runtime(CoordinatorTestApp).footerContext(
-        &app,
-        (&app).agent(),
-        &upgrade_status_buf,
-        &waiting_note_buf,
-        0,
-        &steering,
-    );
+        var upgrade_status_buf: [64]u8 = undefined;
+        var waiting_note_buf: [128]u8 = undefined;
+        const steering: SteeringProjection = .{};
+        const ctx = Runtime(CoordinatorTestApp).footerContext(
+            &app,
+            (&app).agent(),
+            &upgrade_status_buf,
+            &waiting_note_buf,
+            0,
+            &steering,
+        );
 
-    try std.testing.expect(ctx.fast_indicator_active);
+        std.testing.expectEqual(case.expected_indicator, ctx.fast_indicator_active) catch |err| {
+            std.debug.print("case: {s}\n", .{case.label});
+            return err;
+        };
+    }
 }
 
 test "core.app_render_runtime projects only the visible inline completion suffix" {
@@ -7703,6 +7857,7 @@ const RewritePublicationCase = enum { command_retention, status_retention, statu
 
 const PublicationRetry = struct {
     accepted_bytes: ?usize = null,
+    observed_frame_bytes: ?*usize = null,
     mutate_before_frame: bool = false,
     mutate_before_retry: bool = false,
     resize_cols: ?u16 = null,
@@ -7936,10 +8091,13 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.layout.cols = cols;
         app.shell.render_requests.request(.resize);
     }
-    for (0..8) |_| {
+    for (0..8) |attempt| {
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(next);
+        if (attempt == 0) if (retry.observed_frame_bytes) |out_len| {
+            out_len.* = next.len;
+        };
         try feedRewritePublicationFrame(alloc, &physical, &exported, next);
         if (app.shell.transcript_commit_state == .stable and
             !app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending and
@@ -8024,8 +8182,11 @@ test "rewrite publication retains finalized rows across mutations before the nex
 }
 
 test "rewrite publication retries accepted prefixes without duplicating finalized rows" {
-    for ([_]usize{ 0, 1, 16, 64, 128, 256 }) |cut| {
-        errdefer std.debug.print("publication cut={d}\n", .{cut});
+    var frame_len: usize = 0;
+    try checkRewritePublicationRetry(.removed_conversation, .{ .observed_frame_bytes = &frame_len });
+    try std.testing.expect(frame_len > 128);
+    for ([_]usize{ 0, 1, 16, 64, 128, frame_len - 1 }) |cut| {
+        errdefer std.debug.print("publication cut={d} frame_len={d}\n", .{ cut, frame_len });
         try checkRewritePublicationRetry(.removed_conversation, .{ .accepted_bytes = cut, .mutate_before_retry = true, .drain = true });
     }
 }
@@ -8739,7 +8900,6 @@ test "core.app_render_runtime roomy resume footer paints twenty VT session rows"
 
 test "core.app_render_runtime compaction row shows its count and its own clock in the VT, then the turn row goes on" {
     const activity_status = @import("../output/activity_status.zig");
-    const turn_clock = @import("../output/turn_clock.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -9518,9 +9678,6 @@ test "core.app_render_runtime restores file review before rendering a generic ap
     );
 }
 
-// From #6337's deep review (FXC-4655): a frame that stops for a key before
-// it writes leaves the terminal as it was, so the approval it showed stays
-// shown and that key can still answer it.
 test "a frame stopped for input before it writes keeps an inline approval shown" {
     if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -10364,7 +10521,7 @@ test "an approval screen larger than any one write a busy terminal takes still r
     try std.testing.expectEqual(want_grid.cursor_visible, got_grid.cursor_visible);
 }
 
-/// What each row of a busy terminal's reply shows (FXC-3248): East Asian
+/// What each row of a busy terminal's reply shows: East Asian
 /// Wide characters, or emoji joined by ZWJ, whose width terminals disagree
 /// on, so every such row is written whole.
 const BusyRowKind = enum { cjk, emoji_zwj };
@@ -10783,4 +10940,42 @@ test "an inline approval counts as shown only when its frame held the whole foot
     const cut = inlineApprovalReceipt(prompt.projection(), narrow, true, band, 12).?;
     try std.testing.expectEqual([3]bool{ true, false, true }, cut.choice_labels_whole);
     try std.testing.expect(!cut.all_decision_controls_visible);
+}
+
+test "the waiting row runs on a switch's clock only while no prompt waits, so the switch's time never joins a prompt's" {
+    const SwitchApp = struct {
+        main_agent: agents.Agent = .{},
+        auth: struct {
+            started_ms: ?i64 = null,
+
+            pub fn providerPreparationStartedMs(self: *const @This()) ?i64 {
+                return self.started_ms;
+            }
+        } = .{},
+    };
+    const R = Runtime(SwitchApp);
+    var app: SwitchApp = .{};
+    defer app.main_agent.submission.pending = null;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+
+    // The person picked a provider or a team, and its switch prepares with no prompt waiting.
+    app.auth.started_ms = 5_000;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, .{ .started_ms = 5_000 }), R.waitingRowClock(&app, &app.main_agent));
+
+    // A prompt typed while the switch prepares counts from its own Enter.
+    app.main_agent.submission.pending = .init(.{ .turn_id = 3, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} });
+    app.main_agent.submission.pending.?.startClock(9_000);
+    try std.testing.expectEqual(@as(?turn_clock.Marks, .{ .started_ms = 9_000 }), R.waitingRowClock(&app, &app.main_agent));
+    // While it shows a sign-in, that shows in the row's place, with no switch clock under it.
+    app.main_agent.submission.pending.?.phase = .awaiting_auth;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+
+    // A turn shows its own row.
+    app.main_agent.submission.pending = null;
+    app.main_agent.stream.active = true;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+    // Once the switch ends, nothing is left of its clock.
+    app.main_agent.stream.active = false;
+    app.auth.started_ms = null;
+    try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
 }

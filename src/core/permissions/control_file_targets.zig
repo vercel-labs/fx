@@ -20,7 +20,7 @@ const Control = file_mutation_contract.ControlFile;
 /// `workspaces["<root>"]`: what the agent may do, which hooks and MCP servers run, where prompts, credentials, and
 /// secrets go, where the remote runner copies the repository, and which fx build installs itself. A change to any
 /// other key is a preference of the person's and is admitted as before.
-pub const authority_keys = [_][]const u8{
+const authority_keys = [_][]const u8{
     "permission_mode",
     "permission",
     "enableAllProjectMcpServers",
@@ -52,6 +52,10 @@ const person_only_files = [_][]const []const u8{
 
 /// The files of an agent profile, `agents/<name>/<file>` in fx's folder.
 const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
+
+/// The folder in fx's folder whose every file needs the person: saved monitors, their approvals, and their logs. A
+/// reopen restarts the monitors fx recorded there, so a file there could otherwise run a command (finding /284).
+const person_only_folder = "monitors";
 
 /// What `target`, a canonical path from the file tools' resolver, is. A control file is named in three forms, and any
 /// one makes the change a change to a control file:
@@ -113,6 +117,11 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
             .resolved, .nothing => {},
             .unchecked => |place| unchecked = unchecked orelse place,
         }
+        switch (try resolveUnder(arena, folder.resolved, &.{person_only_folder})) {
+            .resolved => |path| if (isInside(path, target)) return .{ .control = .person_only },
+            .nothing => {},
+            .unchecked => |place| unchecked = unchecked orelse place,
+        }
         switch (try checkAgents(arena, folder.resolved, target)) {
             .profile => return .{ .control = .person_only },
             .unchecked => |place| unchecked = unchecked orelse place,
@@ -132,6 +141,51 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
     return .{ .control = if (settings) .settings else .none };
 }
 
+/// The file in fx's folder that holds the person's own rules for every session (`global-rules`).
+const guidance_files = [_][]const u8{"AGENTS.md"};
+
+/// The folders in fx's folder whose files fx offers every session as the person's own skills and mods.
+const guidance_folders = [_][]const u8{ "skills", "mods" };
+
+/// Whether `target`, a canonical path from the file tools' resolver, or `written`, the path as the agent wrote it, is
+/// one of the files fx reads from its folder as the person's own guidance for every session: `AGENTS.md`, or a file in
+/// `skills` or `mods`. These are not control files: the agent may change them, and no person is asked for that alone.
+/// In auto mode a change to one goes to the automatic review even when the file is new or in the workspace, so text
+/// that would steer later sessions is checked first (`tool_admission.zig`). The three forms `classify` reads count
+/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` R4.2).
+pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = (try fxFolder(arena)) orelse return false;
+    if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
+    if (isGuidancePlace(folder.resolved, target)) return true;
+    for (guidance_files) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
+        .resolved => |path| if (std.ascii.eqlIgnoreCase(path, target)) return true,
+        .nothing => {},
+        .unchecked => return true,
+    };
+    for (guidance_folders) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
+        .resolved => |path| if (isInside(path, target)) return true,
+        .nothing => {},
+        .unchecked => return true,
+    };
+    return false;
+}
+
+/// Whether `path` is a guidance file by its place under fx's folder `root`.
+fn isGuidancePlace(root: []const u8, path: []const u8) bool {
+    if (!isInside(root, path)) return false;
+    const rest = path[root.len + 1 ..];
+    for (guidance_files) |name| {
+        if (partsEqual(rest, &.{name})) return true;
+    }
+    for (guidance_folders) |name| {
+        if (isInsideFolderNamed(rest, name)) return true;
+    }
+    return false;
+}
+
 /// What `path` is by its place under fx's folder `root`, or null when it is not a control file's place.
 fn placeUnder(root: []const u8, path: []const u8) ?Control {
     if (!isInside(root, path)) return null;
@@ -141,7 +195,14 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     }
     if (partsEqual(rest, &.{"settings.json"})) return .settings;
     if (isProfileFile(rest)) return .person_only;
+    if (isInsideFolderNamed(rest, person_only_folder)) return .person_only;
     return null;
+}
+
+/// Whether `rest`, a path relative to fx's folder, lies inside its top folder `name`.
+fn isInsideFolderNamed(rest: []const u8, name: []const u8) bool {
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
+    return slash + 1 < rest.len and std.ascii.eqlIgnoreCase(rest[0..slash], name);
 }
 
 /// A control location resolved as the file tools resolve a target.
@@ -772,6 +833,71 @@ test "a control file or folder that is a symlink is the file it points to" {
         .{ .path = "home/.fx/settings.json", .control = .settings },
     };
     for (cases) |case| {
+        std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path)) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+    }
+}
+
+test "guidance files count by their place and through symlinks, and are not control files" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/skills-real");
+    try fx.link(alloc, "home/dotfiles/skills-real", "home/.fx/skills", true);
+    try fx.link(alloc, "home/dotfiles/rules-not-yet.md", "home/.fx/AGENTS.md", false);
+
+    const Case = struct { path: []const u8, guides: bool };
+    for ([_]Case{
+        .{ .path = "home/.fx/AGENTS.md", .guides = true },
+        .{ .path = "home/.fx/agents.md", .guides = true },
+        .{ .path = "home/.fx/skills/release/SKILL.md", .guides = true },
+        .{ .path = "home/.fx/mods/.store/tools-0123456789abcdef/mod.json", .guides = true },
+        // A change straight to the file or folder a symlink leads to counts too.
+        .{ .path = "home/dotfiles/skills-real/release/SKILL.md", .guides = true },
+        .{ .path = "home/dotfiles/rules-not-yet.md", .guides = true },
+        // Names beside them, and the same names in a workspace, are not fx's guidance.
+        .{ .path = "home/.fx/skills.md", .guides = false },
+        .{ .path = "home/dotfiles/README.md", .guides = false },
+        .{ .path = "workspace/AGENTS.md", .guides = false },
+        .{ .path = "workspace/.fx/skills/build/SKILL.md", .guides = false },
+    }) |case| {
+        const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, case.path });
+        defer alloc.free(target);
+        std.testing.expectEqual(case.guides, try guidesAgent(alloc, null, target)) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+        // A guidance file is the review's to check, not the person's: it is no control file.
+        try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, case.path));
+    }
+}
+
+test "monitor records and logs are control files by their place and through a symlinked monitors folder" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/monitors-real");
+    try fx.link(alloc, "home/dotfiles/monitors-real", "home/.fx/monitors", true);
+
+    const Case = struct { path: []const u8, control: Control };
+    for ([_]Case{
+        // A missing record, its approvals, and its log count by their place under fx's folder.
+        .{ .path = "home/.fx/monitors/session-a.json", .control = .person_only },
+        .{ .path = "home/.fx/MONITORS/session-a.json", .control = .person_only },
+        .{ .path = "home/.fx/monitors/session-a/mon-1.log", .control = .person_only },
+        // A change straight to the folder the symlink leads to counts too.
+        .{ .path = "home/dotfiles/monitors-real/session-b.json", .control = .person_only },
+        .{ .path = "home/dotfiles/monitors-real/session-b/mon-2.log.1", .control = .person_only },
+        // Names beside it are not fx's monitors.
+        .{ .path = "home/.fx/monitors.json", .control = .none },
+        .{ .path = "home/dotfiles/monitors-notes.md", .control = .none },
+    }) |case| {
         std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path)) catch |err| {
             std.debug.print("path {s}\n", .{case.path});
             return err;
