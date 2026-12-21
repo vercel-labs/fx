@@ -815,9 +815,24 @@ pub const SessionSink = union(enum) {
             .v2 => |log| if (name != null) null else try log.recordInputAccepted(text),
             .journal => |journaled| accepted: {
                 const input_name = name orelse break :accepted null;
-                try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .input_accepted = .{ .id = input_name, .text = text, .kind = kind } });
+                switch (kind) {
+                    // A steer whose id the turn already took is refused with
+                    // `error.RepeatedInputId` (`Journal.acceptSteer`).
+                    .steer => try journaled.log().acceptSteer(journaled.alloc(), journaled.sessionId(), input_name, text),
+                    .follow_up => try journaled.log().append(journaled.alloc(), journaled.sessionId(), .{ .input_accepted = .{ .id = input_name, .text = text, .kind = kind } }),
+                }
                 break :accepted null;
             },
+        };
+    }
+
+    /// The ids of the steers the journal's current turn took, which a resume
+    /// of that turn keeps (`Journal.turnSteerIds`). Borrowed until the next
+    /// call; empty for a store that keeps no named inputs.
+    pub fn turnSteerIds(self: SessionSink) []const []const u8 {
+        return switch (self) {
+            .none, .snapshot_store, .v2 => &.{},
+            .journal => |journaled| journaled.log().turnSteerIds(journaled.alloc()),
         };
     }
 

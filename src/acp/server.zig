@@ -2427,7 +2427,8 @@ fn queueLibfxSteering(
     if (!active.sink.keeps(.inputs)) return;
     _ = active.sink.inputAccepted(text, id, .steer) catch |err| {
         _ = active.steering.withdraw(state.alloc, id);
-        return err;
+        // A steer of the journal's turn, maybe another agent's, took the id.
+        return if (err == error.RepeatedInputId) error.InvalidInputId else err;
     };
 }
 
@@ -3018,6 +3019,17 @@ fn handleKernelJournalOpen(
         try response.writer.writeAll(",\"lastTurnId\":");
         try writeJsonStr(id, &response.writer);
     }
+    // The ids the open turn's steers took, which its resume keeps, so a web
+    // host's steering queue refuses them at once.
+    const steer_ids: []const []const u8 = if (opened.resumable) active.sink.turnSteerIds() else &.{};
+    if (steer_ids.len > 0) {
+        try response.writer.writeAll(",\"openTurnSteerIds\":[");
+        for (steer_ids, 0..) |id, index| {
+            if (index > 0) try response.writer.writeByte(',');
+            try writeJsonStr(id, &response.writer);
+        }
+        try response.writer.writeByte(']');
+    }
     // The calls the open turn left running, which the host may have the
     // resume run again instead of leaving them to the model. A cancelled
     // turn's resume runs none.
@@ -3290,7 +3302,7 @@ fn handleKernelSteer(
     queueLibfxSteering(state, active, text.string, input_id) catch |err| {
         return state.writer.writeError(alloc, msg.id, .{
             .code = switch (err) {
-                error.SteeringQueueFull, error.SteeringNotActive => ErrorCode.invalid_request,
+                error.SteeringQueueFull, error.SteeringNotActive, error.TurnInputsFull => ErrorCode.invalid_request,
                 error.EmptySteeringMessage, error.SteeringMessageTooLarge, error.InvalidInputId => ErrorCode.invalid_params,
                 else => ErrorCode.internal_error,
             },
@@ -3300,6 +3312,7 @@ fn handleKernelSteer(
                 error.SteeringQueueFull => "Steering queue is full",
                 error.SteeringNotActive => "No prompt is running",
                 error.InvalidInputId => "Invalid or repeated input id",
+                error.TurnInputsFull => "Too many steers in this turn",
                 error.OutOfMemory => "Failed to queue steering text",
                 else => "Failed to record steering in the journal",
             },

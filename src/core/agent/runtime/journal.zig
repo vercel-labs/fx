@@ -556,6 +556,10 @@ pub const Folded = struct {
     /// Steers the open turn accepted and has not placed or withdrawn, in the
     /// order they arrived.
     pending_inputs: []PendingInput = &.{},
+    /// The id of every steer the open turn accepted, placed, withdrawn, or
+    /// waiting, in the order they arrived: no later steer of the turn may
+    /// take one (`input_accepted`).
+    open_steer_ids: [][]u8 = &.{},
     /// Follow-ups no turn has run yet, in the order they arrived.
     pending_follow_ups: []PendingInput = &.{},
     /// The host's id for the open turn, when it gave one.
@@ -580,6 +584,7 @@ pub const Folded = struct {
         types.freeToolCallSlice(alloc, self.running_calls);
         freeFinished(alloc, self.finished);
         freePendingInputs(alloc, self.pending_inputs);
+        freeIds(alloc, self.open_steer_ids);
         freePendingInputs(alloc, self.pending_follow_ups);
         if (self.open_turn_id) |id| alloc.free(id);
         if (self.last_turn_id) |id| alloc.free(id);
@@ -946,6 +951,8 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     errdefer freeFinished(alloc, finished);
     const pending = try pendingInputsOf(alloc, if (open_turn != null) inputs.items else &.{}, .steer);
     errdefer freePendingInputs(alloc, pending);
+    const steer_ids = try steerIdsOf(alloc, if (open_turn != null) inputs.items else &.{});
+    errdefer freeIds(alloc, steer_ids);
     const follow_ups = try pendingInputsOf(alloc, inputs.items, .follow_up);
     errdefer freePendingInputs(alloc, follow_ups);
     const open_turn_id = if (open_id) |id| try alloc.dupe(u8, id) else null;
@@ -959,6 +966,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
         .running_calls = unanswered,
         .finished = finished,
         .pending_inputs = pending,
+        .open_steer_ids = steer_ids,
         .pending_follow_ups = follow_ups,
         .open_turn_id = open_turn_id,
         .last_turn_id = last_turn_id,
@@ -967,6 +975,29 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
         .open_cancelled = cancelled and open_turn != null,
         .cursor = cursor,
     };
+}
+
+/// Owned copies of the ids of every steer in `inputs`, in order.
+fn steerIdsOf(alloc: Allocator, inputs: []const InputState) Allocator.Error![][]u8 {
+    var ids: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (ids.items) |id| alloc.free(id);
+        ids.deinit(alloc);
+    }
+    for (inputs) |input| {
+        if (input.kind != .steer) continue;
+        const id = try alloc.dupe(u8, input.id);
+        ids.append(alloc, id) catch |err| {
+            alloc.free(id);
+            return err;
+        };
+    }
+    return ids.toOwnedSlice(alloc);
+}
+
+pub fn freeIds(alloc: Allocator, ids: []const []u8) void {
+    for (ids) |id| alloc.free(id);
+    alloc.free(ids);
 }
 
 /// Owned copies of the `kind` inputs neither placed nor withdrawn.

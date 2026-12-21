@@ -28,6 +28,11 @@ const Unstored = session_sink.Unstored;
 
 pub const Event = journal.Event;
 pub const max_load_bytes = journal.max_load_bytes;
+/// The most steer ids one journal turn takes (`Journal.turn_steer_ids`),
+/// across every agent that runs the turn, so the list stays within 128 KiB
+/// of 128-byte ids (R3.7). The steering queue keeps the same limit per agent
+/// (`src/acp/libfx_steering.zig` `max_turn_input_ids`).
+pub const max_turn_steer_ids: usize = 1024;
 /// What a save of the running turn is for (`Journal.yieldsAt`).
 pub const QuiesceKind = quiesce.Boundary.Kind;
 
@@ -97,6 +102,14 @@ pub const Journal = struct {
     /// turn yielded waits for none, since it carries no inputs. A withdrawn
     /// input leaves the count as it is, which only skips such a snapshot.
     steers_waiting: usize = 0,
+    /// The id of every steer the journal's current turn accepted, from the
+    /// open turn a fold left and from each `input_accepted` sent since, as
+    /// the fold keeps them: no later steer of the turn may take one
+    /// (`journal.zig` `input_accepted`), also after another agent opens the
+    /// journal or the turn yields (`steerIdTaken`). Owned by the session's
+    /// allocator; a turn's end marks it ended, and the next use clears it.
+    turn_steer_ids: std.ArrayList([]u8) = .empty,
+    turn_steer_ids_ended: bool = false,
     /// The follow-up the running turn runs, until a progress places it.
     /// Owned by the session's allocator.
     placing_follow_up: ?[]u8 = null,
@@ -164,6 +177,39 @@ pub const Journal = struct {
         if (self.cancelled_progress) |*checkpoint| checkpoint.deinit(alloc);
         self.cancelled_progress = null;
         journal.freePendingInputs(alloc, self.takeFollowUps());
+        for (self.turn_steer_ids.items) |id| alloc.free(id);
+        self.turn_steer_ids.deinit(alloc);
+    }
+
+    /// The ids of the steers the journal's current turn accepted, borrowed
+    /// until the next call. `session_alloc` owns the list.
+    pub fn turnSteerIds(self: *Journal, session_alloc: Allocator) []const []const u8 {
+        if (self.turn_steer_ids_ended) {
+            for (self.turn_steer_ids.items) |id| session_alloc.free(id);
+            self.turn_steer_ids.clearRetainingCapacity();
+            self.turn_steer_ids_ended = false;
+        }
+        return self.turn_steer_ids.items;
+    }
+
+    /// Whether a steer of the journal's current turn already took `id`.
+    pub fn steerIdTaken(self: *Journal, session_alloc: Allocator, id: []const u8) bool {
+        for (self.turnSteerIds(session_alloc)) |taken| if (std.mem.eql(u8, taken, id)) return true;
+        return false;
+    }
+
+    /// Sends a steer's `input_accepted` and records its id, or refuses one
+    /// whose id a steer of the turn already took, which the fold would refuse
+    /// (`journal.zig` `input_accepted`), or one past `max_turn_steer_ids`.
+    /// `session_alloc` owns the record.
+    pub fn acceptSteer(self: *Journal, session_alloc: Allocator, session_id: []const u8, id: []const u8, text: []const u8) !void {
+        if (self.steerIdTaken(session_alloc, id)) return error.RepeatedInputId;
+        if (self.turn_steer_ids.items.len >= max_turn_steer_ids) return error.TurnInputsFull;
+        const owned = try session_alloc.dupe(u8, id);
+        errdefer session_alloc.free(owned);
+        try self.turn_steer_ids.ensureUnusedCapacity(session_alloc, 1);
+        try self.append(session_alloc, session_id, .{ .input_accepted = .{ .id = id, .text = text, .kind = .steer } });
+        self.turn_steer_ids.appendAssumeCapacity(owned);
     }
 
     /// Names the turn that is starting; its first progress records the name.
@@ -406,6 +452,7 @@ pub const Journal = struct {
                 self.open_turn_id = .{};
                 // A turn's steers end with it.
                 self.steers_waiting = 0;
+                self.turn_steer_ids_ended = true;
                 // The next turn's first progress carries all of it.
                 if (self.last_progress) |*last| last.stale = true;
             },
@@ -917,6 +964,9 @@ pub fn open(
         .image_window = window,
     };
     errdefer state.deinit(session_alloc);
+    // The open turn's steers keep their ids from whichever agent took them.
+    try state.turn_steer_ids.ensureTotalCapacity(session_alloc, folded.open_steer_ids.len);
+    for (folded.open_steer_ids) |id| state.turn_steer_ids.appendAssumeCapacity(try session_alloc.dupe(u8, id));
     // An image the open resolved is in the store; one it read inline is not.
     if (image_store) for (images.resolved.keys()) |name| try state.stored_images.add(session_alloc, name);
     try state.dropOutsideWindow(alloc, alloc, runtime.agent.history.items);
@@ -1510,6 +1560,57 @@ test "a journal open reports a turn its host cancelled as cancelled and still op
         try std.testing.expectEqual(marked, state.cancel_marked);
         try std.testing.expect(state.pending_resume != null);
     }
+}
+
+test "a journal another agent opens refuses a steer id its open turn took, placed or withdrawn, until that turn ends" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    var events: std.Io.Writer.Allocating = .init(alloc);
+    defer events.deinit();
+    try events.writer.writeByte('[');
+    var cursor: journal.Cursor = .{};
+    cursor = try cursor.write(&events.writer, .{ .turn_progress = .{ .checkpoint = progress } });
+    try events.writer.writeByte(',');
+    cursor = try cursor.write(&events.writer, .{ .input_accepted = .{ .id = "in_taken", .text = "use tabs", .kind = .steer } });
+    try events.writer.writeByte(',');
+    cursor = try cursor.write(&events.writer, .{ .input_accepted = .{ .id = "in_withdrawn", .text = "skip tests", .kind = .steer } });
+    try events.writer.writeByte(',');
+    _ = try cursor.write(&events.writer, .{ .input_withdrawn = "in_withdrawn" });
+    try events.writer.writeByte(']');
+
+    var runtime = session_runtime.SessionRuntime.init(10);
+    defer runtime.deinit(alloc);
+    var staged: session_codec.StagedImages = .{};
+    defer staged.deinit(alloc);
+    var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    defer images.deinit();
+    var state, const opened = try open(alloc, alloc, capture.wire(), &runtime, events.written(), null, false, &images, false, .{});
+    defer state.deinit(alloc);
+    try std.testing.expect(opened.resumable);
+
+    // The fold refuses a second `input_accepted` with either id in this turn.
+    try std.testing.expectError(error.RepeatedInputId, state.acceptSteer(alloc, "session", "in_taken", "again"));
+    try std.testing.expectError(error.RepeatedInputId, state.acceptSteer(alloc, "session", "in_withdrawn", "again"));
+    const sent = capture.frames.items.len;
+    try state.acceptSteer(alloc, "session", "in_new", "be brief");
+    try std.testing.expect(capture.frames.items.len > sent);
+    try std.testing.expectError(error.RepeatedInputId, state.acceptSteer(alloc, "session", "in_new", "again"));
+
+    // The next turn takes every id again.
+    try state.append(alloc, "session", .turn_progress_cleared);
+    try state.acceptSteer(alloc, "session", "in_taken", "next turn");
+    try state.acceptSteer(alloc, "session", "in_new", "next turn");
+
+    // A turn takes at most `max_turn_steer_ids` steer ids.
+    var id_buf: [32]u8 = undefined;
+    for (2..max_turn_steer_ids) |index| {
+        try state.acceptSteer(alloc, "session", try std.mem.print(&id_buf, "in_{d}", .{index}), "more");
+    }
+    try std.testing.expectError(error.TurnInputsFull, state.acceptSteer(alloc, "session", "in_more", "one more"));
 }
 
 test "a turn's first progress waits for the host unless the host stored the prompt first" {
