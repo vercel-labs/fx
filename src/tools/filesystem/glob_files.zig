@@ -138,6 +138,7 @@ fn callWithList(
     var compiled_pattern = glob_pattern.Pattern.compile(arena, static_base.pattern) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "glob_files field \"pattern\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
+        error.TooManyBraceExpansions => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "glob_files field \"pattern\" must expand to at most {d} brace alternatives", .{glob_pattern.max_brace_expansions}) },
     };
     defer compiled_pattern.deinit(arena);
 
@@ -148,7 +149,7 @@ fn callWithList(
     var completeness: tool_files.Completeness = .{};
     var options = list_options;
     options.skipped_names = ctx.ignored_list_entries;
-    options.include_hidden = options.include_hidden or shouldIncludeHidden(root_relative, input.pattern);
+    options.include_hidden = options.include_hidden or shouldIncludeHidden(root_relative, input.pattern, compiled_pattern);
     if (options.file_filter == null) options.file_filter = tool_files.patternFilter(&compiled_pattern);
     if (options.max_depth == null) options.max_depth = compiled_pattern.maxDepth();
 
@@ -311,12 +312,16 @@ fn joinRelativeSearchPath(arena: Allocator, root_relative: []const u8, child_rel
     return std.Io.Dir.path.join(arena, &.{ root_relative, child_relative });
 }
 
-fn shouldIncludeHidden(root_relative: []const u8, pattern: []const u8) bool {
-    return tool_files.pathContainsHiddenDirectoryComponent(root_relative) or patternContainsHiddenDirectoryComponent(pattern);
+fn shouldIncludeHidden(root_relative: []const u8, pattern: []const u8, compiled: glob_pattern.Pattern) bool {
+    return tool_files.pathContainsHiddenDirectoryComponent(root_relative) or patternContainsHiddenDirectoryComponent(pattern, compiled);
 }
 
-fn patternContainsHiddenDirectoryComponent(pattern: []const u8) bool {
-    return tool_files.pathContainsHiddenDirectoryComponent(pattern);
+fn patternContainsHiddenDirectoryComponent(pattern: []const u8, compiled: glob_pattern.Pattern) bool {
+    if (tool_files.pathContainsHiddenDirectoryComponent(pattern)) return true;
+    for (compiled.alternatives) |alt| {
+        if (tool_files.pathContainsHiddenDirectoryComponent(alt.raw)) return true;
+    }
+    return false;
 }
 
 /// Reports that glob_files only observes filesystem names and metadata.
@@ -556,6 +561,66 @@ test "glob_files reports overlong patterns during matching" {
         .failure => |body| try std.testing.expectEqualStrings(expected, body),
         .success => try std.testing.expect(false),
     }
+}
+
+test "glob_files rejects patterns exceeding the brace expansion cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const pattern = "{0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w}";
+    var result = try dispatchGlobFiles(alloc, workspace, pattern, ".");
+    defer result.deinit(alloc);
+
+    const expected = try alloc.print("glob_files field \"pattern\" must expand to at most {d} brace alternatives", .{glob_pattern.max_brace_expansions});
+    defer alloc.free(expected);
+    try std.testing.expectEqual(.failure, result.status);
+    try std.testing.expectEqualStrings(expected, result.body);
+}
+
+test "glob_files includes hidden directories named inside brace alternatives" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    const gh = try writeTempFile(alloc, &tmp, ".github/workflows/ci.yml", "name: ci\n");
+    defer alloc.free(gh);
+    const circle = try writeTempFile(alloc, &tmp, ".circleci/config.yml", "version: 2\n");
+    defer alloc.free(circle);
+    const other_hidden = try writeTempFile(alloc, &tmp, ".secret/ci.yml", "secret\n");
+    defer alloc.free(other_hidden);
+    const nested_hidden = try writeTempFile(alloc, &tmp, "src/.hidden/a.ts", "export const a = 1;\n");
+    defer alloc.free(nested_hidden);
+    const nested_public = try writeTempFile(alloc, &tmp, "src/public/b.ts", "export const b = 2;\n");
+    defer alloc.free(nested_public);
+
+    var ci_result = try dispatchGlobFiles(alloc, workspace, "{.github,.circleci}/**/*.yml", ".");
+    defer ci_result.deinit(alloc);
+    try std.testing.expectEqual(.success, ci_result.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 2 matches for {.github,.circleci}/**/*.yml\n - .circleci/config.yml\n - .github/workflows/ci.yml\n",
+        ci_result.body,
+    );
+
+    var src_result = try dispatchGlobFiles(alloc, workspace, "src/{.hidden,public}/*.ts", ".");
+    defer src_result.deinit(alloc);
+    try std.testing.expectEqual(.success, src_result.status);
+    try std.testing.expectEqualStrings(
+        "[glob] 2 matches for src/{.hidden,public}/*.ts\n - src/.hidden/a.ts\n - src/public/b.ts\n",
+        src_result.body,
+    );
+
+    var visible = try glob_pattern.Pattern.compile(alloc, "{src,lib}/*.ts");
+    defer visible.deinit(alloc);
+    try std.testing.expect(!shouldIncludeHidden(".", "{src,lib}/*.ts", visible));
+
+    var hidden_files = try glob_pattern.Pattern.compile(alloc, "{.env,.gitignore}");
+    defer hidden_files.deinit(alloc);
+    try std.testing.expect(!shouldIncludeHidden(".", "{.env,.gitignore}", hidden_files));
 }
 
 test "glob_files Input ownership duplicates and frees under testing allocator" {
