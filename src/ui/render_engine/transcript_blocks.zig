@@ -4126,7 +4126,8 @@ pub const TailBlockPreviewState = struct {
     /// the next chunk on that line extends `cur.code` before its final `\n`.
     pub fn isCodeBlockContinuation(cur: assistant_presentation.CodeBlockPayload, cand: assistant_presentation.CodeBlockPayload) bool {
         if (!std.mem.eql(u8, cur.language, cand.language)) return false;
-        const cur_prefix = if (cur.code.len > 0 and cur.code[cur.code.len - 1] == '\n')
+        if (cur.code.len == 0) return false;
+        const cur_prefix = if (cur.code.len > 1 and cur.code[cur.code.len - 1] == '\n')
             cur.code[0 .. cur.code.len - 1]
         else
             cur.code;
@@ -12983,4 +12984,28 @@ test "tail block preview continuation survives partial open code line" {
     const after_unrelated = state.slotAt(0) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!after_unrelated.paused);
     try std.testing.expect(after_unrelated.preview_entry == null);
+}
+
+test "tail block preview continuation rejects empty and blank-only wildcard previews" {
+    const payload = struct {
+        fn make(code: []const u8) assistant_presentation.CodeBlockPayload {
+            return .{ .language = @constCast("python"), .code = @constCast(code) };
+        }
+    }.make;
+
+    // Empty saved preview matches nothing.
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload(""), payload("")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload(""), payload("OTHER = 1\n")));
+
+    // Single blank line matches continuations of that blank line, not unrelated blocks.
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload("\n"), payload("")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload("\n"), payload("OTHER = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload("\n"), payload("\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload("\n"), payload("\nOTHER = 1\n")));
+
+    // Longer prefixes ending with newline keep matching partial extensions.
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload("\n\n"), payload("\nOTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload("\n\n"), payload("OTHER = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload(" \n"), payload(" x\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload(" \n"), payload("OTHER = 1\n")));
 }
