@@ -100,13 +100,16 @@ pub const Outcome = union(enum) {
     /// No usable text. `detail` names the cause in `key=value` form, safe to
     /// trace; allocated with the caller's allocator. `unauthorized` when the
     /// provider rejected the credential with 401, `context_overflow` when it
-    /// refused the request as longer than the model's context window.
+    /// refused the request as longer than the model's context window,
+    /// `offline` when the network path was down and nothing was sent, as the
+    /// transport classes it (`NetworkFailureCause.connectivity_lost`).
     failed: struct {
         reason: Reason,
         detail: []u8,
         unauthorized: bool = false,
         renews_credential_on_replay: bool = false,
         context_overflow: bool = false,
+        offline: bool = false,
     },
 };
 
@@ -193,11 +196,15 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             err == error.Cancelled,
             err,
         ));
-        return switch (err) {
-            error.Cancelled => error.Cancelled,
-            error.OutOfMemory => error.OutOfMemory,
-            else => failed(alloc, .transport, "err={s}", .{@errorName(err)}),
-        };
+        switch (err) {
+            error.Cancelled => return error.Cancelled,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                var outcome = try failed(alloc, .transport, "err={s}", .{@errorName(err)});
+                if (attempt_evidence.network_failure) |evidence| outcome.failed.offline = evidence.cause == .connectivity_lost;
+                return outcome;
+            },
+        }
     };
     defer streamed.deinit(alloc);
     if (request.model_calls) |sink| sink.record(model_call_record.ofSinkResult(
@@ -835,6 +842,7 @@ pub const CompactorCaller = struct {
                     .truncated => .truncated,
                 },
                 .detail = failure.detail,
+                .offline = failure.offline,
             } },
         };
     }

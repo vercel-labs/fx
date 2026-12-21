@@ -26,7 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
 import {
   AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
@@ -3223,9 +3223,9 @@ const ASK_NO_ANSWER_ROUTE = "ask_user_question is not available in this run: no 
 const ASK_TIMED_OUT = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 const ASK_TOO_LONG = "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most 1024 bytes, and all questions with their option descriptions at most 4096 bytes.";
 
-function createIsolatedRoot(prefix: string) {
+function createIsolatedRoot(_prefix: string) {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   try {
     const home = join(root, "home");
     const workspace = join(root, "workspace");

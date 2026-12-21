@@ -1659,9 +1659,9 @@ const App = struct {
         // Cancel a /usage or /credits fetch in flight before shutdown continues.
         self.usage_dashboard.deinit();
         self.credits_lookup.leaveForExit();
-        // The Token Pass check never renews a sign-in, so stopping it
-        // returns at once.
-        self.token_pass_check.deinit();
+        // The Token Pass credits lookup never renews a sign-in, so stopping it
+        // returns at once; queued file saves wait below until the handover.
+        self.token_pass_check.stopCheckForExit();
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
@@ -1697,6 +1697,7 @@ const App = struct {
         // An API key save and the sign-out revocations in flight get until
         // the handover.
         self.auth.waitForExit(self.alloc, handover_ms);
+        self.token_pass_check.waitForExit(handover_ms);
         shutdown_trace.begin("hook_job_join");
         self.hook_gate.deinit();
         if (comptime experiment_build.included and !host_target.is_wasm) {
@@ -1974,7 +1975,7 @@ const App = struct {
     /// A wait of the exit ran out at its handover: the closer cuts the exit
     /// now, as at its deadline, and ends fx (`closer.cutExit`).
     fn cutProcessExit(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) app_session_runtime.ShutdownOutcome {
-        _ = self;
+        self.token_pass_check.leaveForCutExit();
         shutdown_trace.begin("exit_cut");
         closer.cutExit();
         return .{};
@@ -4843,11 +4844,10 @@ const App = struct {
         // The tasks a closed agent left running, once they ended, and their stores.
         session_persistence.reapHandedOffTasks();
         const page = loop_trace.span(.page);
-        try self.shell.prewarmFullTranscriptPage(
+        const page_loaded = try self.shell.tickFullTranscriptPageLoad(
             self.fullTranscriptSidecarCapability(self.screenAgent()),
             self.fullTranscriptDiffResolver(),
         );
-        const page_loaded = try self.shell.pollFullTranscriptPageLoad();
         page.end();
         if (page_loaded) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);

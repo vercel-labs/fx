@@ -2035,6 +2035,7 @@ pub fn Runtime(comptime App: type) type {
                     .trace_ctx = .{ .turn_id = job.turn_id, .chat = traceChat(app, agent) },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .toolbox_name = toolbox.call_name,
+                    .toolbox_opened = toolbox.resultKind,
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {

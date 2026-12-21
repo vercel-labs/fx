@@ -4594,6 +4594,12 @@ pub const Runtime = struct {
         self.sign_in_flow.pulse(alloc);
     }
 
+    /// Forgets the access token saved before team selection once the sign-in
+    /// completes, so late sign-in waiters may load the completed login.
+    pub fn clearSavedSignInToken(self: *Self) void {
+        self.sign_in_flow.clearSavedToken();
+    }
+
     pub fn appendSignInCodeByte(self: *Self, alloc: Allocator, byte: u8) !bool {
         if (!self.signInCodeEntryActive()) return false;
         if (byte <= 0x20 or byte > 0x7e) return true;

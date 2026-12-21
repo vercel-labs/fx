@@ -2625,6 +2625,7 @@ fn handleManualCompact(
             .trace_ctx = .{ .turn_id = ctx.user_turn_id },
             .toolbox_menu = toolbox_menu,
             .toolbox_name = toolbox.call_name,
+            .toolbox_opened = toolbox.resultKind,
             .fold_every_turn = refold != null,
         },
     }) catch |err| {
@@ -12863,6 +12864,7 @@ test "ACP /compact failure text is the terminal app's for the same failure" {
         .{ .err = error.ContextCompactionUnavailable, .text = "Compaction was not started. Check authentication and try /compact again." },
         .{ .err = error.Timeout, .text = "Compaction failed. Try /compact again." },
         .{ .err = error.ContextCapacityExceeded, .text = "Context is too large to compact. Choose a model with a larger context window." },
+        .{ .err = error.SummaryUnreachable, .text = "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again." },
         .{ .err = error.NothingToCompact, .text = "No context to compact." },
         .{ .err = error.SessionPersistenceUncertain, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
         // A session write that failed with an I/O fault may still have landed.

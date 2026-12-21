@@ -16,7 +16,7 @@ import {
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
 import {
   HELP_COMMAND_COUNT,
@@ -845,12 +845,10 @@ type LargeSkillFixture = {
 function createSkillFixture(
   attempt: number,
   count: number,
-  rootLabel: string,
+  _rootLabel: string,
   descriptionPaddingRows = 0,
 ): LargeSkillFixture {
-  const root = realpathSync(
-    mkdtempSync(join(tmpdir(), `fx-resize-${rootLabel}-${attempt}-`)),
-  );
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillsRoot = join(home, ".fx", "skills");

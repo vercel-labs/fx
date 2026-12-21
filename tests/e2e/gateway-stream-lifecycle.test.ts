@@ -22,7 +22,7 @@ import {
 import { userInfo } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
-import { FX_BIN, fxChildEnv, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, runFx, runTeardownSync } from "../evals/eval-helpers";
 import {
   AMBIGUOUS_CAPABILITY_CLAUSES,
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
@@ -40,6 +40,7 @@ import { completion as configuredCompletion, createConfiguredProviderFixture } f
 import { completion as responsesCompletion, path as responsesPath } from "./fixtures/responses";
 import { completion as anthropicCompletion, path as anthropicPath } from "./fixtures/anthropic-messages";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { startPeerResetServer } from "./fixtures/peer-reset-server";
 import {
   anthropicCall,
   anthropicFinishToolCalls,
@@ -157,12 +158,12 @@ type FixtureRoot = {
 
 type GatewayFixture = ReturnType<typeof startDynamicFakeGateway>;
 
-function createFixtureRoot(label: string): FixtureRoot {
+function createFixtureRoot(_label: string, workspaceName = "workspace"): FixtureRoot {
   // Keep the root under /tmp with a short prefix so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", `fx-gw-${label}-`)));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   try {
     const home = join(root, "home");
-    const workspace = join(root, "workspace");
+    const workspace = join(root, workspaceName);
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace, { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), "{}");
@@ -1462,8 +1463,8 @@ describe("gateway stream lifecycle", () => {
       expect(mixed).not.toContain("tool call");
       await tui.sendKeys("C-o");
       await tui.waitForText("Could not load status-duplicate", 5_000);
-      const details = await tui.waitForText("duplicate-a", 5_000);
       // At 48 columns a long path wraps inside itself under the indent.
+      const details = await tui.waitForPane((pane) => pane.replace(/\n {4}/g, "").includes("duplicate-a"), 5_000);
       expect(details.replace(/\n {4}/g, "")).toContain("duplicate-b");
       await tui.sendKeys("C-o");
       await tui.waitForComposer(5_000);
@@ -3186,21 +3187,26 @@ describe("gateway stream lifecycle", () => {
         expect(gateway.requests).toHaveLength(2);
 
         await tui.sendKeys("C-o");
-        const full = await tui.waitForPane(
-          (text) =>
-            text.includes(" (too large); ") &&
-            text.includes(" (too many files apply); "),
+        const normalize = (text: string) => text.replace(/\s+/g, " ");
+        const full = normalize(await tui.waitForPane(
+          (text) => {
+            const flat = normalize(text);
+            return flat.includes(" (too large); ") &&
+              flat.includes(" (too many files apply); ");
+          },
           15_000,
-        );
+        ));
         expect(full.indexOf(" (too large); ")).toBeLessThan(
           full.indexOf(" (too many files apply); "),
         );
         await tui.sendKeys("C-o");
         await tui.waitForPane(
-          (text) =>
-            text.includes("PROJECT_OMISSION_TUI_COMPLETE") &&
-            !text.includes(" (too large); ") &&
-            !text.includes(" (too many files apply); "),
+          (text) => {
+            const flat = normalize(text);
+            return flat.includes("PROJECT_OMISSION_TUI_COMPLETE") &&
+              !flat.includes(" (too large); ") &&
+              !flat.includes(" (too many files apply); ");
+          },
           15_000,
         );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -4150,6 +4156,7 @@ describe("gateway stream lifecycle", () => {
 
   test("dynamic model-context values stay data", async () => {
     const root = createFixtureRoot(
+      "dynamic-context",
       "dynamic-context<workspace>\ninjected_workspace",
     );
     const tracePath = join(root.root, "trace.log");
@@ -10688,7 +10695,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
                 { type: "reasoning-start", id: "retained_reasoning" },
                 { type: "reasoning-end", id: "retained_reasoning", providerMetadata: { openai: { reasoningEncryptedContent: replaySignature } } },
                 { type: "tool-call", toolCallId: "retrieval-follow-up", toolName: "read_file", input: { path: "small.txt" } },
-                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 120000 }, outputTokens: { total: 10 } } } : {}) },
+                // Past the compaction point of the 128,000-token window, which
+                // keeps an eighth for the reply with no output limit, and with
+                // room after the conversation for the summary request.
+                { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, ...(trigger === "automatic" ? { usage: { inputTokens: { total: 100000 }, outputTokens: { total: 10 } } } : {}) },
               ]);
             }
             case 3:
@@ -11054,7 +11064,11 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           const request = JSON.parse(body);
           if (request.tools.length === 0) {
             compactions++;
-            summarizedFollowUp = body.includes("FOLLOW_UP_FACT");
+            // The first summary request shows every turn. A follow-up shows
+            // whole only the turns the first reply left out: here the
+            // cancelled turn, since a reply without notes is taken as the
+            // notes of the turn in progress, which holds the read.
+            summarizedFollowUp ||= body.includes("FOLLOW_UP_FACT");
             // The cancelled wait reaches the summarizer as it happened and is saved as T2.
             expect(body).toContain("[Tool result T2: subagent]");
             expect(body).toContain("aborted by user");
@@ -11543,71 +11557,167 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
   }, 30_000);
 
+  test("peer reset fixture sends a TCP RST instead of a clean FIN", async () => {
+    const server = await startPeerResetServer([{ kind: "reset" }]);
+    try {
+      const probe = execFileSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import errno, socket, sys",
+            "c = socket.create_connection(('127.0.0.1', int(sys.argv[1])))",
+            "try:",
+            "    data = c.recv(1024)",
+            "    print(f'EOF:{len(data)}')",
+            "except OSError as err:",
+            "    print(f'ERR:{errno.errorcode.get(err.errno, err.errno)}')",
+            "finally:",
+            "    c.close()",
+          ].join("\n"),
+          String(server.port),
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      expect(probe).toBe("ERR:ECONNRESET");
+      await server.stop();
+      expect(server.connections()).toBe(1);
+      expect(server.failure()).toBeUndefined();
+    } finally {
+      await server.stop();
+    }
+  }, 15_000);
+
+  test("peer reset fixture rejects negative Content-Length without answering", async () => {
+    const server = await startPeerResetServer([
+      {
+        kind: "response",
+        raw: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+      },
+    ]);
+    try {
+      const received = execFileSync(
+        "python3",
+        [
+          "-c",
+          [
+            "import socket, sys",
+            "c = socket.create_connection(('127.0.0.1', int(sys.argv[1])))",
+            "try:",
+            "    c.sendall(b'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: -5\\r\\n\\r\\n')",
+            "    chunks = []",
+            "    while True:",
+            "        data = c.recv(4096)",
+            "        if not data: break",
+            "        chunks.append(data)",
+            "    print(len(b''.join(chunks)))",
+            "finally:",
+            "    c.close()",
+          ].join("\n"),
+          String(server.port),
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      expect(received).toBe("0");
+      await server.stop();
+      expect(server.connections()).toBe(1);
+      expect(server.requests()).toBe(0);
+      expect(server.failure()?.message).toContain("negative content-length");
+    } finally {
+      await server.stop();
+    }
+  }, 15_000);
+
+  test("peer reset fixture rejects requests over 1 MiB without answering", async () => {
+    for (const kind of ["headers", "body"] as const) {
+      const server = await startPeerResetServer([
+        {
+          kind: "response",
+          raw: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+        },
+      ]);
+      try {
+        const received = execFileSync(
+          "python3",
+          [
+            "-c",
+            [
+              "import socket, sys",
+              "port, kind = int(sys.argv[1]), sys.argv[2]",
+              "limit = 1024 * 1024",
+              "if kind == 'headers':",
+              "    prefix = b'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nX-Pad: '",
+              "    suffix = b'\\r\\n\\r\\n'",
+              "    raw = prefix + (b'a' * (limit - len(prefix) - len(suffix) + 1)) + suffix",
+              "else:",
+              "    header_tpl = 'POST / HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: {}\\r\\n\\r\\n'",
+              "    body_len = limit - len(header_tpl.format(limit)) + 1",
+              "    head = header_tpl.format(body_len).encode()",
+              "    while len(head) + body_len <= limit:",
+              "        body_len += 1",
+              "        head = header_tpl.format(body_len).encode()",
+              "    raw = head + (b'x' * body_len)",
+              "c = socket.create_connection(('127.0.0.1', port))",
+              "try:",
+              "    try:",
+              "        c.sendall(raw)",
+              "    except OSError:",
+              "        pass",
+              "    chunks = []",
+              "    while True:",
+              "        try:",
+              "            data = c.recv(4096)",
+              "        except OSError:",
+              "            break",
+              "        if not data: break",
+              "        chunks.append(data)",
+              "    print(len(b''.join(chunks)))",
+              "finally:",
+              "    c.close()",
+            ].join("\n"),
+            String(server.port),
+            kind,
+          ],
+          { encoding: "utf8" },
+        ).trim();
+        expect(received).toBe("0");
+        await server.stop();
+        expect(server.connections()).toBe(1);
+        expect(server.requests()).toBe(0);
+        expect(server.failure()?.message).toContain("exceeded 1 MiB");
+      } finally {
+        await server.stop();
+      }
+    }
+  }, 15_000);
+
   test("default fx ask recovers after an immediate peer reset", async () => {
     const expectedOutput = "Recovered after immediate peer reset.";
     const responseBody = await fakeGatewayFinalText(expectedOutput).text();
+    const okResponse =
+      "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: text/event-stream\r\n" +
+      `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      responseBody;
 
     for (let iteration = 1; iteration <= 12; iteration += 1) {
       const root = createFixtureRoot(`immediate-peer-reset-${iteration}`);
       const tracePath = join(root.root, "trace.log");
-      const sockets = new Set<Socket>();
-      let connections = 0;
-      let requests = 0;
-      let socketFailure: Error | undefined;
-      const server = createServer((socket) => {
-        sockets.add(socket);
-        socket.on("close", () => sockets.delete(socket));
-        socket.on("error", (error) => {
-          socketFailure ??= error;
-        });
-        connections += 1;
-        // The first connection is usually the one fx warms at launch. A
-        // pooled connection reset before use is resent silently on a fresh
-        // connection, so the second reset is the one that lands on a fresh
-        // connection, which fx reports and the turn retries.
-        if (connections <= 2) {
-          socket.resetAndDestroy();
-          return;
-        }
-
-        let request = Buffer.alloc(0);
-        let requestHandled = false;
-        socket.on("data", (chunk) => {
-          if (requestHandled) return;
-          if (request.length + chunk.length > 1024 * 1024) {
-            socketFailure ??= new Error("reset fixture request exceeded 1 MiB");
-            socket.destroy();
-            return;
-          }
-          request = Buffer.concat([request, chunk]);
-          const headerEnd = request.indexOf("\r\n\r\n");
-          if (headerEnd < 0) return;
-          const headers = request.subarray(0, headerEnd).toString("utf8");
-          const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
-          const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
-          if (request.length < headerEnd + 4 + contentLength) return;
-
-          requestHandled = true;
-          requests += 1;
-          const response =
-            "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: text/event-stream\r\n" +
-            `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
-            "Connection: close\r\n\r\n" +
-            responseBody;
-          socket.end(response);
-        });
-      });
+      // The first connection is the one fx warms at launch. A pooled connection
+      // reset before any response byte is resent silently on a fresh
+      // connection, so the second reset is the one that lands on a fresh
+      // connection, which fx reports and the turn retries. Use SO_LINGER(1, 0)
+      // on first request byte via startPeerResetServer rather than Bun's
+      // socket.resetAndDestroy(), which closes with a clean FIN when the
+      // receive buffer is empty.
+      const server = await startPeerResetServer([
+        { kind: "reset_on_data" },
+        { kind: "reset_on_data" },
+        { kind: "response", raw: okResponse },
+      ]);
 
       try {
-        await new Promise<void>((resolve, reject) => {
-          server.once("error", reject);
-          server.listen(0, "127.0.0.1", resolve);
-        });
-        const address = server.address();
-        if (address === null || typeof address === "string") {
-          throw new Error("missing reset fixture address");
-        }
         const result = await runFx(
           ["ask", "--json", "--auto", "--no-save", "Recover after the immediate reset."],
           {
@@ -11617,7 +11727,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
               AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key",
               VERCEL_OIDC_TOKEN: undefined,
               FX_TEST_GATEWAY_CHAT_URL:
-                `http://127.0.0.1:${address.port}/v1/ai/chat/completions`,
+                `http://127.0.0.1:${server.port}/v1/ai/chat/completions`,
               FX_MODEL: MODEL,
               FX_TRACE_LOG: tracePath,
               FX_TRACE_SCOPES: "agent,core,gateway,stream",
@@ -11648,9 +11758,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(json.exit_code).toBe(0);
         expect(json.output).toBe(expectedOutput);
         expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
-        expect(connections).toBe(3);
-        expect(requests).toBe(1);
-        expect(socketFailure).toBeUndefined();
+        await server.stop();
+        expect(server.connections()).toBe(3);
+        expect(server.requests()).toBe(1);
+        expect(server.failure()).toBeUndefined();
         expect(opens).toHaveLength(3);
         expect(occurrenceCount(trace, "event=stale_connection_retry")).toBe(1);
         // The silent resend is the gateway's second try within the first
@@ -11660,10 +11771,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(trace).toContain("recovery=retry_request");
         expect(trace).toContain("event=stream_complete");
       } finally {
-        for (const socket of sockets) socket.destroy();
-        if (server.listening) {
-          await new Promise<void>((resolve) => server.close(() => resolve()));
-        }
+        await server.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     }
@@ -11970,75 +12078,33 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const tracePath = join(root.root, "trace.log");
     const expectedOutput = "Recovered after mixed provider and network failures.";
     const responseBody = await fakeGatewayFinalText(expectedOutput).text();
-    const sockets = new Set<Socket>();
-    let connections = 0;
-    let requests = 0;
-    let socketFailure: Error | undefined;
-    const server = createServer((socket) => {
-      sockets.add(socket);
-      socket.on("close", () => sockets.delete(socket));
-      socket.on("error", (error) => {
-        socketFailure ??= error;
-      });
-      connections += 1;
-      if (connections === 6) {
-        socket.resetAndDestroy();
-        return;
-      }
-
-      let request = Buffer.alloc(0);
-      let requestHandled = false;
-      socket.on("data", (chunk) => {
-        if (requestHandled) return;
-        if (request.length + chunk.length > 1024 * 1024) {
-          socketFailure ??= new Error("mixed retry fixture request exceeded 1 MiB");
-          socket.destroy();
-          return;
-        }
-        request = Buffer.concat([request, chunk]);
-        const headerEnd = request.indexOf("\r\n\r\n");
-        if (headerEnd < 0) return;
-        const headers = request.subarray(0, headerEnd).toString("utf8");
-        const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
-        const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
-        if (request.length < headerEnd + 4 + contentLength) return;
-
-        requestHandled = true;
-        requests += 1;
-        if (connections < 6) {
-          const body = JSON.stringify({
-            error: { message: "provider temporarily unavailable" },
-          });
-          socket.end(
-            "HTTP/1.1 503 Service Unavailable\r\n" +
-              "Content-Type: application/json\r\n" +
-              "Retry-After: 1\r\n" +
-              `Content-Length: ${Buffer.byteLength(body)}\r\n` +
-              "Connection: close\r\n\r\n" +
-              body,
-          );
-          return;
-        }
-
-        socket.end(
-          "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: text/event-stream\r\n" +
-            `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
-            "Connection: close\r\n\r\n" +
-            responseBody,
-        );
-      });
+    const retryBody = JSON.stringify({
+      error: { message: "provider temporarily unavailable" },
     });
+    const retryResponse =
+      "HTTP/1.1 503 Service Unavailable\r\n" +
+      "Content-Type: application/json\r\n" +
+      "Retry-After: 1\r\n" +
+      `Content-Length: ${Buffer.byteLength(retryBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      retryBody;
+    const okResponse =
+      "HTTP/1.1 200 OK\r\n" +
+      "Content-Type: text/event-stream\r\n" +
+      `Content-Length: ${Buffer.byteLength(responseBody)}\r\n` +
+      "Connection: close\r\n\r\n" +
+      responseBody;
+    const server = await startPeerResetServer([
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "response", raw: retryResponse },
+      { kind: "reset_on_data" },
+      { kind: "response", raw: okResponse },
+    ]);
 
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolve);
-      });
-      const address = server.address();
-      if (address === null || typeof address === "string") {
-        throw new Error("missing mixed retry fixture address");
-      }
       const result = await runFx(
         ["ask", "--auto", "--no-save", "Recover after mixed provider and network failures."],
         {
@@ -12048,7 +12114,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
             AI_GATEWAY_API_KEY: "fake-gateway-lifecycle-key",
             VERCEL_OIDC_TOKEN: undefined,
             FX_TEST_GATEWAY_CHAT_URL:
-              `http://127.0.0.1:${address.port}/v1/ai/chat/completions`,
+              `http://127.0.0.1:${server.port}/v1/ai/chat/completions`,
             FX_MODEL: MODEL,
             FX_TRACE_LOG: tracePath,
             FX_TRACE_SCOPES: "agent,core,gateway,stream",
@@ -12068,17 +12134,15 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying in 1s \(try 7\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying \(try 7\)$/m);
       expect(result.stderr).not.toMatch(/retrying in (?:[2-9]|\d\d)s/);
-      expect(connections).toBe(7);
-      expect(requests).toBe(6);
-      expect(socketFailure).toBeUndefined();
-      expect(trace).toContain("event=receive_head_error");
+      await server.stop();
+      expect(server.connections()).toBe(7);
+      expect(server.requests()).toBe(6);
+      expect(server.failure()).toBeUndefined();
+      expect(trace).toMatch(/event=(?:request_send_error|receive_head_error)[^\n]*socket_err=ConnectionResetByPeer/);
       expect(trace).toContain(" attempt=6 saw_content=");
       expect(trace).toContain("recovery=retry_request");
     } finally {
-      for (const socket of sockets) socket.destroy();
-      if (server.listening) {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-      }
+      await server.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 20_000);
@@ -12154,22 +12218,24 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.code).toBe(1);
       expect(output.exit_code).toBe(1);
       // A 413 refuses the request as too large, so the summary is asked for
-      // again smaller three times, each time from the conversation's model
-      // and then the fallback. Every one is rejected, so the turn fails
-      // without running the completed tool again.
+      // again smaller three times from the conversation's model; only the
+      // last, smallest request also goes to the fallback model. Every one is
+      // rejected, so the turn fails without running the completed tool again.
       expect(serializedError).toContain("ModelFailed");
       expect(output.tool_calls).toHaveLength(1);
       expect(output.tool_calls[0]?.name).toBe("shell");
       expect(output.tool_calls[0]?.status).toBe("success");
       expect(readFileSync(sideEffectPath, "utf8")).toBe("once\n");
-      expect(gateway.requestCount()).toBe(10);
-      for (let index = 2; index < 10; index += 1) {
+      expect(gateway.requestCount()).toBe(7);
+      for (let index = 2; index < 7; index += 1) {
         const summaryRequest = JSON.parse(gateway.requests[index]!.body);
         expect(summaryRequest.tools).toEqual([]);
         expect(summaryRequest.toolChoice).toEqual({ type: "none" });
         const fallback = gateway.requests[index]!.headers.get("ai-language-model-id") === "anthropic/claude-sonnet-5";
-        expect(fallback).toBe(index % 2 === 1);
+        expect(fallback).toBe(index === 6);
       }
+      // The fallback model gets the same smallest request.
+      expect(JSON.parse(gateway.requests[6]!.body).prompt).toEqual(JSON.parse(gateway.requests[5]!.body).prompt);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

@@ -15062,9 +15062,10 @@ test "on a disk that filled while the session was live, the cancel's first mark 
     sm.testDiskFull(true);
     try testing.expect(s.handle.failedCause() == null);
 
-    // The marker's first try lands the mark alone, in the reserve.
+    // The marker's first try lands the mark alone, in the reserve; wait for
+    // the watcher instead of racing it with a direct `s.markCancelled()` call.
     marks.request(1);
-    try testing.expectEqual(Session.MarkResult.written, s.markCancelled());
+    try testing.expect(cancel_marker.waitMarked(markCancelledTurns, io_mod.awakeMilliTimestamp() + 10_000));
     try testing.expectEqual(@as(usize, 1), try countKind(t.store.manager, s.id(), .turn_cancelling));
     try testing.expect(marks.isFinal(1));
     try testing.expect(s.handle.failedCause() == null);
