@@ -18,15 +18,42 @@ pub const RequestCost = struct {
     /// Null means no image parts. Otherwise visual cost needs applicable usage.
     image_identity: ?[32]u8 = null,
     estimated_input_tokens: usize,
+    /// The request's images in order, when this process measured them and
+    /// they were no more than `max_ordered_images`. A saved estimate keeps
+    /// only `image_identity`, so a restored cost has none.
+    images: ?ImageOrder = null,
+};
+
+/// The most images whose order a measurement keeps. A request re-sends at
+/// most 100 images (`request_image_budget`); past this many, only the same
+/// images match a calibration.
+const max_ordered_images: usize = 128;
+
+/// A request's images in the order it sends them, one 64-bit digest each.
+const ImageOrder = struct {
+    len: usize = 0,
+    digests: [max_ordered_images]u64 = @splat(0),
+
+    /// Whether `later` sends these images first, in this order, and more
+    /// after them.
+    fn onlyAddedIn(self: *const ImageOrder, later: *const ImageOrder) bool {
+        return later.len > self.len and std.mem.eql(u64, self.digests[0..self.len], later.digests[0..self.len]);
+    }
 };
 
 pub const RequestTokenCalibration = struct {
     request: RequestCost,
     exact_input_tokens: usize,
 
+    /// The same images, or the same images followed by new ones: the
+    /// provider's count of the earlier request still holds for everything
+    /// it had. New images add their own cost, which the next count shows.
     pub fn applies(self: RequestTokenCalibration, cost: RequestCost) bool {
-        return self.request.serialized_bytes != 0 and self.exact_input_tokens != 0 and
-            std.meta.eql(cost.image_identity, self.request.image_identity);
+        if (self.request.serialized_bytes == 0 or self.exact_input_tokens == 0) return false;
+        if (std.meta.eql(cost.image_identity, self.request.image_identity)) return true;
+        const before = self.request.images orelse return false;
+        const after = cost.images orelse return false;
+        return before.onlyAddedIn(&after);
     }
 };
 
@@ -134,7 +161,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     };
     if (!has_images) {
         const tokens = textTokens(body);
-        return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens };
+        return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens, .images = .{} };
     }
 
     // Typed parsing borrows unescaped payload strings. Value parsing copies them.
@@ -160,6 +187,8 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     var identity = std.crypto.hash.sha2.Sha256.init(.{});
     var cursor: usize = 0;
     var found_image = false;
+    var order: ImageOrder = .{};
+    var order_complete = true;
     for (messages) |message| {
         // Retained tool images never land in user-message content on
         // input-style bodies: the responses protocol writes them as
@@ -196,10 +225,17 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
             if (offset < cursor or offset > body.len or payload.len > body.len - offset) return error.InvalidRequestMeasurement;
             estimator.consume(body[cursor..offset]);
             cursor = offset + payload.len;
+            var digest = std.hash.Wyhash.init(0);
             for ([_][]const u8{ part.type, part.mediaType orelse part.mime_type orelse "", part.detail orelse "", payload }) |value| {
                 identity.update(std.mem.asBytes(&value.len));
                 identity.update(value);
+                digest.update(std.mem.asBytes(&value.len));
+                digest.update(value);
             }
+            if (order.len < max_ordered_images) {
+                order.digests[order.len] = digest.final();
+                order.len += 1;
+            } else order_complete = false;
             found_image = true;
         }
     }
@@ -210,6 +246,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         .text_tokens = tokens,
         .image_identity = if (found_image) identity.finalResult() else null,
         .estimated_input_tokens = tokens,
+        .images = if (order_complete) order else null,
     };
 }
 
@@ -713,6 +750,94 @@ test "a text-only request follows provider usage by serialized size" {
     const calibrated = calibrateProviderRequest(next, .{ .request = first, .exact_input_tokens = 5_000 });
     try std.testing.expect(calibrated.estimated_input_tokens >= 5_000);
     try std.testing.expect(calibrated.estimated_input_tokens <= 5_100);
+}
+
+/// A Gateway prompt body with one user message per image in `images`, each
+/// image part carrying that payload, then `text_bytes` of ordinary text.
+/// The caller frees it.
+fn imageListBody(alloc: Allocator, images: []const []const u8, text_bytes: usize) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"prompt\":[");
+    for (images, 0..) |image, index| {
+        if (index > 0) try out.writer.writeAll(",");
+        try out.writer.print("{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"look {d}\"}},{{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{{\"type\":\"data\",\"data\":\"{s}\"}}}}]}}", .{ index, image });
+    }
+    if (images.len > 0) try out.writer.writeAll(",");
+    try out.writer.writeAll("{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"");
+    for (0..text_bytes) |index| try out.writer.writeByte(if (index % 6 == 5) ' ' else 'w');
+    try out.writer.writeAll("\"}]}]}");
+    return out.toOwnedSlice();
+}
+
+fn measureImageList(alloc: Allocator, images: []const []const u8, text_bytes: usize) !RequestCost {
+    const body = try imageListBody(alloc, images, text_bytes);
+    defer alloc.free(body);
+    return measureProviderRequest(alloc, body, measurement_test_request(true));
+}
+
+test "an image request that only adds an image keeps the provider anchor" {
+    // The provider counted 282,000 tokens for the request with one image,
+    // more than fx's text estimate, as Anthropic does. The next request adds
+    // a second screenshot and some text: it starts from the provider's count
+    // plus the text growth, never from the lower text estimate.
+    const alloc = std.testing.allocator;
+    const first = try measureImageList(alloc, &.{"AAAA"}, 600_000);
+    const next = try measureImageList(alloc, &.{ "AAAA", "BBBB" }, 606_000);
+    try std.testing.expect(!std.meta.eql(first.image_identity, next.image_identity));
+    const text_growth = next.text_tokens - first.text_tokens;
+    try std.testing.expect(text_growth > 0);
+    const calibrated = calibrateProviderRequest(next, .{ .request = first, .exact_input_tokens = 282_000 });
+    try std.testing.expectEqual(282_000 + text_growth, calibrated.estimated_input_tokens);
+}
+
+test "a request with an image after a text-only conversation keeps the provider anchor" {
+    const alloc = std.testing.allocator;
+    const first = try measureImageList(alloc, &.{}, 600_000);
+    try std.testing.expectEqual(@as(?[32]u8, null), first.image_identity);
+    const next = try measureImageList(alloc, &.{"AAAA"}, 606_000);
+    const text_growth = next.text_tokens - first.text_tokens;
+    const calibrated = calibrateProviderRequest(next, .{ .request = first, .exact_input_tokens = 282_000 });
+    try std.testing.expectEqual(282_000 + text_growth, calibrated.estimated_input_tokens);
+}
+
+test "a request that drops, reorders or replaces an earlier image measures afresh" {
+    const alloc = std.testing.allocator;
+    const first = try measureImageList(alloc, &.{ "AAAA", "BBBB" }, 600_000);
+    const calibration: RequestTokenCalibration = .{ .request = first, .exact_input_tokens = 282_000 };
+    inline for (.{
+        &[_][]const u8{"BBBB"},
+        &[_][]const u8{ "BBBB", "AAAA" },
+        &[_][]const u8{ "BBBB", "AAAA", "CCCC" },
+        &[_][]const u8{ "AAAA", "CCCC", "DDDD" },
+        &[_][]const u8{},
+    }) |images| {
+        const next = try measureImageList(alloc, images, 606_000);
+        try std.testing.expectEqual(next, calibrateProviderRequest(next, calibration));
+    }
+}
+
+test "a calibration restored from a saved estimate anchors only the same images" {
+    // A saved estimate keeps the identity of all its images, not their
+    // order, so after a resume only the same images match.
+    const alloc = std.testing.allocator;
+    const first = try measureImageList(alloc, &.{"AAAA"}, 600_000);
+    const restored = costOfEstimate(estimateOf(first)).?;
+    const same = try measureImageList(alloc, &.{"AAAA"}, 606_000);
+    const grown = try measureImageList(alloc, &.{ "AAAA", "BBBB" }, 606_000);
+    const calibration: RequestTokenCalibration = .{ .request = restored, .exact_input_tokens = 282_000 };
+    try std.testing.expectEqual(282_000 + (same.text_tokens - first.text_tokens), calibrateProviderRequest(same, calibration).estimated_input_tokens);
+    try std.testing.expectEqual(grown, calibrateProviderRequest(grown, calibration));
+}
+
+test "the request's fixed part takes no calibration from a request with images" {
+    // The fixed part has no images, so a calibration whose request had some
+    // leaves it as measured, as before.
+    const alloc = std.testing.allocator;
+    const conversation = try measureImageList(alloc, &.{"AAAA"}, 600_000);
+    const fixed_body = "{\"prompt\":[{\"role\":\"system\",\"content\":\"instructions\"}]}";
+    const fixed = try measureProviderRequest(alloc, fixed_body, measurement_test_request(false));
+    try std.testing.expectEqual(fixed, calibrateProviderRequest(fixed, .{ .request = conversation, .exact_input_tokens = 282_000 }));
 }
 
 test "provider request image accounting borrows large payloads and releases scratch" {
