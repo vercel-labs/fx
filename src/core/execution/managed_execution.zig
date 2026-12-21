@@ -628,7 +628,7 @@ const Entry = struct {
             .extra_environment = extra_environment,
             .end_notice = input.end_notice,
         };
-        entry.started_ms = io_mod.milliTimestamp();
+        entry.started_ms = io_mod.awakeMilliTimestamp();
         entry.last_output_ms = entry.started_ms;
         return entry;
     }
@@ -861,7 +861,7 @@ const Entry = struct {
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         if (self.capture) |c| self.monitor_result = c.result;
-        self.last_output_ms = io_mod.milliTimestamp();
+        self.last_output_ms = io_mod.awakeMilliTimestamp();
         if (self.replay_capture) |capture| {
             capture.appendAccepted(self.arena.allocator(), stream, chunk);
         }
@@ -904,6 +904,7 @@ const Entry = struct {
             .captured => |*value| value,
             .tty, .tombstone => return,
         };
+        // Keep on `.real` to match `command_runner` and `direct_command` (`timeout_started_ms`).
         const started_ms = io_mod.milliTimestamp();
         const routed = execution_router.executePreparedRoute(.{
             .max_command_output_bytes = self.max_output_bytes,
@@ -1193,7 +1194,7 @@ pub const Runtime = struct {
 
         entry.start_gate.set(io_mod.getIo());
 
-        const started_ms = io_mod.milliTimestamp();
+        const started_ms = io_mod.awakeMilliTimestamp();
         const yield_grace_ms = if (input.tool_yield_flag != null) steerYieldGraceMs() else 0;
         const poll_ms = capturedWaitPollMs();
         const zio = io_mod.getIo();
@@ -1211,14 +1212,14 @@ pub const Runtime = struct {
             entry.mutex.lockUncancelable(zio);
             const terminal = entry.isTerminal();
             const last_output_ms = entry.last_output_ms;
-            entry.maybeRefreshActivityBaselineLocked(!terminal, io_mod.milliTimestamp(), limit_ms);
+            entry.maybeRefreshActivityBaselineLocked(!terminal, io_mod.awakeMilliTimestamp(), limit_ms);
             entry.mutex.unlock(zio);
             if (terminal) break;
             if (input.cancel_flag) |flag| {
                 if (flag.load(.seq_cst)) {
                     traceDroppedCrossing(
                         quiet_wait,
-                        io_mod.milliTimestamp(),
+                        io_mod.awakeMilliTimestamp(),
                         last_output_ms,
                         limit_ms,
                         entry.execution_id,
@@ -1234,7 +1235,7 @@ pub const Runtime = struct {
                     return prepared;
                 }
             }
-            const now_ms = io_mod.milliTimestamp();
+            const now_ms = io_mod.awakeMilliTimestamp();
             const elapsed = now_ms - started_ms;
             const step = quiet_notice.poll(quiet_wait, now_ms, last_output_ms, limit_ms);
             quiet_wait = step.wait;
@@ -1580,7 +1581,7 @@ pub const Runtime = struct {
         // The wait ends at its ceiling, when the command ends, or at a steering
         // yield, never early for quiet (`quiet_notice.poll`).
         const limit_ms = quietLimitMs();
-        const wait_started_ms = io_mod.milliTimestamp();
+        const wait_started_ms = io_mod.awakeMilliTimestamp();
         const yield_grace_ms = if (tool_yield_flag != null) steerYieldGraceMs() else 0;
         var quiet_wait = quiet_notice.beginWait(wait_started_ms, entry.last_output_ms, wait_ceiling_ms, limit_ms);
         if (!quiet_wait.armed and entry.activity_sampled_output_ms != entry.last_output_ms) {
@@ -1595,12 +1596,12 @@ pub const Runtime = struct {
             const terminal = entry.isTerminal();
             const preempted = entry.preempted_waiter == waiter_id;
             const last_output_ms = entry.last_output_ms;
-            entry.maybeRefreshActivityBaselineLocked(!terminal and !preempted, io_mod.milliTimestamp(), limit_ms);
+            entry.maybeRefreshActivityBaselineLocked(!terminal and !preempted, io_mod.awakeMilliTimestamp(), limit_ms);
             entry.mutex.unlock(zio);
             if (preempted) {
                 traceDroppedCrossing(
                     quiet_wait,
-                    io_mod.milliTimestamp(),
+                    io_mod.awakeMilliTimestamp(),
                     last_output_ms,
                     limit_ms,
                     execution_id,
@@ -1613,7 +1614,7 @@ pub const Runtime = struct {
                 if (flag.load(.seq_cst)) {
                     traceDroppedCrossing(
                         quiet_wait,
-                        io_mod.milliTimestamp(),
+                        io_mod.awakeMilliTimestamp(),
                         last_output_ms,
                         limit_ms,
                         execution_id,
@@ -1622,7 +1623,7 @@ pub const Runtime = struct {
                     return error.Cancelled;
                 }
             }
-            const now_ms = io_mod.milliTimestamp();
+            const now_ms = io_mod.awakeMilliTimestamp();
             if (steerYieldDue(tool_yield_flag, wait_started_ms, now_ms, yield_grace_ms)) {
                 quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
                 debug_trace.logf("managed-execution", "wait yielded for steering execution={s} elapsed_ms={d}", .{ execution_id, now_ms - wait_started_ms });
@@ -1707,14 +1708,14 @@ pub const Runtime = struct {
             }
         }
         entry.mutex.unlock(zio);
-        const started_ms = io_mod.milliTimestamp();
+        const started_ms = io_mod.awakeMilliTimestamp();
         const poll_ms = capturedWaitPollMs();
         while (true) {
             entry.mutex.lockUncancelable(zio);
             const terminal = entry.isTerminal();
             entry.mutex.unlock(zio);
             if (terminal) break;
-            const now_ms = io_mod.milliTimestamp();
+            const now_ms = io_mod.awakeMilliTimestamp();
             if (stop_wait_expired(started_ms, now_ms, settle_timeout_ms)) {
                 debug_trace.logf(
                     "core",
@@ -2129,7 +2130,7 @@ pub const Runtime = struct {
         const times = if (entry.backend() == .captured)
             quiet_notice.timesFor(
                 !entry.isTerminal(),
-                io_mod.milliTimestamp(),
+                io_mod.awakeMilliTimestamp(),
                 entry.started_ms,
                 entry.last_output_ms,
                 quietLimitMs(),
@@ -3109,7 +3110,7 @@ test "steering yield returns a captured command running and keeps it running" {
         .tool_yield_flag = &yield_flag,
     };
     input.authority = testAuthority(input);
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     const timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     var started = try runtime.startCaptured(alloc, input);
     defer started.deinit(alloc);
@@ -3117,7 +3118,7 @@ test "steering yield returns a captured command running and keeps it running" {
     // ends, and after the grace time.
     try std.testing.expect(try Trace.has(alloc, trace_path, "run yielded for steering execution=managed-steer-yield "));
     try std.testing.expectEqual(SnapshotState.running, started.snapshot.state);
-    try std.testing.expect(io_mod.milliTimestamp() - started_ms >= steerYieldGraceMs());
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms >= steerYieldGraceMs());
     // Each poll the wait ran out lasted a whole poll, so a wait that yields
     // once the grace has passed runs out no more polls than the grace holds,
     // on a runner of any speed (`RULES.md` R7.3).
@@ -3128,11 +3129,11 @@ test "steering yield returns a captured command running and keeps it running" {
     // A follow-up wait yields too, once its own grace has passed and within
     // as many polls, and the command still runs.
     const wait_timeouts_before = test_wait_poll_timeouts.load(.monotonic);
-    const wait_started_ms = io_mod.milliTimestamp();
+    const wait_started_ms = io_mod.awakeMilliTimestamp();
     var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag);
     defer followed.deinit(alloc);
     try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
-    try std.testing.expect(io_mod.milliTimestamp() - wait_started_ms >= steerYieldGraceMs());
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - wait_started_ms >= steerYieldGraceMs());
     const wait_poll_timeouts = test_wait_poll_timeouts.load(.monotonic) - wait_timeouts_before;
     try std.testing.expect(wait_poll_timeouts <= @divTrunc(steerYieldGraceMs(), capturedWaitPollMs()) + 1);
     try std.testing.expectEqual(SnapshotState.running, followed.snapshot.state);
@@ -3291,7 +3292,7 @@ var timed_yield_held_at_ms: i64 = 0;
 
 fn holdTimedYieldForTest() void {
     timed_yield_holds += 1;
-    timed_yield_held_at_ms = io_mod.milliTimestamp();
+    timed_yield_held_at_ms = io_mod.awakeMilliTimestamp();
 }
 
 test "a timed yield returns its command running only after the test hold lets it go" {
@@ -3314,9 +3315,9 @@ test "a timed yield returns its command running only after the test hold lets it
         .yield_time_ms = 50,
     };
     input.authority = testAuthority(input);
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     var started = try runtime.startCaptured(alloc, input);
-    const returned_ms = io_mod.milliTimestamp();
+    const returned_ms = io_mod.awakeMilliTimestamp();
     defer started.deinit(alloc);
     try std.testing.expectEqual(SnapshotState.running, started.snapshot.state);
     try std.testing.expectEqual(@as(u32, 1), timed_yield_holds);
@@ -3395,8 +3396,8 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         ) void {
             const zio = io_mod.getIo();
             const limit_ms = quietLimitMs();
-            const deadline_ms = io_mod.milliTimestamp() + state_wait_ms;
-            while (!stop_helper.load(.seq_cst) and io_mod.milliTimestamp() < deadline_ms) {
+            const deadline_ms = io_mod.awakeMilliTimestamp() + state_wait_ms;
+            while (!stop_helper.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) {
                 if (rt.acquireEntry(execution_id)) |entry| {
                     defer rt.releaseEntry(entry);
                     entry.mutex.lockUncancelable(zio);
@@ -3404,7 +3405,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
                     const has_waiter = entry.active_waiter != null;
                     const times = quiet_notice.timesFor(
                         running,
-                        io_mod.milliTimestamp(),
+                        io_mod.awakeMilliTimestamp(),
                         entry.started_ms,
                         entry.last_output_ms,
                         limit_ms,
@@ -4730,4 +4731,117 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
         _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(second.id.?, entry.activity_tracker.?.root.?.pid);
     }
+}
+
+test "captured waits, stop settle, and quiet durations ignore wall clock jumps" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    const JumpClock = struct {
+        previous: ?std.Io,
+        var vtable: std.Io.VTable = undefined;
+        var base: std.Io = undefined;
+        var real_ms: std.atomic.Value(i64) = .init(0);
+        var awake_ms: std.atomic.Value(i64) = .init(0);
+        var watched: std.atomic.Value(usize) = .init(0);
+        var polls: std.atomic.Value(usize) = .init(0);
+        var jump_delta_ms: std.atomic.Value(i64) = .init(0);
+        var virtual_now: std.atomic.Value(bool) = .init(true);
+
+        fn install() @This() {
+            base = io_mod.getIo();
+            vtable = base.vtable.*;
+            vtable.now = now;
+            vtable.futexWait = futexWait;
+            real_ms.store(1_700_000_000_000, .seq_cst);
+            awake_ms.store(0, .seq_cst);
+            watched.store(0, .seq_cst);
+            polls.store(0, .seq_cst);
+            jump_delta_ms.store(0, .seq_cst);
+            virtual_now.store(true, .seq_cst);
+            return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
+        }
+
+        fn deinit(self: *@This()) void {
+            io_mod.restoreIoForTest(self.previous);
+        }
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (!virtual_now.load(.seq_cst)) return base.vtable.now(userdata, clock);
+            return switch (clock) {
+                .awake => .fromNanoseconds(@as(i96, awake_ms.load(.seq_cst)) * std.time.ns_per_ms),
+                .real => .fromNanoseconds(@as(i96, real_ms.load(.seq_cst)) * std.time.ns_per_ms),
+                else => base.vtable.now(userdata, clock),
+            };
+        }
+
+        fn futexWait(userdata: ?*anyopaque, ptr: *const u32, expected: u32, timeout: std.Io.Timeout) std.Io.Cancelable!void {
+            if (@intFromPtr(ptr) == watched.load(.seq_cst) and timeout == .duration and timeout.duration.clock == .awake) {
+                if (@atomicLoad(u32, ptr, .acquire) != expected) return;
+                const step = polls.fetchAdd(1, .seq_cst) + 1;
+                if (step == 1) _ = real_ms.fetchAdd(jump_delta_ms.load(.seq_cst), .seq_cst);
+                const advance: i64 = @intCast(@divTrunc(timeout.duration.raw.nanoseconds, std.time.ns_per_ms));
+                _ = awake_ms.fetchAdd(advance, .seq_cst);
+                return;
+            }
+            return base.vtable.futexWait(userdata, ptr, expected, timeout);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var clock = JumpClock.install();
+    defer clock.deinit();
+
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const entry = try admitBehindClosedGate(&runtime, .shell);
+    defer {
+        JumpClock.watched.store(0, .seq_cst);
+        JumpClock.virtual_now.store(false, .seq_cst);
+        entry.cancel.store(true, .seq_cst);
+        entry.start_gate.set(io_mod.getIo());
+    }
+    JumpClock.watched.store(@intFromPtr(&entry.worker_done), .seq_cst);
+    JumpClock.jump_delta_ms.store(1_000_000, .seq_cst);
+
+    var waited = try runtime.waitOrYield(alloc, gated_execution_id, 50, null, null);
+    defer {
+        // Cleanup-only retry; the happy path commits below before `stop_with_ceiling`.
+        runtime.commitDelivery(waited.snapshot.execution_id, waited.reservation_id) catch {};
+        waited.deinit(alloc);
+    }
+    try std.testing.expectEqual(@as(usize, 5), JumpClock.polls.load(.seq_cst));
+    try std.testing.expectEqual(@as(i64, 50), JumpClock.awake_ms.load(.seq_cst));
+    try std.testing.expectEqual(@as(?u64, 50), waited.snapshot.running_ms);
+    try std.testing.expectEqual(@as(?u64, 50), waited.snapshot.quiet_ms);
+    try std.testing.expect(!waited.snapshot.quiet_notice);
+    try runtime.commitDelivery(waited.snapshot.execution_id, waited.reservation_id);
+
+    // Stop settle ceiling also ignores a +1_000_000 ms wall-clock jump.
+    JumpClock.polls.store(0, .seq_cst);
+    var stopped = try runtime.stop_with_ceiling(alloc, gated_execution_id, false, 50);
+    defer stopped.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 5), JumpClock.polls.load(.seq_cst));
+    try std.testing.expectEqual(@as(i64, 100), JumpClock.awake_ms.load(.seq_cst));
+    try std.testing.expectEqual(SnapshotState.lost, stopped.snapshot.state);
+    try runtime.commitDelivery(stopped.snapshot.execution_id, stopped.reservation_id);
+
+    // `timeout_started_ms` stays on `.real`, so the supervisor's deadline matches the host wall clock
+    // instead of expiring immediately against the smaller `.awake` uptime clock.
+    JumpClock.watched.store(0, .seq_cst);
+    JumpClock.virtual_now.store(false, .seq_cst);
+    var timed_input = StartCapturedInput{
+        .execution_id = "timed-exec-clock-check",
+        .command = "echo ok",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 5_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 5_000,
+    };
+    timed_input.authority = testAuthority(timed_input);
+    var timed = try runtime.startCaptured(alloc, timed_input);
+    defer timed.deinit(alloc);
+    try runtime.commitDelivery(timed.snapshot.execution_id, timed.reservation_id);
+    try std.testing.expectEqual(SnapshotState{ .completed = .{ .exit_code = 0 } }, timed.snapshot.state);
 }
