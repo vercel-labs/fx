@@ -21277,6 +21277,130 @@ test "app_input_runtime full transcript page wheel and alternate-scroll keys scr
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
 }
 
+test "app_input_runtime full transcript handles home end q and lock-bit keys" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-keys.log", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+
+    // Home and End across legacy, SS3, tilde, Kitty lock-bit, and keypad encodings.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        activateFullTranscriptForRoutingTest(&app);
+
+        const home_encodings = [_][]const u8{
+            "\x1b[H",
+            "\x1bOH",
+            "\x1b[1~",
+            "\x1b[7~",
+            "\x1b[1;65H",
+            "\x1b[1;129H",
+            "\x1b[1;129~",
+            "\x1b[7;65~",
+            "\x1b[57423;129u",
+        };
+        for (home_encodings) |seq| {
+            app.shell.full_transcript.scroll_rows = 50;
+            app.shell.full_transcript.follow_tail = true;
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 0), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        }
+
+        const end_encodings = [_][]const u8{
+            "\x1b[F",
+            "\x1bOF",
+            "\x1b[4~",
+            "\x1b[8~",
+            "\x1b[1;65F",
+            "\x1b[1;129F",
+            "\x1b[4;129~",
+            "\x1b[8;65~",
+            "\x1b[57424;129u",
+        };
+        for (end_encodings) |seq| {
+            app.shell.full_transcript.scroll_rows = 0;
+            app.shell.full_transcript.follow_tail = false;
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(std.math.maxInt(u32), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(app.shell.full_transcript.follow_tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        }
+
+        // PgUp / PgDn with Num Lock, Caps Lock, and both lock bits.
+        for ([_][]const u8{ "\x1b[5;65~", "\x1b[5;129~", "\x1b[5;193~" }) |seq| {
+            app.shell.full_transcript.scroll_rows = 40;
+            app.shell.full_transcript.follow_tail = true;
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 18), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+        }
+        for ([_][]const u8{ "\x1b[6;65~", "\x1b[6;129~", "\x1b[6;193~" }) |seq| {
+            app.shell.full_transcript.scroll_rows = 10;
+            app.shell.full_transcript.follow_tail = false;
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 32), app.shell.full_transcript.scroll_rows);
+        }
+
+        // Up / Down with lock bits.
+        app.shell.full_transcript.scroll_rows = 20;
+        try feedRoutingBytes(&app, "\x1b[1;129A");
+        try std.testing.expectEqual(@as(u32, 17), app.shell.full_transcript.scroll_rows);
+        try feedRoutingBytes(&app, "\x1b[1;65B");
+        try std.testing.expectEqual(@as(u32, 20), app.shell.full_transcript.scroll_rows);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+    }
+
+    // q and Q (Caps Lock) close Ctrl+O without leaking into the composer, and type normally when closed.
+    for ([_]u8{ 'q', 'Q' }) |close_byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        try feedRoutingBytes(&app, "hi");
+        activateFullTranscriptForRoutingTest(&app);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, close_byte, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+        try std.testing.expectEqualStrings("hi", app.input_runtime.edit_state.input.items);
+
+        // Once closed, the same key types into the composer normally.
+        try Runtime(RoutingFakeApp).handleByte(&app, close_byte, RoutingFakeApp.input_byte_limit, 100);
+        const expected: [3]u8 = .{ 'h', 'i', close_byte };
+        try std.testing.expectEqualStrings(&expected, app.input_runtime.edit_state.input.items);
+    }
+
+    // Esc and Ctrl+O with Kitty lock bits close Ctrl+O cleanly.
+    for ([_][]const u8{ "\x1b[27;65u", "\x1b[27;129u", "\x1b[111;69u", "\x1b[111;133u" }) |seq| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        activateFullTranscriptForRoutingTest(&app);
+        try feedRoutingBytes(&app, seq);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+    }
+
+    // Composer Delete with Num Lock and Caps Lock bits deletes forward at cursor.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "ABCD\x1b[D\x1b[D\x1b[3;129~X");
+        try std.testing.expectEqualStrings("ABXD", app.input_runtime.edit_state.input.items);
+
+        app.input_runtime.edit_state.input.clearRetainingCapacity();
+        app.input_runtime.edit_state.cursor = 0;
+        try feedRoutingBytes(&app, "ABCD\x1b[D\x1b[D\x1b[3;65~X");
+        try std.testing.expectEqualStrings("ABXD", app.input_runtime.edit_state.input.items);
+    }
+}
+
 test "app_input_runtime ctrl-o opens full detail and closes it from each encoding" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

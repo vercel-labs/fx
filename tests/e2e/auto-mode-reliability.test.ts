@@ -2528,7 +2528,10 @@ describe("lean auto mode reliability", () => {
           (body) => {
             const held = toolResultText(body, "sign_in_failure", "execution-denied");
             expect(held).toContain("transport_permanent");
-            expect(held).toContain("Wait, then try the same action again.");
+            expect(held).toContain(
+              "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.",
+            );
+            expect(held).not.toContain("Wait, then try the same action again.");
             return fakeGatewayFinalText("Held after the sign-in failure.");
           },
         ],
