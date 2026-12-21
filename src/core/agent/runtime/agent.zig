@@ -979,6 +979,31 @@ test "a resumed Agent takes its calibration from the last saved turn request for
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), elsewhere.request_token_calibration);
 }
 
+test "a resumed Agent anchors a request that only adds an image to its saved call" {
+    const alloc = std.testing.allocator;
+    const image = "{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"AAAA\"}}";
+    const second = "{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"data\",\"data\":\"BBBB\"}}";
+    const request: agent_stream_provider.RequestData = .{
+        .model = "fixture/model",
+        .messages = &.{.{ .role = .user, .images = &.{.{ .path = @constCast("a.png"), .media_type = @constCast("image/png") }} }},
+        .tool_choice = .none,
+        .provider_options = .{},
+    };
+    const saved = try runtime_prompt_context.measureProviderRequest(alloc, "{\"prompt\":[{\"role\":\"user\",\"content\":[" ++ image ++ "]}]}", request);
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 2_000, .request_estimate = runtime_prompt_context.estimateOf(saved) },
+    };
+    var history = calibratedHistory(&calls);
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, fixture_route);
+    const restored = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+
+    const added = try runtime_prompt_context.measureProviderRequest(alloc, "{\"prompt\":[{\"role\":\"user\",\"content\":[" ++ image ++ "]},{\"role\":\"user\",\"content\":[" ++ second ++ "]}]}", request);
+    const calibrated = runtime_prompt_context.calibrateProviderRequest(added, restored.cost);
+    try std.testing.expectEqual(2_000 + (added.text_tokens - saved.text_tokens), calibrated.estimated_input_tokens);
+}
+
 test "a compaction after a saved estimate leaves no calibration, and a calibrated Agent keeps its own" {
     const alloc = std.testing.allocator;
     const measured = runtime_prompt_context.RequestCost{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 };

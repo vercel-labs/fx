@@ -2136,6 +2136,13 @@ pub const ModelCallPurpose = enum { turn, compaction };
 /// How a model call ended.
 pub const ModelCallOutcome = enum { completed, failed, cancelled };
 
+/// A request's images in the order it sent them: how many, and one digest of
+/// their digests in that order (`prompt_context.RequestTokenCalibration.applies`).
+pub const ImageOrderDigest = struct {
+    count: u64,
+    digest: u64,
+};
+
 /// What fx estimated for one request before the provider answered: its
 /// serialized size, its uncalibrated text tokens, its estimated input tokens,
 /// and the identity of its images (null when it has none).
@@ -2149,6 +2156,10 @@ pub const RequestEstimate = struct {
     /// before this count saved the estimate; the call's place in the history
     /// then decides (`Agent.restoreRequestTokenCalibration`).
     compaction_count: ?u64 = null,
+    /// The request's images in order, so a resumed calibration anchors a
+    /// later request that only adds images. Null when an fx from before it
+    /// saved the estimate, or the request had too many images to order.
+    image_order: ?ImageOrderDigest = null,
 
     /// An image identity is a hash, which is seldom UTF-8, so `std.json`
     /// writes it as an array of numbers, which the session log's text-only
@@ -2161,6 +2172,7 @@ pub const RequestEstimate = struct {
             estimated_input_tokens: u64,
             image_identity: ?[32]u8 = null,
             compaction_count: ?u64 = null,
+            image_order: ?ImageOrderDigest = null,
         };
         const wire = try std.json.innerParse(Wire, alloc, source, options);
         var estimate: RequestEstimate = undefined;
