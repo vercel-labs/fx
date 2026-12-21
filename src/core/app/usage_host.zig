@@ -71,12 +71,12 @@ fn io(_: ?*anyopaque) std.Io {
 }
 
 /// A newer token for a sign-in the provider refused, which another fx process
-/// saved since this one read it: the stored fx login for the same team, or
-/// the stored Codex or Grok sign-in for the same account. Never refreshes the
-/// sign-in. Only a file-backed API key can change after a refusal.
+/// saved since this one read it: the stored fx login for the same account and
+/// team, or the stored Codex or Grok sign-in for the same account. Never
+/// refreshes the sign-in. Only a file-backed API key can change after a refusal.
 fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u8 {
     const sign_in: auth_runtime.SharedSignIn = switch (renewal.scope) {
-        .member => .{ .source = .fx_login, .team = renewal.team },
+        .member => .{ .source = .fx_login, .team = renewal.team, .account_id = renewal.account_id },
         .codex => .{ .source = .chatgpt_subscription, .account_id = renewal.account_id },
         .grok => .{ .source = .grok_subscription, .account_id = renewal.account_id },
         .google => .{ .source = .google_subscription, .account_id = renewal.account_id },
@@ -136,7 +136,7 @@ pub fn unavailableFor(source: credentials.Source) usage.Unavailable {
 /// The same mapping for a credential loaded without the auth runtime, as
 /// `fx usage` does. Borrows from `c` and `label_buf`.
 pub fn fromCredential(c: credentials.Credential, label_buf: *LabelBuffer) ?usage.Credential {
-    return fromParts(c.source, c.token, c.gatewayTeam(), c.team_slug, c.account_id, label_buf);
+    return fromParts(c.source, c.token, c.gatewayTeam(), c.team_slug, c.accountId(), label_buf);
 }
 
 fn fromParts(
@@ -148,12 +148,14 @@ fn fromParts(
     label_buf: *LabelBuffer,
 ) ?usage.Credential {
     const bearer = token orelse return null;
+    const account_id = if (account) |id| (if (id.len > 0) id else null) else null;
     return switch (source) {
         .fx_login => .{
             .scope = .member,
             .bearer = bearer,
             .team = team,
-            .subject = account orelse team orelse "",
+            .subject = account_id orelse team orelse "",
+            .account_id = account_id,
             .label = fmt_rt.bufPrint(label_buf, "{s} (fx login)", .{types.displayGatewayTeam(team_slug, team) orelse "no team"}) catch "fx login",
         },
         .stored_key, .ai_gateway_api_key => .{
@@ -161,6 +163,7 @@ fn fromParts(
             .bearer = bearer,
             .team = null,
             .subject = bearer,
+            .account_id = account_id,
             .label = if (source == .ai_gateway_api_key)
                 fmt_rt.bufPrint(label_buf, "API key ({s})", .{credentials.sourceLabel(source)}) catch "API key"
             else
@@ -170,24 +173,24 @@ fn fromParts(
             .scope = .codex,
             .bearer = bearer,
             .team = null,
-            .subject = account orelse bearer,
-            .account_id = account,
+            .subject = account_id orelse bearer,
+            .account_id = account_id,
             .label = "codex (ChatGPT)",
         },
         .grok_subscription => .{
             .scope = .grok,
             .bearer = bearer,
             .team = null,
-            .subject = account orelse bearer,
-            .account_id = account,
+            .subject = account_id orelse bearer,
+            .account_id = account_id,
             .label = "grok (xAI)",
         },
         .google_subscription => .{
             .scope = .google,
             .bearer = bearer,
             .team = null,
-            .subject = account orelse bearer,
-            .account_id = account,
+            .subject = account_id orelse bearer,
+            .account_id = account_id,
             .label = "Google AI Ultra plan",
         },
         else => null,
@@ -422,6 +425,73 @@ test "a refused /usage sign-in renews only to a newer stored token for the same 
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-other", .account_id = null }) == null);
     // An API key has nothing to renew.
     try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_key", .team = null, .account_id = null }) == null);
+}
+
+test "fx login /usage sign-ins propagate account_id and do not collide across accounts on the same team" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try oauth_session.seedLoginForTest(
+        alloc,
+        null,
+        "{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
+            "\"access_token\":\"rotated-acct-1\",\"refresh_token\":\"refresh\",\"expires_at_ms\":4102444800000," ++
+            "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_1\",\"account_id\":\"acct_test_1\"}",
+    );
+
+    const renewed = renewFromStore(null, alloc, .{
+        .scope = .member,
+        .rejected = "launch-token",
+        .team = "team_1",
+        .account_id = "acct_test_1",
+    }).?;
+    defer alloc.free(renewed);
+    try std.testing.expectEqualStrings("rotated-acct-1", renewed);
+    try std.testing.expect(renewFromStore(null, alloc, .{
+        .scope = .member,
+        .rejected = "launch-token",
+        .team = "team_1",
+        .account_id = "acct_test_2",
+    }) == null);
+    try std.testing.expect(renewFromStore(null, alloc, .{
+        .scope = .member,
+        .rejected = "launch-token",
+        .team = "team_1",
+        .account_id = null,
+    }) == null);
+
+    var tok_1 = "tok-1".*;
+    var tok_2 = "tok-2".*;
+    var team = "team_1".*;
+    var acct_1 = "acct_test_1".*;
+    var acct_2 = "acct_test_2".*;
+    var empty_acct = "".*;
+    const raw_1: credentials.Credential = .{ .token = &tok_1, .source = .fx_login, .team_id = &team, .account_id = &acct_1 };
+    const raw_2: credentials.Credential = .{ .token = &tok_2, .source = .fx_login, .team_id = &team, .account_id = &acct_2 };
+    const raw_empty: credentials.Credential = .{ .token = &tok_1, .source = .fx_login, .team_id = &team, .account_id = &empty_acct };
+
+    var buf_1: LabelBuffer = undefined;
+    var buf_2: LabelBuffer = undefined;
+    var buf_empty: LabelBuffer = undefined;
+    const mapped_1 = fromCredential(raw_1, &buf_1).?;
+    const mapped_2 = fromCredential(raw_2, &buf_2).?;
+    const mapped_empty = fromCredential(raw_empty, &buf_empty).?;
+    try std.testing.expectEqualStrings("acct_test_1", mapped_1.account_id.?);
+    try std.testing.expectEqualStrings("acct_test_2", mapped_2.account_id.?);
+    try std.testing.expect(mapped_empty.account_id == null);
+    try std.testing.expectEqualStrings("team_1", mapped_empty.subject);
+    try std.testing.expect(!std.mem.eql(
+        u8,
+        &usage.cache.identityOf(.member, mapped_1.subject, mapped_1.team.?),
+        &usage.cache.identityOf(.member, mapped_2.subject, mapped_2.team.?),
+    ));
+
+    var sign_ins: SignIns = .{};
+    defer sign_ins.deinit(alloc);
+    sign_ins.found.set(.gateway, .{ .credential = try raw_1.clone(alloc) });
+    const connections = sign_ins.connections(&.{});
+    try std.testing.expectEqualStrings("acct_test_1", connections.built_in.get(.gateway).credential.account_id.?);
 }
 
 test "a refused ChatGPT or Grok /usage sign-in renews only to a newer stored token for the same account" {

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const base64_decode = @import("../shared/base64_decode.zig");
+const secret_mod = @import("secret.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const b64 = struct {
@@ -92,6 +93,7 @@ pub fn decodeSecretKey(text: []const u8) Error!KeyPair {
 /// exchange, so the jti is the hash of the URL-decoded code.
 pub fn codeExchangeJtiAlloc(alloc: std.mem.Allocator, code: []const u8) Error![]u8 {
     var digest: [digest_bytes]u8 = undefined;
+    defer std.crypto.secureZero(u8, &digest);
     Sha256.hash(code, &digest, .{});
     return base64UrlAlloc(alloc, &digest);
 }
@@ -113,26 +115,27 @@ pub fn proofAlloc(
     if (std.mem.findAny(u8, claims.htu, url_forbidden_chars) != null) return error.InvalidDpopUrl;
 
     const signing_input = try signingInputAlloc(alloc, key_pair, claims);
-    defer alloc.free(signing_input);
+    defer secret_mod.zeroAndFree(alloc, signing_input);
 
     const signature = key_pair.sign(signing_input, noise) catch return error.InvalidDpopKey;
-    const signature_bytes = signature.toBytes();
+    var signature_bytes = signature.toBytes();
+    defer std.crypto.secureZero(u8, &signature_bytes);
     const signature_b64 = try base64UrlAlloc(alloc, &signature_bytes);
-    defer alloc.free(signature_b64);
+    defer secret_mod.zeroAndFree(alloc, signature_b64);
     return std.mem.join(alloc, ".", &.{ signing_input, signature_b64 });
 }
 
 /// The caller owns the returned slice: "base64url(header).base64url(payload)".
 fn signingInputAlloc(alloc: std.mem.Allocator, key_pair: KeyPair, claims: Claims) Error![]u8 {
     const header_json = try headerJsonAlloc(alloc, key_pair);
-    defer alloc.free(header_json);
+    defer secret_mod.zeroAndFree(alloc, header_json);
     const payload_json = try payloadJsonAlloc(alloc, claims);
-    defer alloc.free(payload_json);
+    defer secret_mod.zeroAndFree(alloc, payload_json);
 
     const header_b64 = try base64UrlAlloc(alloc, header_json);
-    defer alloc.free(header_b64);
+    defer secret_mod.zeroAndFree(alloc, header_b64);
     const payload_b64 = try base64UrlAlloc(alloc, payload_json);
-    defer alloc.free(payload_b64);
+    defer secret_mod.zeroAndFree(alloc, payload_b64);
     return std.mem.join(alloc, ".", &.{ header_b64, payload_b64 });
 }
 
@@ -166,7 +169,8 @@ fn payloadJsonAlloc(alloc: std.mem.Allocator, claims: Claims) Error![]u8 {
 
 /// The caller owns the returned slice. Omits null optional fields.
 fn jsonAlloc(alloc: std.mem.Allocator, value: anytype) Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
+    var wiping: secret_mod.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer out.deinit();
     const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
     // The allocating writer fails only when it cannot allocate.

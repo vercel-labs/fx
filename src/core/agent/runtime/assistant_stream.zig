@@ -12,6 +12,7 @@ const io_mod = @import("../../shared/io.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const worker_runtime = @import("../worker_runtime.zig");
+const agent_stream_provider = @import("../stream_provider.zig");
 const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../../builtins/tools.zig")
 else
@@ -178,6 +179,8 @@ pub const StreamChunkContext = struct {
     alloc: Allocator = std.heap.c_allocator,
     saw_visible_text: bool = false,
     saw_tool_start: bool = false,
+    saw_reasoning_delta: bool = false,
+    saw_tool_input_delta: bool = false,
     /// A tool with no row of its own, such as a provider's code execution,
     /// started after text. That text stays buffered as it was; the next text
     /// starts a new paragraph after it (`streamAssistantChunk`).
@@ -339,6 +342,8 @@ pub const StreamChunkContext = struct {
         self.response_language_accepted = false;
         self.response_language_next_probe_bytes = 5;
         self.saw_tool_start = false;
+        self.saw_reasoning_delta = false;
+        self.saw_tool_input_delta = false;
         self.answer_after_tool_pending = false;
         self.paragraph_break_pending = false;
         self.tool_starts.clear();
@@ -349,6 +354,33 @@ pub const StreamChunkContext = struct {
         self.streamed_output_bytes = 0;
         self.published_phase = null;
         try sendAssistantTail(self);
+    }
+
+    /// Records delivered provider stream events that carry partial model output
+    /// so an auth-rejection replay never repeats a response once output was
+    /// emitted (S-18). Keep this switch exhaustive so new event variants are
+    /// classified explicitly.
+    pub fn markEventDelivered(self: *StreamChunkContext, event: agent_stream_provider.Event) void {
+        switch (event) {
+            .reasoning_delta => |chunk| if (chunk.len > 0) {
+                self.saw_reasoning_delta = true;
+            },
+            .tool_input_delta => |chunk| if (chunk.len > 0) {
+                self.saw_tool_input_delta = true;
+            },
+            .tool_input_progress => |progress| if (progress.arguments.len > 0) {
+                self.saw_tool_input_delta = true;
+            },
+            .tool_started, .provider_tool_result => self.saw_tool_start = true,
+            .content_delta, .reasoning_started => {},
+        }
+    }
+
+    pub fn hasDeliveredPartialOutput(self: *const StreamChunkContext) bool {
+        return self.saw_tool_start or
+            self.saw_reasoning_delta or
+            self.saw_tool_input_delta or
+            self.interruption_source_or("").len > 0;
     }
 
     pub fn accepted_source(self: *const StreamChunkContext) []const u8 {
@@ -457,6 +489,7 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
 pub fn onStreamReasoningChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.markModelOutput();
+    stream_ctx.markEventDelivered(.{ .reasoning_delta = chunk });
     stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .thinking);
     if (stream_ctx.token_progress) |progress| {
@@ -509,6 +542,7 @@ pub fn endToolsPhase(stream_ctx: *StreamChunkContext) void {
 
 pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    stream_ctx.markEventDelivered(.{ .tool_input_delta = chunk });
     stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .running);
     if (stream_ctx.token_progress) |progress| {
@@ -522,6 +556,7 @@ pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
 /// names its subagent as soon as they hold the name.
 pub fn onStreamToolInputProgress(ctx: *anyopaque, tool_id: []const u8, arguments: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
+    stream_ctx.markEventDelivered(.{ .tool_input_progress = .{ .id = tool_id, .arguments = arguments } });
     stream_ctx.provisional_statuses.observeArguments(
         stream_ctx.hooks,
         stream_ctx.alloc,
@@ -1778,6 +1813,52 @@ test "a reasoning start says Thinking once and is the first output, with no thou
     onStreamReasoningChunk(&plain_ctx, "reasoning");
     onStreamContentChunk(&plain_ctx, "answer\n");
     try std.testing.expectEqualSlices(types.TurnTokenProgress, plain_capture.token_progress_updates.items, capture.token_progress_updates.items);
+}
+
+test "StreamChunkContext tracks reasoning and tool-input partial output and resets both" {
+    const alloc = std.testing.allocator;
+    var capture = StreamCapture{};
+    defer capture.deinit(alloc);
+    const hook_set = capture.hooks();
+    var stream_ctx = StreamChunkContext{
+        .hooks = &hook_set,
+        .turn_id = 19,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    try std.testing.expect(!stream_ctx.hasDeliveredPartialOutput());
+    onStreamReasoningChunk(&stream_ctx, "");
+    onStreamToolInputChunk(&stream_ctx, "");
+    try std.testing.expect(!stream_ctx.hasDeliveredPartialOutput());
+
+    onStreamReasoningChunk(&stream_ctx, "thinking");
+    try std.testing.expect(stream_ctx.saw_reasoning_delta);
+    try std.testing.expect(!stream_ctx.saw_tool_input_delta);
+    try std.testing.expect(stream_ctx.hasDeliveredPartialOutput());
+
+    try stream_ctx.beginRecoveryAttempt();
+    try std.testing.expect(!stream_ctx.saw_reasoning_delta);
+    try std.testing.expect(!stream_ctx.saw_tool_input_delta);
+    try std.testing.expect(!stream_ctx.hasDeliveredPartialOutput());
+
+    onStreamToolInputChunk(&stream_ctx, "{\"path\":\"a.zig\"}");
+    try std.testing.expect(!stream_ctx.saw_reasoning_delta);
+    try std.testing.expect(stream_ctx.saw_tool_input_delta);
+    try std.testing.expect(stream_ctx.hasDeliveredPartialOutput());
+
+    try stream_ctx.beginRecoveryAttempt();
+    try std.testing.expect(!stream_ctx.saw_tool_input_delta);
+    try std.testing.expect(!stream_ctx.hasDeliveredPartialOutput());
+
+    stream_ctx.markEventDelivered(.{ .tool_input_progress = .{ .id = "call_1", .arguments = "{\"k\":1}" } });
+    try std.testing.expect(stream_ctx.saw_tool_input_delta);
+    try std.testing.expect(stream_ctx.hasDeliveredPartialOutput());
+
+    try stream_ctx.beginRecoveryAttempt();
+    stream_ctx.markEventDelivered(.{ .reasoning_delta = "step" });
+    try std.testing.expect(stream_ctx.saw_reasoning_delta);
+    try std.testing.expect(stream_ctx.hasDeliveredPartialOutput());
 }
 
 const PresentationEntry = enum { text, table, code_block, thematic_rule };

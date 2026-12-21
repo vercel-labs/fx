@@ -1001,6 +1001,35 @@ test "capability refresh does not retain a catalog for changed access" {
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
 }
 
+test "capability refresh reloads and drops stale catalog when account, team, or credential changes" {
+    const alloc = std.testing.allocator;
+    const acct_1 = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_1");
+    const acct_2 = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_2");
+    const team_2 = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_2", "acct_test_1");
+    const token_b = credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", "acct_test_1");
+
+    var fake = FakeCatalog{ .outcome = .ready };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+
+    try resolver.refreshIfDue(alloc, fake.provider(), .{ .endpoint = "https://example.invalid", .access = acct_1 });
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    // Identical access reuses the cached catalog.
+    try resolver.refreshIfDue(alloc, fake.provider(), .{ .endpoint = "https://example.invalid", .access = acct_1 });
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+
+    for ([_]credentials.CatalogAccess{ acct_2, team_2, token_b }, 0..) |next_access, index| {
+        fake.outcome = .ready;
+        try resolver.refreshIfDue(alloc, fake.provider(), .{ .endpoint = "https://example.invalid", .access = next_access });
+        try std.testing.expectEqual(@as(usize, 2 + index * 2), fake.calls);
+        try std.testing.expect(resolver.catalogEntries() != null);
+        fake.outcome = .unavailable;
+        try resolver.refreshIfDue(alloc, fake.provider(), .{ .endpoint = "https://example.invalid", .access = acct_1 });
+        try std.testing.expectEqual(@as(usize, 3 + index * 2), fake.calls);
+        try std.testing.expect(resolver.catalogEntries() == null);
+    }
+}
+
 test "capability refresh keys host-managed catalogs by provider" {
     const alloc = std.testing.allocator;
     var fake = FakeCatalog{ .outcome = .ready };

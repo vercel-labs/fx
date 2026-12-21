@@ -15,9 +15,11 @@ const State = struct {
     stderr_enabled: bool = false,
     scope_filter: ?[]u8 = null,
     file_path: ?[]u8 = null,
+    write_count: u64 = 0,
 };
 
 const default_log_max_bytes: u64 = 2 * 1024 * 1024;
+const rollover_check_interval: u64 = 256;
 const max_trace_line_bytes: usize = 64 * 1024;
 
 pub const Options = struct {
@@ -42,6 +44,7 @@ pub const TraceContext = struct {
 var state_mutex: std.Io.Mutex = .init;
 var state: State = .{};
 var enabled_atomic = std.atomic.Value(bool).init(false);
+var shutting_down: std.atomic.Value(bool) = .init(false);
 var next_turn_id = std.atomic.Value(u64).init(1);
 var next_step_id = std.atomic.Value(u64).init(1);
 var next_subagent_id = std.atomic.Value(u64).init(1);
@@ -55,24 +58,28 @@ pub fn configureFromEnv(alloc: Allocator, workspace_root: []const u8) void {
 }
 
 pub fn shutdown() void {
-    if (!state.configured) return;
+    shutting_down.store(true, .release);
+    enabled_atomic.store(false, .release);
 
     const zio = io_mod.getIo();
     state_mutex.lockUncancelable(zio);
     defer state_mutex.unlock(zio);
 
+    if (!state.configured) return;
     if (state.scope_filter) |filter| std.heap.c_allocator.free(filter);
     if (state.file_path) |path| std.heap.c_allocator.free(path);
-    enabled_atomic.store(false, .release);
     state = .{};
 }
 
-pub fn activeLogPath() ?[]const u8 {
+/// Returns an owned copy of the active trace log file path, or `null` when
+/// file tracing is off. Caller owns the returned slice and frees it with `alloc`.
+pub fn activeLogPathAlloc(alloc: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
     if (comptime !trace_compiled_in) return null;
     const zio = io_mod.getIo();
     state_mutex.lockUncancelable(zio);
     defer state_mutex.unlock(zio);
-    return state.file_path;
+    const path = state.file_path orelse return null;
+    return try alloc.dupe(u8, path);
 }
 
 pub fn nextTurnId() u64 {
@@ -995,6 +1002,7 @@ pub fn configure(options: Options) !void {
         defer state_mutex.unlock(zio);
 
         if (state.configured) return;
+        shutting_down.store(false, .release);
         state.configured = true;
         state.stderr_enabled = options.stderr_enabled;
 
@@ -1028,22 +1036,24 @@ fn prepareTraceFile(zio: std.Io, path: []const u8) !void {
     rotateIfTooLargeFile(zio, file, default_log_max_bytes);
 }
 
-/// Truncates the open trace file once it passes `max_bytes`. The size is read and
+/// Truncates the open trace file once it reaches `max_bytes`. The size is read and
 /// the file is cut through the same descriptor, so they cannot disagree.
 fn rotateIfTooLargeFile(zio: std.Io, file: std.Io.File, max_bytes: u64) void {
     const stat = file.stat(zio) catch return;
-    if (stat.size <= max_bytes) return;
+    if (stat.size < max_bytes) return;
     // A failed truncate keeps the old contents; logging goes on.
     file.setLength(zio, 0) catch {};
 }
 
 fn isEnabled() bool {
     if (comptime !trace_compiled_in) return false;
+    if (shutting_down.load(.acquire)) return false;
     return enabled_atomic.load(.acquire);
 }
 
 pub fn isScopeEnabled(scope: []const u8) bool {
     if (comptime !trace_compiled_in) return false;
+    if (shutting_down.load(.acquire)) return false;
     if (!enabled_atomic.load(.acquire)) return false;
     const zio = io_mod.getIo();
     state_mutex.lockUncancelable(zio);
@@ -1054,21 +1064,37 @@ pub fn isScopeEnabled(scope: []const u8) bool {
 }
 
 fn writeLine(line: []const u8) void {
+    if (shutting_down.load(.acquire)) return;
     const zio = io_mod.getIo();
-    state_mutex.lockUncancelable(zio);
-    defer state_mutex.unlock(zio);
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var path_len: usize = 0;
+    var stderr_enabled = false;
+    var check_rollover = false;
+    {
+        state_mutex.lockUncancelable(zio);
+        defer state_mutex.unlock(zio);
 
-    if (!state.enabled) return;
+        if (!state.enabled or shutting_down.load(.acquire)) return;
+        stderr_enabled = state.stderr_enabled;
+        if (state.file_path) |path| {
+            if (path.len > 0 and path.len <= path_buf.len) {
+                @memcpy(path_buf[0..path.len], path);
+                path_len = path.len;
+                state.write_count +%= 1;
+                check_rollover = (state.write_count % rollover_check_interval) == 0;
+            }
+        }
+    }
 
-    if (state.stderr_enabled) {
+    if (stderr_enabled) {
         std.debug.print("{s}", .{line});
     }
-    if (state.file_path) |path| {
-        appendLineToFile(zio, path, line);
+    if (path_len > 0 and !shutting_down.load(.acquire)) {
+        appendLineToFile(zio, path_buf[0..path_len], line, check_rollover);
     }
 }
 
-fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
+fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8, check_rollover: bool) void {
     // The open and the write are cancelation points that drop the line on `error.Canceled` and use up the cancel
     // meant for the calling task; blocked, the cancel waits for the task's next cancelation point.
     const before = zio.swapCancelProtection(.blocked);
@@ -1077,6 +1103,7 @@ fn appendLineToFile(zio: std.Io, path: []const u8, line: []const u8) void {
     defer file.close(zio);
     file.lock(zio, .exclusive) catch return;
     defer file.unlock(zio);
+    if (check_rollover) rotateIfTooLargeFile(zio, file, default_log_max_bytes);
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
     // A failed write loses one trace line; the trace is best effort.
     file.writeStreamingAll(zio, line) catch {};
@@ -1503,7 +1530,9 @@ test "trace log refuses a FIFO at startup without blocking" {
     defer resetForTest();
     try configureForTest(alloc, fifo);
     try std.testing.expect(!isEnabled());
-    try std.testing.expect(activeLogPath() == null);
+    const active = try activeLogPathAlloc(alloc);
+    defer if (active) |p| alloc.free(p);
+    try std.testing.expect(active == null);
 }
 
 test "trace log refuses a symlink to a FIFO without blocking" {
@@ -1523,7 +1552,9 @@ test "trace log refuses a symlink to a FIFO without blocking" {
     defer resetForTest();
     try configureForTest(alloc, link);
     try std.testing.expect(!isEnabled());
-    try std.testing.expect(activeLogPath() == null);
+    const active = try activeLogPathAlloc(alloc);
+    defer if (active) |p| alloc.free(p);
+    try std.testing.expect(active == null);
 }
 
 test "trace log refuses a FIFO that has a reader open" {
@@ -1561,7 +1592,9 @@ test "refused trace file still starts the stderr sink" {
     defer resetForTest();
     try configure(.{ .file_path = fifo, .stderr_enabled = true });
     try std.testing.expect(isEnabled());
-    try std.testing.expect(activeLogPath() == null);
+    const active = try activeLogPathAlloc(alloc);
+    defer if (active) |p| alloc.free(p);
+    try std.testing.expect(active == null);
 }
 
 test "oversized trace log is truncated in place before the first line" {
@@ -2087,4 +2120,55 @@ test "packed trace {t} defers error-name lookup past enabled and scope checks an
 
     // 1 + 2 + 1 = 4 deferred error-name lookups across the three enabled {t} lines.
     try std.testing.expectEqual(before_enabled + 4, testDeferredErrorNameCount());
+}
+
+test "activeLogPathAlloc returns an owned copy, shutting_down drops writes, and 256th write rolls over at 2 MiB" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmpRoot(alloc, tmp);
+    defer alloc.free(root);
+    const path = try tmpPath(alloc, root, "rollover.log");
+    defer alloc.free(path);
+
+    resetForTest();
+    defer resetForTest();
+    try std.testing.expectEqual(@as(?[]u8, null), try activeLogPathAlloc(alloc));
+    try std.testing.expect(shutting_down.load(.acquire));
+
+    try configureForTest(alloc, path);
+    try std.testing.expect(!shutting_down.load(.acquire));
+    const owned = (try activeLogPathAlloc(alloc)) orelse return error.TestExpectedEqual;
+    defer alloc.free(owned);
+    try std.testing.expectEqualStrings(path, owned);
+
+    // Fill the file to exactly 2 MiB. The first write does not roll over yet.
+    const full = try alloc.alloc(u8, default_log_max_bytes);
+    defer alloc.free(full);
+    @memset(full, 'z');
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "rollover.log", .data = full });
+    logf("test", "before rollover", .{});
+    const stat_before = try tmp.dir.statFile(std.testing.io, "rollover.log", .{});
+    try std.testing.expect(stat_before.size > default_log_max_bytes);
+
+    // Advance write_count to 255 under state_mutex so the next write is the 256th.
+    const zio = io_mod.getIo();
+    state_mutex.lockUncancelable(zio);
+    state.write_count = rollover_check_interval - 1;
+    state_mutex.unlock(zio);
+    logf("test", "after periodic rollover", .{});
+    const after_rollover = try readFileForTest(alloc, path);
+    defer alloc.free(after_rollover);
+    try std.testing.expect(std.mem.find(u8, after_rollover, "after periodic rollover") != null);
+    try std.testing.expect(std.mem.find(u8, after_rollover, "zzzz") == null);
+
+    // shutdown() sets shutting_down, clears activeLogPathAlloc, and drops writes.
+    shutdown();
+    try std.testing.expect(shutting_down.load(.acquire));
+    try std.testing.expectEqual(@as(?[]u8, null), try activeLogPathAlloc(alloc));
+    logf("test", "dropped after shutdown", .{});
+    writeLine("raw dropped after shutdown\n");
+    const after_shutdown = try readFileForTest(alloc, path);
+    defer alloc.free(after_shutdown);
+    try std.testing.expectEqualStrings(after_rollover, after_shutdown);
 }

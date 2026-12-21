@@ -3480,9 +3480,16 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "auth")) return false;
             const picker = app.auth.pickerView();
             if (!picker.active) return false;
-            cancelPromptRetryAfterAuth(app, agent);
-            if (picker.stage == .root and picker.include_skip) app.auth.skipOnboarding();
-            return app.auth.popPickerStage(app.alloc);
+            const closing_root = picker.stage == .root;
+            if (closing_root and picker.include_skip) app.auth.skipOnboarding();
+            const popped = app.auth.popPickerStage(app.alloc);
+            // Keep pending and held prompts intact when Esc steps back out of a
+            // nested stage (including `.sign_in` launched from `/login` and
+            // `.change_team`); cancel auth retry only when closing `.root` (R3.8).
+            if (popped and closing_root and !app.auth.pickerView().active) {
+                cancelPromptRetryAfterAuth(app, agent);
+            }
+            return popped;
         }
 
         fn cancelPromptRetryAfterAuth(app: *App, agent: *AppAgent) void {
@@ -7196,7 +7203,7 @@ test "Ctrl+C and Ctrl+D on whatever the footer's menu block shows over a running
                         const back = routingPickerStageBack(stage);
                         try std.testing.expectEqual(back != null, app.auth.pickerView().active);
                         if (back) |back_stage| try std.testing.expectEqual(back_stage, app.auth.pickerView().stage);
-                        try std.testing.expect(!app.prompt_retry_after_auth);
+                        try std.testing.expectEqual(stage != .root, app.prompt_retry_after_auth);
                     },
                     else => try std.testing.expect(!routingSurfaceOpen(&app, surface)),
                 }

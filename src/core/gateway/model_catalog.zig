@@ -10,6 +10,7 @@ const sort_utils = @import("../shared/sort_utils.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const View = enum {
     full,
@@ -133,6 +134,9 @@ pub const AccessMetadata = struct {
     source: ?credentials.Source,
     public_only_reason: ?credentials.CatalogPublicOnlyReason,
     private_models_may_be_hidden: bool,
+    /// SHA-256 digest over the length-framed access scope (never stores raw
+    /// credential bytes, R4.8). Defaulted so literal fixtures stay compatible.
+    scope_digest: [32]u8 = @splat(0),
 
     pub fn init(access: credentials.CatalogAccess) AccessMetadata {
         const public_only_reason = access.publicOnlyReason();
@@ -141,7 +145,49 @@ pub const AccessMetadata = struct {
             .source = access.credentialSource(),
             .public_only_reason = public_only_reason,
             .private_models_may_be_hidden = public_only_reason != null,
+            .scope_digest = scopeDigest(access),
         };
+    }
+
+    fn updateFramed(hash: *Sha256, bytes: []const u8) void {
+        var len_bytes: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_bytes, @as(u64, bytes.len), .little);
+        hash.update(&len_bytes);
+        hash.update(bytes);
+    }
+
+    fn updateOptionalFramed(hash: *Sha256, bytes: ?[]const u8) void {
+        if (bytes) |value| {
+            hash.update(&.{1});
+            updateFramed(hash, value);
+        } else {
+            hash.update(&.{0});
+        }
+    }
+
+    fn scopeDigest(access: credentials.CatalogAccess) [32]u8 {
+        var hash = Sha256.init(.{});
+        switch (access) {
+            .public_only => |reason| {
+                hash.update("public\x00");
+                updateFramed(&hash, @tagName(reason));
+                updateOptionalFramed(&hash, if (access.credentialSource()) |source| @tagName(source) else null);
+            },
+            .host_managed => {
+                hash.update("host_managed\x00");
+            },
+            .authenticated => |auth| {
+                hash.update("authenticated\x00");
+                updateFramed(&hash, @tagName(auth.source));
+                updateOptionalFramed(&hash, auth.account_id);
+                updateOptionalFramed(&hash, auth.team_context);
+                updateFramed(&hash, auth.credential);
+                hash.update(if (auth.authority == .explicit) &.{1} else &.{0});
+            },
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest;
     }
 };
 
@@ -1436,4 +1482,37 @@ test "picker keeps its highlights first and every Token Pass mark" {
         } else return error.TestExpectedModel;
         try std.testing.expectEqual(candidate.token_pass, kept.token_pass);
     }
+}
+
+test "AccessMetadata scope_digest distinguishes source, account, team, credential, and authority" {
+    const base = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_1"));
+    const same = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_1"));
+    const other_account = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_2"));
+    const no_account = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", null));
+    const other_team = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_2", "acct_test_1"));
+    const other_token = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", "acct_test_1"));
+    const explicit = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_1").withExplicitAuthority());
+    const api_key = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "token-a", "team_1", "acct_test_1"));
+    const stored_key = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.stored_key, "token-a", "team_1", "acct_test_1"));
+    const split_a = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_c", "acct_ab"));
+    const split_b = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_bc", "acct_a"));
+    const public_none = AccessMetadata.init(.{ .public_only = .no_credential });
+    const public_fx = AccessMetadata.init(.{ .public_only = .{ .credential_refresh_required = .fx_login } });
+    const public_codex = AccessMetadata.init(.{ .public_only = .{ .credential_refresh_required = .chatgpt_subscription } });
+    const host_managed = AccessMetadata.init(.host_managed);
+    const zero: [32]u8 = @splat(0);
+
+    try std.testing.expectEqualSlices(u8, &base.scope_digest, &same.scope_digest);
+    try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &zero));
+    try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &other_account.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &no_account.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &other_team.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &other_token.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &explicit.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &api_key.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &api_key.scope_digest, &stored_key.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &split_a.scope_digest, &split_b.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &public_none.scope_digest, &host_managed.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &public_none.scope_digest, &public_fx.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &public_fx.scope_digest, &public_codex.scope_digest));
 }

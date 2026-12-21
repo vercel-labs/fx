@@ -142,6 +142,10 @@ comptime {
     std.debug.assert(optional_field_names.len + 1 == field_names.len);
 }
 
+/// Maximum wall-clock lifetime trusted for a persisted lease so a backward NTP
+/// jump or corrupt timestamp cannot pin a revocation entry indefinitely.
+const max_persisted_lease_ms: i64 = 5 * 60 * 1000;
+
 /// The fx that is sending a sign-out now, until `until_ms` on the wall clock.
 /// `keep` returns the one it takes, so its sender can give it back (`release`).
 pub const Lease = struct {
@@ -156,7 +160,17 @@ pub const Lease = struct {
 
     /// Whether a live fx, this one included, holds it now.
     fn live(self: Lease, alloc: Allocator, now_ms: i64) bool {
-        return self.until_ms > now_ms and processAlive(alloc, self.pid);
+        // `pid == 0` represents an unknown PID (e.g. wasm/windows or corrupt record)
+        // and is never treated as live or self-owned.
+        if (self.pid <= 0) return false;
+        return self.until_ms > now_ms and self.until_ms <= now_ms +| max_persisted_lease_ms and processAlive(alloc, self.pid);
+    }
+
+    /// Whether `self` and `other` denote the same self-owned lease.
+    /// `pid <= 0` represents an unknown PID and is never treated as self-owned.
+    fn matchesOwned(self: Lease, other: Lease) bool {
+        if (self.pid <= 0 or other.pid <= 0) return false;
+        return std.meta.eql(self, other);
     }
 };
 
@@ -272,7 +286,7 @@ const List = struct {
     /// that retry tells it too.
     fn endTelling(self: *List, lease: Lease, end: DroppedEnd) bool {
         const held = self.telling orelse return false;
-        if (!std.meta.eql(held.lease, lease)) return false;
+        if (!held.lease.matchesOwned(lease)) return false;
         if (end == .told) self.dropped -|= held.count;
         self.telling = null;
         return true;
@@ -384,6 +398,9 @@ fn parse(alloc: Allocator, bytes: []const u8) !List {
     if (held_count != 0 and teller_pid != 0) {
         list.telling = .{ .count = held_count, .lease = .{ .pid = teller_pid, .until_ms = telling_until_ms } };
     }
+    const top_pid = try integerField(object, "sender_pid");
+    const top_until_ms = try integerField(object, "sending_until_ms");
+    const top_lease: ?Lease = if (top_pid != 0) .{ .pid = top_pid, .until_ms = top_until_ms } else null;
     for (entries.array.items) |item| {
         if (item != .object) return error.InvalidKeptSignOuts;
         const saved_at = item.object.get("saved_at_ms") orelse return error.InvalidKeptSignOuts;
@@ -396,7 +413,11 @@ fn parse(alloc: Allocator, bytes: []const u8) !List {
         if (list.find(tokens.refresh_token) != null) continue;
         var entry = try Entry.init(alloc, saved_at.integer, tokens);
         errdefer entry.deinit(alloc);
-        if (pid != 0) entry.lease = .{ .pid = pid, .until_ms = until_ms };
+        if (pid != 0) {
+            entry.lease = .{ .pid = pid, .until_ms = until_ms };
+        } else if (top_lease) |lease| {
+            entry.lease = lease;
+        }
         try list.entries.append(alloc, entry);
     }
     while (list.entries.items.len > max_entries) list.dropOldest(alloc);
@@ -734,9 +755,21 @@ const Mutation = struct {
     fn loadKeychainList(self: *Mutation, alloc: Allocator, keychain: KeychainBackend) !List {
         self.restamp();
         const bytes = (keychain.load_fn(keychain.context, alloc) catch |err| switch (err) {
+            error.KeychainItemNotFound => null,
             error.StreamTooLong => return self.dropUnreadable(err),
             else => return err,
-        }) orelse return .{};
+        }) orelse {
+            // A marker with no backing Keychain item comes from a crash between
+            // writing the marker and storing (or between deleting the item and
+            // removing the marker). Clean up the stale marker under the lock.
+            const marker_name = self.place.source.files().keychain_marker;
+            if (marker_name.len != 0) {
+                self.deleteFile(marker_name) catch |err| {
+                    debug_trace.logf("auth", "stale kept sign-outs marker not removed source={t} err={s}", .{ self.place.source, @errorName(err) });
+                };
+            }
+            return .{};
+        };
         defer secret.zeroAndFree(alloc, bytes);
         return parse(alloc, bytes) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -779,7 +812,10 @@ const Mutation = struct {
 
     fn verifyKeychainWrite(self: *Mutation, alloc: Allocator, keychain: KeychainBackend, expected: []const u8) !void {
         self.restamp();
-        const persisted = (try keychain.load_fn(keychain.context, alloc)) orelse return error.KeptSignOutsKeychainWriteMismatch;
+        const persisted = (keychain.load_fn(keychain.context, alloc) catch |err| switch (err) {
+            error.KeychainItemNotFound => return error.KeptSignOutsKeychainWriteMismatch,
+            else => return err,
+        }) orelse return error.KeptSignOutsKeychainWriteMismatch;
         defer secret.zeroAndFree(alloc, persisted);
         if (!std.mem.eql(u8, expected, persisted)) return error.KeptSignOutsKeychainWriteMismatch;
     }
@@ -791,12 +827,24 @@ const Mutation = struct {
         const text = try fittedText(alloc, self.place.source, list);
         defer secret.zeroAndFree(alloc, text);
         if (self.place.keychain) |keychain| {
+            // Write the marker before storing the Keychain item so a crash
+            // between the two leaves a stale marker (cleaned up on read)
+            // instead of an orphaned unreferenced Keychain secret (J-11).
+            const marker_name = self.place.source.files().keychain_marker;
+            const created_marker = !(fileExistsInDir(self.fx_dir.dir, marker_name) catch true);
+            var committed = false;
+            try io_mod.durableReplaceVerified(alloc, &self.fx_dir, marker_name, "1\n");
+            errdefer if (created_marker and !committed) {
+                self.deleteFile(marker_name) catch |err| {
+                    debug_trace.logf("auth", "kept sign-outs marker cleanup failed source={t} err={s}", .{ self.place.source, @errorName(err) });
+                };
+            };
             self.restamp();
             try keychain.store_fn(keychain.context, text);
             if (self.legacy_file_present) {
                 try self.verifyKeychainWrite(alloc, keychain, text);
             }
-            try io_mod.durableReplaceVerified(alloc, &self.fx_dir, self.place.source.files().keychain_marker, "1\n");
+            committed = true;
             if (self.legacy_file_present) {
                 try self.deleteFile(self.place.source.files().record);
                 self.legacy_file_present = false;
@@ -897,7 +945,7 @@ pub fn release(alloc: Allocator, source: Source, refresh_token: []const u8, leas
 
 /// `release`, at `place`.
 pub fn releaseIn(alloc: Allocator, place: Place, refresh_token: []const u8, lease: Lease) void {
-    releaseLease(alloc, place, lease, .{ .refresh_token = refresh_token });
+    releaseLease(alloc, place, lease, refresh_token);
 }
 
 fn keepAt(alloc: Allocator, place: Place, tokens: Tokens, now_ms: i64, lease: ?Lease) !void {
@@ -973,6 +1021,7 @@ fn forgetAt(alloc: Allocator, place: Place, refresh_token: []const u8) !void {
 pub fn retryable(err: anyerror) bool {
     return switch (err) {
         error.RevocationEndpointMissing,
+        error.InvalidRevocationEndpoint,
         error.InvalidE2EOAuthEndpoint,
         error.InvalidE2EOAuthIssuer,
         error.KeptSignOutUnusable,
@@ -1040,107 +1089,185 @@ pub fn retry(alloc: Allocator, source: Source, revoker: Revoker, before: ?oauth.
 
 /// `retry`, at `place`.
 pub fn retryIn(alloc: Allocator, place: Place, revoker: Revoker, before: ?oauth.BeforeRevocation) RetryOutcome {
-    return retryAt(alloc, place, io_mod.milliTimestamp(), revoker, before) catch |err| {
+    return retryWithClock(alloc, place, io_mod.milliTimestamp(), true, revoker, before) catch |err| {
         debug_trace.logf("auth", "kept sign-outs not retried source={t} err={s}", .{ place.source, @errorName(err) });
         return .{ .failed = true };
     };
 }
 
+/// Identifies a sign-out queued for a single `retry` pass without holding a
+/// lease on it until this retry is actually about to send it.
+const Candidate = struct {
+    refresh_token: []u8,
+    server_url: []u8,
+
+    fn init(alloc: Allocator, entry: Entry) Allocator.Error!Candidate {
+        const refresh_token = try alloc.dupe(u8, entry.refresh_token);
+        errdefer secret.zeroAndFree(alloc, refresh_token);
+        const server_url: []u8 = if (entry.server_url.len != 0) try alloc.dupe(u8, entry.server_url) else &.{};
+        return .{ .refresh_token = refresh_token, .server_url = server_url };
+    }
+
+    fn deinit(self: *Candidate, alloc: Allocator) void {
+        secret.zeroAndFree(alloc, self.refresh_token);
+        secret.zeroAndFree(alloc, self.server_url);
+        self.* = undefined;
+    }
+};
+
 fn retryAt(alloc: Allocator, place: Place, now_ms: i64, revoker: Revoker, before: ?oauth.BeforeRevocation) !RetryOutcome {
+    return retryWithClock(alloc, place, now_ms, false, revoker, before);
+}
+
+fn retryWithClock(
+    alloc: Allocator,
+    place: Place,
+    now_ms: i64,
+    live_clock: bool,
+    revoker: Revoker,
+    before: ?oauth.BeforeRevocation,
+) !RetryOutcome {
     if (!try place.recordExists()) return .{};
-    const lease: Lease = .mine(place.source, now_ms);
-    var kept = blk: {
+    var outcome: RetryOutcome = .{};
+    var candidates: std.ArrayList(Candidate) = .empty;
+    defer {
+        for (candidates.items) |*candidate| candidate.deinit(alloc);
+        candidates.deinit(alloc);
+    }
+    const first: Entry = (blk: {
         var mutation = (try Mutation.begin(place, .existing)) orelse return .{};
         defer mutation.deinit();
         var list = try mutation.load(alloc);
         defer list.deinit(alloc);
         var changed = list.expire(alloc, place.source, now_ms);
-        var claimed: List = .{};
-        errdefer claimed.deinit(alloc);
+        var claimed: ?Entry = null;
+        errdefer if (claimed) |*entry| entry.deinit(alloc);
+        // Lease only the first unleased entry now; remaining candidates stay
+        // unleased so another retry (such as CLI logout) can send them and each
+        // entry gets a fresh send budget right before its own request.
         for (list.entries.items) |*entry| {
             if (entry.beingSent(alloc, now_ms)) continue;
-            entry.lease = lease;
-            // A copy the list could not take holds the tokens, so it is wiped
-            // and freed here (R4.8).
-            var copy = try entry.clone(alloc);
-            errdefer copy.deinit(alloc);
-            try claimed.entries.append(alloc, copy);
-            changed = true;
+            if (claimed == null) {
+                entry.lease = .mine(place.source, now_ms);
+                claimed = try entry.clone(alloc);
+                changed = true;
+            } else {
+                var candidate = try Candidate.init(alloc, entry.*);
+                errdefer candidate.deinit(alloc);
+                try candidates.append(alloc, candidate);
+            }
         }
         // The dropped count stays in the record, held for this retry, so an
         // fx that dies before its caller tells it leaves it for the next one.
-        claimed.dropped = list.claimDropped(alloc, lease, now_ms);
-        if (changed or claimed.dropped != 0 or mutation.legacy_file_present) try mutation.save(alloc, &list);
+        const dropped_lease: Lease = .mine(place.source, now_ms);
+        outcome.dropped = list.claimDropped(alloc, dropped_lease, now_ms);
+        if (outcome.dropped != 0) outcome.dropped_lease = dropped_lease;
+        if (changed or outcome.dropped != 0 or mutation.dropped_unreadable or mutation.legacy_file_present) {
+            try mutation.save(alloc, &list);
+        }
         break :blk claimed;
-    };
-    defer kept.deinit(alloc);
+    }) orelse return outcome;
 
-    var outcome: RetryOutcome = .{ .dropped = kept.dropped, .dropped_lease = if (kept.dropped != 0) lease else null };
-    if (kept.entries.items.len == 0) return outcome;
     if (before) |notice| notice.run(notice.context);
     // The servers that failed this retry, by `server_url`: each one is likely
     // down, so its later sign-outs wait for the next retry. Codex, Grok, and
     // the fx login keep no server URL, so their first failure stops the
     // retry; one MCP server that fails leaves the others to go on.
-    var failed_servers: std.ArrayList([]const u8) = .empty;
-    defer failed_servers.deinit(alloc);
-    for (kept.entries.items) |entry| {
-        const skipped = for (failed_servers.items) |url| {
-            if (std.mem.eql(u8, url, entry.server_url)) break true;
-        } else false;
-        if (skipped) continue;
-        revoker.run(revoker.context, alloc, entry.asTokens()) catch |err| switch (retryable(err)) {
+    var failed_servers: std.ArrayList([]u8) = .empty;
+    defer {
+        for (failed_servers.items) |url| secret.zeroAndFree(alloc, url);
+        failed_servers.deinit(alloc);
+    }
+
+    var next_index: usize = 0;
+    var current: ?Entry = first;
+    while (current) |entry_value| {
+        current = null;
+        var entry = entry_value;
+        defer entry.deinit(alloc);
+        const entry_lease = entry.lease.?;
+        if (revoker.run(revoker.context, alloc, entry.asTokens())) |_| {
+            outcome.revoked += 1;
+            forgetAt(alloc, place, entry.refresh_token) catch |err| {
+                debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={s}", .{ place.source, @errorName(err) });
+            };
+        } else |err| switch (retryable(err)) {
             false => {
                 debug_trace.logf("auth", "kept sign-out dropped reason=unusable source={t} err={s}", .{ place.source, @errorName(err) });
                 forgetAt(alloc, place, entry.refresh_token) catch |forget_err| {
                     debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={s}", .{ place.source, @errorName(forget_err) });
                 };
-                continue;
             },
             true => {
                 debug_trace.logf("auth", "kept sign-out retry failed source={t} err={s}; it and its server's later ones stay kept", .{ place.source, @errorName(err) });
                 outcome.failed = true;
-                releaseLease(alloc, place, lease, .{ .server_url = entry.server_url });
-                failed_servers.append(alloc, entry.server_url) catch |append_err| {
+                releaseLease(alloc, place, entry_lease, entry.refresh_token);
+                const owned_url: []u8 = if (entry.server_url.len != 0)
+                    alloc.dupe(u8, entry.server_url) catch |append_err| {
+                        debug_trace.logf("auth", "kept sign-outs retry stopped source={t} err={s}; the rest stay kept", .{ place.source, @errorName(append_err) });
+                        return outcome;
+                    }
+                else
+                    &.{};
+                failed_servers.append(alloc, owned_url) catch |append_err| {
+                    secret.zeroAndFree(alloc, owned_url);
                     debug_trace.logf("auth", "kept sign-outs retry stopped source={t} err={s}; the rest stay kept", .{ place.source, @errorName(append_err) });
                     return outcome;
                 };
-                continue;
             },
-        };
-        outcome.revoked += 1;
-        forgetAt(alloc, place, entry.refresh_token) catch |err| {
-            debug_trace.logf("auth", "kept sign-out not forgotten source={t} err={s}", .{ place.source, @errorName(err) });
-        };
+        }
+        while (next_index < candidates.items.len) {
+            const candidate = candidates.items[next_index];
+            next_index += 1;
+            const skipped = for (failed_servers.items) |url| {
+                if (std.mem.eql(u8, url, candidate.server_url)) break true;
+            } else false;
+            if (skipped) continue;
+            const step_now = if (live_clock) io_mod.milliTimestamp() else now_ms;
+            current = claimCandidate(alloc, place, candidate.refresh_token, step_now) catch |err| {
+                debug_trace.logf("auth", "kept sign-outs retry stopped step=claim source={t} err={s}; the rest stay kept", .{ place.source, @errorName(err) });
+                outcome.failed = true;
+                return outcome;
+            };
+            if (current != null) break;
+        }
     }
     return outcome;
 }
 
-/// The kept sign-outs whose lease a failed sender gives back.
-const Released = union(enum) {
-    /// Every one of a server's, once a retry's revocation there failed.
-    server_url: []const u8,
-    /// The one a logout or a cancelled sign-in sent.
-    refresh_token: []const u8,
-
-    fn has(self: Released, entry: Entry) bool {
-        return switch (self) {
-            .server_url => |url| std.mem.eql(u8, entry.server_url, url),
-            .refresh_token => |token| std.mem.eql(u8, entry.refresh_token, token),
-        };
+/// Takes a fresh per-entry lease on `refresh_token` if it is still kept and no
+/// live sender holds it. Returns a clone owned by the caller, or null.
+fn claimCandidate(alloc: Allocator, place: Place, refresh_token: []const u8, now_ms: i64) !?Entry {
+    var mutation = (try Mutation.begin(place, .existing)) orelse return null;
+    defer mutation.deinit();
+    var list = try mutation.load(alloc);
+    defer list.deinit(alloc);
+    const index = list.find(refresh_token) orelse {
+        if (mutation.dropped_unreadable or mutation.legacy_file_present) try mutation.save(alloc, &list);
+        return null;
+    };
+    const entry = &list.entries.items[index];
+    if (entry.beingSent(alloc, now_ms)) {
+        if (mutation.dropped_unreadable or mutation.legacy_file_present) try mutation.save(alloc, &list);
+        return null;
     }
-};
+    entry.lease = .mine(place.source, now_ms);
+    var copy = try entry.clone(alloc);
+    errdefer copy.deinit(alloc);
+    try mutation.save(alloc, &list);
+    return copy;
+}
 
-/// Gives back `lease` on the kept sign-outs `released` names once their
-/// revocation failed: no request sends them now, so the next retry, in this
-/// fx too, sends them again. A lease another sender took meanwhile stays.
-fn releaseLease(alloc: Allocator, place: Place, lease: Lease, released: Released) void {
-    releaseLeaseAt(alloc, place, lease, released) catch |err| {
+/// Gives back `lease` on the kept sign-out `refresh_token` once its revocation
+/// failed: no request sends it now, so the next retry, in this fx too, sends it
+/// again. A lease another sender took meanwhile stays.
+fn releaseLease(alloc: Allocator, place: Place, lease: Lease, refresh_token: []const u8) void {
+    releaseLeaseAt(alloc, place, lease, refresh_token) catch |err| {
         debug_trace.logf("auth", "kept sign-out lease not given back source={t} err={s}; it ends at its time", .{ place.source, @errorName(err) });
     };
 }
 
-fn releaseLeaseAt(alloc: Allocator, place: Place, lease: Lease, released: Released) !void {
+fn releaseLeaseAt(alloc: Allocator, place: Place, lease: Lease, refresh_token: []const u8) !void {
     var mutation = (try Mutation.begin(place, .existing)) orelse return;
     defer mutation.deinit();
     var list = try mutation.load(alloc);
@@ -1148,8 +1275,8 @@ fn releaseLeaseAt(alloc: Allocator, place: Place, lease: Lease, released: Releas
     var changed = false;
     for (list.entries.items) |*entry| {
         const held = entry.lease orelse continue;
-        if (!std.meta.eql(held, lease)) continue;
-        if (!released.has(entry.*)) continue;
+        if (!held.matchesOwned(lease)) continue;
+        if (!std.mem.eql(u8, entry.refresh_token, refresh_token)) continue;
         entry.lease = null;
         changed = true;
     }
@@ -2340,6 +2467,9 @@ const MemoryKeychain = struct {
     loads: usize = 0,
     fail_store: bool = false,
     corrupt_readback: bool = false,
+    return_not_found_on_missing: bool = false,
+    on_store: ?*const fn (?*anyopaque) anyerror!void = null,
+    on_store_ctx: ?*anyopaque = null,
 
     fn backend(self: *MemoryKeychain) KeychainBackend {
         return .{ .context = self, .load_fn = load, .store_fn = store, .delete_fn = delete };
@@ -2352,13 +2482,17 @@ const MemoryKeychain = struct {
     fn load(context: ?*anyopaque, alloc: Allocator) anyerror!?[]u8 {
         const self: *MemoryKeychain = @ptrCast(@alignCast(context.?));
         self.loads += 1;
-        const value = self.value orelse return null;
+        const value = self.value orelse {
+            if (self.return_not_found_on_missing) return error.KeychainItemNotFound;
+            return null;
+        };
         if (self.corrupt_readback and value.len > 1) return try alloc.dupe(u8, value[0 .. value.len - 1]);
         return try alloc.dupe(u8, value);
     }
 
     fn store(context: ?*anyopaque, value: []const u8) anyerror!void {
         const self: *MemoryKeychain = @ptrCast(@alignCast(context.?));
+        if (self.on_store) |hook| try hook(self.on_store_ctx);
         if (self.fail_store) return error.KeychainWriteFailed;
         if (self.value) |old| testing.allocator.free(old);
         self.value = try testing.allocator.dupe(u8, value);
@@ -2403,6 +2537,99 @@ test "a Keychain that refuses the write keeps nothing and leaves no marker" {
     const place: Place = .{ .source = .fx_login, .keychain = keychain.backend(), .parent = tmp.dir };
     try testing.expectError(error.KeychainWriteFailed, keepAt(testing.allocator, place, .{ .refresh_token = "r" }, 1, null));
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, keychain_marker));
+}
+
+test "Keychain save writes marker before store_fn and read cleans up stale marker on KeychainItemNotFound" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const Probe = struct {
+        tmp: *testing.TmpDir,
+        saw_marker_during_store: bool = false,
+
+        fn onStore(raw: ?*anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const mode = try recordMode(self.tmp, keychain_marker);
+            self.saw_marker_during_store = mode == 0o600;
+        }
+    };
+    var probe: Probe = .{ .tmp = &tmp };
+    var keychain: MemoryKeychain = .{
+        .return_not_found_on_missing = true,
+        .on_store = Probe.onStore,
+        .on_store_ctx = &probe,
+    };
+    defer keychain.deinit();
+    const place: Place = .{ .source = .fx_login, .keychain = keychain.backend(), .parent = tmp.dir };
+
+    try keepAt(testing.allocator, place, .{ .refresh_token = "r-order" }, 1, null);
+    try testing.expect(probe.saw_marker_during_store);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, keychain_marker));
+
+    // Simulate a crash between writing the marker and storing in the Keychain
+    // (or between deleting the item and removing the marker).
+    if (keychain.value) |old| testing.allocator.free(old);
+    keychain.value = null;
+    try testing.expect(try place.recordExists());
+
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    const loads_before = keychain.loads;
+    const outcome = try retryAt(testing.allocator, place, 2, fake.revoker(), null);
+    try testing.expect(!outcome.failed);
+    try testing.expectEqual(@as(usize, 0), outcome.revoked);
+    try testing.expectEqual(@as(u32, 0), outcome.dropped);
+    try testing.expectEqual(loads_before + 1, keychain.loads);
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, keychain_marker));
+    try testing.expect(!try place.recordExists());
+}
+
+test "retry leases one entry at a time so another retry can claim sibling entries, and parses legacy top-level leases" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .fx_login);
+    try keepAt(testing.allocator, place, .{ .refresh_token = "entry-a" }, 1, null);
+    try keepAt(testing.allocator, place, .{ .refresh_token = "entry-b" }, 2, null);
+
+    const Concurrent = struct {
+        var second_revoked: usize = 0;
+        var second_saw_a: bool = false;
+        var second_saw_b: bool = false;
+
+        fn during(fake: *FakeRevoker) anyerror!void {
+            var second: FakeRevoker = .{};
+            defer second.deinit();
+            const outcome = try retryAt(testing.allocator, fake.place.?, 11, second.revoker(), null);
+            second_revoked = outcome.revoked;
+            for (second.sent.items) |token| {
+                if (std.mem.eql(u8, token, "entry-a")) second_saw_a = true;
+                if (std.mem.eql(u8, token, "entry-b")) second_saw_b = true;
+            }
+        }
+    };
+    Concurrent.second_revoked = 0;
+    Concurrent.second_saw_a = false;
+    Concurrent.second_saw_b = false;
+
+    var first: FakeRevoker = .{ .during = Concurrent.during, .place = place };
+    defer first.deinit();
+    const outcome = try retryAt(testing.allocator, place, 10, first.revoker(), null);
+    try testing.expect(!outcome.failed);
+    try testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try testing.expectEqual(@as(usize, 1), first.sent.items.len);
+    try testing.expectEqualStrings("entry-a", first.sent.items[0]);
+    try testing.expectEqual(@as(usize, 1), Concurrent.second_revoked);
+    try testing.expect(!Concurrent.second_saw_a);
+    try testing.expect(Concurrent.second_saw_b);
+    try expectKept(place, &.{});
+
+    // Legacy record with top-level lease and an entry with its own lease both decode cleanly.
+    var parsed = try parse(
+        testing.allocator,
+        "{\"version\":1,\"sender_pid\":42,\"sending_until_ms\":900,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"legacy\"},{\"saved_at_ms\":2,\"refresh_token\":\"own\",\"sender_pid\":7,\"sending_until_ms\":500}]}",
+    );
+    defer parsed.deinit(testing.allocator);
+    try testing.expectEqual(@as(?Lease, .{ .pid = 42, .until_ms = 900 }), parsed.entries.items[0].lease);
+    try testing.expectEqual(@as(?Lease, .{ .pid = 7, .until_ms = 500 }), parsed.entries.items[1].lease);
 }
 
 test "a record that cannot be written keeps nothing and leaves what is there" {
@@ -2590,4 +2817,15 @@ test "a kept sign-out record parses or is refused on fuzzed bytes, and what pars
 
 test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").kept_sign_outs, kept_sign_outs_buffer_bytes);
+}
+
+test "Lease with pid 0 is treated as unknown and never self-owned" {
+    const unknown: Lease = .{ .pid = 0, .until_ms = 10_000 };
+    const negative: Lease = .{ .pid = -1, .until_ms = 10_000 };
+    const owned: Lease = .{ .pid = 42, .until_ms = 10_000 };
+    try testing.expect(!unknown.live(testing.allocator, 1_000));
+    try testing.expect(!unknown.matchesOwned(unknown));
+    try testing.expect(!unknown.matchesOwned(owned));
+    try testing.expect(!negative.matchesOwned(negative));
+    try testing.expect(owned.matchesOwned(owned));
 }

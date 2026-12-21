@@ -1409,7 +1409,8 @@ pub const SessionSink = union(enum) {
 };
 
 /// Puts into `next`, a whole session about to be saved, what the live session
-/// holds beside its history: `runtime`'s permissions and language, the time,
+/// holds beside its history: `runtime`'s permissions, language, and credential
+/// identity, the time,
 /// and the preferences the session keeps after `live`'s own choices, through
 /// the same rule every host keeps a run's choices by
 /// (`session_codec.runChoices`). Its history starts the context.
@@ -1419,6 +1420,7 @@ fn takeLive(alloc: Allocator, next: *session_codec.DurableSessionState, runtime:
     next.permission_state = permission_state;
     next.context_history_start = 0;
     next.conversation_language = runtime.languageSnapshot();
+    next.credential_identity = runtime.lastCredentialIdentity() orelse runtime.savedCredentialIdentity();
     next.updated_at_ms = live.now_ms;
     const choices = session_codec.runChoices(.{
         // A model the session chose is kept only with a provider that
@@ -1708,6 +1710,88 @@ test "a snapshot store saves a speed change as the session log does, whatever th
         try std.testing.expectEqual(case.want, Speeds{ .fast_mode = kept.fast_mode, .ultrafast_mode = kept.ultrafast_mode });
         try std.testing.expectEqualStrings("openai/test", kept.model);
     }
+}
+
+test "snapshot sink takeLive copies runtime credential identity and round-trips through session_codec" {
+    const credential_authority = @import("../auth/credential_authority.zig");
+    const alloc = std.testing.allocator;
+    const Saves = struct {
+        fn commit(a: Allocator, _: session_codec.DurableSessionState, _: ?[]const u8) anyerror![]u8 {
+            return a.dupe(u8, "rev");
+        }
+    };
+    const saved = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_saved",
+        .grant_id = null,
+        .team_id = "team_1",
+    }).?;
+    const last = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_last",
+        .grant_id = null,
+        .team_id = "team_2",
+    }).?;
+
+    var sink = init_sink: {
+        const id = try alloc.dupe(u8, "snapshot-auth");
+        errdefer alloc.free(id);
+        const origin = try alloc.dupe(u8, "/workspace");
+        errdefer alloc.free(origin);
+        const workspace = try alloc.dupe(u8, "/workspace");
+        errdefer alloc.free(workspace);
+        const model = try alloc.dupe(u8, "openai/test");
+        errdefer alloc.free(model);
+        const history = try alloc.alloc(types.HistoryTurn, 0);
+        errdefer alloc.free(history);
+        const state: session_codec.DurableSessionState = .{
+            .id = id,
+            .origin_workspace_root = origin,
+            .workspace_root = workspace,
+            .created_at_ms = 1,
+            .updated_at_ms = 2,
+            .conversation_language = types.ConversationLanguage.default(),
+            .preferences = .{ .model = model, .effort = .auto, .fast_mode = false },
+            .history = history,
+            .total_input_tokens = 0,
+            .total_output_tokens = 0,
+        };
+        break :init_sink try SessionSink.snapshotForTest(alloc, snapshotDoorForTest(Saves.commit), state);
+    };
+    defer sink.close();
+
+    var runtime = session_runtime.SessionRuntime.init(4);
+    defer runtime.deinit(alloc);
+    const live: LiveSession = .{
+        .provider = .{ .value = .gateway, .source = .session },
+        .model = .{ .value = "openai/test", .source = .session },
+        .effort = .{ .value = .auto, .source = .session },
+        .fast_mode = .{ .value = false, .source = .session },
+        .ultrafast_mode = .{ .value = false, .source = .session },
+        .now_ms = 3,
+    };
+
+    // Absent when runtime has neither last nor saved identity.
+    try sink.wholeSessionChanged(&runtime, live);
+    try std.testing.expect(sink.savedSnapshot().?.credential_identity == null);
+
+    // Falls back to savedCredentialIdentity when lastCredentialIdentity is null.
+    runtime.setSavedCredentialIdentity(saved);
+    try sink.wholeSessionChanged(&runtime, live);
+    try std.testing.expect(sink.savedSnapshot().?.credential_identity.?.eql(saved));
+
+    // Prefers lastCredentialIdentity over savedCredentialIdentity and round-trips through codec.
+    runtime.setLastCredentialIdentity(last);
+    try sink.wholeSessionChanged(&runtime, live);
+    try std.testing.expect(sink.savedSnapshot().?.credential_identity.?.eql(last));
+
+    var encoded: std.Io.Writer.Allocating = .init(alloc);
+    defer encoded.deinit();
+    _ = try session_codec.encodeState(sink.savedSnapshot().?.*, &encoded.writer);
+    var reader = std.Io.Reader.fixed(encoded.written());
+    var decoded = try session_codec.decodeState(alloc, &reader, .{});
+    defer decoded.deinit(alloc);
+    try std.testing.expect(decoded.credential_identity.?.eql(last));
 }
 
 test "a journal sink writes each fact as its journal event, and its store waits for the host" {

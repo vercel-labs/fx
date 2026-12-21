@@ -84,7 +84,7 @@ export function createConfiguredProviderFixture(respond?: (body: any) => Reply, 
       HOME: home, FX_PROVIDER: undefined, FX_MODEL: undefined, FX_AUTH_MODE: undefined,
       AI_GATEWAY_API_KEY: "unrelated-gateway-token", VERCEL_OIDC_TOKEN: undefined,
       FX_GATEWAY_CHAT_URL: `http://127.0.0.1:${activeServer.port}/unexpected-gateway`,
-      FX_GATEWAY_BASE_URL: `http://127.0.0.1:${activeServer.port}/unexpected-gateway`,
+      FX_GATEWAY_BASE_URL: `http://127.0.0.1:${activeServer.port}`,
       FX_TEST_PROVIDER_TOKEN: "own-provider-token", FX_AUTO_UPGRADE: "0", FX_SOUND: "0", NO_COLOR: "1",
     };
     return {

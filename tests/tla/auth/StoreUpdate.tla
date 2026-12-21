@@ -11,9 +11,12 @@
 \*
 \* Each fx runs as root or as the user, with one home folder, as in a
 \* devcontainer. The file belongs to the fx that renamed it last. Root reads
-\* every file; the user's fx cannot read a file root owns. Under the design a
-\* change that cannot read the file leaves it as it is and saves nothing
-\* (store.mayChange), as the file is only a cache.
+\* every file; the user's fx cannot read a file root owns. The lock file itself
+\* (store.lock) is created with mode 0o600 and belongs to the user that created
+\* it (lock_owner): root can open any lock file, while the user's fx cannot open
+\* a root-owned 0o600 lock file and skips the change without altering the file
+\* (F-042). Under the design a change that cannot read the file leaves it as it
+\* is and saves nothing (store.mayChange), as the file is only a cache.
 \*
 \* Rules:
 \*   NoLostAnswer    every answer an fx saved, and no sign-out forgot after,
@@ -38,11 +41,12 @@ Users == {"root", "user"}
 Op == [Procs -> {"save", "forget"}]
 Team == CHOOSE f \in [Procs -> Teams] : \A p, q \in Procs : p # q => f[p] # f[q]
 
-VARIABLES file, owner, start, pc, seen, lock, op, done, as
+VARIABLES file, owner, start, pc, seen, lock, lock_owner, op, done, as
 
-vars == <<file, owner, start, pc, seen, lock, op, done, as>>
+vars == <<file, owner, start, pc, seen, lock, lock_owner, op, done, as>>
 
-\* The file holds some teams' answers before any of these fx start.
+\* The file holds some teams' answers before any of these fx start. The lock
+\* file may not exist yet ("none") or may already be owned by root or the user.
 Init ==
     /\ file \in SUBSET Teams
     /\ owner \in Users
@@ -50,6 +54,7 @@ Init ==
     /\ pc = [p \in Procs |-> "start"]
     /\ seen = [p \in Procs |-> {}]
     /\ lock = "none"
+    /\ lock_owner \in Users \cup {"none"}
     /\ op \in Op
     /\ done = [p \in Procs |-> "none"]
     /\ as \in [Procs -> Users]
@@ -57,12 +62,27 @@ Init ==
 \* Root reads every file; the user's fx reads only a file the user owns.
 CanRead(p) == as[p] = "root" \/ owner = as[p]
 
-\* The fx takes the lock, when it uses one.
+\* Lock files are created 0o600: root can open any lock file, while the user's
+\* fx can create a missing one or open one the user owns, never root's.
+CanLock(p) == as[p] = "root" \/ lock_owner \in {"none", as[p]}
+
+\* The fx takes the lock, when it uses one. When a user process cannot open a
+\* root-owned 0o600 lock file, open fails immediately and the change is skipped.
 Lock(p) ==
     /\ pc[p] = "start"
-    /\ IF Locked THEN lock = "none" /\ lock' = p ELSE UNCHANGED lock
-    /\ pc' = [pc EXCEPT ![p] = "read"]
-    /\ UNCHANGED <<file, owner, start, seen, op, done, as>>
+    /\ IF ~Locked
+         THEN /\ pc' = [pc EXCEPT ![p] = "read"]
+              /\ UNCHANGED <<lock, lock_owner, done>>
+       ELSE IF ~CanLock(p)
+         THEN /\ pc' = [pc EXCEPT ![p] = "end"]
+              /\ done' = [done EXCEPT ![p] = "skipped"]
+              /\ UNCHANGED <<lock, lock_owner>>
+       ELSE /\ lock = "none"
+            /\ lock' = p
+            /\ lock_owner' = IF lock_owner = "none" THEN as[p] ELSE lock_owner
+            /\ pc' = [pc EXCEPT ![p] = "read"]
+            /\ UNCHANGED done
+    /\ UNCHANGED <<file, owner, start, seen, op, as>>
 
 \* It reads the file as it is now. A file it cannot read stays as it is,
 \* and this change saves nothing.
@@ -76,7 +96,7 @@ Read(p) ==
             /\ done' = [done EXCEPT ![p] = "skipped"]
             /\ lock' = IF lock = p THEN "none" ELSE lock
             /\ UNCHANGED seen
-    /\ UNCHANGED <<file, owner, start, op, as>>
+    /\ UNCHANGED <<file, owner, start, lock_owner, op, as>>
 
 \* It replaces the file with what it read, changed, by one rename, so the
 \* new file belongs to its user.
@@ -87,7 +107,7 @@ Write(p) ==
     /\ done' = [done EXCEPT ![p] = op[p]]
     /\ pc' = [pc EXCEPT ![p] = "end"]
     /\ lock' = IF lock = p THEN "none" ELSE lock
-    /\ UNCHANGED <<start, seen, op, as>>
+    /\ UNCHANGED <<start, seen, lock_owner, op, as>>
 
 \* A kill at any step: the kernel drops its lock; a rename that never ran
 \* changed nothing.
@@ -95,7 +115,7 @@ Kill(p) ==
     /\ pc[p] \in {"start", "read", "write"}
     /\ pc' = [pc EXCEPT ![p] = "killed"]
     /\ lock' = IF lock = p THEN "none" ELSE lock
-    /\ UNCHANGED <<file, owner, start, seen, op, done, as>>
+    /\ UNCHANGED <<file, owner, start, seen, lock_owner, op, done, as>>
 
 Next == \E p \in Procs : Lock(p) \/ Read(p) \/ Write(p) \/ Kill(p)
 
@@ -107,6 +127,8 @@ TypeOK ==
     /\ file \subseteq Teams
     /\ owner \in Users
     /\ lock \in Procs \cup {"none"}
+    /\ lock_owner \in Users \cup {"none"}
+    /\ lock # "none" => lock_owner # "none"
     /\ pc \in [Procs -> {"start", "read", "write", "end", "killed"}]
     /\ done \in [Procs -> {"none", "save", "forget", "skipped"}]
 

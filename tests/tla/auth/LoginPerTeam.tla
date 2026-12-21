@@ -150,7 +150,13 @@
 \*   NoFalseEnded       a store read that fails (a Keychain timeout) never marks
 \*                      a login ended
 \*   SignInReachesAll   a chat that waits on a key whose login is live again
-\*                      goes on (liveness)
+\*                      goes on (liveness); in "B", an SSO sign-in (F-010)
+\*                      writes an isolated grant reaching only the target team,
+\*                      while a plain sign-in reaches sibling teams sharing the
+\*                      account's credential
+\*   NoStalePin         in "B", no KeyMutation finishes AcquireCredLock +
+\*                      VerifyPinned holding a lock on a credential that
+\*                      entry[op.k] no longer points to
 \*   LimitEnds          a chat that waits on a limit goes on at the reset or
 \*                      by the person's switch (liveness)
 EXTENDS Naturals, FiniteSets
@@ -206,6 +212,13 @@ CONSTANTS
     KeepWhenProcessDiffers, \* B: a turn's pick keeps the turn's token when the process's account is another
     MarkRecordFromTurn  \* B: a turn's pick saves the turn token's account as the record's fx_account
 
+\* B: planted bug: skip re-verifying entry[op.k].cred = op.c after acquiring
+\* cred.lock (KeyMutation.beginWithBudgetOptions). Defined FALSE here so
+\* existing LoginPerTeam-*.cfg files remain valid without declaring it;
+\* LoginPerTeam-mutant-b-stale-pin.cfg overrides it via `<- SkipVerifyPinnedOn`.
+SkipVerifyPinned == FALSE
+SkipVerifyPinnedOn == TRUE
+
 None == "none"
 Shell == "shell"
 Old == "old"
@@ -252,6 +265,7 @@ VARIABLES
     legacy,     \* the old one-login record [k, fam, gen], k = None when none
     lock,       \* lock -> writer holding it, or None
     wop,        \* writer -> its op in flight, or None
+    wphase,     \* writer -> "idle" | "peeked" | "locked" | "pinned" (B pin protocol)
     snap,       \* writer -> the store it read at Begin
     snapIndex,  \* writer -> the index it read at Begin
     ckey,       \* chat -> its key
@@ -270,6 +284,7 @@ VARIABLES
     acts,       \* key -> the person's sign-ins in answer to a waiting chat
     reused,     \* a refresh token was redeemed twice (ghost)
     falseEnded, \* a failed read marked a login ended (ghost)
+    stalePin,   \* B: a writer bypassed VerifyPinned after entry[op.k].cred moved (ghost)
     envUsed,
     oldAcct,    \* B: process -> the account it checked for the old record's login, or None
     oldTeam,    \* B: process -> the key it took the old record in place under, or None
@@ -286,9 +301,9 @@ VARIABLES
 checkVars == <<oldAcct, oldTeam, entryAcct, pickAcct, paused, sentAcct, acctSwitch, teamSwitch, keptSend,
                turn, boundAcct>>
 
-vars == <<store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
+vars == <<store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, ckey,
           chosen, cst, lines, pkey, last, held, endKey, busy, nextFam, spent, wanted, needs, acts, reused,
-          falseEnded, envUsed, checkVars>>
+          falseEnded, stalePin, envUsed, checkVars>>
 
 \* B: the old record as a credential: its tokens, while it holds a login.
 OldRecordCred ==
@@ -303,6 +318,9 @@ View(k) ==
     ELSE LET c == CredRec(entry[k].cred)
          IN IF c.st = "live" /\ entry[k].limited THEN [c EXCEPT !.st = "limited"] ELSE c
 CredOf(k) == IF Design = "B" THEN entry[k].cred ELSE None
+\* B: k currently points to an isolated per-team grant (SSO, F-010, or moved
+\* legacy credential) rather than its shared account credential.
+IsIsolatedGrant(k) == Design = "B" /\ entry[k].cred \in OwnIds
 Visible(k) ==
     /\ View(k).st # "absent"
     /\ (Design = "B" => k \in index)
@@ -364,6 +382,8 @@ TypeOK ==
     /\ cred \in [CredIds -> [st : {"absent", "live", "ended"}, fam : Fams, gen : Gens]]
     /\ index \subseteq Keys
     /\ lock \in [Locks -> Writers \cup {None}]
+    /\ wphase \in [Writers -> {"idle", "peeked", "locked", "pinned"}]
+    /\ stalePin \in BOOLEAN
     /\ ckey \in [Chats -> Keys]
     /\ cst \in [Chats -> {"run", "wait_ended", "wait_limit"}]
     /\ lines \in [Chats -> 0..2]
@@ -410,6 +430,7 @@ Init ==
                   ELSE NoRecord
     /\ lock = [l \in Locks |-> None]
     /\ wop = [w \in Writers |-> NoOp]
+    /\ wphase = [w \in Writers |-> "idle"]
     /\ snap = [w \in Writers |-> InitStore]
     /\ snapIndex = [w \in Writers |-> {}]
     /\ ckey = StartKey
@@ -433,6 +454,7 @@ Init ==
     /\ acts = [k \in Keys |-> 0]
     /\ reused = FALSE
     /\ falseEnded = FALSE
+    /\ stalePin = FALSE
     /\ envUsed = 0
     /\ oldAcct = [p \in Procs |-> None]
     /\ oldTeam = [p \in Procs |-> None]
@@ -458,13 +480,17 @@ OpLocks(op) ==
       [] Design = "B" -> IF op.kind = "limit" THEN {} ELSE {CredLock(op.c)}
       [] OTHER -> {LockOf(op.k)}
 
-\* The credential a sign-in for k writes in "B": its account's, or one of its
-\* own when fx knows no account.
+\* The credential a sign-in for k writes in "B": its account's (plain sign-in,
+\* reaching sibling teams sharing that account), one isolated per-team grant
+\* from OwnFree (grant-scoped SSO, F-010, reaching only k; CHOOSE avoids
+\* redundant symmetry across interchangeable free ids), or one of its own when
+\* fx knows no account.
 SignInCreds(k) ==
     IF Design # "B" THEN {None}
     ELSE IF SignInWritesOther /\ Accounts \ {AcctOf[k]} # {}
       THEN {CHOOSE a \in Accounts \ {AcctOf[k]} : TRUE}
-    ELSE IF AcctOf[k] # None THEN {AcctOf[k]}
+    ELSE IF AcctOf[k] # None
+      THEN {AcctOf[k]} \cup (IF OwnFree # {} THEN {CHOOSE o \in OwnFree : TRUE} ELSE {})
     ELSE OwnFree
 
 \* A person's sign-in answers a chat waiting on its key while the store does
@@ -477,21 +503,82 @@ Answers(k) ==
     /\ ~LiveFor(k)
     /\ ~\E w \in Writers : wop[w].kind # "none" /\ wop[w].kind = "signin" /\ wop[w].k = k
 
-\* Writer w takes op's locks and reads the store.
-Take(w, op) ==
+\* B: operations that open a KeyMutation on an existing entry's credential
+\* follow PeekEntry -> AcquireCredLock -> VerifyPinned (oauth_session.zig
+\* KeyMutation.beginWithBudgetOptions) so lock order stays cred/auth.lock -> logins.lock.
+UsesPin(op) ==
+    /\ Design = "B"
+    /\ op.kind \in {"renew", "fail", "logout"}
+    /\ op.k \in Keys
+    /\ op.c # None
+    /\ entry[op.k].cred = op.c
+
+\* Step 1 of KeyMutation.begin: peek entry[op.k].cred under a brief logins.lock
+\* and release logins.lock before taking cred.lock.
+PeekEntry(w, op) ==
     /\ wop[w].kind = "none"
-    /\ \A l \in OpLocks(op) : lock[l] = None
-    /\ lock' = [l \in Locks |-> IF l \in OpLocks(op) THEN w ELSE lock[l]]
+    /\ wphase[w] = "idle"
+    /\ UsesPin(op)
+    /\ UNCHANGED lock
     /\ wop' = [wop EXCEPT ![w] = op]
+    /\ wphase' = [wphase EXCEPT ![w] = "peeked"]
     /\ snap' = [snap EXCEPT ![w] = store]
     /\ snapIndex' = [snapIndex EXCEPT ![w] = index]
+
+\* Step 2 of KeyMutation.begin: acquire the credential lock (or auth.lock for
+\* "L") for the credential peeked in PeekEntry.
+AcquireCredLock(w) ==
+    LET op == wop[w]
+    IN /\ wphase[w] = "peeked"
+       /\ \A l \in OpLocks(op) : lock[l] = None
+       /\ lock' = [l \in Locks |-> IF l \in OpLocks(op) THEN w ELSE lock[l]]
+       /\ wphase' = [wphase EXCEPT ![w] = "locked"]
+       /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, wop, snap, snapIndex, ckey,
+                      chosen, cst, lines, pkey, last, held, endKey, busy, nextFam, spent, wanted,
+                      needs, acts, reused, falseEnded, stalePin, envUsed, checkVars>>
+
+Release(w) == [l \in Locks |-> IF lock[l] = w THEN None ELSE lock[l]]
+
+\* Step 3 of KeyMutation.begin: re-verify under a brief logins.lock that
+\* entry[op.k] still points to op.c while holding cred.lock. If the entry moved
+\* or vanished, release the lock and abort (returning to idle). Planted bug
+\* SkipVerifyPinned skips the re-check and proceeds on the stale pin.
+VerifyPinned(w) ==
+    LET op == wop[w]
+        stillPinned == entry[op.k].cred = op.c
+    IN /\ wphase[w] = "locked"
+       /\ IF stillPinned \/ SkipVerifyPinned
+            THEN /\ wphase' = [wphase EXCEPT ![w] = "pinned"]
+                 /\ stalePin' = (stalePin \/ ~stillPinned)
+                 /\ UNCHANGED <<lock, wop>>
+            ELSE /\ lock' = Release(w)
+                 /\ wop' = [wop EXCEPT ![w] = NoOp]
+                 /\ wphase' = [wphase EXCEPT ![w] = "idle"]
+                 /\ UNCHANGED stalePin
+       /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, snap, snapIndex, ckey,
+                      chosen, cst, lines, pkey, last, held, endKey, busy, nextFam, spent, wanted,
+                      needs, acts, reused, falseEnded, envUsed, checkVars>>
+
+\* Writer w takes op's locks and reads the store (or starts the three-step
+\* PeekEntry -> AcquireCredLock -> VerifyPinned protocol for Design B key mutations).
+Take(w, op) ==
+    IF UsesPin(op)
+      THEN PeekEntry(w, op)
+      ELSE /\ wop[w].kind = "none"
+           /\ wphase[w] = "idle"
+           /\ \A l \in OpLocks(op) : lock[l] = None
+           /\ lock' = [l \in Locks |-> IF l \in OpLocks(op) THEN w ELSE lock[l]]
+           /\ wop' = [wop EXCEPT ![w] = op]
+           /\ wphase' = [wphase EXCEPT ![w] = "pinned"]
+           /\ snap' = [snap EXCEPT ![w] = store]
+           /\ snapIndex' = [snapIndex EXCEPT ![w] = index]
 
 Begin(w, op) ==
     /\ Take(w, op)
     /\ acts' = IF op.kind = "signin" /\ Answers(op.k)
                  THEN [acts EXCEPT ![op.k] = @ + 1] ELSE acts
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, ckey, chosen, cst, lines, busy,
-                   nextFam, spent, wanted, needs, reused, falseEnded, envUsed, pkey, last, held, endKey,
+                   nextFam, spent, wanted, needs, reused, falseEnded, stalePin, envUsed, pkey, last, held, endKey,
                    checkVars>>
 
 \* An environment or person event: Begin, counted.
@@ -502,7 +589,7 @@ BeginEnv(w, op) ==
     /\ acts' = IF op.kind = "signin" /\ Answers(op.k)
                  THEN [acts EXCEPT ![op.k] = @ + 1] ELSE acts
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, ckey, chosen, cst, lines, busy,
-                   nextFam, spent, wanted, needs, reused, falseEnded, pkey, last, held, endKey,
+                   nextFam, spent, wanted, needs, reused, falseEnded, stalePin, pkey, last, held, endKey,
                    checkVars>>
 
 \* Person: sign in for key k, in a chat or in a shell.
@@ -613,8 +700,6 @@ IndexWithout(w, k) == (IF StaleIndex THEN snapIndex[w] ELSE index) \ {k}
 Redeem(k, fam, gen) ==
     LET t == IF Design = "B" THEN <<None, fam, gen>> ELSE <<k, fam, gen>>
     IN [spent |-> spent \cup {t}, reuse |-> t \in spent]
-
-Release(w) == [l \in Locks |-> IF lock[l] = w THEN None ELSE lock[l]]
 
 \* "current" and "A": one store of entries.
 CommitStore(w) ==
@@ -765,14 +850,17 @@ CommitKeyed(w) ==
               /\ UNCHANGED <<entry, index, famAcct, legacy, nextFam, wanted, ckey, chosen, spent, reused, pkey, last, held>>
          [] op.kind = "logout" ->
               \* Only this key's entry and index line go, and the credential
-              \* once no listed entry uses it.
-              /\ entry' = [entry EXCEPT ![k] = EntryNone]
-              /\ index' = IndexWithout(w, k)
-              /\ cred' = IF \E j \in index' : j # k /\ entry[j].cred = c
-                           THEN cred ELSE [cred EXCEPT ![c] = Absent]
-              /\ wanted' = wanted \ {k}
-              /\ needs' = [needs EXCEPT ![k] = @ + 1]
-              /\ last' = IF last = k THEN None ELSE last
+              \* once no listed entry uses it (unfileLogin checks the entry
+              \* still points at the locked credential).
+              /\ IF entry[k].cred = c \/ SkipVerifyPinned
+                   THEN /\ entry' = [entry EXCEPT ![k] = EntryNone]
+                        /\ index' = IndexWithout(w, k)
+                        /\ cred' = IF \E j \in index' : j # k /\ entry[j].cred = c
+                                     THEN cred ELSE [cred EXCEPT ![c] = Absent]
+                        /\ wanted' = wanted \ {k}
+                        /\ needs' = [needs EXCEPT ![k] = @ + 1]
+                        /\ last' = IF last = k THEN None ELSE last
+                   ELSE UNCHANGED <<entry, index, cred, wanted, needs, last>>
               /\ UNCHANGED <<famAcct, legacy, nextFam, ckey, chosen, spent, reused, pkey, held, endKey, cst, lines>>
          [] op.kind = "limit" ->
               /\ entry' = IF View(k).st = "live" THEN [entry EXCEPT ![k].limited = TRUE] ELSE entry
@@ -860,12 +948,14 @@ CommitOldRef(w) ==
                              pkey, last, held>>
          [] op.kind = "logout" ->
               LET gone == onOld \cup {k}
-              IN /\ entry' = [j \in Keys |-> IF j \in gone THEN EntryNone ELSE entry[j]]
-                 /\ index' = (IF StaleIndex THEN snapIndex[w] ELSE index) \ gone
-                 /\ legacy' = NoRecord
-                 /\ wanted' = wanted \ gone
-                 /\ needs' = [j \in Keys |-> IF j \in gone THEN needs[j] + 1 ELSE needs[j]]
-                 /\ last' = IF last \in gone THEN None ELSE last
+              IN /\ IF entry[k].cred \in {LegacyCred, None} \/ SkipVerifyPinned
+                      THEN /\ entry' = [j \in Keys |-> IF j \in gone THEN EntryNone ELSE entry[j]]
+                           /\ index' = (IF StaleIndex THEN snapIndex[w] ELSE index) \ gone
+                           /\ legacy' = NoRecord
+                           /\ wanted' = wanted \ gone
+                           /\ needs' = [j \in Keys |-> IF j \in gone THEN needs[j] + 1 ELSE needs[j]]
+                           /\ last' = IF last \in gone THEN None ELSE last
+                      ELSE UNCHANGED <<entry, index, legacy, wanted, needs, last>>
                  /\ UNCHANGED <<cred, famAcct, nextFam, ckey, chosen, spent, reused, pkey, held,
                                 endKey, cst, lines>>
 
@@ -903,13 +993,15 @@ CommitChecks(w) ==
 
 Commit(w) ==
     /\ wop[w].kind # "none"
+    /\ wphase[w] = "pinned"
     /\ IF Design = "B"
          THEN /\ IF wop[w].c = LegacyCred THEN CommitOldRef(w) ELSE CommitKeyed(w)
               /\ UNCHANGED store
          ELSE CommitStore(w) /\ UNCHANGED <<entry, cred, famAcct, pkey, last, held, endKey, cst, lines>>
     /\ lock' = Release(w)
     /\ wop' = [wop EXCEPT ![w] = NoOp]
-    /\ UNCHANGED <<snap, snapIndex, busy, acts, falseEnded, envUsed>>
+    /\ wphase' = [wphase EXCEPT ![w] = "idle"]
+    /\ UNCHANGED <<snap, snapIndex, busy, acts, falseEnded, stalePin, envUsed>>
     /\ CommitChecks(w)
 
 \* ------------------------------------------------------------------ chats
@@ -924,8 +1016,8 @@ Stop(c) ==
     /\ cst' = [cst EXCEPT ![c] = WaitFor(ckey[c])]
     /\ lines' = [lines EXCEPT ![c] = IF Design = "current" THEN 2 ELSE 1]
     /\ endKey' = [endKey EXCEPT ![c] = EndLine(c)]
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
-                   chosen, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed, pkey, last, held>>
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, ckey,
+                   chosen, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, envUsed, pkey, last, held>>
 
 \* A process's watch reads the keys its waiting chats wait on. It wakes each
 \* chat whose login is live, and moves a chat's line to its key's current
@@ -955,8 +1047,8 @@ Watch(p) ==
                                  /\ UNCHANGED cred
                        /\ falseEnded' = TRUE
                ELSE UNCHANGED <<store, cred, falseEnded>>
-    /\ UNCHANGED <<checkVars, entry, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey, chosen, busy,
-                   nextFam, spent, wanted, needs, acts, reused, envUsed, pkey, last, held>>
+    /\ UNCHANGED <<checkVars, entry, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, ckey, chosen, busy,
+                   nextFam, spent, wanted, needs, acts, reused, stalePin, envUsed, pkey, last, held>>
 
 \* The limit's reset time comes.
 Reset(k) ==
@@ -967,8 +1059,8 @@ Reset(k) ==
               /\ UNCHANGED store
          ELSE /\ store' = [store EXCEPT ![k].st = "live"]
               /\ UNCHANGED entry
-    /\ UNCHANGED <<checkVars, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey, chosen, cst,
-                   lines, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed, pkey, last, held, endKey>>
+    /\ UNCHANGED <<checkVars, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, ckey, chosen, cst,
+                   lines, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, envUsed, pkey, last, held, endKey>>
 
 \* Person: switch this chat (s) to another key.
 SwitchOne(c, k) ==
@@ -982,8 +1074,8 @@ SwitchOne(c, k) ==
     /\ lines' = [lines EXCEPT ![c] = 0]
     /\ endKey' = [endKey EXCEPT ![c] = None]
     /\ envUsed' = envUsed + 1
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, busy,
-                   nextFam, spent, wanted, needs, acts, reused, falseEnded, pkey, last, held>>
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, busy,
+                   nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, pkey, last, held>>
 
 \* Person: switch every chat that waits on this limit (a), in every process.
 SwitchAll(from, k) ==
@@ -999,8 +1091,8 @@ SwitchAll(from, k) ==
           /\ lines' = [c \in Chats |-> IF moves(c) THEN 0 ELSE lines[c]]
           /\ endKey' = [c \in Chats |-> IF moves(c) THEN None ELSE endKey[c]]
     /\ envUsed' = envUsed + 1
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, busy,
-                   nextFam, spent, wanted, needs, acts, reused, falseEnded, pkey, last, held>>
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, busy,
+                   nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, pkey, last, held>>
 
 \* Person: pick another team for a chat that is not waiting (/setup).
 Setup(c, k) ==
@@ -1015,8 +1107,8 @@ Setup(c, k) ==
               /\ chosen' = [chosen EXCEPT ![c] = k]
               /\ UNCHANGED <<pkey, last, endKey, cst, lines>>
     /\ envUsed' = envUsed + 1
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex,
-                   busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, held>>
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex,
+                   busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, held>>
 
 \* "B", WithAccountCheck: chat c's login is the old record's, by an entry
 \* that names it ("L"), or read in place: the store holds no login of c's
@@ -1137,8 +1229,8 @@ SendStep(c, midTurn) ==
                           ELSE IF midTurn THEN [turn EXCEPT ![c].on = FALSE]
                           ELSE turn
                /\ boundAcct' = IF midTurn /\ sends THEN boundAcct ELSE [boundAcct EXCEPT ![c] = None]
-    /\ UNCHANGED <<store, entry, cred, famAcct, index, lock, wop, snap, snapIndex, ckey, chosen, cst,
-                   lines, pkey, last, held, endKey, busy, nextFam, wanted, needs, acts, falseEnded,
+    /\ UNCHANGED <<store, entry, cred, famAcct, index, lock, wop, wphase, snap, snapIndex, ckey, chosen, cst,
+                   lines, pkey, last, held, endKey, busy, nextFam, wanted, needs, acts, falseEnded, stalePin,
                    envUsed, entryAcct, pickAcct>>
 
 Send(c) == SendStep(c, FALSE)
@@ -1235,8 +1327,8 @@ TurnPick(c) ==
                   \* turn's own.
                   /\ acctSwitch' = (acctSwitch \/ sentAcct[c] \notin {None, turnAcct}
                                     \/ (adopt /\ (actual # turnAcct \/ onEntry)))
-    /\ UNCHANGED <<store, entry, cred, famAcct, index, lock, wop, snap, snapIndex, ckey, chosen, cst,
-                   lines, pkey, last, held, endKey, busy, nextFam, wanted, needs, acts, falseEnded,
+    /\ UNCHANGED <<store, entry, cred, famAcct, index, lock, wop, wphase, snap, snapIndex, ckey, chosen, cst,
+                   lines, pkey, last, held, endKey, busy, nextFam, wanted, needs, acts, falseEnded, stalePin,
                    envUsed, entryAcct, pickAcct, paused, teamSwitch, keptSend, oldTeam, spent, reused>>
 
 \* Person, "B": pick another team of the same account on a working login
@@ -1319,7 +1411,7 @@ TeamPick(c, k) ==
     /\ k # ckey[c]
     /\ AcctOf[k] = AcctOf[ckey[c]]
     /\ Admitted(c)
-    /\ LiveFor(ckey[c]) \/ OnOldRecord(c)
+    /\ (LiveFor(ckey[c]) /\ ~IsIsolatedGrant(ckey[c])) \/ OnOldRecord(c)
     /\ LET p == ProcOf[c]
            checks == WithAccountCheck /\ OnOld(c)
            use0 == IF checks THEN OldUse(c) ELSE "use"
@@ -1350,8 +1442,8 @@ TeamPick(c, k) ==
                             /\ PickMove(c, k)
                             /\ last' = k
     /\ envUsed' = envUsed + 1
-    /\ UNCHANGED <<store, famAcct, lock, wop, snap, snapIndex, busy, nextFam,
-                   needs, acts, falseEnded, held,
+    /\ UNCHANGED <<store, famAcct, lock, wop, wphase, snap, snapIndex, busy, nextFam,
+                   needs, acts, falseEnded, stalePin, held,
                    oldTeam, sentAcct, acctSwitch, teamSwitch, keptSend, turn, boundAcct>>
 
 \* Person, "B": resume in chat c a session saved on key k (the picker, or
@@ -1372,8 +1464,8 @@ Resume(c, k) ==
           /\ pkey' = IF Hold /\ ChatsOf(p) = {c} THEN [pkey EXCEPT ![p] = k] ELSE pkey
     /\ chosen' = [chosen EXCEPT ![c] = k]
     /\ envUsed' = envUsed + 1
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, cst,
-                   lines, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, last, held,
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, cst,
+                   lines, busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, last, held,
                    endKey>>
 
 \* Person, "B": open chat c anew from chat d of its window: it starts on d's
@@ -1393,8 +1485,8 @@ NewChat(c) ==
     /\ lines' = [lines EXCEPT ![c] = 0]
     /\ endKey' = [endKey EXCEPT ![c] = None]
     /\ envUsed' = envUsed + 1
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, busy,
-                   nextFam, spent, wanted, needs, acts, reused, falseEnded, pkey, last, held>>
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, busy,
+                   nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, pkey, last, held>>
 
 \* "B": the store cannot open, or holds no login of the old record's key, so
 \* a new fx reads the old record in place. It serves chat c only when the
@@ -1413,8 +1505,8 @@ LegacyServe(c) ==
     /\ cst' = [cst EXCEPT ![c] = "run"]
     /\ lines' = [lines EXCEPT ![c] = 0]
     /\ endKey' = [endKey EXCEPT ![c] = None]
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, chosen,
-                   busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, envUsed, pkey, last, held>>
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, chosen,
+                   busy, nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, envUsed, pkey, last, held>>
 
 \* The Keychain times out one read of an item, and later answers again. In
 \* "B" only a credential some entry uses is read, and the store itself can
@@ -1425,14 +1517,14 @@ KeychainBusy(i) ==
     /\ Design = "B" => (i = StoreItem \/ \E k \in Keys : entry[k].cred = i)
     /\ busy' = busy \cup {i}
     /\ envUsed' = envUsed + 1
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
-                   chosen, cst, lines, nextFam, spent, wanted, needs, acts, reused, falseEnded, pkey, last, held, endKey>>
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, ckey,
+                   chosen, cst, lines, nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin, pkey, last, held, endKey>>
 
 KeychainBack(i) ==
     /\ i \in busy
     /\ busy' = busy \ {i}
-    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, snap, snapIndex, ckey,
-                   chosen, cst, lines, nextFam, spent, wanted, needs, acts, reused, falseEnded,
+    /\ UNCHANGED <<checkVars, store, entry, cred, famAcct, index, legacy, lock, wop, wphase, snap, snapIndex, ckey,
+                   chosen, cst, lines, nextFam, spent, wanted, needs, acts, reused, falseEnded, stalePin,
                    envUsed, pkey, last, held, endKey>>
 
 Next ==
@@ -1442,7 +1534,7 @@ Next ==
     \/ \E p \in Procs : StartMigrate(p) \/ StartLegacyRenew(p) \/ Watch(p)
     \/ \E k \in Keys : StartOld("oldsignin", k) \/ StartOldTeam(k) \/ Reset(k)
     \/ StartOld("oldrefresh", None)
-    \/ \E w \in Writers : Commit(w)
+    \/ \E w \in Writers : AcquireCredLock(w) \/ VerifyPinned(w) \/ Commit(w)
     \/ \E c \in Chats : Stop(c) \/ LegacyServe(c) \/ StartRenewChat(c) \/ NewChat(c) \/ Send(c) \/ TurnRenew(c) \/ TurnPick(c)
     \/ \E c \in Chats, k \in Keys : SwitchOne(c, k) \/ Setup(c, k) \/ TeamPick(c, k) \/ Resume(c, k)
     \/ \E k \in Keys : \E from \in Keys : SwitchAll(from, k)
@@ -1451,6 +1543,8 @@ Next ==
 
 Spec ==
     /\ Init /\ [][Next]_vars
+    /\ \A w \in Writers : WF_vars(AcquireCredLock(w))
+    /\ \A w \in Writers : WF_vars(VerifyPinned(w))
     /\ \A w \in Writers : WF_vars(Commit(w))
     /\ \A p \in Procs : WF_vars(Watch(p))
     /\ \A k \in Keys : WF_vars(Reset(k))
@@ -1519,6 +1613,10 @@ NoSpentRefresh == ~reused
 
 NoFalseEnded == ~falseEnded
 
+\* In "B", no KeyMutation finishes AcquireCredLock + VerifyPinned holding a lock
+\* on a credential that entry[op.k] no longer points to (planted bug SkipVerifyPinned).
+NoStalePin == ~stalePin
+
 \* In "B" a new fx reads and renews the old record in place, and takes it
 \* away only by a person's sign-out of a key on it: the commit of a logout
 \* op on "L" (CommitOldRef). A move takes it away too (planted bug
@@ -1531,9 +1629,19 @@ OldRecordSignOut ==
 
 OldLoginKept == [][Design = "B" /\ legacy.k # None /\ legacy'.k = None => OldRecordSignOut]_legacy
 
+\* An isolated SSO grant (OwnIds, F-010) belongs to at most one listed key.
+SsoGrantTargetsOne ==
+    Design = "B" => \A j, k \in index :
+        (entry[j].cred \in OwnIds /\ entry[j].cred = entry[k].cred) => j = k
+
 \* While the login stays live, the chat goes on; a sign-out before the next
-\* watch keeps it waiting, as it must.
-SignInReachesAll == \A c \in Chats : (cst[c] = "wait_ended" /\ LiveFor(ckey[c])) ~> (cst[c] = "run" \/ ~LiveFor(ckey[c]))
+\* watch keeps it waiting, as it must. For grant-scoped SSO (F-010), an SSO
+\* sign-in writes an isolated grant in OwnIds that reaches only the target team
+\* (SsoGrantTargetsOne), while a plain non-SSO sign-in writes AcctOf[k] and
+\* reaches every sibling team still pointing at that shared credential.
+SignInReachesAll ==
+    /\ []SsoGrantTargetsOne
+    /\ \A c \in Chats : (cst[c] = "wait_ended" /\ LiveFor(ckey[c])) ~> (cst[c] = "run" \/ ~LiveFor(ckey[c]))
 
 \* At the reset (Reset is fair: time passes) or by a switch, unless the login
 \* ended or was signed out meanwhile, which shows the ended line instead.

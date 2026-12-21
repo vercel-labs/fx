@@ -5,6 +5,7 @@ const testing_listener = @import("../core/shared/testing_listener.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const experiment_build = @import("../core/config/experiment_build.zig");
+const credential_authority = @import("../core/auth/credential_authority.zig");
 const secret = @import("../core/auth/secret.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
@@ -431,6 +432,64 @@ const HttpResult = struct {
 };
 
 pub const GetResult = HttpResult;
+
+pub const AuthCallOutcome = enum {
+    done,
+    unauthorized,
+};
+
+const AuthRetryHooks = struct {
+    ctx: *anyopaque,
+    /// Executes one authenticated attempt with `token`. Callers retain the
+    /// typed result in `ctx`, releasing any earlier unauthorized response
+    /// before overwriting it on retry.
+    call_fn: *const fn (ctx: *anyopaque, token: ?[]const u8) anyerror!AuthCallOutcome,
+    /// Loads a stored replacement token after a 401 for `rejected`. Returns an
+    /// `alloc`-owned token (wiped and freed via `secret.zeroAndFree`), or
+    /// `null` when none is available.
+    reload_fn: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, rejected: []const u8) anyerror!?[]u8,
+    cancel_flag: ?*const std.atomic.Value(bool) = null,
+};
+
+const AuthRetryResult = struct {
+    outcome: AuthCallOutcome,
+    retried: bool = false,
+    /// Replacement token passed to the retry, owned by the caller and released
+    /// with `secret.zeroAndFree` via `deinit`.
+    retry_token: ?[]u8 = null,
+
+    pub fn deinit(self: *AuthRetryResult, alloc: std.mem.Allocator) void {
+        if (self.retry_token) |token| secret.zeroAndFree(alloc, token);
+        self.retry_token = null;
+    }
+};
+
+/// Executes an authenticated call once; on `.unauthorized` (401), reloads a
+/// stored replacement token via `hooks.reload_fn`, rejects empty or
+/// byte-identical tokens, and retries at most once.
+pub fn executeWithAuthRetry(
+    alloc: std.mem.Allocator,
+    initial_token: ?[]const u8,
+    hooks: AuthRetryHooks,
+) anyerror!AuthRetryResult {
+    const first = try hooks.call_fn(hooks.ctx, initial_token);
+    if (first != .unauthorized) return .{ .outcome = first };
+    if (hooks.cancel_flag) |flag| if (flag.load(.seq_cst)) return .{ .outcome = .unauthorized };
+    const rejected = initial_token orelse return .{ .outcome = .unauthorized };
+    if (rejected.len == 0) return .{ .outcome = .unauthorized };
+    const replacement = (try hooks.reload_fn(hooks.ctx, alloc, rejected)) orelse return .{ .outcome = .unauthorized };
+    errdefer secret.zeroAndFree(alloc, replacement);
+    if (replacement.len == 0 or std.mem.eql(u8, replacement, rejected)) {
+        secret.zeroAndFree(alloc, replacement);
+        return .{ .outcome = .unauthorized };
+    }
+    if (hooks.cancel_flag) |flag| if (flag.load(.seq_cst)) {
+        secret.zeroAndFree(alloc, replacement);
+        return .{ .outcome = .unauthorized };
+    };
+    const second = try hooks.call_fn(hooks.ctx, replacement);
+    return .{ .outcome = second, .retried = true, .retry_token = replacement };
+}
 
 pub const GatewayJsonResult = union(enum) {
     /// Owned response body, which can quote the key the request sent; the
@@ -2910,6 +2969,23 @@ fn isGatewayTraceId(id: []const u8) bool {
     return true;
 }
 
+/// Returns the session/trace ID to send in `x-session-id`, `x-session-affinity`,
+/// and `x-ai-trace-id`. Preserves `session_id` verbatim when `saved_authority`
+/// is absent or matches `current_authority` (J-16); otherwise derives a fresh,
+/// deterministic `isGatewayTraceId`-valid ID in `buf`.
+fn gatewaySessionIdForAuthority(
+    buf: *[64]u8,
+    session_id: []const u8,
+    saved_authority: ?credential_authority.Identity,
+    current_authority: ?credential_authority.Identity,
+) []const u8 {
+    const saved = saved_authority orelse return session_id;
+    if (current_authority) |current| {
+        if (saved.eql(current)) return session_id;
+    }
+    return credential_authority.deriveScopedSessionId(buf, session_id, current_authority);
+}
+
 /// The session id names the agent that sends the request: the main agent and
 /// each subagent have their own session, so it doubles as AI Gateway's trace id.
 fn gatewayExtraHeaders(
@@ -3054,6 +3130,61 @@ test "gateway extra headers name the main agent's trace" {
     try std.testing.expectEqualStrings("main_123", headerValue(headers, "x-ai-trace-id").?);
     try std.testing.expectEqualStrings("main", headerValue(headers, "x-ai-trace-kind").?);
     try std.testing.expect(headerValue(headers, "x-ai-parent-trace-id") == null);
+}
+
+test "gatewaySessionIdForAuthority preserves session_id until authority changes" {
+    const acct_1 = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_test_1",
+        .grant_id = "grant_1",
+        .team_id = "team_1",
+    }).?;
+    const acct_1_refreshed = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_test_1",
+        .grant_id = "grant_2",
+        .team_id = "team_1",
+    }).?;
+    const acct_2 = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_test_2",
+        .grant_id = "grant_1",
+        .team_id = "team_1",
+    }).?;
+    const acct_1_team_2 = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_test_1",
+        .grant_id = "grant_1",
+        .team_id = "team_2",
+    }).?;
+
+    var buf_1: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("session_123", gatewaySessionIdForAuthority(&buf_1, "session_123", null, null));
+    try std.testing.expectEqualStrings("session_123", gatewaySessionIdForAuthority(&buf_1, "session_123", null, acct_1));
+    try std.testing.expectEqualStrings("session_123", gatewaySessionIdForAuthority(&buf_1, "session_123", acct_1, acct_1));
+    try std.testing.expectEqualStrings("session_123", gatewaySessionIdForAuthority(&buf_1, "session_123", acct_1, acct_1_refreshed));
+
+    var buf_2: [64]u8 = undefined;
+    var buf_3: [64]u8 = undefined;
+    var buf_4: [64]u8 = undefined;
+    const rotated_acct = gatewaySessionIdForAuthority(&buf_1, "session_123", acct_1, acct_2);
+    const rotated_acct_again = gatewaySessionIdForAuthority(&buf_2, "session_123", acct_1, acct_2);
+    const rotated_team = gatewaySessionIdForAuthority(&buf_3, "session_123", acct_1, acct_1_team_2);
+    const rotated_none = gatewaySessionIdForAuthority(&buf_4, "session_123", acct_1, null);
+
+    try std.testing.expect(!std.mem.eql(u8, "session_123", rotated_acct));
+    try std.testing.expectEqualStrings(rotated_acct, rotated_acct_again);
+    try std.testing.expect(!std.mem.eql(u8, rotated_acct, rotated_team));
+    try std.testing.expect(!std.mem.eql(u8, "session_123", rotated_none));
+    try std.testing.expect(isGatewayTraceId(rotated_acct));
+    try std.testing.expect(isGatewayTraceId(rotated_team));
+    try std.testing.expect(isGatewayTraceId(rotated_none));
+
+    var header_buf: [gateway_extra_headers_max]std.http.Header = undefined;
+    const headers = gatewayExtraHeaders(&header_buf, "test/model", "team_1", rotated_acct, .{ .kind = .main });
+    try std.testing.expectEqualStrings(rotated_acct, headerValue(headers, "x-session-id").?);
+    try std.testing.expectEqualStrings(rotated_acct, headerValue(headers, "x-session-affinity").?);
+    try std.testing.expectEqualStrings(rotated_acct, headerValue(headers, "x-ai-trace-id").?);
 }
 
 test "gateway extra headers link a subagent's trace to its parent" {
@@ -4291,10 +4422,7 @@ fn selectE2eGatewayUrl(override_url: ?[]const u8, default_url: []const u8) ![]co
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
-    return switch (gateway_base_url.decide(url)) {
-        .accepted => true,
-        .unset, .refused => false,
-    };
+    return gateway_base_url.isLoopbackHttpEndpoint(url);
 }
 
 const HeaderMatch = struct {
@@ -16611,4 +16739,68 @@ test "consumeSseStreamTraced releases every owned resource cleanly on OOM and er
             null,
         ),
     );
+}
+
+test "executeWithAuthRetry reloads on 401, rejects identical token, and retries at most once" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        outcomes: []const AuthCallOutcome,
+        reload_token: ?[]const u8,
+        cancelled: bool = false,
+        want_calls: usize,
+        want_reloads: usize,
+        want_retried: bool,
+        want_outcome: AuthCallOutcome,
+        want_last_token: []const u8,
+    };
+    const Harness = struct {
+        outcomes: []const AuthCallOutcome,
+        reload_token: ?[]const u8,
+        calls: usize = 0,
+        reloads: usize = 0,
+        last_buf: [64]u8 = undefined,
+        last_len: usize = 0,
+
+        fn call(raw: *anyopaque, token: ?[]const u8) anyerror!AuthCallOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const value = token orelse "";
+            @memcpy(self.last_buf[0..value.len], value);
+            self.last_len = value.len;
+            const out = self.outcomes[@min(self.calls, self.outcomes.len - 1)];
+            self.calls += 1;
+            return out;
+        }
+
+        fn reload(raw: *anyopaque, a: std.mem.Allocator, _: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reloads += 1;
+            const next = self.reload_token orelse return null;
+            return try a.dupe(u8, next);
+        }
+    };
+    const cases = [_]Case{
+        .{ .outcomes = &.{.done}, .reload_token = "tok-new", .want_calls = 1, .want_reloads = 0, .want_retried = false, .want_outcome = .done, .want_last_token = "tok-old" },
+        .{ .outcomes = &.{.unauthorized}, .reload_token = null, .want_calls = 1, .want_reloads = 1, .want_retried = false, .want_outcome = .unauthorized, .want_last_token = "tok-old" },
+        .{ .outcomes = &.{.unauthorized}, .reload_token = "tok-old", .want_calls = 1, .want_reloads = 1, .want_retried = false, .want_outcome = .unauthorized, .want_last_token = "tok-old" },
+        .{ .outcomes = &.{.unauthorized}, .reload_token = "", .want_calls = 1, .want_reloads = 1, .want_retried = false, .want_outcome = .unauthorized, .want_last_token = "tok-old" },
+        .{ .outcomes = &.{ .unauthorized, .done }, .reload_token = "tok-new", .want_calls = 2, .want_reloads = 1, .want_retried = true, .want_outcome = .done, .want_last_token = "tok-new" },
+        .{ .outcomes = &.{ .unauthorized, .unauthorized, .done }, .reload_token = "tok-new", .want_calls = 2, .want_reloads = 1, .want_retried = true, .want_outcome = .unauthorized, .want_last_token = "tok-new" },
+        .{ .outcomes = &.{ .unauthorized, .done }, .reload_token = "tok-new", .cancelled = true, .want_calls = 1, .want_reloads = 0, .want_retried = false, .want_outcome = .unauthorized, .want_last_token = "tok-old" },
+    };
+    for (cases) |case| {
+        var harness: Harness = .{ .outcomes = case.outcomes, .reload_token = case.reload_token };
+        var cancel = std.atomic.Value(bool).init(case.cancelled);
+        var result = try executeWithAuthRetry(alloc, "tok-old", .{
+            .ctx = @ptrCast(&harness),
+            .call_fn = Harness.call,
+            .reload_fn = Harness.reload,
+            .cancel_flag = &cancel,
+        });
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(case.want_calls, harness.calls);
+        try std.testing.expectEqual(case.want_reloads, harness.reloads);
+        try std.testing.expectEqual(case.want_retried, result.retried);
+        try std.testing.expectEqual(case.want_outcome, result.outcome);
+        try std.testing.expectEqualStrings(case.want_last_token, harness.last_buf[0..harness.last_len]);
+    }
 }

@@ -59,12 +59,31 @@ pub const Paths = struct {
     }
 };
 
+const CredentialSources = struct {
+    gateway: ?types.CredentialSource = null,
+    google: ?types.CredentialSource = null,
+
+    pub fn get(self: CredentialSources, provider: model_provider.ProviderId) ?types.CredentialSource {
+        return switch (provider) {
+            .gateway => self.gateway,
+            .google => self.google,
+            .codex, .grok, .configured => null,
+        };
+    }
+
+    pub fn merge(self: *CredentialSources, incoming: CredentialSources) void {
+        if (incoming.gateway) |value| self.gateway = value;
+        if (incoming.google) |value| self.google = value;
+    }
+};
+
 pub const Settings = struct {
     providers: ?configured_provider.Registry = null,
     models: model_preferences.Preferences = .{},
     provider: ?model_provider.ProviderId = null,
     permission_mode: ?types.PermissionMode = null,
     credential_source: ?types.CredentialSource = null,
+    credential_sources: CredentialSources = .{},
     yolo_acknowledged: ?bool = null,
     max_agent_steps: ?usize = null,
     max_tool_result_bytes: ?usize = null,
@@ -239,13 +258,10 @@ pub const ConfigSources = struct {
 /// How the loader used one settings layer in a run, as it decided while
 /// merging (`mergeDetailedSettingsLayer`).
 const LayerUse = enum {
-    /// Not merged: absent, unreadable, or refused with nothing salvaged.
+    /// Not merged: absent, unreadable, or had no valid fields.
     none,
-    /// Merged whole.
+    /// Merged (whole, or with valid user fields kept after skipping bad ones).
     merged,
-    /// Refused, but its provider routing was salvaged (`salvageProviderRouting`):
-    /// only the keys in `salvaged_routing_keys` came from it.
-    routing_only,
 };
 
 /// The loader's decision for each settings layer of a run.
@@ -266,8 +282,7 @@ pub const LayerUses = struct {
     }
 
     /// Whether the run took `key` from layer `source`'s file text, as the
-    /// loader merged it: a layer merged whole gives each key it reads, and a
-    /// salvaged one only its provider routing.
+    /// loader merged it: a merged layer gives each key it reads.
     pub fn sets(self: LayerUses, source: ConfigSource, key: []const u8) bool {
         const use = switch (source) {
             .user_global => self.user_global,
@@ -279,9 +294,6 @@ pub const LayerUses = struct {
         return switch (use) {
             .none => false,
             .merged => true,
-            .routing_only => for (salvaged_routing_keys) |salvaged| {
-                if (std.mem.eql(u8, key, salvaged)) break true;
-            } else false,
         };
     }
 };
@@ -382,17 +394,17 @@ pub const ConfigDiagnostic = struct {
     /// Whether startup ignores the whole settings file for this cause.
     pub fn ignoresFile(self: ConfigDiagnostic) bool {
         return switch (self.cause) {
-            .malformed_settings,
+            .malformed_settings => self.setting_key == null,
             .settings_too_large,
             .durable_path_unsafe,
             .private_state_permissions_unsupported,
+            => true,
             .invalid_model_id,
             .retired_skill_match_fuzzy,
             .invalid_context_limits,
             .invalid_tool_placement,
             .invalid_skill_symlink_authorities,
             .invalid_env_allow,
-            => true,
             .invalid_additional_directories,
             .invalid_shortcuts,
             .invalid_intercom,
@@ -479,12 +491,18 @@ pub fn writeDiagnosticLine(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic)
 fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) !void {
     const key = text_utils.terminalSafe(diagnostic.setting_key orelse "");
     switch (diagnostic.cause) {
-        .malformed_settings => try writer.writeAll("fx can't read it as settings"),
+        .malformed_settings => if (diagnostic.setting_key != null)
+            try writer.print("{f} is ignored, and other settings still load; fx can't use its value", .{key})
+        else
+            try writer.writeAll("fx can't read it as settings"),
         .settings_too_large => try writer.writeAll("it is too large to read"),
         .durable_path_unsafe => try writer.writeAll("it is not a regular file"),
         .private_state_permissions_unsupported => try writer.writeAll("fx can't keep it private to you on this file system"),
         .private_state_permissions_tightened => try writer.writeAll(profile_paths.displayText("other users could write to ~/.fx, so fx took that access away")),
-        .invalid_model_id => try writer.writeAll("its model is not a model id fx can use"),
+        .invalid_model_id => if (diagnostic.setting_key != null)
+            try writer.print("{f} is ignored, and other settings still load; it is not a model id fx can use", .{key})
+        else
+            try writer.writeAll("its model is not a model id fx can use"),
         .ignored_project_user_only_setting => try writer.print("{f} is ignored, since only {s} can set it", .{ key, diagnosticFile(.user) }),
         .legacy_workspace_preferences => try writer.writeAll("some preferences are under workspaces, where fx no longer reads them"),
         .manual_backup_available => try writer.print("a backup you can restore is at {f}", .{text_utils.terminalSafe(diagnostic.recovery_path orelse "")}),
@@ -1276,6 +1294,7 @@ pub fn loadMergedSettingsDetailedFor(
         .permission_sources = &permission_sources,
         .diagnostics = &diagnostics,
         .prompt_history_store_allowed = &prompt_history_store_allowed,
+        .workspace_root = workspace_root,
     };
 
     var user_root: ?std.json.Parsed(std.json.Value) = null;
@@ -1283,6 +1302,7 @@ pub fn loadMergedSettingsDetailedFor(
 
     if (home_dir) |home| {
         var store: ?settings_store.Store = settings_store.Store.initFromHomeTighteningReadOnly(alloc, home) catch |err| blk: {
+            if (err == error.OutOfMemory) return err;
             prompt_history_store_allowed = false;
             try diagnostics.append(alloc, .{
                 .layer = .user,
@@ -1293,6 +1313,7 @@ pub fn loadMergedSettingsDetailedFor(
         if (store) |*usable_store| {
             defer usable_store.deinit(alloc);
             var primary = usable_store.loadPrimary(alloc) catch |err| blk: {
+                if (err == error.OutOfMemory) return err;
                 prompt_history_store_allowed = false;
                 try diagnostics.append(alloc, .{
                     .layer = .user,
@@ -1326,12 +1347,18 @@ pub fn loadMergedSettingsDetailedFor(
                     }
                 },
                 .valid => |bytes| {
-                    user_root = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always });
-                    if (user_root.?.value != .object) {
+                    if (std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always })) |parsed| {
+                        user_root = parsed;
+                        if (user_root.?.value != .object) {
+                            prompt_history_store_allowed = false;
+                            try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
+                            user_root.?.deinit();
+                            user_root = null;
+                        }
+                    } else |err| {
+                        if (err == error.OutOfMemory) return err;
                         prompt_history_store_allowed = false;
                         try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
-                        user_root.?.deinit();
-                        user_root = null;
                     }
                 },
             }
@@ -1409,10 +1436,22 @@ pub fn loadMergedSettingsDetailedFor(
         const workspaces = parsed.value.object.get("workspaces");
         if (workspaces) |workspaces_value| {
             if (workspaces_value != .object) {
-                try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
+                const key = try alloc.dupe(u8, "workspaces");
+                errdefer alloc.free(key);
+                try diagnostics.append(alloc, .{
+                    .layer = .user,
+                    .cause = .malformed_settings,
+                    .setting_key = key,
+                });
             } else if (workspaces_value.object.get(workspace_root)) |workspace_value| {
                 if (workspace_value != .object) {
-                    try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
+                    const key = try alloc.print("workspaces.{s}", .{workspace_root});
+                    errdefer alloc.free(key);
+                    try diagnostics.append(alloc, .{
+                        .layer = .user,
+                        .cause = .malformed_settings,
+                        .setting_key = key,
+                    });
                 } else {
                     if (workspace_value.object.get("additional_directories")) |value| {
                         const parsed_directories = parseAdditionalDirectories(
@@ -1456,7 +1495,23 @@ pub fn loadMergedSettingsDetailedFor(
     }
 
     const profile_provider = if (settings.provider) |named| named.bind(settings.providers orelse .{}) catch null else null;
-    try resolve_provider_selection(&settings, default_provider);
+    if (default_provider == .resolve and providerEnvOverride() == null) {
+        if (settings.provider) |provider| {
+            settings.provider = provider.bind(settings.providers orelse .{}) catch blk: {
+                sources.provider = .compiled_default;
+                const key = try alloc.dupe(u8, "provider");
+                errdefer alloc.free(key);
+                try diagnostics.append(alloc, .{
+                    .layer = .user,
+                    .cause = .malformed_settings,
+                    .setting_key = key,
+                });
+                break :blk null;
+            };
+        }
+    } else {
+        try resolve_provider_selection(&settings, default_provider);
+    }
     if (default_provider == .resolve and providerEnvOverride() != null) sources.provider = .process_override;
     if (modelEnvOverride() != null) {
         const override_provider = model_provider.NameKey.fromProvider(settings.provider orelse .gateway);
@@ -1703,53 +1758,16 @@ fn appendIgnoredProjectProfileSettingDiagnostics(
     if (root != .object) return;
     var iterator = root.object.iterator();
     while (iterator.next()) |entry| {
-        if (!settings_keys.ignoredInProject(entry.key_ptr.*)) continue;
+        const name = entry.key_ptr.*;
+        if (!settings_keys.ignoredInProject(name)) continue;
+        const owned = try alloc.dupe(u8, name);
+        errdefer alloc.free(owned);
         try diagnostics.append(alloc, .{
             .layer = .project,
             .cause = .ignored_project_user_only_setting,
-            .setting_key = try alloc.dupe(u8, entry.key_ptr.*),
+            .setting_key = owned,
         });
     }
-}
-
-/// The profile layer parse is atomic: one malformed field discards every
-/// field, including provider routing. When that happens, re-parse only the
-/// provider routing triple (connections, selection, per-provider models)
-/// through the same layer-scoped parser so a broken sibling (for example a
-/// mistyped effort) cannot silently drop the configured connection and fall
-/// back to Gateway. The layer scope is identical to normal parsing, so
-/// workspace override provider definitions stay ignored here too. Returns
-/// true when the layer declared routing that is now installed; errors when
-/// the routing fields themselves are broken.
-/// The keys `salvageProviderRouting` takes from a layer the loader refused.
-const salvaged_routing_keys = [_][]const u8{ "provider", "providers", "models" };
-
-fn salvageProviderRouting(alloc: Allocator, settings: *Settings, sources: *ConfigSources, value: std.json.Value, layer: SettingsLayer, source: ConfigSource) error{ OutOfMemory, InvalidProviderRouting }!bool {
-    var routing_only: std.json.ObjectMap = .empty;
-    defer routing_only.deinit(alloc);
-    for (salvaged_routing_keys) |key| {
-        const field = value.object.get(key) orelse continue;
-        routing_only.put(alloc, key, field) catch return error.OutOfMemory;
-    }
-    if (routing_only.count() == 0) return false;
-    var salvaged = parseSettingsValueForLayer(alloc, .{ .object = routing_only }, layer, false) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidProviderRouting,
-    };
-    defer salvaged.deinit(alloc);
-    if (salvaged.provider == null and salvaged.providers == null and salvaged.models.isEmpty()) return false;
-    updateConfigSources(sources, salvaged, source);
-    if (salvaged.providers) |registry| {
-        if (settings.providers) |*old| old.deinit(alloc);
-        settings.providers = registry;
-        salvaged.providers = null;
-    }
-    if (salvaged.provider) |provider| settings.provider = provider;
-    settings.models.mergeOwnedFrom(alloc, &salvaged.models) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.TooManyModelPreferences => return error.InvalidProviderRouting,
-    };
-    return true;
 }
 
 fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: ConfigSource) void {
@@ -1797,7 +1815,238 @@ const DetailedSettingsMergeState = struct {
     permission_sources: *PermissionSourceViews,
     diagnostics: *std.ArrayList(ConfigDiagnostic),
     prompt_history_store_allowed: *bool,
+    workspace_root: []const u8,
 };
+
+fn applyParsedDetailedLayer(
+    alloc: Allocator,
+    state: *const DetailedSettingsMergeState,
+    incoming: *Settings,
+    diagnostic_layer: ConfigLayer,
+    source: ConfigSource,
+    permission_source: DetailedPermissionSource,
+) !void {
+    incoming.context_limits.retag(switch (source) {
+        .user_global => .user_global,
+        .user_workspace => .user_workspace,
+        else => .compiled_default,
+    });
+    if (source == .user_workspace) dropWorkspaceEntryUnread(incoming);
+    updateConfigSources(state.sources, incoming.*, source);
+    if (incoming.has_permission_rules) {
+        switch (permission_source) {
+            .none => {},
+            .user => {
+                state.permission_sources.user.deinit(alloc);
+                state.permission_sources.user = try types.dupePermissionRuleSet(alloc, incoming.permission_rules);
+            },
+            .local => {
+                state.permission_sources.local.deinit(alloc);
+                state.permission_sources.local = try types.dupePermissionRuleSet(alloc, incoming.permission_rules);
+                state.permission_sources.user_shadowed_by_local = true;
+            },
+        }
+    }
+    if (incoming.providers) |providers| {
+        try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
+    }
+    if (incoming.takeShortcutProblem()) |key| {
+        errdefer alloc.free(key);
+        try state.diagnostics.append(alloc, .{
+            .layer = diagnostic_layer,
+            .cause = .invalid_shortcuts,
+            .setting_key = key,
+        });
+    }
+    if (comptime experiment_build.included) {
+        if (incoming.intercom_ignored) |ignored| {
+            const shown = try alloc.dupe(u8, ignored.text());
+            errdefer alloc.free(shown);
+            try state.diagnostics.append(alloc, .{ .layer = diagnostic_layer, .cause = .invalid_intercom, .setting_key = shown });
+        }
+    }
+    try mergeSettings(state.settings, incoming, alloc);
+}
+
+fn isSkippedFallbackKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "workspaces") or
+        std.mem.eql(u8, key, "additional_directories") or
+        std.mem.eql(u8, key, "gateway_endpoint");
+}
+
+fn isSplitableUserObject(key: []const u8) bool {
+    return std.mem.eql(u8, key, "models") or
+        std.mem.eql(u8, key, "credential_sources") or
+        std.mem.eql(u8, key, "status_line") or
+        std.mem.eql(u8, key, "sound") or
+        std.mem.eql(u8, key, "experimental");
+}
+
+fn isDeferredUserField(key: []const u8) bool {
+    const older_status_line = comptime settings_keys.olderName("status_line").?;
+    const older_sound = comptime settings_keys.olderName("sound").?;
+    return std.mem.eql(u8, key, "models") or
+        std.mem.eql(u8, key, "status_line") or
+        std.mem.eql(u8, key, "sound") or
+        std.mem.eql(u8, key, older_status_line) or
+        std.mem.eql(u8, key, older_sound);
+}
+
+fn countsAsMergedUserKey(source: ConfigSource, key: []const u8) bool {
+    const spec = settings_keys.find(key) orelse return false;
+    if (spec.where == .retired or spec.where == .editor) return false;
+    if (source == .user_workspace and (spec.top_level_only or !workspaceEntrySets(key))) return false;
+    return true;
+}
+
+fn recordInvalidUserField(
+    alloc: Allocator,
+    state: *const DetailedSettingsMergeState,
+    workspace_prefix: ?[]const u8,
+    field_key: []const u8,
+    err: anyerror,
+) Allocator.Error!void {
+    if (err == error.InvalidModelValue) state.prompt_history_store_allowed.* = false;
+    const owned_key = if (workspace_prefix) |prefix|
+        try alloc.print("workspaces.{s}.{s}", .{ prefix, field_key })
+    else
+        try alloc.dupe(u8, field_key);
+    errdefer alloc.free(owned_key);
+    try state.diagnostics.append(alloc, .{
+        .layer = .user,
+        .cause = diagnosticCauseForParseError(err),
+        .setting_key = owned_key,
+    });
+}
+
+fn tryApplyUserObject(
+    alloc: Allocator,
+    state: *const DetailedSettingsMergeState,
+    single: *std.json.ObjectMap,
+    key: []const u8,
+    field_value: std.json.Value,
+    layer: SettingsLayer,
+    parse_workspace_statusline: bool,
+    source: ConfigSource,
+    permission_source: DetailedPermissionSource,
+) !void {
+    single.clearRetainingCapacity();
+    try single.put(alloc, key, field_value);
+    var incoming = try parseSettingsValueForLayer(alloc, .{ .object = single.* }, layer, parse_workspace_statusline);
+    defer incoming.deinit(alloc);
+    try applyParsedDetailedLayer(alloc, state, &incoming, .user, source, permission_source);
+}
+
+fn mergeSingleUserField(
+    alloc: Allocator,
+    state: *const DetailedSettingsMergeState,
+    single: *std.json.ObjectMap,
+    key: []const u8,
+    field_value: std.json.Value,
+    layer: SettingsLayer,
+    parse_workspace_statusline: bool,
+    source: ConfigSource,
+    permission_source: DetailedPermissionSource,
+    workspace_prefix: ?[]const u8,
+    merged_any: *bool,
+) Allocator.Error!void {
+    tryApplyUserObject(alloc, state, single, key, field_value, layer, parse_workspace_statusline, source, permission_source) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (field_value != .object or !isSplitableUserObject(key)) {
+            try recordInvalidUserField(alloc, state, workspace_prefix, key, err);
+            return;
+        }
+        // Split known independent multi-key objects so one broken entry keeps valid siblings.
+        var child_map: std.json.ObjectMap = .empty;
+        defer child_map.deinit(alloc);
+        var it = field_value.object.iterator();
+        while (it.next()) |entry| {
+            const child_key = entry.key_ptr.*;
+            child_map.clearRetainingCapacity();
+            try child_map.put(alloc, child_key, entry.value_ptr.*);
+            tryApplyUserObject(alloc, state, single, key, .{ .object = child_map }, layer, parse_workspace_statusline, source, permission_source) catch |child_err| {
+                if (child_err == error.OutOfMemory) return error.OutOfMemory;
+                const dotted = try alloc.print("{s}.{s}", .{ key, child_key });
+                defer alloc.free(dotted);
+                try recordInvalidUserField(alloc, state, workspace_prefix, dotted, child_err);
+                continue;
+            };
+            if (countsAsMergedUserKey(source, key)) merged_any.* = true;
+        }
+        return;
+    };
+    if (countsAsMergedUserKey(source, key)) merged_any.* = true;
+}
+
+fn mergeOlderThenCurrentUserField(
+    alloc: Allocator,
+    state: *const DetailedSettingsMergeState,
+    single: *std.json.ObjectMap,
+    object: std.json.ObjectMap,
+    older_key: []const u8,
+    current_key: []const u8,
+    layer: SettingsLayer,
+    parse_workspace_statusline: bool,
+    source: ConfigSource,
+    permission_source: DetailedPermissionSource,
+    workspace_prefix: ?[]const u8,
+    merged_any: *bool,
+) Allocator.Error!void {
+    const current = object.get(current_key);
+    if (object.get(older_key)) |older| {
+        if (older == .object and current != null and current.? == .object) {
+            var filtered: std.json.ObjectMap = .empty;
+            defer filtered.deinit(alloc);
+            var it = older.object.iterator();
+            while (it.next()) |entry| {
+                if (!current.?.object.contains(entry.key_ptr.*)) {
+                    try filtered.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+                }
+            }
+            if (filtered.count() > 0) {
+                try mergeSingleUserField(alloc, state, single, older_key, .{ .object = filtered }, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, merged_any);
+            }
+        } else {
+            try mergeSingleUserField(alloc, state, single, older_key, older, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, merged_any);
+        }
+    }
+    if (current) |value| {
+        try mergeSingleUserField(alloc, state, single, current_key, value, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, merged_any);
+    }
+}
+
+/// Parses a user settings object one field at a time after the atomic fast path
+/// fails, keeping every valid setting and recording one non-blocking diagnostic
+/// per invalid field. `models` runs after legacy `model`/`codex_model`/`grok_model`,
+/// and current switch groups run after their older names, matching normal precedence.
+fn mergeDetailedUserFieldsFallback(
+    alloc: Allocator,
+    state: *const DetailedSettingsMergeState,
+    object: std.json.ObjectMap,
+    layer: SettingsLayer,
+    parse_workspace_statusline: bool,
+    source: ConfigSource,
+    permission_source: DetailedPermissionSource,
+) Allocator.Error!void {
+    const workspace_prefix: ?[]const u8 = if (source == .user_workspace) state.workspace_root else null;
+    var single: std.json.ObjectMap = .empty;
+    defer single.deinit(alloc);
+    var merged_any = false;
+    var it = object.iterator();
+    while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (isSkippedFallbackKey(key) or isDeferredUserField(key)) continue;
+        try mergeSingleUserField(alloc, state, &single, key, entry.value_ptr.*, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
+    }
+    const older_status_line = comptime settings_keys.olderName("status_line").?;
+    const older_sound = comptime settings_keys.olderName("sound").?;
+    try mergeOlderThenCurrentUserField(alloc, state, &single, object, older_status_line, "status_line", layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
+    try mergeOlderThenCurrentUserField(alloc, state, &single, object, older_sound, "sound", layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
+    if (object.get("models")) |models_value| {
+        try mergeSingleUserField(alloc, state, &single, "models", models_value, layer, parse_workspace_statusline, source, permission_source, workspace_prefix, &merged_any);
+    }
+    if (merged_any) state.layer_uses.record(source, .merged);
+}
 
 fn mergeDetailedSettingsLayer(
     alloc: Allocator,
@@ -1808,68 +2057,19 @@ fn mergeDetailedSettingsLayer(
     source: ConfigSource,
     permission_source: DetailedPermissionSource,
 ) !void {
-    if (parseSettingsValueForLayer(
-        alloc,
-        value,
-        if (source == .user_workspace) .profile_workspace else settings_layer,
-        source != .user_workspace,
-    )) |layer_settings| {
+    const effective_layer: SettingsLayer = if (source == .user_workspace) .profile_workspace else settings_layer;
+    const parse_workspace_statusline = source != .user_workspace;
+    if (parseSettingsValueForLayer(alloc, value, effective_layer, parse_workspace_statusline)) |layer_settings| {
         var incoming = layer_settings;
         defer incoming.deinit(alloc);
-        incoming.context_limits.retag(switch (source) {
-            .user_global => .user_global,
-            .user_workspace => .user_workspace,
-            else => .compiled_default,
-        });
-        if (source == .user_workspace) dropWorkspaceEntryUnread(&incoming);
-        updateConfigSources(state.sources, incoming, source);
-        if (incoming.has_permission_rules) {
-            switch (permission_source) {
-                .none => {},
-                .user => {
-                    state.permission_sources.user.deinit(alloc);
-                    state.permission_sources.user = try types.dupePermissionRuleSet(alloc, incoming.permission_rules);
-                },
-                .local => {
-                    state.permission_sources.local.deinit(alloc);
-                    state.permission_sources.local = try types.dupePermissionRuleSet(alloc, incoming.permission_rules);
-                    state.permission_sources.user_shadowed_by_local = true;
-                },
-            }
-        }
-        if (incoming.providers) |providers| {
-            try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
-        }
-        if (incoming.takeShortcutProblem()) |key| {
-            errdefer alloc.free(key);
-            try state.diagnostics.append(alloc, .{
-                .layer = diagnostic_layer,
-                .cause = .invalid_shortcuts,
-                .setting_key = key,
-            });
-        }
-        if (comptime experiment_build.included) {
-            if (incoming.intercom_ignored) |ignored| {
-                const shown = try alloc.dupe(u8, ignored.text());
-                errdefer alloc.free(shown);
-                try state.diagnostics.append(alloc, .{ .layer = diagnostic_layer, .cause = .invalid_intercom, .setting_key = shown });
-            }
-        }
-        try mergeSettings(state.settings, &incoming, alloc);
+        try applyParsedDetailedLayer(alloc, state, &incoming, diagnostic_layer, source, permission_source);
         state.layer_uses.record(source, .merged);
     } else |err| {
         if (err == error.OutOfMemory) return err;
         if (diagnostic_layer == .user and value == .object) {
-            const salvaged = salvageProviderRouting(alloc, state.settings, state.sources, value, if (source == .user_workspace) .profile_workspace else settings_layer, source) catch |salvage_err| switch (salvage_err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.InvalidProviderRouting => return err,
-            };
-            if (salvaged) state.layer_uses.record(source, .routing_only);
-            if (salvaged) if (state.settings.providers) |providers| {
-                try appendProviderWarnings(alloc, state.diagnostics, diagnostic_layer, providers);
-            };
+            try mergeDetailedUserFieldsFallback(alloc, state, value.object, effective_layer, parse_workspace_statusline, source, permission_source);
+            return;
         }
-        if (diagnostic_layer == .user and err == error.InvalidModelValue) state.prompt_history_store_allowed.* = false;
         try state.diagnostics.append(alloc, .{
             .layer = diagnostic_layer,
             .cause = diagnosticCauseForParseError(err),
@@ -1879,23 +2079,39 @@ fn mergeDetailedSettingsLayer(
 
 /// One note for the profile's `tool_placement` values in an older word, at
 /// its top level and in this folder's entry, unless startup ignores the file
-/// and says why.
+/// or that `tool_placement` map failed validation and says why.
 fn appendOlderToolPlacementNote(
     alloc: Allocator,
     diagnostics: *std.ArrayList(ConfigDiagnostic),
     root: std.json.Value,
     workspace_root: []const u8,
 ) Allocator.Error!void {
+    var skip_top_tool_placement = false;
+    var skip_folder_tool_placement = false;
     for (diagnostics.items) |diagnostic| {
-        if (diagnostic.layer == .user and diagnostic.ignoresFile()) return;
+        if (diagnostic.layer != .user) continue;
+        if (diagnostic.ignoresFile()) return;
+        if (diagnostic.cause == .invalid_tool_placement) {
+            if (diagnostic.setting_key) |key| {
+                if (std.mem.eql(u8, key, "tool_placement")) skip_top_tool_placement = true;
+                if (std.mem.startsWith(u8, key, "workspaces.")) skip_folder_tool_placement = true;
+            } else {
+                skip_top_tool_placement = true;
+                skip_folder_tool_placement = true;
+            }
+        }
     }
     var entries: tool_placement.OlderEntries = .{};
-    if (root.object.get("tool_placement")) |value| entries.collect(value, .top_level);
-    if (root.object.get("workspaces")) |workspaces| if (workspaces == .object) {
-        if (workspaces.object.get(workspace_root)) |folder| if (folder == .object) {
-            if (folder.object.get("tool_placement")) |value| entries.collect(value, .folder_entry);
+    if (!skip_top_tool_placement) {
+        if (root.object.get("tool_placement")) |value| entries.collect(value, .top_level);
+    }
+    if (!skip_folder_tool_placement) {
+        if (root.object.get("workspaces")) |workspaces| if (workspaces == .object) {
+            if (workspaces.object.get(workspace_root)) |folder| if (folder == .object) {
+                if (folder.object.get("tool_placement")) |value| entries.collect(value, .folder_entry);
+            };
         };
-    };
+    }
     if (entries.len == 0) return;
     const listed = try alloc.print("{f}", .{&entries});
     errdefer alloc.free(listed);
@@ -2168,6 +2384,128 @@ pub fn setUserPreferences(
     var store = try settings_store.Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
     return store.applyUserPatch(alloc, patch);
+}
+
+fn sourceBelongsToProvider(provider: model_provider.ProviderId, source: types.CredentialSource) bool {
+    return switch (source) {
+        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key => provider == .gateway,
+        .gemini_api_key, .google_subscription => provider == .google,
+        .chatgpt_subscription => provider == .codex,
+        .grok_subscription => provider == .grok,
+        .host_managed, .configured => false,
+    };
+}
+
+fn credentialSourceFromJsonObject(object: std.json.ObjectMap, provider: model_provider.ProviderId) ?types.CredentialSource {
+    if (object.get("credential_sources")) |sources_value| {
+        if (sources_value == .object) {
+            const slot_key: ?[]const u8 = switch (provider) {
+                .gateway => "gateway",
+                .google => "google",
+                .codex, .grok, .configured => null,
+            };
+            if (slot_key) |key| {
+                if (sources_value.object.get(key)) |entry| {
+                    if (entry == .string) {
+                        if (types.parseCredentialSource(entry.string)) |parsed| {
+                            if (sourceBelongsToProvider(provider, parsed)) return parsed;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (object.get("credential_source")) |legacy_value| {
+        if (legacy_value == .string) {
+            if (types.parseCredentialSource(legacy_value.string)) |parsed| {
+                if (sourceBelongsToProvider(provider, parsed)) return parsed;
+            }
+        }
+    }
+    return null;
+}
+
+fn readUserSettingsJsonBestEffort(alloc: Allocator, home: []const u8) ?std.json.Parsed(std.json.Value) {
+    var store = settings_store.Store.initFromHome(alloc, home, .read_only) catch return null;
+    defer store.deinit(alloc);
+    var primary = store.loadPrimary(alloc) catch return null;
+    defer primary.deinit(alloc);
+    const bytes = switch (primary) {
+        .valid => |value| value,
+        else => return null,
+    };
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always }) catch return null;
+    if (parsed.value != .object) {
+        parsed.deinit();
+        return null;
+    }
+    return parsed;
+}
+
+/// Returns the preferred credential source for `provider` from merged `settings`,
+/// checking `credential_sources[provider]` first and falling back to legacy
+/// `credential_source` only when it belongs to `provider`.
+pub fn credentialSourceForProvider(settings: Settings, provider: model_provider.ProviderId) ?types.CredentialSource {
+    if (settings.credential_sources.get(provider)) |source| {
+        if (sourceBelongsToProvider(provider, source)) return source;
+    }
+    if (settings.credential_source) |legacy| {
+        if (sourceBelongsToProvider(provider, legacy)) return legacy;
+    }
+    return null;
+}
+
+/// Reads the current user's `settings.json` best-effort and returns its saved
+/// AI Gateway credential source from `credential_sources.gateway` or legacy
+/// `credential_source` when it belongs to Gateway.
+pub fn savedGatewayCredentialSource(alloc: std.mem.Allocator) ?types.CredentialSource {
+    const home = io_mod.homeDir() orelse return null;
+    var parsed = readUserSettingsJsonBestEffort(alloc, home) orelse return null;
+    defer parsed.deinit();
+    return credentialSourceFromJsonObject(parsed.value.object, .gateway);
+}
+
+/// Clears `credential_sources.gateway` and legacy `credential_source` only when
+/// currently set to `.fx_login`, preserving all other providers and sources.
+/// Returns `true` when `settings.json` was modified.
+pub fn clearSavedGatewayFxLoginSource(alloc: std.mem.Allocator) !bool {
+    const home = io_mod.homeDir() orelse return false;
+    var read_store = try settings_store.Store.initFromHome(alloc, home, .read_only);
+    defer read_store.deinit(alloc);
+    var primary = try read_store.loadPrimary(alloc);
+    defer primary.deinit(alloc);
+    if (primary == .absent) return false;
+    var store = try settings_store.Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+    var outcome = try store.applyUserPatch(alloc, .{
+        .clear_credential_source_provider = .gateway,
+        .clear_credential_source_if = .fx_login,
+    });
+    defer outcome.deinit(alloc);
+    return outcome == .committed;
+}
+
+/// Returns whether `workspaces[workspace_root]` in the current user's
+/// `settings.json` sets a credential source for `provider` that differs from
+/// `global_source`. Best-effort; returns `false` when absent or unreadable.
+pub fn workspaceOverridesCredentialSource(
+    alloc: std.mem.Allocator,
+    workspace_root: []const u8,
+    provider: model_provider.ProviderId,
+    global_source: types.CredentialSource,
+) bool {
+    const home = io_mod.homeDir() orelse return false;
+    var parsed = readUserSettingsJsonBestEffort(alloc, home) orelse return false;
+    defer parsed.deinit();
+    const workspaces = parsed.value.object.get("workspaces") orelse return false;
+    if (workspaces != .object) return false;
+    const normalized = normalizeWorkspaceRoot(workspace_root);
+    const workspace = workspaces.object.get(workspace_root) orelse
+        workspaces.object.get(normalized) orelse
+        return false;
+    if (workspace != .object) return false;
+    const override_source = credentialSourceFromJsonObject(workspace.object, provider) orelse return false;
+    return override_source != global_source;
 }
 
 pub fn mutateWorkspaceDirectory(
@@ -2771,7 +3109,7 @@ fn parseSettingsValueForLayer(
         root,
         parse_workspace_statusline,
     );
-    try parseProjectSafeFields(&settings, alloc, root);
+    try parseProjectSafeFields(&settings, root);
 
     return settings;
 }
@@ -2818,6 +3156,27 @@ fn parseProfileOnlyFields(
             return error.InvalidProviderValue;
     }
 
+    if (root.object.get("provider_order")) |order_value| {
+        // An empty array explicitly clears an inherited routing list.
+        if (!provider_order.checkJson(order_value)) return error.InvalidProviderOrderValue;
+        const items = order_value.array.items;
+        const order = try alloc.alloc([]const u8, items.len);
+        errdefer alloc.free(order);
+        var filled: usize = 0;
+        errdefer for (order[0..filled]) |slug| alloc.free(@constCast(slug));
+        for (items, 0..) |item, index| {
+            order[index] = try alloc.dupe(u8, item.string);
+            filled += 1;
+        }
+        if (settings.provider_order) |old| provider_order.free(alloc, old);
+        settings.provider_order = order;
+    }
+
+    if (root.object.get("provider_strict")) |strict_value| {
+        if (strict_value != .bool) return error.InvalidProviderStrictType;
+        settings.provider_strict = strict_value.bool;
+    }
+
     if (root.object.get("codex_model")) |model_value| {
         if (model_value != .string) return error.InvalidCodexModelType;
         settings_store.validateModel(model_value.string) catch return error.InvalidCodexModelValue;
@@ -2852,6 +3211,30 @@ fn parseProfileOnlyFields(
         if (credential_source_value != .string) return error.InvalidCredentialSourceType;
         settings.credential_source = types.parseCredentialSource(credential_source_value.string) orelse
             return error.InvalidCredentialSource;
+    }
+
+    if (root.object.get("credential_sources")) |credential_sources_value| {
+        if (credential_sources_value != .object) return error.InvalidCredentialSourcesType;
+        var iterator = credential_sources_value.object.iterator();
+        while (iterator.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const value = entry.value_ptr.*;
+            if (std.mem.eql(u8, key, "gateway")) {
+                if (value != .string) return error.InvalidCredentialSourceType;
+                const parsed = types.parseCredentialSource(value.string) orelse
+                    return error.InvalidCredentialSource;
+                if (!sourceBelongsToProvider(.gateway, parsed)) return error.InvalidCredentialSource;
+                settings.credential_sources.gateway = parsed;
+            } else if (std.mem.eql(u8, key, "google")) {
+                if (value != .string) return error.InvalidCredentialSourceType;
+                const parsed = types.parseCredentialSource(value.string) orelse
+                    return error.InvalidCredentialSource;
+                if (!sourceBelongsToProvider(.google, parsed)) return error.InvalidCredentialSource;
+                settings.credential_sources.google = parsed;
+            } else {
+                return error.InvalidCredentialSourceProvider;
+            }
+        }
     }
 
     if (root.object.get("yolo_acknowledged")) |acknowledged_value| {
@@ -3257,28 +3640,7 @@ fn printableInto(buffer: []u8, text: []const u8) []u8 {
     return buffer[0..len];
 }
 
-fn parseProjectSafeFields(settings: *Settings, alloc: Allocator, root: std.json.Value) !void {
-    if (root.object.get("provider_order")) |order_value| {
-        // An empty array explicitly clears an inherited routing list.
-        if (!provider_order.checkJson(order_value)) return error.InvalidProviderOrderValue;
-        const items = order_value.array.items;
-        var order = try alloc.alloc([]const u8, items.len);
-        errdefer alloc.free(order);
-        var filled: usize = 0;
-        errdefer for (order[0..filled]) |slug| alloc.free(@constCast(slug));
-        for (items, 0..) |item, index| {
-            order[index] = try alloc.dupe(u8, item.string);
-            filled += 1;
-        }
-        if (settings.provider_order) |old| provider_order.free(alloc, old);
-        settings.provider_order = order;
-    }
-
-    if (root.object.get("provider_strict")) |strict_value| {
-        if (strict_value != .bool) return error.InvalidProviderStrictType;
-        settings.provider_strict = strict_value.bool;
-    }
-
+fn parseProjectSafeFields(settings: *Settings, root: std.json.Value) !void {
     if (root.object.get("max_agent_steps")) |max_agent_steps_value| {
         const value = max_agent_steps_value;
         if (value != .integer) return error.InvalidMaxAgentStepsType;
@@ -3310,6 +3672,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.provider) |value| target.provider = value;
     if (incoming.permission_mode) |value| target.permission_mode = value;
     if (incoming.credential_source) |value| target.credential_source = value;
+    target.credential_sources.merge(incoming.credential_sources);
     if (incoming.yolo_acknowledged) |value| target.yolo_acknowledged = value;
     if (incoming.max_agent_steps) |value| target.max_agent_steps = value;
     if (incoming.max_tool_result_bytes) |value| target.max_tool_result_bytes = value;
@@ -3697,7 +4060,7 @@ test "loadMergedSettings merges project defaults before profile layers" {
     try std.testing.expectEqual(@as(usize, 8), settings.max_agent_steps.?);
 }
 
-test "provider routing settings merge across layers with project defaults" {
+test "provider routing settings merge across profile and workspace layers while ignoring project .fx.json" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3730,8 +4093,6 @@ test "provider routing settings merge across layers with project defaults" {
     try std.testing.expectEqualStrings("vertex", order[0]);
     try std.testing.expectEqual(false, settings.provider_strict.?);
 
-    // Project defaults fill in only when neither the profile nor the workspace
-    // sets routing, so this case needs its own home without profile values.
     var project_settings = try loadMergedSettingsFor(std.testing.allocator, home_root, project_only_root, .resolve);
     defer project_settings.deinit(std.testing.allocator);
 
@@ -3741,7 +4102,7 @@ test "provider routing settings merge across layers with project defaults" {
     try std.testing.expectEqual(true, project_settings.provider_strict.?);
 }
 
-test "provider routing project defaults apply when profile is silent" {
+test "provider routing settings in project .fx.json are ignored with a warning even when profile is silent" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -3754,16 +4115,36 @@ test "provider routing project defaults apply when profile is silent" {
     defer std.testing.allocator.free(workspace_root);
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{}");
-    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true}");
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":[\"azure\",\"openai\"],\"provider_strict\":true,\"max_agent_steps\":11}");
 
     var settings = try loadMergedSettingsFor(std.testing.allocator, home_root, workspace_root, .resolve);
     defer settings.deinit(std.testing.allocator);
+    try std.testing.expect(settings.provider_order == null);
+    try std.testing.expect(settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 11), settings.max_agent_steps);
 
-    const order = settings.provider_order.?;
-    try std.testing.expectEqual(@as(usize, 2), order.len);
-    try std.testing.expectEqualStrings("azure", order[0]);
-    try std.testing.expectEqualStrings("openai", order[1]);
-    try std.testing.expectEqual(true, settings.provider_strict.?);
+    var detailed = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer detailed.deinit(std.testing.allocator);
+    try std.testing.expect(detailed.settings.provider_order == null);
+    try std.testing.expect(detailed.settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 11), detailed.settings.max_agent_steps);
+    try std.testing.expectEqual(@as(usize, 2), detailed.diagnostics.len);
+    try expectIgnoredProjectKey(detailed.diagnostics, "provider_order");
+    try expectIgnoredProjectKey(detailed.diagnostics, "provider_strict");
+    for (detailed.diagnostics) |diagnostic| {
+        try std.testing.expect(!diagnostic.ignoresFile());
+        try std.testing.expect(diagnostic.reportAtStartup());
+    }
+
+    // Invalid types in .fx.json are ignored too, without blocking or returning an error.
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"provider_order\":\"azure\",\"provider_strict\":123,\"max_agent_steps\":9}");
+    var invalid = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer invalid.deinit(std.testing.allocator);
+    try std.testing.expect(invalid.settings.provider_order == null);
+    try std.testing.expect(invalid.settings.provider_strict == null);
+    try std.testing.expectEqual(@as(?usize, 9), invalid.settings.max_agent_steps);
+    try expectIgnoredProjectKey(invalid.diagnostics, "provider_order");
+    try expectIgnoredProjectKey(invalid.diagnostics, "provider_strict");
 }
 
 test "provider routing empty list clears an inherited order" {
@@ -5785,11 +6166,11 @@ test "layer_uses records the loader's decision for the top level and the workspa
 
     const Case = struct { top: []const u8, entry: []const u8, uses: LayerUses };
     for ([_]Case{
-        // A refused top level, nothing to salvage: its workspace entry is still merged.
+        // A top level with only an invalid setting contributes nothing; its workspace entry is still merged.
         .{ .top = "\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .none, .user_workspace = .merged } },
-        // A refused top level with a provider: the loader salvages its routing.
-        .{ .top = "\"provider\":\"codex\",\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .routing_only, .user_workspace = .merged } },
-        // A refused workspace entry beside a merged top level.
+        // A top level with a valid setting beside an invalid one keeps the valid setting and is marked merged.
+        .{ .top = "\"provider\":\"codex\",\"permission_mode\":\"bogus\"", .entry = "\"effort\":\"high\"", .uses = .{ .user_global = .merged, .user_workspace = .merged } },
+        // A workspace entry with only an invalid setting beside a merged top level.
         .{ .top = "\"effort\":\"high\"", .entry = "\"permission_mode\":\"bogus\"", .uses = .{ .user_global = .merged, .user_workspace = .none } },
         .{ .top = "\"effort\":\"high\"", .entry = "\"effort\":\"low\"", .uses = .{ .user_global = .merged, .user_workspace = .merged } },
     }) |case| {
@@ -5807,9 +6188,6 @@ test "layer_uses records the loader's decision for the top level and the workspa
     defer unreadable.deinit(alloc);
     try std.testing.expectEqual(LayerUses{}, unreadable.layer_uses);
 
-    const salvaged: LayerUses = .{ .user_global = .routing_only };
-    try std.testing.expect(salvaged.sets(.user_global, "provider"));
-    try std.testing.expect(!salvaged.sets(.user_global, "effort"));
     try std.testing.expect(!LayerUses.all_merged.sets(.user_workspace, "update_channel"));
     try std.testing.expect(LayerUses.all_merged.sets(.user_workspace, "effort"));
 }
@@ -6131,7 +6509,7 @@ test "provider routing stays fail-closed only when provider fields are broken" {
     try std.testing.expect(saw_user_diagnostic);
 }
 
-test "broken provider definitions in the profile still fail the load" {
+test "broken provider definitions in the profile are skipped with warnings without blocking the load" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
@@ -6144,10 +6522,27 @@ test "broken provider definitions in the profile still fail the load" {
     try writeFixtureFile(
         tmp.dir,
         "home/.fx/settings.json",
-        "{\"providers\":{\"local\":{\"protocol\":\"bogus\",\"base_url\":\"http://localhost:11434/v1/\",\"auth\":{\"type\":\"none\"}}},\"provider\":\"local\"}\n",
+        "{\"providers\":{\"local\":{\"protocol\":\"bogus\",\"base_url\":\"http://localhost:11434/v1/\",\"auth\":{\"type\":\"none\"}}},\"provider\":\"local\",\"effort\":\"high\",\"credential_source\":\"fx_login\"}\n",
     );
 
-    try std.testing.expectError(error.InvalidProtocol, loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root));
+    var result = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expect(result.settings.providers == null or result.settings.providers.?.definitions.len == 0);
+    try std.testing.expect(result.settings.provider == null);
+    try std.testing.expectEqual(ConfigSource.compiled_default, result.sources.provider);
+    try std.testing.expectEqualStrings("high", result.settings.effort.?.label());
+    try std.testing.expectEqual(types.CredentialSource.fx_login, result.settings.credential_source.?);
+    var saw_providers = false;
+    var saw_provider = false;
+    for (result.diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user or diagnostic.cause != .malformed_settings) continue;
+        try std.testing.expect(!diagnostic.ignoresFile());
+        try std.testing.expect(diagnostic.reportAtStartup());
+        const key = diagnostic.setting_key orelse continue;
+        if (std.mem.eql(u8, key, "providers")) saw_providers = true;
+        if (std.mem.eql(u8, key, "provider")) saw_provider = true;
+    }
+    try std.testing.expect(saw_providers and saw_provider);
 }
 
 test "workspace provider definitions stay ignored when a sibling workspace field fails to parse" {
@@ -7102,7 +7497,10 @@ test "the settings list gives the types, values, and bounds the settings parser 
         // A bad `shortcuts` value is reported and skipped, not refused: the
         // shortcut tests check that, so the whole-file refusal below doesn't apply.
         if (key.kind == .shortcuts) continue;
-        const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
+        // `provider_order` and `provider_strict` are parsed as profile-only;
+        // treat them as `.profile` here until `settings_keys.zig` updates `.where`.
+        const is_profile_routing = std.mem.eql(u8, key.name, "provider_order") or std.mem.eql(u8, key.name, "provider_strict");
+        const layer: SettingsLayer = if (key.where == .project_safe and !is_profile_routing) .project else .profile;
         // A bad `gateway_endpoint` fails only itself: the Gateway credential
         // says why, and the rest of the profile still loads.
         if (std.mem.eql(u8, key.name, "gateway_endpoint")) {
@@ -7145,7 +7543,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
             try expectSettingForTest(layer, key.name, right, true);
         }
         // A project file that sets a profile key is ignored, not refused.
-        if (key.where == .profile) try expectSettingForTest(.project, key.name, wrong, true);
+        if (key.where == .profile or is_profile_routing) try expectSettingForTest(.project, key.name, wrong, true);
 
         // A map's values are checked by its own tests; a plain string key
         // takes each listed value as its whole value.
@@ -7894,4 +8292,370 @@ test "stable refuses enabled profile hooks but dev can run them" {
         try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/w", false).any());
         try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", false).any());
     }
+}
+
+test "user settings with one broken field keep all valid sibling fields and emit a per-field warning" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    const broken_cases = [_]struct {
+        field: []const u8,
+        expected_key: []const u8,
+        expected_cause: ConfigDiagnosticCause,
+        keeps_provider_order: bool = true,
+        keeps_effort: bool = true,
+    }{
+        .{ .field = "\"model\":\" invalid/model \"", .expected_key = "model", .expected_cause = .invalid_model_id },
+        .{ .field = "\"effort\":42", .expected_key = "effort", .expected_cause = .malformed_settings, .keeps_effort = false },
+        .{ .field = "\"provider_order\":\"azure\"", .expected_key = "provider_order", .expected_cause = .malformed_settings, .keeps_provider_order = false },
+        .{ .field = "\"provider_strict\":\"yes\"", .expected_key = "provider_strict", .expected_cause = .malformed_settings },
+    };
+
+    for (broken_cases) |case| {
+        const order_entry: []const u8 = if (case.keeps_provider_order) "\"provider_order\":[\"azure\",\"anthropic\"]," else "";
+        const effort_entry: []const u8 = if (case.keeps_effort) "\"effort\":\"high\"," else "";
+        const text = try alloc.print(
+            "{{{s},\"credential_source\":\"fx_login\",\"providers\":{{\"local\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://localhost:11434/v1\",\"auth\":{{\"type\":\"none\"}}}}}},\"provider\":\"local\",\"models\":{{\"local\":\"local-model\",\"gateway\":\"openai/gpt-5\"}},{s}{s}\"gateway_endpoint\":{{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}},\"fast_mode\":true}}\n",
+            .{ case.field, order_entry, effort_entry },
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(types.CredentialSource.fx_login, detailed.settings.credential_source.?);
+        try std.testing.expect(detailed.settings.provider.? == .configured);
+        try std.testing.expectEqualStrings("local", detailed.settings.provider.?.label());
+        try std.testing.expect(detailed.settings.providers.?.get("local") != null);
+        try std.testing.expectEqualStrings("local-model", detailed.settings.models.get(model_provider.parse("local").?).?);
+        try std.testing.expectEqualStrings("openai/gpt-5", detailed.settings.models.get(.gateway).?);
+        try std.testing.expectEqual(true, detailed.settings.fast_mode.?);
+        if (case.keeps_provider_order) {
+            try std.testing.expectEqualDeep(@as([]const []const u8, &.{ "azure", "anthropic" }), detailed.settings.provider_order.?);
+        } else {
+            try std.testing.expect(detailed.settings.provider_order == null);
+        }
+        if (case.keeps_effort) {
+            try std.testing.expectEqualStrings("high", detailed.settings.effort.?.label());
+        } else {
+            try std.testing.expect(detailed.settings.effort == null);
+        }
+        try std.testing.expectEqual(LayerUse.merged, detailed.layer_uses.user_global);
+        var found = false;
+        for (detailed.diagnostics) |diagnostic| {
+            if (diagnostic.layer != .user or diagnostic.cause != case.expected_cause) continue;
+            if (diagnostic.setting_key) |key| {
+                if (std.mem.eql(u8, key, case.expected_key)) {
+                    found = true;
+                    try std.testing.expect(!diagnostic.ignoresFile());
+                    try std.testing.expect(diagnostic.reportAtStartup());
+                }
+            }
+        }
+        try std.testing.expect(found);
+    }
+
+    // A broken entry inside `models` or a workspace override keeps valid siblings,
+    // and non-object `workspaces` does not ignore the whole file.
+    const nested = try alloc.print(
+        "{{\"credential_source\":\"stored_key\",\"models\":{{\"gateway\":\" invalid \",\"codex\":\"gpt-5\"}},\"workspaces\":{{\"{s}\":{{\"effort\":42,\"fast_mode\":true}}}}}}\n",
+        .{workspace_root},
+    );
+    defer alloc.free(nested);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", nested);
+    var nested_res = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer nested_res.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.stored_key, nested_res.settings.credential_source.?);
+    try std.testing.expect(nested_res.settings.models.get(.gateway) == null);
+    try std.testing.expectEqualStrings("gpt-5", nested_res.settings.models.get(.codex).?);
+    try std.testing.expect(nested_res.settings.effort == null);
+    try std.testing.expectEqual(true, nested_res.settings.fast_mode.?);
+    const expected_ws_key = try alloc.print("workspaces.{s}.effort", .{workspace_root});
+    defer alloc.free(expected_ws_key);
+    var saw_bad_model_entry = false;
+    var saw_bad_ws_effort = false;
+    for (nested_res.diagnostics) |diagnostic| {
+        try std.testing.expect(!diagnostic.ignoresFile());
+        if (diagnostic.cause == .legacy_workspace_preferences) continue;
+        try std.testing.expect(diagnostic.reportAtStartup());
+        const key = diagnostic.setting_key orelse continue;
+        if (diagnostic.cause == .invalid_model_id and std.mem.eql(u8, key, "models.gateway")) saw_bad_model_entry = true;
+        if (diagnostic.cause == .malformed_settings and std.mem.eql(u8, key, expected_ws_key)) saw_bad_ws_effort = true;
+    }
+    try std.testing.expect(saw_bad_model_entry and saw_bad_ws_effort);
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"fx_login\",\"workspaces\":123}\n");
+    var bad_ws = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer bad_ws.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.fx_login, bad_ws.settings.credential_source.?);
+    try std.testing.expectEqual(@as(usize, 1), bad_ws.diagnostics.len);
+    try std.testing.expectEqual(ConfigDiagnosticCause.malformed_settings, bad_ws.diagnostics[0].cause);
+    try std.testing.expectEqualStrings("workspaces", bad_ws.diagnostics[0].setting_key.?);
+    try std.testing.expect(!bad_ws.diagnostics[0].ignoresFile());
+    try std.testing.expect(bad_ws.diagnostics[0].reportAtStartup());
+}
+
+test "user settings with malformed JSON return defaults and a whole-file diagnostic without error" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    for ([_][]const u8{ "{not json", "[]" }) |broken| {
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", broken);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expect(detailed.settings.provider == null);
+        try std.testing.expect(detailed.settings.credential_source == null);
+        try std.testing.expectEqual(@as(usize, 1), detailed.diagnostics.len);
+        const diagnostic = detailed.diagnostics[0];
+        try std.testing.expectEqual(ConfigLayer.user, diagnostic.layer);
+        try std.testing.expectEqual(ConfigDiagnosticCause.malformed_settings, diagnostic.cause);
+        try std.testing.expect(diagnostic.ignoresFile());
+        try std.testing.expect(diagnostic.reportAtStartup());
+    }
+}
+
+test "credential_sources precedence, legacy fallback, partial recovery, and cross-provider helpers" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    // Absent settings.json returns null and clears nothing without error.
+    try std.testing.expectEqual(@as(?types.CredentialSource, null), savedGatewayCredentialSource(alloc));
+    try std.testing.expect(!(try clearSavedGatewayFxLoginSource(alloc)));
+    try std.testing.expect(!workspaceOverridesCredentialSource(alloc, workspace_root, .gateway, .fx_login));
+
+    // Legacy credential_source falls back only for its owning provider.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"gemini_api_key\"}\n");
+    {
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), credentialSourceForProvider(detailed.settings, .gateway));
+        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), credentialSourceForProvider(detailed.settings, .google));
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), savedGatewayCredentialSource(alloc));
+    }
+
+    // Subscriptions match their own legacy providers only.
+    {
+        const codex_only: Settings = .{ .credential_source = .chatgpt_subscription };
+        try std.testing.expectEqual(@as(?types.CredentialSource, .chatgpt_subscription), credentialSourceForProvider(codex_only, .codex));
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), credentialSourceForProvider(codex_only, .gateway));
+        const grok_only: Settings = .{ .credential_source = .grok_subscription };
+        try std.testing.expectEqual(@as(?types.CredentialSource, .grok_subscription), credentialSourceForProvider(grok_only, .grok));
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), credentialSourceForProvider(grok_only, .google));
+    }
+
+    // Global + workspace precedence, with credential_sources beating legacy and
+    // project .fx.json credential_sources ignored with a diagnostic.
+    const layered = try alloc.print(
+        "{{\"credential_source\":\"vercel_oidc_token\",\"credential_sources\":{{\"gateway\":\"fx_login\",\"google\":\"gemini_api_key\"}},\"workspaces\":{{\"{s}\":{{\"credential_sources\":{{\"gateway\":\"stored_key\"}}}}}}}}\n",
+        .{workspace_root},
+    );
+    defer alloc.free(layered);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", layered);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"credential_sources\":{\"gateway\":\"ai_gateway_api_key\"}}\n");
+    {
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.CredentialSource, .stored_key), credentialSourceForProvider(detailed.settings, .gateway));
+        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), credentialSourceForProvider(detailed.settings, .google));
+        try std.testing.expectEqual(@as(?types.CredentialSource, .fx_login), savedGatewayCredentialSource(alloc));
+        try std.testing.expect(workspaceOverridesCredentialSource(alloc, workspace_root, .gateway, .fx_login));
+        try std.testing.expect(!workspaceOverridesCredentialSource(alloc, workspace_root, .gateway, .stored_key));
+        try std.testing.expect(!workspaceOverridesCredentialSource(alloc, workspace_root, .google, .gemini_api_key));
+        var saw_ignored_project = false;
+        for (detailed.diagnostics) |diagnostic| {
+            if (diagnostic.layer == .project and diagnostic.cause == .ignored_project_user_only_setting) {
+                if (diagnostic.setting_key) |key| {
+                    if (std.mem.eql(u8, key, "credential_sources")) saw_ignored_project = true;
+                }
+            }
+        }
+        try std.testing.expect(saw_ignored_project);
+    }
+
+    // Per-field User #5 tolerance: invalid sub-key skips only that sub-key.
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{}\n");
+    try writeFixtureFile(
+        tmp.dir,
+        "home/.fx/settings.json",
+        "{\"credential_sources\":{\"gateway\":\"gemini_api_key\",\"google\":\"gemini_api_key\"},\"fast_mode\":true}\n",
+    );
+    {
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_sources.gateway);
+        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), detailed.settings.credential_sources.google);
+        try std.testing.expectEqual(@as(?bool, true), detailed.settings.fast_mode);
+        try std.testing.expectEqual(@as(usize, 1), detailed.diagnostics.len);
+        try std.testing.expect(!detailed.diagnostics[0].ignoresFile());
+        try std.testing.expectEqualStrings("credential_sources.gateway", detailed.diagnostics[0].setting_key.?);
+    }
+
+    // Non-object credential_sources skips only credential_sources.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_sources\":\"fx_login\",\"fast_mode\":true}\n");
+    {
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?bool, true), detailed.settings.fast_mode);
+        try std.testing.expectEqual(@as(usize, 1), detailed.diagnostics.len);
+        try std.testing.expect(!detailed.diagnostics[0].ignoresFile());
+        try std.testing.expectEqualStrings("credential_sources", detailed.diagnostics[0].setting_key.?);
+    }
+
+    // clearSavedGatewayFxLoginSource clears only fx_login and keeps google + non-fx_login sources.
+    try writeFixtureFile(
+        tmp.dir,
+        "home/.fx/settings.json",
+        "{\"credential_source\":\"fx_login\",\"credential_sources\":{\"gateway\":\"fx_login\",\"google\":\"gemini_api_key\"}}\n",
+    );
+    try std.testing.expect(try clearSavedGatewayFxLoginSource(alloc));
+    try std.testing.expectEqual(@as(?types.CredentialSource, null), savedGatewayCredentialSource(alloc));
+    try std.testing.expect(!(try clearSavedGatewayFxLoginSource(alloc)));
+    {
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_source);
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_sources.gateway);
+        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), detailed.settings.credential_sources.google);
+    }
+
+    for ([_]types.CredentialSource{ .stored_key, .ai_gateway_api_key, .vercel_oidc_token }) |kept| {
+        const text = try alloc.print(
+            "{{\"credential_source\":\"{s}\",\"credential_sources\":{{\"gateway\":\"{s}\",\"google\":\"gemini_api_key\"}}}}\n",
+            .{ @tagName(kept), @tagName(kept) },
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        try std.testing.expect(!(try clearSavedGatewayFxLoginSource(alloc)));
+        try std.testing.expectEqual(@as(?types.CredentialSource, kept), savedGatewayCredentialSource(alloc));
+    }
+
+    try writeFixtureFile(
+        tmp.dir,
+        "home/.fx/settings.json",
+        "{\"credential_source\":\"gemini_api_key\",\"credential_sources\":{\"gateway\":\"fx_login\",\"google\":\"gemini_api_key\"}}\n",
+    );
+    try std.testing.expect(try clearSavedGatewayFxLoginSource(alloc));
+    {
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), detailed.settings.credential_source);
+        try std.testing.expectEqual(@as(?types.CredentialSource, null), detailed.settings.credential_sources.gateway);
+        try std.testing.expectEqual(@as(?types.CredentialSource, .gemini_api_key), detailed.settings.credential_sources.google);
+    }
+}
+
+const settings_partial_recovery_buffer_bytes = 2048;
+
+fn fuzzSettingsPartialRecovery(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [settings_partial_recovery_buffer_bytes]u8 = undefined;
+    const data = buffer[0..smith.slice(&buffer)];
+
+    if (parseSettingsJsonForLayer(alloc, data, .profile)) |parsed_settings| {
+        var owned = parsed_settings;
+        defer owned.deinit(alloc);
+        if (credentialSourceForProvider(owned, .gateway)) |source| {
+            try std.testing.expect(sourceBelongsToProvider(.gateway, source));
+        }
+        if (credentialSourceForProvider(owned, .google)) |source| {
+            try std.testing.expect(sourceBelongsToProvider(.google, source));
+        }
+    } else |err| if (err == error.OutOfMemory) return err;
+
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, data, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    defer parsed.deinit();
+
+    var settings = Settings{};
+    defer settings.deinit(alloc);
+    var sources = ConfigSources{};
+    var layer_uses: LayerUses = .{};
+    var permission_sources = PermissionSourceViews{};
+    defer permission_sources.deinit(alloc);
+    var diagnostics: std.ArrayList(ConfigDiagnostic) = .empty;
+    defer {
+        for (diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
+        diagnostics.deinit(alloc);
+    }
+    var prompt_history_store_allowed = true;
+    const merge_state: DetailedSettingsMergeState = .{
+        .settings = &settings,
+        .sources = &sources,
+        .layer_uses = &layer_uses,
+        .permission_sources = &permission_sources,
+        .diagnostics = &diagnostics,
+        .prompt_history_store_allowed = &prompt_history_store_allowed,
+        .workspace_root = "/workspace",
+    };
+
+    mergeDetailedSettingsLayer(alloc, &merge_state, parsed.value, .profile, .user, .user_global, .user) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    };
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("workspaces")) |workspaces| {
+            if (workspaces == .object) {
+                if (workspaces.object.get("/workspace")) |workspace| {
+                    mergeDetailedSettingsLayer(alloc, &merge_state, workspace, .profile, .user, .user_workspace, .local) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {},
+                    };
+                }
+            }
+        }
+        try appendIgnoredProjectProfileSettingDiagnostics(alloc, &diagnostics, parsed.value);
+    }
+    if (credentialSourceForProvider(settings, .gateway)) |source| {
+        try std.testing.expect(sourceBelongsToProvider(.gateway, source));
+    }
+    if (credentialSourceForProvider(settings, .google)) |source| {
+        try std.testing.expect(sourceBelongsToProvider(.google, source));
+    }
+}
+
+test "settings_partial_recovery: partial settings recovery never fails fatally on fuzzed JSON" {
+    const seeds = @import("fuzz_seed").slices(.{
+        "",
+        "{}",
+        "[]",
+        "null",
+        "{not json",
+        "{\"credential_sources\":\"fx_login\",\"effort\":\"high\"}",
+        "{\"credential_sources\":{\"gateway\":\"bogus\",\"google\":\"gemini_api_key\",\"extra\":1}}",
+        "{\"credential_source\":\"fx_login\",\"credential_sources\":{\"gateway\":\"gemini_api_key\"}}",
+        "{\"models\":{\"gateway\":\" invalid \",\"codex\":\"gpt-5\"},\"effort\":42,\"fast_mode\":true}",
+        "{\"workspaces\":{\"/workspace\":{\"credential_sources\":{\"gateway\":\"stored_key\"},\"effort\":42}}}",
+        "{\"workspaces\":123,\"provider_order\":\"bad\",\"provider_strict\":\"no\"}",
+    });
+    try std.testing.fuzz({}, fuzzSettingsPartialRecovery, .{ .corpus = &seeds });
 }

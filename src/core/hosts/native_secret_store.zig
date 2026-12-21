@@ -27,12 +27,20 @@ pub const Backend = enum {
     profile_file,
 };
 
+pub fn selectBackendForNamespace(
+    os_tag: std.Target.Os.Tag,
+    disable_switch: ?[]const u8,
+    custom_fx_home: bool,
+) Backend {
+    return if (keychain.mayUseKeychainForNamespace(os_tag, disable_switch, custom_fx_home)) .macos_keychain else .profile_file;
+}
+
 pub fn selectBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) Backend {
-    return if (keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
+    return selectBackendForNamespace(os_tag, disable_switch, false);
 }
 
 fn activeBackend() Backend {
-    return selectBackend(builtin.target.os.tag, io_mod.getenv("FX_DISABLE_KEYCHAIN"));
+    return if (keychain.mayUseKeychain()) .macos_keychain else .profile_file;
 }
 
 fn labelForBackend(backend: Backend) []const u8 {
@@ -254,6 +262,17 @@ test "stored key backend selection picks profile file when FX_DISABLE_KEYCHAIN i
     io_mod.setEnvironMap(&env);
     defer io_mod.resetEnvironForTest();
     try std.testing.expectEqualStrings("profile file", provider.backendLabel());
+
+    try std.testing.expectEqual(Backend.macos_keychain, selectBackendForNamespace(.macos, null, false));
+    try std.testing.expectEqual(Backend.profile_file, selectBackendForNamespace(.macos, null, true));
+
+    var home_env = std.process.Environ.Map.init(std.testing.allocator);
+    defer home_env.deinit();
+    try home_env.put("HOME", "/Users/example");
+    io_mod.setEnvironMap(&home_env);
+    try profile_paths.useFxHome("/srv/fx-custom", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try std.testing.expectEqual(Backend.profile_file, activeBackend());
 }
 
 test "profile file backend keeps its 8 KiB limit beyond the Keychain prompt limit" {

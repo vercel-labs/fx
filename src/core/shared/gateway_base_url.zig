@@ -47,21 +47,43 @@ pub fn decide(value: ?[]const u8) Decision {
     return .{ .accepted = raw };
 }
 
-/// The first rule `url` breaks, or null when it is a loopback http URL with a port. The gateway client trusts a
-/// base URL only when this is null, because the base URL carries the bearer token.
+/// Whether `url` is a lowercase loopback `http://` URL with a non-zero port, no
+/// credentials, no query or fragment, and an optional path (for endpoint
+/// overrides such as `/v4/ai/language-model` or `/v1/models`).
+pub fn isLoopbackHttpEndpoint(url: []const u8) bool {
+    return refusalOfWithPath(url, true) == null;
+}
+
+/// The first rule `url` breaks, or null when it is a loopback `http://` base
+/// URL with a non-zero port, no credentials, no query or fragment, and at most
+/// a single trailing `/`. The gateway client trusts a base URL only when this
+/// is null, because the base URL carries the bearer token.
 fn refusalOf(url: []const u8) ?Refusal {
+    return refusalOfWithPath(url, false);
+}
+
+fn refusalOfWithPath(url: []const u8, allow_path: bool) ?Refusal {
     // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
     if (url_authority.hasSpaceOrControl(url)) return .invalid_url;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return .invalid_url;
     const uri = std.Uri.parse(url) catch return .invalid_url;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return .not_http;
+    if (!std.mem.eql(u8, uri.scheme, "http")) return .not_http;
     if (uri.user != null or uri.password != null) return .has_credentials;
-    if (uri.port == null) return .no_port;
+    const port = uri.port orelse return .no_port;
+    if (port == 0) return .invalid_url;
     const host_component = uri.host orelse return .invalid_url;
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = host_component.toRaw(&host_buf) catch return .invalid_url;
-    if (isLoopbackHost(host)) return null;
-    return .host_not_loopback;
+    if (!isLoopbackHost(host)) return .host_not_loopback;
+    if (uri.query != null or uri.fragment != null) return .invalid_url;
+    if (!allow_path) {
+        const path = switch (uri.path) {
+            .raw => |raw| raw,
+            .percent_encoded => |encoded| encoded,
+        };
+        if (path.len != 0 and !std.mem.eql(u8, path, "/")) return .invalid_url;
+    }
+    return null;
 }
 
 fn isLoopbackHost(host: []const u8) bool {
@@ -114,7 +136,9 @@ test "decide refuses a loopback value with a space or a control byte, which std.
         try std.testing.expectEqual(std.meta.Tag(Decision).refused, tagOf(decision));
         try std.testing.expectEqual(Refusal.invalid_url, decision.refused);
     }
-    try std.testing.expectEqual(std.meta.Tag(Decision).accepted, tagOf(decide("http://127.0.0.1:8080/my%20path")));
+    try std.testing.expectEqual(std.meta.Tag(Decision).accepted, tagOf(decide("http://127.0.0.1:8080/")));
+    try std.testing.expectEqual(std.meta.Tag(Decision).refused, tagOf(decide("http://127.0.0.1:8080/my%20path")));
+    try std.testing.expect(isLoopbackHttpEndpoint("http://127.0.0.1:8080/my%20path"));
 }
 
 test "decide treats a missing, empty, or blank value as unset" {
@@ -145,6 +169,72 @@ test "decide names the reason for each refused value" {
             .refused => |refusal| try std.testing.expectEqual(case.refusal, refusal),
             else => return error.TestExpectedRefused,
         }
+    }
+}
+
+test "decide keeps localhost and single trailing slash while rejecting port 0, uppercase scheme, and extra path/query/fragment" {
+    for ([_][]const u8{
+        "http://localhost:8080",
+        "http://localhost:8080/",
+        "http://127.0.0.1:8080/",
+        "http://[::1]:8080/",
+    }) |allowed| {
+        switch (decide(allowed)) {
+            .accepted => |value| try std.testing.expectEqualStrings(allowed, value),
+            else => return error.TestExpectedAccepted,
+        }
+    }
+
+    const not_http = [_][]const u8{
+        "HTTP://127.0.0.1:8080",
+        "Http://localhost:8080",
+        "HTTPS://127.0.0.1:8080",
+        "https://example.com:0",
+    };
+    for (not_http) |value| {
+        try std.testing.expectEqual(Refusal.not_http, decide(value).refused);
+    }
+
+    const invalid = [_][]const u8{
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:00",
+        "http://127.0.0.1:000",
+        "http://127.0.0.1:65536",
+        "http://[::1]:0",
+        "http://localhost:0",
+        "http://127.0.0.1:8080/v1",
+        "http://127.0.0.1:8080//",
+        "http://localhost:8080/api",
+        "http://127.0.0.1:8080?token=abc",
+        "http://127.0.0.1:8080/?",
+        "http://127.0.0.1:8080#frag",
+        "http://127.0.0.1:8080/#",
+    };
+    for (invalid) |value| {
+        const decision = decide(value);
+        try std.testing.expectEqual(std.meta.Tag(Decision).refused, tagOf(decision));
+        try std.testing.expectEqual(Refusal.invalid_url, decision.refused);
+    }
+
+    for ([_][]const u8{
+        "http://127.0.0.1:43123/v4/ai/language-model",
+        "http://[::1]:43123/v1/models",
+        "http://localhost:8080/v1",
+        "http://127.0.0.1:8080/",
+        "http://127.0.0.1:8080",
+    }) |endpoint| {
+        try std.testing.expect(isLoopbackHttpEndpoint(endpoint));
+    }
+    for ([_][]const u8{
+        "",
+        "HTTP://127.0.0.1:8080/v1",
+        "http://127.0.0.1:0/v1",
+        "http://127.0.0.1:8080/v1?a=1",
+        "http://127.0.0.1:8080/v1#f",
+        "http://user:pw@127.0.0.1:8080/v1",
+        "http://example.com:8080/v1",
+    }) |bad| {
+        try std.testing.expect(!isLoopbackHttpEndpoint(bad));
     }
 }
 
@@ -211,6 +301,11 @@ test "warningText reads the text before a question mark as the host, as every UR
         "FX_GATEWAY_BASE_URL=http://user?x@127.0.0.1:8080 is ignored: its host is not a loopback address." ++ warning_tail,
         &.{},
     );
+    // Known token shapes placed after '?' and before '@' must still be redacted.
+    const alloc = std.testing.allocator;
+    const text = try warningText(alloc, "http://user?vcr_CANARY1234567890abcd@127.0.0.1:9", .host_not_loopback);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "vcr_CANARY") == null);
 }
 
 test "warningText redacts up to the last at sign" {
@@ -339,11 +434,17 @@ fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
         .accepted => |value| {
             try std.testing.expectEqualStrings(raw, value);
             try std.testing.expect(!url_authority.hasSpaceOrControl(value));
-            try std.testing.expect(std.ascii.startsWithIgnoreCase(value, "http://"));
+            try std.testing.expect(std.mem.startsWith(u8, value, "http://"));
             const uri = try std.Uri.parse(value);
             try std.testing.expect(uri.user == null);
             try std.testing.expect(uri.password == null);
-            try std.testing.expect(uri.port != null);
+            try std.testing.expect(uri.port != null and uri.port.? != 0);
+            try std.testing.expect(uri.query == null and uri.fragment == null);
+            const path = switch (uri.path) {
+                .raw => |p| p,
+                .percent_encoded => |p| p,
+            };
+            try std.testing.expect(path.len == 0 or std.mem.eql(u8, path, "/"));
             var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
             const host = try (uri.host orelse return error.TestUnexpectedResult).toRaw(&host_buf);
             try std.testing.expect(isLoopbackHost(host));

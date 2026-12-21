@@ -1,6 +1,6 @@
 ---- MODULE LoginRoutes ----
-\* NOT LANDED: designs "A" and "B" describe a per-route login vault that fx
-\* does not have yet. Design "current" is fx today.
+\* Design "A" landed as `src/core/auth/auth_vault.zig` (`AuthVault`). Design "B"
+\* is the compared alternative, and design "current" is fx before the vault.
 \*
 \* Several agents in several fx processes, each agent with its own route: the
 \* credential it must send with (the main agent on a Codex login, a subagent

@@ -1100,17 +1100,15 @@ test("ACP load and resume negotiate hooks and clear them when omitted", async ()
   } finally { await client.close(); fixture.close(); }
 }, 30000);
 
-test("configured provider ACP names a refused setting and what to do", async () => {
+test("configured provider ACP skips a refused setting without blocking initialize", async () => {
   const fixture = createConfiguredProviderFixture();
   (fixture.settings.providers.local.model_metadata as Record<string, any>)["local-model"].request = { messages: [] };
   fixture.save();
   const client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
   try {
     const initialized = await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} }) as any;
-    expect(initialized.error).toEqual({
-      code: -32600,
-      message: "~/.fx/settings.json: providers.local.model_metadata.local-model.request.messages: fx writes this field itself; remove it",
-    });
+    // User #5: a single broken field in settings.json never blocks startup.
+    expect(initialized.error).toBeUndefined();
     expect(fixture.requests).toHaveLength(0);
   } finally { await client.close(); fixture.close(); }
 }, 30000);

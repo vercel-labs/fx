@@ -244,6 +244,32 @@ pub const Definition = struct {
             },
         }
         if (self.working_dir) |dir| hash_part(&hash, dir);
+        if (self.headers.len > 0) {
+            // Leading 0x01 cannot collide with a length-framed `working_dir`
+            // (big-endian u64 lengths start with 0x00), so headerless bindings
+            // stay unchanged while staying distinct from `working_dir`.
+            hash.update(&.{0x01});
+            var header_count: [8]u8 = undefined;
+            std.mem.writeInt(u64, &header_count, @intCast(self.headers.len), .big);
+            hash.update(&header_count);
+            var prev: ?usize = null;
+            for (0..self.headers.len) |_| {
+                var best: usize = 0;
+                var have_best = false;
+                for (0..self.headers.len) |i| {
+                    if (prev) |p| {
+                        if (order_header_at(self.headers, i, p) != .gt) continue;
+                    }
+                    if (!have_best or order_header_at(self.headers, i, best) == .lt) {
+                        best = i;
+                        have_best = true;
+                    }
+                }
+                hash_part(&hash, self.headers[best].name);
+                hash_part(&hash, self.headers[best].env);
+                prev = best;
+            }
+        }
         return hash.finalResult();
     }
 };
@@ -638,6 +664,17 @@ fn command_arg(owned: Allocator, value: std.json.Value, is_program: bool, mod_di
     return owned.dupe(u8, arg);
 }
 
+/// Environment variable names reserved for fx's own credentials so a custom
+/// provider cannot forward them as a bearer token or header (`RULES.md` R4.8).
+/// Other `FX_*` names (such as `FX_TEST_*` fixtures) remain allowed.
+const denied_env_names = [_][]const u8{
+    "AI_GATEWAY_API_KEY",
+    "VERCEL_OIDC_TOKEN",
+    "FX_AI_GATEWAY_API_KEY",
+    "FX_GEMINI_API_KEY",
+    "FX_API_KEY",
+};
+
 /// The name of an environment variable, borrowed from `value`.
 fn environment_name(value: std.json.Value) ParseError![]const u8 {
     if (value != .string) return error.InvalidEnvironmentName;
@@ -646,6 +683,9 @@ fn environment_name(value: std.json.Value) ParseError![]const u8 {
     if (env.len == 0 or (!std.ascii.isAlphabetic(env[0]) and env[0] != '_')) return error.InvalidEnvironmentName;
     for (env) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '_') return error.InvalidEnvironmentName;
+    }
+    for (denied_env_names) |denied| {
+        if (std.mem.eql(u8, env, denied)) return error.InvalidEnvironmentName;
     }
     return env;
 }
@@ -855,7 +895,7 @@ fn required(value: std.json.Value, name: []const u8) ParseError!std.json.Value {
 
 /// Built-in provider names added after custom connections shipped; skipped
 /// with a non-fatal warning in saved `providers` so existing files stay usable.
-const late_reserved_ids = [_][]const u8{"google"};
+const late_reserved_ids = [_][]const u8{ "google", "vercel", "ai-gateway" };
 
 fn late_reserved_name(id: []const u8) ?[]const u8 {
     for (late_reserved_ids) |reserved| {
@@ -943,6 +983,14 @@ fn validate_url(url: []const u8) ParseError![]const u8 {
         } else if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "/-._~!$&'()*+,;=:@", byte) == null) return error.InvalidBaseUrl;
     }
     return if (std.mem.endsWith(u8, url, "/")) url[0 .. url.len - 1] else url;
+}
+
+fn order_header_at(headers: []const Header, a: usize, b: usize) std.math.Order {
+    const by_name = std.mem.order(u8, headers[a].name, headers[b].name);
+    if (by_name != .eq) return by_name;
+    const by_env = std.mem.order(u8, headers[a].env, headers[b].env);
+    if (by_env != .eq) return by_env;
+    return std.math.order(a, b);
 }
 
 fn hash_part(hash: *std.crypto.hash.sha2.Sha256, part: []const u8) void {
@@ -1160,6 +1208,54 @@ test "a mod connection named after one of fx's own providers is refused, also a 
         try std.testing.expectError(error.ReservedProviderId, Registry.parse_definitions_for_mod(arena_state.allocator(), parsed.value, null, .{ .name = "glm", .dir = mod_dir }));
     }
     try std.testing.expect(std.mem.find(u8, mod_failure_advice(error.ReservedProviderId).?, "google") != null);
+}
+
+test "vercel and ai-gateway are late reserved case-insensitively" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"vercel":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"}},
+        \\"AI-Gateway":{"protocol":"openai-chat-completions","base_url":"https://example.com/v1","auth":{"type":"none"}},
+        \\"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:11434/v1","auth":{"type":"none"}}}
+    ;
+    var registry = try Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), registry.definitions.len);
+    try std.testing.expect(registry.get("local") != null);
+    try std.testing.expectEqual(@as(usize, 2), registry.warnings.len);
+    try std.testing.expect(is_late_reserved_id("Vercel"));
+    try std.testing.expect(is_late_reserved_id("ai-gateway"));
+}
+
+test "configured provider denies fx's own credential env vars while allowing FX_TEST_*" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "AI_GATEWAY_API_KEY",
+        "VERCEL_OIDC_TOKEN",
+        "FX_AI_GATEWAY_API_KEY",
+        "FX_GEMINI_API_KEY",
+        "FX_API_KEY",
+    }) |denied| {
+        const bearer_json = try alloc.print(
+            "{{\"custom\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"bearer\",\"env\":\"{s}\"}}}}}}",
+            .{denied},
+        );
+        defer alloc.free(bearer_json);
+        try std.testing.expectError(error.InvalidEnvironmentName, Registry.parse_json(alloc, bearer_json));
+
+        const header_json = try alloc.print(
+            "{{\"custom\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"none\"}},\"headers\":{{\"X-Key\":{{\"env\":\"{s}\"}}}}}}}}",
+            .{denied},
+        );
+        defer alloc.free(header_json);
+        try std.testing.expectError(error.InvalidEnvironmentName, Registry.parse_json(alloc, header_json));
+    }
+
+    var allowed = try Registry.parse_json(
+        alloc,
+        "{\"custom\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"FX_TEST_CUSTOM_KEY\"}}}",
+    );
+    defer allowed.deinit(alloc);
+    try std.testing.expectEqualStrings("FX_TEST_CUSTOM_KEY", allowed.get("custom").?.auth.bearer);
 }
 
 test "configured provider auth admits only explicit none, a portable environment variable, or a bounded command" {
@@ -1436,18 +1532,51 @@ test "configured provider reads connection options, request fields, and effort l
     }
 }
 
-test "configured provider connection options do not change a connection's identity, and its protocol does" {
+test "configured provider non-header options do not change a connection's identity, while headers and protocol do" {
     const alloc = std.testing.allocator;
     var plain = try Registry.parse_json(alloc, "{\"router\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{\"type\":\"bearer\",\"env\":\"ROUTER_KEY\"}}}");
     defer plain.deinit(alloc);
     var options = try Registry.parse_json(alloc, test_options_json);
     defer options.deinit(alloc);
     const identity = plain.get("router").?.binding_identity();
-    // A session saved before the options existed still resumes.
-    try std.testing.expectEqual(identity, options.get("router").?.binding_identity());
+    // Adding headers changes the binding identity; other options do not.
+    try std.testing.expect(!std.mem.eql(u8, &identity, &options.get("router").?.binding_identity()));
+    var without_headers = options.get("router").?.*;
+    without_headers.headers = &.{};
+    try std.testing.expectEqual(identity, without_headers.binding_identity());
     var other = plain.get("router").?.*;
     other.protocol = .@"openai-responses";
     try std.testing.expect(!std.mem.eql(u8, &identity, &other.binding_identity()));
+}
+
+test "configured provider binding identity covers headers independent of order and framing" {
+    const base: Definition = .{
+        .id = "router",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "https://example.com/v1",
+        .auth = .none,
+    };
+    const ab = [_]Header{ .{ .name = "X-Alpha", .env = "ENV_A" }, .{ .name = "X-Beta", .env = "ENV_B" } };
+    const ba = [_]Header{ .{ .name = "X-Beta", .env = "ENV_B" }, .{ .name = "X-Alpha", .env = "ENV_A" } };
+    const changed_env = [_]Header{ .{ .name = "X-Alpha", .env = "ENV_C" }, .{ .name = "X-Beta", .env = "ENV_B" } };
+    const split_left = [_]Header{.{ .name = "a", .env = "bc" }};
+    const split_right = [_]Header{.{ .name = "ab", .env = "c" }};
+
+    var d_ab = base;
+    d_ab.headers = &ab;
+    var d_ba = base;
+    d_ba.headers = &ba;
+    var d_changed = base;
+    d_changed.headers = &changed_env;
+    var d_left = base;
+    d_left.headers = &split_left;
+    var d_right = base;
+    d_right.headers = &split_right;
+
+    try std.testing.expect(!std.mem.eql(u8, &base.binding_identity(), &d_ab.binding_identity()));
+    try std.testing.expectEqual(d_ab.binding_identity(), d_ba.binding_identity());
+    try std.testing.expect(!std.mem.eql(u8, &d_ab.binding_identity(), &d_changed.binding_identity()));
+    try std.testing.expect(!std.mem.eql(u8, &d_left.binding_identity(), &d_right.binding_identity()));
 }
 
 test "configured provider refuses fx's own fields and headers, and malformed options, at their path" {

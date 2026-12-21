@@ -195,4 +195,10 @@ test {
     _ = @import("core/regex/regex_fuzz.zig");
     _ = @import("core/mcp_host/saved_tool_names.zig");
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
+    _ = @import("core/auth/credential_authority.zig");
+    _ = @import("core/auth/jwt_claims.zig");
+    _ = @import("core/auth/oauth_transport.zig");
+    _ = @import("core/auth/storage_namespace.zig");
+    _ = @import("core/config/config_runtime.zig");
+    _ = @import("core/shared/profile_paths.zig");
 }

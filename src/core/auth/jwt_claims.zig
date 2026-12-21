@@ -25,8 +25,10 @@ pub fn parse(wiping: *secret.Wiping, token: []const u8) Error!std.json.Parsed(st
     defer secret.zeroAndFree(alloc, decoded);
     base64_decode.decodeUrlSafeNoPad(decoded, payload) catch return error.InvalidJwt;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, decoded, .{ .allocate = .alloc_always }) catch
-        return error.InvalidJwt;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, decoded, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidJwt,
+    };
     errdefer parsed.deinit();
     if (parsed.value != .object) return error.InvalidJwt;
     return parsed;
@@ -61,4 +63,29 @@ test "jwt claims: a three-part token yields its claims, and anything else is ref
     }) |token| {
         try std.testing.expectError(error.InvalidJwt, parse(&wiping, token));
     }
+}
+
+fn fuzzJwtClaimsParse(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var wiping: secret.Wiping = .init(std.testing.allocator);
+    var parsed = parse(&wiping, buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidJwt => return,
+    };
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value == .object);
+}
+
+test "jwt_claims_parse: JWT claims parser decodes or refuses fuzzed tokens cleanly" {
+    try std.testing.fuzz({}, fuzzJwtClaimsParse, .{
+        .corpus = &@import("fuzz_seed").slices(.{
+            "",
+            "a.b",
+            "a.b.c",
+            "a.b.c.d",
+            "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJhY2N0XzEifQ.sig",
+            "eyJhbGciOiJSUzI1NiJ9.W10.sig",
+        }),
+    });
 }

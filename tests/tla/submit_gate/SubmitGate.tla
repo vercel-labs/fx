@@ -121,6 +121,8 @@ Phases == {"idle", "awaiting_frame", "awaiting_adoption", "adopted",
 Waiting == Phases \ {"idle", "running"}
 (* Phases in which the worker does not have the prompt yet.                *)
 BeforeWorker == Waiting \ {"queued"}
+(* Explicit readiness state of the app's credential for the waiting prompt. *)
+CredReadiness == {"ready", "wrong_account", "wrong_team", "missing"}
 
 VARIABLES
   phase,          \* the pending prompt's phase
@@ -135,7 +137,7 @@ VARIABLES
   cancelledSignIn, \* prompts that waited when the person cancelled their sign-in
   shown,          \* the prompt's agent is on screen
   admitted,       \* the pending prompt's passed credential check (`credential_admitted`)
-  credServes,     \* the app's credential serves the prompt's provider
+  credReadiness,  \* the app's credential readiness for the prompt's provider/account/team
   foreign,        \* a prompt reached the worker with a credential that does not serve it
   hookPending,    \* a setting change waits for its hooks (`hook_gate.isPending`)
   configured,     \* the prompt's provider is a configured connection
@@ -150,7 +152,7 @@ VARIABLES
 
 promptVars == <<phase, pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
                 arrived, accounted, cancelledSignIn>>
-screenVars == <<shown, admitted, credServes, foreign, hookPending, configured, hiddenTicked>>
+screenVars == <<shown, admitted, credReadiness, foreign, hookPending, configured, hiddenTicked>>
 childVars == <<childHeld, childQueued, childSent, closeStep, startedInClose, childStopped, childStartedInStop>>
 vars == <<promptVars, screenVars, childVars>>
 
@@ -169,7 +171,7 @@ Init ==
   /\ cancelledSignIn = {}
   /\ shown = TRUE
   /\ admitted = FALSE
-  /\ credServes = TRUE
+  /\ credReadiness = "ready"
   /\ foreign = FALSE
   /\ hookPending = FALSE
   /\ configured \in BOOLEAN
@@ -213,21 +215,24 @@ Queue ==
 (* Whether a passed check holds: while the app's credential serves the     *)
 (* prompt's provider, and a configured connection's only on screen too     *)
 (* (src/core/app/app_auth_runtime.zig `credentialCheckHolds`). For a       *)
-(* configured prompt, credServes means the credential is the one resolved  *)
-(* for its own connection (`AuthRuntime.configuredCredentialFor`). The     *)
-(* planted bug holds a configured check on screen whatever the credential, *)
-(* the code before this fix. With the record, the clears on leaving the    *)
-(* screen and before a hook check are a second defense. The planted bugs   *)
-(* that leave one out keep the old rule, and ScreenCredentialChange is off *)
-(* for them, since the old rule fails on it whatever the clears do         *)
-(* ("configured_holds_on_screen" shows that). So each of the two fails     *)
-(* only through its missing clear, which shows that the clear matters.     *)
+(* configured prompt, credReadiness = "ready" means the credential is the  *)
+(* one resolved for its own connection (`AuthRuntime.configuredCredentialFor`). *)
+(* The planted bug holds a configured check on screen whatever the         *)
+(* credential, the code before this fix. With the record, the clears on    *)
+(* leaving the screen and before a hook check are a second defense. The    *)
+(* planted bugs that leave one out keep the old rule, and                  *)
+(* ScreenCredentialChange is off for them, since the old rule fails on it  *)
+(* whatever the clears do ("configured_holds_on_screen" shows that). So    *)
+(* each of the two fails only through its missing clear, which shows that  *)
+(* the clear matters.                                                      *)
+CredReady == credReadiness = "ready"
+
 HoldsIn(onScreen) ==
   IF configured
-    THEN onScreen /\ (credServes \/ Mutant \in {"configured_holds_on_screen",
-                                                "clear_after_hook_return",
-                                                "clear_only_on_tick"})
-    ELSE credServes
+    THEN onScreen /\ (CredReady \/ Mutant \in {"configured_holds_on_screen",
+                                               "clear_after_hook_return",
+                                               "clear_only_on_tick"})
+    ELSE CredReady
 
 (* The passed check after the clear that opens a tick. Before the change   *)
 (* there is no clear; the planted bugs leave it out, or put it after the   *)
@@ -252,16 +257,16 @@ Tick ==
   /\ hiddenTicked' = (hiddenTicked \/ ~shown)
   /\ IF phase = "awaiting_hook_check" /\ hookPending
        THEN /\ admitted' = Cleared
-            /\ UNCHANGED <<promptVars, shown, credServes, foreign, hookPending, configured>>
+            /\ UNCHANGED <<promptVars, shown, credReadiness, foreign, hookPending, configured>>
      ELSE IF ~Cleared /\ ~shown
        THEN /\ admitted' = FALSE
             /\ phase' = "adopted"
             /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, heldPrompts,
-                           arrived, accounted, cancelledSignIn, shown, credServes, foreign, hookPending,
+                           arrived, accounted, cancelledSignIn, shown, credReadiness, foreign, hookPending,
                            configured>>
-     ELSE LET serves == IF Cleared THEN credServes ELSE TRUE
+     ELSE LET readiness == IF Cleared THEN credReadiness ELSE "ready"
           IN /\ admitted' = TRUE
-             /\ credServes' = serves
+             /\ credReadiness' = readiness
              /\ \/ /\ hookPending
                    /\ phase' = "awaiting_hook_check"
                    /\ UNCHANGED <<heldPrompts, arrived, foreign>>
@@ -269,7 +274,7 @@ Tick ==
                    /\ UNCHANGED <<heldPrompts, arrived, foreign>>
                 \/ /\ ~hookPending
                    /\ Queue
-                   /\ foreign' = (foreign \/ ~serves)
+                   /\ foreign' = (foreign \/ readiness # "ready")
              /\ UNCHANGED <<pendingCount, held, silentDrop, sent, pendingId, accounted,
                             cancelledSignIn, shown, hookPending, configured>>
   /\ UNCHANGED childVars
@@ -326,7 +331,7 @@ PendingLeaves ==
             /\ pendingCount' = 0
   /\ admitted' = FALSE
   /\ UNCHANGED <<held, silentDrop, sent, arrived, cancelledSignIn>>
-  /\ UNCHANGED <<shown, credServes, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED <<shown, credReadiness, foreign, hookPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* The person cancels the sign-in the pending prompt waits for: Esc in the *)
@@ -351,7 +356,7 @@ SignInCancelled ==
             /\ pendingCount' = 0
   /\ admitted' = FALSE
   /\ UNCHANGED <<held, silentDrop, sent, arrived>>
-  /\ UNCHANGED <<shown, credServes, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED <<shown, credReadiness, foreign, hookPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* ------------------------------- Enter ---------------------------------- *)
@@ -390,7 +395,7 @@ EnterPrompt ==
   /\ IF Design = "current" /\ phase \in Waiting
        THEN UNCHANGED <<phase, pendingCount, pendingId, heldPrompts, arrived, accounted, admitted>>
        ELSE Install(sent + 1)
-  /\ UNCHANGED <<held, silentDrop, cancelledSignIn, shown, credServes, foreign, hookPending,
+  /\ UNCHANGED <<held, silentDrop, cancelledSignIn, shown, credReadiness, foreign, hookPending,
                  configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
@@ -416,7 +421,7 @@ EnterPromptCommand ==
   /\ sent < MaxSent
   /\ sent' = sent + 1
   /\ Install(sent + 1)
-  /\ UNCHANGED <<held, silentDrop, cancelledSignIn, shown, credServes, foreign, hookPending,
+  /\ UNCHANGED <<held, silentDrop, cancelledSignIn, shown, credReadiness, foreign, hookPending,
                  configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
@@ -459,7 +464,7 @@ DropWaiting(says, saysChild, saysQueued, own) ==
   /\ childStartedInStop' = FALSE
   /\ UNCHANGED childSent
   /\ admitted' = FALSE
-  /\ UNCHANGED <<held, sent, arrived, cancelledSignIn, shown, credServes, foreign, hookPending,
+  /\ UNCHANGED <<held, sent, arrived, cancelledSignIn, shown, credReadiness, foreign, hookPending,
                  configured, hiddenTicked>>
 
 (* The switch counts its subagents' prompts with the agent's in the new    *)
@@ -607,7 +612,7 @@ Hide ==
   /\ admitted' = IF Design = "design" /\ Mutant \notin {"no_clear", "clear_only_on_tick", "clear_after_hook_return"}
                    THEN admitted /\ HoldsIn(FALSE)
                    ELSE admitted
-  /\ UNCHANGED <<promptVars, credServes, foreign, hookPending, configured>>
+  /\ UNCHANGED <<promptVars, credReadiness, foreign, hookPending, configured>>
   /\ UNCHANGED childVars
 
 (* In the gate's case of the code before this fix, a hidden tick ran       *)
@@ -617,7 +622,7 @@ Show ==
   /\ ~shown
   /\ Mutant = "clear_after_hook_return" => hiddenTicked
   /\ shown' = TRUE
-  /\ UNCHANGED <<promptVars, admitted, credServes, foreign, hookPending, configured, hiddenTicked>>
+  /\ UNCHANGED <<promptVars, admitted, credReadiness, foreign, hookPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* The agent on screen, another one, runs its own credential check, which  *)
@@ -625,7 +630,7 @@ Show ==
 (* or one that does not.                                                   *)
 OtherAgentCheck ==
   /\ ~shown
-  /\ credServes' = ~credServes
+  /\ credReadiness' \in CredReadiness \ {credReadiness}
   /\ UNCHANGED <<promptVars, shown, admitted, foreign, hookPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
@@ -633,18 +638,19 @@ OtherAgentCheck ==
 (* prompt waits: a source choice or `/auth` Automatic before fx refused    *)
 (* them for a waiting prompt (`rejectCredentialChangeForWaitingPrompt`),   *)
 (* or a credential the app adopts on its own, such as the one found at     *)
-(* launch. The credential may or may not serve this prompt.               *)
+(* launch. The credential may become ready, wrong account, wrong team, or  *)
+(* missing.                                                                *)
 ScreenCredentialChange ==
   /\ shown
   /\ Mutant \notin {"clear_after_hook_return", "clear_only_on_tick"}
-  /\ credServes' = ~credServes
+  /\ credReadiness' \in CredReadiness \ {credReadiness}
   /\ UNCHANGED <<promptVars, shown, admitted, foreign, hookPending, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* A setting change starts or ends its hook check.                         *)
 HookGate ==
   /\ hookPending' = ~hookPending
-  /\ UNCHANGED <<promptVars, shown, admitted, credServes, foreign, configured, hiddenTicked>>
+  /\ UNCHANGED <<promptVars, shown, admitted, credReadiness, foreign, configured, hiddenTicked>>
   /\ UNCHANGED childVars
 
 (* While a close runs on the terminal's thread, or a switch waits for the  *)
@@ -739,7 +745,7 @@ TypeOK ==
   /\ cancelledSignIn \subseteq 1..MaxSent
   /\ shown \in BOOLEAN
   /\ admitted \in BOOLEAN
-  /\ credServes \in BOOLEAN
+  /\ credReadiness \in CredReadiness
   /\ foreign \in BOOLEAN
   /\ hookPending \in BOOLEAN
   /\ configured \in BOOLEAN

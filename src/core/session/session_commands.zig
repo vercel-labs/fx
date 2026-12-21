@@ -172,18 +172,14 @@ fn postCommitResolutionError(
 ) ?anyerror {
     for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.layer != .user) continue;
+        // Per-field skipped settings stay non-fatal on post-commit reload;
+        // only whole-file failures and refused env overrides block resolution.
+        if (!diagnostic.ignoresFile() and diagnostic.refusedEnvOverride() == null) continue;
         switch (diagnostic.cause) {
             .malformed_settings => return error.InvalidSettingsFormat,
             .settings_too_large => return error.SettingsPrimaryTooLarge,
             .durable_path_unsafe => return error.DurablePathUnsafe,
             .private_state_permissions_unsupported => return error.PrivateStatePermissionsUnsupported,
-            .invalid_model_id => return error.InvalidModelValue,
-            .retired_skill_match_fuzzy => return error.InvalidSettingsFormat,
-            .invalid_context_limits => return error.InvalidSettingsFormat,
-            .invalid_tool_placement => return error.InvalidSettingsFormat,
-            .invalid_additional_directories => return error.InvalidSettingsFormat,
-            .invalid_skill_symlink_authorities,
-            .invalid_env_allow,
             .invalid_ultrafast_mode_override,
             .invalid_provider_order_override,
             .invalid_provider_strict_override,
@@ -192,6 +188,13 @@ fn postCommitResolutionError(
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
+            .invalid_model_id,
+            .retired_skill_match_fuzzy,
+            .invalid_context_limits,
+            .invalid_tool_placement,
+            .invalid_additional_directories,
+            .invalid_skill_symlink_authorities,
+            .invalid_env_allow,
             .invalid_shortcuts,
             .invalid_intercom,
             .older_tool_placement_words,
@@ -5139,4 +5142,39 @@ test "a model choice for another instance or a subagent leaves the first instanc
     try std.testing.expect(!app.token_pass_check.start_settled);
     Commands(SettleFakeApp).settleStartModel(&app, &app.main_agent);
     try std.testing.expect(app.token_pass_check.start_settled);
+}
+
+test "postCommitResolutionError ignores per-field skipped user diagnostics and fails only whole-file or refused env causes" {
+    var effort_key = "effort".*;
+    var model_key = "models.gateway".*;
+    const skipped = [_]config_runtime.ConfigDiagnostic{
+        .{ .layer = .user, .cause = .malformed_settings, .setting_key = &effort_key },
+        .{ .layer = .user, .cause = .invalid_model_id, .setting_key = &model_key },
+        .{ .layer = .user, .cause = .invalid_context_limits },
+        .{ .layer = .user, .cause = .invalid_tool_placement },
+        .{ .layer = .user, .cause = .invalid_additional_directories },
+        .{ .layer = .user, .cause = .invalid_skill_symlink_authorities },
+        .{ .layer = .user, .cause = .invalid_env_allow },
+        .{ .layer = .user, .cause = .retired_skill_match_fuzzy },
+    };
+    try std.testing.expectEqual(
+        @as(?anyerror, null),
+        postCommitResolutionError(.{ .settings = .{}, .diagnostics = @constCast(&skipped) }),
+    );
+
+    const fatal_cases = [_]struct { cause: config_runtime.ConfigDiagnosticCause, expected: anyerror }{
+        .{ .cause = .malformed_settings, .expected = error.InvalidSettingsFormat },
+        .{ .cause = .settings_too_large, .expected = error.SettingsPrimaryTooLarge },
+        .{ .cause = .durable_path_unsafe, .expected = error.DurablePathUnsafe },
+        .{ .cause = .private_state_permissions_unsupported, .expected = error.PrivateStatePermissionsUnsupported },
+        .{ .cause = .invalid_ultrafast_mode_override, .expected = error.InvalidSettingsFormat },
+        .{ .cause = .invalid_permission_mode_override, .expected = error.InvalidSettingsFormat },
+    };
+    for (fatal_cases) |case| {
+        const one = [_]config_runtime.ConfigDiagnostic{.{ .layer = .user, .cause = case.cause }};
+        try std.testing.expectEqual(
+            @as(?anyerror, case.expected),
+            postCommitResolutionError(.{ .settings = .{}, .diagnostics = @constCast(&one) }),
+        );
+    }
 }

@@ -383,12 +383,21 @@ class DetectCiNeedTests(unittest.TestCase):
         ), libfx=False, mcp=False, login_per_team=True)
 
     def test_other_auth_callers_need_no_login_per_team_check(self) -> None:
-        self.write("src/core/app/app_auth_runtime.zig", "pub fn run() void {}\n")
         self.write("tests/tla/drivers/auth/login-per-team.test.ts", "test\n")
         self.write("tests/e2e/login-per-team.test.ts", "test\n")
         self.commit("head")
 
         self.assert_needs(libfx=False, mcp=False, login_per_team=False)
+
+    def test_widened_auth_callers_need_login_per_team_check(self) -> None:
+        self.commit_each((
+            "src/core/team_readiness/team_readiness.zig",
+            "src/core/app/app_auth_runtime.zig",
+            "src/core/app/app_callbacks.zig",
+            "src/core/gateway/gateway_provider.zig",
+            "src/core/gateway_endpoint/gateway_endpoint.zig",
+            "src/core/cli/cli_surface.zig",
+        ), libfx=False, mcp=False, login_per_team=True)
 
     def test_the_session_log_reserve_needs_the_libfx_and_subagent_checks(self) -> None:
         self.commit_each((
@@ -752,9 +761,12 @@ jobs:
 
     def test_acp_code_needs_the_libfx_and_acp_checks(self) -> None:
         self.commit_each((
-            "src/acp/server.zig",
             "src/acp/libfx_steering.zig",
         ), libfx=True, mcp=False, acp=True)
+        self.commit_each((
+            "src/acp/server.zig",
+            "src/acp/prompt.zig",
+        ), libfx=True, mcp=False, acp=True, login_per_team=True)
 
     def test_acp_driver_folders_do_not_need_the_libfx_check(self) -> None:
         self.write("tests/tla/drivers/acp/speed/fixtures/plan.mjs", "export {};\n")
@@ -819,7 +831,7 @@ jobs:
         self.git("rm", "-q", "src/mcp/engine.zig")
         self.commit("head")
 
-        text = self.assert_needs(libfx=True, mcp=True, acp=True)
+        text = self.assert_needs(libfx=True, mcp=True, acp=True, login_per_team=True)
         self.assertIn("src/acp/server.zig", text)
         self.assertIn("src/mcp/engine.zig", text)
 

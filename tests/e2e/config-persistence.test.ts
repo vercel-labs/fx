@@ -193,7 +193,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
     }
   }, TIMEOUT * 3);
 
-  serialTest("configured provider interactive unsafe profile permits inspection but blocks model sends", async () => {
+  serialTest("configured provider interactive unsafe profile starts with loud warnings", async () => {
     const fixture = createConfiguredProviderFixture();
     const profile = join(fixture.home, ".fx");
     const target = join(fixture.home, "profile-target");
@@ -202,17 +202,16 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
       symlinkSync(target, profile);
       session = await TmuxSession.create({ cwd: fixture.workspace, env: fixture.env });
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("must not send with an unreadable profile");
-      await session.waitForText("restart fx before sending a message", TIMEOUT);
-      expect(fixture.requests).toHaveLength(0);
-      rmSync(profile);
-      renameSync(target, profile);
-      await session.sendKeys("C-u");
-      await session.sendText("must still not send until restart");
-      await Bun.sleep(300);
+      await session.waitForText("1 configuration issue (ctrl+o to view)", TIMEOUT);
+      const initial = await session.captureFullScrollback();
+      expect(initial).toContain("SessionPathUnsafe");
+      expect(initial).toContain("durable prompt history unavailable");
+      await session.sendKeys("C-o");
+      await session.waitForText("~/.fx/settings.json is ignored: it is not a regular file", TIMEOUT);
       await session.kill();
       session = null;
-      expect(fixture.requests).toHaveLength(0);
+      // The symlinked profile's configured provider was not loaded or contacted.
+      expect(fixture.requests.filter((request) => request.path === "/v1/chat/completions")).toHaveLength(0);
     } finally {
       await session?.kill();
       session = null;
@@ -1960,10 +1959,10 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         writeFileSync(settingsPath, JSON.stringify({ sandbox_team: "bad team", sandbox_project: "bad/proj" }) + "\n", { mode: 0o600 });
         const badTeamGet = await runFx(["config", "get", "sandbox_team"], { cwd, env });
         expect([badTeamGet.code, badTeamGet.stdout]).toEqual([1, ""]);
-        expect(badTeamGet.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+        expect(badTeamGet.stderr).toContain("~/.fx/settings.json: sandbox_team is ignored, and other settings still load; fx can't use its value");
         const badProjGet = await runFx(["config", "get", "sandbox_project"], { cwd, env });
         expect([badProjGet.code, badProjGet.stdout]).toEqual([1, ""]);
-        expect(badProjGet.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+        expect(badProjGet.stderr).toContain("~/.fx/settings.json: sandbox_project is ignored, and other settings still load; fx can't use its value");
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -2044,7 +2043,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         env: { HOME: home },
       });
       expect(malformedStatusLineStatus.code).toBe(0);
-      expect(malformedStatusLineStatus.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+      expect(malformedStatusLineStatus.stderr).toContain("~/.fx/settings.json: status_line.context is ignored, and other settings still load; fx can't use its value");
       expect(readFileSync(settingsPath, "utf8")).toBe(malformedStatusLine);
 
       const inertOutputSettings =

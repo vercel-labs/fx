@@ -81,23 +81,32 @@ pub const Store = struct {
     home: []const u8,
     backend: Backend,
 
-    pub fn selectBackend(
+    pub fn selectBackendForNamespace(
         os_tag: std.Target.Os.Tag,
         disable_switch: ?[]const u8,
+        custom_fx_home: bool,
         default_keychain_available: bool,
     ) Backend {
-        return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch) and default_keychain_available)
+        return if (native_keychain.mayUseKeychainForNamespace(os_tag, disable_switch, custom_fx_home) and default_keychain_available)
             .keychain
         else
             .file;
     }
 
-    /// The Keychain on macOS unless it is turned off or unusable, else the file.
+    pub fn selectBackend(
+        os_tag: std.Target.Os.Tag,
+        disable_switch: ?[]const u8,
+        default_keychain_available: bool,
+    ) Backend {
+        return selectBackendForNamespace(os_tag, disable_switch, false, default_keychain_available);
+    }
+
+    /// The Keychain on macOS unless it is turned off, isolated by a custom
+    /// `FX_HOME`, or unusable, else the file.
     pub fn detect(alloc: Allocator, home: []const u8) Store {
-        const disable_switch = io_mod.getenv("FX_DISABLE_KEYCHAIN");
-        const available = native_keychain.mayUseKeychainFor(builtin.target.os.tag, disable_switch) and
+        const available = native_keychain.mayUseKeychain() and
             (native_keychain.userDefaultKeychainAvailable(alloc) catch false);
-        return .{ .home = home, .backend = selectBackend(builtin.target.os.tag, disable_switch, available) };
+        return .{ .home = home, .backend = if (available) .keychain else .file };
     }
 
     /// Where the store is, for a message about one that can't be read: its
@@ -853,6 +862,17 @@ test "MCP credential backend selection uses file when FX_DISABLE_KEYCHAIN is on"
     try testing.expectEqual(Backend.file, Store.selectBackend(.macos, "true", true));
     try testing.expectEqual(Backend.file, Store.selectBackend(.macos, null, false));
     try testing.expectEqual(Backend.file, Store.selectBackend(.linux, null, true));
+    try testing.expectEqual(Backend.keychain, Store.selectBackendForNamespace(.macos, null, false, true));
+    try testing.expectEqual(Backend.file, Store.selectBackendForNamespace(.macos, null, true, true));
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/Users/example");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try profile_paths.useFxHome("/srv/fx-custom", "/Users/example");
+    defer profile_paths.resetFxHomeForTest();
+    try testing.expectEqual(Backend.file, Store.detect(testing.allocator, "/Users/example").backend);
 }
 
 /// A document that parses is saved as version 2 and reads back the same, so

@@ -670,6 +670,10 @@ pub const Runtime = struct {
         const wait_for_first_frame = provider.fetch_starts_helper and !self.first_frame_painted;
         if (wait_for_first_frame) {
             self.deferred_trigger = trigger;
+        } else {
+            self.from_profile_settings = provider.provider_id == .configured;
+            self.shows_display_names = provider.shows_display_names;
+            self.catalog_provider = provider.provider_id;
         }
         self.mutex.unlock(io_mod.getIo());
         if (wait_for_first_frame) {
@@ -677,9 +681,6 @@ pub const Runtime = struct {
             return;
         }
 
-        self.from_profile_settings = provider.provider_id == .configured;
-        self.shows_display_names = provider.shows_display_names;
-        self.catalog_provider = provider.provider_id;
         const load = self.beginLoad(access, provider.refresh_interval_ms, trigger) orelse return;
         const generation = load.generation;
 
@@ -875,7 +876,7 @@ pub const Runtime = struct {
     pub fn adoptSavedTokenPass(self: *Self, saved: ?token_pass_mod.Answer) void {
         self.token_pass = token_pass_mod.Tracker.fromSaved(saved);
         if (saved != null) debug_trace.logf("catalog", "token pass status={t} source=saved", .{self.token_pass.status});
-        token_pass_team.publishAnswer(saved, false);
+        if (self.catalog_provider == .gateway) token_pass_team.publishAnswer(saved, false);
     }
 
     /// Records what AI Gateway said about this team; `source` names how,
@@ -883,7 +884,9 @@ pub const Runtime = struct {
     pub fn observeTokenPassAnswer(self: *Self, answer: token_pass_mod.Answer, source: []const u8) void {
         // Published even when the status stays: an answer AI Gateway gives
         // in this run outranks the catalog's marks from then on.
-        token_pass_team.publishAnswer(answer, !std.mem.eql(u8, source, token_pass_team.catalog_source));
+        if (self.catalog_provider == .gateway) {
+            token_pass_team.publishAnswer(answer, !std.mem.eql(u8, source, token_pass_team.catalog_source));
+        }
         const changed = switch (answer) {
             .has_pass => self.token_pass.observeCredit(),
             .no_pass => self.token_pass.observeNoPass(),
@@ -930,7 +933,7 @@ pub const Runtime = struct {
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;
         self.catalog_source = .network;
-        token_pass_team.publishCatalog(self.catalog.items);
+        if (provider_id == .gateway) token_pass_team.publishCatalog(self.catalog.items);
         self.outcome = .{ .loaded = .{
             .access = model_catalog.AccessMetadata.init(access),
         } };
@@ -1400,7 +1403,7 @@ pub const Runtime = struct {
         self.completion_pending = true;
         // An earlier run's marks name the models but do not answer for the
         // team over the answer saved for it; this run's fetch does.
-        token_pass_team.publishSavedCatalog(self.catalog.items);
+        if (self.catalog_provider == .gateway) token_pass_team.publishSavedCatalog(self.catalog.items);
         debug_trace.logf("catalog", "model catalog copy adopted entries={d}", .{self.catalog.items.len});
     }
 
@@ -1481,7 +1484,7 @@ pub const Runtime = struct {
                     self.catalog = catalog;
                     self.outcome = .{ .loaded = loaded.provenance };
                     self.catalog_source = .network;
-                    token_pass_team.publishCatalog(self.catalog.items);
+                    if (self.catalog_provider == .gateway) token_pass_team.publishCatalog(self.catalog.items);
                 }
                 self.state = .ready;
                 return .{ .ready = .{
@@ -2090,6 +2093,45 @@ test "a saved catalog copy's Token Pass marks do not answer for the team before 
     source.release.set(io_mod.getIo());
     try waitForWarmup(&runtime);
     try std.testing.expect(token_pass_team.catalogAnswers());
+}
+
+test "non-gateway providers do not publish Token Pass state" {
+    const alloc = std.testing.allocator;
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+
+    var owned = try testCatalog(alloc, "codex/model");
+    errdefer model_catalog.freeModelCatalog(alloc, &owned);
+    owned.items[0].token_pass = true;
+    runtime.adoptOwnedCatalog(no_credential_access, &owned, false, .codex);
+    try std.testing.expect(!token_pass_team.catalogAnswers());
+    try std.testing.expect(!token_pass_team.snapshot().has_pass);
+
+    runtime.adoptSavedTokenPass(.has_pass);
+    runtime.observeTokenPassAnswer(.has_pass, "credits_check");
+    try std.testing.expect(!token_pass_team.snapshot().has_pass);
+
+    var saved = try SavedCopyHome.init(alloc, no_credential_access, "codex/saved");
+    defer saved.deinit(alloc);
+    {
+        var marked = try testCatalog(alloc, "codex/saved");
+        defer model_catalog.freeModelCatalog(alloc, &marked);
+        marked.items[0].token_pass = true;
+        const name = model_catalog_cache.fileName("test-scope", .init(no_credential_access));
+        try model_catalog_cache.write(alloc, saved.home, &name, marked.items);
+    }
+    runtime.resetForProviderChange();
+    runtime.keepCopiesUnder(saved.home);
+    var source = CopyCatalog{ .model_id = "codex/fetched", .token_pass = true };
+    var provider = source.provider();
+    provider.provider_id = .codex;
+    runtime.startWarmup(provider, no_credential_access, .activity);
+    try waitForWarmup(&runtime);
+    try std.testing.expect(!token_pass_team.catalogAnswers());
+    try std.testing.expect(!token_pass_team.snapshot().has_pass);
 }
 
 test "a failed fetch keeps the saved catalog copy" {

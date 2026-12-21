@@ -5,6 +5,8 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const login_store = @import("../auth/login_store.zig");
+const oauth_session = @import("../auth/oauth_session.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const secret = @import("../auth/secret.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -127,6 +129,10 @@ const Context = struct {
     output_tokens: u64 = 0,
     turn_outcome: ?types.TurnPresentationOutcome = null,
     refreshed_credential: ?credentials.Credential = null,
+    /// Per-subagent-run OAuth route binding initialized from the starting
+    /// `(source, account_id, gateway_team)` so switching teams in the main
+    /// terminal never replays a hidden subagent onto another team.
+    route_binding: oauth_session.RouteBinding = .init(),
     /// Guards the sign-in in `config.tool_context`, which a refresh on the
     /// run's thread replaces while a command's `fx mcp call` reads it.
     credential_mutex: std.Io.Mutex = .init,
@@ -388,6 +394,12 @@ pub fn run(
         .cancel = cancel,
         .subagent_id = trace_context.subagent_id,
     };
+    bindSubagentRoute(
+        &context.route_binding,
+        routed_config.tool_context.credential_source,
+        routed_config.tool_context.account_id,
+        routed_config.tool_context.gateway_team,
+    );
     // The parent's runtime outlives this frame, as the one `fx acp` holds does, so a command this run
     // yielded must not call back into `context` after return.
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
@@ -407,6 +419,9 @@ pub fn run(
     // run's `subagents` result lists it (`usage_ledger.zig`).
     if (turn.child_id) |child_id| try config.host.noteChildTurnStarted(child_id, turn.child_name);
     const history = try turn.sessionRuntime().snapshotHistory(arena);
+    var wiping_prompt_alloc: secret.Wiping = .init(turn.alloc);
+    const prompt_api_key = try wiping_prompt_alloc.allocator().dupe(u8, routed_config.tool_context.api_key);
+    defer secret.zeroAndFree(turn.alloc, prompt_api_key);
     const prompt = worker_runtime.QueuedPrompt{
         .turn_id = trace_context.turn_id,
         // The parent's message opens the child's turn. The child trusts only
@@ -418,7 +433,7 @@ pub fn run(
         // The child's own provider decides its routing, not its parent's
         // (`AgentTurnSettings.gatewayRouting`).
         .provider = admission.provider,
-        .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
+        .api_key = prompt_api_key,
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
             try arena.dupe(u8, team)
         else
@@ -936,33 +951,54 @@ fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {
     return tool_runtime.release_agent_terminal_lease(context.toolContext(), session_id);
 }
 
-fn refreshGatewayCredential(
-    raw: *anyopaque,
-    alloc: Allocator,
-    source: types.CredentialSource,
-    mode: auth_runtime.CredentialRefreshMode,
-    expected_account_id: ?[]const u8,
-    rejected_token: ?[]const u8,
-) !?agent_runtime.RefreshedGatewayCredential {
-    const context: *Context = @ptrCast(@alignCast(raw));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
+const PinnedSubagentAuthority = struct {
+    source: ?types.CredentialSource,
+    account_id: ?[]u8,
+    gateway_team: ?[]u8,
+
+    fn capture(alloc: Allocator, context: *Context) Allocator.Error!PinnedSubagentAuthority {
+        context.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer context.credential_mutex.unlock(io_mod.getIo());
+        const account_id = if (context.config.tool_context.account_id) |id| try alloc.dupe(u8, id) else null;
+        errdefer if (account_id) |id| alloc.free(id);
+        const gateway_team = if (context.config.tool_context.gateway_team) |team| try alloc.dupe(u8, team) else null;
+        return .{
+            .source = context.config.tool_context.credential_source,
+            .account_id = account_id,
+            .gateway_team = gateway_team,
+        };
     }
-    var transport: oauth_transport.Cancellable = .{
-        .inner = context.config.tool_context.oauth_transport,
-        .cancel_flag = context.cancel,
-        .cancel_until_sent = true,
-    };
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
-        transport.provider(),
-        context.turn.alloc,
-        source,
-        mode,
-        expected_account_id,
-        rejected_token,
-    )) orelse return null;
-    defer refreshed.deinit(context.turn.alloc);
+
+    fn deinit(self: *PinnedSubagentAuthority, alloc: Allocator) void {
+        if (self.account_id) |id| alloc.free(id);
+        if (self.gateway_team) |team| alloc.free(team);
+    }
+};
+
+fn bindSubagentRoute(
+    binding: *oauth_session.RouteBinding,
+    source: ?types.CredentialSource,
+    account_id: ?[]const u8,
+    gateway_team: ?[]const u8,
+) void {
+    if (source != .fx_login) return;
+    if (binding.isBound()) return;
+    const team = gateway_team orelse return;
+    var key_buf: login_store.KeyBuffer = .{};
+    login_store.keyFor(&key_buf, account_id, team, null) catch return;
+    // Best-effort pinning; adoption also enforces exact source/account/team match.
+    binding.bind(key_buf.slice()) catch {};
+}
+
+fn adoptRefreshedSubagentCredential(
+    context: *Context,
+    worker_alloc: Allocator,
+    refreshed: *credentials.Credential,
+) ![]u8 {
+    // A command's `fx mcp call` copies the sign-in under this lock; hold it for
+    // both the authority check and the field replacement.
+    context.credential_mutex.lockUncancelable(io_mod.getIo());
+    defer context.credential_mutex.unlock(io_mod.getIo());
     if (context.config.tool_context.credential_source != refreshed.source or
         !optionalCredentialFieldEqual(
             context.config.tool_context.account_id,
@@ -976,13 +1012,11 @@ fn refreshGatewayCredential(
         return error.CredentialAuthorityChanged;
     }
 
-    const worker_token = try alloc.dupe(u8, refreshed.token);
-    errdefer secret.zeroAndFree(alloc, worker_token);
-    // A command's `fx mcp call` copies the sign-in under this lock.
-    context.credential_mutex.lockUncancelable(io_mod.getIo());
-    defer context.credential_mutex.unlock(io_mod.getIo());
+    var wiping: secret.Wiping = .init(worker_alloc);
+    const worker_token = try wiping.allocator().dupe(u8, refreshed.token);
+    errdefer secret.zeroAndFree(worker_alloc, worker_token);
     if (context.refreshed_credential) |*current| current.deinit(context.turn.alloc);
-    context.refreshed_credential = refreshed;
+    context.refreshed_credential = refreshed.*;
     refreshed.token = &.{};
     refreshed.account_id = null;
     refreshed.team_id = null;
@@ -992,8 +1026,41 @@ fn refreshGatewayCredential(
     context.config.tool_context.credential_source = current.source;
     context.config.tool_context.account_id = current.accountId();
     context.config.tool_context.gateway_team = current.gatewayTeam();
-    // A team change is refused above, so the request keeps its team.
-    return .{ .token = worker_token };
+    return worker_token;
+}
+
+fn refreshGatewayCredential(
+    raw: *anyopaque,
+    alloc: Allocator,
+    source: types.CredentialSource,
+    mode: auth_runtime.CredentialRefreshMode,
+    expected_account_id: ?[]const u8,
+    rejected_token: ?[]const u8,
+) !?agent_runtime.RefreshedGatewayCredential {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    var pinned = try PinnedSubagentAuthority.capture(context.turn.alloc, context);
+    defer pinned.deinit(context.turn.alloc);
+    if (pinned.source != source) return error.CredentialAuthorityChanged;
+    bindSubagentRoute(&context.route_binding, pinned.source, pinned.account_id, pinned.gateway_team);
+    var transport: oauth_transport.Cancellable = .{
+        .inner = context.config.tool_context.oauth_transport,
+        .cancel_flag = context.cancel,
+        .cancel_until_sent = true,
+    };
+    var refreshed = (try auth_runtime.refreshCredentialForRoute(
+        transport.provider(),
+        context.turn.alloc,
+        source,
+        mode,
+        expected_account_id orelse pinned.account_id,
+        pinned.gateway_team,
+        rejected_token,
+        &context.route_binding,
+    )) orelse return null;
+    defer refreshed.deinit(context.turn.alloc);
+    // A team or account change is refused under `credential_mutex`, so the
+    // subagent keeps its pinned authority.
+    return .{ .token = try adoptRefreshedSubagentCredential(context, alloc, &refreshed) };
 }
 
 fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
@@ -1872,8 +1939,8 @@ test "a cancel during a mid-turn Codex login refresh ends the refresh as a cance
             .max_command_output_bytes = 65536,
             .api_key = "",
             .model = "parent-model",
-            .provider = .gateway,
-            .credential_source = .ai_gateway_api_key,
+            .provider = .codex,
+            .credential_source = .chatgpt_subscription,
             .gateway_retry_count = 1,
             .gateway_chat_url = "",
             .agent_step_limit = 8,
@@ -2332,5 +2399,131 @@ test "a child whose route credential fails names the error and sends nothing" {
         const failure = observed.failure orelse return error.TestExpectedFailureDiagnostic;
         try std.testing.expectEqualStrings(expected, failure.view());
         try std.testing.expectEqual(@as(usize, 0), observed.requests);
+    }
+}
+
+test "subagent pins fx_login route binding and rejects credential authority drift on refresh adoption" {
+    const alloc = std.testing.allocator;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const NoopHost = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+    };
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = NoopHost.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("pin-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{ .parent_id = parent.parent.id(), .source_id = parent.parent.id(), .model = "parent-model", .effort = .auto });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+
+    var context = Context{
+        .config = .{
+            .host = host,
+            .tool_context = .{
+                .workspace_root = parent.home,
+                .ignored_list_entries = &.{},
+                .max_list_entries = 100,
+                .max_read_file_bytes = 65536,
+                .max_read_file_lines = 400,
+                .max_read_file_line_len = 2000,
+                .max_command_output_bytes = 65536,
+                .api_key = "initial-token",
+                .credential_source = .fx_login,
+                .account_id = "acct_sub_1",
+                .gateway_team = "team_1",
+                .model = "parent-model",
+                .provider = .gateway,
+                .gateway_retry_count = 1,
+                .gateway_chat_url = "",
+                .agent_step_limit = 8,
+                .permission_mode = .ask,
+                .permission_grants = &.{},
+                .permission_rules = .{},
+                .worker = turn.workerRuntime(),
+                .output_chunk_ctx = undefined,
+                .on_output_chunk = RoutedChildForTest.output,
+                .session = turn.sessionRuntime(),
+                .context_registry = registry,
+                .cancel_flag = &cancel,
+            },
+            .provider_set = .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} },
+            .system_prompt = "",
+            .context_registry = registry,
+            .context_enabled = false,
+        },
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 1,
+    };
+    defer if (context.refreshed_credential) |*cred| cred.deinit(alloc);
+
+    // Non-fx_login and teamless credentials leave route_binding unbound.
+    bindSubagentRoute(&context.route_binding, .chatgpt_subscription, "acct_sub_1", "team_1");
+    try std.testing.expect(!context.route_binding.isBound());
+    bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", null);
+    try std.testing.expect(!context.route_binding.isBound());
+
+    bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", "team_1");
+    try std.testing.expect(context.route_binding.isBound());
+    // Subsequent bind does not move an already-pinned subagent to team_2.
+    bindSubagentRoute(&context.route_binding, .fx_login, "acct_sub_1", "team_2");
+    const bound_key = (try context.route_binding.keyAlloc(alloc)).?;
+    defer alloc.free(bound_key);
+    try std.testing.expectEqualStrings("acct_sub_1.team_1", bound_key);
+
+    // Matching (source, account_id, gateway_team) adopts cleanly via wiping clone.
+    var matching: credentials.Credential = blk: {
+        const tok = try alloc.dupe(u8, "refreshed-token");
+        errdefer secret.zeroAndFree(alloc, tok);
+        const acct = try alloc.dupe(u8, "acct_sub_1");
+        errdefer alloc.free(acct);
+        const team = try alloc.dupe(u8, "team_1");
+        break :blk .{ .token = tok, .source = .fx_login, .account_id = acct, .team_id = team };
+    };
+    defer matching.deinit(alloc);
+    const worker_token = try adoptRefreshedSubagentCredential(&context, alloc, &matching);
+    defer secret.zeroAndFree(alloc, worker_token);
+    try std.testing.expectEqualStrings("refreshed-token", worker_token);
+    try std.testing.expectEqualStrings("refreshed-token", context.config.tool_context.api_key);
+    try std.testing.expectEqualStrings("team_1", context.config.tool_context.gateway_team.?);
+    try std.testing.expectEqualStrings("acct_sub_1", context.config.tool_context.account_id.?);
+
+    // Team mismatch (team_2), account mismatch, and source mismatch are rejected without mutating context.
+    const Mismatch = struct {
+        source: credentials.Source,
+        account_id: []const u8,
+        team_id: []const u8,
+    };
+    for ([_]Mismatch{
+        .{ .source = .fx_login, .account_id = "acct_sub_1", .team_id = "team_2" },
+        .{ .source = .fx_login, .account_id = "acct_sub_2", .team_id = "team_1" },
+        .{ .source = .ai_gateway_api_key, .account_id = "acct_sub_1", .team_id = "team_1" },
+    }) |case| {
+        var wrong: credentials.Credential = blk: {
+            const tok = try alloc.dupe(u8, "wrong-token");
+            errdefer secret.zeroAndFree(alloc, tok);
+            const acct = try alloc.dupe(u8, case.account_id);
+            errdefer alloc.free(acct);
+            const team = try alloc.dupe(u8, case.team_id);
+            break :blk .{ .token = tok, .source = case.source, .account_id = acct, .team_id = team };
+        };
+        defer wrong.deinit(alloc);
+        try std.testing.expectError(error.CredentialAuthorityChanged, adoptRefreshedSubagentCredential(&context, alloc, &wrong));
+        try std.testing.expectEqualStrings("refreshed-token", context.config.tool_context.api_key);
+        try std.testing.expectEqual(types.CredentialSource.fx_login, context.config.tool_context.credential_source.?);
+        try std.testing.expectEqualStrings("acct_sub_1", context.config.tool_context.account_id.?);
+        try std.testing.expectEqualStrings("team_1", context.config.tool_context.gateway_team.?);
     }
 }

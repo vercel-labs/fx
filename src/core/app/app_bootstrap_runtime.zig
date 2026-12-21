@@ -795,6 +795,9 @@ pub fn Runtime(comptime App: type) type {
             if (startup.theme_notice) |body| {
                 try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
             }
+            if (comptime @hasDecl(app_auth_runtime.Runtime(App), "writeEnvPreemptedNotice")) {
+                try app_auth_runtime.Runtime(App).writeEnvPreemptedNotice(app, startup.env_preempted_notice);
+            }
             if (launch_choices.provider_not_kept) |not_kept| {
                 const body = try not_kept.text(app.alloc);
                 defer app.alloc.free(body);

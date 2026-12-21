@@ -100,9 +100,14 @@
 # login_per_team: the TLA+ login per team job model-checks
 # tests/tla/auth/LoginPerTeam.tla: on a pull request the login store's configs
 # and planted bugs; on a push to main or a dispatch every LoginPerTeam config.
-# A pull request runs it only when it touches src/core/auth/,
-# src/core/hosts/native_keychain.zig (the keyed Keychain items), the models in
-# tests/tla/auth/, or the shared TLC code in tests/tla/lib/.
+# A pull request runs it when it touches src/core/auth/,
+# src/core/hosts/native_keychain.zig (the keyed Keychain items), the auth
+# callers that enforce login binding and team readiness
+# (src/core/team_readiness/, src/core/app/app_auth_runtime.zig,
+# src/core/app/app_callbacks.zig, src/core/gateway/gateway_provider.zig,
+# src/core/gateway_endpoint/, src/acp/server.zig, src/acp/prompt.zig,
+# src/core/cli/cli_surface.zig), the models in tests/tla/auth/, or the shared
+# TLC code in tests/tla/lib/.
 #
 # tests/e2e/tmux-helpers.ts imports tests/e2e/fixtures/held-replies.ts, so
 # each check that tmux-helpers.ts starts also runs when that file changes.
@@ -262,6 +267,11 @@ while IFS= read -r -d '' path; do
       fi ;;
     src/napi_*.zig | src/wasm_core_main.zig)
       require_libfx "$path: libfx entry point changed" ;;
+    # Before the src/acp/* arm below, which would match these files and stop there.
+    src/acp/server.zig | src/acp/prompt.zig)
+      require_libfx "$path: code libfx owns changed"
+      require_acp "$path: ACP code changed"
+      require_login_per_team "$path: ACP auth and login-binding code changed" ;;
     src/acp/* | src/protocol/jsonrpc_codec.zig)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
@@ -295,8 +305,8 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: shell quiet notice code changed" ;;
     tests/tla/managed_execution/*)
       require_managed_execution "$path: shell quiet notice model changed" ;;
-    src/core/auth/*)
-      require_login_per_team "$path: login store or sign-in code changed" ;;
+    src/core/auth/* | src/core/team_readiness/* | src/core/app/app_auth_runtime.zig | src/core/app/app_callbacks.zig | src/core/gateway/gateway_provider.zig | src/core/gateway_endpoint/* | src/core/cli/cli_surface.zig)
+      require_login_per_team "$path: login store, sign-in, or auth caller code changed" ;;
     tests/tla/auth/*)
       require_login_per_team "$path: login per team model changed" ;;
     src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig | src/core/app/input_submit_runtime.zig | src/core/app/app_agents_runtime.zig)

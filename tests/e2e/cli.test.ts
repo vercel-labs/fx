@@ -5348,8 +5348,6 @@ describe("cli: status", () => {
           "context",
           "max_agent_steps",
           "max_tool_result_bytes",
-          "provider_order",
-          "provider_strict",
         ]);
 
         const misplaced = await runFx(["config", "list", "--project"], { env });
@@ -5609,11 +5607,12 @@ describe("cli: status", () => {
         expect(await get("fast_mode")).toEqual([0, "true\n", ""]);
         expect(await configChecks()).toEqual([]);
 
-        // A bad value under the current name still makes fx refuse the file.
+        // A bad value under the current name is ignored on its own while valid
+        // sibling settings still load (User #5).
         writeFileSync(settingsPath, JSON.stringify({ status_line: { context: "yes" }, fast_mode: true }) + "\n", { mode: 0o600 });
         const refused = await runFx(["config", "get", "fast_mode"], { cwd, env });
-        expect([refused.code, refused.stdout]).toEqual([0, "false\n"]);
-        expect(refused.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+        expect([refused.code, refused.stdout]).toEqual([0, "true\n"]);
+        expect(refused.stderr).toContain("~/.fx/settings.json: status_line.context is ignored, and other settings still load; fx can't use its value");
         expect(refused.stderr).not.toContain("malformed_settings");
       } finally {
         rmSync(root, { recursive: true, force: true });
@@ -8776,10 +8775,12 @@ describe("cli: logout", () => {
         const logout = await runFx(["logout"], { env });
         expect(logout.code).toBe(0);
         expect(logout.stdout).toBe("Signed out of fx.\n");
-        // The 500 may pass, so fx keeps the tokens to revoke them later.
-        expect(logout.stderr).toBe(
+        // The 500 may pass, so fx keeps the tokens to revoke them later,
+        // and warns that Gateway env credentials remain set in the environment (PCQ-6).
+        expect(logout.stderr).toContain(
           "Warning: signed out locally, but the remote session could not be revoked. fx will try again later.\n",
         );
+        expect(logout.stderr).toContain("AI_GATEWAY_API_KEY");
         expect(anyFxLoginStored(home)).toBe(false);
         expect(issuer.requests).toEqual([
           { method: "GET", path: "/.well-known/openid-configuration" },
@@ -8861,7 +8862,8 @@ describe("cli: logout", () => {
 
         expect(logout.code).toBe(0);
         expect(logout.stdout).toBe("No fx login session found.\n");
-        expect(logout.stderr).toBe("");
+        // PCQ-6: warn when AI_GATEWAY_API_KEY remains set in the environment.
+        expect(logout.stderr).toContain("AI_GATEWAY_API_KEY");
         expect(JSON.parse(status.stdout)).toMatchObject({
           auth: "AI_GATEWAY_API_KEY",
           auth_refreshable: false,
@@ -8974,7 +8976,7 @@ describe("cli: setup", () => {
       expect(noTerminal.code).toBe(1);
       expect(noTerminal.stderr).toBe("fx login: an interactive terminal is required to paste an API key\n");
 
-      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key]\n";
+      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key] [--api-key-stdin] [--skip-verify]\n";
       const cases: [string[], string][] = [
         [["login", "codex", "--api-key"], "fx login: --api-key works only with vercel or google\n"],
         [["login", "--bogus"], "fx login: unknown flag --bogus\n" + usage],
@@ -16455,10 +16457,10 @@ describe("fx login team picker on a hung-up terminal", () => {
       pty.write("\x1b");
       expect(await pty.waitForExit(30_000)).toEqual({ code: 1, signal: null });
       expect(anyFxLoginStored(home)).toBe(false);
-      expectKeptUnsavedLogin(home, granted);
-      expect(issuer.revocations).toEqual([]);
+      // PR 14 (S-11): UncommittedGrant eagerly revokes the unused token on Esc.
+      expectKeptLoginRevoked(home, issuer.revocations, granted);
 
-      // The next sign-in that completes revokes the kept grant and saves its own.
+      // The next sign-in completes and saves its own login cleanly.
       const fx = bunSpawnFx(["login", "vercel"], {
         cwd: home,
         env,
@@ -16838,15 +16840,9 @@ describe("fx login Token Pass status", () => {
       expect(r.stderr).toContain("fx login: Vercel teams could not be loaded");
       expect(r.stdout).not.toContain("Signed in to Vercel.");
       expect(anyFxLoginStored(home)).toBe(false);
-      // The new login that fx did not save is kept for the next start to revoke.
+      // PR 14 (S-11): UncommittedGrant eagerly revokes the unused token before
+      // exiting when `/v2/teams` fails (queuing only if revocation fails/cancels).
       const granted = { refreshToken: "cli-refresh-token", accessToken: "cli-login-token", issuerUrl: issuer.issuerUrl };
-      expectKeptUnsavedLogin(home, granted);
-      expect(issuer.revocations).toEqual([]);
-
-      const logout = await runFx(["logout"], {
-        env: { ...NO_GATEWAY_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1", FX_OAUTH_CLIENT_ID: "test-client", FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl },
-      });
-      expect(logout.code).toBe(0);
       expectKeptLoginRevoked(home, issuer.revocations, granted);
     } finally {
       gateway.stop();
@@ -16875,13 +16871,9 @@ describe("fx login Token Pass status", () => {
       expect(r.code).toBe(1);
       expect(r.stdout).not.toContain("Signed in to Vercel.");
       expect(anyFxLoginStored(home)).toBe(false);
-      // The issuer granted the login, but fx cannot save a session that has already expired.
+      // PR 14 (S-11): the issuer granted an already-expired login; UncommittedGrant
+      // eagerly revokes it instead of leaving it unrevoked until the next logout.
       const granted = { refreshToken: "cli-refresh-token", accessToken: "cli-login-token", issuerUrl: issuer.issuerUrl };
-      expectKeptUnsavedLogin(home, granted);
-      expect(issuer.revocations).toEqual([]);
-
-      const logout = await runFx(["logout"], { env });
-      expect(logout.code).toBe(0);
       expectKeptLoginRevoked(home, issuer.revocations, granted);
     } finally {
       gateway.stop();
@@ -16904,16 +16896,20 @@ describe("fx login Token Pass status", () => {
     try {
       const first = await runFx(["login"], { env });
       expect(first.code).toBe(1);
-      expect(issuer.revocations).toEqual([]);
-      const kept = join(home, ".fx", "auth-revocations.json");
-      expect(readFileSync(kept, "utf8")).toContain("cli-refresh-token");
+      // PR 14 (S-11): each stopped login eagerly revokes its own unused grant
+      // (refresh token, then access token) instead of leaving it queued.
+      expect(issuer.revocations.map((form) => form.token)).toEqual(["cli-refresh-token", "cli-login-token"]);
 
-      // Stopped logins in a row would otherwise fill the record and drop the oldest unrevoked.
+      // A second stopped login also eagerly revokes its grant without leaking tokens.
       const second = await runFx(["login"], { env });
       expect(second.code).toBe(1);
       expect(second.stderr).toContain("Vercel teams could not be loaded");
-      // An fx login revocation sends the refresh token, then the access token.
-      expect(issuer.revocations.map((form) => form.token)).toEqual(["cli-refresh-token", "cli-login-token"]);
+      expect(issuer.revocations.map((form) => form.token)).toEqual([
+        "cli-refresh-token",
+        "cli-login-token",
+        "cli-refresh-token",
+        "cli-login-token",
+      ]);
     } finally {
       issuer.stop();
       rmSync(home, { recursive: true, force: true });
@@ -16939,7 +16935,14 @@ describe("fx login Token Pass status", () => {
       });
       expect(r.code).toBe(1);
       expect(r.stderr).toContain("Vercel teams could not be loaded");
-      expect(issuer.revocations.map((form) => form.token)).toEqual(["kept-refresh-token", "kept-access-token"]);
+      // Retries the kept sign-out first, then eagerly attempts to revoke the newly
+      // granted unused token when `/v2/teams` returns 500 (PR 14 S-11).
+      expect(issuer.revocations.map((form) => form.token)).toEqual([
+        "kept-refresh-token",
+        "kept-access-token",
+        "cli-refresh-token",
+        "cli-login-token",
+      ]);
       const traced = readFileSync(trace, "utf8");
       expect(traced).toContain("kept sign-out retry failed source=fx_login");
       expect(traced).not.toContain("kept-refresh-token");

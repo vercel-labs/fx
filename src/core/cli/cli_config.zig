@@ -479,7 +479,7 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"provider"}, .hint = "use fx provider <name>" },
         .{ .keys = &.{"permission_mode"}, .hint = "use /permissions in a session, or --permission-mode for one run" },
         .{ .keys = &.{"permission"}, .hint = "use /permissions in a session" },
-        .{ .keys = &.{"credential_source"}, .hint = "use fx login" },
+        .{ .keys = &.{ "credential_source", "credential_sources" }, .hint = "use fx login" },
         .{ .keys = &.{"review_model"}, .hint = profile_paths.displayText("edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run") },
         .{ .keys = &.{ "workspaces", "additional_directories" }, .hint = "use fx workspace" },
         .{ .keys = &.{ "enabledMcpjsonServers", "disabledMcpjsonServers" }, .hint = "use fx mcp approve or reject" },
@@ -776,14 +776,14 @@ const resolved_keys = includedKeys(&.{
 /// Keys `fx config` shows as the files set them: objects fx checks with its
 /// own rules, model choices, editor hints, and values fx manages itself.
 const files_only_keys = includedKeys(&.{
-    "$schema",                    "additional_directories", "codex_model",
-    "context_limits",             "credential_source",      "disabledMcpjsonServers",
-    "enableAllProjectMcpServers", "enabledMcpjsonServers",  "env_allow",
-    "fast_mode_model_bound",      "fast_talker",            "gateway_endpoint",
-    "grok_model",                 "model",                  "models",
-    "permission",                 "providers",              "shortcuts",
-    "skill_symlink_authorities",  "tool_placement",         "workspaces",
-    "yolo_acknowledged",
+    "$schema",                "additional_directories",     "codex_model",
+    "context_limits",         "credential_source",          "credential_sources",
+    "disabledMcpjsonServers", "enableAllProjectMcpServers", "enabledMcpjsonServers",
+    "env_allow",              "fast_mode_model_bound",      "fast_talker",
+    "gateway_endpoint",       "grok_model",                 "model",
+    "models",                 "permission",                 "providers",
+    "shortcuts",              "skill_symlink_authorities",  "tool_placement",
+    "workspaces",             "yolo_acknowledged",
 });
 
 /// The value a run uses for `key`, read from a state that
@@ -1768,8 +1768,6 @@ test "a value from a settings file fx ignored, or a key a workspace entry does n
     const Case = struct { set: []const settings_entries.Entry, applied: Applied, key: []const u8, origin: settings_entries.Origin };
     // A profile fx could not read at all: neither its top level nor its workspace entry was merged.
     const ignored_profile: Applied = .{ .layers = .{ .user_global = .none, .user_workspace = .none, .project = .merged } };
-    // A refused top level whose provider routing the loader salvaged, beside a merged workspace entry.
-    const salvaged_top: Applied = .{ .layers = .{ .user_global = .routing_only, .user_workspace = .merged, .project = .merged } };
     // A refused workspace entry, nothing salvaged, beside a merged top level.
     const refused_entry: Applied = .{ .layers = .{ .user_global = .merged, .user_workspace = .none, .project = .merged } };
     for ([_]Case{
@@ -1781,10 +1779,6 @@ test "a value from a settings file fx ignored, or a key a workspace entry does n
         .{ .set = &.{.{ .key = "update_channel", .value = .{ .string = "STABLE" }, .origin = .global }}, .applied = ignored_profile, .key = "update_channel", .origin = .default },
         .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .workspace }}, .applied = ignored_profile, .key = "provider", .origin = .default },
         .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .project }}, .applied = .{ .layers = .{ .user_global = .merged, .user_workspace = .merged, .project = .none } }, .key = "max_agent_steps", .origin = .default },
-        // A refused top level gives only its salvaged provider routing, and its merged workspace entry stays applied.
-        .{ .set = &.{.{ .key = "provider", .value = .{ .string = "GATEWAY" }, .origin = .global }}, .applied = salvaged_top, .key = "provider", .origin = .global },
-        .{ .set = &.{.{ .key = "effort", .value = .null, .origin = .global }}, .applied = salvaged_top, .key = "effort", .origin = .default },
-        .{ .set = &.{.{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .workspace }}, .applied = salvaged_top, .key = "max_agent_steps", .origin = .workspace },
         // A refused workspace entry gives nothing, and the merged top level stays applied.
         .{ .set = &.{
             .{ .key = "max_agent_steps", .value = .{ .integer = 25 }, .origin = .global },

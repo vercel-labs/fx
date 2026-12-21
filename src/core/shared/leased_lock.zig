@@ -32,8 +32,24 @@ pub fn acquire(
     scope: []const u8,
     label: []const u8,
 ) !Taken {
+    return acquireWithCancel(dir, name, started, wait_ms, ops, scope, label, null);
+}
+
+/// Like `acquire`, returning `error.Cancelled` promptly when `cancel_flag` is
+/// set before a try-lock or before sleeping between attempts.
+pub fn acquireWithCancel(
+    dir: *io_mod.VerifiedDir,
+    name: []const u8,
+    started: i64,
+    wait_ms: i64,
+    ops: io_mod.LockOps,
+    scope: []const u8,
+    label: []const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !Taken {
     var waited = false;
     while (true) {
+        if (cancel_flag) |flag| if (flag.load(.acquire)) return error.Cancelled;
         if (io_mod.acquireTimedAdvisoryLockWithOps(dir, name, 0, ops)) |advisory| {
             const now = io_mod.awakeMilliTimestamp();
             writeStamp(advisory.file, now, scope);
@@ -54,6 +70,7 @@ pub fn acquire(
         if (comptime builtin.is_test) {
             if (test_busy_event.load(.acquire)) |ev| ev.set(io_mod.getIo());
         }
+        if (cancel_flag) |flag| if (flag.load(.acquire)) return error.Cancelled;
         io_mod.sleep(10 * std.time.ns_per_ms);
     }
 }
@@ -173,4 +190,35 @@ test "a waiter traces lock waiting once for a real wait and never for a try-lock
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "waiter lock given up"));
         try std.Io.Dir.deleteFileAbsolute(testing.io, trace_path);
     }
+}
+
+test "acquireWithCancel stops before locking or sleeping when cancel_flag is set" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir: io_mod.VerifiedDir = .{ .dir = try tmp.dir.openDir(testing.io, ".", .{ .iterate = true }) };
+    defer dir.close();
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try testing.expectError(
+        error.Cancelled,
+        acquireWithCancel(&dir, "cancel.lock", io_mod.awakeMilliTimestamp(), 60_000, .{}, "test", "pre", &cancel),
+    );
+
+    const FlipOnBusy = struct {
+        flag: *std.atomic.Value(bool),
+        attempts: usize = 0,
+        fn tryLock(raw: ?*anyopaque, _: std.Io.File) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.attempts += 1;
+            self.flag.store(true, .release);
+            return false;
+        }
+    };
+    cancel.store(false, .release);
+    var flip: FlipOnBusy = .{ .flag = &cancel };
+    try testing.expectError(
+        error.Cancelled,
+        acquireWithCancel(&dir, "cancel.lock", io_mod.awakeMilliTimestamp(), 60_000, .{ .ctx = &flip, .try_lock = FlipOnBusy.tryLock }, "test", "mid", &cancel),
+    );
+    try testing.expectEqual(@as(usize, 1), flip.attempts);
 }

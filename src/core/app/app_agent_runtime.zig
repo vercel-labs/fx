@@ -2080,6 +2080,10 @@ pub fn Runtime(comptime App: type) type {
                 .outcome_allocator = app.alloc,
                 .user_hooks = userHooks(app),
                 .trust_required = true,
+                .saved_credential_identity = if (comptime @hasDecl(@TypeOf(agent.session), "savedCredentialIdentity"))
+                    agent.session.savedCredentialIdentity()
+                else
+                    null,
             };
         }
 

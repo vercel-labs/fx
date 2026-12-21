@@ -3850,9 +3850,11 @@ const inline_token_shapes = [_]TokenShape{
     // xAI, so a provider's error text that holds one is masked even when it
     // is not the key the request sent. A short AI Gateway key is masked too.
     .{ .prefix = "vck_", .body = .random, .min_bytes = 16 },
-    // `vca_` and `ya29.` start the access tokens of fx's sign-ins with Vercel
-    // and Google.
+    // `vca_`, `vcr_`, `vcp_`, and `ya29.` start the tokens of fx's sign-ins
+    // with Vercel and Google.
     .{ .prefix = "vca_", .body = .random, .min_bytes = 16 },
+    .{ .prefix = "vcr_", .body = .random, .min_bytes = 16 },
+    .{ .prefix = "vcp_", .body = .random, .min_bytes = 16 },
     // Google API keys: `AIza` and 35 bytes, or fewer when a provider quotes
     // part of one. A longer run is masked whole, since a key that more token
     // bytes follow is still a key.
@@ -3922,10 +3924,11 @@ const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "gh
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
 /// What `matchesInlineKey` tries at a byte, by that byte: the shapes that
-/// start with it, and whether a GitHub token can.
+/// start with it, and whether a GitHub token or JWT can.
 const InlineKeyStarts = struct {
     shapes: []const TokenShape = &.{},
     github: bool = false,
+    jwt: bool = false,
 };
 
 /// The one first-byte table of `matchesInlineKey`. Masking asks it at every
@@ -3936,12 +3939,13 @@ const inline_key_first_bytes: [256]InlineKeyStarts = blk: {
     var table: [256]InlineKeyStarts = @splat(.{});
     for (shapes) |shape| table[shape.prefix[0]].shapes = table[shape.prefix[0]].shapes ++ [_]TokenShape{shape};
     for (github_token_prefixes) |prefix| table[prefix[0]].github = true;
+    table['e'].jwt = true;
     break :blk table;
 };
 
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     const starts = inline_key_first_bytes[text[start]];
-    if (starts.shapes.len == 0 and !starts.github) return null;
+    if (starts.shapes.len == 0 and !starts.github and !starts.jwt) return null;
     if (!startsToken(text, start)) return null;
     for (starts.shapes) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
@@ -3949,7 +3953,43 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
         }
     }
     if (starts.github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
+    if (starts.jwt) if (matchesJwt(text, start)) |span| return throughAssignment(text, span);
     return null;
+}
+
+/// Minimum base64url bytes for the JSON header/payload segments (`eyJ` plus at
+/// least one byte) and trailing signature of a standalone three-segment JWT.
+const min_jwt_json_segment_bytes = 4;
+const min_jwt_signature_bytes = 3;
+
+fn isBase64UrlChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+}
+
+/// Strict three-segment JWT (`eyJ<b64>.eyJ<b64>.<sig>`). Requiring both the
+/// header and payload to start with `eyJ` (base64url of `{"`) and rejecting a
+/// fourth `.`-joined segment keeps ordinary dotted prose, filenames, and
+/// version numbers unmasked while leaving a trailing sentence period alone.
+fn matchesJwt(text: []const u8, start: usize) ?SecretSpan {
+    if (!std.mem.startsWith(u8, text[start..], "eyJ")) return null;
+    var end1 = start + 3;
+    while (end1 < text.len and isBase64UrlChar(text[end1])) : (end1 += 1) {}
+    if (end1 - start < min_jwt_json_segment_bytes) return null;
+    if (end1 >= text.len or text[end1] != '.') return null;
+
+    const start2 = end1 + 1;
+    if (!std.mem.startsWith(u8, text[start2..], "eyJ")) return null;
+    var end2 = start2 + 3;
+    while (end2 < text.len and isBase64UrlChar(text[end2])) : (end2 += 1) {}
+    if (end2 - start2 < min_jwt_json_segment_bytes) return null;
+    if (end2 >= text.len or text[end2] != '.') return null;
+
+    const start3 = end2 + 1;
+    var end3 = start3;
+    while (end3 < text.len and isBase64UrlChar(text[end3])) : (end3 += 1) {}
+    if (end3 - start3 < min_jwt_signature_bytes) return null;
+    if (end3 + 1 < text.len and text[end3] == '.' and isBase64UrlChar(text[end3 + 1])) return null;
+    return .{ .prefix_end = start, .value_len = end3 - start, .kind = "jwt" };
 }
 
 /// `token`, run on to the end of a sensitive assignment's value when the
@@ -6054,6 +6094,41 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
     for (cases) |case| {
         try std.testing.expectEqualStrings(case.masked, try maskSecrets(arena_state.allocator(), case.input));
         try std.testing.expect(hasSecretToken(case.input));
+    }
+}
+
+test "maskSecrets masks vcr_, vcp_, and strict 3-segment JWTs while keeping non-JWT dotted strings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for ([_][]const u8{
+        "vcr_AbCdEf1234567890abcdef",
+        "vcp_AbCdEf1234567890abcdef",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.c2lnbmF0dXJl",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.sig",
+    }) |token| {
+        const input = try arena.print("rejected {s}. Next", .{token});
+        try std.testing.expectEqualStrings("rejected [redacted]. Next", try maskSecrets(arena, input));
+        try std.testing.expect(hasSecretToken(token));
+    }
+
+    for ([_][]const u8{
+        "vcr_lowercase_identifier_name",
+        "vcp_lowercase_identifier_name",
+        "vcr_Short1",
+        "vcp_Short1",
+        "foo.bar.baz",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9",
+        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyXzEyMyJ9.c2ln.extra",
+        "eyJhbGci.eyJzdWIi.eyJ0ZXN0.c2ln",
+        "eyJhbGciOiJSUzI1NiJ9.notjson.c2ln",
+        "eyJ.eyJ.c2ln",
+        "eyJa.eyJb.ab",
+        "prefix_eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln",
+    }) |kept| {
+        try std.testing.expectEqualStrings(kept, try maskSecrets(arena, kept));
+        try std.testing.expect(!hasSecretToken(kept));
     }
 }
 

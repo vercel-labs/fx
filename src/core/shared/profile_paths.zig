@@ -1,6 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const io_mod = @import("io.zig");
 
 const Allocator = std.mem.Allocator;
+const is_posix_fs = builtin.target.os.tag != .wasi and
+    builtin.target.os.tag != .windows and
+    builtin.target.os.tag != .freestanding;
+const max_lexical_components: usize = 128;
 
 pub const root_dir_name = ".fx";
 pub const auth_file_name = "auth.json";
@@ -47,18 +53,239 @@ var fx_home: ?[]const u8 = null;
 
 const FxHomeError = error{ FxHomeNotAbsolute, FxHomeIsRoot, FxHomeIsHome };
 
+const LexicalComponents = struct {
+    items: [max_lexical_components][]const u8 = undefined,
+    depth: usize = 0,
+
+    fn from(path: []const u8) LexicalComponents {
+        var result: LexicalComponents = .{};
+        var it = std.mem.tokenizeScalar(u8, path, '/');
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, ".")) continue;
+            if (std.mem.eql(u8, part, "..")) {
+                if (result.depth > 0) result.depth -= 1;
+                continue;
+            }
+            if (result.depth < max_lexical_components) {
+                result.items[result.depth] = part;
+            }
+            result.depth += 1;
+        }
+        return result;
+    }
+
+    fn isEqualOrAncestorOf(self: LexicalComponents, other: LexicalComponents) bool {
+        if (self.depth > other.depth or self.depth > max_lexical_components) return false;
+        for (self.items[0..self.depth], other.items[0..self.depth]) |ca, cb| {
+            if (!std.mem.eql(u8, ca, cb)) return false;
+        }
+        return true;
+    }
+};
+
 /// Points every profile path at `value`, which must be an absolute path
-/// other than `/` and other than `home`: fx keeps its folder private, which
-/// would close the home folder to everyone else. Trailing slashes are
-/// ignored, and an empty value leaves the default. `value` must outlive the
+/// other than `/`, other than `home`, and not an ancestor of `home`: fx keeps
+/// its folder private (`0700`), which would lock out `home` or a parent folder
+/// above it. Pure and allocation-free: trailing slashes, repeated slashes, `.`,
+/// and `..` are normalized lexically without touching the filesystem before
+/// checking, and an empty value leaves the default. `value` must outlive the
 /// process, as an environment string does.
 pub fn useFxHome(value: []const u8, home: ?[]const u8) FxHomeError!void {
-    const trimmed = std.mem.trimEnd(u8, value, "/");
     if (value.len == 0) return;
     if (!std.Io.Dir.path.isAbsolute(value)) return error.FxHomeNotAbsolute;
+    const trimmed = std.mem.trimEnd(u8, value, "/");
     if (trimmed.len == 0) return error.FxHomeIsRoot;
-    if (home) |path| if (std.mem.eql(u8, trimmed, std.mem.trimEnd(u8, path, "/"))) return error.FxHomeIsHome;
+    const value_parts = LexicalComponents.from(trimmed);
+    if (value_parts.depth == 0) return error.FxHomeIsRoot;
+    if (home) |path| {
+        const trimmed_home = std.mem.trimEnd(u8, path, "/");
+        if (std.mem.eql(u8, trimmed, trimmed_home)) return error.FxHomeIsHome;
+        if (trimmed_home.len > 0 and std.Io.Dir.path.isAbsolute(path)) {
+            const home_parts = LexicalComponents.from(trimmed_home);
+            if (value_parts.isEqualOrAncestorOf(home_parts)) return error.FxHomeIsHome;
+            if (value_parts.depth > max_lexical_components and
+                trimmed_home.len > trimmed.len and
+                std.mem.startsWith(u8, trimmed_home, trimmed) and
+                trimmed_home[trimmed.len] == '/')
+            {
+                return error.FxHomeIsHome;
+            }
+        }
+    }
     fx_home = trimmed;
+}
+
+/// The raw configured `FX_HOME` slice (with trailing slashes trimmed), or null
+/// when fx uses its default `~/.fx` location.
+pub fn fxHomeRaw() ?[]const u8 {
+    return fx_home;
+}
+
+const CanonicalPath = struct {
+    /// Caller owns `path` and releases it via `deinit` with the same allocator.
+    path: []u8,
+    dev_ino: ?DevIno = null,
+
+    pub const DevIno = struct {
+        dev: u64,
+        ino: u64,
+    };
+
+    pub fn deinit(self: CanonicalPath, alloc: Allocator) void {
+        alloc.free(self.path);
+    }
+};
+
+fn statDevIno(io: std.Io, path: []const u8) ?CanonicalPath.DevIno {
+    if (comptime builtin.target.os.tag == .linux) {
+        const statx = io_mod.linuxStatx(io, std.Io.Dir.cwd().handle, path, true) catch return null;
+        const dev: u64 = (@as(u64, statx.dev_minor) & 0xff) |
+            ((@as(u64, statx.dev_major) & 0xfff) << 8) |
+            ((@as(u64, statx.dev_minor) & ~@as(u64, 0xff)) << 12) |
+            ((@as(u64, statx.dev_major) & ~@as(u64, 0xfff)) << 32);
+        return .{ .dev = dev, .ino = statx.ino };
+    } else if (comptime is_posix_fs and builtin.link_libc) {
+        const st = io_mod.posixStat(io, std.Io.Dir.cwd().handle, path, true) catch return null;
+        const dev: u64 = if (@typeInfo(@TypeOf(st.dev)).int.signedness == .signed)
+            @bitCast(@as(i64, @intCast(st.dev)))
+        else
+            @intCast(st.dev);
+        return .{ .dev = dev, .ino = @intCast(st.ino) };
+    } else {
+        _ = &io;
+        _ = &path;
+        return null;
+    }
+}
+
+/// Canonicalizes an absolute path by resolving `realpath` on POSIX (or on the
+/// deepest existing ancestor when the leaf does not yet exist) together with
+/// its optional `(dev, ino)` identity. On non-POSIX targets such as
+/// `wasm32-wasi`, returns the lexically resolved path only. Caller owns the
+/// returned `CanonicalPath` and must call `deinit(alloc)`.
+fn canonicalizePath(alloc: Allocator, io: std.Io, raw: []const u8) !CanonicalPath {
+    if (raw.len == 0 or !std.Io.Dir.path.isAbsolute(raw)) return error.BadPathName;
+    if (comptime !is_posix_fs or !builtin.link_libc) {
+        _ = &io;
+        return .{ .path = try std.Io.Dir.path.resolveAlloc(alloc, &.{raw}) };
+    }
+    if (io_mod.realpathAlloc(alloc, raw)) |resolved| {
+        return .{
+            .path = resolved,
+            .dev_ino = statDevIno(io, resolved),
+        };
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    }
+
+    const lexical = try std.Io.Dir.path.resolveAlloc(alloc, &.{raw});
+    defer alloc.free(lexical);
+
+    var tail: std.ArrayList([]const u8) = .empty;
+    defer tail.deinit(alloc);
+
+    var cursor: []const u8 = lexical;
+    while (true) {
+        if (io_mod.realpathAlloc(alloc, cursor)) |real_ancestor| {
+            if (tail.items.len == 0) {
+                return .{
+                    .path = real_ancestor,
+                    .dev_ino = statDevIno(io, real_ancestor),
+                };
+            }
+            defer alloc.free(real_ancestor);
+            var parts: std.ArrayList([]const u8) = .empty;
+            defer parts.deinit(alloc);
+            try parts.ensureTotalCapacity(alloc, 1 + tail.items.len);
+            parts.appendAssumeCapacity(real_ancestor);
+            var i = tail.items.len;
+            while (i > 0) {
+                i -= 1;
+                parts.appendAssumeCapacity(tail.items[i]);
+            }
+            return .{
+                .path = try std.Io.Dir.path.join(alloc, parts.items),
+                .dev_ino = null,
+            };
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                const parent = std.Io.Dir.path.dirname(cursor) orelse return error.FileNotFound;
+                const base = std.Io.Dir.path.basename(cursor);
+                if (base.len > 0) try tail.append(alloc, base);
+                cursor = parent;
+            },
+            else => return err,
+        }
+    }
+}
+
+/// Returns whether two absolute paths refer to the same canonical location,
+/// using `(dev, ino)` identity when both exist and canonical paths otherwise.
+fn pathsReferToSameLocation(alloc: Allocator, io: std.Io, a: []const u8, b: []const u8) !bool {
+    const ca = try canonicalizePath(alloc, io, a);
+    defer ca.deinit(alloc);
+    const cb = try canonicalizePath(alloc, io, b);
+    defer cb.deinit(alloc);
+    if (ca.dev_ino != null and cb.dev_ino != null) {
+        return std.meta.eql(ca.dev_ino.?, cb.dev_ino.?);
+    }
+    return std.mem.eql(u8, ca.path, cb.path);
+}
+
+/// Returns whether `fx_home_path` resolves to `<home_dir>/.fx`. Uses the
+/// caller-supplied `home_dir` (never `pw_dir`); returns `false` when `home_dir`
+/// is null or not absolute so the profile stays isolated.
+pub fn isSameAsDefaultFxHome(alloc: Allocator, io: std.Io, fx_home_path: []const u8, home_dir: ?[]const u8) !bool {
+    const home = home_dir orelse return false;
+    if (home.len == 0 or !std.Io.Dir.path.isAbsolute(home)) return false;
+    const default_fx = try std.Io.Dir.path.join(alloc, &.{ home, root_dir_name });
+    defer alloc.free(default_fx);
+    return pathsReferToSameLocation(alloc, io, fx_home_path, default_fx);
+}
+
+fn canonicalPathIsEqualOrAncestorOf(candidate: []const u8, target: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, candidate, "/");
+    if (trimmed.len == 0) return std.mem.startsWith(u8, target, "/");
+    if (std.mem.eql(u8, trimmed, target)) return true;
+    return target.len > trimmed.len and
+        std.mem.startsWith(u8, target, trimmed) and
+        target[trimmed.len] == '/';
+}
+
+/// Returns whether `fx_home_path` canonically equals `home_dir` or is a strict
+/// ancestor of `home_dir` (including through symlinks or distinct mounts).
+/// Returns `false` when `home_dir` is null or not absolute.
+pub fn isCanonicalFxHomeHomeOrAncestor(alloc: Allocator, io: std.Io, fx_home_path: []const u8, home_dir: ?[]const u8) !bool {
+    const home = home_dir orelse return false;
+    if (home.len == 0 or !std.Io.Dir.path.isAbsolute(home)) return false;
+    const canon_fx = try canonicalizePath(alloc, io, fx_home_path);
+    defer canon_fx.deinit(alloc);
+    const canon_home = try canonicalizePath(alloc, io, home);
+    defer canon_home.deinit(alloc);
+    if (canon_fx.dev_ino != null and canon_home.dev_ino != null and std.meta.eql(canon_fx.dev_ino.?, canon_home.dev_ino.?)) {
+        return true;
+    }
+    if (canonicalPathIsEqualOrAncestorOf(canon_fx.path, canon_home.path)) return true;
+    if (canon_fx.dev_ino) |fx_id| {
+        var cursor: []const u8 = canon_home.path;
+        while (std.Io.Dir.path.dirname(cursor)) |parent| {
+            if (statDevIno(io, parent)) |parent_id| {
+                if (std.meta.eql(fx_id, parent_id)) return true;
+            }
+            if (std.mem.eql(u8, parent, cursor)) break;
+            cursor = parent;
+        }
+    }
+    return false;
+}
+
+/// Returns whether `fx_home_path` canonically aliases `home_dir` (including
+/// through symlinks). Returns `false` when `home_dir` is null or not absolute.
+fn isCanonicalFxHomeSameAsHome(alloc: Allocator, io: std.Io, fx_home_path: []const u8, home_dir: ?[]const u8) !bool {
+    const home = home_dir orelse return false;
+    if (home.len == 0 or !std.Io.Dir.path.isAbsolute(home)) return false;
+    return pathsReferToSameLocation(alloc, io, fx_home_path, home);
 }
 
 /// Clears the FX_HOME override for tests, which must restore the default.
@@ -448,4 +675,160 @@ test "agent profiles and host records follow FX_HOME" {
     const moved_hosts = try hostsDir(alloc, "/h");
     defer alloc.free(moved_hosts);
     try std.testing.expectEqualStrings("/tmp/fx-profile/hosts", moved_hosts);
+}
+
+test "useFxHome rejects lexical aliases and ancestors of home without allocating" {
+    defer resetFxHomeForTest();
+    resetFxHomeForTest();
+
+    try std.testing.expectError(error.FxHomeIsRoot, useFxHome("//.", null));
+    try std.testing.expectError(error.FxHomeIsRoot, useFxHome("/a/..", null));
+    try std.testing.expectError(error.FxHomeIsRoot, useFxHome("/a/../..", "/Users/example"));
+    try std.testing.expectError(error.FxHomeIsRoot, useFxHome("/Users/example/../..", "/Users/example"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/Users/example/.", "/Users/example"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/Users/example//", "/Users/example"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/Users//example/sub/..", "/Users/example/"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/Users/example/..", "/Users/example"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/Users/example/../.", "/Users/example"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/Users/example/nonexistent/..", "/Users/example"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/a", "/a/b/c"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/a/b", "/a/b/c"));
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/a/b/c", "/a/b/c"));
+    try std.testing.expect(fxHomeRaw() == null);
+
+    try useFxHome("/Users/example2", "/Users/example");
+    try std.testing.expectEqualStrings("/Users/example2", fxHomeRaw().?);
+    try useFxHome("/a/b/c2", "/a/b/c");
+    try useFxHome("/a/b/other", "/a/b/c");
+    try useFxHome("/a/b/c/.fx", "/a/b/c");
+    try useFxHome("/Users/example/work/", "/Users/example");
+    try std.testing.expectEqualStrings("/Users/example/work", fxHomeRaw().?);
+}
+
+test "canonicalizePath resolves symlink ancestors, missing leaves, and default FX_HOME" {
+    if (comptime !is_posix_fs or !builtin.link_libc) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "real-home");
+    tmp.dir.symLink(io, "real-home", "link-home", .{ .is_directory = true }) catch |err| {
+        if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
+        return err;
+    };
+
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    const real_home = try std.Io.Dir.path.join(alloc, &.{ base, "real-home" });
+    defer alloc.free(real_home);
+    const link_home = try std.Io.Dir.path.join(alloc, &.{ base, "link-home" });
+    defer alloc.free(link_home);
+    const real_fx = try std.Io.Dir.path.join(alloc, &.{ real_home, ".fx" });
+    defer alloc.free(real_fx);
+    const link_fx_missing = try std.Io.Dir.path.join(alloc, &.{ link_home, ".fx" });
+    defer alloc.free(link_fx_missing);
+    const other_fx = try std.Io.Dir.path.join(alloc, &.{ base, "other-fx" });
+    defer alloc.free(other_fx);
+
+    const canon_missing = try canonicalizePath(alloc, io, link_fx_missing);
+    defer canon_missing.deinit(alloc);
+    try std.testing.expectEqualStrings(real_fx, canon_missing.path);
+    try std.testing.expect(canon_missing.dev_ino == null);
+
+    try std.testing.expect(try isSameAsDefaultFxHome(alloc, io, link_fx_missing, real_home));
+    try std.testing.expect(!(try isSameAsDefaultFxHome(alloc, io, other_fx, real_home)));
+    try std.testing.expect(!(try isSameAsDefaultFxHome(alloc, io, real_fx, null)));
+    try std.testing.expect(try isCanonicalFxHomeSameAsHome(alloc, io, link_home, real_home));
+
+    try tmp.dir.createDirPath(io, "real-home/.fx");
+    const canon_real = try canonicalizePath(alloc, io, real_fx);
+    defer canon_real.deinit(alloc);
+    const canon_link = try canonicalizePath(alloc, io, link_fx_missing);
+    defer canon_link.deinit(alloc);
+    try std.testing.expect(canon_real.dev_ino != null);
+    try std.testing.expectEqual(canon_real.dev_ino, canon_link.dev_ino);
+    try std.testing.expect(try isSameAsDefaultFxHome(alloc, io, link_fx_missing, real_home));
+
+    try tmp.dir.createDirPath(io, "parent/nested-home");
+    try tmp.dir.createDirPath(io, "parent/nested-home2");
+    try tmp.dir.symLink(io, "parent", "link-parent", .{ .is_directory = true });
+    const nested_home = try std.Io.Dir.path.join(alloc, &.{ base, "parent", "nested-home" });
+    defer alloc.free(nested_home);
+    const sibling_home = try std.Io.Dir.path.join(alloc, &.{ base, "parent", "nested-home2" });
+    defer alloc.free(sibling_home);
+    const link_parent = try std.Io.Dir.path.join(alloc, &.{ base, "link-parent" });
+    defer alloc.free(link_parent);
+    const nested_parent_dot = try std.Io.Dir.path.join(alloc, &.{ nested_home, "..", "." });
+    defer alloc.free(nested_parent_dot);
+    const nested_nonexistent_up = try std.Io.Dir.path.join(alloc, &.{ nested_home, "nonexistent", ".." });
+    defer alloc.free(nested_nonexistent_up);
+    try std.testing.expect(try isCanonicalFxHomeHomeOrAncestor(alloc, io, link_parent, nested_home));
+    try std.testing.expect(try isCanonicalFxHomeHomeOrAncestor(alloc, io, nested_parent_dot, nested_home));
+    try std.testing.expect(try isCanonicalFxHomeHomeOrAncestor(alloc, io, nested_nonexistent_up, nested_home));
+    try std.testing.expect(!(try isCanonicalFxHomeHomeOrAncestor(alloc, io, sibling_home, nested_home)));
+    try std.testing.expect(!(try isCanonicalFxHomeHomeOrAncestor(alloc, io, link_parent, null)));
+}
+
+const fx_home_canonical_alias_buffer_bytes = 256;
+
+fn checkFxHomeFuzzCase(alloc: Allocator, value: []const u8, home: ?[]const u8) !void {
+    resetFxHomeForTest();
+    if (useFxHome(value, home)) |_| {
+        if (value.len == 0) {
+            try std.testing.expect(fxHomeRaw() == null);
+            return;
+        }
+        try std.testing.expect(std.Io.Dir.path.isAbsolute(value));
+        try std.testing.expectEqualStrings(std.mem.trimEnd(u8, value, "/"), fxHomeRaw().?);
+        if (comptime is_posix_fs) {
+            const resolved_value = try std.Io.Dir.path.resolveAlloc(alloc, &.{value});
+            defer alloc.free(resolved_value);
+            try std.testing.expect(!std.mem.eql(u8, resolved_value, "/"));
+            if (home) |home_path| {
+                if (home_path.len > 0 and std.Io.Dir.path.isAbsolute(home_path)) {
+                    const resolved_home = try std.Io.Dir.path.resolveAlloc(alloc, &.{home_path});
+                    defer alloc.free(resolved_home);
+                    if (resolved_home.len > 1) {
+                        try std.testing.expect(!canonicalPathIsEqualOrAncestorOf(resolved_value, resolved_home));
+                    }
+                }
+            }
+        }
+    } else |_| {
+        try std.testing.expect(fxHomeRaw() == null);
+    }
+}
+
+fn fuzzFxHomeCanonicalAlias(_: void, smith: *std.testing.Smith) !void {
+    defer resetFxHomeForTest();
+    const alloc = std.testing.allocator;
+    var buffer: [fx_home_canonical_alias_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    for ([_]?[]const u8{ null, "/", "/Users/example", "/Users/example/", "//Users//example/.", "/a/b/c" }) |home| {
+        try checkFxHomeFuzzCase(alloc, raw, home);
+    }
+    if (std.mem.findScalar(u8, raw, 0)) |sep| {
+        try checkFxHomeFuzzCase(alloc, raw[0..sep], raw[sep + 1 ..]);
+    }
+}
+
+test "fx_home_canonical_alias: useFxHome rejects home and ancestor aliases on fuzzed paths" {
+    const seeds = @import("fuzz_seed").slices(.{
+        "",
+        "/",
+        "//.",
+        "/a/..",
+        "relative/path",
+        "/Users/example",
+        "/Users/example/.",
+        "/Users//example/sub/..",
+        "/Users/example/..",
+        "/Users/example2",
+        "/Users/example/.fx",
+        "/a/b\x00/a/b/c",
+        "/a/b/c/..\x00/a/b/d",
+        "/a/b/c2\x00/a/b/c",
+    });
+    try std.testing.fuzz({}, fuzzFxHomeCanonicalAlias, .{ .corpus = &seeds });
 }

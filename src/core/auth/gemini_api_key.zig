@@ -20,8 +20,12 @@ fn usesKeychain() bool {
     return native_keychain.mayUseKeychain();
 }
 
+fn selectUsesKeychainForNamespace(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8, custom_fx_home: bool) bool {
+    return native_keychain.mayUseKeychainForNamespace(os_tag, disable_switch, custom_fx_home);
+}
+
 fn selectUsesKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
-    return native_keychain.mayUseKeychainFor(os_tag, disable_switch);
+    return selectUsesKeychainForNamespace(os_tag, disable_switch, false);
 }
 
 pub const keychain_label = "macOS Keychain";
@@ -376,6 +380,8 @@ test "gemini key backend selection uses keychain on macos only when enabled" {
     try std.testing.expect(!selectUsesKeychain(.macos, "true"));
     try std.testing.expect(!selectUsesKeychain(.linux, null));
     try std.testing.expect(!selectUsesKeychain(.linux, "1"));
+    try std.testing.expect(selectUsesKeychainForNamespace(.macos, null, false));
+    try std.testing.expect(!selectUsesKeychainForNamespace(.macos, null, true));
 }
 
 test "gemini key backend label names the store that keeps the key" {

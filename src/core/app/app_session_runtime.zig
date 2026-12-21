@@ -4363,6 +4363,9 @@ pub fn Runtime(comptime App: type) type {
                 state.history,
                 state.permission_state,
             );
+            if (comptime @hasDecl(@TypeOf(agent.session), "setSavedCredentialIdentity")) {
+                agent.session.setSavedCredentialIdentity(state.credential_identity);
+            }
             updateStaleShellHandles(app, agent, state.history);
             try replacePreferences(
                 app.alloc,
@@ -4408,6 +4411,9 @@ pub fn Runtime(comptime App: type) type {
                 state.history,
                 state.permission_state,
             );
+            if (comptime @hasDecl(@TypeOf(agent.session), "setSavedCredentialIdentity")) {
+                agent.session.setSavedCredentialIdentity(state.credential_identity);
+            }
             updateStaleShellHandles(app, agent, state.history);
             // The launch's flags are the person's choices for the session it
             // resumes too, so they replace what the session saved, and the

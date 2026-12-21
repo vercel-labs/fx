@@ -2800,22 +2800,24 @@ fn titleFromRecentMessages(
     if (launch_sign_in_failure) |err| return titleWithoutSignIn(err);
     const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| return titleWithoutSignIn(err);
     if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
-    const call = switch (acpTitleCall(state, session)) {
+    var sign_in = try TurnSignIn.capture(alloc, state, session);
+    defer sign_in.deinit(alloc);
+    const call = switch (acpTitleCall(state, session, sign_in)) {
         .ready => |ready| ready,
         .unavailable => |why| return .{ .kept = .{ .why = why } },
     };
     const outcome = try session_title_generation.run(alloc, .{
         .stream_provider = call.stream,
         .model = call.model,
-        .api_key = session.api_key,
-        .credential_source = session.credential_source,
-        .account_id = session.account_id,
-        .gateway_team = state.gateway_team,
+        .api_key = sign_in.api_key,
+        .credential_source = sign_in.credential_source,
+        .account_id = sign_in.account_id,
+        .gateway_team = sign_in.gateway_team,
         .session_id = session.sink.id(),
         .prompt_excerpt = excerpt,
         .source = .recent_messages,
         .cancel_flag = &session.cancel_flag,
-        .shared_sign_in = auth_runtime.SharedSignIn.forSource(session.credential_source, session.account_id, state.gateway_team),
+        .shared_sign_in = auth_runtime.SharedSignIn.forSource(sign_in.credential_source, sign_in.account_id, sign_in.gateway_team),
         .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
     });
     return switch (outcome) {
@@ -3296,7 +3298,7 @@ pub fn handlePromptWithInputId(
             .rules = try types.dupePermissionRuleSet(toolbox_arena, permissions.mcpRules(ctx.permissionMode(), session.permission_rules)),
         };
     };
-    maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
+    maybeStartAcpTitleTask(state, session, sign_in, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
     scope.unused_v2_input_id = null;
     const first_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &deps, null, .{
@@ -3310,6 +3312,7 @@ pub fn handlePromptWithInputId(
         .user_hooks = state.hooksRuntime(),
         .trust_required = true,
         .libfx = state.cfg.minimalKernel(),
+        .saved_credential_identity = session.session_rt.savedCredentialIdentity(),
     }, agent_config, job);
     // The next turn starts the agent's usage over, so this turn's is added to
     // the prompt's now, however it ended. The agent's own count stays as it
@@ -3406,6 +3409,7 @@ fn endPrompt(
 fn maybeStartAcpTitleTask(
     state: *server.ServerState,
     session: *server.ActiveSessionState,
+    sign_in: TurnSignIn,
     prompt_text: []const u8,
     recovery: bool,
     observer: ?*observation.Observer,
@@ -3423,7 +3427,7 @@ fn maybeStartAcpTitleTask(
     if (session.title_task != null) return;
     if (session.session_rt.agent.history.items.len != 0) return;
     const session_id = session.sink.id() orelse return;
-    const call = switch (acpTitleCall(state, session)) {
+    const call = switch (acpTitleCall(state, session, sign_in)) {
         .ready => |ready| ready,
         .unavailable => return,
     };
@@ -3433,10 +3437,10 @@ fn maybeStartAcpTitleTask(
         .session_id = session_id,
         .model = call.model,
         .prompt_excerpt = excerpt,
-        .api_key = if (session.api_key.len > 0) session.api_key else null,
-        .gateway_team = state.gateway_team,
-        .account_id = session.account_id,
-        .credential_source = session.credential_source,
+        .api_key = if (sign_in.api_key.len > 0) sign_in.api_key else null,
+        .gateway_team = sign_in.gateway_team,
+        .account_id = sign_in.account_id,
+        .credential_source = sign_in.credential_source,
         .reads_shared_sign_in = true,
         .stream_provider = call.stream,
         .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
@@ -3512,7 +3516,7 @@ fn providerNamesTitles(state: *server.ServerState, session: *const server.Active
     return bundle.title_model != null and bundle.agent_stream != null;
 }
 
-fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
+fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState, sign_in: TurnSignIn) AcpTitleCall {
     const no_model: AcpTitleCall = .{ .unavailable = session_title_generation.no_title_model_text };
     const bundle = state.cfg.provider_set.select(session.provider);
     const provider_title_model = bundle.title_model orelse return no_model;
@@ -3524,7 +3528,7 @@ fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSession
         provider_title_model;
     const agent_stream = bundle.agent_stream orelse return no_model;
     // A custom connection may need no key; its adapter checks the one it gets.
-    if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) {
+    if (sign_in.credential_source != .host_managed and sign_in.credential_source != .configured and sign_in.api_key.len == 0) {
         return .{ .unavailable = session_title_generation.needs_sign_in_text };
     }
     return .{ .ready = .{ .model = title_model, .stream = agent_stream } };
@@ -5921,6 +5925,7 @@ fn runReportTurns(
             .user_hooks = state.hooksRuntime(),
             .trust_required = true,
             .libfx = state.cfg.minimalKernel(),
+            .saved_credential_identity = session.session_rt.savedCredentialIdentity(),
         }, agent_config, job);
         usage_total.add(session.session_rt.agent.turn_usage);
         report_turn catch |err| {
@@ -6513,6 +6518,16 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifec
 
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // Orchestrator emits `push_http_error` only after any refresh/replay attempt
+    // has already failed; drop the rejected refreshable credential so the next
+    // turn re-reads or re-authenticates instead of reusing it (F-029b, S-05).
+    if (status == .unauthorized) {
+        if (credential_source) |source| {
+            if (credentials.sourceRenewsAfterRejection(source)) {
+                server.invalidateCredentialAfterUnauthorized(ctx.state, source);
+            }
+        }
+    }
     // The CLI, the TUI, and subagents format the error the same way, which
     // masks every key the provider quotes (R1.4, R4.8).
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
@@ -8825,6 +8840,66 @@ test "an HTTP error that ends an ACP turn masks the keys it quotes, as the CLI a
     for ([_][]const u8{ "vck_AcpWhole", "AIzaSyAcpCut", "xai-AcpCut" }) |fragment| {
         try std.testing.expect(std.mem.find(u8, capture.text.items, fragment) == null);
     }
+}
+
+test "pushHttpError invalidates refreshable credentials on 401 and leaves others intact" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+
+    const fx_token = try alloc.dupe(u8, "tok_fx");
+    errdefer secret.zeroAndFree(alloc, fx_token);
+    const fx_account = try alloc.dupe(u8, "acct_1");
+    errdefer alloc.free(fx_account);
+    const fx_team = try alloc.dupe(u8, "team_1");
+    var fx_cred = credentials.Credential{
+        .token = fx_token,
+        .source = .fx_login,
+        .account_id = fx_account,
+        .team_id = fx_team,
+    };
+    defer fx_cred.deinit(alloc);
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    server.adoptServerCredential(&state, &fx_cred);
+    state.subagent_authority_mutex.unlock(io_mod.getIo());
+
+    const epoch_before_403 = state.auth_vault.currentEpoch();
+    try pushHttpError(@ptrCast(&ctx), .forbidden, "denied", .fx_login);
+    try std.testing.expectEqual(epoch_before_403, state.auth_vault.currentEpoch());
+    try std.testing.expectEqualStrings("tok_fx", state.api_key);
+
+    try pushHttpError(@ptrCast(&ctx), .unauthorized, "rejected", .fx_login);
+    try std.testing.expect(state.auth_vault.currentEpoch() > epoch_before_403);
+    try std.testing.expectEqual(@as(usize, 0), state.api_key.len);
+    try std.testing.expect(state.credential_source == null);
+    try std.testing.expect(state.account_id == null);
+    try std.testing.expect(state.gateway_team == null);
+    try std.testing.expectEqual(@as(usize, 0), state.active_session.?.api_key.len);
+    try std.testing.expect(state.active_session.?.credential_source == null);
+    try std.testing.expect(state.active_session.?.account_id == null);
+
+    const key_token = try alloc.dupe(u8, "tok_key");
+    errdefer secret.zeroAndFree(alloc, key_token);
+    const key_account = try alloc.dupe(u8, "acct_1");
+    var key_cred = credentials.Credential{
+        .token = key_token,
+        .source = .ai_gateway_api_key,
+        .account_id = key_account,
+    };
+    defer key_cred.deinit(alloc);
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    server.adoptServerCredential(&state, &key_cred);
+    state.subagent_authority_mutex.unlock(io_mod.getIo());
+
+    const epoch_before_key_401 = state.auth_vault.currentEpoch();
+    try pushHttpError(@ptrCast(&ctx), .unauthorized, "bad key", .ai_gateway_api_key);
+    try std.testing.expectEqual(epoch_before_key_401, state.auth_vault.currentEpoch());
+    try std.testing.expectEqualStrings("tok_key", state.api_key);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, state.credential_source.?);
 }
 
 test "fx's own text after open agent text adds no second break, sends nothing when empty, and keeps a notice's paragraph" {
@@ -12938,6 +13013,98 @@ test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the t
     try std.testing.expectEqualStrings("", missing.kept.detail);
     const unreadable = try titleWithoutSignIn(error.CredentialStorageUnavailable);
     try std.testing.expectEqualStrings("CredentialStorageUnavailable", unreadable.kept.detail);
+}
+
+test "titleFromRecentMessages sends one owned credential snapshot across a concurrent switch" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+
+    var v1 = blk: {
+        const v1_token = try alloc.dupe(u8, "tok_v1");
+        errdefer secret.zeroAndFree(alloc, v1_token);
+        const v1_account = try alloc.dupe(u8, "acct_1");
+        errdefer alloc.free(v1_account);
+        const v1_team = try alloc.dupe(u8, "team_1");
+        break :blk credentials.Credential{
+            .token = v1_token,
+            .source = .ai_gateway_api_key,
+            .account_id = v1_account,
+            .team_id = v1_team,
+        };
+    };
+    defer v1.deinit(alloc);
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    server.adoptServerCredential(&state, &v1);
+    state.subagent_authority_mutex.unlock(io_mod.getIo());
+
+    try state.active_session.?.session_rt.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("summarize auth audit") },
+        .assistant = @constCast("ok"),
+    } });
+
+    const Probe = struct {
+        state: *server.ServerState,
+        alloc: Allocator,
+        calls: usize = 0,
+        matched: bool = false,
+
+        fn stream(
+            raw: ?*anyopaque,
+            _: Allocator,
+            request: agent_stream_provider.ModelRequest,
+        ) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.calls += 1;
+            var v2 = blk: {
+                const v2_token = try self.alloc.dupe(u8, "tok_v2");
+                errdefer secret.zeroAndFree(self.alloc, v2_token);
+                const v2_account = try self.alloc.dupe(u8, "acct_2");
+                errdefer self.alloc.free(v2_account);
+                const v2_team = try self.alloc.dupe(u8, "team_2");
+                break :blk credentials.Credential{
+                    .token = v2_token,
+                    .source = .ai_gateway_api_key,
+                    .account_id = v2_account,
+                    .team_id = v2_team,
+                };
+            };
+            defer v2.deinit(self.alloc);
+            self.state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+            server.adoptServerCredential(self.state, &v2);
+            self.state.subagent_authority_mutex.unlock(io_mod.getIo());
+
+            const seen_secret = request.credential.secret() orelse "";
+            const seen_account = request.credential.accountId() orelse "";
+            const seen_team = request.credential.tenant() orelse "";
+            self.matched = std.mem.eql(u8, seen_secret, "tok_v1") and
+                std.mem.eql(u8, seen_account, "acct_1") and
+                std.mem.eql(u8, seen_team, "team_1") and
+                request.credential.credentialSource() == .ai_gateway_api_key;
+            return .{ .completed = .{ .completion = .{
+                .content = "Auth Audit Summary",
+                .finish_reason = .stop,
+            }, .ownership = .borrowed } };
+        }
+    };
+    var probe = Probe{ .state = &state, .alloc = alloc };
+    state.cfg.provider_set.gateway.title_model = "test/title";
+    state.cfg.provider_set.gateway.agent_stream = .{ .context = &probe, .stream_fn = Probe.stream };
+
+    const outcome = try titleFromRecentMessages(&state, alloc, &state.active_session.?, null);
+    switch (outcome) {
+        .title => |title| alloc.free(title),
+        .kept => |kept| {
+            std.debug.print("titleFromRecentMessages kept: why={s} detail={s}\n", .{ kept.why, kept.detail });
+            return error.TestUnexpectedResult;
+        },
+        .cancelled => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expect(probe.matched);
+    try std.testing.expectEqualStrings("tok_v2", state.api_key);
+    try std.testing.expectEqualStrings("team_2", state.gateway_team.?);
 }
 
 test "grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {

@@ -595,7 +595,9 @@ await terminal.interactive;
 
 This is the fx CLI's interface compiled to WebAssembly. Your page supplies storage for its sessions, settings and sign-in, and can give it a workspace that runs commands. See [Terminal](https://fx.sh/docs/lib/terminal).
 
-The terminal's sign-in, model and usage requests carry a credential or a sign-in code, so none follows a redirect: fx takes a redirect as a refused or failed request. A `fetch` you pass must keep each request's `redirect: "manual"`.
+The terminal's sign-in, model and usage requests carry a credential or a sign-in code, so none follows a redirect: fx takes a redirect as a refused or failed request, and the WebAssembly host returns an error for opaque or followed redirects (`status === 0`). A `fetch` you pass must keep each request's `redirect: "manual"`. Sign-in and token-refresh requests run through `fx_oauth_http_request`, which forwards `DPoP` proof headers, enforces each request's deadline, streams responses under a per-request byte cap (64 KiB by default, up to 8 MiB when requested), and keeps `outlives_cancel` refresh requests alive across turn cancellation until their deadline or a runtime abort.
+
+For custom `oauthSessionStore` adapters, `commit()` and `remove()` distinguish an absent expected revision (`undefined`, ABI length `-1`) from an empty string revision (`""`, ABI length `0`). Adapters that return `""` as a revision now receive `""` on the next conditional write or removal instead of `undefined`.
 
 ## Entry points
 

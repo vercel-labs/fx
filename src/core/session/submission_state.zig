@@ -47,6 +47,12 @@ pub const PendingSubmission = struct {
     draft: PendingPromptDraft,
     phase: PendingPhase = .awaiting_frame,
     credential_admitted: bool = false,
+    /// Borrowed static `@tagName(source)` for the credential admitted on this submission.
+    admitted_source_name: ?[]const u8 = null,
+    /// Owned account ID for the credential admitted on this submission.
+    admitted_account_id: ?[]u8 = null,
+    /// Owned team ID for the credential admitted on this submission.
+    admitted_team_id: ?[]u8 = null,
     skill_refresh_generation: ?u64 = null,
     /// When the prompt began to wait for its skill refresh, on the awake
     /// clock; null until it waits.
@@ -68,8 +74,37 @@ pub const PendingSubmission = struct {
     }
 
     pub fn deinit(self: *PendingSubmission, alloc: std.mem.Allocator) void {
+        self.clearAdmittedCredential(alloc);
         self.draft.deinit(alloc);
         self.* = undefined;
+    }
+
+    /// Records the credential admitted for this submission. `source_name` is a
+    /// borrowed static tag name; `account_id` and `team_id` are copied and
+    /// owned by this submission. Leaves prior fields intact on allocation failure.
+    pub fn setAdmittedCredential(
+        self: *PendingSubmission,
+        alloc: std.mem.Allocator,
+        source_name: ?[]const u8,
+        account_id: ?[]const u8,
+        team_id: ?[]const u8,
+    ) std.mem.Allocator.Error!void {
+        const owned_account = if (account_id) |id| try alloc.dupe(u8, id) else null;
+        errdefer if (owned_account) |id| alloc.free(id);
+        const owned_team = if (team_id) |id| try alloc.dupe(u8, id) else null;
+        if (self.admitted_account_id) |old| alloc.free(old);
+        if (self.admitted_team_id) |old| alloc.free(old);
+        self.admitted_source_name = source_name;
+        self.admitted_account_id = owned_account;
+        self.admitted_team_id = owned_team;
+    }
+
+    pub fn clearAdmittedCredential(self: *PendingSubmission, alloc: std.mem.Allocator) void {
+        if (self.admitted_account_id) |id| alloc.free(id);
+        if (self.admitted_team_id) |id| alloc.free(id);
+        self.admitted_source_name = null;
+        self.admitted_account_id = null;
+        self.admitted_team_id = null;
     }
 
     /// Whether the prompt waits in a state that shows itself: a sign-in, or
@@ -458,4 +493,54 @@ test "held prompts show after the worker's steering, as waiting rows" {
     try std.testing.expectEqualStrings("from the worker", snapshot.messages[0]);
     try std.testing.expectEqualStrings("second", snapshot.messages[1]);
     try std.testing.expectEqualStrings("third", snapshot.messages[2]);
+}
+
+test "PendingSubmission copies, replaces, clears, and frees admitted credentials atomically" {
+    const alloc = std.testing.allocator;
+    const prompt = try alloc.dupe(u8, "hello");
+    var pending = PendingSubmission.init(.{
+        .turn_id = 7,
+        .prompt = prompt,
+        .images = &.{},
+        .skill_display_spans = &.{},
+    });
+    defer pending.deinit(alloc);
+
+    try std.testing.expect(pending.admitted_source_name == null);
+    try std.testing.expect(pending.admitted_account_id == null);
+    try std.testing.expect(pending.admitted_team_id == null);
+
+    var acct_buf = "acct_1".*;
+    var team_buf = "team_1".*;
+    try pending.setAdmittedCredential(alloc, "fx_login", &acct_buf, &team_buf);
+    acct_buf[0] = 'X';
+    team_buf[0] = 'Y';
+    try std.testing.expectEqualStrings("fx_login", pending.admitted_source_name.?);
+    try std.testing.expectEqualStrings("acct_1", pending.admitted_account_id.?);
+    try std.testing.expectEqualStrings("team_1", pending.admitted_team_id.?);
+
+    // Self-aliasing and partial null replacement preserve or drop cleanly.
+    try pending.setAdmittedCredential(alloc, "fx_login", pending.admitted_account_id, null);
+    try std.testing.expectEqualStrings("acct_1", pending.admitted_account_id.?);
+    try std.testing.expect(pending.admitted_team_id == null);
+
+    // OOM on the second allocation leaves prior state intact and leaks nothing.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 1 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        pending.setAdmittedCredential(failing.allocator(), "google_subscription", "acct_2", "team_2"),
+    );
+    try std.testing.expectEqualStrings("fx_login", pending.admitted_source_name.?);
+    try std.testing.expectEqualStrings("acct_1", pending.admitted_account_id.?);
+    try std.testing.expect(pending.admitted_team_id == null);
+
+    pending.clearAdmittedCredential(alloc);
+    pending.clearAdmittedCredential(alloc);
+    try std.testing.expect(pending.admitted_source_name == null);
+    try std.testing.expect(pending.admitted_account_id == null);
+    try std.testing.expect(pending.admitted_team_id == null);
+
+    // Repopulate so defer deinit proves cleanup frees owned copies.
+    try pending.setAdmittedCredential(alloc, "stored_key", null, "team_final");
+    try std.testing.expectEqualStrings("team_final", pending.admitted_team_id.?);
 }

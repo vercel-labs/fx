@@ -44,6 +44,50 @@ pub fn authorityPortIsBad(url: []const u8) bool {
     return !digitPort(host_port[colon + 1 ..]);
 }
 
+/// Only lowercase `https://` URLs with a non-empty host (and no userinfo or
+/// backslash in the authority) and loopback `http://127.0.0.1:<port>` or
+/// `http://[::1]:<port>` URLs with a non-zero port are handed to an OS or JS
+/// host URL opener, with no ASCII control bytes, DEL, or whitespace (`RULES.md`
+/// R4.4). Because every accepted URL begins with `https://` or `http://`, it
+/// cannot start with `-`, so `--` is never passed to `open` or `xdg-open`
+/// (`xdg-open` treats `--` as a target). Pure; nothing allocates.
+pub fn isAllowedOpenUrl(url: []const u8) bool {
+    if (url.len == 0 or hasSpaceOrControl(url)) return false;
+    if (bracketedAuthorityIsBad(url) or authorityPortIsBad(url)) return false;
+    if (std.mem.startsWith(u8, url, "https://")) {
+        const after = url["https://".len..];
+        const auth_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
+        const authority = after[0..auth_end];
+        if (authority.len == 0) return false;
+        if (std.mem.findAny(u8, authority, "@\\") != null) return false;
+        if (authority[0] != '[') {
+            const host_part = if (std.mem.findScalar(u8, authority, ':')) |colon| authority[0..colon] else authority;
+            if (host_part.len == 0) return false;
+        }
+        const uri = std.Uri.parse(url) catch return false;
+        if (uri.port) |port| if (port == 0) return false;
+        return true;
+    }
+    if (std.mem.startsWith(u8, url, "http://")) {
+        const after = url["http://".len..];
+        const auth_end = std.mem.findAny(u8, after, "/?#") orelse after.len;
+        const authority = after[0..auth_end];
+        const port_str = if (std.mem.startsWith(u8, authority, "127.0.0.1:"))
+            authority["127.0.0.1:".len..]
+        else if (std.mem.startsWith(u8, authority, "[::1]:"))
+            authority["[::1]:".len..]
+        else
+            return false;
+        if (port_str.len == 0 or port_str.len > 5) return false;
+        for (port_str) |byte| if (!std.ascii.isDigit(byte)) return false;
+        const port = std.fmt.parseInt(u16, port_str, 10) catch return false;
+        if (port == 0) return false;
+        _ = std.Uri.parse(url) catch return false;
+        return true;
+    }
+    return false;
+}
+
 /// The host and port of `url`, without any `userinfo@` before them, or null
 /// when `url` has no authority at all.
 fn hostPort(url: []const u8) ?[]const u8 {
@@ -138,5 +182,31 @@ test "the rule refuses a bracketed authority that is no IPv6 literal with at mos
             std.debug.print("url {s}\n", .{url});
             return err;
         };
+    }
+}
+
+test "isAllowedOpenUrl permits only https and loopback http with non-zero ports" {
+    for ([_][]const u8{
+        "https://vercel.test/login",
+        "https://[::1]:443/cb",
+        "http://127.0.0.1:8080/cb",
+        "http://[::1]:8080/cb",
+    }) |allowed| {
+        try std.testing.expect(isAllowedOpenUrl(allowed));
+    }
+    for ([_][]const u8{
+        "",
+        "-n",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "http://example.com",
+        "http://127.0.0.1:0/cb",
+        "http://127.0.0.1:000080/cb",
+        "https://user:pass@example.com",
+        "https://example.com\\@evil.com",
+        "https://example.com:0",
+        "https://example.com/a\nb",
+    }) |rejected| {
+        try std.testing.expect(!isAllowedOpenUrl(rejected));
     }
 }

@@ -262,6 +262,15 @@
     {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000},
     {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
     {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000},
-    {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000}
+    {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
+    {"name": "oauth_error_classify", "module": "fx", "test": "oauth_error_classify: OAuth error codes parse or refuse on fuzzed bytes", "iterations": 200000},
+    {"name": "settings_partial_recovery", "module": "fx", "test": "settings_partial_recovery: partial settings recovery never fails fatally on fuzzed JSON", "iterations": 100000},
+    {"name": "credential_roundtrip_size", "module": "fx", "test": "credential_roundtrip_size: serialized session validation and round-trip hold on fuzzed bytes", "iterations": 100000},
+    {"name": "fx_home_canonical_alias", "module": "fx", "test": "fx_home_canonical_alias: useFxHome rejects home and ancestor aliases on fuzzed paths", "iterations": 200000},
+    {"name": "storage_key_injective", "module": "fx", "test": "storage_key_injective: StorageKey encoding is deterministic and collision-free on fuzzed keys", "iterations": 200000},
+    {"name": "jwt_claims_parse", "module": "fx", "test": "jwt_claims_parse: JWT claims parser decodes or refuses fuzzed tokens cleanly", "iterations": 200000},
+    {"name": "oauth_discovery_and_opener_url", "module": "fx", "test": "oauth_discovery_and_opener_url: OAuth endpoint and opener URL checks stay safe on fuzzed URLs", "iterations": 200000},
+    {"name": "redaction_unicode_escapes", "module": "fx", "test": "redaction_unicode_escapes: ASCII unicode escape decoding stays bounded on fuzzed bytes", "iterations": 200000},
+    {"name": "credential_authority_v2", "module": "fx", "test": "credential_authority_v2: v2 authority derivation and hex round-trip hold on fuzzed inputs", "iterations": 200000}
   ]
 }

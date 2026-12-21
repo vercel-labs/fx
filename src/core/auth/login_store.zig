@@ -37,6 +37,10 @@ pub const max_entry_bytes = 2048;
 const made_credential_prefix = 'c';
 /// Lowercase hex digits after the prefix of a made credential id.
 const made_credential_hex_digits = 16;
+/// The first byte of a per-team SSO grant credential id (`makeGrantId`).
+const grant_credential_prefix = 'g';
+/// Lowercase hex digits after the prefix of a grant credential id.
+pub const grant_credential_hex_digits = 16;
 
 pub const KeyBuffer = struct {
     bytes: [max_key_bytes]u8 = undefined,
@@ -139,6 +143,27 @@ pub fn credentialFor(buffer: *CredentialBuffer, account_id: ?[]const u8, random:
     const hex = std.fmt.bytesToHex(random, .lower);
     @memcpy(buffer.bytes[1..][0..hex.len], &hex);
     buffer.len = 1 + hex.len;
+}
+
+/// Writes a fresh per-team SSO grant credential id (`g<16 lowercase hex>`) from
+/// `random`. Always valid under `types.validGatewayTeam` and never equals
+/// `old_record_credential`.
+pub fn makeGrantId(buffer: *CredentialBuffer, random: [grant_credential_hex_digits / 2]u8) void {
+    buffer.bytes[0] = grant_credential_prefix;
+    const hex = std.fmt.bytesToHex(random, .lower);
+    @memcpy(buffer.bytes[1..][0..hex.len], &hex);
+    buffer.len = 1 + hex.len;
+}
+
+/// Whether `credential` is a grant credential id emitted by `makeGrantId`.
+pub fn isGrantId(credential: []const u8) bool {
+    if (credential.len != 1 + grant_credential_hex_digits) return false;
+    if (credential[0] != grant_credential_prefix) return false;
+    for (credential[1..]) |byte| {
+        const is_lower_hex = (byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f');
+        if (!is_lower_hex) return false;
+    }
+    return true;
 }
 
 /// An entry of the login store: the team and account of the login filed
@@ -546,4 +571,20 @@ test "an entry that names the old record keeps the account fx checked, which is 
     defer alloc.free(written);
     try std.testing.expectEqualStrings("{\"version\":2,\"team_id\":\"team_b\",\"old_record_account\":\"user_x\",\"credential\":\"_auth\"}\n", written);
     try std.testing.expectError(error.InvalidLoginEntry, parseEntry(alloc, "{\"version\":2,\"old_record_account\":\"a.b\",\"credential\":\"_auth\"}"));
+}
+
+test "makeGrantId writes a lowercase grant id distinct from the old record" {
+    var credential: CredentialBuffer = .{};
+    makeGrantId(&credential, .{ 0, 1, 2, 3, 4, 5, 6, 0xff });
+    try std.testing.expectEqualStrings("g00010203040506ff", credential.slice());
+    try std.testing.expect(isGrantId(credential.slice()));
+    try std.testing.expect(validCredentialId(credential.slice()));
+    try std.testing.expect(!namesOldRecord(credential.slice()));
+    try std.testing.expect(!isGrantId("c00010203040506ff"));
+    try std.testing.expect(!isGrantId("g00010203040506FF"));
+    try std.testing.expect(!isGrantId("g00010203040506f"));
+    try std.testing.expect(!isGrantId("g00010203040506fff"));
+    try std.testing.expect(!isGrantId("g00010203040506fg"));
+    try std.testing.expect(!isGrantId(old_record_credential));
+    try std.testing.expect(!isGrantId(""));
 }

@@ -360,6 +360,11 @@ fn signInProjectedRowIndex(
         return prioritizedRowIndex(5, &browser_priority, row_index, row_count);
     }
 
+    if (snapshot.awaiting_account_mismatch_confirmation) {
+        const mismatch_priority = [_]u16{ 2, 6, 0, 5, 3, 1, 4 };
+        return prioritizedRowIndex(7, &mismatch_priority, row_index, row_count);
+    }
+
     const manual_code_priority = [_]u16{ 5, 4, 2, 0, 6, 3, 1 };
     const device_code_priority = [_]u16{ 2, 3, 6, 0, 5, 1, 4 };
     const priority = if (snapshot.accepts_manual_code)
@@ -590,6 +595,28 @@ fn composeSignInPickerRow(
                 width,
             );
         }
+        try row.appendSlice(alloc, ui_render.reset_style);
+        return row;
+    }
+
+    if (!subscription_source and snapshot.awaiting_account_mismatch_confirmation) {
+        try row.appendSlice(
+            alloc,
+            if (row_index == 2 or row_index == 5)
+                ui_render.selected_completion_style
+            else
+                ui_render.dim_style,
+        );
+        const mismatch_label = switch (row_index) {
+            0 => "   Sign in with Vercel",
+            1, 4 => "",
+            2 => "   SSO sign-in returned a different Vercel account.",
+            3 => "   Your current login is unchanged until you confirm.",
+            5 => "   Save the new account's SSO login?",
+            6 => "   y confirms · n or esc declines",
+            else => "",
+        };
+        try row_text.appendClipped(alloc, &row, mismatch_label, width);
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
@@ -2843,6 +2870,33 @@ test "sign-in stage renders the complete device authorization screen" {
     defer narrow.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, narrow.items, "Open   https://") != null);
     try std.testing.expect(std.mem.find(u8, narrow.items, "\x1b]8;") == null);
+}
+
+test "sign-in stage renders SSO account mismatch confirmation prompt and hint" {
+    const alloc = std.testing.allocator;
+    const view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .sign_in,
+        .sign_in = .{ .awaiting_account_mismatch_confirmation = true },
+    };
+
+    try std.testing.expectEqual(@as(u16, 7), authPickerRowCount(view));
+    var screen: std.ArrayList(u8) = .empty;
+    defer screen.deinit(alloc);
+    for (0..authPickerRowCount(view)) |row_index| {
+        var row = try composeAuthPickerRow(alloc, view, @intCast(row_index), 7, 100);
+        defer row.deinit(alloc);
+        try screen.appendSlice(alloc, row.items);
+        try screen.append(alloc, '\n');
+    }
+    try std.testing.expect(std.mem.find(u8, screen.items, "SSO sign-in returned a different Vercel account.") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "y confirms · n or esc declines") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "enter reopens browser") == null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Open   ") == null);
 }
 
 test "sign-in stage shows a preparing flow without an empty device link" {

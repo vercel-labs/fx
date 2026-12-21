@@ -6,6 +6,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
 const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const auth_service = @import("../auth/auth_service.zig");
 const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -150,7 +151,19 @@ const CollectOptions = struct {
     /// The configured MCP servers' names, for the advice of a rule warning
     /// (`control_names.Known`).
     mcp_servers: []const []const u8 = &.{},
+    /// Whether authentication is supplied by the embedding host rather than local credentials.
+    auth_mode: credentials.AuthMode = .local,
 };
+
+fn hostManagedAuthSnapshot() auth_runtime.StatusSnapshot {
+    return .{
+        .active_source = .host_managed,
+        .gateway_connected = true,
+        .chatgpt_connected = true,
+        .grok_connected = true,
+        .google_connected = true,
+    };
+}
 
 /// The checks of `options.areas` that read only this machine, except the
 /// saved sessions, which `appendStateChecks` checks. The network and process
@@ -199,9 +212,13 @@ pub fn collect(
         mutable_paths.deinit(alloc);
     }
 
+    const host_managed = options.auth_mode == .host_managed or auth_service.hostManagedFromEnv();
     var detailed = config_runtime.loadMergedSettingsDetailed(alloc, snapshot.workspace_root) catch |err| {
         // Settings are unreadable, so no remembered choice is available to honour.
-        snapshot.auth = try auth_runtime.loadStatusSnapshot(alloc, secret_store, null);
+        snapshot.auth = if (host_managed)
+            hostManagedAuthSnapshot()
+        else
+            try auth_runtime.loadStatusSnapshot(alloc, secret_store, null);
         if (areas.contains(.config)) try appendConfigLoadFailureCheck(&checks, alloc, .config, "failed to load config", err);
         if (areas.contains(.mcp)) {
             try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
@@ -229,12 +246,15 @@ pub fn collect(
     defer detailed.deinit(alloc);
     snapshot.provider = detailed.settings.provider orelse .gateway;
 
-    snapshot.auth = try auth_runtime.loadStatusSnapshotForProvider(
-        alloc,
-        secret_store,
-        snapshot.provider,
-        detailed.settings.credential_source,
-    );
+    snapshot.auth = if (host_managed)
+        hostManagedAuthSnapshot()
+    else
+        try auth_runtime.loadStatusSnapshotForProvider(
+            alloc,
+            secret_store,
+            snapshot.provider,
+            detailed.settings.credential_source,
+        );
 
     if (areas.contains(.config)) {
         try appendConfigCheck(&checks, alloc, paths, detailed.diagnostics);
@@ -247,7 +267,20 @@ pub fn collect(
         try appendMcpConfigCheck(&checks, alloc, mcp_config_diagnostic);
         try appendMcpIssueChecks(&checks, alloc, mcp_issues);
     }
-    if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
+    if (areas.contains(.auth)) {
+        try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
+        if (!areas.contains(.config)) {
+            for (detailed.diagnostics) |diagnostic| {
+                if (diagnostic.layer != .user) continue;
+                if (diagnostic.cause == .unsupported_proxy or diagnostic.cause == .refused_gateway_base_url or diagnostic.refusedEnvOverride() != null) continue;
+                if (comptime experiment_build.included) {
+                    if (diagnostic.cause == .mod_provider_problem) continue;
+                }
+                const single = [_]config_runtime.ConfigDiagnostic{diagnostic};
+                try appendConfigDiagnosticChecks(&checks, alloc, &single);
+            }
+        }
+    }
     if (comptime experiment_build.included) {
         if (areas.contains(.config)) try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
         if (areas.contains(.config) and experiments.on(.remove_env_secrets)) try appendEnvSecretsCheck(&checks, alloc, detailed.settings.env_allow orelse &.{});
@@ -525,6 +558,14 @@ fn appendAuthCheck(
     provider: model_provider.ProviderId,
     providers: ?*const configured_provider.Registry,
 ) !void {
+    if (auth.active_source == .host_managed) {
+        try checks.append(alloc, .{
+            .name = .auth,
+            .status = .ok,
+            .detail = auth_service.diagnosticsAuthLabel(true, auth.activeSourceLabel()),
+        });
+        return;
+    }
     if (provider == .configured) {
         if (providers) |registry| {
             if (registry.get(provider.label())) |definition| {
@@ -2353,4 +2394,73 @@ test "golden byte-exact doctor_runtime check details and fixes" {
             try std.testing.expectEqual(@as(?[]const u8, null), got.fix);
         }
     }
+}
+
+test "doctor reports host managed auth as ok in snapshot checks and JSON" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    try environ.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var areas: Selection = .empty;
+    areas.insert(.auth);
+    var snapshot = try collect(
+        alloc,
+        host.unavailable_secret_store,
+        "openai/gpt-5",
+        10,
+        .clear,
+        &.{},
+        .{
+            .areas = areas,
+            .auth_mode = .host_managed,
+        },
+    );
+    defer snapshot.deinit(alloc);
+
+    try std.testing.expectEqual(credentials.Source.host_managed, snapshot.auth.active_source.?);
+    try std.testing.expectEqualStrings(auth_service.host_managed_auth_label, snapshot.auth.activeSourceLabel());
+
+    var saw_auth = false;
+    for (snapshot.checks) |entry| {
+        if (entry.name == .auth) {
+            saw_auth = true;
+            try std.testing.expectEqual(CheckStatus.ok, entry.status);
+            try std.testing.expectEqualStrings(auth_service.host_managed_auth_label, entry.detail);
+            try std.testing.expectEqual(@as(?[]const u8, null), entry.fix);
+        }
+    }
+    try std.testing.expect(saw_auth);
+
+    const rendered = try (output_contracts.DoctorSnapshot{
+        .workspace_root = snapshot.workspace_root,
+        .model = snapshot.model,
+        .provider = snapshot.provider,
+        .auth = snapshot.auth,
+        .permission_mode = snapshot.permission_mode,
+        .agent_step_limit = snapshot.agent_step_limit,
+        .checks = snapshot.checks,
+        .areas = areas,
+    }).renderJson(alloc);
+    defer alloc.free(rendered);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("host managed", parsed.value.object.get("auth").?.string);
+    try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("fail_count").?.integer);
+    var saw_json_auth = false;
+    for (parsed.value.object.get("checks").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("name").?.string, "auth")) {
+            saw_json_auth = true;
+            try std.testing.expectEqualStrings("ok", item.object.get("status").?.string);
+            try std.testing.expectEqualStrings("host managed", item.object.get("detail").?.string);
+        }
+    }
+    try std.testing.expect(saw_json_auth);
 }

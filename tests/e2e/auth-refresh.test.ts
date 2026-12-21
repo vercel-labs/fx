@@ -1517,14 +1517,19 @@ test(
 );
 
 test(
-  "a refused refresh of the rejected login retires it",
+  "a refused refresh of the rejected legacy login marks it ended while preserving auth.json",
   () =>
     inSharedLogin("refused", { refuseAll: true }, async (world) => {
       world.revoke(0);
       const result = await spawnSharedAsk(world, "p1").done;
       expect(result.code, described(result)).not.toBe(0);
       expect(world.tokenRequests).toEqual([sharedRefresh(0)]);
-      expect(savedLoginGone(world.home)).toBe(true);
+      // Legacy auth.json is preserved for older fx (OldLoginKept / SavedLoginPlan.mark_ended).
+      expect(existsSync(join(world.home, ".fx", "auth.json"))).toBe(true);
+      // A subsequent ask must fail closed without retrying the ended refresh token.
+      const again = await spawnSharedAsk(world, "p2").done;
+      expect(again.code, described(again)).not.toBe(0);
+      expect(world.tokenRequests).toEqual([sharedRefresh(0)]);
     }),
   SHARED_TIMEOUT,
 );

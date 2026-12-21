@@ -278,6 +278,9 @@ pub const State = struct {
     /// Resends after failures that named their own waits
     /// (`Failure.resend_waits_ms`). A new process counts from zero.
     scheduled_resends: u8 = 0,
+    /// Automatic auth-rotation replays consumed since the last start,
+    /// first response byte, success, or user answer. Never saved.
+    auth_rotations_used: u8 = 0,
 };
 
 const Phase = enum(u8) { idle = 0, sending = 1, waiting = 2, need_user = 3 };
@@ -304,6 +307,21 @@ const backoff_ms = [_]u32{ 1_000, 2_000, 4_000, 8_000, 16_000, 30_000 };
 /// Waits while offline. Retrying costs nothing then: a failed connect sends
 /// nothing billable.
 const offline_ms = [_]u32{ 1_000, 2_000, 5_000 };
+/// Fixed waits before each automatic replay after an auth refresh replaces a
+/// rejected token. Once all entries are spent, or when the refresh returns the
+/// same token, the caller stops replaying and falls through to `need_user`.
+pub const refused_resend_waits_ms = [_]u32{ 1_000, 2_000, 4_000 };
+pub const max_auth_rotations: u8 = refused_resend_waits_ms.len;
+
+/// Consumes one automatic auth-rotation retry slot on `state` and returns its
+/// wait in milliseconds, or `null` when `same_token` is true or
+/// `max_auth_rotations` have already been spent.
+pub fn recordAuthRotation(state: *State, same_token: bool) ?u32 {
+    if (same_token or state.auth_rotations_used >= max_auth_rotations) return null;
+    const wait_ms = refused_resend_waits_ms[state.auth_rotations_used];
+    state.auth_rotations_used += 1;
+    return wait_ms;
+}
 /// Waits keep 80 to 100 percent of their table value, so retries from many
 /// processes spread out without ever passing the 30-second cap.
 const jitter_floor_percent: u32 = 80;
@@ -415,6 +433,7 @@ fn resumeFrom(state: *State, saved: State, start: Start, now_ms: u64) Plan {
     state.started_ms = now_ms;
     state.retry_budget_ms = start.retry_budget_ms;
     state.first_failure_ms = null;
+    state.auth_rotations_used = 0;
     state.flags.clean_exit = false;
     // A relaunch can clear what kept fx from sending, and nothing reached the
     // provider, so the request goes out once; a second failure asks again
@@ -441,6 +460,7 @@ fn onResponding(state: *State) Plan {
     state.flowing = true;
     state.polling = false;
     state.pending_answer = null;
+    state.auth_rotations_used = 0;
     if (state.shown == 0) return .{};
     return .{ .status = show(state, .{ .kind = .clear }) };
 }
@@ -622,6 +642,7 @@ fn onAnswer(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
     // resend's answer, which may already be the good one.
     if (state.phase == .sending and state.polling) {
         if (state.pending_answer != .model_picked) state.pending_answer = answer;
+        state.auth_rotations_used = 0;
         return .{};
     }
     if (state.phase != .need_user) return .{};
@@ -638,6 +659,7 @@ fn needTakesContinue(need: ?Status.Need) bool {
 /// continue for a sign-in wait says the person signed in; a picked model
 /// says nothing of a sign-in they did not make.
 fn answerWait(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
+    state.auth_rotations_used = 0;
     // The user's answer starts the content filter's count over, so the
     // blocks after it get `content_filter_resends` resends again
     // (`tests/tla/recovery/Recovery.tla` AnswerGivesResends).
@@ -3104,4 +3126,50 @@ test "a sign-in wait names fx's own words for why, through its resends, in place
     _ = step(&plain, .{ .start = .{} }, 0);
     const plain_plan = step(&plain, .{ .failed = .{ .kind = .sign_in } }, 1_000);
     try std.testing.expect(std.mem.startsWith(u8, plain_plan.status.?.text.slice(), "Sign-in expired · waiting"));
+}
+
+test "recordAuthRotation enforces 1000/2000/4000 backoff cap, stops on same token, and resets across lifecycle" {
+    try testing.expectEqual(@as(u8, 3), max_auth_rotations);
+    try testing.expectEqualSlices(u32, &.{ 1_000, 2_000, 4_000 }, &refused_resend_waits_ms);
+
+    var state: State = .{};
+    _ = step(&state, .{ .start = .{} }, 0);
+
+    // Identical token stops immediately without consuming a slot.
+    try testing.expectEqual(@as(?u32, null), recordAuthRotation(&state, true));
+    try testing.expectEqual(@as(u8, 0), state.auth_rotations_used);
+
+    // Three distinct rotations follow 1000, 2000, 4000 ms, then stop.
+    try testing.expectEqual(@as(?u32, 1_000), recordAuthRotation(&state, false));
+    try testing.expectEqual(@as(?u32, 2_000), recordAuthRotation(&state, false));
+    try testing.expectEqual(@as(?u32, 4_000), recordAuthRotation(&state, false));
+    try testing.expectEqual(@as(?u32, null), recordAuthRotation(&state, false));
+    try testing.expectEqual(@as(u8, max_auth_rotations), state.auth_rotations_used);
+
+    // Responding resets the counter.
+    _ = step(&state, .responding, 1_000);
+    try testing.expectEqual(@as(u8, 0), state.auth_rotations_used);
+    try testing.expectEqual(@as(?u32, 1_000), recordAuthRotation(&state, false));
+
+    // Succeeded resets the counter.
+    _ = step(&state, .succeeded, 2_000);
+    try testing.expectEqual(@as(u8, 0), state.auth_rotations_used);
+
+    // User continue after sign-in wait resets the counter.
+    _ = step(&state, .{ .start = .{} }, 3_000);
+    try testing.expectEqual(@as(?u32, 1_000), recordAuthRotation(&state, false));
+    _ = step(&state, .{ .failed = .{ .kind = .sign_in } }, 4_000);
+    _ = step(&state, .user_continue, 5_000);
+    try testing.expectEqual(@as(u8, 0), state.auth_rotations_used);
+
+    // Model pick resets the counter.
+    try testing.expectEqual(@as(?u32, 1_000), recordAuthRotation(&state, false));
+    _ = step(&state, .{ .failed = .{ .kind = .sign_in } }, 6_000);
+    _ = step(&state, .model_picked, 7_000);
+    try testing.expectEqual(@as(u8, 0), state.auth_rotations_used);
+
+    // A new start resets the counter.
+    try testing.expectEqual(@as(?u32, 1_000), recordAuthRotation(&state, false));
+    _ = step(&state, .{ .start = .{} }, 8_000);
+    try testing.expectEqual(@as(u8, 0), state.auth_rotations_used);
 }

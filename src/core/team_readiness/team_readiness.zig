@@ -81,11 +81,13 @@ pub const State = union(enum) {
     /// when there was no answer.
     busy: struct { http_status: u16 },
 
-    /// Whether the list may offer this row as the default.
-    fn offerable(self: State) bool {
+    /// Whether this probed row may be offered without first prompting for a
+    /// team sign-in. `.unchecked` rows past `max_checked_teams` are handled
+    /// after probed and saved rows in `defaultIndex`.
+    fn probedOfferable(self: State) bool {
         return switch (self) {
-            .unchecked, .usable, .busy => true,
-            .refused, .needs_team_sign_in => false,
+            .usable, .busy => true,
+            .unchecked, .refused, .needs_team_sign_in => false,
         };
     }
 };
@@ -146,17 +148,27 @@ pub fn loginRefusedEverywhere(rows: anytype) bool {
     return asked > 0;
 }
 
-/// The row the list offers: the saved team when fx can use it, else the
-/// first team it can use, else a team that needs a sign-in, so Enter starts
-/// that sign-in, else the saved team (`tests/tla/team_readiness/TeamPick.tla` NeverDefaultKnownRefused,
-/// KnowableDefaultNotRefused). `rows` is a slice whose items have a
-/// `state: State` field.
+/// The row the list offers without promoting an `.unchecked` row (past
+/// `max_checked_teams`) ahead of probed or saved rows: the saved team when
+/// probed usable/busy, else the first `.usable`, else the first `.busy`, else
+/// the saved team when `.unchecked`, else the saved or first
+/// `.needs_team_sign_in`, else the saved team, else the first `.unchecked`
+/// (only when every probed row is refused, none needs a team sign-in, and no
+/// saved row is valid), else `0` (`tests/tla/team_readiness/TeamPick.tla`
+/// NeverDefaultKnownRefused, KnowableDefaultNotRefused). `rows` is a slice
+/// whose items have a `state: State` field.
 pub fn defaultIndex(rows: anytype, saved: ?usize) usize {
     if (saved) |index| {
-        if (index < rows.len and rows[index].state.offerable()) return index;
+        if (index < rows.len and rows[index].state.probedOfferable()) return index;
     }
     for (rows, 0..) |row, index| {
-        if (row.state.offerable()) return index;
+        if (row.state == .usable) return index;
+    }
+    for (rows, 0..) |row, index| {
+        if (row.state == .busy) return index;
+    }
+    if (saved) |index| {
+        if (index < rows.len and rows[index].state == .unchecked) return index;
     }
     if (saved) |index| {
         if (index < rows.len and rows[index].state == .needs_team_sign_in) return index;
@@ -164,7 +176,13 @@ pub fn defaultIndex(rows: anytype, saved: ?usize) usize {
     for (rows, 0..) |row, index| {
         if (row.state == .needs_team_sign_in) return index;
     }
-    return if (saved) |index| (if (index < rows.len) index else 0) else 0;
+    if (saved) |index| {
+        if (index < rows.len) return index;
+    }
+    for (rows, 0..) |row, index| {
+        if (row.state == .unchecked) return index;
+    }
+    return 0;
 }
 
 /// The mark a team row shows, or "" for a team fx can use or has not asked
@@ -448,4 +466,36 @@ test "a team the old login could use and the new one cannot is reported as lost"
     try std.testing.expect(!lostWithNewLogin(.usable, .usable));
     try std.testing.expect(!lostWithNewLogin(.usable, .{ .busy = .{ .http_status = 429 } }));
     try std.testing.expect(!lostWithNewLogin(.{ .needs_team_sign_in = .{ .saml = true } }, null));
+}
+
+test "defaultIndex never promotes unchecked rows past max_checked_teams over probed or saved rows" {
+    const refused: State = .{ .refused = .{ .reason = .no_access, .http_status = 403 } };
+    const sso: State = .{ .needs_team_sign_in = .{ .saml = true } };
+    const busy: State = .{ .busy = .{ .http_status = 503 } };
+
+    var all_refused_then_unchecked: [20]TestRow = undefined;
+    for (0..max_checked_teams) |i| all_refused_then_unchecked[i] = .{ .state = refused };
+    for (max_checked_teams..20) |i| all_refused_then_unchecked[i] = .{ .state = .unchecked };
+
+    // Saved row (even refused) beats an unprobed #17 row.
+    try std.testing.expectEqual(@as(usize, 3), defaultIndex(&all_refused_then_unchecked, 3));
+    // Saved unprobed row stays when no probed row is usable/busy.
+    try std.testing.expectEqual(@as(usize, 18), defaultIndex(&all_refused_then_unchecked, 18));
+    // With all probed rows refused and no saved or needs_team_sign_in row, fall back to first unchecked.
+    try std.testing.expectEqual(@as(usize, max_checked_teams), defaultIndex(&all_refused_then_unchecked, null));
+
+    // A probed needs_team_sign_in row beats unprobed #17.
+    var with_sso = all_refused_then_unchecked;
+    with_sso[5] = .{ .state = sso };
+    with_sso[9] = .{ .state = sso };
+    try std.testing.expectEqual(@as(usize, 5), defaultIndex(&with_sso, 2));
+    try std.testing.expectEqual(@as(usize, 5), defaultIndex(&with_sso, null));
+    try std.testing.expectEqual(@as(usize, 9), defaultIndex(&with_sso, 9));
+
+    // Probed usable beats probed busy (when neither is saved) and beats saved unchecked.
+    var with_usable = all_refused_then_unchecked;
+    with_usable[4] = .{ .state = busy };
+    with_usable[7] = .{ .state = .usable };
+    try std.testing.expectEqual(@as(usize, 7), defaultIndex(&with_usable, null));
+    try std.testing.expectEqual(@as(usize, 7), defaultIndex(&with_usable, 18));
 }

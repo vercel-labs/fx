@@ -17,6 +17,7 @@ const testing_listener = @import("../../core/shared/testing_listener.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const secret = @import("../../core/auth/secret.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const url_reader = @import("../../core/shared/url_reader.zig");
 const gateway_client = @import("../../gateway/client.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const refusal_reason = @import("refusal_reason.zig");
@@ -67,6 +68,18 @@ const Route = struct {
     via_gateway: bool,
     model: []const u8,
 };
+
+/// Formats `url` for trace logs without userinfo, query, or fragment (`RULES.md`
+/// R4.8). Unparseable URLs or paths containing spaces fail closed to
+/// `[redacted URL]` so unexpected credentials cannot leak into logs.
+fn sanitizeEndpointForLog(url: []const u8, out: []u8) []const u8 {
+    const parsed = switch (url_reader.read(url)) {
+        .url => |value| value,
+        .unreadable => return url_reader.unreadable_text,
+    };
+    if (std.mem.findScalar(u8, parsed.path, ' ') != null) return url_reader.unreadable_text;
+    return std.mem.print(out, "{s}://{s}{s}", .{ parsed.scheme, parsed.host_and_port, parsed.path }) catch return url_reader.unreadable_text;
+}
 
 /// Writes the evaluation-model sibling of a gateway chat URL into out and
 /// returns it. Returns null when the URL lacks the language-model suffix or
@@ -154,7 +167,8 @@ pub fn review(
         .via_gateway = route.via_gateway,
         .gateway_team = input.tenant,
     };
-    debug_trace.logf("permission", "event=auto_review_typesafe_selected endpoint={s} via_gateway={}", .{ config.endpoint, route.via_gateway });
+    var endpoint_log_buf: [4096]u8 = undefined;
+    debug_trace.logf("permission", "event=auto_review_typesafe_selected endpoint={s} via_gateway={}", .{ sanitizeEndpointForLog(config.endpoint, &endpoint_log_buf), route.via_gateway });
     var reviewer = permission_auto_classifier.Reviewer.withTransportModel(.{
         .context = @ptrCast(&config),
         .build_fn = buildReviewBody,
@@ -1183,4 +1197,37 @@ test "gateway transport posts to the evaluation-model endpoint with protocol hea
     try std.testing.expect(std.mem.find(u8, head, "ai-gateway-protocol-version: 0.0.1") != null);
     try std.testing.expect(std.mem.find(u8, head, "ai-language-model-id: typesafe-ai/jev") != null);
     try std.testing.expect(std.mem.find(u8, head, "x-vercel-ai-gateway-team: test-team") != null);
+}
+
+test "sanitizeEndpointForLog strips userinfo, query, and fragment and hides unreadable URLs" {
+    var buf: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "https://example.com:8443/v1",
+        sanitizeEndpointForLog("https://user:secret@example.com:8443/v1?token=abc#frag", &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "https://example.com:8443",
+        sanitizeEndpointForLog("https://user:pa@ss@example.com:8443?api_key=xyz#top", &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:8080/v4/ai/evaluation-model",
+        sanitizeEndpointForLog("http://127.0.0.1:8080/v4/ai/evaluation-model", &buf),
+    );
+    try std.testing.expectEqualStrings(
+        url_reader.unreadable_text,
+        sanitizeEndpointForLog("not-a-url", &buf),
+    );
+    try std.testing.expectEqualStrings(
+        url_reader.unreadable_text,
+        sanitizeEndpointForLog("https://user:pa/ss@example.com/v1", &buf),
+    );
+    try std.testing.expectEqualStrings(
+        url_reader.unreadable_text,
+        sanitizeEndpointForLog("https://example.com/a b", &buf),
+    );
+    var tiny: [8]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        url_reader.unreadable_text,
+        sanitizeEndpointForLog("https://example.com/v1", &tiny),
+    );
 }

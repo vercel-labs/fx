@@ -80,7 +80,10 @@ const stubFetch = async (input, init = {}) => {
       token_type: "Bearer",
     });
   }
-  if (url.href === "https://api.vercel.com/v2/teams") {
+  if (`${url.origin}${url.pathname}` === "https://api.vercel.com/v2/teams") {
+    if (url.searchParams.get("limit") !== "100") {
+      throw new Error(`teams request expected limit=100, got ${url.search}`);
+    }
     if (headers.get("authorization") !== `Bearer ${accessToken}`) {
       throw new Error("teams request did not use the granted credential");
     }

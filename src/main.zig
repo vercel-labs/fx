@@ -5527,6 +5527,7 @@ pub fn runWasmTerminal(init: std.process.Init) !void {
     io_mod.setIo(init.io);
     io_mod.setEnvironMap(init.environ_map);
     const alloc = std.heap.c_allocator;
+    enforceCanonicalFxHome(alloc);
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, alloc);
     defer args.deinit();
     _ = args.skip();
@@ -5588,6 +5589,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
         var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
         defer threaded.deinit();
         io_mod.setIo(threaded.io());
+        enforceCanonicalFxHome(processAllocator());
         // The servers run here now, so a session's trace asks this process
         // for them; it starts in the session's directory.
         debug_trace.configureFromEnv(processAllocator(), ".");
@@ -5604,6 +5606,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
             var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
             defer threaded.deinit();
             io_mod.setIo(threaded.io());
+            enforceCanonicalFxHome(processAllocator());
             try terminal_native_session.runControlMarker(raw_args);
             return;
         }
@@ -5613,6 +5616,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
             var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
             defer threaded.deinit();
             io_mod.setIo(threaded.io());
+            enforceCanonicalFxHome(processAllocator());
             try terminal_native_session.runLauncher(processAllocator());
             return;
         }
@@ -5633,6 +5637,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
         var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
         defer threaded.deinit();
         io_mod.setIo(threaded.io());
+        enforceCanonicalFxHome(processAllocator());
         try command_runner.runForegroundSessionBootstrap(cli_args);
         return;
     }
@@ -5662,6 +5667,21 @@ fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     // fx creates its own folder on first use, but opens the folder that holds
     // it directly, so that one has to exist.
     if (profile_paths.fxHomeParent()) |parent| createFolderPathRaw(parent);
+}
+
+/// Rejects a symlinked `FX_HOME` that resolves to `HOME` or an ancestor of it.
+/// Runs once `io_mod` has an `Io` backend; `useFxHomeFromEnv` already checked
+/// the lexical path before I/O existed.
+fn enforceCanonicalFxHome(alloc: std.mem.Allocator) void {
+    if (comptime host_target.is_wasm) {
+        _ = &alloc;
+        return;
+    }
+    const fx_home = profile_paths.fxHomeRaw() orelse return;
+    if (profile_paths.isCanonicalFxHomeHomeOrAncestor(alloc, io_mod.getIo(), fx_home, io_mod.getenv("HOME")) catch false) {
+        writeStderrFast("fx: FX_HOME can't be your home folder; fx keeps its folder private\n") catch {}; // Exiting immediately; stderr may be closed.
+        exitFast(1);
+    }
 }
 
 /// Whether `path` is a file, or a path through one, rather than a folder or
@@ -5760,6 +5780,7 @@ fn runBuiltinRunner(raw_args: []const [*:0]const u8, raw_env: RawEnviron) noretu
     for (raw_args, words) |raw, *word| word.* = std.mem.span(raw);
     var threaded = std.Io.Threaded.init(alloc, processIoOptions(argsFromRaw(raw_args), environBlockFromRaw(raw_env)));
     io_mod.setIo(threaded.io());
+    enforceCanonicalFxHome(alloc);
     const code = sandbox_policy.runBuiltin(arena.allocator(), words);
     threaded.deinit();
     arena.deinit();
@@ -5787,7 +5808,10 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
         const env_block = environBlockFromRaw(raw_env);
         const process_args = argsFromRaw(raw_args);
         early_threaded = std.Io.Threaded.init(alloc, processIoOptions(process_args, env_block));
-        if (early_threaded) |*threaded| io_mod.setIo(threaded.io());
+        if (early_threaded) |*threaded| {
+            io_mod.setIo(threaded.io());
+            enforceCanonicalFxHome(alloc);
+        }
     }
 
     app_entry_runtime.armCrashRecord(cfg, cli_args);
@@ -5815,6 +5839,7 @@ noinline fn runInteractiveToExit(
 ) noreturn {
     var threaded = std.Io.Threaded.init(alloc, processIoOptions(argsFromRaw(raw_args), environBlockFromRaw(raw_env)));
     io_mod.setIo(threaded.io());
+    enforceCanonicalFxHome(alloc);
     var owned_launch = launch;
     // Shutdown already saved the session and ended child processes. Keep the
     // app alive until exit because background threads may still reference it.

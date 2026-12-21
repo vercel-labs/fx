@@ -4,6 +4,7 @@
 //! (`tests/tla/configured_provider/ConfiguredAuth.tla`, design "b").
 
 const std = @import("std");
+const builtin = @import("builtin");
 const command_helper = @import("command_helper.zig");
 const command_token = @import("command_token.zig");
 const configured_provider = @import("../config/configured_provider.zig");
@@ -14,6 +15,13 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const expiry_margin_s: i64 = 60;
 const wait_poll_ms: i64 = 25;
+/// Maximum number of times a waiter re-plans after its woken run's token was
+/// already dropped or expired before delivery (`F-055b`, R3.3).
+const max_waiter_retries: usize = 2;
+
+/// Tests only: invoked at the top of `waitLocked` while `mutex` is held.
+var test_on_wait: if (builtin.is_test) ?*const fn (*Entry) void else void =
+    if (builtin.is_test) null else {};
 
 pub const Connection = struct {
     identity: [32]u8,
@@ -150,13 +158,22 @@ pub fn token(
     // A waiter returns null when the run it woke for printed a token that a
     // refusal or an expiry dropped before the waiter took it, so the loop asks
     // again: it joins a run or starts one, as `tests/tla/configured_provider/
-    // ConfiguredAuth.tla` `Collect` models. The waiter's deadline and cancel
-    // flag end the loop when they are set.
+    // ConfiguredAuth.tla` `Collect` models. The waiter's retry cap, deadline,
+    // and cancel flag end the loop (`F-055b`, R3.3).
+    var retries: usize = 0;
     while (true) {
         expireIfNeededLocked(entry, io);
         if (try executePlanLocked(alloc, entry, io, connection, command_token.need(&entry.state), cancel_flag, deadline)) |lease| {
             return lease;
         }
+        if (retries >= max_waiter_retries) {
+            debug_trace.logf("command_auth", "event=waiter_failed conn={x} reason=retry_cap_reached retries={d}", .{
+                entry.identity[0..4],
+                retries,
+            });
+            return error.HelperFailed;
+        }
+        retries += 1;
     }
 }
 
@@ -358,6 +375,9 @@ fn waitLocked(
     cancel_flag: *const std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
 ) TokenError!?Lease {
+    if (comptime builtin.is_test) {
+        if (test_on_wait) |hook| hook(entry);
+    }
     while (true) {
         if (closing) return error.HelperFailed;
         if (entry.completions > start_completions) {
@@ -1309,4 +1329,47 @@ test "shutdown waits for a start that awaits an old task, and that start spawns 
     try std.testing.expect(!returned_before_release);
     try std.testing.expectEqual(@as(?TokenError, error.HelperFailed), worker.err);
     try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(io_mod.getIo(), "count", .{}));
+}
+
+test "a waiter that repeatedly wakes to a dropped token fails once the retry cap is reached" {
+    resetForTest();
+    defer resetForTest();
+
+    const id = testIdentity(17);
+    {
+        const io = io_mod.getIo();
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        const entry = try findOrCreateEntryLocked(id);
+        entry.state.running = true;
+        entry.state.waiters = 1;
+    }
+
+    const Hook = struct {
+        var attempts: usize = 0;
+
+        fn dropBeforeCollect(entry: *Entry) void {
+            attempts += 1;
+            _ = command_token.printed(&entry.state);
+            entry.last_run_succeeded = true;
+            entry.completions += 1;
+            command_token.refused(&entry.state, entry.state.cached);
+            // Keep another waiter's run active so the next attempt joins without spawning a helper.
+            if (attempts <= max_waiter_retries) {
+                entry.state.running = true;
+                entry.state.waiters = 1;
+            }
+        }
+    };
+    Hook.attempts = 0;
+    test_on_wait = Hook.dropBeforeCollect;
+    defer test_on_wait = null;
+
+    const cancel = std.atomic.Value(bool).init(false);
+    const conn: Connection = .{
+        .identity = id,
+        .argv = &.{ "/bin/sh", "-c", "printf '{\"token\":\"unexpected\"}'" },
+    };
+    try std.testing.expectError(error.HelperFailed, token(std.testing.allocator, conn, &cancel, null));
+    try std.testing.expectEqual(@as(usize, max_waiter_retries + 1), Hook.attempts);
 }

@@ -1,4 +1,64 @@
 const std = @import("std");
+const io_mod = @import("../shared/io.zig");
+
+/// Borrowed secret bytes whose formatter emits `"[redacted]"` so a stray format
+/// call cannot disclose the value (`RULES.md` R4.8).
+const SecretSlice = struct {
+    bytes: []const u8,
+
+    pub fn init(bytes: []const u8) SecretSlice {
+        return .{ .bytes = bytes };
+    }
+
+    pub fn expose(self: SecretSlice) []const u8 {
+        return self.bytes;
+    }
+
+    pub fn format(_: SecretSlice, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll("[redacted]");
+    }
+};
+
+/// Largest active host-managed token held in the single wiped redaction slot.
+/// Matches `max_masked_secret_bytes` in `chat_completions_protocol.zig`.
+const max_active_host_token_bytes: usize = 16 * 1024;
+
+var active_host_token_mutex: std.Io.Mutex = .init;
+var active_host_token_buf: [max_active_host_token_bytes]u8 = @splat(0);
+var active_host_token_len: usize = 0;
+
+/// Replaces the single active host-managed token slot used for error-body
+/// redaction. Any previously stored bytes are securely zeroed before writing.
+/// A null, empty, or oversized token leaves the slot empty (never truncated).
+pub fn setActiveHostManagedToken(token: ?[]const u8) void {
+    const io = io_mod.getIo();
+    active_host_token_mutex.lockUncancelable(io);
+    defer active_host_token_mutex.unlock(io);
+    if (active_host_token_len > 0) {
+        std.crypto.secureZero(u8, @volatileCast(active_host_token_buf[0..active_host_token_len]));
+        active_host_token_len = 0;
+    }
+    const value = token orelse return;
+    if (value.len == 0 or value.len > active_host_token_buf.len) return;
+    @memcpy(active_host_token_buf[0..value.len], value);
+    active_host_token_len = value.len;
+}
+
+/// Securely zeroes and clears the active host-managed token slot.
+pub fn clearActiveHostManagedToken() void {
+    setActiveHostManagedToken(null);
+}
+
+/// Returns an owned copy of the active host-managed token, or null when the
+/// slot is empty. Caller owns the slice and must release it with `zeroAndFree`.
+pub fn copyActiveHostManagedToken(alloc: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
+    const io = io_mod.getIo();
+    active_host_token_mutex.lockUncancelable(io);
+    defer active_host_token_mutex.unlock(io);
+    if (active_host_token_len == 0) return null;
+    const copy = try alloc.dupe(u8, active_host_token_buf[0..active_host_token_len]);
+    return copy;
+}
 
 /// Overwrite an owned secret before returning its allocation to the allocator.
 /// It is released with `rawFree`, not `free`: in safe builds `free` first
@@ -145,5 +205,51 @@ test "allocRemaining wipes the blocks a growing body gives back, and the partial
         var reader: std.Io.Reader = .fixed(text);
         try std.testing.expectError(error.StreamTooLong, allocRemaining(scan.allocator(), &reader, .limited(text.len - 1)));
         try scan.expectWiped();
+    }
+}
+
+test "SecretSlice formats as redacted while expose returns the underlying bytes" {
+    const slice = SecretSlice.init("top-secret-value");
+    try std.testing.expectEqualStrings("top-secret-value", slice.expose());
+    var buf: [64]u8 = undefined;
+    const formatted = try std.mem.print(&buf, "token={f}", .{slice});
+    try std.testing.expectEqualStrings("token=[redacted]", formatted);
+}
+
+test "active host-managed token slot copies, wipes old bytes on replace, and clears" {
+    const alloc = std.testing.allocator;
+    defer clearActiveHostManagedToken();
+
+    clearActiveHostManagedToken();
+    try std.testing.expectEqual(@as(?[]u8, null), try copyActiveHostManagedToken(alloc));
+
+    const first = "host-token-longer-secret-value-0123456789";
+    setActiveHostManagedToken(first);
+    const copied_first = (try copyActiveHostManagedToken(alloc)).?;
+    try std.testing.expectEqualStrings(first, copied_first);
+    zeroAndFree(alloc, copied_first);
+
+    const second = "short-tok";
+    setActiveHostManagedToken(second);
+    const copied_second = (try copyActiveHostManagedToken(alloc)).?;
+    try std.testing.expectEqualStrings(second, copied_second);
+    zeroAndFree(alloc, copied_second);
+    for (active_host_token_buf[second.len..first.len]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+
+    // Empty and oversized tokens wipe and leave the slot empty without truncating.
+    setActiveHostManagedToken("");
+    try std.testing.expectEqual(@as(?[]u8, null), try copyActiveHostManagedToken(alloc));
+    for (active_host_token_buf[0..second.len]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
+    }
+
+    setActiveHostManagedToken(second);
+    const oversized: [max_active_host_token_bytes + 1]u8 = @splat('a');
+    setActiveHostManagedToken(&oversized);
+    try std.testing.expectEqual(@as(?[]u8, null), try copyActiveHostManagedToken(alloc));
+    for (active_host_token_buf[0..second.len]) |byte| {
+        try std.testing.expectEqual(@as(u8, 0), byte);
     }
 }

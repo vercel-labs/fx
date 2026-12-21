@@ -102,15 +102,24 @@ pub const Response = struct {
 
     /// True for a 3xx. No transport follows one, so its body is not the
     /// answer of the endpoint fx asked, and a caller fails it unread.
+    /// `status == 0` returns false.
     pub fn redirected(self: Response) bool {
         return self.status >= 300 and self.status <= 399;
     }
 
-    /// True for a 4xx other than 429: the only answer whose body can end a
-    /// saved login, such as a refresh's `invalid_grant`. A 3xx, a 429, or a
-    /// 5xx can be a proxy's or a CDN's page and passes on a retry, so the
-    /// login stays whatever its body says. MCP logins keep the same rule in
-    /// `src/mcp/auth/oauth.zig` `refreshRefusal`, since `src/mcp/` imports
+    /// True when the response was accepted and carries an explicit HTTP 200
+    /// status. `status == 0` (unspecified status) is never accepted.
+    pub fn isAccepted(self: Response) bool {
+        return self.disposition == .accepted and self.status == 200;
+    }
+
+    /// True for a 4xx other than 429 (`status == 0` returns false). Refresh
+    /// retirement is further restricted by each provider: Vercel and Grok
+    /// require HTTP 400 with parsed JSON `error == "invalid_grant"`, and Codex
+    /// requires HTTP 400 or 401 with a parsed terminal JSON error code. A 3xx,
+    /// a 429, or a 5xx can be a proxy's or a CDN's page and passes on a retry,
+    /// so the login stays whatever its body says. MCP logins keep the same rule
+    /// in `src/mcp/auth/oauth.zig` `refreshRefusal`, since `src/mcp/` imports
     /// only `std` and its own files.
     pub fn refusedByIssuer(self: Response) bool {
         return self.status >= 400 and self.status <= 499 and self.status != 429;
@@ -123,6 +132,60 @@ pub const Response = struct {
         return body;
     }
 };
+
+/// Maximum OAuth error code byte length copied out of an error JSON body.
+pub const max_error_code_bytes: usize = 128;
+
+/// Parses `body` inside `secret.Wiping` as a JSON object and returns a bounded
+/// owned copy of its string `error` field, or (when `allow_nested_code` is true
+/// and `error` is a JSON object) its string `error.code` field. Returns null
+/// for non-JSON, HTML, malformed JSON, non-object JSON, missing/non-string
+/// fields, empty values, or values longer than `max_error_code_bytes`. Every
+/// intermediate parse allocation is wiped before returning (`RULES.md` R4.8).
+/// The caller owns a non-null result and must release it with
+/// `secret.zeroAndFree`.
+pub fn parseOAuthErrorCode(
+    alloc: Allocator,
+    body: []const u8,
+    allow_nested_code: bool,
+) Allocator.Error!?[]u8 {
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const err_value = parsed.value.object.get("error") orelse return null;
+    const code = switch (err_value) {
+        .string => |value| value,
+        .object => |object| if (allow_nested_code) blk: {
+            const nested = object.get("code") orelse return null;
+            break :blk switch (nested) {
+                .string => |value| value,
+                else => return null,
+            };
+        } else return null,
+        else => return null,
+    };
+    if (code.len == 0 or code.len > max_error_code_bytes) return null;
+    return try alloc.dupe(u8, code);
+}
+
+/// True when `body` parses via `parseOAuthErrorCode` to any entry in `codes`.
+pub fn hasOAuthErrorCode(
+    alloc: Allocator,
+    body: []const u8,
+    allow_nested_code: bool,
+    codes: []const []const u8,
+) Allocator.Error!bool {
+    const code = (try parseOAuthErrorCode(alloc, body, allow_nested_code)) orelse return false;
+    defer secret.zeroAndFree(alloc, code);
+    for (codes) |expected| {
+        if (std.mem.eql(u8, code, expected)) return true;
+    }
+    return false;
+}
 
 pub const ExecuteFn = *const fn (
     ?*anyopaque,
@@ -391,4 +454,94 @@ test "response transfers owned bytes exactly once" {
     try std.testing.expect(response.dpop_nonce == null);
     try std.testing.expect(response.date_header == null);
     try std.testing.expectEqualStrings("secret", body);
+}
+
+test "status zero is never redirected, refusedByIssuer, or accepted" {
+    const accepted_zero: Response = .{ .disposition = .accepted, .body = &.{}, .status = 0 };
+    try std.testing.expect(!accepted_zero.redirected());
+    try std.testing.expect(!accepted_zero.refusedByIssuer());
+    try std.testing.expect(!accepted_zero.isAccepted());
+
+    const rejected_zero: Response = .{ .disposition = .rejected, .body = &.{}, .status = 0 };
+    try std.testing.expect(!rejected_zero.redirected());
+    try std.testing.expect(!rejected_zero.refusedByIssuer());
+    try std.testing.expect(!rejected_zero.isAccepted());
+
+    const accepted_ok: Response = .{ .disposition = .accepted, .body = &.{}, .status = 200 };
+    try std.testing.expect(accepted_ok.isAccepted());
+
+    const accepted_mismatch: Response = .{ .disposition = .accepted, .body = &.{}, .status = 403 };
+    try std.testing.expect(!accepted_mismatch.isAccepted());
+}
+
+test "parseOAuthErrorCode extracts bounded top-level and nested codes and wipes intermediate memory" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+
+    const top = (try parseOAuthErrorCode(alloc, "{\"error\":\"invalid_grant\",\"token\":\"SECRET_MARK\"}", false)).?;
+    try std.testing.expectEqualStrings("invalid_grant", top);
+    secret.zeroAndFree(alloc, top);
+
+    // Nested error.code is returned only when requested.
+    try std.testing.expect((try parseOAuthErrorCode(alloc, "{\"error\":{\"code\":\"refresh_token_expired\",\"detail\":\"\\u0053ECRET_MARK\"}}", false)) == null);
+    const nested = (try parseOAuthErrorCode(alloc, "{\"error\":{\"code\":\"refresh_token_expired\",\"detail\":\"\\u0053ECRET_MARK\"}}", true)).?;
+    try std.testing.expectEqualStrings("refresh_token_expired", nested);
+    secret.zeroAndFree(alloc, nested);
+
+    // Non-JSON, HTML, non-object, empty, malformed, and unrelated fields yield null.
+    for ([_][]const u8{
+        "",
+        "<html>\"invalid_grant\"</html>",
+        "[]",
+        "\"invalid_grant\"",
+        "null",
+        "{\"error\":\"\"}",
+        "{\"error\":400}",
+        "{\"error\":{\"message\":\"invalid_grant\"}}",
+        "{\"error_description\":\"invalid_grant\"}",
+        "{\"error\":\"invalid_grant\"",
+    }) |body| {
+        try std.testing.expect((try parseOAuthErrorCode(alloc, body, true)) == null);
+    }
+
+    // Overlong error codes are ignored.
+    const too_long: [max_error_code_bytes + 1]u8 = @splat('a');
+    const overlong_json = try alloc.print("{{\"error\":\"{s}\"}}", .{too_long[0..]});
+    defer alloc.free(overlong_json);
+    try std.testing.expect((try parseOAuthErrorCode(alloc, overlong_json, true)) == null);
+
+    try std.testing.expect(try hasOAuthErrorCode(alloc, "{\"error\":\"invalid_grant\"}", false, &.{"invalid_grant"}));
+    try std.testing.expect(!try hasOAuthErrorCode(alloc, "{\"error\":\"invalid_request\"}", false, &.{"invalid_grant"}));
+    try scan.expectWiped();
+}
+
+fn fuzzOAuthErrorClassify(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [4096]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const body = buffer[0..len];
+
+    if (try parseOAuthErrorCode(alloc, body, false)) |code| {
+        defer secret.zeroAndFree(alloc, code);
+        try std.testing.expect(code.len > 0 and code.len <= max_error_code_bytes);
+    }
+    if (try parseOAuthErrorCode(alloc, body, true)) |code| {
+        defer secret.zeroAndFree(alloc, code);
+        try std.testing.expect(code.len > 0 and code.len <= max_error_code_bytes);
+    }
+    _ = try hasOAuthErrorCode(alloc, body, true, &.{ "invalid_grant", "refresh_token_expired" });
+}
+
+test "oauth_error_classify: OAuth error codes parse or refuse on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzOAuthErrorClassify, .{
+        .corpus = &@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            "{\"error\":\"invalid_grant\"}",
+            "{\"error\":{\"code\":\"refresh_token_expired\"}}",
+            "<html>\"invalid_grant\"</html>",
+            "{\"error\":400}",
+        }),
+    });
 }

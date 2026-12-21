@@ -118,6 +118,59 @@ fn outOfCreditsOptions(subagent: bool) []const types.QuestionOption {
     return if (subagent) &subagent_out_of_credits_options else &out_of_credits_options;
 }
 
+fn teamFromLoginKey(key: []const u8) ?[]const u8 {
+    const team = if (std.mem.findScalar(u8, key, '.')) |dot| key[dot + 1 ..] else key;
+    if (team.len == 0 or std.mem.eql(u8, team, "_")) return null;
+    return team;
+}
+
+fn credentialMatchesTeam(credential: credentials.Credential, expected_team: []const u8) bool {
+    if (credential.team_id) |id| if (std.mem.eql(u8, id, expected_team)) return true;
+    if (credential.team_slug) |slug| if (std.mem.eql(u8, slug, expected_team)) return true;
+    return false;
+}
+
+fn pinnedGatewayTeamForAgent(
+    comptime App: type,
+    agent: anytype,
+    source: credentials.Source,
+    bound_key: ?[]const u8,
+) ?[]const u8 {
+    if (source != .fx_login) return null;
+    if (comptime agents.hasAgentField(App, "child_run")) {
+        if (agent.child_run) |*run| {
+            if (run.credential) |credential| {
+                if (credential.source == .fx_login) return credential.gatewayTeam();
+            }
+        }
+    }
+    const key = bound_key orelse return null;
+    return teamFromLoginKey(key);
+}
+
+/// Decides how a refreshed `.fx_login` credential may be applied for a worker
+/// request. Returns `null` when `app.auth.workerRefreshDecision` should decide.
+fn fxLoginRefreshDecision(
+    source: credentials.Source,
+    refreshed: credentials.Credential,
+    own_key: ?[]const u8,
+    pinned_team: ?[]const u8,
+    is_subagent: bool,
+) ?auth_transition.WorkerRefresh {
+    if (refreshed.source != .fx_login and source != .fx_login) return null;
+    if (refreshed.source != source) return .refuse;
+    if (pinned_team) |team| {
+        if (!credentialMatchesTeam(refreshed, team)) return .refuse;
+    } else if (is_subagent) {
+        return .refuse;
+    }
+    if (own_key) |key| {
+        if (!auth_runtime.credentialServesKey(refreshed, key)) return .refuse;
+        return if (is_subagent) .worker_only else .share;
+    }
+    return if (is_subagent) .refuse else null;
+}
+
 test "a subagent's out-of-credits picker offers no provider switch" {
     for (outOfCreditsOptions(true)) |option| {
         try std.testing.expect(!std.mem.eql(u8, option.label, "Switch provider"));
@@ -662,23 +715,26 @@ pub fn Bindings(comptime App: type) type {
         ) !?agent_runtime.RefreshedGatewayCredential {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             const app = appOf(agent);
-            if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-                debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-                return null;
-            }
-            var refreshed = (try auth_runtime.refreshCredentialForAccount(
+            const binding: *oauth_session.RouteBinding = app.auth.routeBinding();
+            const bound_key = if (source == .fx_login) try binding.keyAlloc(alloc) else null;
+            defer if (bound_key) |key| alloc.free(key);
+            const is_subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
+            const pinned_team = pinnedGatewayTeamForAgent(App, agent, source, bound_key);
+            var refreshed = (try auth_runtime.refreshCredentialForRoute(
                 app.auth.oauthTransport(),
                 std.heap.c_allocator,
                 source,
                 mode,
                 expected_account_id,
+                pinned_team,
                 rejected_token,
+                binding,
             )) orelse {
-                // This process's key holds no login, or still the one the
+                // This route's key holds no login, or still the one the
                 // provider refused; another key's login, such as one saved
                 // before its team is chosen, stays that key's.
                 if (mode == .stored) {
-                    const key = try oauth_session.processKey(alloc);
+                    const key = try binding.keyAlloc(alloc);
                     defer if (key) |bytes| alloc.free(bytes);
                     debug_trace.logf("auth", "stored login not taken source={t} reason=nothing_new_for_key key_bytes={d}", .{ source, if (key) |bytes| bytes.len else 0 });
                 }
@@ -694,21 +750,21 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            // A worker renews the fx login of this process's own key, which
-            // no selection decides (`LoginPerTeam.tla` `NoSilentMove`). Any
-            // other refreshed login must be the request's own source and
-            // account. The app's selection, read under its lock, also decides
-            // when it is on the same provider; a hidden agent's own provider
-            // can differ from the fork on screen's (R4.8).
-            const own_key = if (refreshed.source == .fx_login) try oauth_session.processKey(alloc) else null;
+            // A worker renews the fx login of this route's own key, which
+            // no selection decides (`LoginPerTeam.tla` `NoSilentMove`). When a
+            // team is pinned or the caller is a subagent, a team mismatch on
+            // `.fx_login` is rejected instead of returning `.share`, and a
+            // matching subagent renewal stays `.worker_only` (R4.8).
+            const own_key = if (refreshed.source == .fx_login) try binding.keyAlloc(alloc) else null;
             defer if (own_key) |key| alloc.free(key);
-            const decision: auth_transition.WorkerRefresh = if (own_key) |key|
-                (if (refreshed.source == source and auth_runtime.credentialServesKey(refreshed, key)) .share else .refuse)
+            const decision: auth_transition.WorkerRefresh = if (fxLoginRefreshDecision(source, refreshed, own_key, pinned_team, is_subagent)) |decided|
+                decided
             else
                 app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed);
             if (decision == .refuse) return error.CredentialAuthorityChanged;
 
-            const worker_token = try alloc.dupe(u8, refreshed.token);
+            var wiping: secret.Wiping = .init(alloc);
+            const worker_token = try wiping.allocator().dupe(u8, refreshed.token);
             errdefer secret.zeroAndFree(alloc, worker_token);
             // The selection is on another provider, such as the fork on
             // screen's, or there is none, such as after a sign-out there:
@@ -4993,4 +5049,57 @@ test "clearing or superseding a deferred save failure emits its notice exactly o
     }
     try std.testing.expectEqual(@as(usize, 2), app.notice_count);
     try std.testing.expectEqual(@as(usize, 1), app.summary_presentations);
+}
+
+test "fxLoginRefreshDecision rejects team mismatch and keeps subagent renewals worker_only" {
+    const alloc = std.testing.allocator;
+    var team1_cred: credentials.Credential = blk: {
+        const tok1 = try alloc.dupe(u8, "tok-1");
+        errdefer secret.zeroAndFree(alloc, tok1);
+        const acct1 = try alloc.dupe(u8, "acct_1");
+        errdefer alloc.free(acct1);
+        const team1 = try alloc.dupe(u8, "team_1");
+        errdefer alloc.free(team1);
+        const slug1 = try alloc.dupe(u8, "team-one");
+        break :blk .{
+            .token = tok1,
+            .source = .fx_login,
+            .account_id = acct1,
+            .team_id = team1,
+            .team_slug = slug1,
+        };
+    };
+    defer team1_cred.deinit(alloc);
+
+    var team2_cred: credentials.Credential = blk: {
+        const tok2 = try alloc.dupe(u8, "tok-2");
+        errdefer secret.zeroAndFree(alloc, tok2);
+        const acct2 = try alloc.dupe(u8, "acct_1");
+        errdefer alloc.free(acct2);
+        const team2 = try alloc.dupe(u8, "team_2");
+        break :blk .{
+            .token = tok2,
+            .source = .fx_login,
+            .account_id = acct2,
+            .team_id = team2,
+        };
+    };
+    defer team2_cred.deinit(alloc);
+
+    try std.testing.expectEqualStrings("team_1", teamFromLoginKey("acct_1.team_1").?);
+    try std.testing.expectEqualStrings("team_1", teamFromLoginKey("team_1").?);
+    try std.testing.expect(teamFromLoginKey("_") == null);
+    try std.testing.expect(teamFromLoginKey("acct_1._") == null);
+
+    // Matching top-level instance shares; matching subagent stays worker_only.
+    try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .share), fxLoginRefreshDecision(.fx_login, team1_cred, "acct_1.team_1", "team_1", false));
+    try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .worker_only), fxLoginRefreshDecision(.fx_login, team1_cred, "acct_1.team_1", "team_1", true));
+    // Slug-pinned route still matches.
+    try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .share), fxLoginRefreshDecision(.fx_login, team1_cred, "acct_1.team-one", "team-one", false));
+    // Team mismatch is refused even if own_key shifted to team_2.
+    try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .refuse), fxLoginRefreshDecision(.fx_login, team2_cred, "acct_1.team_2", "team_1", false));
+    try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .refuse), fxLoginRefreshDecision(.fx_login, team2_cred, "acct_1.team_2", "team_1", true));
+    // Unpinned subagent or account mismatch is refused.
+    try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .refuse), fxLoginRefreshDecision(.fx_login, team1_cred, "acct_1.team_1", null, true));
+    try std.testing.expectEqual(@as(?auth_transition.WorkerRefresh, .refuse), fxLoginRefreshDecision(.fx_login, team1_cred, "acct_other.team_1", "team_1", false));
 }

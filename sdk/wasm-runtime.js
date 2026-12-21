@@ -26,6 +26,9 @@ const workspaceInstructionPathLimit = 4 * 1024;
 const workspaceReadTimeoutMs = 10_000;
 const streamReadsPerTaskYield = 32;
 const maxOutboundAttachments = 4;
+// Matches `http_flag_outlives_cancel` and `hard_max_response_bytes` in js_host_auth.zig.
+const httpFlagOutlivesCancel = 1 << 0;
+const maxHttpResponseBytes = 8 * 1024 * 1024;
 
 function validWorkspacePath(path) {
   if (typeof path !== "string" || !path.startsWith("/") || path.includes("\0")) return false;
@@ -326,7 +329,7 @@ function createRuntime(options) {
 
   function headersFromJson(ptr, len) {
     const headers = new Headers();
-    for (const { name, value } of JSON.parse(text(ptr, len) || "[]")) headers.append(name, value);
+    for (const { name, value } of JSON.parse(len ? text(ptr, len) : "[]")) headers.append(name, value);
     return headers;
   }
 
@@ -461,15 +464,89 @@ function createRuntime(options) {
     void cancelReader(state?.reader);
   }
 
+  async function readBoundedBody(response, limit, signal) {
+    if (!response.headers?.get?.("content-encoding")) {
+      const contentLength = response.headers?.get?.("content-length");
+      if (contentLength !== null && contentLength !== undefined) {
+        const parsed = Number(contentLength);
+        if (Number.isFinite(parsed) && parsed > limit) {
+          void cancelResponseBody(response);
+          return { tooLarge: true, bytes: null };
+        }
+      }
+    }
+    if (!response.body || typeof response.body.getReader !== "function") {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      if (buf.length > limit) return { tooLarge: true, bytes: null };
+      return { tooLarge: false, bytes: buf };
+    }
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        if (signal.aborted) {
+          void cancelReader(reader);
+          return { tooLarge: false, bytes: null };
+        }
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const chunk = value instanceof Uint8Array
+          ? value
+          : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        total += chunk.byteLength;
+        if (total > limit) {
+          void cancelReader(reader);
+          return { tooLarge: true, bytes: null };
+        }
+        chunks.push(chunk);
+      }
+    } catch (error) {
+      void cancelReader(reader);
+      throw error;
+    }
+    if (chunks.length === 0) return { tooLarge: false, bytes: new Uint8Array(0) };
+    if (chunks.length === 1) return { tooLarge: false, bytes: chunks[0] };
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return { tooLarge: false, bytes: out };
+  }
+
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
+    return runHttpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, 0, 0, statusOut, responsePtr, responseCap);
+  }
+
+  function oauthHttpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, flags, timeoutMs, statusOut, responsePtr, responseCap) {
+    return runHttpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, flags, timeoutMs, statusOut, responsePtr, responseCap);
+  }
+
+  function runHttpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, flags, timeoutMs, statusOut, responsePtr, responseCap) {
     if (aborted) return -1;
+    if ((flags & ~httpFlagOutlivesCancel) !== 0) return -1;
+    if (!Number.isInteger(responseCap) || responseCap < 0 || responseCap > maxHttpResponseBytes) return -1;
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 0) return -3;
+    const outlivesCancel = (flags & httpFlagOutlivesCancel) !== 0;
     const controller = new AbortController();
-    httpRequests.add(controller);
+    const entry = { controller, outlivesCancel };
+    httpRequests.add(entry);
+    let timedOut = false;
+    let timer;
     let onAbort;
     const cancelled = new Promise((resolve) => {
-      onAbort = () => resolve(-1);
+      onAbort = () => resolve(timedOut ? -3 : -1);
       controller.signal.addEventListener("abort", onAbort, { once: true });
     });
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new DOMException("HTTP request timed out", "TimeoutError"));
+      }, Math.min(timeoutMs, 0x7fffffff));
+    }
     const request = (async () => {
       const response = await options.fetch(text(urlPtr, urlLen), {
         method: text(methodPtr, methodLen),
@@ -478,25 +555,26 @@ function createRuntime(options) {
         redirect: "manual",
         signal: controller.signal,
       });
-      if (controller.signal.aborted) {
+      if (aborted || controller.signal.aborted) {
         void cancelResponseBody(response);
-        return -1;
+        return timedOut ? -3 : -1;
       }
-      if (redirectStatus(response) === 0) {
+      if (redirectStatus(response) === 0 || response.status === 0) {
         void cancelResponseBody(response);
         new DataView(memory().buffer).setUint16(statusOut, 0, true);
-        return 0;
+        return -1;
       }
-      const body = new Uint8Array(await response.arrayBuffer());
-      if (controller.signal.aborted) return -1;
+      const read = await readBoundedBody(response, responseCap, controller.signal);
+      if (aborted || controller.signal.aborted) return timedOut ? -3 : -1;
       new DataView(memory().buffer).setUint16(statusOut, response.status, true);
-      if (body.length > responseCap) return -2;
-      bytes(responsePtr, body.length).set(body);
-      return body.length;
-    })().catch(() => -1);
+      if (read.tooLarge || read.bytes.length > responseCap) return -2;
+      if (read.bytes.length > 0) bytes(responsePtr, read.bytes.length).set(read.bytes);
+      return read.bytes.length;
+    })().catch((error) => (timedOut || error?.name === "TimeoutError" ? -3 : -1));
     return Promise.race([request, cancelled]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
       controller.signal.removeEventListener("abort", onAbort);
-      httpRequests.delete(controller);
+      httpRequests.delete(entry);
     });
   }
 
@@ -661,9 +739,20 @@ function createRuntime(options) {
     }).catch(() => -1);
   }
 
+  function decodeOptionalRevision(ptr, len) {
+    if (len === -1) return { ok: true, value: undefined };
+    if (len === 0) return { ok: true, value: "" };
+    if (!Number.isInteger(len) || len < 0) return { ok: false, value: undefined };
+    const slice = checkedBytes(ptr, len);
+    if (!slice) return { ok: false, value: undefined };
+    return { ok: true, value: decoder.decode(slice) };
+  }
+
   function oauthSessionCommit(valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
     if (aborted || !options.oauthSessionStore?.commit) return -1;
-    const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
+    const expected = decodeOptionalRevision(expectedPtr, expectedLen);
+    if (!expected.ok) return -1;
+    const expectedRevision = expected.value;
     const value = bytes(valuePtr, valueLen).slice();
     return Promise.resolve().then(() => options.oauthSessionStore.commit(value, expectedRevision)).then((result) => {
       if (typeof result?.revision !== "string") return -1;
@@ -677,7 +766,9 @@ function createRuntime(options) {
 
   function oauthSessionRemove(expectedPtr, expectedLen) {
     if (aborted || !options.oauthSessionStore?.remove) return -1;
-    const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
+    const expected = decodeOptionalRevision(expectedPtr, expectedLen);
+    if (!expected.ok) return -1;
+    const expectedRevision = expected.value;
     return Promise.resolve().then(() => options.oauthSessionStore.remove(expectedRevision)).then((result) =>
       result === false || result === "missing" ? 1 : 0
     ).catch((error) => error?.code === "FX_OAUTH_SESSION_REVISION_CONFLICT" ? -2 : -1);
@@ -959,10 +1050,12 @@ function createRuntime(options) {
     });
   }
 
-  function abortHostEffects() {
+  function abortHostEffects(includeOutliving = false) {
     pendingHostToolResult = null;
     streams.forEach((state) => state.controller.abort(abortReason));
-    httpRequests.forEach((controller) => controller.abort(abortReason));
+    httpRequests.forEach((entry) => {
+      if (includeOutliving || !entry.outlivesCancel) entry.controller.abort(abortReason);
+    });
     workspaceOperations.forEach((state) => state.abort(-3));
   }
 
@@ -1025,6 +1118,7 @@ function createRuntime(options) {
     fx_http_stream_close: streamClose,
     fx_http_stream_retry_after: streamRetryAfter,
     fx_http_request: new WebAssembly.Suspending(httpRequest),
+    fx_oauth_http_request: new WebAssembly.Suspending(oauthHttpRequest),
     fx_host_tool_call: new WebAssembly.Suspending(hostToolCall),
     fx_journal_flush: new WebAssembly.Suspending(journalFlush),
     fx_host_tool_result_read(offset, ptr, cap) {
@@ -1099,7 +1193,7 @@ function createRuntime(options) {
       return true;
     },
     closeSteering,
-    abortHostEffects,
+    abortHostEffects: () => abortHostEffects(false),
     abort(error) {
       aborted = true;
       if (outputError === undefined) outputError = error;
@@ -1108,7 +1202,7 @@ function createRuntime(options) {
       // off, or yield (`sdk/tests/test-wasm-abort-effects.mjs`).
       closeSteering();
       stdin.close();
-      abortHostEffects();
+      abortHostEffects(true);
       markExited(130);
     },
     markExited,

@@ -1003,15 +1003,18 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 45000);
 
-  test("malformed workspace provider overrides fail before any network request", async () => {
+  test("malformed workspace sibling field is ignored while keeping the local provider override", async () => {
     const f = fixture();
     try {
       f.settings.provider = "gateway";
       (f.settings as any).workspaces = { [f.workspace]: { provider: "local", permission_mode: "invalid" } };
       f.save();
       const result = await runFx(["ask", "--json", "--no-save", "local-only prompt"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
-      expect(result.code).not.toBe(0);
-      expect(f.requests).toHaveLength(0);
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.stderr).toContain(`~/.fx/settings.json: workspaces.${f.workspace}.permission_mode is ignored, and other settings still load; fx can't use its value`);
+      expect(f.requests).toHaveLength(1);
+      expect(f.requests[0].path).toBe("/v1/chat/completions");
+      expect(f.requests[0].authorization).toBeNull();
     } finally { f.close(); }
   }, 15000);
 
@@ -1123,12 +1126,17 @@ describe("configured providers", () => {
     } finally { f.close(); }
   });
 
-  test("corrupt profile JSON cannot silently choose Gateway", async () => {
+  test("corrupt profile JSON starts with defaults and a loud warning", async () => {
     const f = fixture();
     try {
       writeFileSync(f.settingsPath, '{"provider":"local",');
-      const result = await runFx(["ask", "--json", "--no-save", "local-only prompt"], { cwd: f.workspace, env: f.env, timeoutMs: 8000 });
-      expect(result.code).not.toBe(0);
+      const status = await runFx(["status", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 8000 });
+      expect(status.code).toBe(0);
+      expect(status.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+      const result = await runFx(["ask", "--json", "--no-save", "local-only prompt"], { cwd: f.workspace, env: { ...f.env, AI_GATEWAY_API_KEY: "" }, timeoutMs: 8000 });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+      expect(JSON.parse(result.stdout).error).toBe("MissingCredentials");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 12000);
@@ -1199,7 +1207,7 @@ describe("configured providers", () => {
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
       expect(status.connected_providers).toContain("local");
       expect(status.connected_providers).not.toContain("shadow");
-      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+      expect(result.stderr).toContain(`~/.fx/settings.json: workspaces.${f.workspace}.effort is ignored, and other settings still load; fx can't use its value`);
     } finally { f.close(); }
   });
 
@@ -1217,7 +1225,7 @@ describe("configured providers", () => {
       expect(result.code).toBe(0);
       const status = JSON.parse(result.stdout);
       expect(status.provider_endpoint).toBe(f.settings.providers.local.base_url);
-      expect(result.stderr).toContain("~/.fx/settings.json is ignored: fx can't read it as settings");
+      expect(result.stderr).toContain(`~/.fx/settings.json: workspaces.${f.workspace}.effort is ignored, and other settings still load; fx can't use its value`);
     } finally { f.close(); }
   });
 
@@ -1422,18 +1430,20 @@ describe("custom connection options", () => {
   }, 20000);
 
   test.each([
-    ["a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { messages: [] }; }, "ReservedRequestField"],
-    ["an effort level's fields", (f: ReturnType<typeof fixture>) => { metadata(f).reasoning_efforts = { high: { model: "other" } }; }, "ReservedRequestField"],
-    ["the output limit, through a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { max_tokens: 1 }; }, "ReservedRequestField"],
-    ["the Authorization header", (f: ReturnType<typeof fixture>) => { connection(f).headers = { authorization: { env: "FX_TEST_PROVIDER_ORG" } }; }, "ReservedHeader"],
-  ])("request: settings that would replace %s are refused before any request", async (_what, change, code) => {
+    ["a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { messages: [] }; }],
+    ["an effort level's fields", (f: ReturnType<typeof fixture>) => { metadata(f).reasoning_efforts = { high: { model: "other" } }; }],
+    ["the output limit, through a model's request fields", (f: ReturnType<typeof fixture>) => { metadata(f).request = { max_tokens: 1 }; }],
+    ["the Authorization header", (f: ReturnType<typeof fixture>) => { connection(f).headers = { authorization: { env: "FX_TEST_PROVIDER_ORG" } }; }],
+  ])("request: settings that would replace %s are refused before any request", async (_what, change) => {
     const f = fixture();
     try {
       change(f);
       f.save();
       const result = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, FX_TEST_PROVIDER_ORG: "org-fixture-123" }, timeoutMs: 10000 });
       expect(result.code).toBe(1);
-      expect(JSON.parse(result.stdout).error).toBe(code);
+      expect(JSON.parse(result.stdout).error).toBe("InvalidProfileConfiguration");
+      expect(result.stderr).toContain("~/.fx/settings.json: providers is ignored, and other settings still load; fx can't use its value");
+      expect(result.stderr).toContain("~/.fx/settings.json: provider is ignored, and other settings still load; fx can't use its value");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
@@ -1677,8 +1687,11 @@ describe.each(OTHER_PROTOCOLS)("custom connection on $protocol", ({ protocol, fa
       f.save();
       const refused = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(refused.code).toBe(1);
-      expect(JSON.parse(refused.stdout).error).toBe("ReservedRequestField");
+      expect(JSON.parse(refused.stdout).error).toBe("InvalidProfileConfiguration");
+      expect(refused.stderr).toContain("~/.fx/settings.json: providers is ignored, and other settings still load; fx can't use its value");
+      expect(refused.stderr).toContain("~/.fx/settings.json: provider is ignored, and other settings still load; fx can't use its value");
       expect(sent(f)).toHaveLength(1);
+      expect(f.requests.filter(request => request.path === "/unexpected-gateway")).toHaveLength(0);
     } finally { f.close(); }
   }, 45000);
 
@@ -1861,12 +1874,16 @@ describe("custom connection limits", () => {
       f.save();
       const models = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, FX_MODEL: "model-1" }, timeoutMs: 10000 });
       expect(models.code).toBe(1);
-      expect(JSON.parse(models.stdout).error).toBe("LimitExceeded");
+      expect(JSON.parse(models.stdout).error).toBe("InvalidProfileConfiguration");
+      expect(models.stderr).toContain("~/.fx/settings.json: providers is ignored, and other settings still load; fx can't use its value");
+      expect(models.stderr).toContain("~/.fx/settings.json: provider is ignored, and other settings still load; fx can't use its value");
       connection(f).model_metadata = { "local-model": { reasoning_efforts: Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`l${index}`, {}])) } };
       f.save();
       const levels = await runFx(["ask", "--json", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(levels.code).toBe(1);
-      expect(JSON.parse(levels.stdout).error).toBe("LimitExceeded");
+      expect(JSON.parse(levels.stdout).error).toBe("InvalidProfileConfiguration");
+      expect(levels.stderr).toContain("~/.fx/settings.json: providers is ignored, and other settings still load; fx can't use its value");
+      expect(levels.stderr).toContain("~/.fx/settings.json: provider is ignored, and other settings still load; fx can't use its value");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 30000);
@@ -2108,9 +2125,17 @@ describe("custom connection errors name the setting", () => {
     try {
       change(f);
       f.save();
-      const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, FX_TEST_PROVIDER_ORG: "org-fixture-123" }, timeoutMs: 10000 });
+      const env = { ...f.env, FX_TEST_PROVIDER_ORG: "org-fixture-123" };
+      const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env, timeoutMs: 10000 });
       expect(result.code).toBe(1);
-      expect(result.stderr).toBe(`fx: ${settingsFile}: ${path}: ${fix}\n`);
+      expect(result.stderr).toBe(
+        `fx ask: ${settingsFile}: providers is ignored, and other settings still load; fx can't use its value\n` +
+        `fx ask: ${settingsFile}: provider is ignored, and other settings still load; fx can't use its value\n` +
+        "fx: invalid profile configuration\n",
+      );
+      const inspect = await runFx(["provider", "local"], { cwd: f.workspace, env, timeoutMs: 10000 });
+      expect(inspect.code).toBe(1);
+      expect(inspect.stderr).toBe(`fx provider: ${settingsFile}: ${path}: ${fix}\n`);
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
@@ -2122,9 +2147,17 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
       expect(result.code).toBe(1);
-      expect(result.stderr.startsWith(`fx: ${settingsFile}: providers.local.model_metadata.local-model.request.kkkk`)).toBe(true);
-      expect(result.stderr.split("\n")).toHaveLength(2);
-      expect(result.stderr.length).toBeLessThan(400);
+      expect(result.stderr).toBe(
+        `fx ask: ${settingsFile}: providers is ignored, and other settings still load; fx can't use its value\n` +
+        `fx ask: ${settingsFile}: provider is ignored, and other settings still load; fx can't use its value\n` +
+        "fx: invalid profile configuration\n",
+      );
+      const inspect = await runFx(["provider", "local"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
+      expect(inspect.code).toBe(1);
+      expect(inspect.stderr.startsWith(`fx provider: ${settingsFile}: providers.local.model_metadata.local-model.request.kkkk`)).toBe(true);
+      expect(inspect.stderr.split("\n")).toHaveLength(2);
+      expect(inspect.stderr.length).toBeLessThan(400);
+      expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
 
@@ -2141,13 +2174,16 @@ describe("custom connection errors name the setting", () => {
     } finally { f.close(); }
   }, 30000);
 
-  test("settings: fx doctor names the same setting", async () => {
+  test("settings: fx doctor reports the ignored providers field as a warning", async () => {
     const f = fixture();
     try {
       metadata(f).request = { messages: [] };
       f.save();
       const doctor = await runFx(["doctor", "config"], { cwd: f.workspace, env: f.env, timeoutMs: 10000 });
-      expect(doctor.stdout).toContain(`  \u2717 config     failed to load config: ${settingsFile}: providers.local.model_metadata.local-model.request.messages: ${owned}`);
+      expect(doctor.code).toBe(0);
+      expect(doctor.stdout).toContain(`  ! config     ${settingsFile}: providers is ignored, and other settings still load; fx can't use its value`);
+      expect(doctor.stdout).toContain(`  ! config     ${settingsFile}: provider is ignored, and other settings still load; fx can't use its value`);
+      expect(doctor.stdout).not.toContain("  \u2717 config");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
@@ -2186,6 +2222,7 @@ describe("custom connection errors name the setting", () => {
     ["its protocol", (f: ReturnType<typeof fixture>) => { connection(f).protocol = "anthropic-messages"; }],
     ["its base_url", (f: ReturnType<typeof fixture>) => { connection(f).base_url = connection(f).base_url.replace("127.0.0.1", "localhost"); }],
     ["its auth", (f: ReturnType<typeof fixture>) => { connection(f).auth = { type: "bearer", env: "FX_TEST_PROVIDER_TOKEN" }; }],
+    ["its headers", (f: ReturnType<typeof fixture>) => { connection(f).headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } }; }],
   ])("resume: a session whose connection changed %s says so and sends nothing", async (_what, change) => {
     const f = fixture();
     try {
@@ -2194,7 +2231,7 @@ describe("custom connection errors name the setting", () => {
       const session = JSON.parse(first.stdout).session_id;
       change(f);
       f.save();
-      const resumed = await runFx(["ask", "--resume", session, "second turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      const resumed = await runFx(["ask", "--resume", session, "second turn"], { cwd: f.workspace, env: { ...f.env, FX_TEST_PROVIDER_ORG: "org-fixture-123" }, timeoutMs: 15000 });
       expect(resumed.code).toBe(1);
       expect(resumed.stderr).toBe(changed);
       expect(f.requests).toHaveLength(1);
@@ -2225,12 +2262,10 @@ describe("custom connection errors name the setting", () => {
       const session = JSON.parse(first.stdout).session_id;
       connection(f).timeouts = { stall_ms: 60000 };
       metadata(f).reasoning_efforts = { high: { reasoning_effort: "high" } };
-      connection(f).headers = { "X-Org": { env: "FX_TEST_PROVIDER_ORG" } };
       f.save();
-      const resumed = await runFx(["ask", "--json", "--resume", session, "second turn"], { cwd: f.workspace, env: { ...f.env, FX_TEST_PROVIDER_ORG: "org-fixture-123" }, timeoutMs: 15000 });
+      const resumed = await runFx(["ask", "--json", "--resume", session, "second turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
       expect(f.requests).toHaveLength(2);
-      expect(f.requests[1].headers["x-org"]).toBe("org-fixture-123");
     } finally { f.close(); }
   }, 30000);
 });
@@ -2624,8 +2659,13 @@ describe("custom connection command auth", () => {
       f.save();
 
       const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
-      expect(result.code).not.toBe(0);
-      expect(result.stderr).toContain('auth is {"type": "none"}, {"type": "bearer", "env": "VARIABLE"}, or {"type": "command", "command": ["program", "argument"]}');
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("~/.fx/settings.json: providers is ignored, and other settings still load; fx can't use its value");
+      expect(result.stderr).toContain("~/.fx/settings.json: provider is ignored, and other settings still load; fx can't use its value");
+      expect(result.stderr).toContain("fx: invalid profile configuration");
+      const inspect = await runFx(["provider", "local"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      expect(inspect.code).toBe(1);
+      expect(inspect.stderr).toContain('auth is {"type": "none"}, {"type": "bearer", "env": "VARIABLE"}, or {"type": "command", "command": ["program", "argument"]}');
       expect(existsSync(marker)).toBe(false);
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }

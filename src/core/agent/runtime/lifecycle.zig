@@ -8,6 +8,7 @@ const hooks_host = @import("../../hooks_host/hooks_host.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const child_env = @import("../../child_env/child_env.zig");
+const credential_authority = @import("../../auth/credential_authority.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -37,6 +38,9 @@ pub const LifecycleContext = struct {
     /// for its hooks, as its programs get them (`tool_runtime.Context.program_identity`).
     /// Null for an agent whose own session is the chat. Borrowed for the turn.
     program_identity: ?child_env.Identity = null,
+    /// Saved v2 credential authority hash from a resumed session, used to rotate
+    /// gateway trace/session headers only when `(source, account_id, team_id)` changes (`J-16`).
+    saved_credential_identity: ?credential_authority.Identity = null,
 
     /// Which agent sends the turn's model requests, for the provider's trace headers.
     pub fn agentTrace(self: LifecycleContext) agent_stream_provider.AgentTrace {

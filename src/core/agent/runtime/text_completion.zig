@@ -746,9 +746,15 @@ pub const CompactorCaller = struct {
         });
     }
 
+    fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
+        const left_bytes = left orelse return right == null;
+        const right_bytes = right orelse return false;
+        return std.mem.eql(u8, left_bytes, right_bytes);
+    }
+
     /// After a 401: the stored credential, or a forced refresh while the store
     /// still holds the rejected one. Once per compaction. Returns whether the
-    /// call can be sent again.
+    /// call can be sent again. Never switches teams silently on reload/refresh.
     fn renewCredential(self: *CompactorCaller, trace_ctx: debug_trace.TraceContext, renews_on_replay: bool) Error!bool {
         if (renews_on_replay) {
             if (self.renewal_tried) return false;
@@ -768,12 +774,16 @@ pub const CompactorCaller = struct {
         // send must use bytes of its own.
         if (renewal.forced != null) if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
         const newest = renewal.newest() orelse return false;
+        if (!optionalBytesEqual(self.gateway_team, newest.gateway_team)) {
+            debug_trace.eventf("compaction", "credential_renewal_rejected", trace_ctx, "reason=team_mismatch", .{});
+            credential_renewal.free(alloc, newest);
+            return false;
+        }
         self.renewed = .{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload };
         self.api_key = newest.token;
-        // A team the host now sends with the login, such as one the user
-        // picked, goes with the next send too.
         if (newest.gateway_team) |team| self.gateway_team = team;
-        return renewal.resend;
+        const token_changed = newest.token.len > 0 and !std.mem.eql(u8, newest.token, rejected);
+        return renewal.resend and token_changed;
     }
 
     fn send(context: *anyopaque, alloc: Allocator, call: compactor.Call) compactor.CallError!compactor.Reply {
@@ -2160,5 +2170,81 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 try testing.expectEqual(session_usage.Price{ .reported = .{ .unit = .usd, .value = debit } }, reply.source.?.price);
             }
         }
+    }
+}
+
+test "CompactorCaller refuses 401 renewal when team mismatches and retries once when team matches" {
+    const testing = std.testing;
+    const support = @import("tests/support.zig");
+    const Fake = struct {
+        sends: usize = 0,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.sends += 1;
+            const key = request.credential.secret().?;
+            if (std.mem.eql(u8, key, "launch-key")) return .{ .failed = .{
+                .kind = .unauthorized,
+                .http_status = .unauthorized,
+                .detail = try alloc.dupe(u8, "{\"error\":\"expired\"}"),
+                .ownership = .owned,
+            } };
+            return .{ .completed = .{
+                .completion = .{ .content = try alloc.dupe(u8, "ok"), .finish_reason = .stop },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    const cases = [_]struct {
+        initial_team: ?[]const u8,
+        reloaded_team: ?[]const u8,
+        reloaded_token: []const u8,
+        want_sends: usize,
+        want_adopted: bool,
+    }{
+        .{ .initial_team = "team_a", .reloaded_team = "team_b", .reloaded_token = "fresh-b", .want_sends = 1, .want_adopted = false },
+        .{ .initial_team = "team_a", .reloaded_team = null, .reloaded_token = "fresh-none", .want_sends = 1, .want_adopted = false },
+        .{ .initial_team = null, .reloaded_team = "team_b", .reloaded_token = "fresh-b", .want_sends = 1, .want_adopted = false },
+        .{ .initial_team = "team_a", .reloaded_team = "team_a", .reloaded_token = "launch-key", .want_sends = 1, .want_adopted = true },
+        .{ .initial_team = "team_a", .reloaded_team = "team_a", .reloaded_token = "fresh-a", .want_sends = 2, .want_adopted = true },
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    const call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "s", .user = "u", .max_bytes = 256, .cancel_flag = &cancel, .trace_ctx = .{} };
+    for (cases) |case| {
+        var fake: Fake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(testing.allocator);
+        defer hooks.deinit();
+        const tokens = [_][]const u8{ case.reloaded_token, case.reloaded_token };
+        const teams = [_]?[]const u8{ case.reloaded_team, case.reloaded_team };
+        hooks.credential_refresh_tokens = &tokens;
+        hooks.credential_refresh_teams = &teams;
+        const deps = hooks.deps();
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "launch-key",
+            .credential_source = .fx_login,
+            .gateway_team = case.initial_team,
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .renewal_deps = &deps,
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+        switch (reply) {
+            .text => |t| testing.allocator.free(t),
+            .failed => |f| testing.allocator.free(f.detail),
+        }
+        try testing.expectEqual(case.want_sends, fake.sends);
+        try testing.expectEqual(case.want_adopted, summary_model.renewed != null);
+        try testing.expect(CompactorCaller.optionalBytesEqual(case.initial_team, summary_model.gateway_team));
     }
 }

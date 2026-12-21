@@ -171,6 +171,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "credential_onboarding_skipped", .reason = "sign-in onboarding state" },
     .{ .field = "stored_key_status", .reason = "a sign-in load result, not a setting" },
     .{ .field = "fx_login_status", .reason = "a sign-in load result, not a setting" },
+    .{ .field = "env_preempted_notice", .reason = "a sign-in preemption notice, not a setting" },
     .{ .field = "configured_providers", .reason = "the custom connection registry the host's provider set holds" },
     .{ .field = "model_requests_blocked", .reason = "a startup check result, not a setting" },
     .{ .field = "provider", .reason = "the session's selection; the job carries it" },

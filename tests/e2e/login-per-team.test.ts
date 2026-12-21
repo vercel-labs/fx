@@ -717,7 +717,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "a chat whose old login saved only its team slug goes on after another fx signs in to that team by id and slug",
+  "a chat whose unowned old login saved only its team slug does not silently rebind after another fx signs in without a matching account",
   async () => {
     const world = startWorld([TEAM_A, TEAM_B]);
     await withReport(world, async () => {
@@ -734,13 +734,13 @@ tmuxTest(
       await chat.sendText("Q-c1-2 answer once team A signs in again.");
       await chat.waitForText("Sign-in expired · waiting", TIMEOUT);
 
+      // F-014 / J-23: when the old login has no verified account (`processOldAccount == null`),
+      // another fx's sign-in under a different key (`team_a`) must not silently rebind this chat.
       world.acceptedLogins.add("a2");
       await signInFromAnotherFx(world, "login-a", { login: "a2" }, 1);
-      const answered = await chat.waitForReplyAndTurnEnd("ANSWER-c1-2", PICKUP_MS).then(() => true, () => false);
+      await Bun.sleep(NOTHING_SENT_MS);
       const resent = lastSent(world, "Q-c1-2");
-      expect(resent?.token).toBe("tok-a2-1");
-      expect([TEAM_A.id, TEAM_A.slug]).toContain(resent?.team ?? "-");
-      expect(answered).toBe(true);
+      expect(resent?.token).toBe("tok-a1-1");
     });
   },
   TEST_TIMEOUT,

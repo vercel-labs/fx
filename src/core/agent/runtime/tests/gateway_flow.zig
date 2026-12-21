@@ -17536,8 +17536,9 @@ test "processQueuedPrompt resends a login the gateway refuses after a refresh th
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     // Each 401's reload finds the refused token still stored, so fx forces
-    // a refresh, and the refresh works.
-    hooks.credential_refresh_tokens = &.{ "token-before", "token-before", "token-after", "token-after", "token-after", "token-after", "token-after" };
+    // a refresh. PR 14 (F-003) stops immediately when refresh returns the same
+    // token digest, so distinct rotated tokens are needed to keep resending.
+    hooks.credential_refresh_tokens = &.{ "token-before", "token-before", "token-after", "token-after", "token-after", "token-after-2", "token-after-2" };
     var fixture = PromptFixture{};
     var continue_flag: std.atomic.Value(bool) = .init(false);
     var config = fixture.config();
@@ -17549,7 +17550,10 @@ test "processQueuedPrompt resends a login the gateway refuses after a refresh th
 
     try std.testing.expectEqual(@as(usize, 5), gateway.request_models.items.len);
     try std.testing.expectEqualStrings("token-before", gateway.request_api_keys.items[0]);
-    for (gateway.request_api_keys.items[1..]) |key| try std.testing.expectEqualStrings("token-after", key);
+    try std.testing.expectEqualStrings("token-after", gateway.request_api_keys.items[1]);
+    try std.testing.expectEqualStrings("token-after", gateway.request_api_keys.items[2]);
+    try std.testing.expectEqualStrings("token-after-2", gateway.request_api_keys.items[3]);
+    try std.testing.expectEqualStrings("token-after-2", gateway.request_api_keys.items[4]);
     // No sign-in: the login just refreshed is good.
     try std.testing.expect(needUserText(&hooks) == null);
     try std.testing.expect(waitingTextStarting(&hooks, "Gateway refused the login · retrying in "));
@@ -17730,32 +17734,32 @@ test "processQueuedPrompt names no team for a refused login whose slug and id ar
     );
 }
 
-test "processQueuedPrompt sends each of many refused resends with the team its reload returned" {
+test "processQueuedPrompt sends each bounded refused resend with the team its reload returned" {
     const alloc = std.testing.allocator;
-    const rounds = 100;
+    // PR 14 (F-003): distinct rotating tokens are capped at max_auth_rotations (3).
+    const rounds = 3;
     const refused = "{\"error\":{\"message\":\"not allowed for this team\"}}";
-    // Each round is a send and its replay, both refused. The 401's reload
-    // finds the refused token still stored, so fx forces a refresh, which
-    // keeps the team. Every reload before a resend returns one of three
-    // teams, or none, so the team changes on most resends and stays on some.
     var completions: [2 * rounds + 1]FakeCompletion = undefined;
     for (completions[0 .. 2 * rounds]) |*completion| completion.* = .{ .status = .unauthorized, .err_body = refused };
     completions[2 * rounds] = .{ .content = "accepted answer" };
     const team_names = [_][]const u8{ "team_0", "team_1", "team_2" };
+    const distinct_tokens = [_][]const u8{ "token-0", "token-1", "token-2", "token-3" };
     var tokens: [3 * rounds + 1][]const u8 = undefined;
     var teams: [3 * rounds + 1]?[]const u8 = undefined;
-    // What each round's two requests must send.
     var expected: [rounds + 1][]const u8 = undefined;
     expected[0] = "team_start";
-    for (&tokens) |*token| token.* = "token";
+    tokens[0] = distinct_tokens[0];
     teams[0] = null;
     for (0..rounds) |round| {
-        // The reload and the forced refresh after the first 401 keep the team.
+        // Reload sees the refused token; forced refresh rotates to a distinct token.
+        tokens[1 + 3 * round] = distinct_tokens[round];
+        tokens[2 + 3 * round] = distinct_tokens[round + 1];
+        tokens[3 + 3 * round] = distinct_tokens[round + 1];
         teams[1 + 3 * round] = null;
         teams[2 + 3 * round] = null;
-        const next: ?[]const u8 = if (round % 4 == 3) null else team_names[round % 3];
+        const next: ?[]const u8 = team_names[round];
         teams[3 + 3 * round] = next;
-        expected[round + 1] = next orelse expected[round];
+        expected[round + 1] = next.?;
     }
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();

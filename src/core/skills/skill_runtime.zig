@@ -194,7 +194,8 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
             if (diagnostics.len - shown_count == 1) "" else "s",
         });
     }
-    if (debug_trace.activeLogPath()) |trace_path| {
+    if (try debug_trace.activeLogPathAlloc(alloc)) |trace_path| {
+        defer alloc.free(trace_path);
         try writer.print("; see \"{f}\" for details", .{std.zig.fmtString(trace_path)});
     } else {
         try writer.writeAll("; relaunch with FX_TRACE=1 to write a trace log");

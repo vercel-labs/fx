@@ -162,7 +162,9 @@ test {
     _ = @import("core/app/usage_host.zig");
     _ = @import("core/auth/api_key_validator.zig");
     _ = @import("core/auth/auth_runtime.zig");
+    _ = @import("core/auth/auth_service.zig");
     _ = @import("core/auth/auth_transition.zig");
+    _ = @import("core/auth/auth_vault.zig");
     _ = @import("core/auth/browser_callback.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
     _ = @import("core/auth/chatgpt_session.zig");
@@ -195,9 +197,11 @@ test {
     _ = @import("core/auth/session_presence.zig");
     _ = @import("core/auth/sign_in_trace.zig");
     _ = @import("core/auth/startup_credential_read.zig");
+    _ = @import("core/auth/storage_namespace.zig");
     _ = @import("core/auth/store.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
+    _ = @import("core/auth/uncommitted_grant.zig");
     _ = @import("core/child_env/child_env.zig");
     _ = @import("core/cli/agent_run_flags.zig");
     _ = @import("core/cli/ask_tool_call_json.zig");

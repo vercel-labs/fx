@@ -6665,18 +6665,91 @@ fn recoverySelectionChanged(
         checkpoint.requested_ultrafast_mode != selected_ultrafast_mode;
 }
 
+fn deriveCredentialIdentity(
+    source: ?types.CredentialSource,
+    account_id: ?[]const u8,
+    team_id: ?[]const u8,
+) ?credential_authority.Identity {
+    const active_source = source orelse return null;
+    return credential_authority.deriveFor(.{
+        .source = active_source,
+        .account_id = account_id,
+        .grant_id = null,
+        .team_id = team_id,
+    });
+}
+
+fn savedCredentialIdentity(
+    lifecycle: LifecycleContext,
+    config: Config,
+    job: QueuedPrompt,
+    agent: *const runtime_agent.Agent,
+) ?credential_authority.Identity {
+    _ = .{ &lifecycle, &config, &job, agent };
+    if (comptime @hasField(LifecycleContext, "saved_credential_identity")) {
+        return lifecycle.saved_credential_identity;
+    }
+    if (comptime @hasField(Config, "saved_credential_identity")) {
+        return config.saved_credential_identity;
+    }
+    if (comptime @hasField(QueuedPrompt, "saved_credential_identity")) {
+        return job.saved_credential_identity;
+    }
+    if (comptime @hasField(runtime_agent.Agent, "saved_credential_identity")) {
+        return agent.saved_credential_identity;
+    }
+    if (job.resumed.checkpoint) |checkpoint| return checkpoint.authority.credential_identity;
+    return null;
+}
+
+/// Returns the session ID sent on a provider request. Rotates the ID into `buf`
+/// via `credential_authority.deriveScopedSessionId` only when a resumed session
+/// carries a `saved_authority` that differs from `current_authority` (J-16).
+/// New/pre-v2 sessions (`saved_authority == null`) and matching authorities
+/// keep `base` untouched (`tests/e2e/cli.test.ts`).
+fn requestSessionIdForAuthority(
+    buf: *[64]u8,
+    base: ?[]const u8,
+    saved_authority: ?credential_authority.Identity,
+    current_authority: ?credential_authority.Identity,
+) ?[]const u8 {
+    const id = base orelse return null;
+    if (id.len == 0) return id;
+    const saved = saved_authority orelse return id;
+    if (current_authority) |current| {
+        if (saved.eql(current)) return id;
+    }
+    return credential_authority.deriveScopedSessionId(buf, id, current_authority);
+}
+
+fn updateReplayedCredential(
+    credential: *types.CredentialLease,
+    secret_bytes: []const u8,
+    tenant_context: ?[]const u8,
+) void {
+    switch (credential.*) {
+        .direct => |*direct| {
+            direct.secret_bytes = secret_bytes;
+            direct.tenant_context = tenant_context;
+        },
+        .host_managed => {},
+    }
+}
+
 fn recoveryCredentialAuthorityMatches(
     checkpoint: session_codec.RecoveryCheckpoint,
     source: ?types.CredentialSource,
     account_id: ?[]const u8,
+    team_id: ?[]const u8,
 ) bool {
     const expected_source = checkpoint.authority.credential_source orelse return false;
     const expected_identity = checkpoint.authority.credential_identity orelse return false;
     const current_source = source orelse return false;
     if (current_source != expected_source) return false;
-    const current_identity = credential_authority.derive(
+    const current_identity = deriveCredentialIdentity(
         current_source,
         account_id,
+        team_id,
     ) orelse return false;
     return expected_identity.eql(current_identity);
 }
@@ -6685,6 +6758,7 @@ fn shouldRejectRecoveryAuthority(
     checkpoint: session_codec.RecoveryCheckpoint,
     source: ?types.CredentialSource,
     account_id: ?[]const u8,
+    team_id: ?[]const u8,
 ) bool {
     if (checkpoint.disposition == .history_only) return true;
     const provider_may_have_received_request = checkpoint.outstanding_reservation or
@@ -6693,14 +6767,17 @@ fn shouldRejectRecoveryAuthority(
         checkpoint,
         source,
         account_id,
+        team_id,
     );
 }
 
 test "potentially sent recovery rejects missing or changed credential authority" {
-    const identity = credential_authority.derive(
-        .chatgpt_subscription,
-        "acct_1",
-    ).?;
+    const identity = credential_authority.deriveFor(.{
+        .source = .chatgpt_subscription,
+        .account_id = "acct_1",
+        .grant_id = null,
+        .team_id = null,
+    }).?;
     const checkpoint = session_codec.RecoveryCheckpoint{
         .turn_id = 1,
         .user = .{ .text = @constCast("continue") },
@@ -6722,12 +6799,27 @@ test "potentially sent recovery rejects missing or changed credential authority"
         checkpoint,
         .chatgpt_subscription,
         "acct_1",
+        null,
     ));
     try std.testing.expect(shouldRejectRecoveryAuthority(
         checkpoint,
         .chatgpt_subscription,
         "acct_2",
+        null,
     ));
+
+    var fx_checkpoint = checkpoint;
+    fx_checkpoint.authority.provider = .gateway;
+    fx_checkpoint.authority.credential_source = .fx_login;
+    fx_checkpoint.authority.credential_identity = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_1",
+        .grant_id = null,
+        .team_id = "team_1",
+    });
+    try std.testing.expect(!shouldRejectRecoveryAuthority(fx_checkpoint, .fx_login, "acct_1", "team_1"));
+    try std.testing.expect(shouldRejectRecoveryAuthority(fx_checkpoint, .fx_login, "acct_1", "team_2"));
+    try std.testing.expect(shouldRejectRecoveryAuthority(fx_checkpoint, .fx_login, "acct_1", null));
 
     var legacy = checkpoint;
     legacy.authority.credential_source = null;
@@ -6736,20 +6828,25 @@ test "potentially sent recovery rejects missing or changed credential authority"
         legacy,
         .chatgpt_subscription,
         "acct_1",
+        null,
     ));
     legacy.authority.credential_source = .ai_gateway_api_key;
-    legacy.authority.credential_identity = credential_authority.derive(
-        .ai_gateway_api_key,
-        null,
-    );
+    legacy.authority.credential_identity = credential_authority.deriveFor(.{
+        .source = .ai_gateway_api_key,
+        .account_id = null,
+        .grant_id = null,
+        .team_id = null,
+    });
     try std.testing.expect(!shouldRejectRecoveryAuthority(
         legacy,
         .ai_gateway_api_key,
+        null,
         null,
     ));
     try std.testing.expect(shouldRejectRecoveryAuthority(
         legacy,
         .stored_key,
+        null,
         null,
     ));
     legacy.authority.credential_source = null;
@@ -6759,10 +6856,87 @@ test "potentially sent recovery rejects missing or changed credential authority"
         legacy,
         .chatgpt_subscription,
         "acct_1",
+        null,
     ));
     legacy.disposition = .history_only;
-    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, .chatgpt_subscription, "acct_1"));
-    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, null, null));
+    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, .chatgpt_subscription, "acct_1", null));
+    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, null, null, null));
+}
+
+test "requestSessionIdForAuthority rotates only when saved and current authority differ" {
+    const base = "sess_01";
+    const fx_a_t1 = credential_authority.deriveFor(.{ .source = .fx_login, .account_id = "acct_1", .grant_id = null, .team_id = "team_1" }).?;
+    const fx_b_t1 = credential_authority.deriveFor(.{ .source = .fx_login, .account_id = "acct_2", .grant_id = null, .team_id = "team_1" }).?;
+    const fx_a_t2 = credential_authority.deriveFor(.{ .source = .fx_login, .account_id = "acct_1", .grant_id = null, .team_id = "team_2" }).?;
+    const api_key = credential_authority.deriveFor(.{ .source = .ai_gateway_api_key, .account_id = "acct_1", .grant_id = null, .team_id = "team_1" }).?;
+
+    var buf: [64]u8 = undefined;
+    var expected_buf: [64]u8 = undefined;
+    try std.testing.expect(requestSessionIdForAuthority(&buf, null, fx_a_t1, fx_b_t1) == null);
+    try std.testing.expectEqualStrings("", requestSessionIdForAuthority(&buf, "", fx_a_t1, fx_b_t1).?);
+    try std.testing.expectEqualStrings(base, requestSessionIdForAuthority(&buf, base, null, fx_a_t1).?);
+    try std.testing.expectEqualStrings(base, requestSessionIdForAuthority(&buf, base, fx_a_t1, fx_a_t1).?);
+
+    for ([_]credential_authority.Identity{ fx_b_t1, fx_a_t2, api_key }) |changed| {
+        const rotated = requestSessionIdForAuthority(&buf, base, fx_a_t1, changed).?;
+        const expected = credential_authority.deriveScopedSessionId(&expected_buf, base, changed);
+        try std.testing.expectEqualStrings(expected, rotated);
+        try std.testing.expect(!std.mem.eql(u8, base, rotated));
+    }
+}
+
+test "updateReplayedCredential updates direct leases and leaves host_managed untouched" {
+    var direct: types.CredentialLease = .{ .direct = .{
+        .secret_bytes = "old-token",
+        .source = .fx_login,
+        .account_id = "acct_1",
+        .tenant_context = "team_1",
+    } };
+    updateReplayedCredential(&direct, "new-token", "team_2");
+    try std.testing.expectEqualStrings("new-token", direct.secret().?);
+    try std.testing.expectEqual(types.CredentialSource.fx_login, direct.credentialSource().?);
+    try std.testing.expectEqualStrings("acct_1", direct.accountId().?);
+    try std.testing.expectEqualStrings("team_2", direct.tenant().?);
+
+    var host_managed: types.CredentialLease = .host_managed;
+    updateReplayedCredential(&host_managed, "ignored", "team_2");
+    try std.testing.expectEqual(types.CredentialSource.host_managed, host_managed.credentialSource().?);
+    try std.testing.expect(host_managed.secret() == null);
+}
+
+test "auth replay is blocked after reasoning or tool-input deltas are delivered" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var stream_ctx = runtime_assistant_stream.StreamChunkContext{ .hooks = &deps, .turn_id = 83, .alloc = alloc };
+    defer stream_ctx.deinit();
+
+    const replayable_before = auth_transition.decideAuthReplay(.{
+        .authentication_rejected = true,
+        .refreshable = true,
+        .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and !stream_ctx.hasDeliveredPartialOutput(),
+        .already_replayed = false,
+    });
+    try std.testing.expect(replayable_before == .refresh_and_replay);
+
+    runtime_assistant_stream.onStreamReasoningChunk(&stream_ctx, "plan");
+    try std.testing.expect(auth_transition.decideAuthReplay(.{
+        .authentication_rejected = true,
+        .refreshable = true,
+        .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and !stream_ctx.hasDeliveredPartialOutput(),
+        .already_replayed = false,
+    }) != .refresh_and_replay);
+
+    try stream_ctx.beginRecoveryAttempt();
+    runtime_assistant_stream.onStreamToolInputChunk(&stream_ctx, "{\"cmd\":\"pwd\"}");
+    try std.testing.expect(auth_transition.decideAuthReplay(.{
+        .authentication_rejected = true,
+        .refreshable = true,
+        .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and !stream_ctx.hasDeliveredPartialOutput(),
+        .already_replayed = false,
+    }) != .refresh_and_replay);
 }
 
 /// Saved as `max_provider_attempts` in the recovery checkpoint. Attempts no
@@ -7102,13 +7276,11 @@ fn persistRecoveryCheckpointWithAction(
             .provider = job.provider,
             .model = @constCast(route_model),
             .credential_source = job.credential_source,
-            .credential_identity = if (job.credential_source) |source|
-                credential_authority.derive(
-                    source,
-                    job.account_id,
-                )
-            else
-                null,
+            .credential_identity = deriveCredentialIdentity(
+                job.credential_source,
+                job.account_id,
+                job.gateway_team,
+            ),
         },
         .requested_fast_mode = requested_fast_mode,
         .fast_mode = fast_mode,
@@ -7293,7 +7465,7 @@ const CompactionSource = struct {
                 .provider = job.provider,
                 .model = @constCast(self.route_model),
                 .credential_source = job.credential_source,
-                .credential_identity = if (job.credential_source) |source| credential_authority.derive(source, job.account_id) else null,
+                .credential_identity = deriveCredentialIdentity(job.credential_source, job.account_id, job.gateway_team),
             },
             .requested_fast_mode = self.requested_fast_mode,
             .fast_mode = self.fast_mode,
@@ -9400,6 +9572,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .provider_tool_result => |call| finishStreamedProviderCall(ctx, call),
         .reasoning_started => runtime_assistant_stream.onStreamReasoningStart(ctx.stream),
     }
+    ctx.stream.markEventDelivered(event);
 }
 
 fn unsafeNoRetryReason(
@@ -9560,6 +9733,54 @@ fn adoptJobCredential(
         "source={s} mode={s}",
         .{ if (job.credential_source) |source| @tagName(source) else "none", @tagName(mode) },
     );
+}
+
+const TokenDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+const auth_replay_wait_slice_ms: u32 = 50;
+
+fn tokenSha256Digest(token: []const u8) TokenDigest {
+    var digest: TokenDigest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(token, &digest, .{});
+    return digest;
+}
+
+fn recordAuthRotation(request: *runtime_request_recovery.RequestRecovery, same_token: bool) ?u32 {
+    const io = io_mod.getIo();
+    request.mutex.lockUncancelable(io);
+    defer request.mutex.unlock(io);
+    return recovery_rules.recordAuthRotation(&request.state, same_token);
+}
+
+fn hasAuthRotationsRemaining(request: *runtime_request_recovery.RequestRecovery) bool {
+    const io = io_mod.getIo();
+    request.mutex.lockUncancelable(io);
+    defer request.mutex.unlock(io);
+    return request.state.auth_rotations_used < recovery_rules.max_auth_rotations;
+}
+
+fn waitBeforeAuthReplay(
+    request: *runtime_request_recovery.RequestRecovery,
+    wait_ms: u32,
+    cancel_flag: *const std.atomic.Value(bool),
+) bool {
+    if (comptime builtin.is_test) {
+        if (cancel_flag.load(.seq_cst)) return false;
+        _ = request.virtual_now_ms.fetchAdd(wait_ms, .seq_cst);
+        return true;
+    }
+    var remaining_ms: u32 = wait_ms;
+    while (remaining_ms > 0) {
+        if (cancel_flag.load(.seq_cst)) return false;
+        if (comptime builtin.single_threaded) {
+            if (request.inner_pulse) |inner| inner.pulse() catch |err| {
+                debug_trace.logf("auth", "auth replay wait pulse failed err={s}", .{@errorName(err)});
+            };
+        }
+        const slice_ms = @min(remaining_ms, auth_replay_wait_slice_ms);
+        io_mod.sleep(@as(u64, slice_ms) * std.time.ns_per_ms);
+        remaining_ms -= slice_ms;
+    }
+    return !cancel_flag.load(.seq_cst);
 }
 
 /// Renews the credential the provider rejected with 401 for one replay
@@ -13355,6 +13576,7 @@ fn processQueuedPromptLoop(
             checkpoint,
             job.credential_source,
             job.account_id,
+            job.gateway_team,
         )) {
             return error.RecoveryCredentialAuthorityChanged;
         }
@@ -14350,6 +14572,13 @@ fn processQueuedPromptLoop(
                     };
                     var turn_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization, .rows = &call_rows };
                     var turn_compaction_usage: TurnCompactionUsage = .{ .agent = agent, .deps = deps, .job = &job };
+                    var compaction_session_id_buf: [64]u8 = undefined;
+                    const compaction_session_id = requestSessionIdForAuthority(
+                        &compaction_session_id_buf,
+                        lifecycle.scope.session_id,
+                        savedCredentialIdentity(lifecycle, config, job, agent),
+                        deriveCredentialIdentity(job.credential_source, job.account_id, job.gateway_team),
+                    );
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
                         .model_calls = turn_model_calls.sink(&job.provider),
@@ -14363,7 +14592,7 @@ fn processQueuedPromptLoop(
                         .credential_source = job.credential_source,
                         .account_id = job.account_id,
                         .gateway_team = job.gateway_team,
-                        .session_id = lifecycle.scope.session_id,
+                        .session_id = compaction_session_id,
                         .agent_trace = lifecycle.agentTrace(),
                         .starts_user_turn = step == 0 and config.origin == .root,
                         .retry_count = config.gateway_retry_count,
@@ -14734,6 +14963,13 @@ fn processQueuedPromptLoop(
                 .cancel_flag = config.cancel_flag,
             };
             gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw, .confirm_fn = ProviderAdmission.confirm };
+            var scoped_session_id_buf: [64]u8 = undefined;
+            const request_session_id = requestSessionIdForAuthority(
+                &scoped_session_id_buf,
+                lifecycle.scope.session_id,
+                savedCredentialIdentity(lifecycle, config, job, agent),
+                deriveCredentialIdentity(job.credential_source, job.account_id, job.gateway_team),
+            );
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
                 .starts_user_turn = step == 0 and config.origin == .root,
@@ -14746,7 +14982,7 @@ fn processQueuedPromptLoop(
                         .account_id = job.account_id,
                         .tenant_context = job.gateway_team,
                     } },
-                .session_id = lifecycle.scope.session_id,
+                .session_id = request_session_id,
                 .agent_trace = lifecycle.agentTrace(),
                 .model = gateway_model,
                 .retry_count = config.gateway_retry_count,
@@ -15059,11 +15295,12 @@ fn processQueuedPromptLoop(
                 .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
                 .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                 .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
-                    !stream_ctx.saw_tool_start and
+                    !stream_ctx.hasDeliveredPartialOutput() and
                     streamCompletion(stream_result).tool_calls.len == 0,
                 .already_replayed = auth_retry_used,
             });
-            if (auth_replay == .refresh_and_replay) {
+            if (auth_replay == .refresh_and_replay and hasAuthRotationsRemaining(&request_recovery)) {
+                const rejected_digest = tokenSha256Digest(active_api_key);
                 const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                     deps,
                     std.heap.c_allocator,
@@ -15075,27 +15312,40 @@ fn processQueuedPromptLoop(
                     step_ctx,
                 );
                 if (renewed) {
-                    auth_retry_used = true;
-                    var replay_delivery = runtime_gateway_step.DeliveryCertainty.init();
-                    var replay_evidence: runtime_gateway_step.AttemptEvidence = .{};
-                    model_request.credential.direct.secret_bytes = active_api_key;
-                    model_request.credential.direct.tenant_context = job.gateway_team;
-                    model_request.delivery = &replay_delivery;
-                    model_request.attempt_evidence = &replay_evidence;
-                    const replay_wait_started_ms = io_mod.milliTimestamp();
-                    request_started_ms = replay_wait_started_ms;
-                    stream_result = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null) catch |err| {
-                        if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
-                        return err;
-                    };
-                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
-                    debug_trace.eventf(
-                        "auth",
-                        "authenticated_request_replayed",
-                        step_ctx,
-                        "attempt={d}",
-                        .{request_recovery.attempt()},
-                    );
+                    const refreshed_digest = tokenSha256Digest(active_api_key);
+                    const same_token = !renews_on_replay and std.crypto.timing_safe.eql(TokenDigest, rejected_digest, refreshed_digest);
+                    if (recordAuthRotation(&request_recovery, same_token)) |wait_ms| {
+                        if (waitBeforeAuthReplay(&request_recovery, wait_ms, config.cancel_flag)) {
+                            auth_retry_used = true;
+                            var replay_delivery = runtime_gateway_step.DeliveryCertainty.init();
+                            var replay_evidence: runtime_gateway_step.AttemptEvidence = .{};
+                            updateReplayedCredential(&model_request.credential, active_api_key, job.gateway_team);
+                            model_request.delivery = &replay_delivery;
+                            model_request.attempt_evidence = &replay_evidence;
+                            const replay_wait_started_ms = io_mod.milliTimestamp();
+                            request_started_ms = replay_wait_started_ms;
+                            stream_result = streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null) catch |err| {
+                                if (config.cancel_flag.load(.seq_cst)) recordStoppedReply(deps, &job, &replay_evidence);
+                                return err;
+                            };
+                            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
+                            debug_trace.eventf(
+                                "auth",
+                                "authenticated_request_replayed",
+                                step_ctx,
+                                "attempt={d} wait_ms={d}",
+                                .{ request_recovery.attempt(), wait_ms },
+                            );
+                        }
+                    } else {
+                        debug_trace.eventf(
+                            "auth",
+                            "authenticated_request_replay_stopped",
+                            step_ctx,
+                            "attempt={d} same_token={}",
+                            .{ request_recovery.attempt(), same_token },
+                        );
+                    }
                 }
             }
             if (streamCompletionPtr(&stream_result)) |completion| {
@@ -15120,7 +15370,7 @@ fn processQueuedPromptLoop(
                     },
                     .provider = deps.agent_stream_provider,
                     .body = prepared_request_body,
-                    .session_id = lifecycle.scope.session_id,
+                    .session_id = request_session_id,
                     .agent_trace = lifecycle.agentTrace(),
                     .trace_chat = config.trace_chat,
                     .api_key = active_api_key,
@@ -15447,6 +15697,7 @@ fn processQueuedPromptLoop(
             // it. Esc during the wait falls through to the cancel path
             // below. A host that cannot ask ends the turn as before.
             if (response_failure) |failure| if (failure.kind == .unauthorized and auth_retry_used and
+                hasAuthRotationsRemaining(&request_recovery) and
                 gatewayLogin(job.credential_source) and
                 request_recovery.canAskUser() and !config.cancel_flag.load(.seq_cst))
             {
@@ -15602,7 +15853,10 @@ fn processQueuedPromptLoop(
                             http_failure_notice_shown = false;
                             sign_in_detail = null;
                             // The resend uses the credential the sign-in stored.
-                            if (kind == .sign_in) credential_reload_pending = true;
+                            if (kind == .sign_in) {
+                                credential_reload_pending = true;
+                                auth_retry_used = false;
+                            }
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                             reset_stream_for_next_attempt = true;
                             continue;
@@ -15626,6 +15880,7 @@ fn processQueuedPromptLoop(
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
                                 sign_in_detail = null;
+                                auth_retry_used = false;
                                 recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                                 reset_stream_for_next_attempt = true;
                                 continue;
@@ -21050,4 +21305,46 @@ test "ParallelBatchScope and ToolCallScope release resources in reverse order an
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+test "auth rotation replay stops immediately on identical SHA-256 digest and caps distinct tokens at 3" {
+    const support = @import("tests/support.zig");
+    var fake_hooks = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake_hooks.deinit();
+    const deps = fake_hooks.deps();
+    var cancel = std.atomic.Value(bool).init(false);
+    var request = runtime_request_recovery.RequestRecovery.init(&deps, &cancel, .{});
+    defer request.deinit();
+    _ = try request.start(false, null);
+
+    // Identical refreshed token stops after 0 resends.
+    const initial_now = request.virtual_now_ms.load(.seq_cst);
+    const same_a = tokenSha256Digest("fxsentinel-same-token");
+    const same_b = tokenSha256Digest("fxsentinel-same-token");
+    try std.testing.expect(std.crypto.timing_safe.eql(TokenDigest, same_a, same_b));
+    try std.testing.expectEqual(@as(?u32, null), recordAuthRotation(&request, true));
+    try std.testing.expect(hasAuthRotationsRemaining(&request));
+    try std.testing.expectEqual(initial_now, request.virtual_now_ms.load(.seq_cst));
+
+    // Distinct rotating tokens allow exactly 3 resends with 1000/2000/4000 ms waits.
+    try std.testing.expectEqualSlices(u32, &.{ 1_000, 2_000, 4_000 }, &recovery_rules.refused_resend_waits_ms);
+    const tokens = [_][]const u8{ "tok-0", "tok-1", "tok-2", "tok-3", "tok-4" };
+    var resends: usize = 0;
+    for (0..tokens.len - 1) |i| {
+        const before = tokenSha256Digest(tokens[i]);
+        const after = tokenSha256Digest(tokens[i + 1]);
+        const same = std.crypto.timing_safe.eql(TokenDigest, before, after);
+        if (recordAuthRotation(&request, same)) |wait_ms| {
+            try std.testing.expect(waitBeforeAuthReplay(&request, wait_ms, &cancel));
+            resends += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), resends);
+    try std.testing.expect(!hasAuthRotationsRemaining(&request));
+    try std.testing.expectEqual(initial_now + 7_000, request.virtual_now_ms.load(.seq_cst));
+
+    // Cancellation stops waitBeforeAuthReplay without advancing time.
+    cancel.store(true, .seq_cst);
+    try std.testing.expect(!waitBeforeAuthReplay(&request, 1_000, &cancel));
+    try std.testing.expectEqual(initial_now + 7_000, request.virtual_now_ms.load(.seq_cst));
 }

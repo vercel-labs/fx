@@ -79,6 +79,7 @@ const child_state = @import("../subagent/child_state.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const artifact_digest = @import("artifact_digest.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
+const credential_authority = @import("../auth/credential_authority.zig");
 const model_provider = @import("../config/model_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const history_range = @import("../shared/history_range.zig");
@@ -1893,6 +1894,8 @@ pub const Seed = struct {
     /// A child's instructions, kept in its own `prefs` (D34); roots leave
     /// it empty.
     instructions: []const u8 = "",
+    /// Optional v2 credential authority digest persisted in `prefs` when present.
+    credential_identity: ?credential_authority.Identity = null,
 };
 
 pub const Target = union(enum) {
@@ -1909,6 +1912,7 @@ pub const Restored = struct {
     language: types.ConversationLanguage,
     preferences: ?session_codec.DurableSessionPreferences = null,
     permission_state: ?session_permission_state.State = null,
+    credential_identity: ?credential_authority.Identity = null,
     /// The stored title, generated or chosen by the user.
     title: ?[]u8 = null,
     created_at_ms: i64,
@@ -2539,6 +2543,8 @@ pub const Session = struct {
     /// A child's instructions as its `prefs` hold them (D34), owned; null
     /// for a root and for a child without any.
     instructions: ?[]u8 = null,
+    /// The session's persisted v2 credential authority digest, guarded by `mutex`.
+    credential_identity: ?credential_authority.Identity = null,
     /// A conversion's import: the original time of the batches it writes
     /// next (D59). Null for every other session.
     import_ts: ?u64 = null,
@@ -2596,11 +2602,12 @@ pub const Session = struct {
         defer arena.deinit();
         const a = arena.allocator();
         _ = try self.write(&.{
-            .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, seed.preferences, self.instructions) } },
+            .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, seed.preferences, self.instructions, seed.credential_identity) } },
             .{ .set = .{ .key = .permissions, .value = try session_codec.encodePermissionState(a, seed.permission_state) } },
             .{ .set = .{ .key = .language, .value = try jsonString(a, seed.language.view()) } },
         });
         self.language = try self.alloc.dupe(u8, seed.language.view());
+        self.credential_identity = seed.credential_identity;
     }
 
     /// Opens a child of `parent_id` for one work item (D22, D34): its log
@@ -2622,6 +2629,7 @@ pub const Session = struct {
             // Every child starts with its preferences (`appendSeed`).
             const raw = state.prefs orelse return error.InvalidSessionFormat;
             self.instructions = try decodeInstructions(alloc, raw);
+            self.credential_identity = try decodeCredentialIdentity(alloc, raw);
             if (seed.instructions.len > 0 and !std.mem.eql(u8, seed.instructions, self.childInstructions())) {
                 var preferences = try decodePreferences(alloc, raw);
                 defer preferences.deinit(alloc);
@@ -2660,7 +2668,7 @@ pub const Session = struct {
         errdefer self.alloc.free(owned);
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, owned) } }});
+        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, owned, self.credential_identity) } }});
         if (self.instructions) |old| self.alloc.free(old);
         self.instructions = owned;
     }
@@ -2756,6 +2764,12 @@ pub const Session = struct {
         self.last_turn = state.last_turn;
         self.opened_last_seq = state.last_seq;
         self.last_seq = state.last_seq;
+        if (state.prefs) |raw| {
+            self.credential_identity = decodeCredentialIdentity(alloc, raw) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+        }
         if (clean) cleanLeftovers(store, alloc, self.id(), &state);
         traceWiring("Open", self.id(), "", self.store.pid);
         return self;
@@ -5437,9 +5451,36 @@ pub const Session = struct {
     // -- settings ------------------------------------------------------------
 
     pub fn setPreferences(self: *Session, preferences: session_codec.DurableSessionPreferences) !void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
-        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions) } }});
+        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(arena.allocator(), preferences, self.instructions, self.credential_identity) } }});
+    }
+
+    /// Persists `identity` in the session's `prefs` setting (canonical 64-char
+    /// lowercase hex when present; omitted when null). No-op when unchanged.
+    pub fn setCredentialIdentity(self: *Session, identity: ?credential_authority.Identity) !void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.credential_identity == null and identity == null) return;
+        if (self.credential_identity) |current| {
+            if (identity) |next| if (current.eql(next)) return;
+        }
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const preferences = try self.currentPreferences(a);
+        _ = try self.write(&.{.{ .set = .{ .key = .prefs, .value = try encodePreferences(a, preferences, self.instructions, identity) } }});
+        self.credential_identity = identity;
+    }
+
+    /// The session's persisted v2 credential authority digest, or null.
+    pub fn savedCredentialIdentity(self: *const Session) ?credential_authority.Identity {
+        const mutable: *Session = @constCast(self);
+        mutable.mutex.lockUncancelable(io_mod.getIo());
+        defer mutable.mutex.unlock(io_mod.getIo());
+        return mutable.credential_identity;
     }
 
     // -- children (D22) ------------------------------------------------------
@@ -5708,6 +5749,7 @@ pub const Session = struct {
             if (self.language) |old| self.alloc.free(old);
             self.language = owned;
         }
+        self.credential_identity = restored.credential_identity;
         return restored;
     }
 
@@ -7768,7 +7810,7 @@ const Conversion = struct {
 
         var settings: std.ArrayList(sm.Event) = .empty;
         const instructions = if (role == .child) role.child.instructions else null;
-        try settings.append(a, .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, member.preferences, instructions) } });
+        try settings.append(a, .{ .set = .{ .key = .prefs, .value = try encodePreferences(a, member.preferences, instructions, null) } });
         try settings.append(a, .{ .set = .{ .key = .permissions, .value = try session_codec.encodePermissionState(a, member.permissions) } });
         try settings.append(a, .{ .set = .{ .key = .language, .value = try jsonString(a, member.language.view()) } });
         if (member.title) |title| try settings.append(a, .{ .set = .{ .key = .title, .value = try jsonString(a, title) } });
@@ -8424,7 +8466,10 @@ fn settingsFrom(alloc: Allocator, sa: Allocator, state: sm.State) !Restored {
     };
     errdefer restored.deinit(alloc);
     if (state.title) |raw| restored.title = try alloc.dupe(u8, try decodeSavedText(sa, raw));
-    if (state.prefs) |raw| restored.preferences = try decodePreferences(alloc, raw);
+    if (state.prefs) |raw| {
+        restored.preferences = try decodePreferences(alloc, raw);
+        restored.credential_identity = try decodeCredentialIdentity(sa, raw);
+    }
     if (state.permissions) |raw| restored.permission_state = try session_codec.decodePermissionState(alloc, raw);
     return restored;
 }
@@ -8525,6 +8570,7 @@ fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, origin_works
             .total_input_tokens = 0,
             .total_output_tokens = 0,
             .permission_state = restored.permission_state orelse .{},
+            .credential_identity = restored.credential_identity,
         },
         .title = restored.title,
     };
@@ -11507,6 +11553,7 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     if (decodeInstructions(gpa, data)) |instructions| {
         if (instructions) |text| gpa.free(text);
     } else |err| if (err == error.OutOfMemory) return err;
+    if (decodeCredentialIdentity(gpa, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
     // The permission rules a resume restores.
     if (session_codec.decodePermissionState(gpa, data)) |permissions| {
         var owned = permissions;
@@ -11701,8 +11748,14 @@ fn jsonString(alloc: Allocator, value: []const u8) ![]u8 {
 /// as its label, the provider in its saved form.
 /// A child's `prefs` also hold its instructions under this key (D34).
 const instructions_key = "instructions";
+const credential_identity_key = "credential_identity";
 
-fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSessionPreferences, instructions: ?[]const u8) ![]u8 {
+fn encodePreferences(
+    alloc: Allocator,
+    preferences: session_codec.DurableSessionPreferences,
+    instructions: ?[]const u8,
+    credential_identity: ?credential_authority.Identity,
+) ![]u8 {
     const Saved = struct {
         provider: model_provider.ProviderId,
         model: []const u8,
@@ -11710,7 +11763,9 @@ fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSession
         fast_mode: bool,
         ultrafast_mode: ?bool,
         instructions: ?[]const u8,
+        credential_identity: ?[]const u8,
     };
+    const hex_buf: ?[64]u8 = if (credential_identity) |identity| identity.toHex() else null;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try std.json.Stringify.value(Saved{
@@ -11720,6 +11775,7 @@ fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSession
         .fast_mode = preferences.fast_mode,
         .ultrafast_mode = if (preferences.ultrafast_mode) true else null,
         .instructions = instructions,
+        .credential_identity = if (hex_buf) |*hex| hex else null,
     }, .{ .emit_null_optional_fields = false }, &out.writer);
     return out.toOwnedSlice();
 }
@@ -11727,9 +11783,26 @@ fn encodePreferences(alloc: Allocator, preferences: session_codec.DurableSession
 fn decodePreferences(alloc: Allocator, raw: []const u8) !session_codec.DurableSessionPreferences {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
     defer parsed.deinit();
-    // v1's codec knows every field but a child's instructions.
-    if (parsed.value == .object) _ = parsed.value.object.swapRemove(instructions_key);
+    // v1's codec knows every field but a child's instructions and v2's credential identity.
+    if (parsed.value == .object) {
+        _ = parsed.value.object.swapRemove(instructions_key);
+        _ = parsed.value.object.swapRemove(credential_identity_key);
+    }
     return session_codec.parse_preferences(alloc, parsed.value);
+}
+
+/// The session's persisted credential authority digest from its `prefs`, or
+/// null when absent or explicitly null (older sessions, R3.5).
+fn decodeCredentialIdentity(alloc: Allocator, raw: []const u8) !?credential_authority.Identity {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSessionFormat;
+    const value = parsed.value.object.get(credential_identity_key) orelse return null;
+    return switch (value) {
+        .null => null,
+        .string => |hex| credential_authority.Identity.fromHex(hex) orelse error.InvalidDurableField,
+        else => error.InvalidDurableField,
+    };
 }
 
 /// A child's instructions from its `prefs`, or null. Caller owns.
@@ -11784,7 +11857,7 @@ test "preferences round trip through v1's decoder" {
     var model = "vendor/model-1".*;
     const efforts = [_]types.ReasoningEffort{ .auto, types.ReasoningEffort.parse("high").? };
     for (efforts) |effort| {
-        const raw = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = effort, .fast_mode = true, .ultrafast_mode = true }, null);
+        const raw = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = effort, .fast_mode = true, .ultrafast_mode = true }, null, null);
         try testing.expect((try decodeInstructions(testing.allocator, raw)) == null);
         var decoded = try decodePreferences(testing.allocator, raw);
         defer decoded.deinit(testing.allocator);
@@ -11795,7 +11868,7 @@ test "preferences round trip through v1's decoder" {
         try testing.expectEqual(model_provider.ProviderId.gateway, decoded.provider);
     }
 
-    const off = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = .auto, .fast_mode = false }, null);
+    const off = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = .auto, .fast_mode = false }, null, null);
     try testing.expectEqualStrings("{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false}", off);
     var decoded_off = try decodePreferences(testing.allocator, off);
     defer decoded_off.deinit(testing.allocator);
@@ -11807,7 +11880,7 @@ test "a session with no model saves its provider and the no-model id in the line
     defer arena.deinit();
     // The exact `prefs` line: a model id that fx v0.0.18 accepts, so it
     // opens the session in fx ask, `fx session <id>` and the terminal.
-    const raw = try encodePreferences(arena.allocator(), .{ .provider = .codex, .model = @constCast(session_codec.no_model), .effort = .auto, .fast_mode = false }, null);
+    const raw = try encodePreferences(arena.allocator(), .{ .provider = .codex, .model = @constCast(session_codec.no_model), .effort = .auto, .fast_mode = false }, null, null);
     try testing.expectEqualStrings("{\"provider\":\"codex\",\"model\":\"(no model selected)\",\"effort\":\"auto\",\"fast_mode\":false}", raw);
     var decoded = try decodePreferences(testing.allocator, raw);
     defer decoded.deinit(testing.allocator);
@@ -12141,13 +12214,105 @@ test "a child's prefs keep its instructions, and v1's decoder still reads the re
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var model = "vendor/model-1".*;
-    const raw = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = .auto, .fast_mode = false }, "Answer in one line.");
+    const raw = try encodePreferences(arena.allocator(), .{ .model = &model, .effort = .auto, .fast_mode = false }, "Answer in one line.", null);
     const instructions = (try decodeInstructions(testing.allocator, raw)).?;
     defer testing.allocator.free(instructions);
     try testing.expectEqualStrings("Answer in one line.", instructions);
     var decoded = try decodePreferences(testing.allocator, raw);
     defer decoded.deinit(testing.allocator);
     try testing.expectEqualStrings("vendor/model-1", decoded.model);
+}
+
+test "v2 session prefs persist and restore credential_identity across resume while omitting null" {
+    const alloc = testing.allocator;
+    const first = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_1",
+        .grant_id = null,
+        .team_id = "team_1",
+    }).?;
+    const second = credential_authority.deriveFor(.{
+        .source = .fx_login,
+        .account_id = "acct_2",
+        .grant_id = null,
+        .team_id = "team_2",
+    }).?;
+
+    var model = "vendor/model-1".*;
+    {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const omitted = try encodePreferences(a, .{ .model = &model, .effort = .auto, .fast_mode = false }, null, null);
+        try testing.expect(std.mem.find(u8, omitted, "\"credential_identity\"") == null);
+        try testing.expect((try decodeCredentialIdentity(alloc, omitted)) == null);
+
+        const with_id = try encodePreferences(a, .{ .model = &model, .effort = .auto, .fast_mode = false }, null, first);
+        const hex = first.toHex();
+        const needle = try a.print("\"credential_identity\":\"{s}\"", .{&hex});
+        try testing.expect(std.mem.find(u8, with_id, needle) != null);
+        try testing.expect((try decodeCredentialIdentity(alloc, with_id)).?.eql(first));
+        var prefs = try decodePreferences(alloc, with_id);
+        defer prefs.deinit(alloc);
+        try testing.expectEqualStrings("vendor/model-1", prefs.model);
+
+        const explicit_null = "{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false,\"credential_identity\":null}";
+        try testing.expect((try decodeCredentialIdentity(alloc, explicit_null)) == null);
+        const invalid_hex = "{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false,\"credential_identity\":\"not-hex\"}";
+        try testing.expectError(error.InvalidDurableField, decodeCredentialIdentity(alloc, invalid_hex));
+        const uppercase_hex = "{\"provider\":\"gateway\",\"model\":\"vendor/model-1\",\"effort\":\"auto\",\"fast_mode\":false,\"credential_identity\":\"0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\"}";
+        try testing.expectError(error.InvalidDurableField, decodeCredentialIdentity(alloc, uppercase_hex));
+    }
+
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+
+    var seed = testSeed(&model);
+    seed.credential_identity = first;
+    const session_id = blk: {
+        const s = try Session.create(alloc, &t.store, "/w", .ask, seed);
+        defer s.close();
+        try testing.expect(s.savedCredentialIdentity().?.eql(first));
+        // Updating preferences preserves the saved credential identity.
+        var next_model = "vendor/model-2".*;
+        try s.setPreferences(.{ .model = &next_model, .effort = .auto, .fast_mode = true });
+        try testing.expect(s.savedCredentialIdentity().?.eql(first));
+        try s.commitTurn(assistantTurn("hi", "hello"), types.ConversationLanguage.default());
+        break :blk try alloc.dupe(u8, s.id());
+    };
+    defer alloc.free(session_id);
+
+    {
+        const resumed_session = try Session.resumeSession(alloc, &t.store, .{ .id = session_id }, "/w", .ask);
+        defer resumed_session.close();
+        try testing.expect(resumed_session.savedCredentialIdentity().?.eql(first));
+        var resumed = try resumed_session.durableState(alloc, "/w");
+        defer resumed.deinit(alloc);
+        try testing.expect(resumed.state.credential_identity.?.eql(first));
+
+        // Rotating identity persists across reopen.
+        try resumed_session.setCredentialIdentity(second);
+        try testing.expect(resumed_session.savedCredentialIdentity().?.eql(second));
+    }
+
+    {
+        const reopened = try Session.resumeSession(alloc, &t.store, .{ .id = session_id }, "/w", .ask);
+        defer reopened.close();
+        try testing.expect(reopened.savedCredentialIdentity().?.eql(second));
+        var resumed = try reopened.durableState(alloc, "/w");
+        defer resumed.deinit(alloc);
+        try testing.expect(resumed.state.credential_identity.?.eql(second));
+
+        try reopened.setCredentialIdentity(null);
+        try testing.expect(reopened.savedCredentialIdentity() == null);
+    }
+
+    {
+        const cleared = try Session.resumeSession(alloc, &t.store, .{ .id = session_id }, "/w", .ask);
+        defer cleared.close();
+        try testing.expect(cleared.savedCredentialIdentity() == null);
+    }
 }
 
 fn childSeed(model: []u8, instructions: []const u8) Seed {
@@ -13195,7 +13360,7 @@ test "the settings the session_settings fuzz target keeps are the ones fx writes
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings(fuzz_saved_settings.prefs, try encodePreferences(a, .{ .model = try a.dupe(u8, "openai/gpt-5"), .effort = .auto, .fast_mode = false }, null));
+    try testing.expectEqualStrings(fuzz_saved_settings.prefs, try encodePreferences(a, .{ .model = try a.dupe(u8, "openai/gpt-5"), .effort = .auto, .fast_mode = false }, null, null));
     try testing.expectEqualStrings(fuzz_saved_settings.permissions, try session_codec.encodePermissionState(a, .{}));
     var restored = try settingsFrom(testing.allocator, a, try fuzzSavedState(a));
     defer restored.deinit(testing.allocator);

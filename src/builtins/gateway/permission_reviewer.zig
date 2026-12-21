@@ -1,5 +1,8 @@
 const std = @import("std");
 const gateway_client = @import("../../gateway/client.zig");
+const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+const credentials = @import("../../core/auth/credentials.zig");
+const gateway_endpoint = @import("../../core/gateway_endpoint/gateway_endpoint.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
@@ -30,11 +33,14 @@ const StreamFn = *const fn (
     *std.atomic.Value(bool),
 ) anyerror!gateway_client.StreamResult;
 
+const ReloadFn = *const fn (*anyopaque, Allocator, *const GatewayConfig, []const u8) Allocator.Error!?[]u8;
+
 var default_stream_ctx: u8 = 0;
 
 const GatewayConfig = struct {
     api_key: ?[]const u8,
     credential_source: ?types.CredentialSource = null,
+    account_id: ?[]const u8 = null,
     team: ?[]const u8 = null,
     chat_url: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
@@ -42,6 +48,8 @@ const GatewayConfig = struct {
     routing: model_capabilities.GatewayRouting = .{},
     stream_ctx: *anyopaque = @ptrCast(&default_stream_ctx),
     stream_fn: StreamFn = streamGatewayReviewer,
+    reload_ctx: *anyopaque = @ptrCast(&default_stream_ctx),
+    reload_fn: ReloadFn = reloadStoredGatewayToken,
 };
 
 pub const provider = permission_auto_classifier.Provider{ .review_fn = reviewGateway };
@@ -82,6 +90,7 @@ fn reviewGatewayWithStream(
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
         .credential_source = input.credential_source,
+        .account_id = input.account_id,
         .team = input.tenant,
         .chat_url = input.endpoint,
         .cancel_flag = input.cancel_flag,
@@ -172,6 +181,22 @@ fn deinitOwnedStream(raw_ctx: *anyopaque, alloc: Allocator) void {
     alloc.destroy(owned);
 }
 
+fn reloadStoredGatewayToken(_: *anyopaque, alloc: Allocator, config: *const GatewayConfig, rejected: []const u8) Allocator.Error!?[]u8 {
+    if (config.credential_source == .host_managed) return null;
+    if (config.credential_source == null or config.credential_source == credentials.gateway_endpoint_source) {
+        if (gateway_endpoint.requestFile()) |name| {
+            return gateway_endpoint.replacement(alloc, name, rejected) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+        }
+    }
+    const sign_in = auth_runtime.SharedSignIn.forSource(config.credential_source, config.account_id, config.team) orelse return null;
+    var stored = (try auth_runtime.storedReplacement(alloc, sign_in, rejected)) orelse return null;
+    defer stored.deinit(alloc);
+    return try alloc.dupe(u8, stored.token);
+}
+
 fn sendGatewayReview(
     raw_ctx: *anyopaque,
     alloc: Allocator,
@@ -192,20 +217,63 @@ fn sendGatewayReview(
         return .{ .failed = .{ .kind = .sign_in, .error_name = "missing_gateway_config" } };
     }
 
-    var delivery = gateway_client.DeliveryCertainty.init();
-    var stream = config.stream_fn(
-        config.stream_ctx,
-        alloc,
-        config.api_key orelse "",
-        config.team,
-        model,
-        single_transport_attempt,
-        config.chat_url,
-        payload,
-        deadline,
-        &delivery,
-        cancel_flag,
-    ) catch |err| return mapTransportError(err, delivery.load(), cancel_flag);
+    const Attempt = struct {
+        config: *const GatewayConfig,
+        alloc: Allocator,
+        model: []const u8,
+        payload: []const u8,
+        deadline: std.Io.Clock.Timestamp,
+        cancel_flag: *std.atomic.Value(bool),
+        delivery: gateway_client.DeliveryCertainty = gateway_client.DeliveryCertainty.init(),
+        stream: ?gateway_client.StreamResult = null,
+
+        fn call(raw: *anyopaque, token: ?[]const u8) anyerror!gateway_client.AuthCallOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.stream) |*prev| {
+                prev.deinit(self.alloc);
+                self.stream = null;
+            }
+            self.delivery = gateway_client.DeliveryCertainty.init();
+            const result = try self.config.stream_fn(
+                self.config.stream_ctx,
+                self.alloc,
+                token orelse "",
+                self.config.team,
+                self.model,
+                single_transport_attempt,
+                self.config.chat_url,
+                self.payload,
+                self.deadline,
+                &self.delivery,
+                self.cancel_flag,
+            );
+            self.stream = result;
+            return if (result.status == .unauthorized) .unauthorized else .done;
+        }
+
+        fn reload(raw: *anyopaque, a: Allocator, rejected: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.config.reload_fn(self.config.reload_ctx, a, self.config, rejected);
+        }
+    };
+    var attempt: Attempt = .{
+        .config = config,
+        .alloc = alloc,
+        .model = model,
+        .payload = payload,
+        .deadline = deadline,
+        .cancel_flag = cancel_flag,
+    };
+    defer if (attempt.stream) |*s| s.deinit(alloc);
+    var retry = gateway_client.executeWithAuthRetry(alloc, config.api_key, .{
+        .ctx = @ptrCast(&attempt),
+        .call_fn = Attempt.call,
+        .reload_fn = Attempt.reload,
+        .cancel_flag = cancel_flag,
+    }) catch |err| return mapTransportError(err, attempt.delivery.load(), cancel_flag);
+    defer retry.deinit(alloc);
+    var stream = attempt.stream orelse unreachable;
+    attempt.stream = null;
     var stream_owned = true;
     defer if (stream_owned) stream.deinit(alloc);
 
@@ -214,7 +282,7 @@ fn sendGatewayReview(
     }
     if (stream.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
-        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, config.api_key);
+        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, retry.retry_token orelse config.api_key);
         debug_trace.logf(
             "permission",
             "event=auto_review_transport result=failed kind={s} http_status={d}",
@@ -844,4 +912,40 @@ test "a refused review without a body keeps no reason" {
     const attempt = log.last().?;
     try std.testing.expectEqual(@as(u16, 400), attempt.http_status);
     try std.testing.expectEqualStrings("", attempt.gateway_reason.text());
+}
+
+test "gateway reviewer reloads stored token once on 401 and rejects identical token" {
+    const FakeReload = struct {
+        token: ?[]const u8,
+        calls: usize = 0,
+
+        fn run(raw: *anyopaque, alloc: Allocator, _: *const GatewayConfig, _: []const u8) Allocator.Error!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const value = self.token orelse return null;
+            return try alloc.dupe(u8, value);
+        }
+    };
+    // Identical reloaded token does not retry.
+    var same_stream = FakeStream{ .outcomes = &.{ .unauthorized_http, .valid } };
+    var same_reload = FakeReload{ .token = "test-key" };
+    var same_cfg = testConfig(&same_stream, null);
+    same_cfg.reload_ctx = @ptrCast(&same_reload);
+    same_cfg.reload_fn = FakeReload.run;
+    const same_out = try reviewGatewayConfig(same_cfg, std.testing.allocator, testRequest(), reviewer_model);
+    try std.testing.expectEqual(permission_auto_classifier.InvalidReason.transport_permanent, same_out.invalid);
+    try std.testing.expectEqual(@as(usize, 1), same_stream.calls);
+    try std.testing.expectEqual(@as(usize, 1), same_reload.calls);
+
+    // Distinct reloaded token retries once and succeeds.
+    var fresh_stream = FakeStream{ .outcomes = &.{ .unauthorized_http, .valid } };
+    var fresh_reload = FakeReload{ .token = "test-key-fresh" };
+    var fresh_cfg = testConfig(&fresh_stream, null);
+    fresh_cfg.reload_ctx = @ptrCast(&fresh_reload);
+    fresh_cfg.reload_fn = FakeReload.run;
+    var fresh_out = try reviewGatewayConfig(fresh_cfg, std.testing.allocator, testRequest(), reviewer_model);
+    defer fresh_out.deinit(std.testing.allocator);
+    try std.testing.expect(fresh_out == .valid);
+    try std.testing.expectEqual(@as(usize, 2), fresh_stream.calls);
+    try std.testing.expectEqual(@as(usize, 1), fresh_reload.calls);
 }

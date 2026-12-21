@@ -339,6 +339,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_KEYCHAIN_PATH": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_MCP_CALL_ROOM_WAIT_MS": {
       "job": "test",
       "stability": "internal"
@@ -624,6 +628,7 @@
   },
   "not_env": {
     "FX_AI_GATEWAY_API_KEY": "Keychain service name for the AI Gateway API key, not an env var",
+    "FX_API_KEY": "Reserved credential name denied in configured provider env references and passed to WASM via createFxTerminal(); fx never reads it",
     "FX_BIN": "Set for each program and hook to the fx that runs it; fx never reads it",
     "FX_GEMINI_API_KEY": "Keychain service name for the Gemini API key, not an env var",
     "FX_GOOGLE_PENDING_REVOCATIONS_V1": "Keychain service name for Google logins' kept sign-outs, not an env var",
@@ -680,6 +685,7 @@
     "TYPESAFE_BASE_URL",
     "USER",
     "USERPROFILE",
+    "VERCEL_OIDC_TOKEN",
     "VERCEL_TOKEN",
     "VTE_VERSION",
     "WAYLAND_DISPLAY",

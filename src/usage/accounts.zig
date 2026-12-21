@@ -51,6 +51,9 @@ pub const Row = struct {
     /// Every number a built-in account reports: budgets, credits, plan
     /// windows and their resets. Null for a configured connection.
     report: ?Snapshot,
+    /// Account identifier for a connected built-in sign-in, when known.
+    /// Borrowed from `Overview.arena`.
+    account_id: ?[]const u8 = null,
 };
 
 /// Every account's row at one moment. Caller owns it.
@@ -72,6 +75,8 @@ pub const Accounts = struct {
     host: Host,
     dashboards: std.EnumArray(Provider, Dashboard),
     connected: std.EnumSet(Provider) = .empty,
+    /// Owned account ID for each currently connected built-in provider, when known.
+    account_ids: std.EnumArray(Provider, ?[]u8) = .initFill(null),
     /// Owned copies of the configured connections' names.
     configured: [][]u8 = &.{},
     is_open: bool = false,
@@ -89,6 +94,7 @@ pub const Accounts = struct {
     pub fn deinit(self: *Accounts) void {
         self.cancelFetches();
         for (&self.dashboards.values) |*dashboard| dashboard.deinit();
+        freeAccountIdArray(self.gpa, &self.account_ids);
         self.freeConfigured();
         self.* = init(self.gpa, self.host);
     }
@@ -98,8 +104,15 @@ pub const Accounts = struct {
     /// cancels its fetch. Never waits on the network.
     pub fn open(self: *Accounts, connections: Connections) Allocator.Error!void {
         const names = try copyNames(self.gpa, connections.configured);
+        errdefer {
+            for (names) |name| self.gpa.free(name);
+            self.gpa.free(names);
+        }
+        const account_ids = try copyAccountIds(self.gpa, connections);
         self.freeConfigured();
         self.configured = names;
+        freeAccountIdArray(self.gpa, &self.account_ids);
+        self.account_ids = account_ids;
         self.is_open = true;
         for (std.enums.values(Provider)) |provider| {
             const dashboard = self.dashboards.getPtr(provider);
@@ -109,7 +122,13 @@ pub const Accounts = struct {
                     self.connected.remove(provider);
                 },
                 .credential => |credential| {
-                    dashboard.open(credential);
+                    var scoped = credential;
+                    if (scoped.scope != .api_key) {
+                        if (scoped.account_id) |account_id| if (account_id.len > 0) {
+                            scoped.subject = account_id;
+                        };
+                    }
+                    dashboard.open(scoped);
                     self.connected.insert(provider);
                 },
                 .unavailable => |reason| {
@@ -172,12 +191,14 @@ pub const Accounts = struct {
         errdefer for (rows[0..built]) |*row| if (row.report) |*r| r.deinit();
         var it = self.connected.iterator();
         while (it.next()) |provider| {
+            const account_id = if (self.account_ids.get(provider)) |id| try arena.allocator().dupe(u8, id) else null;
             const report = try self.dashboards.getPtr(provider).snapshot(gpa);
             rows[built] = .{
                 .account = .{ .built_in = provider },
                 .status = report.status,
                 .fetched_at_ms = report.fetchedAtMs(),
                 .report = report,
+                .account_id = account_id,
             };
             built += 1;
         }
@@ -199,6 +220,28 @@ pub const Accounts = struct {
         self.configured = &.{};
     }
 };
+
+/// Caller owns each non-null entry and frees the array with `freeAccountIdArray`.
+fn copyAccountIds(gpa: Allocator, connections: Connections) Allocator.Error!std.EnumArray(Provider, ?[]u8) {
+    var copies: std.EnumArray(Provider, ?[]u8) = .initFill(null);
+    errdefer freeAccountIdArray(gpa, &copies);
+    for (std.enums.values(Provider)) |provider| {
+        switch (connections.built_in.get(provider)) {
+            .credential => |credential| if (credential.account_id) |id| if (id.len > 0) {
+                copies.set(provider, try gpa.dupe(u8, id));
+            },
+            .not_connected, .unavailable => {},
+        }
+    }
+    return copies;
+}
+
+fn freeAccountIdArray(gpa: Allocator, ids: *std.EnumArray(Provider, ?[]u8)) void {
+    for (&ids.values) |*slot| {
+        if (slot.*) |id| gpa.free(id);
+        slot.* = null;
+    }
+}
 
 /// Caller owns the result and each name.
 fn copyNames(gpa: Allocator, names: []const []const u8) Allocator.Error![][]u8 {
@@ -781,4 +824,76 @@ test "a sign-in that turns unusable before its queued fetch ran never sends it" 
     var overview = try accounts.snapshot(testing.allocator);
     defer overview.deinit();
     try testing.expect(rowOf(&overview, .grok).?.status == .ready);
+}
+
+test "distinct fx login accounts on the same team do not collide and retain account_id" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var providers: FakeProviders = .{};
+    var accounts = Accounts.init(testing.allocator, providers.host(home));
+    defer accounts.deinit();
+    accounts.dashboards.getPtr(.gateway).inline_fetches = true;
+
+    const first_member: Credential = .{
+        .scope = .member,
+        .bearer = "vca_tok_1",
+        .team = "team_1",
+        .subject = "team_1",
+        .account_id = "acct_test_1",
+        .label = "team-one (fx login)",
+    };
+    const second_member: Credential = .{
+        .scope = .member,
+        .bearer = "vca_tok_2",
+        .team = "team_1",
+        .subject = "team_1",
+        .account_id = "acct_test_2",
+        .label = "team-one (fx login)",
+    };
+
+    var first: Connections = .{};
+    first.built_in.set(.gateway, .{ .credential = first_member });
+    try accounts.open(first);
+    accounts.tick();
+    const first_at = providers.nowMs();
+    const after_first = providers.count(.gateway);
+    try testing.expect(after_first > 0);
+    {
+        var overview = try accounts.snapshot(testing.allocator);
+        defer overview.deinit();
+        const row = rowOf(&overview, .gateway).?;
+        try testing.expectEqual(@as(?i64, first_at), row.fetched_at_ms);
+        try testing.expectEqualStrings("acct_test_1", row.account_id.?);
+    }
+
+    providers.advance(5 * std.time.ms_per_s);
+    var second: Connections = .{};
+    second.built_in.set(.gateway, .{ .credential = second_member });
+    try accounts.open(second);
+    {
+        var overview = try accounts.snapshot(testing.allocator);
+        defer overview.deinit();
+        const row = rowOf(&overview, .gateway).?;
+        try testing.expectEqual(@as(?i64, null), row.fetched_at_ms);
+        try testing.expectEqualStrings("acct_test_2", row.account_id.?);
+    }
+    accounts.tick();
+    const second_at = providers.nowMs();
+    try testing.expect(providers.count(.gateway) > after_first);
+    {
+        var overview = try accounts.snapshot(testing.allocator);
+        defer overview.deinit();
+        const row = rowOf(&overview, .gateway).?;
+        try testing.expectEqual(@as(?i64, second_at), row.fetched_at_ms);
+        try testing.expectEqualStrings("acct_test_2", row.account_id.?);
+    }
+
+    try accounts.open(first);
+    var overview = try accounts.snapshot(testing.allocator);
+    defer overview.deinit();
+    const row = rowOf(&overview, .gateway).?;
+    try testing.expectEqual(@as(?i64, first_at), row.fetched_at_ms);
+    try testing.expectEqualStrings("acct_test_1", row.account_id.?);
 }

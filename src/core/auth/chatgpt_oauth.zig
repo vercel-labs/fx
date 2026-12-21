@@ -359,6 +359,8 @@ pub fn runLogin(
         runtime.deinit(alloc);
     }
     if (!try startSignIn(&runtime, alloc, transport)) return error.ChatGptLoginBusy;
+    var sigint = login_flow.CliInterrupt.Scope.install(.{ .hang_up = true });
+    defer sigint.deinit();
 
     const authorization_url = (try runtime.browserUrlAlloc(alloc)) orelse
         return error.ChatGptAuthorizationUrlMissing;
@@ -372,10 +374,14 @@ pub fn runLogin(
     }
 
     while (true) {
+        if (sigint.caught().stopError()) |stop_err| return endOnInterrupt(&runtime, alloc, stop_err);
         switch (runtime.pollTransition(alloc)) {
             .none => {
                 try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
-                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+                io_mod.getIo().sleep(.fromMilliseconds(50), .awake) catch |err| {
+                    if (sigint.caught().stopError()) |stop_err| return endOnInterrupt(&runtime, alloc, stop_err);
+                    return err;
+                };
             },
             .succeeded => |completion| {
                 var owned = completion;
@@ -383,9 +389,27 @@ pub fn runLogin(
                 return;
             },
             .failed => |err| return err,
-            .cancelled => return error.Cancelled,
+            .cancelled => return sigint.caught().stopError() orelse error.Cancelled,
         }
     }
+}
+
+fn endOnInterrupt(
+    runtime: *login_flow.SignInRuntime,
+    alloc: Allocator,
+    stop_err: error{ Interrupted, TerminalHungUp },
+) !void {
+    if (runtime.cancel(alloc)) return stop_err;
+    // A save that already passed its gate finishes on its own; report its actual outcome.
+    runtime.awaitSave(null);
+    return switch (runtime.pollTransition(alloc)) {
+        .succeeded => |completion| {
+            var owned = completion;
+            owned.deinit(alloc);
+        },
+        .failed => |err| err,
+        .none, .cancelled => stop_err,
+    };
 }
 
 const sign_out = subscription_logout.Provider(chatgpt_session, .codex, revokeToken, "Codex");
@@ -522,7 +546,7 @@ fn settleFailedRefresh(
     debug_trace.logf("auth", "Codex refresh failed reason={t} saved_login={t}", .{ failure, saved_login });
     switch (saved_login) {
         .clear => try retireRefreshSession(mutation),
-        .keep => {},
+        .keep, .mark_ended => {},
         // The new access token was not checked, or not saved, so the login
         // keeps the old one and refreshes again when it is due.
         .keep_with_rotated_token => {
@@ -629,7 +653,8 @@ fn requestRefreshToken(
     }
     if (response.disposition != .accepted) {
         debug_trace.logf("auth", "Codex refresh request rejected status={d}", .{response.status});
-        if (response.refusedByIssuer() and chatGptRefreshRequiresSignIn(response.body)) {
+        const refusal_status = response.status == 400 or response.status == 401;
+        if (refusal_status and try chatGptRefreshRequiresSignIn(alloc, response.body)) {
             return error.CredentialRefreshRejected;
         }
         return error.ChatGptOAuthRequestFailed;
@@ -661,17 +686,14 @@ fn requestRefreshToken(
     };
 }
 
-fn chatGptRefreshRequiresSignIn(body: []const u8) bool {
+fn chatGptRefreshRequiresSignIn(alloc: Allocator, body: []const u8) Allocator.Error!bool {
     const terminal_codes = [_][]const u8{
-        "\"refresh_token_expired\"",
-        "\"refresh_token_reused\"",
-        "\"refresh_token_invalidated\"",
-        "\"invalid_grant\"",
+        "refresh_token_reused",
+        "refresh_token_expired",
+        "refresh_token_invalidated",
+        "invalid_grant",
     };
-    for (terminal_codes) |code| {
-        if (std.mem.find(u8, body, code) != null) return true;
-    }
-    return false;
+    return oauth_transport.hasOAuthErrorCode(alloc, body, true, &terminal_codes);
 }
 
 fn accessTokenExpiresAtMs(alloc: Allocator, token: []const u8) !i64 {
@@ -756,7 +778,7 @@ fn requestAcceptedWithBounds(
     });
     defer response.deinit(alloc);
     if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "ChatGPT OAuth request rejected url={s}", .{url});
+        debug_trace.logf("auth", "ChatGPT OAuth request rejected status={d}", .{response.status});
         return error.ChatGptOAuthRequestFailed;
     }
     return response.takeBody();
@@ -1024,6 +1046,44 @@ test "a Codex refresh that gets a redirect fails as a request and keeps the logi
         }
         var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = body };
         try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(std.testing.allocator, refusal.provider(), "{}"));
+    }
+}
+
+test "a Codex refresh retires only on HTTP 400 or 401 with a parsed terminal JSON error code" {
+    const alloc = std.testing.allocator;
+    const terminal_bodies = [_][]const u8{
+        "{\"error\":\"invalid_grant\"}",
+        "{\"error\":\"refresh_token_reused\"}",
+        "{\"error\":\"refresh_token_expired\"}",
+        "{\"error\":\"refresh_token_invalidated\"}",
+        "{\"error\":{\"code\":\"refresh_token_reused\"}}",
+        "{\"error\":{\"code\":\"refresh_token_expired\"}}",
+        "{\"error\":{\"code\":\"refresh_token_invalidated\"}}",
+        "{\"error\":{\"code\":\"invalid_grant\"}}",
+    };
+    for ([_]u16{ 400, 401 }) |status| {
+        for (terminal_bodies) |body| {
+            var refusal: RefusingTokenEndpoint = .{ .status = status, .body = body };
+            try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(alloc, refusal.provider(), "{}"));
+        }
+    }
+    // Non-400/401 statuses must never retire the login even with invalid_grant.
+    for ([_]u16{ 0, 403, 404, 429, 500, 503 }) |status| {
+        var refusal: RefusingTokenEndpoint = .{ .status = status, .body = "{\"error\":\"invalid_grant\"}" };
+        try std.testing.expectError(error.ChatGptOAuthRequestFailed, requestRefreshToken(alloc, refusal.provider(), "{}"));
+    }
+    // HTML, non-JSON, and unrelated fields must never retire the login even on 400/401.
+    for ([_]u16{ 400, 401 }) |status| {
+        for ([_][]const u8{
+            "<html>\"invalid_grant\"</html>",
+            "{\"error_description\":\"refresh_token_expired\"}",
+            "{\"error\":\"temporarily_unavailable\"}",
+            "{\"error\":{\"message\":\"invalid_grant\"}}",
+            "[]",
+        }) |body| {
+            var refusal: RefusingTokenEndpoint = .{ .status = status, .body = body };
+            try std.testing.expectError(error.ChatGptOAuthRequestFailed, requestRefreshToken(alloc, refusal.provider(), "{}"));
+        }
     }
 }
 

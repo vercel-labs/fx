@@ -267,6 +267,7 @@ const all_keys = [_]Key{
     .{ .name = "context", .where = .project_safe, .kind = .boolean, .description = "Load project instructions such as AGENTS.md" },
     .{ .name = "context_limits", .where = .profile, .kind = .object, .map = true, .description = "Context limits by name, in bytes or off, as --context-limit takes them" },
     .{ .name = "credential_source", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "vercel_oidc_token", "ai_gateway_api_key", "fx_login", "stored_key", "chatgpt_subscription", "grok_subscription", "gemini_api_key", "google_subscription" } }, .description = "The saved credential fx uses; fx login sets it" },
+    .{ .name = "credential_sources", .where = .profile, .kind = .string_map, .map = true, .extra = &.{ .values = &.{ "vercel_oidc_token", "ai_gateway_api_key", "fx_login", "stored_key", "gemini_api_key", "google_subscription" } }, .description = "The saved credential fx uses for each provider, such as {\"gateway\": \"fx_login\", \"google\": \"gemini_api_key\"}" },
     .{ .name = "disabledMcpjsonServers", .where = .profile, .kind = .strings, .workspace_only = true, .description = "Project MCP servers rejected in this workspace; manage them with fx mcp approve and reject" },
     .{ .name = "effort", .where = .profile, .kind = .string_or_null, .description = "Reasoning effort: auto or a name the model supports; null means auto" },
     .{ .name = "enableAllProjectMcpServers", .where = .profile, .kind = .boolean, .workspace_only = true, .description = "Approve every server in this workspace's .mcp.json, also ones added later; set it with /trust, and keep one server off with fx mcp reject" },
@@ -292,8 +293,8 @@ const all_keys = [_]Key{
     .{ .name = "permission_mode", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "ask", "auto", "full-access", "yolo" } }, .description = "How fx handles tool calls that need permission; yolo is an older name for full-access" },
     .{ .name = "prompt_history", .where = .profile, .kind = .switches, .extra = &.{ .children = &.{"enabled"}, .child_descriptions = &.{"Save prompts and slash commands for input history"} }, .description = "Input history" },
     .{ .name = "provider", .where = .profile, .kind = .string, .description = "The service for model requests: gateway, google, codex, grok, or a name under providers" },
-    .{ .name = "provider_order", .where = .project_safe, .kind = .strings, .extra = &.{ .max_items = provider_order.max_entries }, .description = "Preferred AI Gateway providers, in order" },
-    .{ .name = "provider_strict", .where = .project_safe, .kind = .boolean, .description = "Send AI Gateway model requests only to the providers in provider_order; web search backends are search engines, not providers, so it does not limit them" },
+    .{ .name = "provider_order", .where = .profile, .kind = .strings, .extra = &.{ .max_items = provider_order.max_entries }, .description = "Preferred AI Gateway providers, in order" },
+    .{ .name = "provider_strict", .where = .profile, .kind = .boolean, .description = "Send AI Gateway model requests only to the providers in provider_order; web search backends are search engines, not providers, so it does not limit them" },
     .{ .name = "providers", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "Named custom model connections" },
     .{ .name = "review_model", .where = .profile, .kind = .string, .description = "The AI Gateway model that reviews actions in auto mode" },
     .{ .name = "rex_resume_rule", .where = .profile, .kind = .boolean, .description = "Add fx's resume command to Rex's config, so Rex reopens sessions after a restart" },
@@ -698,7 +699,8 @@ test "project files ignore profile keys but not project-safe or retired ones" {
     try std.testing.expect(ignoredInProject("experimental"));
     try std.testing.expect(ignoredInProject("shortcuts"));
     try std.testing.expect(!ignoredInProject("max_agent_steps"));
-    try std.testing.expect(!ignoredInProject("provider_order"));
+    try std.testing.expect(ignoredInProject("provider_order"));
+    try std.testing.expect(ignoredInProject("provider_strict"));
     try std.testing.expect(!ignoredInProject("maxxing_mode"));
     try std.testing.expect(!ignoredInProject("not_a_setting"));
 }

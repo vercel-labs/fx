@@ -46,6 +46,8 @@
 #   a-keyed-in-old-item   the keyed store reuses the old record's name       NoLostLogin
 #   b-stale-index         the index is written from a copy read before the
 #                         index lock                                         NoLostLogin
+#   b-stale-pin           KeyMutation skips VerifyPinned after acquiring
+#                         cred.lock when entry[k] moved or vanished          NoStalePin
 #   b-watch-one-key       a process watches only its first chat's key        NoStuckChat
 #   b-watch-one-key-live  the same, as the liveness rule sees it             SignInReachesAll
 #   b-copy-legacy         migration copies the old record and keeps it       NoSpentRefresh
@@ -216,7 +218,7 @@ set -eu
 
 LPT=LoginPerTeam
 LPT_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
-$LPT-mutant-b-stale-index $LPT-mutant-b-watch-one-key $LPT-mutant-b-watch-one-key-live
+$LPT-mutant-b-stale-index $LPT-mutant-b-stale-pin $LPT-mutant-b-watch-one-key $LPT-mutant-b-watch-one-key-live
 $LPT-mutant-b-copy-legacy $LPT-mutant-b-move-legacy $LPT-mutant-b-pick-rewrites-legacy $LPT-mutant-b-unreadable-ended
 $LPT-mutant-b-switch-all-every-chat $LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-sign-in-writes-other-account
 $LPT-mutant-b-legacy-fallback-any-key $LPT-mutant-b-resume-moves-process
@@ -238,7 +240,7 @@ $LPT-witness-b-kept-turn-token $LPT-witness-b-turn-stop"
 # The planted bugs of the login store itself, which one login key per fx
 # process already has to catch. The others need a key per chat or a resume.
 LPT_STORE_MUTANTS="$LPT-mutant-a-replace-store $LPT-mutant-a-key-lock $LPT-mutant-a-keyed-in-old-item
-$LPT-mutant-b-stale-index $LPT-mutant-b-sign-in-writes-other-account $LPT-mutant-b-copy-legacy
+$LPT-mutant-b-stale-index $LPT-mutant-b-stale-pin $LPT-mutant-b-sign-in-writes-other-account $LPT-mutant-b-copy-legacy
 $LPT-mutant-b-move-legacy $LPT-mutant-b-pick-rewrites-legacy $LPT-mutant-b-legacy-fallback-any-key
 $LPT-mutant-b-unreadable-ended $LPT-mutant-b-team-pick-copies-token $LPT-mutant-b-switch-all-every-chat
 $LPT-mutant-b-skip-account-check $LPT-mutant-b-trust-missing-account
@@ -339,6 +341,7 @@ LoginPerTeamMC LoginPerTeam-mutant-a-replace-store NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-a-key-lock NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-a-keyed-in-old-item NoLostLogin
 LoginPerTeamMC LoginPerTeam-mutant-b-stale-index NoLostLogin
+LoginPerTeamMC LoginPerTeam-mutant-b-stale-pin NoStalePin
 LoginPerTeamMC LoginPerTeam-mutant-b-watch-one-key NoStuckChat
 LoginPerTeamMC LoginPerTeam-mutant-b-watch-one-key-live temporal
 LoginPerTeamMC LoginPerTeam-mutant-b-copy-legacy NoSpentRefresh

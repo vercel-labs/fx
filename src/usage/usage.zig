@@ -988,6 +988,10 @@ const Job = struct {
             .team = self.team,
             .account_id = self.account_id,
         }) orelse return false;
+        if (fresh.len == 0 or std.mem.eql(u8, fresh, self.bearer)) {
+            secret.zeroAndFree(dashboard.gpa, fresh);
+            return false;
+        }
         self.rejected = self.bearer;
         self.bearer = fresh;
         return true;
@@ -997,11 +1001,32 @@ const Job = struct {
 fn runJob(dashboard: *Dashboard, job_value: Job) void {
     var job = job_value;
     defer job.deinit(dashboard.gpa);
-    var outcome = fetchAll(dashboard, &job);
+    var credits_refused = false;
+    var outcome = fetchAll(dashboard, &job, &credits_refused);
     // Another fx process may have renewed the sign-in since fx read it, and
     // the provider then refuses the old token: one more fetch with the new one.
-    if (outcome == .failed and outcome.failed == .refused and job.renew(dashboard)) {
-        outcome = fetchAll(dashboard, &job);
+    const report_refused = outcome == .failed and outcome.failed == .refused;
+    if (report_refused) {
+        if (job.renew(dashboard)) {
+            credits_refused = false;
+            outcome = fetchAll(dashboard, &job, &credits_refused);
+        }
+    } else if (outcome != .cancelled and credits_refused and job.renew(dashboard)) {
+        // `/credits` is fetched before `/v1/report` so a 403 report refusal
+        // (for example on a Hobby team) cannot mask a 401 from `/credits`.
+        // Reload and retry `/credits` once even when `/v1/report` did not fail
+        // with 401.
+        var retry_run: Run = .{ .dashboard = dashboard, .job = &job };
+        defer retry_run.deinit();
+        if (fetchTokenPass(&retry_run)) |answer| {
+            dashboard.publishTokenPass(&job, answer);
+        } else |_| if (retry_run.stop == .cancelled) {
+            switch (outcome) {
+                .stored => |*owned| owned.deinit(),
+                else => {},
+            }
+            outcome = .cancelled;
+        }
     }
     dashboard.finishJob(&job, outcome);
 }
@@ -1011,6 +1036,7 @@ const Run = struct {
     dashboard: *Dashboard,
     job: *const Job,
     stop: Outcome = .cancelled,
+    credits_refused: bool = false,
     parts: std.ArrayList(report.Rows) = .empty,
     codex_part: ?codex.Owned = null,
     profile_part: ?codex.ProfileOwned = null,
@@ -1043,9 +1069,12 @@ const Run = struct {
     }
 };
 
-fn fetchAll(dashboard: *Dashboard, job: *const Job) Outcome {
+fn fetchAll(dashboard: *Dashboard, job: *const Job, credits_refused_out: *bool) Outcome {
     var run: Run = .{ .dashboard = dashboard, .job = job };
-    defer run.deinit();
+    defer {
+        credits_refused_out.* = run.credits_refused;
+        run.deinit();
+    }
     const fetched = collect(&run) catch return run.stop;
     // A cancel that came after the last request still stores nothing, as
     // `deinit` and `waitForFetchUnless` expect.
@@ -1091,7 +1120,12 @@ fn collect(run: *Run) error{Stop}!cache.Entry {
     // The Token Pass is extra, and comes first so that a refused report (a
     // Hobby team) cannot stop it: a failure here keeps the rest of the fetch
     // (`tests/tla/usage/TokenPassUsage.tla` CreditsSurviveReportRefusal).
-    if (fetchTokenPass(run)) |answer| run.dashboard.publishTokenPass(job, answer) else |_| try run.keepGoingUnlessCancelled();
+    if (fetchTokenPass(run)) |answer| {
+        run.dashboard.publishTokenPass(job, answer);
+    } else |_| {
+        if (run.stop == .failed and run.stop.failed == .refused) run.credits_refused = true;
+        try run.keepGoingUnlessCancelled();
+    }
     var fetched: cache.Entry = .{
         .today = .{ .day = job.plan.day, .at_ms = job.started_ms, .models = try fetchRows(run, job.plan.todayRange()) },
     };
@@ -4009,4 +4043,30 @@ test "token pass usage: an answer is kept in memory only, never in the usage cac
     }
     other_gateway.held.store(false, .release);
     other.waitForFetch();
+}
+
+test "token pass usage: /credits 401 still reloads and retries once when /v1/report returns 403" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var gateway: FakeGateway = .{
+        .refused_bearer = member.bearer,
+        .renewed_bearer = "vca_renewed",
+        .fail_match = "/v1/report",
+        .fail_status = 403,
+        .credits_body = base_pass_body,
+    };
+    var dashboard = Dashboard.init(testing.allocator, gateway.host(home));
+    defer dashboard.deinit();
+
+    dashboard.open(member);
+    dashboard.waitForFetch();
+    var snap = try dashboard.snapshot(testing.allocator);
+    defer snap.deinit();
+    try testing.expectEqual(Status{ .failed = .not_available }, snap.status);
+    try testing.expectEqual(@as(usize, 1), gateway.renewals);
+    try testing.expectEqual(@as(usize, 2), gateway.credits_count);
+    try testing.expectEqual(@as(usize, 1), gateway.count);
+    try testing.expectEqualStrings("3.75", snap.token_pass.?.usage.?.remaining.?);
 }

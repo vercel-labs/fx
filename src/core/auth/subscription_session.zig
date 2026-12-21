@@ -109,6 +109,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
                 }
                 const text = try stringify(alloc, session);
                 defer secret.zeroAndFree(alloc, text);
+                try validateSerialized(alloc, text);
                 try io_mod.durableReplaceVerified(alloc, &self.fx_dir, spec.auth_file_name, text);
             }
 
@@ -276,6 +277,18 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             try text_utils.writeJsonCompact(session.account_id, &out.writer);
             try out.writer.writeAll("}\n");
             return out.toOwnedSlice();
+        }
+
+        /// Checks that serialized bytes fit `max_auth_file_bytes` and round-trip
+        /// through `parse` in wiped memory before persisting them.
+        fn validateSerialized(alloc: Allocator, text: []const u8) !void {
+            if (text.len > max_auth_file_bytes) return invalid_session;
+            var wiping: secret.Wiping = .init(alloc);
+            var parsed = parse(wiping.allocator(), text) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return invalid_session,
+            };
+            parsed.deinit(wiping.allocator());
         }
 
         fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) ![]u8 {
@@ -486,4 +499,62 @@ test "a subscription auth file of exactly max_auth_file_bytes loads" {
     var loaded = (try TestStore.loadFromDir(alloc, &tmp.dir)).?;
     defer loaded.deinit(alloc);
     try std.testing.expectEqualStrings("access", loaded.access_token);
+}
+
+test "subscription session save validates size limit and round-trip parse before writing" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // Compute exact access_token length so serialized bytes equal max_auth_file_bytes.
+    const base_session: TestStore.Session = .{
+        .access_token = @constCast("a"),
+        .refresh_token = @constCast("refresh"),
+        .expires_at_ms = 1234,
+        .account_id = @constCast("acct_test_1"),
+    };
+    const base_text = try TestStore.stringify(alloc, base_session);
+    defer secret.zeroAndFree(alloc, base_text);
+    const exact_len = 1 + (max_auth_file_bytes - base_text.len);
+
+    const exact_token = try alloc.alloc(u8, exact_len);
+    defer secret.zeroAndFree(alloc, exact_token);
+    @memset(exact_token, 'a');
+    @memcpy(exact_token[0.."SECRET_MARK".len], "SECRET_MARK");
+
+    const over_token = try alloc.alloc(u8, exact_len + 1);
+    defer secret.zeroAndFree(alloc, over_token);
+    @memset(over_token, 'b');
+
+    // One byte over the limit is rejected without creating the auth file.
+    var over_session = base_session;
+    over_session.access_token = over_token;
+    try std.testing.expectError(error.InvalidTestAuthSession, TestStore.saveNewSession(alloc, over_session));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, ".fx/test-auth.json", .{}));
+
+    // Empty access_token fails round-trip parse before writing.
+    var empty_session = base_session;
+    empty_session.access_token = @constCast("");
+    try std.testing.expectError(error.InvalidTestAuthSession, TestStore.saveNewSession(alloc, empty_session));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, ".fx/test-auth.json", .{}));
+
+    // Exactly max_auth_file_bytes succeeds, loads back, and wipes validation buffers.
+    var exact_session = base_session;
+    exact_session.access_token = exact_token;
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    try TestStore.saveNewSession(scan.allocator(), exact_session);
+    try scan.expectWiped();
+
+    var loaded = (try TestStore.load(alloc)) orelse return error.TestUnexpectedResult;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(exact_len, loaded.access_token.len);
+    try std.testing.expectEqualStrings("acct_test_1", loaded.account_id);
 }

@@ -55,7 +55,7 @@
 //! - `current_state`: `session_id`, `session_dir`, `agent_step_limit`,
 //!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`,
 //!   `instances` (the number of open instances, each a chat); `auth`
-//!   {`source`, `refreshable`, `gateway_team`}; `process` {`pid`, `open_fds`,
+//!   {`source`, `refreshable`, `gateway_team`, `auth_mode`, `login_storage`}; `process` {`pid`, `open_fds`,
 //!   and `memory` {`pid`, `ppid`, `rss_kib`, `vsz_kib`, `elapsed`, `stat`}, or
 //!   `memory_lines` with the `ps` output when it has another shape; `ps` gets
 //!   2 seconds. A crash report writes `memory` as {`status`: `unavailable`}
@@ -547,6 +547,9 @@ const model_catalog_problems_shown: usize = 3;
 const sign_in_problems_shown: usize = 3;
 const output_limit_problems_shown: usize = 5;
 const trace_tail_bytes: usize = 6 * 1024;
+const trace_line_preview_bytes: usize = 1024;
+const trace_line_search_cap_bytes: usize = 64 * 1024;
+const trace_line_truncated_marker = "... [truncated]";
 const trace_max_lines: usize = 80;
 
 const OptText = struct { v: []const u8 };
@@ -1209,7 +1212,7 @@ fn takeSnapshot(alloc: std.mem.Allocator, app: anytype, fatal: ?anyerror) !Snaps
     try writeRendererState(r, app, &secrets, &masking);
     try writeRendererEvents(r);
     try writeTranscript(r, transcript);
-    const trace_log_path: ?[]u8 = if (traceLogPath()) |path| try alloc.dupe(u8, path) else null;
+    const trace_log_path: ?[]u8 = try traceLogPathAlloc(alloc);
     errdefer if (trace_log_path) |path| alloc.free(path);
     if (trace_log_path != null) holes.add(.trace_log);
     const workspace_root = try alloc.dupe(u8, app.workspace_root);
@@ -1340,9 +1343,10 @@ const Holes = struct {
 };
 
 /// The trace log path a report names: only a path that a trace actually opened.
-/// A refused path is never reported, even when `FX_TRACE_LOG` names it.
-fn traceLogPath() ?[]const u8 {
-    return debug_trace.activeLogPath();
+/// A refused path is never reported, even when `FX_TRACE_LOG` names it. Caller
+/// owns the returned slice and frees it with `alloc`.
+fn traceLogPathAlloc(alloc: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
+    return debug_trace.activeLogPathAlloc(alloc);
 }
 
 fn writeHeader(r: *Records, fx_version: []const u8, now_ms: i64) !void {
@@ -1497,7 +1501,10 @@ noinline fn writeCurrentState(r: *Records, app: anytype) !Snapshot.Span {
         });
     }
     try r.boolean("fx_trace", envTruthy("FX_TRACE"));
-    if (traceLogPath()) |path| try r.masked("trace_log", path);
+    if (try traceLogPathAlloc(r.arena)) |path| {
+        defer r.arena.free(path);
+        try r.masked("trace_log", path);
+    }
     if (comptime agents.hasAgentField(App, "stream")) {
         const stream = &agent.stream;
         try r.writeObject("stream", .{
@@ -1536,15 +1543,62 @@ fn envTruthy(name: []const u8) bool {
         std.ascii.eqlIgnoreCase(trimmed, "on");
 }
 
+/// Reports whether the active `fx_login` session uses the keyed login store
+/// (`"keyed"`), the legacy single-record `auth.json` layout (`"legacy"`), or
+/// neither (`"none"`), using only in-memory auth state and no secrets.
+fn authLoginStorageStatus(app: anytype, is_host_managed: bool) []const u8 {
+    if (is_host_managed) return "none";
+    const Auth = @TypeOf(app.auth);
+    const active_source = app.auth.view().active_source;
+    if (comptime @hasDecl(Auth, "credentialFailure")) {
+        if (app.auth.credentialFailure()) |failure| {
+            if (failure.source == .fx_login and
+                (failure.reason == .verification_required or failure.older_fx_changed_login or failure.account_check_unavailable))
+            {
+                return "legacy";
+            }
+        }
+    }
+    if (active_source != .fx_login) return "none";
+    if (comptime @hasDecl(Auth, "routeBinding") and !@typeInfo(@TypeOf(app)).pointer.attrs.@"const") {
+        const binding = app.auth.routeBinding();
+        const home = io_mod.homeDir();
+        const io = io_mod.getIo();
+        binding.mutex.lockUncancelable(io);
+        const is_bound = if (home) |dir|
+            binding.bound and std.mem.eql(u8, binding.home[0..binding.home_len], dir)
+        else
+            false;
+        const is_legacy = is_bound and (binding.old_account != null or
+            binding.old_account_uncheckable or
+            binding.old_team.id != null or
+            binding.old_team.slug != null or
+            std.mem.eql(u8, binding.key.slice(), "_"));
+        binding.mutex.unlock(io);
+        if (is_legacy) return "legacy";
+        if (is_bound) return "keyed";
+    }
+    return "legacy";
+}
+
 /// Writes the `auth` object of `current_state`.
 fn writeAuthState(r: *Records, app: anytype) !void {
     const App = @TypeOf(app.*);
     if (comptime !@hasField(App, "auth")) return;
+    const Auth = @TypeOf(app.auth);
     const auth_view = app.auth.view();
+    const is_host_managed = if (comptime @hasDecl(Auth, "isHostManaged"))
+        app.auth.isHostManaged()
+    else if (comptime @hasDecl(Auth, "authMode"))
+        app.auth.authMode() == .host_managed
+    else
+        false;
     try r.writeObject("auth", .{
         .source = auth_view.activeSourceLabel(),
         .refreshable = auth_view.refreshable,
         .gateway_team = auth_view.gatewayTeamStatus().label(),
+        .auth_mode = textVal(if (is_host_managed) "host-managed" else "standard"),
+        .login_storage = textVal(authLoginStorageStatus(app, is_host_managed)),
     });
 }
 
@@ -4292,19 +4346,81 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
         try lines.append(r.arena, trimmed);
     }
     const start = lines.items.len -| trace_max_lines;
+    const oversized_preview: ?[]const u8 = if (offset > 0 and lines.items.len == 0)
+        try readOversizedTraceLinePreview(r.arena, file, offset, buf[0..n])
+    else
+        null;
+    const emitted_lines = (lines.items.len - start) + @intFromBool(oversized_preview != null);
 
     try r.writeRecord("trace_log", .{
         .path = maskedVal(path),
         .bytes = n,
         // Either limit leaves out older lines: the byte read that starts after the file's start, or the line cap.
         .older_lines_cut = offset > 0 or start > 0,
-        .lines = lines.items.len - start,
+        .lines = emitted_lines,
     });
+    if (oversized_preview) |preview| {
+        try r.writeRecord("trace_log_line", .{ .text = preview });
+        return;
+    }
     for (lines.items[start..]) |line| {
         try r.writeRecord("trace_log_line", .{
             .text = try neutralized(r.arena, try text_utils.maskSecretsCutShort(r.arena, line)),
         });
     }
+}
+
+/// Builds a bounded, masked, terminal-safe preview of a trailing trace line
+/// that exceeded `trace_tail_bytes` so it is never silently dropped (`F-054b`,
+/// `J-25`, `RULES.md` R3.7, R4.6, R4.8).
+fn readOversizedTraceLinePreview(
+    arena: std.mem.Allocator,
+    file: std.Io.File,
+    tail_offset: u64,
+    tail: []const u8,
+) std.mem.Allocator.Error!?[]const u8 {
+    const trimmed_tail = std.mem.trimEnd(u8, tail, " \t\r\n");
+    if (trimmed_tail.len == 0) return null;
+    if (std.mem.findScalarLast(u8, trimmed_tail, '\n') != null) return null;
+    const line_end: u64 = tail_offset + trimmed_tail.len;
+
+    // Scan backwards (bounded) to the start of the line so secret prefixes are
+    // visible to `maskSecretsCutShort` before we truncate.
+    const io = io_mod.getIo();
+    var search_end: u64 = tail_offset;
+    var scanned: usize = 0;
+    var chunk: [4096]u8 = undefined;
+    var line_start: ?u64 = null;
+    while (search_end > 0 and scanned < trace_line_search_cap_bytes) {
+        const remaining_cap = trace_line_search_cap_bytes - scanned;
+        const step: usize = @intCast(@min(@as(u64, @min(chunk.len, remaining_cap)), search_end));
+        const pos = search_end - step;
+        const got = file.readPositionalAll(io, chunk[0..step], pos) catch return null;
+        if (got == 0) return null;
+        if (std.mem.findScalarLast(u8, chunk[0..got], '\n')) |nl| {
+            line_start = pos + nl + 1;
+            break;
+        }
+        search_end = pos;
+        scanned += got;
+    }
+    if (line_start == null and search_end == 0) line_start = 0;
+    const start = line_start orelse {
+        return try arena.print("[trace line exceeds {d} bytes]{s}", .{ trace_tail_bytes, trace_line_truncated_marker });
+    };
+    if (start >= line_end) return null;
+    const read_len: usize = @intCast(@min(line_end - start, trace_tail_bytes));
+    const head = try arena.alloc(u8, read_len);
+    const got = file.readPositionalAll(io, head, start) catch return null;
+    if (got == 0) return null;
+    const masked = try text_utils.maskSecretsCutShort(arena, head[0..got]);
+    const clean = neutralized(arena, masked) catch return null;
+    const encoded = try text_utils.encodeTerminalSafe(arena, clean, trace_line_preview_bytes);
+    const base = if (encoded.truncated and std.mem.endsWith(u8, encoded.bytes, "..."))
+        encoded.bytes[0 .. encoded.bytes.len - 3]
+    else
+        encoded.bytes;
+    return try arena.print("{s}{s}", .{ base, trace_line_truncated_marker });
 }
 
 fn traceFilePermissions() std.Io.File.Permissions {
@@ -5753,7 +5869,9 @@ test "trace renderer events are available without opt-in file logging" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writeRendererEvents(&w.records);
-    try std.testing.expect(debug_trace.activeLogPath() == null);
+    const active_log = try debug_trace.activeLogPathAlloc(std.testing.allocator);
+    defer if (active_log) |path| std.testing.allocator.free(path);
+    try std.testing.expect(active_log == null);
 
     var trace = try w.trace();
     defer trace.deinit();
@@ -6903,6 +7021,13 @@ test "trace auth state keeps missing and loaded status text" {
     const alloc = std.testing.allocator;
     const auth_runtime = @import("../auth/auth_runtime.zig");
     const credentials = @import("../auth/credentials.zig");
+    io_mod.resetEnvironForTest();
+    defer io_mod.resetEnvironForTest();
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", "/Users/example");
+    io_mod.setEnvironMap(&env);
+
     var app = struct { auth: auth_runtime.Runtime = .{} }{};
     defer app.auth.deinit(alloc);
 
@@ -6912,7 +7037,7 @@ test "trace auth state keeps missing and loaded status text" {
     try writeAuthState(&missing.records, &app);
     try missing.records.end();
     try std.testing.expectEqualStrings(
-        "{\"type\":\"current_state\",\"auth\":{\"source\":\"missing\",\"refreshable\":false,\"gateway_team\":\"unknown\"}}\n",
+        "{\"type\":\"current_state\",\"auth\":{\"source\":\"missing\",\"refreshable\":false,\"gateway_team\":\"unknown\",\"auth_mode\":\"standard\",\"login_storage\":\"none\"}}\n",
         missing.out.written(),
     );
 
@@ -6928,9 +7053,45 @@ test "trace auth state keeps missing and loaded status text" {
     try writeAuthState(&loaded.records, &app);
     try loaded.records.end();
     try std.testing.expectEqualStrings(
-        "{\"type\":\"current_state\",\"auth\":{\"source\":\"fx login\",\"refreshable\":true,\"gateway_team\":\"unset\"}}\n",
+        "{\"type\":\"current_state\",\"auth\":{\"source\":\"fx login\",\"refreshable\":true,\"gateway_team\":\"unset\",\"auth_mode\":\"standard\",\"login_storage\":\"legacy\"}}\n",
         loaded.out.written(),
     );
+
+    app.auth.routeBinding().clear();
+    const keyed_token = try alloc.dupe(u8, "token-keyed");
+    errdefer alloc.free(keyed_token);
+    const keyed_account = try alloc.dupe(u8, "acct_example");
+    errdefer alloc.free(keyed_account);
+    const keyed_team = try alloc.dupe(u8, "team_example");
+    var keyed_cred = credentials.Credential{
+        .token = keyed_token,
+        .source = .fx_login,
+        .account_id = keyed_account,
+        .team_id = keyed_team,
+    };
+    defer keyed_cred.deinit(alloc);
+    _ = app.auth.adoptCredential(alloc, &keyed_cred);
+    const keyed = try TestWriter.create();
+    defer keyed.destroy();
+    try keyed.records.begin("current_state");
+    try writeAuthState(&keyed.records, &app);
+    try keyed.records.end();
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"current_state\",\"auth\":{\"source\":\"fx login\",\"refreshable\":true,\"gateway_team\":\"set\",\"auth_mode\":\"standard\",\"login_storage\":\"keyed\"}}\n",
+        keyed.out.written(),
+    );
+
+    app.auth.auth_mode = .host_managed;
+    const hosted = try TestWriter.create();
+    defer hosted.destroy();
+    try hosted.records.begin("current_state");
+    try writeAuthState(&hosted.records, &app);
+    try hosted.records.end();
+    try std.testing.expectEqualStrings(
+        "{\"type\":\"current_state\",\"auth\":{\"source\":\"host managed\",\"refreshable\":false,\"gateway_team\":\"set\",\"auth_mode\":\"host-managed\",\"login_storage\":\"none\"}}\n",
+        hosted.out.written(),
+    );
+    try expectNotIn(hosted.out.written(), "token-keyed");
 }
 
 test "trace session title reports the retained generation outcome" {
@@ -10467,6 +10628,42 @@ test "trace log tail keeps the newest lines, masked, and skips logs it cannot re
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
 }
 
+test "trace log emits a bounded masked preview for a trailing line exceeding 6 KiB" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const huge_path = try alloc.print("{s}/huge.log", .{dir});
+    defer alloc.free(huge_path);
+
+    {
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        try buf.writer.writeAll("earlier line\n");
+        try buf.writer.writeAll("start \x1b[31mred AI_GATEWAY_API_KEY=secretvalue123456 ");
+        for (0..trace_tail_bytes + 512) |_| try buf.writer.writeByte('z');
+        try buf.writer.writeByte('\n');
+        var file = try tmp.dir.createFile(io_mod.getIo(), "huge.log", .{});
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), buf.written());
+    }
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeTraceLog(&w.records, huge_path);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const summary = try trace.one("trace_log");
+    try std.testing.expectEqual(@as(i64, 1), try testInt(summary, "lines"));
+    try std.testing.expect(try testBool(summary, "older_lines_cut"));
+    const preview = try testString(try trace.nth("trace_log_line", 0), "text");
+    try expectStartsWith(preview, "start \\x1b[31mred AI_GATEWAY_API_KEY=[redacted] ");
+    try std.testing.expect(std.mem.endsWith(u8, preview, trace_line_truncated_marker));
+    try std.testing.expect(preview.len <= trace_line_preview_bytes + trace_line_truncated_marker.len);
+    try expectNotIn(w.out.written(), "secretvalue123456");
+}
+
 /// Seeded text made of pieces that stress JSON escaping, UTF-8 repair, and
 /// secret masking, with an occasional raw byte.
 fn randomTraceText(random: std.Random, buf: []u8) []const u8 {
@@ -10913,8 +11110,12 @@ test "trace log path for a report never falls back to a refused FX_TRACE_LOG" {
 
     // Configuring refuses the FIFO without blocking, so no file sink is active.
     try debug_trace.configureForTest(alloc, fifo);
-    try std.testing.expectEqual(@as(?[]const u8, null), debug_trace.activeLogPath());
-    try std.testing.expectEqual(@as(?[]const u8, null), traceLogPath());
+    const active = try debug_trace.activeLogPathAlloc(alloc);
+    defer if (active) |path| alloc.free(path);
+    try std.testing.expectEqual(@as(?[]u8, null), active);
+    const report_path = try traceLogPathAlloc(alloc);
+    defer if (report_path) |path| alloc.free(path);
+    try std.testing.expectEqual(@as(?[]u8, null), report_path);
 }
 
 test "golden byte-exact JSONL for trace_report record emitters" {

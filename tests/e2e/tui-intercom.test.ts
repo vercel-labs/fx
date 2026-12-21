@@ -66,10 +66,10 @@ test("experimental.intercom is on only when the profile's own settings.json hold
       stderr: `fx: ~/.fx/settings.json: experimental.intercom is ignored, since ${shown} isn't true or false, so Intercom stays off; other settings still load\n`,
     });
   }
-  // An experimental group that is not an object still makes fx ignore the
-  // file, as for every switch. A file that is not JSON at all is covered by
-  // the loader's own test, since `fx config` refuses to read it.
-  expect(await resolved('{"experimental":true}')).toEqual({ ...off, stderr: "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" });
+  // An experimental group that is not an object is ignored on its own while
+  // other settings still load (User #5). A file that is not JSON at all is
+  // covered by the loader's own test, since `fx config` refuses to read it.
+  expect(await resolved('{"experimental":true}')).toEqual({ ...off, stderr: "fx: ~/.fx/settings.json: experimental is ignored, and other settings still load; fx can't use its value\n" });
 
   // A repository's .fx.json never changes it, and fx says so.
   expect(await resolved(null, '{"experimental":{"intercom":true}}')).toEqual({

@@ -761,6 +761,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         saved.history,
         saved.permission_state,
     );
+    session_rt.setSavedCredentialIdentity(saved.credential_identity);
 
     try server.releaseActiveSession(state);
     const start = server.loadStartingMode(state, alloc);
@@ -1044,6 +1045,7 @@ fn handleRestoreSession(
         durable.history,
         durable.permission_state,
     );
+    session_rt.setSavedCredentialIdentity(durable.credential_identity);
     // Read before the active session is released, so an unreadable prompt
     // fails this restore without replacing a different active session. A
     // same-session `cwd` rebind has already released it above.

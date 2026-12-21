@@ -6,6 +6,7 @@ pub const permission_reviewer = @import("gateway/permission_reviewer.zig");
 
 const api_key_validator_contract = @import("../core/auth/api_key_validator.zig");
 const agent_stream_provider_contract = @import("../core/agent/stream_provider.zig");
+const auth_runtime = @import("../core/auth/auth_runtime.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const secret = @import("../core/auth/secret.zig");
@@ -800,13 +801,19 @@ fn streamAgentCompletion(
             error.SubscriptionCredentialCannotAuthorizeGateway,
         );
     }
+    if (credential_source != .host_managed and credentials.gatewayEndpointRefuses(credential_source)) {
+        return agent_stream_provider_contract.failResult(error.GatewayEndpointInUse);
+    }
+    const file = gateway_endpoint.requestFile();
+    const fresh = if (credential_source != .host_managed and gateway_endpoint.isSet())
+        try gateway_endpoint.loadKey(alloc)
+    else
+        null;
+    defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     const payload = request.prepared_request_body orelse
         try buildAgentRequest(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     var events = request.events;
-    const file = gateway_endpoint.requestFile();
-    const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
-    defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     const stream_request = gateway_client.StreamRequest{
         .api_key = fresh orelse request.credential.secret(),
         .team = request.credential.tenant(),
@@ -866,7 +873,7 @@ fn streamAgentCompletion(
         // made from the masked body, so no copy of the key outlives the masker.
         const kind = gatewayFailureKind(alloc, result.status, result.err_body);
         const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, stream_request.api_key) else null;
-        const renewed = if (result.status == .unauthorized and file != null)
+        const renewed = if (result.status == .unauthorized and file != null and fresh != null)
             gateway_endpoint.changed(alloc, file.?, fresh.?) catch false
         else
             false;
@@ -1179,16 +1186,17 @@ fn fetchCredits(
     }
     // While gateway_endpoint is set, no other credential goes to the
     // Gateway, such as a saved login's team check.
-    if (input.credential != null and credentials.gatewayEndpointRefuses(input.credential_source)) {
+    if (input.credential_source != .host_managed and credentials.gatewayEndpointRefuses(input.credential_source)) {
         return creditsErrorSnapshot(alloc, gateway_endpoint.inUseNote().?);
     }
     var local_cancel = std.atomic.Value(bool).init(false);
-    const fresh = if (gateway_endpoint.requestFile()) |name| gateway_endpoint.loadKeyFile(alloc, name) catch |err|
+    const fresh = if (input.credential_source != .host_managed and gateway_endpoint.isSet()) gateway_endpoint.loadKey(alloc) catch |err|
         return creditsErrorSnapshot(alloc, gateway_endpoint.failureText(err) orelse "Could not read the bearer token file.") else null;
     defer if (fresh) |key| secret.zeroAndFree(alloc, key);
-    return fetchCreditsWithFetch(
+    return fetchCreditsWithSource(
         alloc,
         fresh orelse input.credential,
+        input.credential_source,
         input.tenant,
         input.cancel_flag orelse &local_cancel,
         gateway_client.fetchGatewayGetResultCancellable,
@@ -1241,6 +1249,18 @@ fn fetchCreditsWithFetch(
     fetch_fn: FetchGatewayGetResultFn,
     wait_fn: CreditsRetryWaitFn,
 ) output_contracts.CreditsSnapshot {
+    return fetchCreditsWithSource(alloc, api_key, null, gateway_team, cancel_flag, fetch_fn, wait_fn);
+}
+
+fn fetchCreditsWithSource(
+    alloc: Allocator,
+    api_key: ?[]const u8,
+    credential_source: ?credentials.Source,
+    gateway_team: ?[]const u8,
+    cancel_flag: *std.atomic.Value(bool),
+    fetch_fn: FetchGatewayGetResultFn,
+    wait_fn: CreditsRetryWaitFn,
+) output_contracts.CreditsSnapshot {
     var team_path: ?[]u8 = null;
     defer if (team_path) |path| alloc.free(path);
     if (gateway_team) |team| {
@@ -1253,29 +1273,85 @@ fn fetchCreditsWithFetch(
         }
     }
 
-    var retried = false;
-    var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
-        // An answer over the reader's cap is malformed, as for the catalog.
-        const malformed = err == error.GatewayJsonResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
-        debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
-        return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
-    };
-    defer result.deinit(alloc);
+    const Attempt = struct {
+        alloc: Allocator,
+        path: []const u8,
+        credential_source: ?credentials.Source,
+        gateway_team: ?[]const u8,
+        cancel_flag: *std.atomic.Value(bool),
+        fetch_fn: FetchGatewayGetResultFn,
+        wait_fn: CreditsRetryWaitFn,
+        calls: usize = 0,
+        retried: bool = false,
+        reload_failed: bool = false,
+        result: ?gateway_client.GetResult = null,
 
-    const replacement = if (result.status == .unauthorized and !cancel_flag.load(.seq_cst))
-        replacementForGateway(alloc, api_key) catch |err| return creditsErrorSnapshot(alloc, gateway_endpoint.failureText(err) orelse "Could not read the bearer token file.")
-    else
-        null;
-    defer if (replacement) |key| secret.zeroAndFree(alloc, key);
-    if (replacement) |key| {
-        const second = fetch_fn(alloc, key, team_path orelse credits_path, cancel_flag) catch return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
-        result.deinit(alloc);
-        result = second;
-    }
+        fn call(raw: *anyopaque, token: ?[]const u8) anyerror!gateway_client.AuthCallOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.result) |*prev| {
+                prev.deinit(self.alloc);
+                self.result = null;
+            }
+            self.calls += 1;
+            const res = if (self.calls == 1)
+                try fetchCreditsAnswer(self.alloc, token, self.path, self.cancel_flag, self.fetch_fn, self.wait_fn, &self.retried)
+            else
+                try self.fetch_fn(self.alloc, token, self.path, self.cancel_flag);
+            self.result = res;
+            return if (res.status == .unauthorized) .unauthorized else .done;
+        }
+
+        fn reload(raw: *anyopaque, a: Allocator, rejected: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.credential_source == .host_managed) return null;
+            if (self.credential_source == null or self.credential_source == credentials.gateway_endpoint_source) {
+                if (gateway_endpoint.requestFile()) |name| {
+                    return gateway_endpoint.replacement(a, name, rejected) catch |err| {
+                        self.reload_failed = true;
+                        return err;
+                    };
+                }
+            }
+            const sign_in = auth_runtime.SharedSignIn.forSource(self.credential_source, null, self.gateway_team) orelse return null;
+            var stored = (auth_runtime.storedReplacement(a, sign_in, rejected) catch return null) orelse return null;
+            defer stored.deinit(a);
+            return a.dupe(u8, stored.token) catch null;
+        }
+    };
+
+    var attempt: Attempt = .{
+        .alloc = alloc,
+        .path = team_path orelse credits_path,
+        .credential_source = credential_source,
+        .gateway_team = gateway_team,
+        .cancel_flag = cancel_flag,
+        .fetch_fn = fetch_fn,
+        .wait_fn = wait_fn,
+    };
+    defer if (attempt.result) |*r| r.deinit(alloc);
+    var retry = gateway_client.executeWithAuthRetry(alloc, api_key, .{
+        .ctx = @ptrCast(&attempt),
+        .call_fn = Attempt.call,
+        .reload_fn = Attempt.reload,
+        .cancel_flag = cancel_flag,
+    }) catch |err| {
+        if (attempt.reload_failed) {
+            return creditsErrorSnapshot(alloc, gateway_endpoint.failureText(err) orelse "Could not read the bearer token file.");
+        }
+        if (attempt.calls <= 1) {
+            // An answer over the reader's cap is malformed, as for the catalog.
+            const malformed = err == error.GatewayJsonResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
+            debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), attempt.retried });
+            return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
+        }
+        return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
+    };
+    defer retry.deinit(alloc);
+    const result = attempt.result orelse unreachable;
     if (result.status != .ok) {
         // A refusal can quote either key after rotation. With no key, still mask known token shapes.
         var key_slot: [1][]const u8 = undefined;
-        const keys = if (replacement) |next| &[_][]const u8{ api_key.?, next } else chat_completions_protocol.secretList(&key_slot, api_key);
+        const keys = if (retry.retry_token) |next| &[_][]const u8{ api_key.?, next } else chat_completions_protocol.secretList(&key_slot, api_key);
         const masked = chat_completions_protocol.redact_error_detail(alloc, result.body, keys) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
@@ -1620,8 +1696,9 @@ fn executeWebSearchProvider(
     progress_ctx: ?*anyopaque,
 ) !Response {
     const file = gateway_endpoint.requestFile();
-    if (file != null and inputs.credential_source != credentials.gateway_endpoint_source) return error.GatewayEndpointInUse;
-    const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
+    const endpoint_set = inputs.credential_source != .host_managed and gateway_endpoint.isSet();
+    if (endpoint_set and credentials.gatewayEndpointRefuses(inputs.credential_source)) return error.GatewayEndpointInUse;
+    const fresh = if (endpoint_set) try gateway_endpoint.loadKey(alloc) else null;
     defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     return executeGatewayWorker(alloc, .{
         .api_key = if (inputs.credential_source == .host_managed) null else fresh orelse inputs.api_key,
@@ -1629,7 +1706,7 @@ fn executeWebSearchProvider(
         .team = inputs.gateway_team,
         .model = inputs.worker_model,
         .retry_count = inputs.gateway_retry_count,
-        .chat_url = if (file != null) gateway_endpoint.chatUrl().? else inputs.gateway_chat_url,
+        .chat_url = if (file != null) gateway_endpoint.chatUrl().? else if (endpoint_set) chatUrl(inputs.gateway_chat_url) else inputs.gateway_chat_url,
     }, request, on_progress, progress_ctx);
 }
 
@@ -3412,7 +3489,12 @@ fn fetchModelCatalogResponse(
     defer alloc.free(model_catalog_url);
 
     const file = gateway_endpoint.requestFile();
-    const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
+    const fresh = if (access == .authenticated and gateway_endpoint.isSet())
+        try gateway_endpoint.loadKey(alloc)
+    else if (file) |name|
+        try gateway_endpoint.loadKeyFile(alloc, name)
+    else
+        null;
     defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     const api_key = fresh orelse access.authorizationCredential();
     const gateway_team = modelCatalogHeaderTeam(access);
@@ -3426,7 +3508,7 @@ fn fetchModelCatalogResponse(
         cancel_flag orelse &never_cancelled,
         connected,
     );
-    if (file == null or reply != .http_status or reply.http_status != .unauthorized) return reply;
+    if (file == null or fresh == null or reply != .http_status or reply.http_status != .unauthorized) return reply;
     const next = try gateway_endpoint.replacement(alloc, file.?, fresh.?) orelse return reply;
     defer secret.zeroAndFree(alloc, next);
     return gateway_client.fetchGatewayJsonCancellable(alloc, next, gateway_team, model_catalog_url, cancel_flag orelse &never_cancelled, connected);
@@ -3480,38 +3562,47 @@ const CopyCredential = struct {
     }
 };
 
-/// Public access and an fx login, whose team is in the URL, need no name. An
-/// API key or an OIDC token without a team header can read a private catalog
-/// of its own team, so it is named as its saved Token Pass answer is
-/// (`token_pass_check.name`): a hash of the key, or of the team and project
-/// the OIDC token names, never the secret. Null when it cannot be named,
-/// such as an OIDC token without those claims.
+/// Public access needs no name; an fx login's team is in the URL and its
+/// account ID is keyed into the scope, so it keeps a disk copy only when a
+/// non-empty account ID is present. An API key or an OIDC token without a team
+/// header can read a private catalog of its own team, so it is named as its
+/// saved Token Pass answer is (`token_pass_check.name`): a hash of the key, or
+/// of the team and project the OIDC token names, never the secret. Null when it
+/// cannot be named, such as an OIDC token without those claims.
 fn modelCatalogCopyCredential(alloc: Allocator, access: credentials.CatalogAccess) ?CopyCredential {
     const authenticated = switch (access) {
         .public_only => return .{},
         .host_managed => return null,
         .authenticated => |value| value,
     };
-    if (authenticated.source == .fx_login) return .{};
+    if (authenticated.source == .fx_login) {
+        return if (access.accountId() != null) .{} else null;
+    }
     const named = token_pass_check.name(alloc, access.credentialSource() orelse return null, authenticated.credential, null, access.teamContext()) orelse return null;
     return .{ .name = named.saved_as orelse return null };
 }
 
 test "each gateway, team, and account names its own catalog copy scope" {
     const alloc = std.testing.allocator;
-    const fx_login = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-a", "team_1"));
+    const fx_login = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_1"));
     defer if (fx_login) |scope| alloc.free(scope);
-    const renewed = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-b", "team_1"));
+    const renewed = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", "acct_test_1"));
     defer if (renewed) |scope| alloc.free(scope);
-    const other_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-a", "team_2"));
+    const other_account = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_2"));
+    defer if (other_account) |scope| alloc.free(scope);
+    const other_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_2", "acct_test_1"));
     defer if (other_team) |scope| alloc.free(scope);
     const key_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.ai_gateway_api_key, "key", "team_1"));
     defer if (key_team) |scope| alloc.free(scope);
-    // A renewed token reads the same catalog; the scope never holds a credential.
+    // A renewed token for the same account reads the same catalog; the scope never holds a credential.
     try std.testing.expectEqualStrings(fx_login.?, renewed.?);
     try std.testing.expect(std.mem.find(u8, fx_login.?, "token-a") == null);
+    try std.testing.expect(!std.mem.eql(u8, fx_login.?, other_account.?));
     try std.testing.expect(!std.mem.eql(u8, fx_login.?, other_team.?));
     try std.testing.expect(!std.mem.eql(u8, fx_login.?, key_team.?));
+    // Accountless fx logins skip the disk catalog cache.
+    try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-a", "team_1"))) == null);
+    try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", ""))) == null);
     try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, .host_managed)) == null);
 }
 
@@ -5018,4 +5109,140 @@ test "with the gateway endpoint setting on, every Gateway address is the endpoin
 
     gateway_endpoint.resetForTest();
     try std.testing.expectEqualStrings(default_chat_url, resolveChatUrl(default_chat_url, null));
+}
+
+test "gateway endpoint refuses non-endpoint credentials and unusable configs across key_file, bearer_file, and unusable" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+    var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+    };
+    const Mode = enum { key_file, bearer_file, unusable };
+    const login = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_1");
+    for ([_]Mode{ .key_file, .bearer_file, .unusable }) |mode| {
+        switch (mode) {
+            .key_file => gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key"),
+            .bearer_file => {
+                gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+                gateway_endpoint.test_setting.on.config.source = .bearer_file;
+            },
+            .unusable => gateway_endpoint.test_setting = .{ .unusable = error.GatewayEndpointInvalid },
+        }
+        try std.testing.expectError(error.GatewayEndpointInUse, fetchModelCatalogResponse(alloc, login, models_path, null, null));
+        for ([_]?credentials.Source{ .fx_login, .stored_key, .vercel_oidc_token, .configured, null }) |source| {
+            const expected_stream_err: anyerror = if (source == .configured)
+                error.ConfiguredCredentialCannotAuthorizeGateway
+            else
+                error.GatewayEndpointInUse;
+            try std.testing.expectError(expected_stream_err, streamAgentCompletion(null, alloc, .{
+                .credential = .{ .direct = .{ .secret_bytes = "login-token", .source = source } },
+                .model = "test/model",
+                .retry_count = 0,
+                .messages = &.{},
+                .tool_choice = .auto,
+                .provider_options = .{},
+                .trace_ctx = .{},
+                .content_capture_limit = null,
+                .delivery = &delivery,
+                .attempt_evidence = &evidence,
+                .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+                .cancel_flag = &cancelled,
+            }));
+            var credits = fetchCredits(null, alloc, .{
+                .credential = if (source == null) null else "login-token",
+                .credential_source = source,
+                .tenant = "team_1",
+            });
+            defer credits.deinit(alloc);
+            try std.testing.expectEqualStrings(gateway_endpoint.inUseNote().?, credits.err_message.?);
+            try std.testing.expectError(error.GatewayEndpointInUse, executeWebSearchProvider(null, alloc, .{
+                .api_key = "login-token",
+                .credential_source = source,
+                .worker_model = "test/model",
+                .gateway_retry_count = 0,
+                .gateway_chat_url = "http://127.0.0.1:8787/v4/ai/language-model",
+            }, .{
+                .backend = .{ .value = "perplexity" },
+                .query = "q",
+                .cancel_flag = &cancelled,
+            }, null, null));
+        }
+    }
+
+    // Even the endpoint's own source never falls back to a caller-supplied key when unusable.
+    gateway_endpoint.test_setting = .{ .unusable = error.GatewayEndpointInvalid };
+    try std.testing.expectError(error.GatewayEndpointInvalid, streamAgentCompletion(null, alloc, .{
+        .credential = .{ .direct = .{ .secret_bytes = "caller-key", .source = credentials.gateway_endpoint_source } },
+        .model = "test/model",
+        .retry_count = 0,
+        .messages = &.{},
+        .tool_choice = .auto,
+        .provider_options = .{},
+        .trace_ctx = .{},
+        .content_capture_limit = null,
+        .delivery = &delivery,
+        .attempt_evidence = &evidence,
+        .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+        .cancel_flag = &cancelled,
+    }));
+    var unusable_credits = fetchCredits(null, alloc, .{
+        .credential = "caller-key",
+        .credential_source = credentials.gateway_endpoint_source,
+        .tenant = null,
+    });
+    defer unusable_credits.deinit(alloc);
+    try std.testing.expectEqualStrings(gateway_endpoint.failureText(error.GatewayEndpointInvalid).?, unusable_credits.err_message.?);
+    try std.testing.expectError(error.GatewayEndpointInvalid, executeWebSearchProvider(null, alloc, .{
+        .api_key = "caller-key",
+        .credential_source = credentials.gateway_endpoint_source,
+        .worker_model = "test/model",
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "http://127.0.0.1:8787/v4/ai/language-model",
+    }, .{
+        .backend = .{ .value = "perplexity" },
+        .query = "q",
+        .cancel_flag = &cancelled,
+    }, null, null));
+    const endpoint_access = credentials.catalogAccessForCredential(credentials.gateway_endpoint_source, "caller-key", null);
+    try std.testing.expectError(error.GatewayEndpointInvalid, fetchModelCatalogResponse(alloc, endpoint_access, models_path, null, null));
+}
+
+test "fetchCreditsWithSource reloads stored fx_login token once on 401 for matching team" {
+    const stored_login_testing = @import("../core/auth/stored_login_testing.zig");
+    const alloc = std.testing.allocator;
+    const Stub = struct {
+        var calls: usize = 0;
+
+        fn fetch(a: Allocator, api_key: ?[]const u8, _: []const u8, _: *std.atomic.Value(bool)) anyerror!gateway_client.GetResult {
+            calls += 1;
+            if (std.mem.eql(u8, api_key orelse "", "tok-fresh-a")) {
+                return .{ .status = .ok, .body = try a.dupe(u8, "{\"balance\":\"7\",\"token_pass\":null}") };
+            }
+            return .{ .status = .unauthorized, .body = try a.dupe(u8, "{\"error\":\"expired\"}") };
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // Mismatched team stored login is ignored (1 call).
+    Stub.calls = 0;
+    try home.store("tok-fresh-b", "team_b", stored_login_testing.far_future_ms);
+    var mismatch = fetchCreditsWithSource(alloc, "tok-old", .fx_login, "team_a", &cancel, Stub.fetch, stubRecordCreditsWait);
+    defer mismatch.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), Stub.calls);
+    try std.testing.expect(mismatch.err_message != null);
+
+    // Matching team stored login retries once and succeeds (2 calls).
+    Stub.calls = 0;
+    try home.store("tok-fresh-a", "team_a", stored_login_testing.far_future_ms);
+    var matched = fetchCreditsWithSource(alloc, "tok-old", .fx_login, "team_a", &cancel, Stub.fetch, stubRecordCreditsWait);
+    defer matched.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), Stub.calls);
+    try std.testing.expectEqualStrings("7", matched.balance.?);
 }

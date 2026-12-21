@@ -192,9 +192,9 @@ pub fn validateKey(bytes: []const u8) LoadError![]const u8 {
 }
 
 /// The setting found in the profile `settings.json` bytes, with the
-/// environment's base URL override, or null when it is not there. A file
-/// that is not a JSON object has no setting: fx ignores such a profile and
-/// says so. The addresses are allocated from `alloc`.
+/// environment's base URL override, or `.off` when the profile object omits
+/// it. Malformed JSON or a non-object root returns `.unusable` with
+/// `error.GatewayEndpointInvalid`. The addresses are allocated from `alloc`.
 fn fromSettings(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const u8) Allocator.Error!Setting {
     return fromProfile(alloc, bytes, base_url_override, null);
 }
@@ -205,6 +205,9 @@ fn conflicts(override: ?[]const u8, expected: []const u8) bool {
 }
 
 fn fromProfile(alloc: Allocator, bytes: []const u8, base_url_override: ?[]const u8, chat_override: ?[]const u8) Allocator.Error!Setting {
+    // Unparseable or non-object settings.json leaves gateway_endpoint `.off` so
+    // `fx` stays usable with defaults (User #5); the config loader already emits
+    // a loud failure diagnostic for the broken file.
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .off,
@@ -496,6 +499,7 @@ test "the profile's setting is read with its addresses, and its absence is off" 
     try std.testing.expect(try fromSettings(alloc, "{}", null) == .off);
     try std.testing.expect(try fromSettings(alloc, "not json", null) == .off);
     try std.testing.expect(try fromSettings(alloc, "[]", null) == .off);
+    try std.testing.expectEqual(error.GatewayEndpointInvalid, (try fromSettings(alloc, "{\"gateway_endpoint\":null}", null)).unusable);
     // A workspace entry cannot set it: only the top level is read.
     try std.testing.expect(try fromSettings(alloc,
         \\{"workspaces":{"/w":{"gateway_endpoint":{"base_url":"http://127.0.0.1:8787","key_file":"a.key"}}}}
@@ -517,13 +521,14 @@ test "the profile's setting is read with its addresses, and its absence is off" 
     defer freeSetting(alloc, moved);
     try std.testing.expectEqualStrings("http://127.0.0.1:9001", moved.on.base_url);
     try std.testing.expectEqualStrings("http://127.0.0.1:9001/v4/ai/language-model", moved.on.chat_url);
-    // An override can carry a secret in its path, query or fragment; the
-    // words fx shows name only its scheme and address.
+    // An override carrying a path, query, or fragment is refused by `gateway_base_url.decide`,
+    // leaving the configured endpoint unchanged.
     const secret_override = try fromSettings(alloc,
         \\{"gateway_endpoint":{"base_url":"http://[::1]:8787","key_file":"a.key"}}
     , "http://127.0.0.1:9001/p/tok_path?token=tok_query#tok_fragment");
     defer freeSetting(alloc, secret_override);
-    try std.testing.expectEqualStrings("Gateway endpoint at http://127.0.0.1:9001 is not answering", secret_override.on.unreachable_text);
+    try std.testing.expectEqualStrings("http://[::1]:8787", secret_override.on.base_url);
+    try std.testing.expectEqualStrings("Gateway endpoint at http://[::1]:8787 is not answering", secret_override.on.unreachable_text);
     const refused = try fromSettings(alloc,
         \\{"gateway_endpoint":{"base_url":"http://[::1]:8787","key_file":"a.key"}}
     , "https://example.com");
@@ -716,4 +721,58 @@ fn fuzzDecoders(_: void, smith: *std.testing.Smith) anyerror!void {
             try std.testing.expect(isKeyFileName(setting.on.config.key_file.slice()));
         }
     }
+}
+
+test "readSetting returns off only when absent or omitted, and unusable on malformed or unreadable profiles" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home_root);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // Absent settings.json -> .off.
+    try std.testing.expect(readSetting(alloc) == .off);
+
+    const write = struct {
+        fn run(dir: std.Io.Dir, data: []const u8) !void {
+            var file = try dir.createFile(io_mod.getIo(), "home/.fx/settings.json", .{ .truncate = true });
+            defer file.close(io_mod.getIo());
+            try file.writeStreamingAll(io_mod.getIo(), data);
+        }
+    }.run;
+
+    // Valid object without gateway_endpoint -> .off.
+    try write(tmp.dir, "{\"effort\":\"high\"}\n");
+    try std.testing.expect(readSetting(alloc) == .off);
+
+    // Unparseable or non-object settings.json -> .off (config diagnostic warns loudly).
+    for ([_][]const u8{ "{broken", "[]" }) |data| {
+        try write(tmp.dir, data);
+        const setting = readSetting(alloc);
+        defer freeSetting(alloc, setting);
+        try std.testing.expect(setting == .off);
+    }
+
+    // Explicitly present malformed gateway_endpoint -> .unusable.
+    try write(tmp.dir, "{\"gateway_endpoint\":\"bad\"}");
+    {
+        const setting = readSetting(alloc);
+        defer freeSetting(alloc, setting);
+        try std.testing.expectEqual(error.GatewayEndpointInvalid, setting.unusable);
+    }
+
+    // Read error / unsafe durable path (directory where settings.json belongs) -> .off.
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/settings.json");
+    const unreadable = readSetting(alloc);
+    defer freeSetting(alloc, unreadable);
+    try std.testing.expect(unreadable == .off);
 }

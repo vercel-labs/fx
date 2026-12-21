@@ -54,6 +54,8 @@ pub const StartupState = struct {
     credential_onboarding_skipped: bool = false,
     stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
     fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
+    /// Static notice emitted when an unpinned env var preempted another Gateway credential (`PCQ-2`).
+    env_preempted_notice: ?[]const u8 = null,
     configured_providers: @import("../config/configured_provider.zig").Registry = .{},
     model_requests_blocked: bool = false,
     provider: model_provider.ProviderId = .gateway,
@@ -228,12 +230,13 @@ pub const StartupState = struct {
     pub fn modelCatalogAccess(self: *const StartupState) credentials.CatalogAccess {
         if (self.auth_mode == .host_managed) return .host_managed;
         const access = credentials.catalogAccessAt(self.credential, io_mod.milliTimestamp());
-        // A preference the provider reads as none chose nothing: the read
-        // took the automatic precedence.
-        return if (credentials.effectivePreferred(self.provider, self.credential_source_preference) == null)
-            access
+        // A preference the provider reads as none chose nothing: the read took
+        // the automatic precedence unless AI Gateway is pinned to `gateway_endpoint`.
+        return if (credentials.effectivePreferred(self.provider, self.credential_source_preference) != null or
+            (self.provider == .gateway and gateway_endpoint.isSet()))
+            access.withExplicitAuthority()
         else
-            access.withExplicitAuthority();
+            access;
     }
 
     pub fn gatewayTeam(self: *const StartupState) ?[]const u8 {
@@ -475,8 +478,26 @@ pub fn loadStartupStateForRunWithOverrides(
     model_override: ?[]const u8,
     settings_overrides: []const config_runtime.SettingOverride,
 ) !StartupState {
+    return loadStartupStateForRunWithBinding(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, provider_override, model_override, settings_overrides, null);
+}
+
+/// `loadStartupStateForRunWithOverrides` bound to the caller's owned
+/// `oauth_session.RouteBinding` so startup credential resolution records its
+/// selected route without process-global state.
+pub fn loadStartupStateForRunWithBinding(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    secret_store: host.SecretStore,
+    default_model: []const u8,
+    default_agent_step_limit: usize,
+    auth_mode: credentials.AuthMode,
+    provider_override: ?model_provider.ProviderId,
+    model_override: ?[]const u8,
+    settings_overrides: []const config_runtime.SettingOverride,
+    route_binding: ?*oauth_session.RouteBinding,
+) !StartupState {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateWithKeychainRead(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, provider_override, model_override, .blocking, settings_overrides);
+    return loadStartupStateWithKeychainReadAndBinding(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, provider_override, model_override, .blocking, settings_overrides, route_binding);
 }
 
 /// `loadStartupStateForRunWithOverrides` for a run that reads a credential
@@ -494,8 +515,25 @@ pub fn loadStartupStateLeavingKeychainRead(
     model_override: ?[]const u8,
     settings_overrides: []const config_runtime.SettingOverride,
 ) !StartupState {
+    return loadStartupStateLeavingKeychainReadWithBinding(alloc, transport, secret_store, default_model, default_agent_step_limit, auth_mode, provider_override, model_override, settings_overrides, null);
+}
+
+/// `loadStartupStateLeavingKeychainRead` bound to the caller's owned
+/// `oauth_session.RouteBinding`.
+pub fn loadStartupStateLeavingKeychainReadWithBinding(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    secret_store: host.SecretStore,
+    default_model: []const u8,
+    default_agent_step_limit: usize,
+    auth_mode: credentials.AuthMode,
+    provider_override: ?model_provider.ProviderId,
+    model_override: ?[]const u8,
+    settings_overrides: []const config_runtime.SettingOverride,
+    route_binding: ?*oauth_session.RouteBinding,
+) !StartupState {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateWithKeychainRead(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, provider_override, model_override, .deferred, settings_overrides);
+    return loadStartupStateWithKeychainReadAndBinding(alloc, transport, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .refresh_if_needed, provider_override, model_override, .deferred, settings_overrides, route_binding);
 }
 
 pub fn loadStartupStateWithoutCredentials(alloc: Allocator, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
@@ -588,8 +626,23 @@ pub fn loadInteractiveStartupState(
     provider_override: ?model_provider.ProviderId,
     model_override: ?[]const u8,
 ) !StartupState {
+    return loadInteractiveStartupStateWithBinding(alloc, secret_store, default_model, default_agent_step_limit, auth_mode, provider_override, model_override, null);
+}
+
+/// `loadInteractiveStartupState` bound to the caller's owned
+/// `oauth_session.RouteBinding`.
+fn loadInteractiveStartupStateWithBinding(
+    alloc: Allocator,
+    secret_store: host.SecretStore,
+    default_model: []const u8,
+    default_agent_step_limit: usize,
+    auth_mode: credentials.AuthMode,
+    provider_override: ?model_provider.ProviderId,
+    model_override: ?[]const u8,
+    route_binding: ?*oauth_session.RouteBinding,
+) !StartupState {
     const workspace_root = try io_mod.realpathAlloc(alloc, ".");
-    return loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .stored, provider_override, model_override, .deferred, &.{});
+    return loadStartupStateWithKeychainReadAndBinding(alloc, oauth_transport.unavailable_provider, secret_store, workspace_root, default_model, default_agent_step_limit, auth_mode, null, .stored, provider_override, model_override, .deferred, &.{}, route_binding);
 }
 
 pub fn loadStartupStatus(
@@ -640,7 +693,7 @@ pub fn loadStartupStatusWithAuthMode(
             alloc,
             secret_store,
             configured_selection.provider,
-            settings.credential_source,
+            config_runtime.credentialSourceForProvider(settings.*, configured_selection.provider),
         );
     errdefer auth_status.deinit(alloc);
 
@@ -688,6 +741,12 @@ pub fn applyWorkspaceLaunch(
     );
 }
 
+fn checkRefusedStartupDiagnostics(diagnostics: []const config_runtime.ConfigDiagnostic) !void {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.refusedEnvOverride()) |override| return override.startupError();
+    }
+}
+
 fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
     const owned_workspace_root = try alloc.dupe(u8, workspace_root);
     return loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, owned_workspace_root, default_model, default_agent_step_limit, .local, null, null, null, null);
@@ -710,15 +769,19 @@ const KeychainRead = enum { blocking, deferred };
 /// The system and the `FX_DISABLE_KEYCHAIN` value that decide whether the
 /// launch can read the macOS Keychain. A test's fake fx login or Google
 /// Keychain stands in for it on any system.
-const KeychainRule = struct { os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8 };
+const KeychainRule = struct { os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8, custom_fx_home: bool = false };
 
 fn keychainRule() KeychainRule {
     if (comptime builtin.is_test) {
         if (oauth_session.testKeychainInstalled() or google_session.testKeychainInstalled()) {
-            return .{ .os_tag = .macos, .disable_switch = null };
+            return .{ .os_tag = .macos, .disable_switch = null, .custom_fx_home = false };
         }
     }
-    return .{ .os_tag = builtin.target.os.tag, .disable_switch = io_mod.getenv("FX_DISABLE_KEYCHAIN") };
+    return .{
+        .os_tag = builtin.target.os.tag,
+        .disable_switch = io_mod.getenv("FX_DISABLE_KEYCHAIN"),
+        .custom_fx_home = @import("../auth/storage_namespace.zig").isCustomFxHomeStack(),
+    };
 }
 
 const EnvCredentialPresence = struct {
@@ -794,6 +857,25 @@ fn loadStartupStateWithKeychainRead(
     keychain_read: KeychainRead,
     settings_overrides: []const config_runtime.SettingOverride,
 ) !StartupState {
+    return loadStartupStateWithKeychainReadAndBinding(alloc, transport, secret_store, owned_workspace_root, default_model, default_agent_step_limit, auth_mode, profile_home, credential_mode, provider_override, model_override, keychain_read, settings_overrides, null);
+}
+
+fn loadStartupStateWithKeychainReadAndBinding(
+    alloc: Allocator,
+    transport: oauth_transport.Provider,
+    secret_store: host.SecretStore,
+    owned_workspace_root: []u8,
+    default_model: []const u8,
+    default_agent_step_limit: usize,
+    auth_mode: credentials.AuthMode,
+    profile_home: ?[]const u8,
+    credential_mode: ?CredentialLoadMode,
+    provider_override: ?model_provider.ProviderId,
+    model_override: ?[]const u8,
+    keychain_read: KeychainRead,
+    settings_overrides: []const config_runtime.SettingOverride,
+    route_binding: ?*oauth_session.RouteBinding,
+) !StartupState {
     var state = StartupState{
         .agent_step_limit = default_agent_step_limit,
         .auth_mode = auth_mode,
@@ -843,24 +925,29 @@ fn loadStartupStateWithKeychainRead(
     // A malformed process override must never silently fall through to a
     // potentially paid profile preference, or to sending past the providers
     // the person allowed, regardless of credential mode.
-    for (detailed.diagnostics) |diagnostic| {
-        if (diagnostic.refusedEnvOverride()) |override| return override.startupError();
-    }
-    // A rejected local profile cannot safely identify the destination of model data.
-    if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
-        if (diagnostic.layer != .user) continue;
-        switch (diagnostic.cause) {
-            .durable_path_unsafe => {
-                if (credential_mode != .stored) return error.InvalidProfileConfiguration;
-                state.model_requests_blocked = true;
-            },
-            .malformed_settings,
-            .settings_too_large,
-            .invalid_model_id,
-            => return error.InvalidProfileConfiguration,
-            else => {},
+    try checkRefusedStartupDiagnostics(detailed.diagnostics);
+    // User `settings.json` diagnostics never block startup: valid sibling
+    // fields are kept (or defaults are used on whole-file failures) and every
+    // warning is carried in `state.config_diagnostics` for startup, status,
+    // doctor, and `fx ask` to surface so the user can fix it (User #5).
+    // However, when the user explicitly selected a configured `provider` whose
+    // `providers` entry was skipped as invalid, keep `fx` open for repair while
+    // blocking model sends so we never silently switch to `gateway` (User #6).
+    if (auth_mode == .local and provider_override == null and config_runtime.providerEnvOverride() == null) {
+        var broken_provider = false;
+        var broken_providers = false;
+        for (detailed.diagnostics) |diagnostic| {
+            if (diagnostic.layer != .user) continue;
+            const key = diagnostic.setting_key orelse continue;
+            if (std.mem.eql(u8, key, "provider") or std.mem.endsWith(u8, key, ".provider")) broken_provider = true;
+            if (std.mem.eql(u8, key, "providers") or std.mem.startsWith(u8, key, "providers.") or
+                std.mem.endsWith(u8, key, ".providers") or std.mem.find(u8, key, ".providers.") != null)
+            {
+                broken_providers = true;
+            }
         }
-    };
+        if (broken_provider and broken_providers) state.model_requests_blocked = true;
+    }
 
     state.workspace_access = try workspace_access.WorkspaceAccess.init(
         alloc,
@@ -899,39 +986,52 @@ fn loadStartupStateWithKeychainRead(
     state.config_diagnostics = detailed.diagnostics;
     detailed.diagnostics = &.{};
     state.prompt_history_store_allowed = detailed.prompt_history_store_allowed;
-    state.credential_source_preference = settings.credential_source;
+    const preferred_credential = config_runtime.credentialSourceForProvider(settings.*, state.provider);
+    state.credential_source_preference = preferred_credential orelse settings.credential_source;
     if (auth_mode == .local and !state.model_requests_blocked) {
         if (credential_mode) |mode| defer_or_resolve: {
             const rule = keychainRule();
-            if (keychain_read == .deferred and keychainReadDeferrable(
+            if (keychain_read == .deferred and !rule.custom_fx_home and keychainReadDeferrable(
                 rule.os_tag,
                 rule.disable_switch,
                 state.provider,
-                settings.credential_source,
+                preferred_credential,
                 envCredentialPresence(secret_store),
             )) {
                 state.deferred_credential = .{
                     .provider = state.provider,
-                    .preferred = settings.credential_source,
+                    .preferred = preferred_credential,
                     .mode = mode,
                 };
                 break :defer_or_resolve;
             }
-            const resolution = try credentials.resolveForProvider(
-                alloc,
-                transport,
-                secret_store,
-                mode,
-                state.provider,
-                settings.credential_source,
-            );
+            const resolution = if (route_binding) |binding|
+                try credentials.resolveForProviderWith(
+                    alloc,
+                    transport,
+                    secret_store,
+                    mode,
+                    state.provider,
+                    preferred_credential,
+                    binding,
+                )
+            else
+                try credentials.resolveForProvider(
+                    alloc,
+                    transport,
+                    secret_store,
+                    mode,
+                    state.provider,
+                    preferred_credential,
+                );
             state.credential = resolution.credential;
             state.credential_load_failure = resolution.failure;
             state.stored_key_status = resolution.stored_key_status;
             state.fx_login_status = resolution.fx_login_status;
+            state.env_preempted_notice = resolution.env_preempted_notice;
             state.credential_read = .{
                 .provider = state.provider,
-                .preferred = credentials.effectivePreferred(state.provider, settings.credential_source),
+                .preferred = credentials.effectivePreferred(state.provider, preferred_credential),
                 .mode = mode,
             };
         }
@@ -2139,4 +2239,124 @@ test "takeCredential leaves no startup read to take" {
     var credential = state.takeCredential().?;
     defer credential.deinit(alloc);
     try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+}
+
+test "startup succeeds with defaults and warnings on broken user settings while refusing invalid env overrides" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    // Malformed JSON: starts with defaults + malformed_settings diagnostic.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{broken");
+    {
+        var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+        defer state.deinit(alloc);
+        try std.testing.expect(!state.model_requests_blocked);
+        try std.testing.expectEqualStrings("default/model", state.configured_model);
+        try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
+        try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.malformed_settings, state.config_diagnostics[0].cause);
+    }
+
+    // Oversized settings.json: starts with defaults + settings_too_large diagnostic.
+    const oversized: [65 * 1024]u8 = @splat(' ');
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", &oversized);
+    {
+        var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+        defer state.deinit(alloc);
+        try std.testing.expect(!state.model_requests_blocked);
+        try std.testing.expectEqualStrings("default/model", state.configured_model);
+        try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
+        try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.settings_too_large, state.config_diagnostics[0].cause);
+    }
+
+    // Invalid model id: starts with defaults for model, keeps valid sibling fields, emits invalid_model_id.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"model\":\" invalid/model \",\"effort\":\"high\"}");
+    {
+        var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+        defer state.deinit(alloc);
+        try std.testing.expect(!state.model_requests_blocked);
+        try std.testing.expectEqualStrings("default/model", state.configured_model);
+        try std.testing.expectEqualStrings("high", state.effort.label());
+        try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
+        try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.invalid_model_id, state.config_diagnostics[0].cause);
+    }
+
+    // Unsafe durable path (directory where settings.json belongs): starts with defaults + warning, not blocked.
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/settings.json");
+    {
+        var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+        defer state.deinit(alloc);
+        try std.testing.expect(!state.model_requests_blocked);
+        try std.testing.expectEqualStrings("default/model", state.configured_model);
+        try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
+        try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.durable_path_unsafe, state.config_diagnostics[0].cause);
+    }
+
+    // Direct diagnostic check covers private_state_permissions_unsupported (which POSIX
+    // filesystems cannot always trigger through tightening) and keeps env-override refusal.
+    try checkRefusedStartupDiagnostics(&.{
+        .{ .layer = .user, .cause = .malformed_settings },
+        .{ .layer = .user, .cause = .settings_too_large },
+        .{ .layer = .user, .cause = .durable_path_unsafe },
+        .{ .layer = .user, .cause = .invalid_model_id },
+        .{ .layer = .user, .cause = .private_state_permissions_unsupported },
+    });
+    try std.testing.expectError(
+        error.InvalidPermissionModeOverride,
+        checkRefusedStartupDiagnostics(&.{
+            .{ .layer = .user, .cause = .malformed_settings },
+            .{ .layer = .user, .cause = .invalid_permission_mode_override },
+        }),
+    );
+}
+
+test "StartupState.modelCatalogAccess marks explicit authority when gateway_endpoint is set" {
+    const alloc = std.testing.allocator;
+    defer gateway_endpoint.resetForTest();
+    gateway_endpoint.resetForTest();
+
+    var state: StartupState = blk: {
+        const token = try alloc.dupe(u8, "startup-token");
+        errdefer alloc.free(token);
+        const account_id = try alloc.dupe(u8, "acct_fixture");
+        errdefer alloc.free(account_id);
+        const team_id = try alloc.dupe(u8, "team_fixture");
+        break :blk .{
+            .agent_step_limit = 1,
+            .provider = .gateway,
+            .credential = .{
+                .token = token,
+                .source = .fx_login,
+                .account_id = account_id,
+                .team_id = team_id,
+            },
+        };
+    };
+    defer state.deinit(alloc);
+
+    try std.testing.expect(state.modelCatalogAccess().authenticated.authority == .automatic);
+
+    gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
+    try std.testing.expect(state.modelCatalogAccess().authenticated.authority == .explicit);
+
+    state.provider = .codex;
+    try std.testing.expect(state.modelCatalogAccess().authenticated.authority == .automatic);
+
+    state.provider = .gateway;
+    state.auth_mode = .host_managed;
+    try std.testing.expectEqual(credentials.CatalogAccess.host_managed, state.modelCatalogAccess());
+
+    state.auth_mode = .local;
+    gateway_endpoint.test_setting = .{ .unusable = error.GatewayEndpointInvalid };
+    try std.testing.expect(state.modelCatalogAccess().authenticated.authority == .explicit);
 }

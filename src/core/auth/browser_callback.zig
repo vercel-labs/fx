@@ -176,19 +176,32 @@ fn listenerReady(
     listener: *std.Io.net.Server,
     cancel_flag: Cancellation,
 ) !bool {
-    if (cancel_flag.cancelled()) return error.Cancelled;
-    var fds = [_]std.posix.pollfd{.{
-        .fd = listener.socket.handle,
-        .events = std.posix.POLL.IN,
-        .revents = 0,
-    }};
-    const ready = try std.posix.poll(&fds, poll_ms);
-    if (cancel_flag.cancelled()) return error.Cancelled;
-    if (ready == 0) return false;
-    if ((fds[0].revents & std.posix.POLL.IN) == 0) {
-        return error.OAuthCallbackListenerFailed;
+    const deadline_ms = io_mod.milliTimestamp() + poll_ms;
+    while (true) {
+        if (cancel_flag.cancelled()) return error.Cancelled;
+        const remaining_ms = deadline_ms - io_mod.milliTimestamp();
+        const wait_ms: i32 = if (remaining_ms <= 0)
+            0
+        else
+            @intCast(@min(remaining_ms, poll_ms));
+        var fds = [_]std.posix.pollfd{.{
+            .fd = listener.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const outcome = try poll_once.pollOnce(&fds, wait_ms);
+        if (cancel_flag.cancelled()) return error.Cancelled;
+        switch (outcome) {
+            .ready => {
+                if ((fds[0].revents & std.posix.POLL.IN) == 0) {
+                    return error.OAuthCallbackListenerFailed;
+                }
+                return true;
+            },
+            .interrupted => continue,
+            .timed_out => if (remaining_ms <= 0) return false,
+        }
     }
-    return true;
 }
 
 fn requestReadable(
@@ -230,8 +243,11 @@ fn readRequest(
 ) !?Request {
     const deadline_ms = io_mod.milliTimestamp() + silence_ms;
     var socket_buffer: [4096]u8 = undefined;
+    // The request line and body may carry the OAuth authorization code (`RULES.md` R4.8).
+    defer std.crypto.secureZero(u8, &socket_buffer);
     var reader = stream.reader(io_mod.getIo(), &socket_buffer);
     var request_bytes: [16 * 1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &request_bytes);
     var request_len: usize = 0;
     var found_terminator = false;
     while (request_len < request_bytes.len) {
@@ -267,7 +283,10 @@ fn readRequest(
         return error.InvalidOAuthCallbackRequest;
     const method = request_line[0..method_end];
     const target = request_line[target_start..target_end];
-    const origin = requestHeaderValue(request_bytes[line_end + 2 .. request_len], "origin");
+    const raw_headers = request_bytes[line_end + 2 .. request_len];
+    const has_origin = requestHeaderValue(raw_headers, "origin") != null;
+    const origin = unique_header(raw_headers, "origin");
+    if (has_origin and origin == null) return error.InvalidOAuthCallbackRequest;
     if (form_origin) |required_origin| {
         var host_buf: [32]u8 = undefined;
         const expected_host = try std.mem.print(&host_buf, "127.0.0.1:{d}", .{port});
@@ -328,6 +347,7 @@ fn unique_header(headers: []const u8, name: []const u8) ?[]const u8 {
     var result: ?[]const u8 = null;
     var lines = std.mem.splitSequence(u8, headers, "\r\n");
     while (lines.next()) |line| {
+        if (line.len == 0) break;
         const colon = std.mem.findScalar(u8, line, ':') orelse continue;
         if (!std.ascii.eqlIgnoreCase(line[0..colon], name)) continue;
         if (result != null) return null;

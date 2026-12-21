@@ -374,6 +374,8 @@ pub fn runLogin(
         runtime.deinit(alloc);
     }
     if (!try startSignIn(&runtime, alloc, transport)) return error.GrokLoginBusy;
+    var sigint = login_flow.CliInterrupt.Scope.install(.{ .hang_up = true });
+    defer sigint.deinit();
 
     const authorization_url = (try runtime.browserUrlAlloc(alloc)) orelse
         return error.GrokAuthorizationUrlMissing;
@@ -390,6 +392,7 @@ pub fn runLogin(
     var stdin_code: StdinManualCodeReader = .{};
     defer stdin_code.deinit();
     while (true) {
+        if (sigint.caught().stopError()) |stop_err| return endOnInterrupt(&runtime, alloc, stop_err);
         if (try stdin_code.poll()) |code| {
             _ = try runtime.submitManualCode(alloc, code);
             stdin_code.clear();
@@ -397,7 +400,10 @@ pub fn runLogin(
         switch (runtime.pollTransition(alloc)) {
             .none => {
                 try login_flow.failIfTerminalHungUp(if (stdin_code.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
-                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+                io_mod.getIo().sleep(.fromMilliseconds(50), .awake) catch |err| {
+                    if (sigint.caught().stopError()) |stop_err| return endOnInterrupt(&runtime, alloc, stop_err);
+                    return err;
+                };
             },
             .succeeded => |completion| {
                 var owned = completion;
@@ -405,9 +411,27 @@ pub fn runLogin(
                 return;
             },
             .failed => |err| return err,
-            .cancelled => return error.Cancelled,
+            .cancelled => return sigint.caught().stopError() orelse error.Cancelled,
         }
     }
+}
+
+fn endOnInterrupt(
+    runtime: *login_flow.SignInRuntime,
+    alloc: Allocator,
+    stop_err: error{ Interrupted, TerminalHungUp },
+) !void {
+    if (runtime.cancel(alloc)) return stop_err;
+    // A save that already passed its gate finishes on its own; report its actual outcome.
+    runtime.awaitSave(null);
+    return switch (runtime.pollTransition(alloc)) {
+        .succeeded => |completion| {
+            var owned = completion;
+            owned.deinit(alloc);
+        },
+        .failed => |err| err,
+        .none, .cancelled => stop_err,
+    };
 }
 
 const StdinManualCodeReader = struct {
@@ -611,7 +635,7 @@ fn settleFailedRefresh(
     debug_trace.logf("auth", "Grok refresh failed reason={t} saved_login={t}", .{ failure, saved_login });
     switch (saved_login) {
         .clear => try retireRefreshSession(mutation),
-        .keep => {},
+        .keep, .mark_ended => {},
         // The new access token's account is unconfirmed, so the login keeps
         // the old one and refreshes again when it is due.
         .keep_with_rotated_token => {
@@ -708,7 +732,7 @@ fn requestRefreshToken(
     }
     if (response.disposition != .accepted) {
         debug_trace.logf("auth", "Grok refresh request rejected status={d}", .{response.status});
-        if (response.refusedByIssuer() and std.mem.find(u8, response.body, "\"invalid_grant\"") != null) {
+        if (response.status == 400 and try oauth_transport.hasOAuthErrorCode(alloc, response.body, false, &.{"invalid_grant"})) {
             return error.CredentialRefreshRejected;
         }
         return error.GrokOAuthRequestFailed;
@@ -913,7 +937,7 @@ fn requestAcceptedWithBounds(
     });
     defer response.deinit(alloc);
     if (response.disposition != .accepted) {
-        debug_trace.logf("auth", "Grok OAuth request rejected url={s}", .{url});
+        debug_trace.logf("auth", "Grok OAuth request rejected status={d}", .{response.status});
         return error.GrokOAuthRequestFailed;
     }
     return response.takeBody();
@@ -1424,6 +1448,24 @@ test "a Grok refresh that gets a redirect fails as a request and keeps the login
     }
     var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = body };
     try std.testing.expectError(error.CredentialRefreshRejected, requestRefreshToken(std.testing.allocator, refusal.provider(), "grant_type=refresh_token"));
+}
+
+test "a Grok refresh retires only on HTTP 400 with parsed top-level JSON invalid_grant" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 0, 401, 403, 404, 429, 500, 503 }) |status| {
+        var refusal: RefusingTokenEndpoint = .{ .status = status, .body = "{\"error\":\"invalid_grant\"}" };
+        try std.testing.expectError(error.GrokOAuthRequestFailed, requestRefreshToken(alloc, refusal.provider(), "grant_type=refresh_token"));
+    }
+    for ([_][]const u8{
+        "<html>\"invalid_grant\"</html>",
+        "{\"error_description\":\"invalid_grant\"}",
+        "{\"error\":{\"code\":\"invalid_grant\"}}",
+        "{\"error\":\"invalid_client\"}",
+        "[]",
+    }) |non_matching| {
+        var refusal: RefusingTokenEndpoint = .{ .status = 400, .body = non_matching };
+        try std.testing.expectError(error.GrokOAuthRequestFailed, requestRefreshToken(alloc, refusal.provider(), "grant_type=refresh_token"));
+    }
 }
 
 /// The saved login a refresh in these tests starts from, owned by the caller.
