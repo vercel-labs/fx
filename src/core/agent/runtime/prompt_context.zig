@@ -875,6 +875,18 @@ test "a calibration restored from a saved estimate keeps the anchor for added im
     const restored_text: RequestTokenCalibration = .{ .request = costOfEstimate(estimateOf(text_only)).?, .exact_input_tokens = 282_000 };
     const first_image = try measureImageList(alloc, &.{"AAAA"}, 606_000);
     try std.testing.expectEqual(282_000 + (first_image.text_tokens - text_only.text_tokens), calibrateProviderRequest(first_image, restored_text).estimated_input_tokens);
+
+    // An order a damaged or foreign log holds anchors nothing.
+    for ([_]types.ImageOrderDigest{
+        .{ .count = std.math.maxInt(u64), .digest = first.image_order.?.digest },
+        .{ .count = 1, .digest = first.image_order.?.digest +% 1 },
+        .{ .count = 0, .digest = first.image_order.?.digest },
+    }) |damaged| {
+        var estimate = estimateOf(first);
+        estimate.image_order = damaged;
+        const calibration: RequestTokenCalibration = .{ .request = costOfEstimate(estimate).?, .exact_input_tokens = 282_000 };
+        try std.testing.expectEqual(grown, calibrateProviderRequest(grown, calibration));
+    }
 }
 
 test "the request's fixed part takes no calibration from a request with images" {

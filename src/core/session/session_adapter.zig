@@ -23042,6 +23042,10 @@ test "a model call record keeps its request estimate through the session log" {
     const unordered = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12,\"request_estimate\":{\"serialized_bytes\":4000,\"text_tokens\":900,\"estimated_input_tokens\":950,\"image_identity\":null,\"compaction_count\":2}}")) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?types.ImageOrderDigest, null), unordered.request_estimate.?.image_order);
     try testing.expectEqual(@as(?u64, 2), unordered.request_estimate.?.compaction_count);
+    // A newer fx's fields inside the estimate are passed over, as an older
+    // fx passes over `image_order`.
+    const newer = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"request_estimate\":{\"serialized_bytes\":4000,\"text_tokens\":900,\"estimated_input_tokens\":950,\"image_order\":{\"count\":1,\"digest\":7,\"later\":[1,2]},\"later\":{\"a\":[1]}}}")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?types.ImageOrderDigest, .{ .count = 1, .digest = 7 }), newer.request_estimate.?.image_order);
 
     // A record an older fx wrote has no estimate, and still reads.
     const older = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12}")) orelse return error.TestUnexpectedResult;
