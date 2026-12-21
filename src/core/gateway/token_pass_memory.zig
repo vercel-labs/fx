@@ -43,18 +43,40 @@ pub fn load(alloc: Allocator, home: []const u8, id: []const u8) ?token_pass.Answ
 /// Saves `answer` for `id`, keeping the other teams' answers. Writes nothing
 /// when the file already holds that answer.
 pub fn save(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) !void {
-    return saveWaiting(alloc, home, id, answer, lock_wait_ms);
+    return saveWaiting(alloc, home, id, answer, lock_wait_ms, null);
+}
+
+/// Like `save`, stopping the lock wait with `error.Cancelled` if `cancel_flag`
+/// is set.
+pub fn saveCancellable(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    answer: token_pass.Answer,
+    cancel_flag: *const std.atomic.Value(bool),
+) !void {
+    return saveWaiting(alloc, home, id, answer, lock_wait_ms, cancel_flag);
 }
 
 /// `save`, waiting up to `wait_ms` for the lock. The two-writers test waits
 /// longer than the other writer's whole run, so it fails only on a lost
 /// answer and never on a slow disk.
-fn saveWaiting(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer, wait_ms: u64) !void {
+fn saveWaiting(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    answer: token_pass.Answer,
+    wait_ms: u64,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !void {
     var fx_dir = try openOrCreateProfile(home);
     defer fx_dir.close();
     var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const place = store_file.placeOf(&place_buffer, home, &.{file_name});
-    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, wait_ms);
+    var held = if (cancel_flag) |flag|
+        try store_file.lockCancellable(&fx_dir, file_name, place, .record, lock_name, wait_ms, flag)
+    else
+        try store_file.lock(&fx_dir, file_name, place, .record, lock_name, wait_ms);
     defer held.release();
     if (!mayChange(&held)) return;
     const existing = readSaved(alloc, fx_dir.dir, place);
@@ -71,13 +93,36 @@ fn saveWaiting(alloc: Allocator, home: []const u8, id: []const u8, answer: token
 /// names does, and keeps the other teams' answers. Writes nothing when the
 /// file holds no answer for `id`.
 pub fn forget(alloc: Allocator, home: []const u8, id: []const u8) !void {
+    return forgetWithCancel(alloc, home, id, null);
+}
+
+/// Like `forget`, stopping the lock wait with `error.Cancelled` if
+/// `cancel_flag` is set.
+pub fn forgetCancellable(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    cancel_flag: *const std.atomic.Value(bool),
+) !void {
+    return forgetWithCancel(alloc, home, id, cancel_flag);
+}
+
+fn forgetWithCancel(
+    alloc: Allocator,
+    home: []const u8,
+    id: []const u8,
+    cancel_flag: ?*const std.atomic.Value(bool),
+) !void {
     var root = openExistingProfile(home) orelse return;
     root.close(io_mod.getIo());
     var fx_dir = try openOrCreateProfile(home);
     defer fx_dir.close();
     var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const place = store_file.placeOf(&place_buffer, home, &.{file_name});
-    var held = try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
+    var held = if (cancel_flag) |flag|
+        try store_file.lockCancellable(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms, flag)
+    else
+        try store_file.lock(&fx_dir, file_name, place, .record, lock_name, lock_wait_ms);
     defer held.release();
     if (!mayChange(&held)) return;
     const existing = readSaved(alloc, fx_dir.dir, place) orelse return;
@@ -498,7 +543,7 @@ const ConcurrentWriter = struct {
     fn run(self: ConcurrentWriter) void {
         for (self.first..self.first + self.count) |index| {
             var id_buf: [token_pass.identity_len]u8 = undefined;
-            saveWaiting(std.heap.smp_allocator, self.home, writerTeam(&id_buf, index), .has_pass, writer_lock_wait_ms) catch {
+            saveWaiting(std.heap.smp_allocator, self.home, writerTeam(&id_buf, index), .has_pass, writer_lock_wait_ms, null) catch {
                 _ = self.failures.fetchAdd(1, .seq_cst);
             };
         }

@@ -210,12 +210,45 @@ pub fn Runtime(comptime App: type) type {
             // Every source that records answers in this run; the saved answer
             // arrives through `start`.
             state.heard = true;
-            if (state.answer == answer) return false;
+            if (state.answer == answer) {
+                if (log_check_answered) {
+                    if (state.saved_as) |id| if (home_dir) |home| {
+                        return state.deferCheckAnsweredTrace(home, id, answer);
+                    };
+                }
+                return false;
+            }
             state.answer = answer;
             if (state.saved_as) |id| if (home_dir) |home| {
-                return state.saver.enqueue(home, id, answer, log_check_answered);
+                return state.enqueueSave(home, id, answer, log_check_answered);
             };
             return false;
+        }
+
+        /// Routes a signed-out fx login's Token Pass cleanup through the TUI's
+        /// ordered background queue so any queued or in-flight save for that
+        /// team cannot resurrect the answer after `/logout vercel`.
+        pub fn forgetSignedOut(app: *App, account: ?[]const u8, team: ?[]const u8) void {
+            forgetSignedOutInHome(app, io_mod.homeDir(), account, team);
+        }
+
+        fn forgetSignedOutInHome(app: *App, home_dir: ?[]const u8, account: ?[]const u8, team: ?[]const u8) void {
+            const home = home_dir orelse return;
+            if (comptime !@hasField(App, "token_pass_check")) {
+                token_pass_check.forgetSignedOut(app.alloc, home, .fx_login, null, account, team);
+                return;
+            }
+            const named = name(app.alloc, .fx_login, null, account, team) orelse return;
+            const id = named.saved_as orelse return;
+            const state = &app.token_pass_check;
+            if (state.saved_as) |current| if (std.mem.eql(u8, &current, &id)) {
+                state.lookup.cancel();
+                state.asked = null;
+                state.saved_as = null;
+                state.answer = null;
+                state.started_ms = null;
+            };
+            state.enqueueForget(home, id);
         }
 
         /// A catalog that marks Token Pass models, which AI Gateway sends only
@@ -1360,9 +1393,64 @@ test "token pass runtime: record does not block the TUI thread on a held lock an
 
     held.release();
     released = true;
-    app.token_pass_check.saver.flushForTest();
+    app.token_pass_check.flushSavesForTest();
 
     // Both teams' answers survived in order.
     try std.testing.expectEqual(token_pass.Answer.has_pass, token_pass_memory.load(alloc, home, &team_a).?);
     try std.testing.expectEqual(token_pass.Answer.no_pass, token_pass_memory.load(alloc, home, &team_b).?);
+}
+
+test "token pass runtime: repeated answer defers check answered trace until pending save finishes" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const team = name(alloc, .ai_gateway_api_key, "vck_example_repeat_trace", null, null).?.saved_as.?;
+    try token_pass_memory.save(alloc, home, &team, .no_pass);
+    var parent = io_mod.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) };
+    defer parent.close();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&parent, ".fx");
+    defer fx_dir.close();
+
+    const FakeTuiApp = struct {
+        alloc: Allocator = std.testing.allocator,
+        token_pass_check: State = .{},
+        model_cache: struct {
+            pub fn observeTokenPassAnswer(_: *@This(), _: token_pass.Answer, _: []const u8) void {}
+        } = .{},
+    };
+
+    var app: FakeTuiApp = .{};
+    defer app.token_pass_check.deinit();
+    app.token_pass_check.saved_as = team;
+
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
+
+    var held = try io_mod.acquireTimedAdvisoryLock(&fx_dir, "token-pass.lock", 0);
+    var released = false;
+    defer if (!released) held.release();
+
+    const sleeps = io_mod.lockSleeps();
+    // First source (e.g. catalog marks) records `.has_pass` and queues the save.
+    try std.testing.expect(!Runtime(FakeTuiApp).recordWithHome(&app, .has_pass, token_pass_team.catalog_source, home, false));
+    try std.testing.expect(io_mod.lockSleptSince(sleeps, 5_000));
+
+    // Credits `collect()` then reports the same `.has_pass` while that save is
+    // still waiting on `token-pass.lock`: it must defer `check answered` until
+    // the file actually holds `.has_pass`.
+    try std.testing.expect(Runtime(FakeTuiApp).recordWithHome(&app, .has_pass, "credits_check", home, true));
+    try std.testing.expectEqual(token_pass.Answer.no_pass, token_pass_memory.load(alloc, home, &team).?);
+
+    held.release();
+    released = true;
+    app.token_pass_check.flushSavesForTest();
+
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(token_pass.Answer.has_pass, token_pass_memory.load(alloc, home, &team).?);
+    try std.testing.expect(std.mem.find(u8, trace, "check answered answer=has_pass") != null);
 }

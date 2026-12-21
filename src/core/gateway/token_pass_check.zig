@@ -388,7 +388,7 @@ pub fn forgetSignedOut(
     };
 }
 
-pub fn saveAnswer(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) void {
+fn saveAnswer(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) void {
     token_pass_memory.save(alloc, home, id, answer) catch |err| {
         debug_trace.logf("token_pass", "saved answer not written err={s}", .{@errorName(err)});
     };
@@ -398,40 +398,97 @@ pub fn answerLabel(answer: ?token_pass.Answer) []const u8 {
     return if (answer) |value| @tagName(value) else "none";
 }
 
-/// Owned `std.Io` background saver for the TUI so the main input/render thread
-/// never waits on `token-pass.lock` (R2.1, R3.9). Queued saves run in order on
-/// one task; repeated updates for the same `(home, id)` merge in place while
-/// distinct teams stay separate so neither answer is lost.
-pub const BackgroundSaver = struct {
-    const PendingSave = struct {
+/// Owned `std.Io` background worker for TUI Token Pass file operations (saves
+/// and sign-out forgets) so the input/render thread never waits on
+/// `token-pass.lock` (R2.1, R3.9) and every write/forget runs in one strict
+/// order.
+const BackgroundSaver = struct {
+    const OpKind = union(enum) {
+        save: struct {
+            answer: token_pass.Answer,
+            log_check_answered: bool,
+        },
+        forget,
+    };
+
+    const PendingOp = struct {
         home: []u8,
         id: Identity,
-        answer: token_pass.Answer,
+        kind: OpKind,
+    };
+
+    const ActiveOp = struct {
+        home: []const u8,
+        id: Identity,
+        answer: ?token_pass.Answer,
         log_check_answered: bool,
     };
 
     const Worker = struct {
         mutex: std.Io.Mutex = .init,
-        queue: std.ArrayList(PendingSave) = .empty,
+        queue: std.ArrayList(PendingOp) = .empty,
+        active: ?ActiveOp = null,
         running: bool = false,
+        closed: bool = false,
+        cancel: std.atomic.Value(bool) = .init(false),
+        idle: std.Io.Event = .unset,
         group: std.Io.Group = .init,
 
         fn run(self: *Worker) void {
             const alloc = std.heap.c_allocator;
             while (true) {
-                const item: PendingSave = blk: {
+                const item: PendingOp = blk: {
                     self.mutex.lockUncancelable(io_mod.getIo());
                     defer self.mutex.unlock(io_mod.getIo());
-                    if (self.queue.items.len == 0) {
+                    if (self.cancel.load(.acquire) or self.queue.items.len == 0) {
                         self.running = false;
+                        self.idle.set(io_mod.getIo());
                         return;
                     }
-                    break :blk self.queue.orderedRemove(0);
+                    const next = self.queue.orderedRemove(0);
+                    self.active = .{
+                        .home = next.home,
+                        .id = next.id,
+                        .answer = switch (next.kind) {
+                            .save => |s| s.answer,
+                            .forget => null,
+                        },
+                        .log_check_answered = switch (next.kind) {
+                            .save => |s| s.log_check_answered,
+                            .forget => false,
+                        },
+                    };
+                    break :blk next;
                 };
-                defer alloc.free(item.home);
-                saveAnswer(alloc, item.home, &item.id, item.answer);
-                if (item.log_check_answered) {
-                    debug_trace.logf("token_pass", "check answered answer={s}", .{answerLabel(item.answer)});
+                switch (item.kind) {
+                    .save => |s| {
+                        token_pass_memory.saveCancellable(alloc, item.home, &item.id, s.answer, &self.cancel) catch |err| {
+                            if (err != error.Cancelled) {
+                                debug_trace.logf("token_pass", "saved answer not written err={s}", .{@errorName(err)});
+                            }
+                        };
+                    },
+                    .forget => {
+                        token_pass_memory.forgetCancellable(alloc, item.home, &item.id, &self.cancel) catch |err| {
+                            if (err != error.Cancelled) {
+                                debug_trace.logf("token_pass", "saved answer not forgotten err={s}", .{@errorName(err)});
+                            }
+                        };
+                    },
+                }
+                const log_answer: ?token_pass.Answer = blk: {
+                    self.mutex.lockUncancelable(io_mod.getIo());
+                    defer self.mutex.unlock(io_mod.getIo());
+                    const finished = self.active;
+                    self.active = null;
+                    if (finished) |a| {
+                        if (a.log_check_answered) break :blk a.answer;
+                    }
+                    break :blk null;
+                };
+                alloc.free(item.home);
+                if (log_answer) |answer| {
+                    debug_trace.logf("token_pass", "check answered answer={s}", .{answerLabel(answer)});
                 }
             }
         }
@@ -441,46 +498,94 @@ pub const BackgroundSaver = struct {
             for (self.queue.items) |item| alloc.free(item.home);
             self.queue.clearRetainingCapacity();
         }
+
+        fn tracePendingLocked(self: *const Worker, reason: []const u8) void {
+            if (self.active) |active| {
+                const op = if (active.answer != null) "save" else "forget";
+                debug_trace.logf("token_pass", "saved answer left reason={s} op={s} id={s}", .{ reason, op, &active.id });
+            }
+            for (self.queue.items) |item| {
+                const op = switch (item.kind) {
+                    .save => "save",
+                    .forget => "forget",
+                };
+                debug_trace.logf("token_pass", "saved answer left reason={s} op={s} id={s}", .{ reason, op, &item.id });
+            }
+        }
     };
 
     worker: ?*Worker = null,
+    closed: bool = false,
+
+    fn ensureWorker(self: *BackgroundSaver) ?*Worker {
+        if (self.worker) |existing| return existing;
+        const created = std.heap.c_allocator.create(Worker) catch |err| {
+            debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+            return null;
+        };
+        created.* = .{};
+        created.idle.set(io_mod.getIo());
+        self.worker = created;
+        return created;
+    }
+
+    fn startWorker(worker: *Worker) bool {
+        worker.group.concurrent(io_mod.getIo(), Worker.run, .{worker}) catch |err| {
+            debug_trace.logf("token_pass", "saved answer worker start failed err={s}", .{@errorName(err)});
+            worker.mutex.lockUncancelable(io_mod.getIo());
+            worker.running = false;
+            worker.idle.set(io_mod.getIo());
+            worker.clearQueueLocked();
+            worker.mutex.unlock(io_mod.getIo());
+            return false;
+        };
+        return true;
+    }
 
     /// Enqueues a Token Pass answer save without blocking on file I/O. Returns
     /// true when the background worker will emit `check answered answer=...`
     /// once the save completes (only when `log_check_answered` is true and the
     /// task was scheduled).
-    pub fn enqueue(
+    fn enqueueSave(
         self: *BackgroundSaver,
         home: []const u8,
         id: Identity,
         answer: token_pass.Answer,
         log_check_answered: bool,
     ) bool {
+        if (self.closed) {
+            debug_trace.logf("token_pass", "saved answer not queued reason=closed op=save id={s}", .{&id});
+            return false;
+        }
         if (comptime builtin.single_threaded) {
             saveAnswer(std.heap.c_allocator, home, &id, answer);
             return false;
         }
         const alloc = std.heap.c_allocator;
-        const worker = self.worker orelse blk: {
-            const created = alloc.create(Worker) catch |err| {
-                debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
-                return false;
-            };
-            created.* = .{};
-            self.worker = created;
-            break :blk created;
-        };
+        const worker = self.ensureWorker() orelse return false;
 
-        var start_worker = false;
+        var start_needed = false;
         {
             worker.mutex.lockUncancelable(io_mod.getIo());
             defer worker.mutex.unlock(io_mod.getIo());
+            if (worker.closed) {
+                debug_trace.logf("token_pass", "saved answer not queued reason=closed op=save id={s}", .{&id});
+                return false;
+            }
             var merged = false;
-            for (worker.queue.items) |*entry| {
+            var idx = worker.queue.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const entry = &worker.queue.items[idx];
                 if (std.mem.eql(u8, &entry.id, &id) and std.mem.eql(u8, entry.home, home)) {
-                    entry.answer = answer;
-                    entry.log_check_answered = entry.log_check_answered or log_check_answered;
-                    merged = true;
+                    switch (entry.kind) {
+                        .save => |*saved| {
+                            saved.answer = answer;
+                            saved.log_check_answered = saved.log_check_answered or log_check_answered;
+                            merged = true;
+                        },
+                        .forget => {},
+                    }
                     break;
                 }
             }
@@ -492,8 +597,7 @@ pub const BackgroundSaver = struct {
                 worker.queue.append(alloc, .{
                     .home = owned_home,
                     .id = id,
-                    .answer = answer,
-                    .log_check_answered = log_check_answered,
+                    .kind = .{ .save = .{ .answer = answer, .log_check_answered = log_check_answered } },
                 }) catch |err| {
                     alloc.free(owned_home);
                     debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
@@ -502,33 +606,187 @@ pub const BackgroundSaver = struct {
             }
             if (!worker.running) {
                 worker.running = true;
-                start_worker = true;
+                worker.idle.reset();
+                start_needed = true;
             }
         }
-        if (start_worker) {
-            worker.group.concurrent(io_mod.getIo(), Worker.run, .{worker}) catch |err| {
-                debug_trace.logf("token_pass", "saved answer worker start failed err={s}", .{@errorName(err)});
-                worker.mutex.lockUncancelable(io_mod.getIo());
-                worker.running = false;
-                worker.clearQueueLocked();
-                worker.mutex.unlock(io_mod.getIo());
-                return false;
-            };
-        }
+        if (start_needed and !startWorker(worker)) return false;
         return log_check_answered;
     }
 
-    /// Waits for any running background saves to complete. Test only.
-    pub fn flushForTest(self: *BackgroundSaver) void {
+    /// Enqueues a sign-out forget onto the same ordered queue, dropping any
+    /// queued saves for `(home, id)` so a prior save can never resurrect a
+    /// signed-out team's answer.
+    fn enqueueForget(self: *BackgroundSaver, home: []const u8, id: Identity) void {
+        if (self.closed) {
+            debug_trace.logf("token_pass", "saved answer not queued reason=closed op=forget id={s}", .{&id});
+            return;
+        }
+        if (comptime builtin.single_threaded) {
+            token_pass_memory.forget(std.heap.c_allocator, home, &id) catch |err| {
+                debug_trace.logf("token_pass", "saved answer not forgotten err={s}", .{@errorName(err)});
+            };
+            return;
+        }
+        const alloc = std.heap.c_allocator;
+        const worker = self.ensureWorker() orelse return;
+
+        var start_needed = false;
+        {
+            worker.mutex.lockUncancelable(io_mod.getIo());
+            defer worker.mutex.unlock(io_mod.getIo());
+            if (worker.closed) {
+                debug_trace.logf("token_pass", "saved answer not queued reason=closed op=forget id={s}", .{&id});
+                return;
+            }
+            var write_idx: usize = 0;
+            var has_forget = false;
+            for (worker.queue.items) |entry| {
+                const same = std.mem.eql(u8, &entry.id, &id) and std.mem.eql(u8, entry.home, home);
+                if (same) {
+                    switch (entry.kind) {
+                        .save => {
+                            alloc.free(entry.home);
+                            continue;
+                        },
+                        .forget => has_forget = true,
+                    }
+                }
+                worker.queue.items[write_idx] = entry;
+                write_idx += 1;
+            }
+            worker.queue.items.len = write_idx;
+            if (!has_forget) {
+                const owned_home = alloc.dupe(u8, home) catch |err| {
+                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    return;
+                };
+                worker.queue.append(alloc, .{
+                    .home = owned_home,
+                    .id = id,
+                    .kind = .forget,
+                }) catch |err| {
+                    alloc.free(owned_home);
+                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    return;
+                };
+            }
+            if (!worker.running) {
+                worker.running = true;
+                worker.idle.reset();
+                start_needed = true;
+            }
+        }
+        if (start_needed) _ = startWorker(worker);
+    }
+
+    /// When a save for `(home, id)` with `answer` is still queued or in flight,
+    /// attaches `check answered` tracing to it and returns true so the trace is
+    /// emitted only after `token-pass.json` is written.
+    fn deferCheckAnsweredTrace(self: *BackgroundSaver, home: []const u8, id: Identity, answer: token_pass.Answer) bool {
+        if (self.closed) return false;
+        const worker = self.worker orelse return false;
+        worker.mutex.lockUncancelable(io_mod.getIo());
+        defer worker.mutex.unlock(io_mod.getIo());
+        if (worker.closed) return false;
+        var idx = worker.queue.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const entry = &worker.queue.items[idx];
+            if (std.mem.eql(u8, &entry.id, &id) and std.mem.eql(u8, entry.home, home)) {
+                switch (entry.kind) {
+                    .save => |*saved| if (saved.answer == answer) {
+                        saved.log_check_answered = true;
+                        return true;
+                    },
+                    .forget => {},
+                }
+                return false;
+            }
+        }
+        if (worker.active) |*active| {
+            if (std.mem.eql(u8, &active.id, &id) and std.mem.eql(u8, active.home, home) and active.answer == answer) {
+                active.log_check_answered = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Waits until `deadline_ms` for queued Token Pass saves to finish at
+    /// process exit, cancelling and tracing any work still left at the deadline.
+    fn waitForExit(self: *BackgroundSaver, deadline_ms: i64) void {
+        self.closed = true;
+        const worker = self.worker orelse return;
+        {
+            worker.mutex.lockUncancelable(io_mod.getIo());
+            defer worker.mutex.unlock(io_mod.getIo());
+            worker.closed = true;
+        }
+        const io = io_mod.getIo();
+        while (!worker.idle.isSet()) {
+            const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(left_ms), .clock = .awake });
+            // A spurious wakeup also reports a timeout, so the clock decides.
+            worker.idle.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => break,
+            };
+        }
+        if (worker.idle.isSet()) {
+            // `std.Io.Group.await` still waits for every task on cancel
+            // (`src/core/mcp_host/runtime.zig`), so no worker remains running.
+            worker.group.await(io) catch {};
+            worker.mutex.lockUncancelable(io);
+            worker.clearQueueLocked();
+            worker.queue.deinit(std.heap.c_allocator);
+            worker.mutex.unlock(io);
+            std.heap.c_allocator.destroy(worker);
+            self.worker = null;
+            return;
+        }
+        worker.cancel.store(true, .release);
+        worker.mutex.lockUncancelable(io);
+        worker.tracePendingLocked("exit_deadline");
+        worker.clearQueueLocked();
+        worker.mutex.unlock(io);
+    }
+
+    /// Closes the queue on an immediate cut exit without waiting and traces
+    /// any active or queued operations that will be dropped.
+    fn leaveForCutExit(self: *BackgroundSaver) void {
+        self.closed = true;
+        const worker = self.worker orelse return;
+        worker.cancel.store(true, .release);
+        worker.mutex.lockUncancelable(io_mod.getIo());
+        worker.closed = true;
+        worker.tracePendingLocked("exit_cut");
+        worker.clearQueueLocked();
+        worker.mutex.unlock(io_mod.getIo());
+    }
+
+    /// Waits for any running background operations to complete. Test only.
+    fn flushForTest(self: *BackgroundSaver) void {
         if (!builtin.is_test) @compileError("flushForTest is for tests");
         if (self.worker) |worker| {
+            // `std.Io.Group.await` still waits for every task on cancel
+            // (`src/core/mcp_host/runtime.zig`), so every queued op finishes.
             worker.group.await(io_mod.getIo()) catch {};
         }
     }
 
-    /// Awaits any in-flight save and frees the worker cleanly (R3.9).
-    pub fn deinit(self: *BackgroundSaver) void {
+    /// Closes the queue, awaits any in-flight work, and frees the worker (R3.9).
+    fn deinit(self: *BackgroundSaver) void {
+        self.closed = true;
         if (self.worker) |worker| {
+            {
+                worker.mutex.lockUncancelable(io_mod.getIo());
+                defer worker.mutex.unlock(io_mod.getIo());
+                worker.closed = true;
+            }
+            // `std.Io.Group.await` still waits for every task on cancel
+            // (`src/core/mcp_host/runtime.zig`), so no worker remains running.
             worker.group.await(io_mod.getIo()) catch {};
             worker.mutex.lockUncancelable(io_mod.getIo());
             worker.clearQueueLocked();
@@ -569,6 +827,40 @@ pub const State = struct {
     credit: token_pass.CreditStatus = .{},
     /// Where `main_agent`'s own start model came from (`startup.model_source`).
     start_model_source: config_runtime.ModelSource = .compiled_default,
+
+    pub fn enqueueSave(self: *State, home: []const u8, id: Identity, answer: token_pass.Answer, log_check_answered: bool) bool {
+        return self.saver.enqueueSave(home, id, answer, log_check_answered);
+    }
+
+    pub fn enqueueForget(self: *State, home: []const u8, id: Identity) void {
+        self.saver.enqueueForget(home, id);
+    }
+
+    pub fn deferCheckAnsweredTrace(self: *State, home: []const u8, id: Identity, answer: token_pass.Answer) bool {
+        return self.saver.deferCheckAnsweredTrace(home, id, answer);
+    }
+
+    /// Stops only the credits lookup before session persistence; queued file
+    /// saves wait after persistence via `waitForExit`.
+    pub fn stopCheckForExit(self: *State) void {
+        self.lookup.deinit();
+    }
+
+    /// Waits up to `deadline_ms` for queued Token Pass saves and forgets at
+    /// process exit, tracing any work left past the deadline.
+    pub fn waitForExit(self: *State, deadline_ms: i64) void {
+        self.lookup.deinit();
+        self.saver.waitForExit(deadline_ms);
+    }
+
+    /// Closes the Token Pass saver on a cut process exit and traces dropped ops.
+    pub fn leaveForCutExit(self: *State) void {
+        self.saver.leaveForCutExit();
+    }
+
+    pub fn flushSavesForTest(self: *State) void {
+        self.saver.flushForTest();
+    }
 
     pub fn deinit(self: *State) void {
         self.lookup.deinit();
@@ -933,4 +1225,155 @@ test "token pass check: wakeWaiter does not block while a contended save waits f
 
     try std.testing.expect(check.hasPass());
     try std.testing.expectEqual(token_pass.Answer.has_pass, token_pass_memory.load(alloc, home, &named.saved_as.?).?);
+}
+
+test "token pass check: sign-out forget drops a queued save and beats an in-flight save" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const team_blocker = name(alloc, .ai_gateway_api_key, "vck_example_signout_blocker", null, null).?.saved_as.?;
+    const team_queued = name(alloc, .fx_login, null, "account_queued", "team_queued").?.saved_as.?;
+    const team_inflight = name(alloc, .fx_login, null, "account_inflight", "team_inflight").?.saved_as.?;
+
+    // Seed `.fx` so we can hold `token-pass.lock`.
+    try token_pass_memory.save(alloc, home, &team_blocker, .no_pass);
+    var parent = io_mod.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) };
+    defer parent.close();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&parent, ".fx");
+    defer fx_dir.close();
+
+    var state: State = .{};
+    defer state.deinit();
+
+    // Case 1: forget while a save for that team is still queued behind another op.
+    {
+        var held = try io_mod.acquireTimedAdvisoryLock(&fx_dir, "token-pass.lock", 0);
+        var released = false;
+        defer if (!released) held.release();
+
+        const sleeps = io_mod.lockSleeps();
+        _ = state.enqueueSave(home, team_blocker, .has_pass, false);
+        try std.testing.expect(io_mod.lockSleptSince(sleeps, 5_000));
+
+        _ = state.enqueueSave(home, team_queued, .has_pass, false);
+        state.enqueueForget(home, team_queued);
+
+        held.release();
+        released = true;
+        state.flushSavesForTest();
+
+        try std.testing.expectEqual(token_pass.Answer.has_pass, token_pass_memory.load(alloc, home, &team_blocker).?);
+        try std.testing.expect(token_pass_memory.load(alloc, home, &team_queued) == null);
+    }
+
+    // Case 2: forget while a save for that team is already in flight on the lock.
+    {
+        var held = try io_mod.acquireTimedAdvisoryLock(&fx_dir, "token-pass.lock", 0);
+        var released = false;
+        defer if (!released) held.release();
+
+        const sleeps = io_mod.lockSleeps();
+        _ = state.enqueueSave(home, team_inflight, .has_pass, false);
+        try std.testing.expect(io_mod.lockSleptSince(sleeps, 5_000));
+
+        state.enqueueForget(home, team_inflight);
+
+        held.release();
+        released = true;
+        state.flushSavesForTest();
+
+        try std.testing.expect(token_pass_memory.load(alloc, home, &team_inflight) == null);
+    }
+}
+
+test "token pass check: waitForExit stops at handover_ms with queued saves under a held lock and traces left work" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "exit-trace.log" });
+    defer alloc.free(trace_path);
+
+    const team_a = name(alloc, .ai_gateway_api_key, "vck_example_exit_a", null, null).?.saved_as.?;
+    const team_b = name(alloc, .ai_gateway_api_key, "vck_example_exit_b", null, null).?.saved_as.?;
+
+    try token_pass_memory.save(alloc, home, &team_a, .no_pass);
+    var parent = io_mod.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) };
+    defer parent.close();
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&parent, ".fx");
+    defer fx_dir.close();
+
+    var state: State = .{};
+    var held = try io_mod.acquireTimedAdvisoryLock(&fx_dir, "token-pass.lock", 0);
+    var released = false;
+    defer {
+        if (!released) held.release();
+        state.deinit();
+    }
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "token_pass");
+
+    const sleeps = io_mod.lockSleeps();
+    _ = state.enqueueSave(home, team_a, .has_pass, false);
+    _ = state.enqueueSave(home, team_b, .has_pass, false);
+    try std.testing.expect(io_mod.lockSleptSince(sleeps, 5_000));
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    state.waitForExit(started_ms + 80);
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    try std.testing.expect(elapsed_ms < 500);
+
+    held.release();
+    released = true;
+    state.deinit();
+
+    debug_trace.resetForTest();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "saved answer left reason=exit_deadline") != null);
+    try std.testing.expect(std.mem.find(u8, trace, &team_a) != null);
+    try std.testing.expect(std.mem.find(u8, trace, &team_b) != null);
+}
+
+test "token pass check: enqueue after close is refused and traced without starting new work" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home, "closed-trace.log" });
+    defer alloc.free(trace_path);
+
+    const team = name(alloc, .ai_gateway_api_key, "vck_example_after_close", null, null).?.saved_as.?;
+
+    var state: State = .{};
+    state.deinit();
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "token_pass");
+
+    try std.testing.expect(!state.enqueueSave(home, team, .has_pass, true));
+    state.enqueueForget(home, team);
+    try std.testing.expect(state.saver.worker == null);
+    try std.testing.expect(token_pass_memory.load(alloc, home, &team) == null);
+
+    debug_trace.resetForTest();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "saved answer not queued reason=closed op=save") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "saved answer not queued reason=closed op=forget") != null);
+    try std.testing.expect(std.mem.find(u8, trace, &team) != null);
 }
