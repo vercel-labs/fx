@@ -31,6 +31,7 @@ concurrency:
 jobs:
   plan:
     name: Plan
+    if: github.event_name == 'workflow_dispatch' || vars.FX_NEW_CI == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -436,6 +437,7 @@ jobs:
         run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
 
       - name: Save Zig cache
+        if: vars.FX_NEW_CI == 'true'
         uses: ./.github/actions/save-zig-cache
         with:
           cache-key: ${{ steps.zig.outputs.cache-key }}
@@ -480,6 +482,7 @@ jobs:
         run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
 
       - name: Save Zig cache
+        if: vars.FX_NEW_CI == 'true'
         uses: ./.github/actions/save-zig-cache
         with:
           cache-key: ${{ steps.zig.outputs.cache-key }}
@@ -553,6 +556,7 @@ jobs:
         run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }} -Dupdate-channel=dev
 
       - name: Save Zig cache
+        if: vars.FX_NEW_CI == 'true'
         uses: ./.github/actions/save-zig-cache
         with:
           cache-key: ${{ steps.zig.outputs.cache-key }}
@@ -597,6 +601,7 @@ jobs:
         run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
 
       - name: Save Zig cache
+        if: vars.FX_NEW_CI == 'true'
         uses: ./.github/actions/save-zig-cache
         with:
           cache-key: ${{ steps.zig.outputs.cache-key }}

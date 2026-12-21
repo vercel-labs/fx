@@ -4,7 +4,10 @@ source files, and the merge of parts."""
 from __future__ import annotations
 
 import io
+import json
+import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -13,6 +16,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from scripts import coverage_map, select_checks
+from scripts.tests.workflow_text import WORKFLOWS, run_script, workflow_job, workflow_step
 
 
 class RecordedTests(unittest.TestCase):
@@ -305,6 +309,149 @@ class GroupCoverageTests(unittest.TestCase):
         )
         self.assertEqual(result["failed"], ["group:fuzz:t_sm"])
         self.assertEqual(list(folder.iterdir()), [])
+
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+data = json.loads(pathlib.Path(os.environ["FAKE_GH_DATA"]).read_text(encoding="utf-8"))
+args = sys.argv[1:]
+if args[:1] == ["api"]:
+    path = args[1]
+    if path not in data:
+        sys.stderr.write(f"unexpected gh api path: {path}\n")
+        raise SystemExit(1)
+    sys.stdout.write(json.dumps(data[path]))
+    raise SystemExit(0)
+if args[:2] == ["run", "download"]:
+    run_id = args[2]
+    dest = pathlib.Path(args[args.index("-D") + 1])
+    dest.mkdir(parents=True, exist_ok=True)
+    payload = data.get("downloads", {}).get(run_id)
+    if payload is None:
+        raise SystemExit(1)
+    (dest / "coverage-map.json").write_text(json.dumps(payload), encoding="utf-8")
+    raise SystemExit(0)
+sys.stderr.write(f"unexpected gh args: {args}\n")
+raise SystemExit(1)
+'''
+
+
+@unittest.skipIf(shutil.which("jq") is None, "jq is not installed")
+class DownloadCoverageMapTests(unittest.TestCase):
+    REPO = "vercel-labs/fx"
+
+    def run_download(self, artifacts: list[dict[str, object]], runs: dict[int, dict[str, object]]) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
+        pr_text = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
+        step = workflow_step(workflow_job(pr_text, "plan"), "      - name: Download the coverage map\n")
+        script = run_script(step, "        ")
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tools = root / "tools"
+        tools.mkdir()
+        gh = tools / "gh"
+        gh.write_text(FAKE_GH, encoding="utf-8")
+        gh.chmod(0o755)
+        runner_temp = root / "runner-temp"
+        runner_temp.mkdir()
+        data: dict[str, object] = {
+            f"repos/{self.REPO}/actions/artifacts?name=coverage-map&per_page=30": {"artifacts": artifacts},
+            "downloads": {str(run_id): {"version": 1, "from_run": run_id} for run_id in runs},
+        }
+        for run_id, record in runs.items():
+            data[f"repos/{self.REPO}/actions/runs/{run_id}"] = record
+        data_path = root / "gh-data.json"
+        data_path.write_text(json.dumps(data), encoding="utf-8")
+        env = {
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_REPOSITORY": self.REPO,
+            "RUNNER_TEMP": str(runner_temp),
+            "FAKE_GH_DATA": str(data_path),
+        }
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        return result, runner_temp / "map" / "coverage-map.json"
+
+    def artifact(self, run_id: int, *, repo_id: int = 1, head_repo_id: int = 1, branch: str = "main", expired: bool = False) -> dict[str, object]:
+        return {
+            "name": "coverage-map",
+            "expired": expired,
+            "workflow_run": {
+                "id": run_id,
+                "head_branch": branch,
+                "repository_id": repo_id,
+                "head_repository_id": head_repo_id,
+            },
+        }
+
+    def run_record(self, run_id: int, **changes: object) -> dict[str, object]:
+        record: dict[str, object] = {
+            "id": run_id,
+            "path": ".github/workflows/nightly.yml",
+            "status": "completed",
+            "event": "schedule",
+            "head_branch": "main",
+            "head_repository": {"full_name": self.REPO},
+            "repository": {"full_name": self.REPO},
+        }
+        record.update(changes)
+        return record
+
+    def test_fork_pr_and_pull_request_runs_are_never_used(self) -> None:
+        cases = {
+            "fork repo id mismatch on artifact": (
+                [self.artifact(10, repo_id=1, head_repo_id=99)],
+                {10: self.run_record(10, head_repository={"full_name": "attacker/fx"})},
+            ),
+            "fork head_repository on run": (
+                [self.artifact(11)],
+                {11: self.run_record(11, head_repository={"full_name": "attacker/fx"})},
+            ),
+            "foreign repository on run": (
+                [self.artifact(12)],
+                {12: self.run_record(12, repository={"full_name": "attacker/fx"})},
+            ),
+            "pull_request event on same repo": (
+                [self.artifact(13)],
+                {13: self.run_record(13, event="pull_request")},
+            ),
+            "push event on nightly": (
+                [self.artifact(14)],
+                {14: self.run_record(14, event="push")},
+            ),
+            "non-main head_branch on run": (
+                [self.artifact(15)],
+                {15: self.run_record(15, head_branch="feature")},
+            ),
+            "other workflow path": (
+                [self.artifact(16)],
+                {16: self.run_record(16, path=".github/workflows/pr.yml")},
+            ),
+        }
+        for name, (artifacts, runs) in cases.items():
+            with self.subTest(case=name):
+                result, map_file = self.run_download(artifacts, runs)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertFalse(map_file.exists(), f"{name} must not download a coverage map")
+                self.assertIn("No coverage map yet", result.stdout)
+
+    def test_trusted_main_nightly_schedule_and_dispatch_runs_are_used_over_forged_newer_ones(self) -> None:
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                artifacts = [
+                    self.artifact(20, repo_id=1, head_repo_id=99),
+                    self.artifact(21),
+                    self.artifact(22),
+                ]
+                runs = {
+                    20: self.run_record(20, event="pull_request", head_repository={"full_name": "attacker/fx"}),
+                    21: self.run_record(21, event="pull_request"),
+                    22: self.run_record(22, event=event),
+                }
+                result, map_file = self.run_download(artifacts, runs)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertTrue(map_file.exists())
+                self.assertEqual(22, json.loads(map_file.read_text(encoding="utf-8"))["from_run"])
 
 
 if __name__ == "__main__":

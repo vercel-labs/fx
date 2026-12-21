@@ -77,17 +77,20 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/map"
           found=""
-          mapfile -t run_ids < <(
-            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=coverage-map&per_page=30" \
-              --jq '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main") | .workflow_run.id' \
-              2>/dev/null || true
-          )
-          for run_id in "${run_ids[@]}"; do
+          while IFS= read -r run_id; do
             [ -n "$run_id" ] || continue
             ready="$(
-              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" \
-                --jq 'select(.path == ".github/workflows/nightly.yml" and .status == "completed") | .id' \
-                2>/dev/null || true
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" 2>/dev/null \
+                | jq -r --arg repo "$GITHUB_REPOSITORY" '
+                  select(
+                    .path == ".github/workflows/nightly.yml"
+                    and .status == "completed"
+                    and (.event == "schedule" or .event == "workflow_dispatch")
+                    and .head_branch == "main"
+                    and .head_repository.full_name == $repo
+                    and .repository.full_name == $repo
+                  ) | .id
+                ' 2>/dev/null || true
             )"
             [ -n "$ready" ] || continue
             if gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n coverage-map -D "$RUNNER_TEMP/map"; then
@@ -95,7 +98,11 @@ jobs:
               found="$run_id"
               break
             fi
-          done
+          done < <(
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=coverage-map&per_page=30" 2>/dev/null \
+              | jq -r '.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main" and .workflow_run.repository_id == .workflow_run.head_repository_id) | .workflow_run.id' \
+              2>/dev/null || true
+          )
           if [ -z "$found" ]; then
             printf 'No coverage map yet; a change to src/ runs every end-to-end file\n'
           fi
@@ -3363,7 +3370,7 @@ jobs:
 
       # Only main saves the cache, so pull requests never fill the quota.
       - name: Save hyperfine
-        if: github.event_name == 'push' && steps.hyperfine-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && steps.hyperfine-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/hyperfine
@@ -3602,14 +3609,14 @@ jobs:
           lookup-only: true
 
       - name: Save head binary
-        if: github.event_name == 'push' && steps.head-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && steps.head-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
 
       - name: Delete old binary-size cache entries
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FX_NEW_CI == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

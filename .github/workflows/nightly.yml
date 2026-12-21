@@ -2588,7 +2588,7 @@ jobs:
           lookup-only: true
 
       - name: Save head binary
-        if: github.ref == 'refs/heads/main' && steps.head-cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.head-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
