@@ -12,7 +12,7 @@ const theme_protocol = @import("theme_protocol.zig");
 pub const response_idle_timeout_ms: i64 = 75;
 /// How long a confirmed OSC 11 reply (`ESC ] 11 ; ...`) waits for its tail
 /// across a slow SSH or VPN link before timing out into resync.
-pub const osc11_idle_timeout_ms: i64 = background_response_timeout_ms;
+const osc11_idle_timeout_ms: i64 = background_response_timeout_ms;
 /// Maximum OSC 11 tail bytes dropped while resyncing after an idle timeout.
 const max_osc11_resync_bytes: u8 = 64;
 /// How long a read waits for the terminal's answers to its fence and to its
