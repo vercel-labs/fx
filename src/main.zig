@@ -4745,6 +4745,11 @@ const App = struct {
             try AuthAppRuntime.collectStartupCredentialFacts(self);
             AuthAppRuntime.collectDeferredStartupInventory(self);
         }
+        if (comptime host_profile.durable_sessions or host_profile.js_host_sessions) {
+            if (self.shell.has_committed_frame and self.main_agent.session_persistence.pending_request_resume != null) {
+                self.startPendingResume(&self.main_agent);
+            }
+        }
         if (comptime host_profile.durable_sessions) {
             SessionAppRuntime.collectInterruptedTurnHint(self);
             SessionAppRuntime.renameRexSessionAfterFirstFrame(self);

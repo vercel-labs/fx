@@ -1680,6 +1680,13 @@ pub fn Runtime(comptime App: type) type {
         fn transcriptBuildCheckpoint(app: *App) ?build_checkpoint.BuildCheckpoint {
             if (comptime !@hasField(App, "terminal")) return null;
             if (comptime @hasField(App, "shell")) {
+                // Before the first frame commits, unread launch query replies
+                // (CPR, OSC 11, DA1) sitting in stdin must not abort first
+                // paint (RULES.md R2.1, R2.2), especially during startup
+                // resume replay (`commitStartupResumeReplayAnchor`).
+                if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
+                    if (!app.shell.has_committed_frame) return null;
+                }
                 const render_requests = activeRenderRequests(app);
                 if (!render_requests.permitsInputPendingAbort()) {
                     debug_trace.logf(
@@ -5836,6 +5843,24 @@ test "transcript checkpoint sees input retained above an empty terminal" {
     var checkpoint = Runtime(BufferedInputCheckpointTestApp).transcriptBuildCheckpoint(&app).?;
 
     try std.testing.expectError(error.InputPending, build_checkpoint.poll(&checkpoint));
+}
+
+test "transcript checkpoint does not abort the first frame before it commits" {
+    const FirstFrameCheckpointTestApp = struct {
+        terminal: BufferedInputCheckpointTestApp.Terminal = .{},
+        shell: struct {
+            has_committed_frame: bool = false,
+            render_requests: render_request.RenderRequestState = .{},
+        } = .{},
+        input_runtime: core_input_runtime.Runtime = .{},
+        terminal_input_runtime: ui_input.Runtime = .{},
+    };
+    var app = FirstFrameCheckpointTestApp{};
+    // Before Frame 1 commits, unread launch query replies on stdin must not abort first paint (R2.1, R2.2).
+    try std.testing.expect(Runtime(FirstFrameCheckpointTestApp).transcriptBuildCheckpoint(&app) == null);
+    // Once Frame 1 has committed, mid-session input-pending cancellation works as before.
+    app.shell.has_committed_frame = true;
+    try std.testing.expect(Runtime(FirstFrameCheckpointTestApp).transcriptBuildCheckpoint(&app) != null);
 }
 
 const WakeKeepingTestApp = struct {
