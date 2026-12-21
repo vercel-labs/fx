@@ -4426,6 +4426,96 @@ test "pending prompt commits at narrow widths and renders after resize" {
     }
 }
 
+test "launch at 1 to 4 rows draws composer, commits prompts, and restores full view on resize" {
+    const ui_terminal = @import("../../ui/terminal/terminal.zig");
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 80, .rows = 1 },
+        .{ .cols = 80, .rows = 2 },
+        .{ .cols = 80, .rows = 3 },
+        .{ .cols = 80, .rows = 4 },
+        .{ .cols = 1, .rows = 1 },
+        .{ .cols = 2, .rows = 2 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "short-rows.log", .{ .read = true });
+        defer file.close(std.testing.io);
+        const layout = try ui_terminal.layoutFromSize(case.rows, case.cols, 4);
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = layout,
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        var physical = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(first);
+        try feedRewritePublicationFrame(alloc, &physical, &history, first);
+        const first_view = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(first_view);
+        // Composer rail is drawn first even at 1 row.
+        try std.testing.expect(std.mem.find(u8, first_view, "┃") != null);
+
+        const prompt = "SHORT_HEIGHT_PROMPT";
+        app.agent().submission.pending = .{ .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        } };
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const pending_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(pending_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, pending_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        app.agent().submission.pending.?.phase = .adopted;
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        const reply = "SHORT_HEIGHT_REPLY";
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, reply, .unknown_raw);
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const reply_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(reply_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, reply_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        try @import("../../ui/resize_runtime.zig").applyResizeWithLayout(
+            &app.shell,
+            &app.metrics,
+            try ui_terminal.layoutFromSize(24, 80, 4),
+            true,
+        );
+        try physical.resize(80, 24);
+        history.clearRetainingCapacity();
+        app.shell.render_requests.request(.resize);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const wide_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(wide_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, wide_bytes);
+        const restored = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(restored);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, prompt));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, reply));
+    }
+}
+
 test "pending steering cards preserve feedback order and tool waiting placement" {
     const alloc = std.testing.allocator;
     var shell = transcript_runtime.TranscriptRuntime{
