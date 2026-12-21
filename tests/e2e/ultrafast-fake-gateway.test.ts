@@ -1308,6 +1308,77 @@ describe("ultrafast fake Gateway", () => {
   );
 
   describe.skipIf(TMUX_SKIP)("interactive /ultrafast", () => {
+    test.each(["fast", "ultrafast"] as const)("speed indicator in the TUI and ask: %s", async (mode) => {
+      for (const noColor of [false, true]) {
+        const root = createIsolatedRoot();
+        const gateway = startDynamicFakeGateway(
+          () => finishWithServiceTier("Speed check complete.", mode === "fast" ? "priority" : "ultrafast"),
+          { models: [ultrafastCatalogModel()] },
+        );
+        const env = fakeGatewayEnv(root, gateway, {
+          FX_THEME: "dark",
+          COLORTERM: "truecolor",
+          NO_COLOR: noColor ? "1" : undefined,
+          FX_PERMISSION_MODE: "ask",
+        });
+        const stderrPath = join(root.root, "stderr.txt");
+        let session: TmuxSession | null = null;
+        const boltStyle = mode === "fast" ? /\x1b\[38;5;255m⚡︎/ : ULTRAFAST_MARK;
+        try {
+          session = await TmuxSession.create({
+            cmd: `"${FX_BIN}" --${mode}`,
+            cwd: root.workspace,
+            isolated: true,
+            stderrPath,
+            env,
+            width: 100,
+            height: 24,
+          });
+          const full = `gpt-6-astra ⚡︎${mode}`;
+          await session.waitForText(full, TIMEOUT);
+          expect(boltStyle.test(await session.capturePaneEscapes())).toBe(!noColor);
+          await session.resizeWindow(noColor ? 19 : 20, 24, 0);
+          const compact = noColor ? mode[0].toUpperCase() : "⚡︎";
+          await session.waitForPane((pane) => pane.split("\n").some((line) => line.trimEnd() === `ask · gpt-6-astra ${compact}`), TIMEOUT);
+          expect(boltStyle.test(await session.capturePaneEscapes())).toBe(!noColor);
+          await session.resizeWindow(100, 24, 0);
+          await session.waitForText(full, TIMEOUT);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+          await session.kill();
+          session = null;
+
+          for (const width of [100, 56]) {
+            session = await TmuxSession.create({
+              cmd: `"${FX_BIN}" ask --${mode} --no-save 'Show the speed header.'`,
+              cwd: root.workspace,
+              isolated: true,
+              stderrPath,
+              env,
+              width,
+              height: 24,
+              remainOnExit: true,
+            });
+            await session.waitForPane(() => session?.paneStatus().dead === true, TIMEOUT);
+            expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+            const text = await session.captureFullScrollback();
+            expect(width === 100 ? text : text.replace(/\s+/g, " ")).toContain(`openai/${full}`);
+            expect(text).toContain("Speed check complete.");
+            expect(boltStyle.test(await session.captureFullScrollbackEscapes())).toBe(!noColor);
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+            await session.kill();
+            session = null;
+          }
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    }, 2 * TIMEOUT);
+
     test(
       "interactive TUI subagent with a worker profile model succeeds without ultrafast unavailable when main uses ultrafast",
       async () => {
@@ -1588,7 +1659,7 @@ describe("ultrafast fake Gateway", () => {
           await session.sendKeys("Enter");
           const switched = `Switched to ${ULTRA_MODEL} (effort: xhigh, speed: ultrafast)`;
           await session.waitForText(switched, TIMEOUT);
-          await session.waitForText("gpt-6-astra · xhigh · ⚡︎", TIMEOUT);
+          await session.waitForText("gpt-6-astra · xhigh ⚡︎ultrafast", TIMEOUT);
           expect(await session.capturePaneEscapes()).toContain("\x1b[38;2;255;204;0m⚡︎");
           expect((await session.captureFullScrollback()).replace(/\s+/g, " ")).toContain(switched);
           expect(JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")))
@@ -1604,7 +1675,7 @@ describe("ultrafast fake Gateway", () => {
           await session.sendText(`/model ${ULTRA_MODEL} high fast`);
           await session.waitForText(`Switched to ${ULTRA_MODEL} (effort: high, speed: fast)`, TIMEOUT);
           const pane = await session.capturePane();
-          expect(pane).toContain("gpt-6-astra · high · ⚡︎");
+          expect(pane).toContain("gpt-6-astra · high ⚡︎fast");
           expect(await session.capturePaneEscapes()).not.toContain("\x1b[38;2;255;204;0m⚡︎");
           expect(session.paneStatus()).toEqual({ dead: false, status: null });
           expect(gateway.requests).toHaveLength(1);

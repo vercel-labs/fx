@@ -1982,7 +1982,54 @@ test "compose hint row carries the Ultrafast marker projection" {
     };
     var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 80);
     defer row.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, row.items, "gpt-6-astra · xhigh · \x1b[38;2;255;204;0m⚡︎") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "gpt-6-astra · xhigh \x1b[38;2;255;204;0m⚡︎") != null);
+}
+
+test "speed indicator footer keeps the mode distinct at narrow widths without color" {
+    const terminal = @import("../../core/terminal/engine.zig");
+    const alloc = std.testing.allocator;
+    const original_colors = terminal.colors_enabled;
+    defer terminal.colors_enabled = original_colors;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var ctx = testRenderContext(&input);
+    ctx.model = "openai/gpt-6.2-sol";
+    ctx.fast_indicator_active = true;
+    ctx.statusline.session_title = "a long title";
+    for ([_]bool{ true, false }) |colors| {
+        terminal.colors_enabled = colors;
+        for ([_]bool{ false, true }) |ultrafast| {
+            ctx.statusline.ultrafast_indicator_active = ultrafast;
+            const narrow_width: u16 = if (colors) 20 else 19;
+            for ([_]u16{ 80, narrow_width }) |width| {
+                var row = try composeHintRow(alloc, false, ctx, .hidden, width);
+                defer row.deinit(alloc);
+                var grid = try terminal.Grid.init(alloc, width, 1);
+                defer grid.deinit();
+                try grid.feed(row.items);
+                if (width == 80) {
+                    // The bolt's second cell is the gap: a terminal that draws
+                    // it one cell wide shows one blank before the label, not two.
+                    const bolt_col: u16 = @intCast(display_width.visibleWidth("ask · gpt-6.2-sol ") + 1);
+                    try std.testing.expectEqual(@as(u21, 0x26a1), grid.cellAt(1, bolt_col).?.codepoint);
+                    try std.testing.expectEqual(@as(u8, 2), grid.cellAt(1, bolt_col).?.width);
+                    try std.testing.expectEqual(@as(u21, if (ultrafast) 'u' else 'f'), grid.cellAt(1, bolt_col + 2).?.codepoint);
+                }
+                var text: std.ArrayList(u8) = .empty;
+                defer text.deinit(alloc);
+                try grid.rowTextTrimmed(1, &text);
+                const expected = if (width == 80)
+                    (if (ultrafast) "ask · gpt-6.2-sol ⚡︎ultrafast · a long title" else "ask · gpt-6.2-sol ⚡︎fast · a long title")
+                else if (colors)
+                    "ask · gpt-6.2-sol ⚡︎"
+                else if (ultrafast)
+                    "ask · gpt-6.2-sol U"
+                else
+                    "ask · gpt-6.2-sol F";
+                try std.testing.expectEqualStrings(expected, text.items);
+            }
+        }
+    }
 }
 
 test "compose hint row keeps model in left hint text" {
@@ -2001,7 +2048,9 @@ test "compose hint row keeps model in left hint text" {
     defer row.deinit(std.testing.allocator);
 
     try std.testing.expect(std.mem.startsWith(u8, row.items, ui_render.statusline_style));
-    try std.testing.expect(std.mem.find(u8, row.items, "gpt-5.1 · ⚡︎") != null);
+    var expected_buf: [96]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "gpt-5.1 {s}⚡︎{s}fast", .{ ui_render.hint_style, ui_render.statusline_style });
+    try std.testing.expect(std.mem.find(u8, row.items, expected) != null);
     try std.testing.expect(std.mem.find(u8, row.items, "\x1b[14G") == null);
 }
 
@@ -2109,7 +2158,9 @@ test "compose hint row keeps configured fast mode visible" {
     var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 96);
     defer row.deinit(std.testing.allocator);
 
-    try std.testing.expect(std.mem.find(u8, row.items, "gpt-5.1 · ⚡︎") != null);
+    var expected_buf: [96]u8 = undefined;
+    const expected = try std.mem.print(&expected_buf, "gpt-5.1 {s}⚡︎{s}fast", .{ ui_render.hint_style, ui_render.statusline_style });
+    try std.testing.expect(std.mem.find(u8, row.items, expected) != null);
 }
 
 test "compose hint row does not advertise background terminals" {
