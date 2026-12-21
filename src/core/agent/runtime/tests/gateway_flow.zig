@@ -6375,6 +6375,78 @@ test "a second screenshot keeps the provider's count and compacts before the req
     try std.testing.expectEqual(true, compacted);
 }
 
+/// One turn of tool steps on a 200,000-token window. The first step's reply
+/// replays 400,000 bytes of reasoning, about 100,000 tokens, and each later
+/// one 100,000 bytes more, so the requests grow to about 125,000, 150,000,
+/// 175,000 and 200,000 tokens. The server counts the first two requests
+/// whole. With `counts_cached`, it counts every later one whole too, at
+/// fx's own estimate; without it, it leaves out the prompt it cached from
+/// the request before, as some OpenAI-compatible servers do, and reports
+/// only the 25,000 new tokens. Returns whether any request carried a
+/// compacted conversation.
+fn growingTurnCompacts(counts_cached: bool) !bool {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+
+    const ids = [_][]const u8{ "grow-step-1", "grow-step-2", "grow-step-3", "grow-step-4", "grow-step-5" };
+    const reasoning_bytes = [_]usize{ 400_000, 100_000, 100_000, 100_000, 100_000 };
+    const whole = [_]u64{ 100, 100_000, 125_000, 150_000, 175_000 };
+    const uncached = [_]u64{ 100, 100_000, 25_000, 25_000, 25_000 };
+    var calls: [ids.len][1]ToolCall = undefined;
+    var states: [ids.len][]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (states[0..initialized]) |state| alloc.free(state);
+    var completions: [ids.len + 4]FakeCompletion = undefined;
+    for (ids, 0..) |id, index| {
+        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"notes.md\"}")};
+        const reasoning = try alloc.alloc(u8, reasoning_bytes[index]);
+        defer alloc.free(reasoning);
+        @memset(reasoning, 'r');
+        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"{s}\"}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ reasoning, id });
+        initialized += 1;
+        const reported = if (counts_cached) whole[index] else uncached[index];
+        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = reported } };
+    }
+    // The final reply, or a summary and the requests after it.
+    for (completions[ids.len..]) |*completion| completion.* = .{ .content = "summary of the notes" };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const model = "provider/uncached-usage";
+    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{ .context_window = 200_000 } }};
+    hooks.capability_overrides = hooks.available_capability_overrides;
+    hooks.permission_decisions = &.{ .once, .once, .once, .once, .once };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "read one" } },
+        .{ .result = .{ .model_output = "read two" } },
+        .{ .result = .{ .model_output = "read three" } },
+        .{ .result = .{ .model_output = "read four" } },
+        .{ .result = .{ .model_output = "read five" } },
+    };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    try runFakePrompt(&gateway, &hooks, config, job);
+    for (gateway.request_bodies.items) |body| {
+        if (std.mem.find(u8, body, "compacted_conversation") != null) return true;
+    }
+    return false;
+}
+
+test "a turn whose provider counts every growing request whole compacts before it outgrows the window" {
+    try std.testing.expect(try growingTurnCompacts(true));
+}
+
+test "a server count that leaves out the cached prompt of a growing request does not stop the turn from compacting" {
+    try std.testing.expect(try growingTurnCompacts(false));
+}
+
 test "cancelled automatic compaction is retried by the next prompt" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
