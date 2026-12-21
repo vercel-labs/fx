@@ -7028,6 +7028,63 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
     },
     TIMEOUT * 3,
   );
+
+  test(
+    "at 1 or 2 columns Enter sends the prompt and resize restores the prompt and reply",
+    async () => {
+      for (const cols of [1, 2] as const) {
+        const root = pastCapRoot(`narrow-cols-${cols}`);
+        let requested = false;
+        const reply = `narrow-col-${cols}-reply`;
+        const gateway = startFakeGateway([
+          () => {
+            requested = true;
+            return fakeGatewayFinalText(reply);
+          },
+        ]);
+        gateways.push(gateway);
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          env: {
+            ...root.env,
+            AI_GATEWAY_API_KEY: "fake-narrow-col-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+            FX_TRACE_SCOPES: "input,resize,worker",
+          },
+          stderrPath: root.stderrPath,
+          width: cols,
+          height: 24,
+        });
+        const active = session;
+        await active.waitForComposer(TIMEOUT);
+        const prompt = `narrow prompt ${cols}`;
+        const sent = traceLength(root.tracePath);
+        await active.sendText(prompt);
+        expect(await waitForCondition(() => requested, 5_000)).toBe(true);
+        await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
+        expect(active.isAlive()).toBe(true);
+
+        const grow = traceLength(root.tracePath);
+        await active.resizeWindow(80, 24, 0);
+        await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at 80x24");
+        const joined = joinedRows(await waitForLiveScrollbackText(active, reply, TIMEOUT));
+        expect(countOccurrences(joined, prompt)).toBe(1);
+        expect(countOccurrences(joined, reply)).toBe(1);
+        expect(findFooterBlocks(await active.capturePaneGrid())).toHaveLength(1);
+        expect(gateway.requestCount()).toBe(1);
+        expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+        expect(root.crashReport()).toBe(false);
+        await active.kill();
+        session = null;
+      }
+    },
+    TIMEOUT * 4,
+  );
 });
 
 describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
