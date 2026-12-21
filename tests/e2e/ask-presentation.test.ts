@@ -4752,8 +4752,9 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
   // old row numbers, which no choice of fx's can undo; only frames that
   // never draw finished rows at fixed rows would.
   test("a resize after the stopped terminal took its cut frame keeps every row once and in order", async () => {
-    const rows = 400;
-    const ask = await startBusyAsk({ held: true });
+    const maxBeforeResize = 2000;
+    const afterResizeRows = 200;
+    const ask = await startBusyAsk({ held: true, rows: maxBeforeResize + afterResizeRows });
     const reply = ask.held!;
     let stopped = false;
     try {
@@ -4763,16 +4764,26 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       stoppedServers.push(ask.serverPid);
       const { stoppedAt } = await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
       stopped = true;
-      for (const chunk of rowChunks(21, rows / 2)) reply.send(chunk);
+      // Send chunks until the stopped terminal's PTY buffer actually backs up
+      // (a diffed scroll frame is much smaller than a full repaint, so 180 rows
+      // can fit inside Linux's kernel PTY buffer without hitting WouldBlock).
+      let sentBeforeResize = 20;
+      while (sentBeforeResize < maxBeforeResize && mostOwedSince(ask.trace(), stoppedAt) === 0) {
+        const nextEnd = Math.min(sentBeforeResize + 200, maxBeforeResize);
+        for (const chunk of rowChunks(sentBeforeResize + 1, nextEnd)) reply.send(chunk);
+        sentBeforeResize = nextEnd;
+        await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, 500);
+      }
       expect(await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, TIMEOUT)).toBe(true);
       process.kill(ask.serverPid, "SIGCONT");
       stopped = false;
       // The terminal read the last frame before the window changes: fx owes
       // it nothing, and the screen shows the last row that frame drew.
       expect(await waitForCondition(() => !owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
-      await ask.session.waitForText(busyRow(rows / 2), TIMEOUT);
+      await ask.session.waitForText(busyRow(sentBeforeResize), TIMEOUT);
       await ask.session.resizeWindow(60, 14);
-      for (const chunk of rowChunks(rows / 2 + 1, rows)) reply.send(chunk);
+      const totalRows = sentBeforeResize + afterResizeRows;
+      for (const chunk of rowChunks(sentBeforeResize + 1, totalRows)) reply.send(chunk);
       reply.end();
       const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
         timeoutMs: TIMEOUT * 2,
@@ -4781,7 +4792,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       expect(exit?.trim()).toBe("0");
       expect(readFileSync(ask.files.stderr, "utf8")).toBe("");
       await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT);
-      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: rows }, (_, i) => i + 1));
+      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: totalRows }, (_, i) => i + 1));
     } finally {
       if (stopped) process.kill(ask.serverPid, "SIGCONT");
     }
