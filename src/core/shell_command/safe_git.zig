@@ -277,16 +277,23 @@ fn appendCapturePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), read
     try argv.appendSlice(arena, &.{ "-c", "protocol.allow=never" });
 }
 
-/// Turns off lazy fetch in `base`, for fx's own capture reads and store
-/// commands.
+/// Turns off fetching in `base`: no lazy fetch of an object a partial clone
+/// lacks, and no transport at all, which the repository's config cannot allow
+/// again (`protocol.<name>.allow` does not override `GIT_ALLOW_PROTOCOL`).
+/// git before 2.45 ignores `GIT_NO_LAZY_FETCH`; an empty allow list still
+/// stops the transport before it starts a program or a connection.
 fn blockLazyFetch(base: *std.process.Environ.Map) Allocator.Error!void {
     try base.put("GIT_NO_LAZY_FETCH", "1");
+    try base.put("GIT_ALLOW_PROTOCOL", "");
 }
 
 /// The child environment for every safe git call: a fixed PATH and locale, no
-/// prompts, pagers or optional locks, and only the variables that locate the
-/// user's own git config. Nothing else from fx's environment, such as
-/// `GIT_DIR` or `GIT_CONFIG_PARAMETERS`, reaches git.
+/// prompts, pagers, optional locks, or fetches, and only the variables that
+/// locate the user's own git config. Nothing else from fx's environment, such
+/// as `GIT_DIR` or `GIT_CONFIG_PARAMETERS`, reaches git. A fetch would start a
+/// transport the repository's config names, so no safe git command fetches:
+/// in a partial clone, a read that needs an object the clone lacks fails with
+/// git's own error, and every other read works as before.
 pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     var map = std.process.Environ.Map.init(alloc);
     errdefer map.deinit();
@@ -297,6 +304,7 @@ pub fn environment(alloc: Allocator) Allocator.Error!std.process.Environ.Map {
     try map.put("GIT_TERMINAL_PROMPT", "0");
     try map.put("GIT_PAGER", "cat");
     try map.put("PAGER", "cat");
+    try blockLazyFetch(&map);
     var key_iter: packed_words.Iter = .{ .bytes = &inherited_env_keys };
     while (key_iter.next()) |key| {
         if (io_mod.getenv(key)) |value| try map.put(key, value);
@@ -1588,7 +1596,8 @@ test "safe git environment keeps only fixed values and user config locations" {
     try std.testing.expectEqualStrings("0", env.get("GIT_OPTIONAL_LOCKS").?);
     try std.testing.expectEqualStrings("0", env.get("GIT_TERMINAL_PROMPT").?);
     try std.testing.expectEqualStrings("cat", env.get("GIT_PAGER").?);
-    try std.testing.expect(env.get("GIT_NO_LAZY_FETCH") == null);
+    try std.testing.expectEqualStrings("1", env.get("GIT_NO_LAZY_FETCH").?);
+    try std.testing.expectEqualStrings("", env.get("GIT_ALLOW_PROTOCOL").?);
     for ([_][]const u8{ "GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_EXEC_PATH" }) |key| {
         try std.testing.expect(env.get(key) == null);
     }
@@ -1786,6 +1795,32 @@ const SentinelRepo = struct {
         try std.testing.expect(try self.runs() > 0);
     }
 };
+
+test "safe git never fetches a missing object, so a partial clone's remote starts no program" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
+    // A second commit, so a history diff of the clone needs the first commit's blob, which the clone lacks.
+    try repo.write("repo/a.txt", "two\n");
+    try repo.plain(repo.repo, &.{ "add", "a.txt" });
+    try repo.commit(repo.repo);
+    try repo.plain(repo.repo, &.{ "config", "uploadpack.allowFilter", "true" });
+    const clone = try repo.path("clone");
+    try repo.plain(repo.root, &.{ "clone", "-q", "--filter=blob:none", try repo.arena.print("file://{s}", .{repo.repo}), clone });
+    // The remote's transport program records each start and fails, so a fetch never hangs the test.
+    const probe = try repo.path("transport.sh");
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = probe,
+        .data = try repo.arena.print("#!/bin/sh\necho ran >> '{s}'\nexit 1\n", .{repo.log}),
+        .flags = .{ .permissions = .fromMode(0o755) },
+    });
+    try repo.plain(clone, &.{ "config", "remote.origin.uploadpack", probe });
+    // A repository setting that would allow the transport again does not either.
+    try repo.plain(clone, &.{ "config", "protocol.file.allow", "always" });
+    try repo.expectBlocked(clone, .log, &.{"--stat"}, &.{ "log", "--stat" });
+}
 
 test "safe git blocks a repository fsmonitor" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
