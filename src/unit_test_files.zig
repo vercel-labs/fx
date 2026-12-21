@@ -885,6 +885,7 @@ test {
     _ = @import("ui/ask_presentation.zig");
     _ = @import("ui/assistant/pacer.zig");
     _ = @import("ui/assistant/user_message_card.zig");
+    _ = @import("ui/design_contract_tests.zig");
     _ = @import("ui/event_loop.zig");
     _ = @import("ui/footer/agents_menu_presentation.zig");
     _ = @import("ui/footer/approval_readiness.zig");

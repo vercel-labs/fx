@@ -6,7 +6,7 @@ Read [RULES.md](RULES.md) first. It takes precedence. Cite the relevant rule IDs
 
 Read the instructions that apply to your change:
 
-* [tests/AGENTS.md](tests/AGENTS.md) for E2E, evals, fuzzing, or models. [sdk/AGENTS.md](sdk/AGENTS.md) for `sdk/` or any libfx entry point.
+* [src/ui/AGENTS.md](src/ui/AGENTS.md) and [src/ui/DESIGN.md](src/ui/DESIGN.md) for any terminal UI change. [tests/AGENTS.md](tests/AGENTS.md) for E2E, evals, fuzzing, or models. [sdk/AGENTS.md](sdk/AGENTS.md) for `sdk/` or any libfx entry point.
 * [Zig](.fx/skills/zig/SKILL.md) for Zig changes, [CLI shape](.fx/skills/fx-cli-shape/SKILL.md) for commands, flags, settings, environment variables, output fields, or exit codes, and [technical writing](.fx/skills/technical-writer/SKILL.md) for prose. Repository rules take precedence over skills.
 * If you use the [fx development skills](https://github.com/fazxes/fxstack), start with `factory`.
 

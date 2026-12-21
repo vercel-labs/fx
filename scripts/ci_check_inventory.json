@@ -569,6 +569,20 @@
     },
     {
       "job": "checks",
+      "step": "Check terminal UI design system",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "python3 -m scripts.check_ui_design"
+    },
+    {
+      "job": "checks",
       "step": "Check that every unit test is in exactly one shard",
       "job_if": "",
       "if": "",
