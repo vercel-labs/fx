@@ -631,6 +631,7 @@ pub const RenderContext = struct {
     activity: ActivityProjection = .none,
     transcript_depth: transcript_presentation.Depth = .inline_mode,
     input: *const InputRuntime,
+    side_chat: ?@import("../../core/app/side_question.zig").Pane = null,
 };
 
 pub fn activeCompactCommandMenu(ctx: RenderContext) ?CompactCommandMenuProjection {
