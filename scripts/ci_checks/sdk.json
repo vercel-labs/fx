@@ -48,6 +48,9 @@
         "sdk-package-guards",
         "sdk-browser-wasm"
       ],
+      "measure": {
+        "libfx": []
+      },
       "why": "libfx WebAssembly and Node-API builds, Node/Bun/Browser test suites, PGSO addon qualification, and package guards."
     },
     "sdk-model": {
@@ -87,6 +90,9 @@
         "sdk-model-tlc",
         "sdk-model"
       ],
+      "measure": {
+        "libfx": []
+      },
       "why": "libfx durable-session TLA+ model checks and state-graph drivers, split across ten parallel driver shards."
     },
     "examples": {

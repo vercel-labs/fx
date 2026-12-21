@@ -169,6 +169,14 @@ class GroupTests(unittest.TestCase):
             own=("tests/tla/mcp/", "tests/tla/drivers/mcp/driver.ts"),
             labels=("ci:tla-mcp",),
             jobs=("tla-mcp",),
+            measure=select_checks.Measure("commands", ("bun test ./tests/tla/drivers/mcp_host/",)),
+            seconds=577,
+        ),
+        select_checks.Group(
+            name="tla-hooks",
+            covers=("src/hooks/",),
+            own=("tests/tla/hooks/",),
+            jobs=("tla-hooks",),
         ),
         select_checks.Group(
             name="sdk",
@@ -176,6 +184,7 @@ class GroupTests(unittest.TestCase):
             own=("sdk/",),
             labels=("ci:sdk",),
             jobs=("sdk-wasm", "sdk-napi"),
+            measure=select_checks.Measure("libfx", ()),
         ),
         select_checks.Group(
             name="macos",
@@ -183,6 +192,21 @@ class GroupTests(unittest.TestCase):
             own=(),
             labels=("macos", "ci:macos"),
             jobs=("macos",),
+            measure=select_checks.Measure("e2e", "tests/e2e/macos-platform-tests.json"),
+        ),
+        select_checks.Group(
+            name="fuzz",
+            covers=(),
+            own=("tests/fuzz/targets.json",),
+            labels=("ci:fuzz",),
+            jobs=("fuzz-plan", "fuzz-search"),
+        ),
+        select_checks.Group(
+            name="fuzz:acp_decode",
+            covers=("src/acp/acp_decode_fuzz.zig",),
+            own=("tests/fuzz/corpus/acp_decode/",),
+            jobs=(),
+            measure=select_checks.Measure("zig-test", "acp_decode"),
         ),
     ]
     OWN_FILES = {
@@ -192,19 +216,26 @@ class GroupTests(unittest.TestCase):
             "tests/e2e/tmux-helpers.ts",
             "tests/e2e/fx-spawn.ts",
         },
+        "tla-hooks": {"tests/tla/hooks/Hooks.tla"},
         "sdk": {"sdk/engine.js", "sdk/README.md"},
         "macos": set(),
+        "fuzz": {"tests/fuzz/targets.json"},
+        "fuzz:acp_decode": set(),
     }
-    GROUP_IMPORTERS = {
-        "src/core/shared/net_connect.zig": {"src/mcp/transport.zig", "src/main.zig"},
-        "src/core/shared/unrelated.zig": {"src/ui/shell.zig"},
+    GROUP_MAP = {
+        "group:tla-mcp": {"src/mcp/client.zig", "src/core/shared/net_connect.zig"},
+        "group:macos": {"src/ui/shell_runtime.zig", "src/core/shared/io.zig"},
+        "group:sdk": {"src/acp/server.zig", "src/core/session_manager/log.zig"},
+        "group:fuzz:acp_decode": {"src/acp/acp_decode_fuzz.zig", "src/core/shared/utf8.zig"},
     }
 
-    def importers(self, path: str) -> set[str]:
-        return self.GROUP_IMPORTERS.get(path, set())
-
-    def chosen(self, changed: list[str], labels: list[str] = []) -> dict[str, list[str]]:
-        return select_checks.select_groups(changed, self.GROUPS, self.OWN_FILES, self.importers, labels)
+    def chosen(
+        self,
+        changed: list[str],
+        labels: list[str] = [],
+        coverage: dict[str, set[str]] | None = GROUP_MAP,
+    ) -> dict[str, list[str]]:
+        return select_checks.select_groups(changed, self.GROUPS, self.OWN_FILES, coverage, labels)
 
     def tree(self, files: dict[str, str]) -> pathlib.Path:
         root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -218,13 +249,39 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(list(result), ["tla-mcp"])
         self.assertEqual(result["tla-mcp"], ["it covers src/mcp/client.zig"])
 
-    def test_an_import_from_a_covered_folder_runs_the_group(self) -> None:
+    def test_a_file_in_the_measured_group_map_runs_the_group(self) -> None:
         result = self.chosen(["src/core/shared/net_connect.zig"])
         self.assertEqual(list(result), ["tla-mcp"])
-        self.assertEqual(result["tla-mcp"], ["it covers src/mcp/transport.zig, which uses src/core/shared/net_connect.zig"])
+        self.assertEqual(result["tla-mcp"], ["it ran src/core/shared/net_connect.zig"])
 
-    def test_an_unrelated_zig_file_runs_no_group(self) -> None:
-        self.assertEqual(self.chosen(["src/core/shared/unrelated.zig"]), {})
+    def test_groups_do_not_follow_zig_imports(self) -> None:
+        # Even if a file is imported by a covered module, it does not trigger
+        # a group unless it is in covers or in the group's measured map entry.
+        self.assertEqual(self.chosen(["src/core/config/experiments.zig"]), {})
+
+    def test_a_pure_model_without_measure_uses_covers_only(self) -> None:
+        # Without a coverage map, pure models (no `measure`) still ignore
+        # unrelated src/ changes, while measured groups run as "not measured yet".
+        result = self.chosen(["src/core/unrelated.zig"], coverage=None)
+        self.assertNotIn("tla-hooks", result)
+        self.assertEqual(result["tla-mcp"], ["not measured yet"])
+        self.assertEqual(result["macos"], ["not measured yet"])
+        self.assertEqual(result["sdk"], ["not measured yet"])
+        self.assertEqual(result["fuzz:acp_decode"], ["not measured yet"])
+        self.assertIn("fuzz", result)
+
+    def test_a_measured_group_missing_from_map_runs_on_any_src_change_with_reason(self) -> None:
+        partial_map = {k: v for k, v in self.GROUP_MAP.items() if k != "group:sdk"}
+        result = self.chosen(["src/core/unrelated.zig"], coverage=partial_map)
+        self.assertEqual(result, {"sdk": ["not measured yet"]})
+        # Docs and guides under src/ do not trigger unmeasured groups.
+        self.assertEqual(self.chosen(["docs/a.md", "src/core/AGENTS.md", "src/core/README.md"], coverage=partial_map), {})
+
+    def test_choosing_a_fuzz_target_also_chooses_the_fuzz_meta_group(self) -> None:
+        result = self.chosen(["src/core/shared/utf8.zig"])
+        self.assertEqual(sorted(result), ["fuzz", "fuzz:acp_decode"])
+        self.assertEqual(result["fuzz:acp_decode"], ["it ran src/core/shared/utf8.zig"])
+        self.assertEqual(result["fuzz"], ["a fuzz target group was chosen"])
 
     def test_an_own_file_change_runs_the_group(self) -> None:
         result = self.chosen(["tests/tla/mcp/Client.tla"])
@@ -248,7 +305,7 @@ class GroupTests(unittest.TestCase):
         ]
         own = select_checks.group_own_files(root, self.GROUPS, tracked)
         self.assertIn("tests/e2e/fx-spawn.ts", own["tla-mcp"])
-        result = select_checks.select_groups(["tests/e2e/fx-spawn.ts"], self.GROUPS, own, self.importers)
+        result = select_checks.select_groups(["tests/e2e/fx-spawn.ts"], self.GROUPS, own, self.GROUP_MAP)
         self.assertEqual(list(result), ["tla-mcp"])
         self.assertEqual(result["tla-mcp"], ["its own file tests/e2e/fx-spawn.ts changed"])
 
@@ -261,7 +318,7 @@ class GroupTests(unittest.TestCase):
         for path in ("build.zig", ".github/workflows/pr.yml", "scripts/select_checks.py", "scripts/ci_gate.py", "scripts/ci_checks/tla.json"):
             with self.subTest(path=path):
                 result = self.chosen([path])
-                self.assertEqual(sorted(result), ["macos", "sdk", "tla-mcp"])
+                self.assertEqual(sorted(result), ["fuzz", "fuzz:acp_decode", "macos", "sdk", "tla-hooks", "tla-mcp"])
 
     def test_docs_and_guides_run_no_group(self) -> None:
         self.assertEqual(
@@ -276,13 +333,16 @@ class GroupTests(unittest.TestCase):
     def test_read_groups_dir_reads_sorted_files_and_validates_uniqueness(self) -> None:
         root = self.tree(
             {
-                "ci_checks/b.json": '{"version": 1, "groups": {"sdk": {"own": ["sdk/"], "jobs": ["sdk-wasm"]}}}',
-                "ci_checks/a.json": '{"version": 1, "groups": {"e2e": {"jobs": ["e2e"]}, "mcp": {"covers": ["src/mcp/"], "jobs": ["tla-mcp"], "why": "MCP model"}}}',
+                "ci_checks/b.json": '{"version": 1, "groups": {"sdk": {"own": ["sdk/"], "jobs": ["sdk-wasm"], "measure": {"libfx": []}}}}',
+                "ci_checks/a.json": '{"version": 1, "groups": {"e2e": {"jobs": ["e2e"]}, "mcp": {"covers": ["src/mcp/"], "jobs": ["tla-mcp"], "measure": {"commands": ["bun test ./x"]}, "seconds": 45, "why": "MCP model"}}}',
             }
         )
         groups = select_checks.read_groups_dir(root / "ci_checks")
         self.assertEqual([group.name for group in groups], ["e2e", "mcp", "sdk"])
         self.assertEqual(groups[1].jobs, ("tla-mcp",))
+        self.assertEqual(groups[1].measure, select_checks.Measure("commands", ("bun test ./x",)))
+        self.assertEqual(groups[1].seconds, 45)
+        self.assertEqual(groups[2].measure, select_checks.Measure("libfx", ()))
 
     def test_duplicate_group_across_files_is_an_error(self) -> None:
         root = self.tree(
@@ -325,16 +385,39 @@ class GroupTests(unittest.TestCase):
             {"version": 1, "groups": {"g": {"jobs": ["j"]}}},
             {"version": 1, "groups": {"g": {"covers": ["sdk/"]}}},
             {"version": 1, "groups": {"g": {"covers": ["src/a/"], "jobs": "not-a-list"}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"unknown": []}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"e2e": ["cli.test.ts"], "commands": ["echo hi"]}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"e2e": []}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"e2e": ["../bad.test.ts"]}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"e2e": "/abs/list.json"}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "measure": {"commands": []}}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "seconds": 0}}},
+            {"version": 1, "groups": {"g": {"covers": ["src/a/"], "seconds": True}}},
         ]
         for data in bad:
             with self.subTest(data=data), self.assertRaises(select_checks.SelectError):
                 select_checks.read_groups(data)
 
-    def test_the_real_groups_folder_loads_with_e2e(self) -> None:
+    def test_resolve_e2e_measure_reads_json_file_at_runtime(self) -> None:
+        root = self.tree({"tests/e2e/list.json": '["cli.test.ts", "runner.test.ts"]\n'})
+        self.assertEqual(select_checks.resolve_e2e_measure(root, "tests/e2e/list.json"), ["cli.test.ts", "runner.test.ts"])
+        self.assertEqual(select_checks.resolve_e2e_measure(root, ("cli.test.ts",)), ["cli.test.ts"])
+        with self.assertRaises(select_checks.SelectError):
+            select_checks.resolve_e2e_measure(root, "tests/e2e/missing.json")
+
+    def test_the_real_groups_folder_loads_with_e2e_and_measures(self) -> None:
         groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
         by_name = {group.name: group for group in groups}
         self.assertIn("e2e", by_name)
         self.assertEqual(by_name["e2e"].jobs, ("e2e",))
+        self.assertEqual(by_name["macos"].measure, select_checks.Measure("e2e", "tests/e2e/macos-platform-tests.json"))
+        macos_files = select_checks.resolve_e2e_measure(select_checks.REPO_ROOT, by_name["macos"].measure.value)
+        self.assertIn("cli.test.ts", macos_files)
+        self.assertEqual(by_name["mcp-conformance"].measure.kind, "commands")
+        self.assertEqual(by_name["sdk"].measure.kind, "libfx")
+        self.assertEqual(by_name["fuzz:acp_decode"].measure, select_checks.Measure("zig-test", "acp_decode"))
+        self.assertIsNone(by_name["tla-hooks"].measure)
         self.assertIn("sdk", by_name)
         self.assertIn("sdk-model", by_name)
         self.assertIn("examples", by_name)

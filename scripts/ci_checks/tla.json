@@ -22,6 +22,12 @@
         "tla-acp-models",
         "tla-acp-drivers"
       ],
+      "measure": {
+        "commands": [
+          "for d in tests/tla/drivers/acp/*/driver.ts; do bun \"$d\"; done"
+        ]
+      },
+      "seconds": 300,
       "why": "ACP models and fx acp drivers in tests/tla/acp/ and tests/tla/drivers/acp/."
     },
     "tla-acp-eof": {
@@ -45,6 +51,12 @@
       "jobs": [
         "tla-acp-eof"
       ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/acp_eof/"
+        ]
+      },
+      "seconds": 15,
       "why": "ACP EOF outbound requests and cancel mark model and drivers."
     },
     "tla-agent-runtime": {
@@ -69,6 +81,15 @@
         "tla-agent-runtime-model",
         "tla-agent-runtime-driver"
       ],
+      "measure": {
+        "commands": [
+          "bun tests/tla/drivers/agent_runtime/driver.ts --self-check",
+          "bun tests/tla/drivers/agent_runtime/malformed.ts --self-check",
+          "bun tests/tla/drivers/agent_runtime/response_language.ts --self-check",
+          "bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check"
+        ]
+      },
+      "seconds": 131,
       "why": "Empty-reply, malformed tool call, response language, and output limit models and fx ask drivers."
     },
     "tla-agents": {
@@ -89,6 +110,12 @@
       "jobs": [
         "tla-agents"
       ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/agents/"
+        ]
+      },
+      "seconds": 36,
       "why": "WorkerStart model and tmux worker-thread driver."
     },
     "tla-assistant-stream": {
@@ -111,6 +138,12 @@
       "jobs": [
         "tla-assistant-stream"
       ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts"
+        ]
+      },
+      "seconds": 11,
       "why": "TUI paced reveal trace driver against StreamTailTrace.tla."
     },
     "tla-cli-hangup": {
@@ -137,6 +170,12 @@
       "jobs": [
         "tla-cli-hangup"
       ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/cli_hangup/"
+        ]
+      },
+      "seconds": 93,
       "why": "CLI hang-up models and fx drivers."
     },
     "tla-compaction-progress": {
@@ -187,6 +226,12 @@
         "tla-configured-provider-labs",
         "tla-configured-provider-driver"
       ],
+      "measure": {
+        "commands": [
+          "bun tests/tla/drivers/configured_provider/driver.ts request catalog resume auth --self-check"
+        ]
+      },
+      "seconds": 300,
       "why": "Custom model connection models, Zig labs, and fx drivers (also runnable via ci:tla-configured-provider)."
     },
     "tla-gateway-charge": {
@@ -298,6 +343,12 @@
       "jobs": [
         "tla-managed-execution"
       ],
+      "measure": {
+        "commands": [
+          "bun tests/tla/drivers/managed_execution/binary.ts"
+        ]
+      },
+      "seconds": 120,
       "why": "Shell quiet notice model, Zig lab walk, and fx binary driver."
     },
     "tla-mcp": {
@@ -344,6 +395,12 @@
         "tla-mcp-host-models",
         "tla-mcp-host-drivers"
       ],
+      "measure": {
+        "commands": [
+          "mapfile -t f < <(find ./tests/tla/drivers/mcp_host -maxdepth 1 -type f \\( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \\) ! -name models.test.ts | sort); bun test \"${f[@]}\""
+        ]
+      },
+      "seconds": 577,
       "why": "MCP engine and MCP host TLA+ models and drivers."
     },
     "tla-mcp-call": {
@@ -487,6 +544,14 @@
         "tla-subagent-models",
         "tla-subagent-drivers"
       ],
+      "measure": {
+        "commands": [
+          "bun tests/tla/drivers/subagent/driver.ts",
+          "bun test ./tests/tla/drivers/subagent/stop-message.test.ts ./tests/tla/drivers/subagent/main-mail.test.ts ./tests/tla/drivers/subagent/quiet-relay.test.ts ./tests/tla/drivers/subagent/view-waits.test.ts ./tests/tla/drivers/subagent/question-route.test.ts",
+          "bun test ./tests/tla/drivers/session/write.test.ts ./tests/tla/drivers/session/live.test.ts ./tests/tla/drivers/session/accepted-input.test.ts ./tests/tla/drivers/turn_cancel/full_disk.test.ts"
+        ]
+      },
+      "seconds": 328,
       "why": "Subagent, turn cancel, session-write, live sessions, accepted-input, and submit gate TLA+ models and fx drivers."
     },
     "tla-talker": {
@@ -566,6 +631,12 @@
       "jobs": [
         "tla-terminal-hangup"
       ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/terminal_hangup/"
+        ]
+      },
+      "seconds": 9,
       "why": "Terminal hang-up model and fx driver."
     },
     "tla-transcript-window": {
@@ -611,6 +682,12 @@
       "jobs": [
         "tla-tui-close"
       ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/tui_close/"
+        ]
+      },
+      "seconds": 83,
       "why": "TUI close and outside-signal models and tmux drivers."
     },
     "tla-web-fetch-dns": {
@@ -631,6 +708,12 @@
       "jobs": [
         "tla-web-fetch-dns"
       ],
+      "measure": {
+        "commands": [
+          "bun test ./tests/tla/drivers/web_fetch_dns/"
+        ]
+      },
+      "seconds": 2,
       "why": "web_fetch DNS cancellation model and fx driver."
     }
   }

@@ -283,7 +283,26 @@ jobs:
         run: bun install --frozen-lockfile
         working-directory: tests/e2e
 
-      - name: Record what each file runs
+      - name: Setup Node for MCP conformance
+        if: contains(matrix.checks, 'group:mcp-conformance')
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install isolated MCP conformance package
+        if: contains(matrix.checks, 'group:mcp-conformance')
+        run: npm ci
+        working-directory: tests/e2e/conformance
+
+      - name: Download TLC for TLA+ driver measurements
+        if: contains(matrix.checks, 'group:tla-')
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          printf 'TLA2TOOLS_JAR=%s\n' "$jar" >> "$GITHUB_ENV"
+
+      - name: Record what each file and group runs
         env:
           CHECKS: ${{ matrix.checks }}
           JOB: ${{ strategy.job-index }}

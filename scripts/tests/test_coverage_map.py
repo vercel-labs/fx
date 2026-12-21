@@ -3,12 +3,16 @@ source files, and the merge of parts."""
 
 from __future__ import annotations
 
+import io
 import pathlib
 import struct
+import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stderr
+from unittest import mock
 
-from scripts import coverage_map
+from scripts import coverage_map, select_checks
 
 
 class RecordedTests(unittest.TestCase):
@@ -91,6 +95,87 @@ class MergeTests(unittest.TestCase):
         part = {"version": 1, "checks": {"e2e:a.test.ts": []}}
         with self.assertRaises(coverage_map.MapError):
             coverage_map.merge([part, part])
+
+    def test_merge_derives_e2e_measured_groups_from_list_and_json_file(self) -> None:
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "tests" / "e2e").mkdir(parents=True)
+        (root / "tests" / "e2e" / "macos.json").write_text('["a.test.ts", "b.test.ts"]\n', encoding="utf-8")
+        groups = [
+            select_checks.Group("macos", ("src/m.zig",), (), measure=select_checks.Measure("e2e", "tests/e2e/macos.json")),
+            select_checks.Group("pair", ("src/p.zig",), (), measure=select_checks.Measure("e2e", ("a.test.ts",))),
+            select_checks.Group("incomplete", ("src/i.zig",), (), measure=select_checks.Measure("e2e", ("a.test.ts", "missing.test.ts"))),
+        ]
+        parts = [
+            {"version": 1, "checks": {"e2e:a.test.ts": ["src/a.zig", "src/shared.zig"]}, "failed": []},
+            {"version": 1, "checks": {"e2e:b.test.ts": ["src/b.zig", "src/shared.zig"]}, "failed": []},
+        ]
+        err = io.StringIO()
+        with redirect_stderr(err):
+            merged = coverage_map.merge(parts, groups=groups, root=root)
+        self.assertEqual(merged["checks"]["group:macos"], ["src/a.zig", "src/b.zig", "src/shared.zig"])
+        self.assertEqual(merged["checks"]["group:pair"], ["src/a.zig", "src/shared.zig"])
+        # Incomplete e2e group is omitted (fail-closed: treated as unmeasured).
+        self.assertNotIn("group:incomplete", merged["checks"])
+        self.assertIn("group:incomplete", err.getvalue())
+
+
+class GroupCoverageTests(unittest.TestCase):
+    def test_plan_packs_commands_groups_and_skips_other_measure_kinds(self) -> None:
+        manifest = [{"file": "a.test.ts", "weight": 400}, {"file": "b.test.ts", "weight": 400}]
+        groups = [
+            select_checks.Group("tla-agents", ("src/core/agents/",), (), measure=select_checks.Measure("commands", ("bun test ./x",)), seconds=500),
+            select_checks.Group("macos", ("src/m.zig",), (), measure=select_checks.Measure("e2e", ("a.test.ts",))),
+            select_checks.Group("sdk", ("src/acp/",), (), measure=select_checks.Measure("libfx", ())),
+            select_checks.Group("fuzz:x", ("src/x.zig",), (), measure=select_checks.Measure("zig-test", "x")),
+            select_checks.Group("tla-hooks", ("src/hooks/",), ()),
+        ]
+        jobs = coverage_map.plan(manifest, ["a.test.ts", "b.test.ts"], 900, groups)
+        flat = sorted(check for job in jobs for check in job)
+        self.assertEqual(flat, ["e2e:a.test.ts", "e2e:b.test.ts", "group:tla-agents"])
+
+    def test_check_commands_handles_group_commands_and_refuses_others(self) -> None:
+        groups = {
+            "tla-agents": select_checks.Group("tla-agents", (), (), measure=select_checks.Measure("commands", ("echo one", "echo two"))),
+            "macos": select_checks.Group("macos", (), (), measure=select_checks.Measure("e2e", ("a.test.ts",))),
+        }
+        cmds = coverage_map.check_commands("group:tla-agents", groups, root=pathlib.Path("/repo"))
+        self.assertEqual(
+            cmds,
+            [
+                (["bash", "-euo", "pipefail", "-c", "echo one"], pathlib.Path("/repo")),
+                (["bash", "-euo", "pipefail", "-c", "echo two"], pathlib.Path("/repo")),
+            ],
+        )
+        for bad in ("group:macos", "group:unknown", "group:"):
+            with self.subTest(bad=bad), self.assertRaises(coverage_map.MapError):
+                coverage_map.check_commands(bad, groups)
+
+    def test_run_collects_edges_across_all_group_commands_even_on_failure(self) -> None:
+        folder = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        groups = [
+            select_checks.Group("tla-x", (), (), measure=select_checks.Measure("commands", ("cmd1", "cmd2"))),
+        ]
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
+            calls.append(argv)
+            if argv[-1] == "cmd1":
+                (folder / "1.cov").write_bytes(struct.pack("<Q", 0x1000))
+                return subprocess.CompletedProcess(argv, 1, b"", b"")
+            (folder / "2.cov").write_bytes(struct.pack("<Q", 0x2000))
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+        def fake_symbolize(_binary: pathlib.Path, addrs: set[int]) -> dict[int, set[str]]:
+            return {0x1000: {"src/a.zig"}, 0x2000: {"src/b.zig"}}
+
+        err = io.StringIO()
+        with mock.patch.object(coverage_map.child_process, "run", side_effect=fake_run), mock.patch.object(
+            coverage_map, "symbolize", side_effect=fake_symbolize
+        ), redirect_stderr(err):
+            result = coverage_map.run(pathlib.Path("fx"), folder, ["group:tla-x"], groups=groups)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["checks"], {"group:tla-x": ["src/a.zig", "src/b.zig"]})
+        self.assertEqual(result["failed"], ["group:tla-x"])
 
 
 if __name__ == "__main__":

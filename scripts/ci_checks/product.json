@@ -13,6 +13,12 @@
       "jobs": [
         "e2e-conformance"
       ],
+      "measure": {
+        "commands": [
+          "npm --prefix tests/e2e/conformance test"
+        ]
+      },
+      "seconds": 25,
       "why": "Official MCP client conformance baseline against the built fx binary."
     },
     "real-path-corpus": {
@@ -62,6 +68,12 @@
       "jobs": [
         "real-path-corpus"
       ],
+      "measure": {
+        "commands": [
+          "bun tests/e2e/real-path-corpus/run.ts --jobs 4"
+        ]
+      },
+      "seconds": 421,
       "why": "Real-path regression corpus; the job runs only the cases whose covers match the change."
     }
   }

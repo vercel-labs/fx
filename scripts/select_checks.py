@@ -27,16 +27,22 @@ tests/e2e/*.test.ts.
 
 Check groups, such as a TLA+ model and its drivers or the SDK jobs, are
 declared in JSON files under scripts/ci_checks/, each with the code it covers,
-its own files, labels, and pr.yml job ids. A pull request runs a group when it
+its own files, labels, pr.yml job ids, and optionally how the nightly run
+measures it (`measure`, plus `seconds` for packing). Groups never follow Zig
+imports: fx's import graph has one large cycle, so import following would fire
+most groups on every change. Instead, a pull request runs a group when it
 changes:
 
 - a file that changes how everything is built or run (EVERYTHING);
-- one of the group's own files, or a file one of them imports;
-- a file under a folder the group covers, or a Zig file that code there
-  imports, followed through the imports;
+- one of the group's own files, or a TS/JS file one of them imports;
+- a file under a folder it `covers`;
+- a file in its measured `group:<name>` coverage map entry;
+- any file under src/, when the group declares `measure` and has no map entry
+  yet (reason "not measured yet");
 
-or when it has one of the group's labels. The special group `e2e` runs when the
-plan chooses at least one end-to-end unit.
+or when it has one of the group's labels. A group without `measure` (such as a
+pure TLA+ model) uses its own files, `covers`, and labels only. The special
+group `e2e` runs when the plan chooses at least one end-to-end unit.
 
 Usage:
   python3 -m scripts.select_checks <base> <head> [--map MAP] [--shard-seconds N] [--labels L1,L2]
@@ -73,7 +79,15 @@ GIT_SECONDS = 60
 WEIGHTS = "tests/e2e/ci-shard-weights.json"
 GROUPS = "scripts/ci_checks"
 SHARD_SECONDS = 300
+DEFAULT_GROUP_SECONDS = 300
 MAX_SHARDS = 64
+
+# Supported kinds for a group's `measure` field.
+# - "e2e": union of the named E2E files' map entries (list or JSON file path).
+# - "commands": shell commands run from repo root against coverage zig-out/bin/fx.
+# - "libfx": reserved for SDK libfx coverage measurement (not yet measured).
+# - "zig-test": reserved for Zig test / fuzz target coverage measurement (not yet measured).
+MEASURE_KINDS = ("e2e", "commands", "libfx", "zig-test")
 
 # A change to one of these can change any check's result.
 EVERYTHING = (
@@ -184,16 +198,26 @@ def select(
 
 
 @dataclass(frozen=True)
+class Measure:
+    """How the nightly run measures a group's source files under src/."""
+
+    kind: str
+    value: object
+
+
+@dataclass(frozen=True)
 class Group:
     """A group of checks that run together: the code they cover, their own
-    files (folders end with a slash), labels that run them, and the pr.yml job
-    ids that belong to the group."""
+    files (folders end with a slash), labels that run them, the pr.yml job
+    ids that belong to the group, and optionally how nightly measures it."""
 
     name: str
     covers: tuple[str, ...]
     own: tuple[str, ...]
     labels: tuple[str, ...] = ()
     jobs: tuple[str, ...] = ()
+    measure: Measure | None = None
+    seconds: int | None = None
 
 
 def _string_list(entry: dict[str, object], key: str, source: str, name: str) -> tuple[str, ...]:
@@ -201,6 +225,56 @@ def _string_list(entry: dict[str, object], key: str, source: str, name: str) -> 
     if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
         raise SelectError(f"{source}: {name}.{key} must be a list of non-empty strings")
     return tuple(value)
+
+
+def _valid_e2e_file(item: object) -> bool:
+    return isinstance(item, str) and item.endswith(CHECK_SUFFIX) and "/" not in item
+
+
+def _parse_measure(raw: object, source: str, name: str) -> Measure:
+    if not isinstance(raw, dict) or len(raw) != 1:
+        raise SelectError(f"{source}: {name}.measure must be an object with one kind key ({', '.join(MEASURE_KINDS)})")
+    kind, value = next(iter(raw.items()))
+    if kind not in MEASURE_KINDS:
+        raise SelectError(f"{source}: {name}.measure has unknown kind {kind!r}")
+    if kind == "e2e":
+        if isinstance(value, str):
+            if not value or value.startswith("/") or ".." in value.split("/") or not value.endswith(".json"):
+                raise SelectError(f"{source}: {name}.measure.e2e file path must be a repo-relative .json path")
+            return Measure(kind, value)
+        if isinstance(value, list) and value and all(_valid_e2e_file(item) for item in value):
+            return Measure(kind, tuple(value))
+        raise SelectError(f"{source}: {name}.measure.e2e must be a non-empty list of *.test.ts names or a .json path")
+    if kind == "commands":
+        if not isinstance(value, list) or not value or not all(isinstance(item, str) and item.strip() for item in value):
+            raise SelectError(f"{source}: {name}.measure.commands must be a non-empty list of non-empty shell commands")
+        return Measure(kind, tuple(value))
+    # Reserved kinds ("libfx", "zig-test"): accept string, list of strings, or dict
+    # so the next helpers can populate them without changing the selector schema.
+    if isinstance(value, str):
+        return Measure(kind, value)
+    if isinstance(value, list) and all(isinstance(item, str) and item for item in value):
+        return Measure(kind, tuple(value))
+    if isinstance(value, dict):
+        return Measure(kind, value)
+    raise SelectError(f"{source}: {name}.measure.{kind} must be a string, list of strings, or object")
+
+
+def resolve_e2e_measure(root: pathlib.Path, value: object, source: str = GROUPS) -> list[str]:
+    """Resolve a `measure.e2e` value (list of filenames or repo-relative JSON
+    list path) into validated tests/e2e/<file>.test.ts names at run time."""
+    if isinstance(value, str):
+        path = root / value
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise SelectError(f"{source}: cannot read e2e list {value}: {error}") from error
+        if not isinstance(loaded, list) or not loaded or not all(_valid_e2e_file(item) for item in loaded):
+            raise SelectError(f"{source}: {value} must be a non-empty JSON list of *.test.ts names")
+        return list(loaded)
+    if isinstance(value, (list, tuple)) and value and all(_valid_e2e_file(item) for item in value):
+        return list(value)
+    raise SelectError(f"{source}: invalid e2e measure value {value!r}")
 
 
 def read_groups(data: dict[str, object], source: str = GROUPS) -> list[Group]:
@@ -211,16 +285,23 @@ def read_groups(data: dict[str, object], source: str = GROUPS) -> list[Group]:
     for name, entry in data["groups"].items():
         if not isinstance(name, str) or not name or not isinstance(entry, dict):
             raise SelectError(f"{source}: invalid group entry {name!r}")
-        unknown = set(entry) - {"covers", "own", "labels", "jobs", "why"}
+        unknown = set(entry) - {"covers", "own", "labels", "jobs", "measure", "seconds", "why"}
         if unknown:
             raise SelectError(f"{source}: {name} has unknown fields {sorted(unknown)}")
         if "why" in entry and not isinstance(entry["why"], str):
             raise SelectError(f"{source}: {name}.why must be a string")
+        seconds: int | None = None
+        if "seconds" in entry:
+            raw_seconds = entry["seconds"]
+            if isinstance(raw_seconds, bool) or not isinstance(raw_seconds, int) or raw_seconds < 1:
+                raise SelectError(f"{source}: {name}.seconds must be a positive integer")
+            seconds = raw_seconds
+        measure = _parse_measure(entry["measure"], source, name) if "measure" in entry else None
         covers = _string_list(entry, "covers", source, name)
         own = _string_list(entry, "own", source, name)
         labels = _string_list(entry, "labels", source, name)
         jobs = _string_list(entry, "jobs", source, name)
-        if name != E2E_GROUP and not covers and not own and not labels:
+        if name != E2E_GROUP and not covers and not own and not labels and measure is None:
             raise SelectError(f"{source}: {name} names nothing that runs it")
         for path in covers:
             if not path.startswith("src/"):
@@ -232,7 +313,7 @@ def read_groups(data: dict[str, object], source: str = GROUPS) -> list[Group]:
                     raise SelectError(f"{source}: {name} lists job {job} more than once")
                 raise SelectError(f"{source}: job {job} is in both {other} and {name}")
             seen_jobs[job] = name
-        groups.append(Group(name, covers, own, labels, jobs))
+        groups.append(Group(name, covers, own, labels, jobs, measure, seconds))
     return groups
 
 
@@ -266,12 +347,14 @@ def select_groups(
     changed: Iterable[str],
     groups: list[Group],
     own_files: dict[str, set[str]],
-    importers_of: Callable[[str], set[str]],
+    coverage: dict[str, set[str]] | None = None,
     labels: Iterable[str] = (),
 ) -> dict[str, list[str]]:
     """The groups that the changed files and labels run, each with its
-    reasons. `own_files` gives each group's own files with what they import.
-    This function reads nothing itself."""
+    reasons. `own_files` gives each group's own files with what they import;
+    `coverage` maps `group:<name>` keys from the nightly coverage map to the
+    src/ files they ran (or None without a map). Groups never follow Zig
+    imports. This function reads nothing itself."""
     chosen: dict[str, list[str]] = {}
 
     def add(name: str, reason: str) -> None:
@@ -292,7 +375,6 @@ def select_groups(
         base = posixpath.basename(path)
         if starts_with(path, NOTHING) or base in ALWAYS_GUIDE_NAMES:
             continue
-        importers: set[str] | None = None
         for group in groups:
             if path in own_files.get(group.name, ()) or starts_with(path, group.own):
                 add(group.name, f"its own file {path} changed")
@@ -302,12 +384,20 @@ def select_groups(
             if starts_with(path, group.covers):
                 add(group.name, f"it covers {path}")
                 continue
-            if path.startswith("src/") and path.endswith(".zig") and group.covers:
-                if importers is None:
-                    importers = importers_of(path)
-                user = next((importer for importer in sorted(importers) if starts_with(importer, group.covers)), None)
-                if user is not None:
-                    add(group.name, f"it covers {user}, which uses {path}")
+            if group.measure is not None and path.startswith("src/"):
+                key = f"group:{group.name}"
+                if coverage is None or key not in coverage:
+                    add(group.name, "not measured yet")
+                elif path in coverage[key]:
+                    add(group.name, f"it ran {path}")
+
+    # Selecting any `fuzz:<target>` group also runs the `fuzz` meta-group that
+    # owns fuzz-plan and fuzz-search in pr.yml.
+    group_names = {group.name for group in groups}
+    if "fuzz" in group_names and any(name.startswith("fuzz:") for name in chosen):
+        if "fuzz" not in chosen:
+            add("fuzz", "a fuzz target group was chosen")
+
     return chosen
 
 
@@ -489,15 +579,16 @@ def main(argv: list[str]) -> int:
             chosen_groups = {group.name: ["every group runs"] for group in groups}
         else:
             changed = changed_files(options.base, options.head)
-            importers_of = zig_importers(REPO_ROOT)
-            selection = select(changed, own_files_of(REPO_ROOT, checks), read_map(options.map, checks), importers_of)
+            e2e_map = read_map(options.map, checks)
+            group_map = read_map(options.map, [f"group:{group.name}" for group in groups])
+            selection = select(changed, own_files_of(REPO_ROOT, checks), e2e_map, zig_importers(REPO_ROOT))
             output = selection.as_json(checks)
             tracked = [line for line in git("ls-files", "-z").split("\0") if line]
             chosen_groups = select_groups(
                 changed,
                 groups,
                 group_own_files(REPO_ROOT, groups, tracked),
-                importers_of,
+                group_map,
                 [label for label in options.labels.split(",") if label],
             )
         manifest = json.loads((REPO_ROOT / WEIGHTS).read_text(encoding="utf-8"))
