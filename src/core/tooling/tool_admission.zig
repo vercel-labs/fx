@@ -1017,9 +1017,9 @@ fn endsWithIgnoreCase(text: []const u8, suffix: []const u8) bool {
     return text.len >= suffix.len and std.ascii.eqlIgnoreCase(text[text.len - suffix.len ..], suffix);
 }
 
-/// Files a login shell runs when it exits: zsh's after every command fx runs, bash's after fx terminals and commands
-/// that call `exit`. They stay out of `shell_snapshot.zig`'s startup lists, so changing one does not change the
-/// snapshot fingerprint.
+/// Files a login shell runs when it exits: the person's own terminals, and zsh's also after a command fx runs without
+/// the shell snapshot (`zsh -l -i -c`). They stay out of `shell_snapshot.zig`'s startup lists, so changing one does
+/// not change the snapshot fingerprint.
 const shell_exit_file_names = [_][]const u8{ ".zlogout", ".bash_logout" };
 
 /// Whether any component of `path` names a bash or zsh user startup file (`shell_snapshot.zig` owns those names) or
@@ -11687,7 +11687,7 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         .{ .root = home, .relative = ".config/fish/completions/git.fish", .reviewed = true },
         .{ .root = home, .relative = ".config/fish/fish_variables", .reviewed = true },
         .{ .root = home, .relative = ".ssh/rc", .reviewed = true },
-        // Files a login shell runs when it exits; zsh runs `.zlogout` after every command fx runs.
+        // Files a login shell runs when it exits, including zsh after a command fx runs without the shell snapshot.
         .{ .root = home, .relative = ".zlogout", .reviewed = true },
         .{ .root = home, .relative = ".bash_logout", .reviewed = true },
         .{ .root = workspace, .relative = "dotfiles/zsh/.zlogout", .reviewed = true },
