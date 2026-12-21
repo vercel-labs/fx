@@ -988,12 +988,46 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
             return .{ .failed = .incomplete };
         },
     };
+    try preserveInheritedPath(scratch, generation, environment.get("PATH"));
     debug_trace.logf("core", "shell snapshot capture payload parsed env_entries={d} names={d} replay_bytes={d}", .{
         generation.environ.count(),
         generation.names.count(),
         generation.replay.len,
     });
     return .{ .ready = generation };
+}
+
+// Appends absolute entries from the process's inherited PATH that the login
+// shell's startup files dropped (for example Debian /etc/profile resetting
+// PATH for root inside a container). Captured startup order stays first.
+fn preserveInheritedPath(scratch: Allocator, generation: *Generation, inherited: ?[]const u8) Allocator.Error!void {
+    const inherited_path = inherited orelse return;
+    if (inherited_path.len == 0) return;
+    const delimiter = std.Io.Dir.path.delimiter;
+    const captured_path = generation.environ.get("PATH") orelse "";
+
+    var merged: std.ArrayList(u8) = .empty;
+    defer merged.deinit(scratch);
+    try merged.appendSlice(scratch, captured_path);
+
+    var added = false;
+    var iter = std.mem.splitScalar(u8, inherited_path, delimiter);
+    while (iter.next()) |entry| {
+        if (entry.len == 0 or !std.Io.Dir.path.isAbsolute(entry)) continue;
+        if (pathContainsEntry(merged.items, delimiter, entry)) continue;
+        if (merged.items.len != 0) try merged.append(scratch, delimiter);
+        try merged.appendSlice(scratch, entry);
+        added = true;
+    }
+    if (added) try generation.environ.put("PATH", merged.items);
+}
+
+fn pathContainsEntry(path_value: []const u8, delimiter: u8, target: []const u8) bool {
+    var iter = std.mem.splitScalar(u8, path_value, delimiter);
+    while (iter.next()) |entry| {
+        if (std.mem.eql(u8, entry, target)) return true;
+    }
+    return false;
 }
 
 fn traceSupervisorExit(pid: std.posix.pid_t, term: std.process.Child.Term) void {
@@ -1738,6 +1772,22 @@ test "snapshot capture reads a real zsh login shell" {
             "alias fxll='print -r -- alias-ok'\n" ++
             "fx_snapshot_function() { print -r -- function-ok; }\n" ++
             "_fx_completion_helper() { :; }\n",
+    );
+}
+
+test "snapshot capture preserves inherited PATH entries dropped by startup files" {
+    const generation = try Generation.create();
+    defer generation.destroy();
+    try generation.environ.put("PATH", "/opt/fx-snapshot-marker/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+
+    try preserveInheritedPath(
+        testing.allocator,
+        generation,
+        "/root/.local/bin:/go/bin:/usr/local/go/bin:/usr/bin::relative/bin:/go/bin",
+    );
+    try testing.expectEqualStrings(
+        "/opt/fx-snapshot-marker/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:/go/bin:/usr/local/go/bin",
+        generation.environ.get("PATH").?,
     );
 }
 
