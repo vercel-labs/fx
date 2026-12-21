@@ -59,6 +59,13 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
         else
             display_width.displayUnitAt(bytes, i);
         if (unit.byte_len == 0) break;
+        // A zero-width mark right after an escape sequence belongs to the unit
+        // after it, not the unit before the escape, so hold it until a visible
+        // unit after the escape fits.
+        if (i > escapes_start and unit.cell_width == 0) {
+            i += unit.byte_len;
+            continue;
+        }
         if (visible + unit.cell_width > width_usize) break;
 
         try out.appendSlice(alloc, bytes[escapes_start..i]);
@@ -81,6 +88,45 @@ pub fn appendClipped(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u
     // cut keeps.
     try transcript_blocks.appendStyleEnds(alloc, out, out.items[start_len..], bytes[escapes_start..i]);
     if (transcript_blocks.linkOpenAfter(bytes[0..escapes_start])) try out.appendSlice(alloc, transcript_blocks.link_close);
+}
+
+/// Appends `bytes` cut to `width` columns, adding "…" when `bytes` does not
+/// fit. Escape sequences are never split, sequences belonging to dropped
+/// characters stay out, and any link or SGR style left open by the cut text
+/// closes before "…" so neither bleeds into the marker or what follows.
+pub fn appendClippedEllipsized(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, width: u16) !void {
+    if (width == 0) return;
+    if (display_width.fitsWidthIgnoringAnsi(bytes, width)) {
+        return appendClipped(alloc, out, bytes, width);
+    }
+    if (width == 1) return out.appendSlice(alloc, "…");
+
+    const start_len = out.items.len;
+    try appendClipped(alloc, out, bytes, width - 1);
+    if (hasOpenSgr(out.items[start_len..])) {
+        try out.appendSlice(alloc, ui_render.reset_style);
+    }
+    try out.appendSlice(alloc, "…");
+}
+
+fn hasOpenSgr(bytes: []const u8) bool {
+    var open = false;
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, i, 0x1b)) |start| {
+        const end = display_width.ansiSequenceEnd(bytes, start);
+        if (end > start + 2 and bytes[start + 1] == '[' and bytes[end - 1] == 'm') {
+            open = !isPureSgrReset(bytes[start + 2 .. end - 1]);
+        }
+        i = @max(end, start + 1);
+    }
+    return open;
+}
+
+fn isPureSgrReset(params: []const u8) bool {
+    for (params) |byte| {
+        if (byte != '0' and byte != ';') return false;
+    }
+    return true;
 }
 
 const EllipsisPlacement = enum {
@@ -565,5 +611,62 @@ test "an ellipsized end never starts with the mark of a character the cut left o
         defer row.deinit(alloc);
         try appendProjectedSingleLine(alloc, &row, case.text, case.width, case.placement);
         try std.testing.expectEqualStrings(case.expected, row.items);
+    }
+}
+
+test "a cut leaves out a combining mark that follows an escape before a dropped character" {
+    try expectClipped("ab\x1b[1m\u{0301}cd", 2, "ab");
+    try expectClipped("ab\x1b[0m\u{0301}cd", 2, "ab\x1b[0m");
+}
+
+test "appendClippedEllipsized preserves escape sequences and closes open styles and links" {
+    const alloc = std.testing.allocator;
+    const link_open = "\x1b]8;;https://fx.sh/docs\x1b\\";
+    const cases = [_]struct { text: []const u8, width: u16, expected: []const u8 }{
+        .{ .text = "\x1b[7mabcdef\x1b[0m", .width = 0, .expected = "" },
+        .{ .text = "\x1b[7mabcdef\x1b[0m", .width = 1, .expected = "…" },
+        .{ .text = "\x1b[7mabcdef\x1b[0m", .width = 4, .expected = "\x1b[7mabc\x1b[0m…" },
+        .{ .text = "\x1b[7mabc\x1b[0mdef", .width = 4, .expected = "\x1b[7mabc\x1b[0m…" },
+        .{ .text = "\x1b[38;5;0245m\x1b[7ma\x1b[0m\x1b[38;5;0245mnd tell fx", .width = 2, .expected = "\x1b[38;5;0245m\x1b[7ma\x1b[0m…" },
+        .{ .text = "\x1b[38;5;0245m\x1b[7ma\x1b[0m\x1b[38;5;0245mnd tell fx", .width = 6, .expected = "\x1b[38;5;0245m\x1b[7ma\x1b[0m\x1b[38;5;0245mnd t\x1b[0m…" },
+        .{ .text = link_open ++ "\x1b[4mabcdef\x1b[24m\x1b]8;;\x1b\\", .width = 4, .expected = link_open ++ "\x1b[4mabc" ++ transcript_blocks.link_close ++ "\x1b[0m…" },
+        .{ .text = link_open ++ "abcdef\x07", .width = 4, .expected = link_open ++ "abc" ++ transcript_blocks.link_close ++ "…" },
+        .{ .text = "plain text", .width = 5, .expected = "plai…" },
+        .{ .text = "\x1b[1m界abcdef\x1b[0m", .width = 2, .expected = "…" },
+        .{ .text = "\x1b[1m界abcdef\x1b[0m", .width = 3, .expected = "\x1b[1m界\x1b[0m…" },
+        .{ .text = "\x1b[1mabc\x1b[0m", .width = 3, .expected = "\x1b[1mabc\x1b[0m" },
+    };
+    for (cases) |case| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try appendClippedEllipsized(alloc, &row, case.text, case.width);
+        try std.testing.expectEqualStrings(case.expected, row.items);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= case.width);
+    }
+
+    // Sweep every width on a styled placeholder with reverse video and OSC-8 link:
+    // never emit an incomplete escape, and ensure "…" draws with plain style.
+    const styled = "Apply once, \x1b[0m\x1b[38;5;0245m\x1b[7ma\x1b[0m\x1b[38;5;0245mnd " ++ link_open ++ "\x1b[4m日本語😀\x1b[24m\x1b]8;;\x1b\\ tail";
+    var w: u16 = 0;
+    while (w <= 48) : (w += 1) {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try appendClippedEllipsized(alloc, &row, styled, w);
+        var i: usize = 0;
+        while (std.mem.findScalarPos(u8, row.items, i, 0x1b)) |start| {
+            const end = display_width.ansiSequenceEnd(row.items, start);
+            try std.testing.expect(display_width.ansiSequenceComplete(row.items, start, end));
+            i = end;
+        }
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= w);
+        if (w > 0 and !display_width.fitsWidthIgnoringAnsi(styled, w)) {
+            var grid = try vt_emulator.Grid.init(alloc, w, 1);
+            defer grid.deinit();
+            try grid.feed(row.items);
+            const shown_width = display_width.visibleWidthIgnoringAnsi(row.items);
+            const marker = grid.cellAt(1, @intCast(shown_width)).?;
+            try std.testing.expectEqual(@as(u21, 0x2026), marker.codepoint);
+            try std.testing.expect(marker.style.eql(.{}));
+        }
     }
 }

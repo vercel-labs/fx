@@ -7857,6 +7857,7 @@ const RewritePublicationCase = enum { command_retention, status_retention, statu
 
 const PublicationRetry = struct {
     accepted_bytes: ?usize = null,
+    observed_frame_bytes: ?*usize = null,
     mutate_before_frame: bool = false,
     mutate_before_retry: bool = false,
     resize_cols: ?u16 = null,
@@ -8090,10 +8091,13 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.layout.cols = cols;
         app.shell.render_requests.request(.resize);
     }
-    for (0..8) |_| {
+    for (0..8) |attempt| {
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(next);
+        if (attempt == 0) if (retry.observed_frame_bytes) |out_len| {
+            out_len.* = next.len;
+        };
         try feedRewritePublicationFrame(alloc, &physical, &exported, next);
         if (app.shell.transcript_commit_state == .stable and
             !app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending and
@@ -8178,8 +8182,11 @@ test "rewrite publication retains finalized rows across mutations before the nex
 }
 
 test "rewrite publication retries accepted prefixes without duplicating finalized rows" {
-    for ([_]usize{ 0, 1, 16, 64, 128, 256 }) |cut| {
-        errdefer std.debug.print("publication cut={d}\n", .{cut});
+    var frame_len: usize = 0;
+    try checkRewritePublicationRetry(.removed_conversation, .{ .observed_frame_bytes = &frame_len });
+    try std.testing.expect(frame_len > 128);
+    for ([_]usize{ 0, 1, 16, 64, 128, frame_len - 1 }) |cut| {
+        errdefer std.debug.print("publication cut={d} frame_len={d}\n", .{ cut, frame_len });
         try checkRewritePublicationRetry(.removed_conversation, .{ .accepted_bytes = cut, .mutate_before_retry = true, .drain = true });
     }
 }
