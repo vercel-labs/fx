@@ -16,6 +16,7 @@ pub const ParsedCommand = union(enum) {
     resume_session,
     rename_session: []const u8,
     fork_session,
+    side_question: []const u8,
     help,
     login,
     logout: []const u8,
@@ -128,6 +129,7 @@ pub const CommandHandlers = struct {
     reset_session: *const fn (ctx: *anyopaque) anyerror!void,
     resume_session: *const fn (ctx: *anyopaque) anyerror!void,
     fork_session: *const fn (ctx: *anyopaque) anyerror!void,
+    side_question: *const fn (ctx: *anyopaque, question: []const u8) anyerror!void,
     show_help: *const fn (ctx: *anyopaque) anyerror!void,
     login: *const fn (ctx: *anyopaque) anyerror!void,
     logout: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
@@ -192,6 +194,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .resume_session => .resume_session,
         .rename_session => .{ .rename_session = payload },
         .fork_session => .fork_session,
+        .side_question => .{ .side_question = payload },
         .help => .help,
         .login => .login,
         .logout => .{ .logout = payload },
@@ -264,6 +267,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .resume_session => try handlers.resume_session(handlers.ctx),
         .rename_session => |rest| try handlers.rename_session(handlers.ctx, rest),
         .fork_session => try handlers.fork_session(handlers.ctx),
+        .side_question => |question| try handlers.side_question(handlers.ctx, question),
         .help => try handlers.show_help(handlers.ctx),
         .login => try handlers.login(handlers.ctx),
         .logout => |rest| try handlers.logout(handlers.ctx, rest),
@@ -361,6 +365,9 @@ test "parse recognizes interactive resume" {
 
 test "parse recognizes fork without a payload" {
     try std.testing.expectEqual(ParsedCommand.fork_session, parse(testSlashRegistry(), "/fork"));
+    try std.testing.expectEqualStrings("what changed?", parse(testSlashRegistry(), "/btw what changed?").side_question);
+    try std.testing.expectEqualStrings("", parse(testSlashRegistry(), "/btw").side_question);
+    try std.testing.expect(parse(testSlashRegistry(), "/btwmore") == .unknown);
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/fork 2"));
 }
 
@@ -658,6 +665,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .reset_session = unexpectedNoPayload,
         .resume_session = unexpectedNoPayload,
         .fork_session = unexpectedNoPayload,
+        .side_question = unexpectedPayload,
         .show_help = unexpectedNoPayload,
         .login = unexpectedNoPayload,
         .logout = unexpectedPayload,
