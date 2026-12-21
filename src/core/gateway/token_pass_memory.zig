@@ -20,10 +20,11 @@ const Allocator = std.mem.Allocator;
 
 const file_name = "token-pass.json";
 const lock_name = "token-pass.lock";
-/// The TUI saves an answer on its main thread, and another fx holds the
-/// lock only for one read and one rename, so a save waits briefly and then
-/// gives up: the next session saves the answer again.
-const lock_wait_ms: u64 = 200;
+/// Matches `store_file.lock_wait_ms` (2 s): each writer holds the lock across
+/// a read, atomic rename, and file and directory `fsync`, so several fx
+/// processes saving at once on a busy disk can queue past a few hundred
+/// milliseconds before giving up (`error.LockBusy`).
+const lock_wait_ms: u64 = store_file.lock_wait_ms;
 const max_file_bytes: usize = 16 * 1024;
 /// The most teams the file remembers. A new team past this drops the one
 /// saved longest ago.
@@ -548,6 +549,55 @@ test "token pass memory: a save gives up while another fx holds the lock, and wr
     const id = token_pass.identity(&id_buf, .api_key, "vck_example_waiting", null);
     try std.testing.expectError(error.LockBusy, save(alloc, home, id, .has_pass));
     try std.testing.expect(load(alloc, home, id) == null);
+}
+
+test "token pass memory: a save waits past brief multi-writer disk contention and keeps the answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    var fx_dir = try openOrCreateProfile(home);
+    defer fx_dir.close();
+
+    var id_buf: [token_pass.identity_len]u8 = undefined;
+    const id = token_pass.identity(&id_buf, .api_key, "vck_example_contended", null);
+
+    var other = try io_mod.acquireTimedAdvisoryLock(&fx_dir, lock_name, 0);
+    var released = false;
+    defer if (!released) other.release();
+
+    const Saver = struct {
+        home: []const u8,
+        id: []const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            save(std.heap.smp_allocator, self.home, self.id, .has_pass) catch |err| {
+                self.err = err;
+            };
+            self.done.store(true, .release);
+        }
+    };
+
+    var saver: Saver = .{ .home = home, .id = id };
+    var sleeps = io_mod.lockSleeps();
+    const thread = try std.Thread.spawn(.{}, Saver.run, .{&saver});
+
+    // Hold the lock across 25 poll sleeps (~250 ms), longer than the old 200 ms
+    // limit that dropped an answer when several writers synced on a busy disk.
+    for (0..25) |_| {
+        if (saver.done.load(.acquire)) break;
+        if (!io_mod.lockSleptSince(sleeps, 200)) break;
+        sleeps = io_mod.lockSleeps();
+    }
+    other.release();
+    released = true;
+    thread.join();
+
+    try std.testing.expectEqual(@as(?anyerror, null), saver.err);
+    try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, id).?);
 }
 
 test "token pass memory: a sign-out removes the signed-out credential's answer and keeps every other" {
