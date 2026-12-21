@@ -23,7 +23,7 @@ pub const Pane = struct {
     editing: bool,
     scroll_back: usize,
     notice: []const u8,
-    double_space_to_close: bool = false,
+    double_esc_to_close: bool = false,
 
     pub fn current(self: Pane) ?Exchange {
         const index = self.selected orelse return null;

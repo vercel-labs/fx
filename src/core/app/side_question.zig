@@ -49,7 +49,7 @@ pub const Chat = struct {
     next_id: u64 = 1,
     open: bool = false,
     editing: bool = false,
-    double_space_to_close: bool = false,
+    double_esc_to_close: bool = false,
     close_armed_until_ms: ?i64 = null,
     scroll_back: usize = 0,
     notice: []const u8 = "",
@@ -98,7 +98,7 @@ pub const Chat = struct {
             .editing = self.editing,
             .scroll_back = self.scroll_back,
             .notice = self.notice,
-            .double_space_to_close = self.double_space_to_close,
+            .double_esc_to_close = self.double_esc_to_close,
         };
     }
 
@@ -108,15 +108,19 @@ pub const Chat = struct {
         input_reset.resetPendingTextScalarWithTrace(&self.composer.text_scalar, "side_chat_closed");
     }
 
-    pub const close_window_ms: i64 = 1_500;
+    const close_window_ms: i64 = 1_500;
 
-    pub fn pressSpaceToClose(self: *Chat, now_ms: i64) bool {
-        if (!self.double_space_to_close or self.close_armed_until_ms != null and now_ms < self.close_armed_until_ms.?) {
+    pub fn cancelCloseGesture(self: *Chat) void {
+        self.close_armed_until_ms = null;
+    }
+
+    pub fn pressEscapeToClose(self: *Chat, now_ms: i64) void {
+        const armed = if (self.close_armed_until_ms) |until| now_ms < until else false;
+        if (!self.double_esc_to_close or armed) {
             self.close();
-            return true;
+        } else {
+            self.close_armed_until_ms = now_ms + close_window_ms;
         }
-        self.close_armed_until_ms = now_ms + close_window_ms;
-        return false;
     }
 
     pub fn show(self: *Chat) void {
@@ -682,4 +686,29 @@ test "side question history follows the selected chain and retains a draft acros
     try std.testing.expectEqual(@as(usize, 0), chat.history.items.len);
     try std.testing.expectEqual(@as(usize, 0), chat.composer.edit_state.input.items.len);
     try std.testing.expect(!chat.open);
+}
+
+test "side chat opt-in requires consecutive Escape presses in the close window" {
+    var chat: Chat = .{};
+    defer chat.deinit(std.testing.allocator);
+    chat.show();
+    chat.pressEscapeToClose(1_000);
+    try std.testing.expect(!chat.open);
+
+    chat.double_esc_to_close = true;
+    chat.show();
+    try chat.typeByte(std.testing.allocator, 'a');
+    chat.pressEscapeToClose(2_000);
+    try std.testing.expect(chat.open and chat.editing);
+    chat.cancelCloseGesture();
+    chat.pressEscapeToClose(2_500);
+    try std.testing.expect(chat.open);
+    chat.pressEscapeToClose(4_000);
+    try std.testing.expect(chat.open);
+    chat.pressEscapeToClose(4_700);
+    try std.testing.expect(!chat.open);
+    chat.show();
+    try std.testing.expectEqualStrings("a", chat.composer.edit_state.input.items);
+    chat.pressEscapeToClose(4_800);
+    try std.testing.expect(chat.open);
 }

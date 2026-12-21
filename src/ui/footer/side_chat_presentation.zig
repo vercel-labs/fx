@@ -126,8 +126,8 @@ pub const Rows = struct {
             else
                 full_keys;
             var hint: [128]u8 = undefined;
-            const close = if (pane.editing) "esc to leave input" else "space twice to close";
-            const configured = if (pane.double_space_to_close)
+            const close = "esc twice to close";
+            const configured = if (pane.double_esc_to_close)
                 std.mem.print(&hint, "{s}{s}", .{ keys[0 .. std.mem.find(u8, keys, "esc") orelse keys.len], close }) catch close
             else
                 keys;

@@ -1036,6 +1036,36 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     }
   }, TEST_TIMEOUT);
 
+  test("/btw double Escape is opt-in and keeps an unsent draft", async () => {
+    const fixture = createModelsMenuFixture();
+    writeFileSync(fixture.settingsPath, JSON.stringify({ btw_double_esc_to_close: true }));
+    session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: fixture.stderrPath,
+      env: { HOME: fixture.home, FX_AUTO_UPGRADE: "0" },
+      width: 105,
+      height: 35,
+    });
+    await session.waitForComposer(10_000);
+    await session.sendText("/btw");
+    await session.waitForText("esc twice to close", 5_000);
+    await session.sendLiteralText("keep  two spaces");
+    await session.waitForText("keep  two spaces", 5_000);
+
+    // Pace separate key deliveries rather than sending one ESC-prefixed sequence.
+    for (const delay of [170, 360, 700]) {
+      await session.sendKeys("Escape");
+      await Bun.sleep(delay);
+      const openPane = await session.capturePane();
+      expect(openPane).toContain("esc twice to close");
+      expect(openPane).toContain("keep  two spaces");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("esc twice to close"), 5_000);
+      await session.sendText("/btw");
+      await session.waitForAllText(["esc twice to close", "keep  two spaces"], 5_000);
+    }
+  }, TEST_TIMEOUT);
+
   test("/btw nudges after five follow-ups and forks only the side thread into a new chat", async () => {
     const fixture = createModelsMenuFixture();
     gateway = startFakeGateway([
