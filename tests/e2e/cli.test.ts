@@ -29,6 +29,7 @@ import {
   fxChildEnv,
   plainEnv,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   REPO_ROOT,
   runFx,
   runTeardown,
@@ -2244,7 +2245,10 @@ describe("cli: closed terminal", () => {
         });
         const first = await Promise.race([modelsAsked.promise.then(() => "provider check"), run.then(() => "exit")]);
         expect(first).toBe("provider check");
-        expect(await run).toEqual({ status: 129, stderr: "" });
+        const outcome = await run;
+        expect(outcome.status).toBe(129);
+        // Plain progress may be written before stdout closes; never an error or report after.
+        expect(["", "checking AI Gateway (up to 60 s)...\n"]).toContain(outcome.stderr);
         expect(paths).toEqual(["/models"]);
         const after = profileFilesWithoutLocks(home);
         expect(after).toEqual(before);
@@ -4340,7 +4344,10 @@ describe("cli: closed terminal", () => {
         });
         const first = await Promise.race([childStarted.then(() => "server"), run.then(() => "exit")]);
         expect(first).toBe("server");
-        expect(await run).toEqual({ status: 129, stderr: "" });
+        const outcome = await run;
+        expect(outcome.status).toBe(129);
+        // Plain progress may be written before stdout closes; never an error or report after.
+        expect(["", "checking 6 MCP servers (up to 60 s)...\n"]).toContain(outcome.stderr);
         const started = readdirSync(pids).filter((name) => name.endsWith(".pid"));
         expect(started.length).toBeGreaterThan(0);
         // Doctor stopped and reaped every server it started before it exited.
@@ -6256,7 +6263,7 @@ describe("cli: status", () => {
   test("FX_HOME under a symlinked folder reads its own skills folder", async () => {
     // fx resolves a symlinked folder above FX_HOME, such as macOS's $TMPDIR,
     // and reads the profile's skills folder at its real path.
-    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-link-")));
+    const root = makeSkillFixtureRoot();
     try {
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -13647,7 +13654,7 @@ describe("cli: ask success", () => {
   test(
     "fx ask binds an explicitly invoked skill into the prompt",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-explicit-skill-"));
+      const root = makeSkillFixtureRoot();
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const skillDirectory = join(home, ".fx", "skills", "cli-explicit");

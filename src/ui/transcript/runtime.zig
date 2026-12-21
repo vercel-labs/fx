@@ -2388,6 +2388,92 @@ test "page down on tail full transcript keeps following tail when entries grow b
     try std.testing.expectEqual(@as(u32, 80 - visible_rows), selected.offset);
 }
 
+test "full transcript edge scroll jumps to top and bottom across single and multi-page transcripts" {
+    const alloc = std.testing.allocator;
+    const rows: u16 = 24;
+    var runtime = TranscriptRuntime{
+        .layout = testLayoutWithRows(rows),
+        .full_transcript = .{ .depth = .full, .follow_tail = true },
+    };
+    defer runtime.deinit(alloc);
+
+    const visible_rows = runtime.fullTranscriptPageBottom();
+    const entry_count: usize = full_transcript_page.max_source_entries + 40;
+    for (0..entry_count) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+
+    const installPage = struct {
+        fn call(
+            current: *TranscriptRuntime,
+            anchor: full_transcript_page.Anchor,
+            range: full_transcript_page.SourceRange,
+            total_rows: u32,
+        ) !void {
+            const request: full_transcript_page.Request = .{
+                .content_revision = current.notebook.full_transcript_content_revision,
+                .cols = current.layout.cols,
+                .anchor = anchor,
+            };
+            if (current.full_transcript_installed_page == null) {
+                current.full_transcript_installed_page = .{
+                    .source = .{ .request = request, .range = range },
+                    .projection = .{ .styles = .{} },
+                };
+            }
+            const page = &current.full_transcript_installed_page.?;
+            page.source.request = request;
+            page.source.range = range;
+            page.projection.measured_item_rows.clearRetainingCapacity();
+            for (range.start..range.end) |entry_index| {
+                try page.projection.measured_item_rows.append(std.heap.c_allocator, .{
+                    .entry_id = current.notebook.entries.items[entry_index].id(),
+                    .row = @as(u32, @intCast(entry_index - range.start)),
+                });
+            }
+            page.projection.measured_total_rows = total_rows;
+        }
+    }.call;
+
+    // Single-page case (range starts at 0 and covers all entries): Home -> row 0, End -> max_offset + follow_tail.
+    try installPage(&runtime, .tail, .{ .start = 0, .end = entry_count }, 100);
+    runtime.full_transcript.scroll_rows = 100 - visible_rows;
+    runtime.scrollFullTranscript(.up, .edge);
+    try std.testing.expectEqual(@as(u32, 0), runtime.full_transcript.scroll_rows);
+    try std.testing.expect(!runtime.full_transcript.follow_tail);
+    try std.testing.expect(runtime.full_transcript_page_anchor == .tail);
+
+    runtime.scrollFullTranscript(.down, .edge);
+    try std.testing.expectEqual(@as(u32, 100 - visible_rows), runtime.full_transcript.scroll_rows);
+    try std.testing.expect(runtime.full_transcript.follow_tail);
+
+    // Multi-page case: anchored at tail with earlier entries before range.start.
+    // Home jumps straight to entry 0, and End from that older page jumps straight back to .tail.
+    const tail_start = entry_count - full_transcript_page.max_source_entries;
+    try installPage(&runtime, .tail, .{ .start = tail_start, .end = entry_count }, 300);
+    runtime.full_transcript.scroll_rows = 300 - visible_rows;
+    runtime.full_transcript.follow_tail = true;
+
+    runtime.scrollFullTranscript(.up, .edge);
+    try std.testing.expectEqual(full_transcript_page.Anchor{ .entry_index = 0 }, runtime.full_transcript_page_anchor);
+    try std.testing.expect(!runtime.full_transcript.follow_tail);
+    try std.testing.expect(runtime.full_transcript.bookmark_pending);
+    try std.testing.expectEqual(
+        @as(?u32, runtime.notebook.entries.items[0].id()),
+        runtime.full_transcript.bookmark_entry_id,
+    );
+
+    try installPage(&runtime, .{ .entry_index = 0 }, .{ .start = 0, .end = full_transcript_page.max_source_entries }, 300);
+    runtime.full_transcript.scroll_rows = 0;
+    runtime.full_transcript.follow_tail = false;
+    runtime.full_transcript.bookmark_pending = false;
+
+    runtime.scrollFullTranscript(.down, .edge);
+    try std.testing.expect(runtime.full_transcript_page_anchor == .tail);
+    try std.testing.expect(runtime.full_transcript.follow_tail);
+    try std.testing.expect(!runtime.full_transcript.bookmark_pending);
+}
+
 test "rebuilt full transcript page keeps the entry the viewer was reading" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
@@ -2528,6 +2614,70 @@ test "a full transcript page prepared while the transcript is closed needs no fr
     try std.testing.expect(runtime.fullTranscriptPreparedForOpen());
 }
 
+test "full transcript page load counts as focused work while the full transcript is already open" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    defer runtime.deinit(alloc);
+    for (0..3) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+
+    const request = runtime.desiredFullTranscriptPageRequest();
+    const task = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    task.* = .{
+        .source = .{
+            .request = request,
+            .range = full_transcript_page.sourceRange(request, runtime.notebook.entries.items.len),
+            .styles = .{},
+        },
+    };
+    runtime.full_transcript_page_load.task = task;
+    defer {
+        runtime.full_transcript_page_load.task = null;
+        task.deinit();
+    }
+
+    // Background prewarming while closed is not focused work.
+    try std.testing.expect(!runtime.fullTranscriptFocusedWorkActive());
+
+    // Once Ctrl+O is already open (full_transcript_open_request == null),
+    // paging across pages still needs focused polling.
+    runtime.full_transcript = .{ .depth = .full };
+    try std.testing.expect(runtime.fullTranscriptFocusedWorkActive());
+}
+
+test "tickFullTranscriptPageLoad reaps a completed cancelled page load and starts its replacement on the same tick" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
+    defer runtime.deinit(alloc);
+    for (0..3) |_| {
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row\n", .unknown_raw);
+    }
+
+    const old_request = runtime.desiredFullTranscriptPageRequest();
+    runtime.layout.cols = 60;
+    const new_request = runtime.desiredFullTranscriptPageRequest();
+    try std.testing.expect(!full_transcript_page.sameRequest(old_request, new_request));
+
+    const cancelled = try std.heap.c_allocator.create(full_transcript_worker.Task);
+    cancelled.* = .{
+        .source = .{
+            .request = old_request,
+            .range = full_transcript_page.sourceRange(old_request, runtime.notebook.entries.items.len),
+            .styles = .{},
+        },
+    };
+    cancelled.cancel_requested.store(true, .release);
+    cancelled.done.store(true, .release);
+    runtime.full_transcript_page_load.task = cancelled;
+
+    const page_loaded = try runtime.tickFullTranscriptPageLoad(null, null);
+    try std.testing.expect(!page_loaded);
+    const replacement = runtime.full_transcript_page_load.task orelse return error.TestExpectedReplacementTask;
+    try std.testing.expect(!replacement.cancel_requested.load(.acquire));
+    try std.testing.expect(full_transcript_page.sameRequest(new_request, replacement.source.request));
+}
+
 test "a Ctrl+O open that waits for its page follows a resize and opens at the new width" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(24) };
@@ -2573,6 +2723,322 @@ test "a Ctrl+O open that waits for its page follows a resize and opens at the ne
     }
     _ = try runtime.pollFullTranscriptPageLoad();
     try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
+}
+
+fn awaitFullTranscriptPageForTest(runtime: *TranscriptRuntime) !bool {
+    try runtime.prewarmFullTranscriptPage(null, null);
+    if (runtime.full_transcript_page_load.task) |task| {
+        if (task.future) |*future| {
+            future.await(io_mod.getIo());
+            task.future = null;
+        }
+    }
+    return runtime.pollFullTranscriptPageLoad();
+}
+
+test "full transcript live assistant tail renders unfinished line, continues updating while open, and restores primary on close" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } };
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+
+    _ = try runtime.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "held reply please") });
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Line 001 of a held reply.\nLine 002 of a held reply.\n");
+    const first_tail = runtime.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+        .{ .text = try alloc.dupe(u8, "Line 003 of a held reply.\nPARTIAL-TAIL still streaming") },
+    }));
+    runtime.applyStagedAssistantTail(alloc, first_tail);
+
+    // Synchronous projection path must include the live tail without an extra blank line.
+    var sync_proj = try runtime.buildFullTranscriptProjection(alloc, null);
+    defer sync_proj.deinit(alloc);
+    const sync_out = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        alloc,
+        &sync_proj,
+        null,
+        80,
+        40,
+        0,
+        null,
+    );
+    defer alloc.free(sync_out);
+    try std.testing.expect(std.mem.find(u8, sync_out, "  Line 002 of a held reply.\n  Line 003 of a held reply.\n  PARTIAL-TAIL still streaming") != null);
+
+    // Paged worker path (open-while-streaming).
+    try std.testing.expect(!runtime.requestFullTranscriptOpen());
+    _ = try awaitFullTranscriptPageForTest(&runtime);
+    try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
+    _ = try runtime.setTranscriptPresentationDepth(alloc, .full);
+    const open_bytes = runtime.full_transcript_installed_page.?.prepared_window.?.source.bytes;
+    try std.testing.expect(std.mem.find(u8, open_bytes, "  Line 002 of a held reply.\n  Line 003 of a held reply.\n  PARTIAL-TAIL still streaming") != null);
+
+    // Streaming continues while Ctrl+O stays open (tail-only update, no committed chunk).
+    const second_tail = runtime.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+        .{ .text = try alloc.dupe(u8, "Line 003 of a held reply.\nPARTIAL-TAIL LIVE-WHILE-OPEN") },
+    }));
+    runtime.applyStagedAssistantTail(alloc, second_tail);
+    try std.testing.expect(try awaitFullTranscriptPageForTest(&runtime));
+    const live_bytes = runtime.full_transcript_installed_page.?.prepared_window.?.source.bytes;
+    try std.testing.expect(std.mem.find(u8, live_bytes, "PARTIAL-TAIL LIVE-WHILE-OPEN") != null);
+
+    // Closing after a tail-only update must report .changed so the primary screen repaints.
+    try std.testing.expectEqual(FullTranscriptPrimaryRestore.changed, runtime.fullTranscriptPrimaryRestore());
+    _ = try runtime.setTranscriptPresentationDepth(alloc, .inline_mode);
+
+    // Update while closed and reopen.
+    const third_tail = runtime.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+        .{ .text = try alloc.dupe(u8, "Line 003 of a held reply.\nAFTER-CLOSE-TAIL") },
+    }));
+    runtime.applyStagedAssistantTail(alloc, third_tail);
+    try std.testing.expect(!runtime.requestFullTranscriptOpen());
+    _ = try awaitFullTranscriptPageForTest(&runtime);
+    try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
+    _ = try runtime.setTranscriptPresentationDepth(alloc, .full);
+    const reopen_bytes = runtime.full_transcript_installed_page.?.prepared_window.?.source.bytes;
+    try std.testing.expect(std.mem.find(u8, reopen_bytes, "AFTER-CLOSE-TAIL") != null);
+
+    // Stream completes: text commits and tail clears without duplicating lines.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Line 003 of a held reply.\nAFTER-CLOSE-TAIL DONE.\n");
+    runtime.clearAssistantTail(alloc);
+    try std.testing.expect(try awaitFullTranscriptPageForTest(&runtime));
+    const done_bytes = runtime.full_transcript_installed_page.?.prepared_window.?.source.bytes;
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, done_bytes, "Line 003 of a held reply."));
+    try std.testing.expect(std.mem.find(u8, done_bytes, "AFTER-CLOSE-TAIL DONE.") != null);
+}
+
+test "full transcript live assistant tail shows held code block and held table in full" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 20,
+        .divider_top_row = 21,
+        .input_row = 22,
+        .divider_bottom_row = 23,
+        .hint_row = 24,
+    } };
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Intro text.\n\n");
+
+    // 35-line held fenced code block in assistant_tail.
+    var code_buf: std.ArrayList(u8) = .empty;
+    defer code_buf.deinit(alloc);
+    for (1..36) |i| {
+        var line: [32]u8 = undefined;
+        try code_buf.appendSlice(alloc, try std.mem.print(&line, "CLN{d:0>2} = {d}\n", .{ i, i }));
+    }
+    const code_tail = runtime.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+        .{ .code_block = .{
+            .language = try alloc.dupe(u8, "python"),
+            .code = try code_buf.toOwnedSlice(alloc),
+        } },
+    }));
+    runtime.applyStagedAssistantTail(alloc, code_tail);
+    // Trigger the compact view hold naturally so the block is paused in inline mode.
+    runtime.tail_preview_max_rows = 12;
+    {
+        var compact_code = try runtime.prepareTranscriptSource(alloc, null);
+        defer compact_code.deinit(alloc);
+    }
+    try std.testing.expect(runtime.tail_block_previews.pausedBlock() != null);
+
+    _ = try runtime.setTranscriptPresentationDepth(alloc, .full);
+    try std.testing.expect(try awaitFullTranscriptPageForTest(&runtime));
+    {
+        const page = &runtime.full_transcript_installed_page.?;
+        try std.testing.expect(std.mem.find(u8, page.prepared_window.?.source.bytes, "CLN35") != null);
+        const full_code = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+            alloc,
+            &page.projection,
+            null,
+            80,
+            120,
+            0,
+            null,
+        );
+        defer alloc.free(full_code);
+        var last_pos: usize = 0;
+        for (1..36) |i| {
+            var marker_buf: [16]u8 = undefined;
+            const marker = try std.mem.print(&marker_buf, "CLN{d:0>2}", .{i});
+            const pos = std.mem.findPos(u8, full_code, last_pos, marker) orelse return error.TestUnexpectedResult;
+            last_pos = pos + marker.len;
+        }
+    }
+
+    // 35-row held table in assistant_tail.
+    var rows = try alloc.alloc(assistant_presentation.TableRow, 36);
+    var filled_rows: usize = 0;
+    errdefer {
+        for (rows[0..filled_rows]) |row| {
+            for (row.cells) |cell| alloc.free(cell);
+            alloc.free(row.cells);
+        }
+        alloc.free(rows);
+    }
+    {
+        const header = try alloc.alloc([]u8, 2);
+        header[0] = try alloc.dupe(u8, "ColA");
+        header[1] = try alloc.dupe(u8, "ColB");
+        rows[0] = .{ .cells = header };
+        filled_rows = 1;
+    }
+    for (1..36) |i| {
+        const cells = try alloc.alloc([]u8, 2);
+        var a_buf: [16]u8 = undefined;
+        var b_buf: [16]u8 = undefined;
+        cells[0] = try alloc.dupe(u8, try std.mem.print(&a_buf, "TR{d:0>2}", .{i}));
+        cells[1] = try alloc.dupe(u8, try std.mem.print(&b_buf, "val{d:0>2}", .{i}));
+        rows[i] = .{ .cells = cells };
+        filled_rows = i + 1;
+    }
+    const alignments = try alloc.dupe(assistant_presentation.TableColumnAlign, &.{ .left, .left });
+    const table_tail = runtime.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+        .{ .table = .{
+            .column_count = 2,
+            .alignments = alignments,
+            .rows = rows,
+        } },
+    }));
+    runtime.applyStagedAssistantTail(alloc, table_tail);
+    {
+        var compact_tbl = try runtime.prepareTranscriptSource(alloc, null);
+        defer compact_tbl.deinit(alloc);
+    }
+    try std.testing.expect(runtime.tail_block_previews.pausedBlock() != null);
+
+    try std.testing.expect(try awaitFullTranscriptPageForTest(&runtime));
+    {
+        const page = &runtime.full_transcript_installed_page.?;
+        try std.testing.expect(std.mem.find(u8, page.prepared_window.?.source.bytes, "TR35") != null);
+        const full_tbl = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+            alloc,
+            &page.projection,
+            null,
+            80,
+            120,
+            0,
+            null,
+        );
+        defer alloc.free(full_tbl);
+        var last_pos: usize = 0;
+        for (1..36) |i| {
+            var marker_buf: [16]u8 = undefined;
+            const marker = try std.mem.print(&marker_buf, "TR{d:0>2}", .{i});
+            const pos = std.mem.findPos(u8, full_tbl, last_pos, marker) orelse return error.TestUnexpectedResult;
+            last_pos = pos + marker.len;
+        }
+    }
+}
+
+test "full transcript live assistant tail stays off older pages, opens on empty notebook, and respects scroll position" {
+    const alloc = std.testing.allocator;
+    // 1. Empty notebook with live tail must wait for a prepared page and render the tail.
+    {
+        var empty_rt = TranscriptRuntime{ .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        } };
+        defer empty_rt.deinit(alloc);
+        const tail_id = empty_rt.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+            .{ .text = try alloc.dupe(u8, "FIRST-WORDS-EMPTY-NOTEBOOK") },
+        }));
+        empty_rt.applyStagedAssistantTail(alloc, tail_id);
+        try std.testing.expect(!empty_rt.fullTranscriptPreparedForOpen());
+        try std.testing.expect(!empty_rt.requestFullTranscriptOpen());
+        _ = try awaitFullTranscriptPageForTest(&empty_rt);
+        try std.testing.expect(empty_rt.takeReadyFullTranscriptOpen());
+        const bytes = empty_rt.full_transcript_installed_page.?.prepared_window.?.source.bytes;
+        try std.testing.expect(std.mem.find(u8, bytes, "FIRST-WORDS-EMPTY-NOTEBOOK") != null);
+    }
+
+    // 2. Older non-tail page omits live tail; follow_tail follows at bottom while scrolled-up stays pinned.
+    var runtime = TranscriptRuntime{ .layout = .{
+        .rows = 12,
+        .cols = 80,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } };
+    defer runtime.deinit(alloc);
+
+    for (0..30) |i| {
+        var buf: [48]u8 = undefined;
+        const line = try std.mem.print(&buf, "Committed entry {d:0>2}.\n", .{i});
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, line, .unknown_raw);
+    }
+    const tail1 = runtime.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+        .{ .text = try alloc.dupe(u8, "TAIL-ONE\nTAIL-TWO") },
+    }));
+    runtime.applyStagedAssistantTail(alloc, tail1);
+
+    // Non-tail range (0..10 out of 30 entries) must not include the live tail.
+    var older_source = try testSnapshotRange(&runtime, 0, 10);
+    defer older_source.deinit(std.heap.c_allocator);
+    var older_proj = try full_transcript_screen.buildProjectionWithDiffResolverInterruptible(
+        alloc,
+        older_source.entries.items,
+        older_source.details.items,
+        older_source.command_blocks.items,
+        older_source.styles,
+        80,
+        null,
+        null,
+        null,
+    );
+    defer older_proj.deinit(alloc);
+    const older_out = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        alloc,
+        &older_proj,
+        null,
+        80,
+        40,
+        0,
+        null,
+    );
+    defer alloc.free(older_out);
+    try std.testing.expect(std.mem.find(u8, older_out, "TAIL-ONE") == null);
+
+    // Follow-at-bottom advances offset as live tail grows.
+    _ = try runtime.setTranscriptPresentationDepth(alloc, .full);
+    try std.testing.expect(try awaitFullTranscriptPageForTest(&runtime));
+    const offset_before = runtime.full_transcript_installed_page.?.presented_offset;
+    const tail2 = runtime.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+        .{ .text = try alloc.dupe(u8, "TAIL-ONE\nTAIL-TWO\nTAIL-THREE\nTAIL-FOUR\nTAIL-FIVE") },
+    }));
+    runtime.applyStagedAssistantTail(alloc, tail2);
+    try std.testing.expect(try awaitFullTranscriptPageForTest(&runtime));
+    const offset_after = runtime.full_transcript_installed_page.?.presented_offset;
+    try std.testing.expect(offset_after > offset_before);
+
+    // Scrolled up (follow_tail == false) stays pinned when live tail grows again.
+    runtime.full_transcript = runtime.full_transcript.scroll(.up, 15);
+    try std.testing.expect(!runtime.full_transcript.follow_tail);
+    const pinned_scroll = runtime.full_transcript.scroll_rows;
+    const tail3 = runtime.stageAssistantTail(alloc, try alloc.dupe(assistant_presentation.Event, &.{
+        .{ .text = try alloc.dupe(u8, "TAIL-ONE\nTAIL-TWO\nTAIL-THREE\nTAIL-FOUR\nTAIL-FIVE\nTAIL-SIX\nTAIL-SEVEN") },
+    }));
+    runtime.applyStagedAssistantTail(alloc, tail3);
+    try std.testing.expect(try awaitFullTranscriptPageForTest(&runtime));
+    try std.testing.expect(!runtime.full_transcript.follow_tail);
+    try std.testing.expectEqual(pinned_scroll, runtime.full_transcript_installed_page.?.presented_offset);
 }
 
 test "opening the full transcript leaves compact command projection unchanged" {
@@ -3560,6 +4026,7 @@ test "full transcript resized close queues primary recovery" {
         .divider_bottom_row = 23,
         .hint_row = 24,
     } };
+    var metrics = Metrics{};
     runtime.render_requests.completeResizeGeometry(true);
     runtime.pending_resize_observation = .{
         .layout = runtime.layout,
@@ -3571,42 +4038,52 @@ test "full transcript resized close queues primary recovery" {
     runtime.terminal_reset_pending = true;
     runtime.resize_history_row_delta = 4;
     runtime.owned_top_row = 5;
+    runtime.viewport_top_row = 5;
+    runtime.cursor_row = 5;
+    runtime.footer_viewport.has_frame = true;
 
-    runtime.repaintRestoredPrimaryTranscriptAfterResize();
+    try runtime.repaintRestoredPrimaryTranscriptAfterResize(&metrics);
 
     try std.testing.expect(!runtime.render_requests.pending_settled_width_reflow);
     try std.testing.expectEqual(@as(?ResizeObservation, null), runtime.pending_resize_observation);
     try std.testing.expect(runtime.terminal_reset_pending);
     try std.testing.expectEqual(@as(?i32, null), runtime.resize_history_row_delta);
+    try std.testing.expectEqual(@as(u16, 1), runtime.owned_top_row);
+    try std.testing.expectEqual(@as(u16, 1), runtime.viewport_top_row);
+    try std.testing.expectEqual(@as(u16, 1), runtime.cursor_row);
+    try std.testing.expect(!runtime.footer_viewport.has_frame);
     const invalidations = runtime.render_requests.pendingInvalidations();
     try std.testing.expectEqual(@as(u8, 1), invalidations.len);
-    try std.testing.expectEqual(@as(u16, 5), invalidations.ranges()[0].top);
+    try std.testing.expectEqual(@as(u16, 1), invalidations.ranges()[0].top);
     try std.testing.expectEqual(@as(u16, 24), invalidations.ranges()[0].bottom);
     try std.testing.expect(runtime.render_requests.hasReason(.external_damage));
 }
 
 test "full transcript resized restore bounds invalidation to the current terminal" {
-    for ([_]u16{ 0, 25 }) |owned_top| {
+    var metrics = Metrics{};
+    for ([_]u16{ 0, 5, 25 }) |owned_top| {
         var runtime = TranscriptRuntime{ .layout = std.mem.zeroes(Layout), .owned_top_row = owned_top };
         runtime.layout.rows = 24;
-        runtime.repaintRestoredPrimaryTranscriptAfterResize();
+        try runtime.repaintRestoredPrimaryTranscriptAfterResize(&metrics);
+        try std.testing.expectEqual(@as(u16, 1), runtime.owned_top_row);
         const invalidations = runtime.render_requests.pendingInvalidations();
         try std.testing.expectEqual(@as(u8, 1), invalidations.len);
         try std.testing.expectEqual(@as(u16, 1), invalidations.ranges()[0].top);
         try std.testing.expectEqual(@as(u16, 24), invalidations.ranges()[0].bottom);
     }
     var empty = TranscriptRuntime{ .layout = std.mem.zeroes(Layout) };
-    empty.repaintRestoredPrimaryTranscriptAfterResize();
+    try empty.repaintRestoredPrimaryTranscriptAfterResize(&metrics);
     try std.testing.expect(empty.render_requests.pendingInvalidations().isEmpty());
 }
 
 test "full transcript opening waits for primary damage and remains cancellable" {
     var runtime = TranscriptRuntime{ .layout = std.mem.zeroes(Layout) };
+    var metrics = Metrics{};
     runtime.layout.rows = 24;
     runtime.layout.cols = 80;
     try std.testing.expect(runtime.requestFullTranscriptOpen());
 
-    runtime.repaintRestoredPrimaryTranscriptAfterResize();
+    try runtime.repaintRestoredPrimaryTranscriptAfterResize(&metrics);
     try std.testing.expect(!runtime.requestFullTranscriptOpen());
     try std.testing.expect(runtime.full_transcript_open_request != null);
     var interrupted = (try runtime.render_requests.beginAttempt()).?;
@@ -6759,6 +7236,7 @@ pub const TranscriptRuntime = struct {
             entry.* = null;
         }
         result.notebook.compact_transcript_source_cache.next_replacement = 0;
+        result.notebook.compact_transcript_source_cache.live_rows = null;
         return result;
     }
 
@@ -7147,26 +7625,14 @@ pub const TranscriptRuntime = struct {
         return switch (paused_kind) {
             .assistant_table => switch (current[paused_index]) {
                 .assistant_table => |cur| switch (candidate[paused_index]) {
-                    .table => |cand| blk: {
-                        if (cur.table.column_count != cand.column_count) break :blk false;
-                        if (cur.table.rows.len == 0 or cand.rows.len < cur.table.rows.len) break :blk false;
-                        const cur_hdr = cur.table.rows[0].cells;
-                        const cand_hdr = cand.rows[0].cells;
-                        if (cur_hdr.len != cand_hdr.len) break :blk false;
-                        for (cur_hdr, cand_hdr) |a, b| {
-                            if (!std.mem.eql(u8, a, b)) break :blk false;
-                        }
-                        break :blk true;
-                    },
+                    .table => |cand| render_engine.transcript_blocks.TailBlockPreviewState.isTableContinuation(cur.table, cand),
                     else => false,
                 },
                 else => false,
             },
             .assistant_code_block => switch (current[paused_index]) {
                 .assistant_code_block => |cur| switch (candidate[paused_index]) {
-                    .code_block => |cand| std.mem.eql(u8, cur.block.language, cand.language) and
-                        cand.code.len >= cur.block.code.len and
-                        std.mem.startsWith(u8, cand.code, cur.block.code),
+                    .code_block => |cand| render_engine.transcript_blocks.TailBlockPreviewState.isCodeBlockContinuation(cur.block, cand),
                     else => false,
                 },
                 else => false,
@@ -7923,47 +8389,15 @@ pub const TranscriptRuntime = struct {
         return lifecycleStartLine(alloc, name, mcp_tool);
     }
 
-    fn hasVisibleAssistantEntryAfter(self: *const TranscriptRuntime, entry_id: u32) bool {
-        const entries = self.notebook.entries.items;
-        var saw_visible_assistant = false;
-        var index = entries.len;
-        while (index > 0) {
-            index -= 1;
-            const entry = entries[index];
-            if (entry.id() == entry_id) return saw_visible_assistant;
-            switch (entry) {
-                .user_turn => return false,
-                .raw_bytes => |raw| if (raw.class == .turn_summary or raw.class == .turn_cancellation) return false,
-                .assistant_turn => |turn| if (!turn.inline_hidden) {
-                    saw_visible_assistant = true;
-                },
-                .assistant_table, .assistant_code_block, .assistant_thematic_rule => {
-                    saw_visible_assistant = true;
-                },
-                else => {},
-            }
-        }
-        return false;
-    }
-
     fn replacePinnedLifecycleStatus(
         self: *TranscriptRuntime,
         alloc: Allocator,
         entry_id: u32,
         line: []const u8,
         place_after_current_transcript: bool,
-        place_after_streamed_prose: bool,
     ) !bool {
         if (place_after_current_transcript) {
             return transcript_store.replacePinnedToolStatusAtEndAtomic(
-                self,
-                alloc,
-                entry_id,
-                line,
-            );
-        }
-        if (place_after_streamed_prose) {
-            return transcript_store.replacePinnedToolStatusAfterProseAtomic(
                 self,
                 alloc,
                 entry_id,
@@ -8020,7 +8454,6 @@ pub const TranscriptRuntime = struct {
                 alloc,
                 record.entry_id,
                 line,
-                false,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
             if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
@@ -8134,7 +8567,6 @@ pub const TranscriptRuntime = struct {
                         alias_record.entry_id,
                         line,
                         place_after_current_transcript,
-                        alias_record.phase == .provisional and self.hasVisibleAssistantEntryAfter(alias_record.entry_id),
                     )) return error.MissingLifecycleTranscriptEntry;
                     if (comptime experiment_build.included) self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
                 }
@@ -8183,7 +8615,6 @@ pub const TranscriptRuntime = struct {
                 record.entry_id,
                 line,
                 place_after_current_transcript,
-                record.phase == .provisional and self.hasVisibleAssistantEntryAfter(record.entry_id),
             )) return error.MissingLifecycleTranscriptEntry;
             if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
@@ -8259,7 +8690,6 @@ pub const TranscriptRuntime = struct {
             record.entry_id,
             line,
             false,
-            false,
         )) return error.MissingLifecycleTranscriptEntry;
         if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
         return null;
@@ -8299,7 +8729,6 @@ pub const TranscriptRuntime = struct {
             alloc,
             record.entry_id,
             line,
-            false,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
         return null;
@@ -10411,21 +10840,18 @@ pub const TranscriptRuntime = struct {
         );
     }
 
-    pub fn repaintRestoredPrimaryTranscriptAfterResize(self: *TranscriptRuntime) void {
-        self.terminal_reset_pending = true;
-        self.resize_history_row_delta = null;
+    pub fn repaintRestoredPrimaryTranscriptAfterResize(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+    ) !void {
         self.pending_resize_observation = null;
         self.render_requests.acknowledgeSettledResizeCommit();
-        self.invalidateTranscriptAnchor("full transcript restored resized primary");
         // A visible-band repaint can discard rows displaced by terminal reflow.
-        // Rebuild them through normal resize recovery after restoring the primary screen.
-        if (self.layout.rows > 0) {
-            self.render_requests.requestInvalidation(.{
-                .reason = .external_clear,
-                .top = if (self.owned_top_row == 0 or self.owned_top_row > self.layout.rows) 1 else self.owned_top_row,
-                .bottom = self.layout.rows,
-            });
-        }
+        // Hand recovery to the single reset owner so `owned_top_row` reanchors
+        // to row 1 with `terminal_reset_pending` (`src/ui/resize_tests.zig`
+        // "closing Ctrl+O during resize debounce shrink from inline launch row
+        // recovers without scroll plan error").
+        try self.requestTerminalReset(metrics);
         debug_trace.logf(
             "full_transcript_cache",
             "close repaints restored resized primary revision={d} layout={d}x{d}",
@@ -10463,7 +10889,7 @@ pub const TranscriptRuntime = struct {
     pub fn fullTranscriptFocusedWorkActive(self: *const TranscriptRuntime) bool {
         return self.full_transcript_window_load.busy() or
             (self.full_transcript_page_load.busy() and
-                self.full_transcript_open_request != null);
+                self.fullTranscriptOpenOrOpening());
     }
 
     pub fn transcriptPresentationDepth(
@@ -10899,6 +11325,7 @@ pub const TranscriptRuntime = struct {
         const rows = switch (unit) {
             .wheel => full_transcript_wheel_rows,
             .page => self.fullTranscriptPageRows(),
+            .edge => std.math.maxInt(u32),
         };
         const before = self.full_transcript.scroll_rows;
         self.full_transcript = self.full_transcript.scroll(switch (direction) {
@@ -10911,31 +11338,72 @@ pub const TranscriptRuntime = struct {
         else
             0;
         const local_max_offset = local_total_rows -| local_visible_rows;
-        const adjacent_anchor: ?full_transcript_page.Anchor = switch (direction) {
-            .up => if (before == 0 and self.full_transcript.scroll_rows == 0)
-                if (self.full_transcript_installed_page) |*page|
-                    self.olderPageAnchor(page.source.request.anchor, page.source.range)
+        if (unit == .edge) {
+            switch (direction) {
+                .up => {
+                    if (self.full_transcript_installed_page) |*page| {
+                        if (page.source.range.start > 0) {
+                            self.moveToFullTranscriptPage(
+                                pageAnchorInStore(page.source.request.anchor, 0),
+                                .first,
+                            );
+                        } else if (before == 0) {
+                            if (self.olderPageAnchor(page.source.request.anchor, page.source.range)) |anchor| {
+                                self.moveToFullTranscriptPage(anchor, .first);
+                            }
+                        }
+                    }
+                },
+                .down => {
+                    const has_newer_page = if (self.full_transcript_installed_page) |*page|
+                        self.newerPageAnchor(page.source.request.anchor, page.source.range) != null
+                    else
+                        false;
+                    if (has_newer_page) {
+                        self.full_transcript_page_anchor = .tail;
+                        self.transcript_archive_request = null;
+                        self.transcript_archive_boundary = null;
+                        self.transcript_archive_land_index = null;
+                        self.full_transcript.scroll_rows = 0;
+                        self.full_transcript.follow_tail = true;
+                        self.full_transcript.anchor_pending = false;
+                        self.full_transcript.bookmark_pending = false;
+                        self.full_transcript.bookmark_at_end = false;
+                    } else {
+                        if (self.full_transcript_installed_page != null) {
+                            self.full_transcript.scroll_rows = local_max_offset;
+                        }
+                        self.full_transcript.follow_tail = true;
+                    }
+                },
+            }
+        } else {
+            const adjacent_anchor: ?full_transcript_page.Anchor = switch (direction) {
+                .up => if (before == 0 and self.full_transcript.scroll_rows == 0)
+                    if (self.full_transcript_installed_page) |*page|
+                        self.olderPageAnchor(page.source.request.anchor, page.source.range)
+                    else
+                        null
                 else
-                    null
-            else
-                null,
-            .down => if (before >= local_max_offset and
-                self.full_transcript_installed_page != null)
-                self.newerPageAnchor(
-                    self.full_transcript_installed_page.?.source.request.anchor,
-                    self.full_transcript_installed_page.?.source.range,
-                )
-            else
-                null,
-        };
-        if (adjacent_anchor) |anchor| {
-            self.moveToFullTranscriptPage(anchor, if (direction == .up) .last else .first);
-        } else if (direction == .down and
-            self.full_transcript_installed_page != null and
-            self.full_transcript.scroll_rows >= local_max_offset)
-        {
-            self.full_transcript.scroll_rows = local_max_offset;
-            self.full_transcript.follow_tail = true;
+                    null,
+                .down => if (before >= local_max_offset and
+                    self.full_transcript_installed_page != null)
+                    self.newerPageAnchor(
+                        self.full_transcript_installed_page.?.source.request.anchor,
+                        self.full_transcript_installed_page.?.source.range,
+                    )
+                else
+                    null,
+            };
+            if (adjacent_anchor) |anchor| {
+                self.moveToFullTranscriptPage(anchor, if (direction == .up) .last else .first);
+            } else if (direction == .down and
+                self.full_transcript_installed_page != null and
+                self.full_transcript.scroll_rows >= local_max_offset)
+            {
+                self.full_transcript.scroll_rows = local_max_offset;
+                self.full_transcript.follow_tail = true;
+            }
         }
         debug_trace.logf(
             "full_transcript_cache",
@@ -10954,6 +11422,7 @@ pub const TranscriptRuntime = struct {
     pub const FullTranscriptScrollUnit = enum {
         wheel,
         page,
+        edge,
     };
 
     const full_transcript_wheel_rows: u32 = 3;
@@ -12386,9 +12855,10 @@ pub const TranscriptRuntime = struct {
             !anchor.normal_buffer_recovery_pending and
             self.render_requests.input_awaits_frame;
         const tail_commit_replay = anchor.sealed_header_id != null or anchorHasProvisionalBlockTail(anchor);
+        const empty_view_replay = self.anchorHasEmptyView(anchor);
         const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
             anchor.history_visual_offset
-        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay)
+        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay or empty_view_replay)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
         else
             std.math.maxInt(u32);
@@ -12433,7 +12903,13 @@ pub const TranscriptRuntime = struct {
                 replay_end,
             ) != null;
         const geometry_history_rows: u32 = if (geometry_rebase and
-            ((source_compatible and source_visual_growth) or
+            ((source_compatible and source_visual_growth and
+                (!empty_view_replay or self.compatibleCommittedHistoryReplayRange(
+                    prepared,
+                    anchor,
+                    prepared.bytes,
+                    geometry_history_end,
+                ) != null)) or
                 displaced_history_replay != null))
             geometry_history_end -| anchor.history_visual_offset
         else if (geometry_catchup_replay)
@@ -12466,13 +12942,26 @@ pub const TranscriptRuntime = struct {
                     replay_advance
                 else
                     0
+            else if (empty_view_replay)
+                // Plain append cannot resume from an empty screen view with
+                // prior flow already in scrollback (`resolveTransitionAppendBase`),
+                // so new rows leaving the top must materialize via history replay.
+                if (self.compatibleCommittedHistoryReplayRange(
+                    prepared,
+                    anchor,
+                    prepared.bytes,
+                    replay_end,
+                ) != null)
+                    replay_advance
+                else
+                    0
             else
                 // Rows leaving the screen top are [visual..visual+scroll);
                 // the floor clamps that range, so the budget is measured
                 // from the committed viewport, not from history.
                 releasable_offset -| anchor.visual_offset
         else if (((!history_behind_viewport and !history_beyond_screen) or
-            stableHistoryReplayWanted(anchor, false, releasable_offset)) and
+            self.stableHistoryReplayWanted(anchor, false, releasable_offset)) and
             self.compatibleCommittedHistoryReplayRange(
                 prepared,
                 anchor,
@@ -12487,7 +12976,7 @@ pub const TranscriptRuntime = struct {
         // that had permission to release but no ability to materialize;
         // geometry-driven recovery (resize, reflow) owns its own debt.
         const finality_hold = releasable_offset < target_offset or
-            (recovery_rebase and
+            ((recovery_rebase or empty_view_replay) and
                 width_stable and
                 self.committed_frame_layout.terminal_rows == self.layout.rows and
                 self.resize_history_row_delta == null and
@@ -12526,7 +13015,14 @@ pub const TranscriptRuntime = struct {
             !geometry_rebase and
             resize_reflow_rows == 0 and
             semantic_rows > 0;
-        const writes_behind_live_view = replay_behind_live_view or geometry_replay_behind_live_view or tail_replay_behind_live_view;
+        const empty_view_replay_behind_live_view = empty_view_replay and
+            !geometry_rebase and
+            resize_reflow_rows == 0 and
+            semantic_rows > 0;
+        const writes_behind_live_view = replay_behind_live_view or
+            geometry_replay_behind_live_view or
+            tail_replay_behind_live_view or
+            empty_view_replay_behind_live_view;
         // Owed rows written behind the live view leave the view where it is,
         // so they count as written rows only, never as rows the view moved;
         // a frame the terminal took part of then cannot move the view past
@@ -13099,8 +13595,10 @@ pub const TranscriptRuntime = struct {
                     );
                 }
                 if (target.normal_buffer_recovery_pending and
-                    scroll_facts.geometry_rebase and
-                    target.history_visual_offset >= target.visual_offset)
+                    ((scroll_facts.geometry_rebase and target.history_visual_offset >= target.visual_offset) or
+                        (target.body_disposition == .paint and
+                            (target.history_visual_offset >= target.visual_offset or
+                                (anchor.history_visual_offset >= anchor.visual_offset and scroll_facts.finality_hold)))))
                 {
                     target.normal_buffer_recovery_pending = false;
                 }
@@ -13555,11 +14053,30 @@ pub const TranscriptRuntime = struct {
         return false;
     }
 
+    /// Whether a stable anchor has non-empty flow already in scrollback and
+    /// zero visible rows on screen (e.g. when a provisional block preview was
+    /// omitted or dropped on shrink). Plain append cannot resume from the
+    /// screen cursor in that state (`resolveTransitionAppendBase`), so new
+    /// rows leaving the top must materialize via history replay.
+    fn anchorHasEmptyView(
+        self: *const TranscriptRuntime,
+        anchor: CommittedTranscriptAnchor,
+    ) bool {
+        return anchor.flow.len > 0 and
+            !self.committed_frame_layout.transcript_area.isEmpty() and
+            projectionVisualRowsInArea(
+                anchor.total_visual_rows,
+                committedProjectionVisualOffset(anchor),
+                self.committed_frame_layout.transcript_area,
+            ) == 0;
+    }
+
     /// Whether a stable frame replays history to reach `target_history_visual_offset`.
     /// The plan grants rows past the viewport only when this holds, and the
     /// append base replays them under the same rule, so no frame scrolls rows
     /// that nothing writes.
     fn stableHistoryReplayWanted(
+        self: *const TranscriptRuntime,
         anchor: CommittedTranscriptAnchor,
         geometry_rebase: bool,
         target_history_visual_offset: u32,
@@ -13569,7 +14086,8 @@ pub const TranscriptRuntime = struct {
                 anchor.normal_buffer_recovery_pending or
                 anchor.history_catchup_pending or
                 anchor.sealed_header_id != null or
-                anchorHasProvisionalBlockTail(anchor));
+                anchorHasProvisionalBlockTail(anchor) or
+                self.anchorHasEmptyView(anchor));
     }
 
     /// Whether the shadow shows no character from row `top` to `bottom`.
@@ -14120,7 +14638,7 @@ pub const TranscriptRuntime = struct {
         if (self.terminal_reset_pending) return null;
         switch (self.transcript_commit_state) {
             .stable => |anchor| {
-                const replay_from_history = stableHistoryReplayWanted(
+                const replay_from_history = self.stableHistoryReplayWanted(
                     anchor,
                     scroll_facts.geometry_rebase,
                     target_history_visual_offset,
@@ -15082,40 +15600,6 @@ pub const TranscriptRuntime = struct {
             result,
             terminal_reset_commit,
         );
-    }
-
-    /// Measure the compact block, not the number of calls. A burst can take
-    /// the header off screen without ever painting it at the top first.
-    pub fn sealFullToolGroup(self: *TranscriptRuntime, actions: []const transcript_blocks.EntryRenderAction, capacity: u16) bool {
-        if (self.assistant_tail.items.len > 0 or self.fullTranscriptActive()) return false;
-        var i = actions.len;
-        while (i > 0) {
-            i -= 1;
-            if (actions[i] == .hide) continue;
-            const raw = switch (self.notebook.entries.items[i]) {
-                .raw_bytes => |raw| raw,
-                else => continue,
-            };
-            if (raw.class != .tool_status) continue;
-            if (actions[i] != .override) return false;
-            const lines = actions[i].override.line_provenance;
-            if (lines.len < 2 or lines.len < capacity or lines[0] != .entry or lines[0].entry.projection_part != .group_header) return false;
-            const header_id = lines[0].entry.entry_id;
-            const entries = self.notebook.entries.items;
-            const prefix = tool_group_projection.clippedGroupPrefix(entries, self.notebook.tool_details.items, header_id) orelse return false;
-            if (prefix.group.turn_id <= self.finalizedToolTurnWatermark()) return false;
-            const anchor = entries[prefix.first].id();
-            for (entries[prefix.first..prefix.end]) |entry| {
-                const detail = self.toolDetailPtr(entry.id()) orelse continue;
-                const group = detail.presentation_group_id orelse continue;
-                if (std.meta.eql(group, prefix.group)) detail.compact_sealed_group = anchor;
-            }
-            if (self.transcript_commit_state == .stable) self.transcript_commit_state.stable.sealed_header_id = header_id;
-            derived.noteAt(&self.notebook, prefix.first);
-            self.markTranscriptStructureDirty();
-            return true;
-        }
-        return false;
     }
 
     fn commitCompactToolRows(self: *TranscriptRuntime, rows: []const transcript_blocks.RowProvenance) void {
@@ -16546,8 +17030,21 @@ pub const TranscriptRuntime = struct {
         try self.ensureFullTranscriptPageLoad(capability, full_diff_resolver);
     }
 
+    /// Reaps any finished or cancelled page load first, then starts the
+    /// replacement load if one is still needed, so a superseded task starts
+    /// its replacement on the same tick.
+    pub fn tickFullTranscriptPageLoad(
+        self: *TranscriptRuntime,
+        capability: ?*session_child_store.SessionChildCapability,
+        full_diff_resolver: ?full_transcript_screen.FullDiffResolver,
+    ) !bool {
+        const page_loaded = try self.pollFullTranscriptPageLoad();
+        try self.prewarmFullTranscriptPage(capability, full_diff_resolver);
+        return page_loaded;
+    }
+
     pub fn fullTranscriptPreparedForOpen(self: *const TranscriptRuntime) bool {
-        if (self.notebook.entries.items.len == 0) return true;
+        if (self.notebook.entries.items.len == 0 and self.assistant_tail.items.len == 0) return true;
         if (self.full_transcript_installed_page_retired) return false;
         const page = if (self.full_transcript_installed_page) |*value| value else return false;
         return page.prepared_window != null and
@@ -16823,7 +17320,11 @@ pub const TranscriptRuntime = struct {
         else
             try self.snapshotEntryRange(request, .{ .start = 0, .end = 0 }, null, null);
         errdefer source.deinit(alloc);
-        if (range.end > held_start) {
+        if (range.end > held_start or
+            (range.end == held_start and
+                self.notebook.entries.items.len == 0 and
+                self.assistant_tail.items.len > 0))
+        {
             var held = try self.snapshotEntryRange(request, .{
                 .start = @max(range.start, held_start) - held_start,
                 .end = range.end - held_start,
@@ -16858,6 +17359,9 @@ pub const TranscriptRuntime = struct {
     fn moveSnapshotParts(alloc: Allocator, into: *full_transcript_worker.Source, from: *full_transcript_worker.Source) !void {
         try into.entries.appendSlice(alloc, from.entries.items);
         from.entries.clearRetainingCapacity();
+        try into.tail.appendSlice(alloc, from.tail.items);
+        from.tail.clearRetainingCapacity();
+        into.tail_last_line = from.tail_last_line;
         try into.details.appendSlice(alloc, from.details.items);
         from.details.clearRetainingCapacity();
         try into.command_blocks.appendSlice(alloc, from.command_blocks.items);
@@ -16897,6 +17401,7 @@ pub const TranscriptRuntime = struct {
         var source = full_transcript_worker.Source{
             .request = request,
             .range = range,
+            .tail_last_line = self.tail_last_line,
             .styles = self.command_output_render.styles,
             .presentation = self.presentationForRebuiltPage(),
             .visible_rows = @intCast(@min(
@@ -16923,6 +17428,14 @@ pub const TranscriptRuntime = struct {
                         alloc,
                         detail.*,
                     ),
+                );
+            }
+        }
+        if (range.end == self.notebook.entries.items.len and self.assistant_tail.items.len > 0) {
+            try source.tail.ensureTotalCapacity(alloc, self.assistant_tail.items.len);
+            for (self.assistant_tail.items) |tail_entry| {
+                source.tail.appendAssumeCapacity(
+                    try transcript_store.cloneEntryForSnapshot(alloc, tail_entry),
                 );
             }
         }
@@ -17029,6 +17542,12 @@ pub const TranscriptRuntime = struct {
             }
             if (total > full_transcript_snapshot_clone_max_bytes) return total;
         }
+        if (range.end == self.notebook.entries.items.len) {
+            for (self.assistant_tail.items) |tail_entry| {
+                total +|= transcript_store.entrySnapshotRetainedBytes(tail_entry);
+                if (total > full_transcript_snapshot_clone_max_bytes) return total;
+            }
+        }
         const bounds = snapshotEntryIdBounds(entries);
         for (self.notebook.tool_details.items) |detail| {
             if (bounds) |page_bounds| {
@@ -17070,8 +17589,10 @@ pub const TranscriptRuntime = struct {
             const content = resolver.full_for_marker(
                 resolver.context,
                 marker_id,
-            ) orelse continue;
-            try source.appendFullDiff(alloc, marker_id, content);
+            );
+            const lifecycle_id = resolver.lifecycleForMarker(marker_id);
+            if (content == null and lifecycle_id == null) continue;
+            try source.appendFullDiff(alloc, marker_id, content, lifecycle_id);
         }
 
         for (source.details.items) |detail| {
@@ -17308,7 +17829,7 @@ pub const TranscriptRuntime = struct {
             checkpoint,
         );
         defer entry_actions.deinit(alloc);
-        return full_transcript_screen.buildProjectionWithEntryActionsInterruptible(
+        return full_transcript_screen.buildProjectionWithEntryActionsAndTailInterruptible(
             alloc,
             self.notebook.entries.items[start_index..],
             self.notebook.tool_details.items,
@@ -17318,6 +17839,10 @@ pub const TranscriptRuntime = struct {
             anchor_entry_id,
             full_diff_resolver,
             entry_actions.entry_actions.items,
+            .{
+                .entries = self.assistant_tail.items,
+                .last_line = self.tail_last_line,
+            },
             checkpoint,
         );
     }
@@ -22388,7 +22913,18 @@ test "a finished command with a stored copy trims the block whose live entry its
 /// What Ctrl+O shows for the page `source`, built as the page worker builds
 /// it. The caller owns the result.
 fn testRenderPage(alloc: Allocator, source: *const full_transcript_worker.Source) ![]u8 {
-    var projection = try full_transcript_screen.buildProjection(alloc, source.entries.items, source.details.items, source.command_blocks.items, source.styles, 80, null);
+    var projection = try full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(
+        alloc,
+        source.entries.items,
+        source.details.items,
+        source.command_blocks.items,
+        source.styles,
+        80,
+        null,
+        null,
+        .{ .entries = source.tail.items, .last_line = source.tail_last_line },
+        null,
+    );
     defer projection.deinit(alloc);
     return full_transcript_screen.renderProjectionViewportSourceInterruptible(alloc, &projection, null, 80, 40, 0, null);
 }

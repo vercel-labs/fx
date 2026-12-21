@@ -6218,6 +6218,163 @@ test "retained tool images stay out of the measured text estimate" {
     try std.testing.expectEqual(raw_text_tokens, blind.estimated_input_tokens);
 }
 
+/// Runs three tool steps that each replay 240,000 bytes of encrypted
+/// reasoning, which fx counts as about 60,000 text tokens, while the
+/// provider reports a few thousand input tokens of a 200,000-token window.
+/// With `with_image`, the first tool result keeps an image in every later
+/// request. Returns whether any request carried a compacted conversation.
+fn encryptedReasoningCompacts(with_image: bool) !bool {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const image_len = try std.base64.standard.Decoder.calcSizeForSlice(test_image_base64);
+    const original = try alloc.alloc(u8, image_len);
+    defer alloc.free(original);
+    try std.base64.standard.Decoder.decode(original, test_image_base64);
+    const payload = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(original.len));
+    defer alloc.free(payload);
+    _ = std.base64.standard.Encoder.encode(payload, original);
+    const tool_images = [_]types.ToolImage{.{ .data = payload, .mime_type = @constCast("image/png") }};
+
+    const ids = [_][]const u8{ "cipher-step-1", "cipher-step-2", "cipher-step-3" };
+    // The first body is a few hundred bytes, about 100 provider tokens.
+    const inputs = [_]u64{ 100, 2_000, 3_000 };
+    var calls: [3][1]ToolCall = undefined;
+    var states: [3][]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (states[0..initialized]) |state| alloc.free(state);
+    var completions: [6]FakeCompletion = undefined;
+    for (ids, 0..) |id, index| {
+        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"a.png\"}")};
+        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEncryptedContent\":\"{s}\"}}}}}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ text_utils.repeat("r", 240_000), id });
+        initialized += 1;
+        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = inputs[index] } };
+    }
+    completions[3] = .{ .content = "done", .usage = .{ .input_tokens = 4_000 } };
+    // Room for a summary and its continuation if compaction runs.
+    completions[4] = .{ .content = "summary" };
+    completions[5] = .{ .content = "continued" };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const model = "provider/encrypted-reasoning-image";
+    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{
+        .context_window = 200_000,
+        .image_input_support = .native,
+        .supports_vision = true,
+        .supports_file_input = true,
+    } }};
+    hooks.capability_overrides = hooks.available_capability_overrides;
+    hooks.permission_decisions = &.{ .once, .once, .once };
+    const image_memory: types.ToolResultMemory = .{ .tool_images = &tool_images };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "captured image", .tool_result_memory = if (with_image) image_memory else null } },
+        .{ .result = .{ .model_output = "read two" } },
+        .{ .result = .{ .model_output = "read three" } },
+    };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    try runFakePrompt(&gateway, &hooks, config, job);
+    for (gateway.request_bodies.items) |body| {
+        if (std.mem.find(u8, body, "compacted_conversation") != null) return true;
+    }
+    try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
+    return false;
+}
+
+test "encrypted reasoning in a text-only conversation follows provider usage and does not compact" {
+    try std.testing.expectEqual(false, try encryptedReasoningCompacts(false));
+}
+
+test "encrypted reasoning beside a kept image follows provider usage and does not compact" {
+    try std.testing.expectEqual(false, try encryptedReasoningCompacts(true));
+}
+
+test "a second screenshot keeps the provider's count and compacts before the request outgrows the window" {
+    // The provider counts 1.4 times fx's text estimate, as Anthropic does on
+    // replayed reasoning. Each step replays about 50,000 text tokens of
+    // reasoning. The first tool result keeps one image, the third a second
+    // one. When the second image joins, the provider had counted 140,000 for
+    // the request before, so the next one is about 190,000 of a 200,000-token
+    // window: it must compact instead of going out at the text estimate.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const image_len = try std.base64.standard.Decoder.calcSizeForSlice(test_image_base64);
+    const original = try alloc.alloc(u8, image_len);
+    defer alloc.free(original);
+    try std.base64.standard.Decoder.decode(original, test_image_base64);
+    const second = try png_downscale.testPaddedPng(alloc, original, 2 * 1024);
+    defer alloc.free(second);
+    const first_payload = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(original.len));
+    defer alloc.free(first_payload);
+    _ = std.base64.standard.Encoder.encode(first_payload, original);
+    const second_payload = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(second.len));
+    defer alloc.free(second_payload);
+    _ = std.base64.standard.Encoder.encode(second_payload, second);
+    const first_images = [_]types.ToolImage{.{ .data = first_payload, .mime_type = @constCast("image/png") }};
+    const second_images = [_]types.ToolImage{.{ .data = second_payload, .mime_type = @constCast("image/png") }};
+
+    const ids = [_][]const u8{ "screenshot-step-1", "screenshot-step-2", "screenshot-step-3" };
+    // The first body is a few hundred bytes; then 1.4 times the text estimate.
+    const inputs = [_]u64{ 100, 70_000, 140_000 };
+    var calls: [3][1]ToolCall = undefined;
+    var states: [3][]u8 = undefined;
+    var initialized: usize = 0;
+    defer for (states[0..initialized]) |state| alloc.free(state);
+    var completions: [6]FakeCompletion = undefined;
+    for (ids, 0..) |id, index| {
+        calls[index] = .{toolCall(id, "read_file", "{\"path\":\"screen.png\"}")};
+        states[index] = try alloc.print("[{{\"type\":\"reasoning\",\"text\":\"{s}\"}},{{\"type\":\"tool-call\",\"toolCallId\":\"{s}\"}}]", .{ text_utils.repeat("r", 200_000), id });
+        initialized += 1;
+        completions[index] = .{ .tool_calls = &calls[index], .provider_state_json = states[index], .usage = .{ .input_tokens = inputs[index] } };
+    }
+    completions[3] = .{ .content = "first reply after the second screenshot" };
+    completions[4] = .{ .content = "second reply" };
+    completions[5] = .{ .content = "third reply" };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const model = "provider/second-screenshot";
+    hooks.available_capability_overrides = &.{.{ .model = model, .capabilities = .{
+        .context_window = 200_000,
+        .image_input_support = .native,
+        .supports_vision = true,
+        .supports_file_input = true,
+    } }};
+    hooks.capability_overrides = hooks.available_capability_overrides;
+    hooks.permission_decisions = &.{ .once, .once, .once };
+    hooks.exec_plans = &.{
+        .{ .result = .{ .model_output = "captured screen", .tool_result_memory = .{ .tool_images = &first_images } } },
+        .{ .result = .{ .model_output = "read the screen notes" } },
+        .{ .result = .{ .model_output = "captured screen again", .tool_result_memory = .{ .tool_images = &second_images } } },
+    };
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // Requests 0 to 2 are sent as they are; the one after the second image
+    // is compacted first.
+    for (gateway.request_bodies.items[0..3], 0..) |_, index| try expectBodyNotContains(&gateway, index, "compacted_conversation");
+    var compacted = false;
+    for (gateway.request_bodies.items[3..]) |body| {
+        if (std.mem.find(u8, body, "compacted_conversation") != null) compacted = true;
+    }
+    try std.testing.expectEqual(true, compacted);
+}
+
 test "cancelled automatic compaction is retried by the next prompt" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8138,7 +8295,11 @@ test "retained context automatic compaction archives oversized parallel results 
     const model = "provider/retained-context";
     const old_tokens = estimateTextTokens(old_text);
     const recent_tokens = estimateTextTokens(result_a) + estimateTextTokens(result_b);
-    const context_window = (old_tokens + recent_tokens / 2) * 5 / 4;
+    // The input room the window leaves, with 100 more tokens for the notes
+    // request's own instructions, so one request notes both turns; with no
+    // output limit the window keeps an eighth of itself for the reply.
+    const usable = (old_tokens + recent_tokens / 2) * 5 / 4 + 100;
+    const context_window = usable * 8 / 7;
     const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
     hooks.available_capability_overrides = &capabilities;
     hooks.permission_decisions = &.{ .once, .once };
@@ -8154,10 +8315,10 @@ test "retained context automatic compaction archives oversized parallel results 
     try runFakePrompt(&gateway, &hooks, config, job);
     try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
     const measurement_request = agent_stream_provider.RequestData{ .model = model, .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    try std.testing.expect((try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[0], measurement_request)).estimated_input_tokens < context_window * 4 / 5);
+    try std.testing.expect((try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[0], measurement_request)).estimated_input_tokens < usable * 4 / 5);
     const continued_tokens = (try prompt_context.measureProviderRequest(alloc, gateway.request_bodies.items[2], measurement_request)).estimated_input_tokens;
     // An oversized newest exchange is compacted too; its results stay saved unchanged.
-    try std.testing.expect(continued_tokens < context_window / 4);
+    try std.testing.expect(continued_tokens < usable / 4);
     try expectBodyContains(&gateway, 1, "OLDER_HISTORY_SENTINEL");
     try expectBodyContains(&gateway, 1, "RECENT_EXACT_A");
     try expectBodyContains(&gateway, 1, "RECENT_EXACT_B");
@@ -8222,7 +8383,10 @@ test "a turn whose step a compaction summarized hands the session its whole turn
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         const model = "provider/retained-context";
-        const context_window = (estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4;
+        // 100 more tokens for the notes request's own instructions, so one
+        // request notes both turns; with no output limit, an eighth of the
+        // window stays for the reply.
+        const context_window = ((estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4 + 100) * 8 / 7;
         const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
         hooks.available_capability_overrides = &capabilities;
         hooks.permission_decisions = &.{ .once, .once };
@@ -8458,8 +8622,10 @@ test "interruption after automatic compaction retains the recent and new executi
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
     hooks.permission_decisions = &.{ .once, .once };
+    // The first read is larger than the room after compaction, so the
+    // compaction covers it; a newest step that fits would stay.
     hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = text_utils.repeat("x", 10 * 1024) } },
+        .{ .result = .{ .model_output = text_utils.repeat("x", 32 * 1024) } },
         .{ .result = .{ .model_output = "later result" } },
     };
     var fixture = PromptFixture{};
@@ -8481,7 +8647,7 @@ test "interruption after automatic compaction retains the recent and new executi
     const interrupted = hooks.history_turns.items[1].interrupted;
     try std.testing.expectEqual(@as(usize, 1), interrupted.execution.tool_steps.len);
     try std.testing.expectEqualStrings("after-checkpoint", interrupted.execution.tool_steps[0].tool_calls[0].id);
-    try std.testing.expectEqualStrings(text_utils.repeat("x", 10 * 1024), hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_results[0].output);
+    try std.testing.expectEqualStrings(text_utils.repeat("x", 32 * 1024), hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_results[0].output);
     try std.testing.expectEqual(@as(usize, 2), interrupted.execution.files.len);
     try std.testing.expectEqual(@as(usize, 2), hooks.successful_effect_count.load(.seq_cst));
     try std.testing.expectEqualStrings("before-checkpoint", hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_calls[0].id);
@@ -8513,8 +8679,10 @@ test "context overflow after automatic compaction retries with new execution" {
     defer hooks.deinit();
     hooks.available_capability_overrides = &overrides;
     hooks.permission_decisions = &.{ .once, .once };
+    // The first read is larger than the room after compaction, so the
+    // compaction covers it; a newest step that fits would stay.
     hooks.exec_plans = &.{
-        .{ .result = .{ .model_output = text_utils.repeat("x", 10 * 1024) } },
+        .{ .result = .{ .model_output = text_utils.repeat("x", 32 * 1024) } },
         .{ .result = .{ .model_output = "later result" } },
     };
     var fixture = PromptFixture{};
@@ -8540,6 +8708,52 @@ test "context overflow after automatic compaction retries with new execution" {
     try std.testing.expectEqual(@as(usize, 2), hooks.successful_effect_count.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), hooks.compaction_prefixes.items.len);
     try std.testing.expectEqualStrings("before-checkpoint", hooks.compaction_prefixes.items[0].?.assistant.execution.tool_steps[0].tool_calls[0].id);
+}
+
+test "automatic compaction inside a turn keeps the newest step's results the model has not answered" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    const calls = [_]ToolCall{toolCall("unanswered-read", "read_file", "{\"path\":\"data.txt\"}")};
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .tool_calls = &calls },
+        .{ .content = "Answered from the read." },
+    });
+    defer gateway.deinit();
+    const model = "provider/compaction-keeps-newest";
+    // About 15,000 tokens of input room: with no output limit, an eighth of
+    // the window stays for the reply.
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 17_143 } }};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.permission_decisions = &.{.once};
+    const read = "UNANSWERED_RESULT " ++ text_utils.repeat("x", 10 * 1024);
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = read } }};
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    var history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("earlier work") },
+        .assistant = @constCast(text_utils.repeat("o", 40_000)),
+    } }};
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // The earlier turn is compacted; the read the model has not answered
+    // reaches it word for word, as a tool result, after the summary.
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 1, "compacted_conversation");
+    try expectBodyContains(&gateway, 1, read);
+    try expectBodyContains(&gateway, 1, "unanswered-read");
+    try std.testing.expectEqualStrings("Answered from the read.", hooks.finish_assistant_text.?);
+    try std.testing.expectEqual(@as(usize, 1), hooks.compaction_prefixes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.successful_effect_count.load(.seq_cst));
 }
 
 test "compaction summarizes a truncated result that has no saved copy" {
@@ -12996,8 +13210,8 @@ test "processQueuedPrompt retries a gateway stream timeout as a dropped connecti
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
     try std.testing.expectEqualStrings("Recovered after timeout", hooks.history_assistant_text.?);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 2s (try 3)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Gateway stream timed out · retrying in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Gateway stream timed out · retrying in 2s (try 3)");
     try expectRecovered(&hooks, 3);
 }
 
@@ -13561,8 +13775,8 @@ test "processQueuedPrompt counts and retries a definitely unsent native setup fa
     // The last checkpoint saves the finished reply.
     const final = hooks.recovery_checkpoints.items[hooks.recovery_checkpoints.items.len - 1];
     try std.testing.expectEqual(types.ModelRecoveryAction.delivering_response, final.action);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in ");
-    try expectModuleStatus(&hooks, 1, .retrying, "Connection lost · retrying (try 2)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Couldn't make a secure connection · retrying in ");
+    try expectModuleStatus(&hooks, 1, .retrying, "Couldn't make a secure connection · retrying (try 2)");
     try expectRecovered(&hooks, 2);
 }
 
@@ -13570,23 +13784,23 @@ test "processQueuedPrompt routes native network failure classes through one hear
     const alloc = std.testing.allocator;
     const Stage = enum { before_send, after_send };
     // A path that is down (DNS, refused) or a wake from sleep is `offline`;
-    // a connection that broke is `dropped`.
+    // a connection that broke is `dropped`. Known errors name the specific
+    // failure while bare `ReadFailed` / `WriteFailed` keep `Connection lost`.
     const Case = struct {
         err: anyerror,
         stage: Stage,
         waiting: []const u8 = "Connection lost · retrying in 1s (try 2)",
         retrying: []const u8 = "Connection lost · retrying (try 2)",
     };
-    const offline: Case = .{ .err = error.UnknownHostName, .stage = .before_send, .waiting = "Offline · retrying in 1s (try 2)", .retrying = "Offline · retrying (try 2)" };
     const cases = [_]Case{
-        .{ .err = error.TlsInitializationFailed, .stage = .before_send },
-        offline,
-        .{ .err = error.ConnectionRefused, .stage = .before_send, .waiting = offline.waiting, .retrying = offline.retrying },
+        .{ .err = error.TlsInitializationFailed, .stage = .before_send, .waiting = "Couldn't make a secure connection · retrying in 1s (try 2)", .retrying = "Couldn't make a secure connection · retrying (try 2)" },
+        .{ .err = error.UnknownHostName, .stage = .before_send, .waiting = "Cannot resolve host · retrying in 1s (try 2)", .retrying = "Cannot resolve host · retrying (try 2)" },
+        .{ .err = error.ConnectionRefused, .stage = .before_send, .waiting = "Connection refused · retrying in 1s (try 2)", .retrying = "Connection refused · retrying (try 2)" },
         .{ .err = error.WriteFailed, .stage = .after_send },
         .{ .err = error.ReadFailed, .stage = .after_send },
-        .{ .err = error.ConnectionResetByPeer, .stage = .after_send },
+        .{ .err = error.ConnectionResetByPeer, .stage = .after_send, .waiting = "Connection reset · retrying in 1s (try 2)", .retrying = "Connection reset · retrying (try 2)" },
         // A stream the transport watchdog stopped for silence.
-        .{ .err = error.StreamStalled, .stage = .after_send },
+        .{ .err = error.StreamStalled, .stage = .after_send, .waiting = "Stream stalled · retrying in 1s (try 2)", .retrying = "Stream stalled · retrying (try 2)" },
     };
 
     for (cases) |case| {
@@ -14767,7 +14981,7 @@ test "processQueuedPrompt keeps retrying identical ReadFailed failures until one
     try std.testing.expectEqual(@as(usize, 0), hooks.recovery_checkpoint_clears);
 }
 
-test "processQueuedPrompt names a reset and a read failure the same dropped connection" {
+test "processQueuedPrompt shares dropped backoff across a read failure and a reset while naming each" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
         .{ .stream_error = error.ReadFailed },
@@ -14787,9 +15001,11 @@ test "processQueuedPrompt names a reset and a read failure the same dropped conn
 
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
     for (hooks.route_recovery_statuses.items[0 .. hooks.route_recovery_statuses.items.len - 1]) |status| {
-        try std.testing.expect(std.mem.startsWith(u8, status.text.slice(), "Connection lost · "));
+        try std.testing.expect(status.failure == .dropped);
     }
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 4s (try 4)");
+    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection reset · retrying in 2s (try 3)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Connection reset · retrying in 4s (try 4)");
     try expectRecovered(&hooks, 4);
 }
 
@@ -14840,7 +15056,7 @@ test "processQueuedPrompt ends the turn after three OS errors Zig has no name fo
 
     // An error that comes back every time is not taken as the network.
     try std.testing.expectEqual(@as(usize, 3), gateway.request_models.items.len);
-    try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
+    try expectModuleStatus(&hooks, 0, .waiting, "OS error, see /trace · retrying in 1s (try 2)");
     try expectRouteStatus(
         &hooks,
         hooks.route_recovery_statuses.items.len - 1,
@@ -14911,10 +15127,10 @@ test "processQueuedPrompt replaces retry status when replay finish is missing" {
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
-    // A stream that ends without its finish is a dropped connection too.
+    // A stream that ends without its finish shares dropped backoff and says it ended early.
     try std.testing.expectEqual(@as(usize, 4), gateway.request_models.items.len);
     try expectModuleStatus(&hooks, 0, .waiting, "Connection lost · retrying in 1s (try 2)");
-    try expectAnyModuleStatus(&hooks, .waiting, "Connection lost · retrying in 4s (try 4)");
+    try expectAnyModuleStatus(&hooks, .waiting, "Response ended early · retrying in 4s (try 4)");
     try expectRecovered(&hooks, 4);
     try std.testing.expectEqual(types.TurnPresentationOutcome.completed, hooks.finalized_outcome.?);
 }

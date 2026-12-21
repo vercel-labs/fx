@@ -44,8 +44,12 @@ const ModelMenuLayout = struct {
 
     fn build(projection: ModelMenuProjection, row_budget: u16) ModelMenuLayout {
         if (row_budget == 0) return .{};
+        return buildWithMatchCount(projection, projection.filteredItemCount(), row_budget);
+    }
 
-        const match_count = projection.filteredItemCount();
+    fn buildWithMatchCount(projection: ModelMenuProjection, match_count: usize, row_budget: u16) ModelMenuLayout {
+        if (row_budget == 0) return .{};
+
         const selected = if (match_count > 0) projection.selected_index % match_count else 0;
         if (projection.load_state != .ready or match_count == 0) {
             const state_row: u16 = if (row_budget == 1)
@@ -127,10 +131,19 @@ const ModelMenuLayout = struct {
 /// follow them.
 fn tokenPassLeadCount(projection: ModelMenuProjection, match_count: usize) ?usize {
     if (!projection.token_pass or projection.query.len > 0) return null;
+    const filter = projection.providerFilter();
     var count: usize = 0;
-    while (count < match_count) : (count += 1) {
-        const item = projection.itemAt(count) orelse break;
-        if (!item.token_pass) break;
+    if (filter == .all) {
+        while (count < match_count and count < projection.items.len) : (count += 1) {
+            if (!projection.items[count].token_pass) break;
+        }
+    } else {
+        for (projection.items) |item| {
+            if (!model_cache_runtime.modelProviderFilterKeeps(item, filter)) continue;
+            if (!item.token_pass) break;
+            count += 1;
+            if (count == match_count) break;
+        }
     }
     if (count == 0 or count == match_count) return null;
     return count;
@@ -183,18 +196,137 @@ pub fn visibleNavigationItemsForBudget(projection: ModelMenuProjection, row_budg
     return ModelMenuLayout.build(projection, menuRowCount(projection, 0, row_budget)).visible_items;
 }
 
-pub inline fn composeModelMenuRow(
-    alloc: Allocator,
+/// Per-frame snapshot of a model menu's layout, provider tabs, column widths,
+/// and visible item indices, computed once before composing rows without
+/// allocating.
+pub const PreparedModelMenu = struct {
     projection: ModelMenuProjection,
-    row_index: u16,
     width: u16,
     row_count: u16,
+    layout: ModelMenuLayout = .{},
+    tabs: ProviderTabs = .{},
+    window_start: usize = 0,
+    visible_start: usize = 0,
+    visible_indices: [max_visible_items]usize = undefined,
+    visible_len: usize = 0,
+    columns: ?FactColumns = null,
+
+    pub fn hasItems(self: *const PreparedModelMenu) bool {
+        return self.projection.load_state == .ready and self.layout.match_count > 0;
+    }
+
+    pub fn canTab(self: *const PreparedModelMenu) bool {
+        return self.projection.load_state == .ready and self.tabs.len > 1;
+    }
+
+    fn visibleItemAt(self: *const PreparedModelMenu, display_index: usize) ?*const model_cache_runtime.ModelMenuItem {
+        if (display_index < self.visible_start) return null;
+        const offset = display_index - self.visible_start;
+        if (offset >= self.visible_len) return null;
+        return &self.projection.items[self.visible_indices[offset]];
+    }
+};
+
+/// Prepares layout, ranked visible indices, provider tabs, and fact column
+/// widths once per frame so composing every row is O(1) in catalog size.
+pub fn prepareModelMenu(
+    projection: ModelMenuProjection,
+    width: u16,
+    row_count: u16,
+) PreparedModelMenu {
+    var prepared: PreparedModelMenu = .{
+        .projection = projection,
+        .width = width,
+        .row_count = row_count,
+    };
+    if (width == 0 or row_count == 0) return prepared;
+
+    prepared.tabs = ProviderTabs.build(projection.items);
+    if (projection.load_state != .ready) {
+        prepared.layout = ModelMenuLayout.buildWithMatchCount(projection, 0, row_count);
+        return prepared;
+    }
+
+    const filter = projection.providerFilter();
+    const scan = model_cache_runtime.modelMenuScanTop(
+        max_visible_items,
+        projection.items,
+        filter,
+        projection.query,
+        projection.shows_display_names,
+    );
+    prepared.layout = ModelMenuLayout.buildWithMatchCount(projection, scan.total, row_count);
+    if (prepared.layout.match_count == 0 or prepared.layout.body_rows == 0) return prepared;
+
+    prepared.window_start = list_window.updateEdgeStart(
+        projection.window_start,
+        prepared.layout.match_count,
+        prepared.layout.selected,
+        prepared.layout.visible_items,
+    );
+
+    const range_start: usize, const range_want: usize = if (prepared.layout.token_pass_rows) |token_pass_rows| blk: {
+        const first_line = groupedFirstLine(
+            prepared.window_start,
+            token_pass_rows,
+            prepared.layout.match_count,
+            prepared.layout.body_rows,
+        );
+        var first_idx: ?usize = null;
+        var count: usize = 0;
+        var body_offset: u16 = 0;
+        while (body_offset < prepared.layout.body_rows) : (body_offset += 1) {
+            switch (groupedLine(first_line + body_offset, token_pass_rows)) {
+                .item => |index| {
+                    if (first_idx == null) first_idx = index;
+                    count += 1;
+                },
+                else => {},
+            }
+        }
+        break :blk .{ first_idx orelse 0, count };
+    } else .{
+        prepared.window_start,
+        @min(
+            @as(usize, prepared.layout.visible_items),
+            prepared.layout.match_count -| prepared.window_start,
+        ),
+    };
+
+    prepared.visible_start = range_start;
+    prepared.visible_len = model_cache_runtime.modelMenuCollectWindow(
+        max_visible_items,
+        projection.items,
+        filter,
+        projection.query,
+        projection.shows_display_names,
+        &scan,
+        range_start,
+        prepared.visible_indices[0..@min(range_want, max_visible_items)],
+    );
+    prepared.columns = FactColumns.build(
+        projection,
+        width,
+        if (prepared.layout.token_pass_rows != null) .shown else .hidden,
+    );
+    return prepared;
+}
+
+pub fn composeModelMenuRow(
+    alloc: Allocator,
+    prepared: *const PreparedModelMenu,
+    row_index: u16,
 ) !std.ArrayList(u8) {
     const row: std.ArrayList(u8) = .empty;
-    if (width == 0 or row_index >= row_count) return row;
+    const width = prepared.width;
+    if (width == 0 or row_index >= prepared.row_count) return row;
 
-    const layout = ModelMenuLayout.build(projection, row_count);
-    if (layout.show_header and row_index == 0) return composeHeaderRow(alloc, projection, width);
+    const projection = prepared.projection;
+    const layout = prepared.layout;
+    if (layout.show_header and row_index == 0) {
+        const label = providerTabLabel(prepared.tabs.indices[prepared.tabs.activePosition(projection.provider_index)]);
+        return menu_frame.composeTitleRow(alloc, "models", label, width);
+    }
     if (projection.load_state != .ready or layout.match_count == 0) {
         if (layout.state_row == row_index) return composeStateRow(alloc, projection, width);
         if (layout.status_row == row_index) {
@@ -213,22 +345,16 @@ pub inline fn composeModelMenuRow(
 
     const body_offset = row_index - layout.first_item_row;
     if (body_offset >= layout.body_rows) return row;
-    const window_start = list_window.updateEdgeStart(
-        projection.window_start,
-        layout.match_count,
-        layout.selected,
-        layout.visible_items,
-    );
     const item_row: u16, const display_index: usize = if (layout.token_pass_rows) |token_pass_rows| blk: {
-        const line = groupedFirstLine(window_start, token_pass_rows, layout.match_count, layout.body_rows) + body_offset;
+        const line = groupedFirstLine(prepared.window_start, token_pass_rows, layout.match_count, layout.body_rows) + body_offset;
         switch (groupedLine(line, token_pass_rows)) {
             .token_pass_heading => return composeGroupHeading(alloc, "Token Pass", width),
             .gap => return row,
             .others_heading => return composeGroupHeading(alloc, "All Models", width),
             .item => |index| break :blk .{ 0, index },
         }
-    } else .{ body_offset % layout.item_stride, window_start + body_offset / layout.item_stride };
-    const item = projection.itemAt(display_index) orelse return row;
+    } else .{ body_offset % layout.item_stride, prepared.window_start + body_offset / layout.item_stride };
+    const item = prepared.visibleItemAt(display_index) orelse return row;
 
     if (item_row == 0) {
         return composeTitleRow(
@@ -236,15 +362,11 @@ pub inline fn composeModelMenuRow(
             item.*,
             projection.itemLabel(item.*),
             display_index == layout.selected,
-            FactColumns.build(projection, width, if (layout.token_pass_rows != null) .shown else .hidden),
+            prepared.columns,
             width,
         );
     }
     return row;
-}
-
-fn composeHeaderRow(alloc: Allocator, projection: ModelMenuProjection, width: u16) !std.ArrayList(u8) {
-    return menu_frame.composeTitleRow(alloc, "models", activeProviderLabel(projection), width);
 }
 
 /// The name of the provider tab the menu lists, which Tab changes.
@@ -265,10 +387,10 @@ const ProviderTabs = struct {
     len: usize = 0,
 
     fn build(items: []const model_cache_runtime.ModelMenuItem) ProviderTabs {
+        const available = model_cache_runtime.modelProviderAvailableMask(items);
         var tabs: ProviderTabs = .{};
-        for (0..model_cache_runtime.model_provider_filter_count) |index| {
-            const filter: model_cache_runtime.ModelProviderFilter = @fromBackingInt(@intCast(index));
-            if (!model_cache_runtime.modelProviderFilterAvailable(items, filter)) continue;
+        for (available, 0..) |ok, index| {
+            if (!ok) continue;
             tabs.indices[tabs.len] = index;
             tabs.len += 1;
         }
@@ -324,6 +446,7 @@ const FactColumns = struct {
     fn build(projection: ModelMenuProjection, row_width: u16, headings: Headings) ?FactColumns {
         const indent: usize = if (row_width <= 2) 0 else 2;
         const filter = projection.providerFilter();
+        const fast_marker_width = display_width.visibleWidth(ui_render.fast_marker);
         var columns: FactColumns = .{ .token_pass_team = projection.token_pass };
         var longest_id: usize = 8;
         var tab_has_token_pass = false;
@@ -331,17 +454,13 @@ const FactColumns = struct {
             if (!model_cache_runtime.modelProviderFilterKeeps(item, filter)) continue;
             longest_id = @max(longest_id, row_text.terminalSafeSingleLineWidth(projection.itemLabel(item)));
             if (projection.token_pass and item.token_pass) tab_has_token_pass = true;
-            var buf: [32]u8 = undefined;
             if (item.capabilities.context_window) |tokens| {
-                const text: []const u8 = formatTokenCount(&buf, tokens) catch "";
-                columns.context_digits = @max(columns.context_digits, text.len);
+                columns.context_digits = @max(columns.context_digits, tokenCountWidth(tokens));
             }
             if (item.capabilities.max_output_tokens) |tokens| {
-                const text: []const u8 = formatTokenCount(&buf, tokens) catch "";
-                columns.output_digits = @max(columns.output_digits, text.len);
+                columns.output_digits = @max(columns.output_digits, tokenCountWidth(tokens));
             }
-            var speed_buf: [speed_cell_bytes]u8 = undefined;
-            columns.speed = @max(columns.speed, display_width.visibleWidthIgnoringAnsi(speedFacts(&speed_buf, itemSpeed(item, projection.token_pass), "")));
+            columns.speed = @max(columns.speed, speedFactsWidth(itemSpeed(item, projection.token_pass), fast_marker_width));
         }
         // Under the Token Pass heading the tag says nothing new.
         columns.token_pass = tab_has_token_pass and headings == .hidden;
@@ -466,6 +585,35 @@ fn speedFacts(buf: *[speed_cell_bytes]u8, capabilities: model_capabilities.Capab
         writer.writeAll(ui_render.fast_marker) catch return "";
     }
     return writer.buffered();
+}
+
+fn speedFactsWidth(capabilities: model_capabilities.Capabilities, fast_marker_width: usize) usize {
+    const has_marker = capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode;
+    if (capabilities.intrinsic_fast and has_marker) return fast_fact.len + 1 + fast_marker_width;
+    if (capabilities.intrinsic_fast) return fast_fact.len;
+    if (has_marker) return fast_marker_width;
+    return 0;
+}
+
+fn decimalDigits(value: u64) usize {
+    var n = value;
+    var digits: usize = 1;
+    while (n >= 10) : (n /= 10) digits += 1;
+    return digits;
+}
+
+/// Byte/cell width `formatTokenCount` writes for `tokens`, without formatting.
+fn tokenCountWidth(tokens: u32) usize {
+    if (tokens < 1000) return decimalDigits(tokens);
+    const unit: u64 = if (tokens % 1024 == 0 and tokens % 1000 != 0) 1024 else 1000;
+    const thousands = (@as(u64, tokens) + unit / 2) / unit;
+    if (thousands < 1000) return decimalDigits(thousands) + 1;
+    const hundredths = (@as(u64, tokens) * 100 + unit * unit / 2) / (unit * unit);
+    const whole = hundredths / 100;
+    const fraction = hundredths % 100;
+    if (fraction == 0) return decimalDigits(whole) + 1;
+    if (fraction % 10 == 0) return decimalDigits(whole) + 3;
+    return decimalDigits(whole) + 4;
 }
 
 /// Writes a token count the way model providers write it. A size that is a
@@ -626,15 +774,16 @@ test "model menu renders provider tabs and compact model facts" {
     };
     const rows = menuRowCount(projection, 120, 20);
     try std.testing.expectEqual(@as(u16, 4), rows);
+    const prepared = prepareModelMenu(projection, 120, rows);
 
-    var header = try composeModelMenuRow(alloc, projection, 0, 120, rows);
+    var header = try composeModelMenuRow(alloc, &prepared, 0);
     defer header.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, header.items, "models") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Models 2") == null);
     try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Anthropic") == null);
 
-    var title = try composeModelMenuRow(alloc, projection, 2, 120, rows);
+    var title = try composeModelMenuRow(alloc, &prepared, 2);
     defer title.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, title.items, "anthropic/claude-opus-4.8") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "●") == null);
@@ -675,12 +824,14 @@ test "model menu keeps active provider visible and omits unknown metadata" {
     };
 
     const rows = menuRowCount(projection, 42, 5);
-    var header = try composeModelMenuRow(alloc, projection, 0, 42, rows);
+    const prepared_wide = prepareModelMenu(projection, 42, rows);
+    var header = try composeModelMenuRow(alloc, &prepared_wide, 0);
     defer header.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, header.items, "< Others >") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(header.items) <= 42);
 
-    var title = try composeModelMenuRow(alloc, projection, 2, 24, rows);
+    const prepared_narrow = prepareModelMenu(projection, 24, rows);
+    var title = try composeModelMenuRow(alloc, &prepared_narrow, 2);
     defer title.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, title.items, "unknown") == null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(title.items) <= 24);
@@ -717,17 +868,20 @@ test "model menu states and navigation budget stay bounded" {
     const loading: ModelMenuProjection = .{ .active = true, .load_state = .loading };
     const rows = menuRowCount(loading, 80, 10);
     try std.testing.expectEqual(@as(u16, 3), rows);
-    var state = try composeModelMenuRow(alloc, loading, 2, 80, rows);
+    const loading_prepared = prepareModelMenu(loading, 80, rows);
+    var state = try composeModelMenuRow(alloc, &loading_prepared, 2);
     defer state.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, state.items, "loading models…") != null);
 
     const empty: ModelMenuProjection = .{ .active = true, .load_state = .ready };
-    var empty_state = try composeModelMenuRow(alloc, empty, 2, 80, menuRowCount(empty, 80, 10));
+    const empty_prepared = prepareModelMenu(empty, 80, menuRowCount(empty, 80, 10));
+    var empty_state = try composeModelMenuRow(alloc, &empty_prepared, 2);
     defer empty_state.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, empty_state.items, "no models.") != null);
 
     const failed: ModelMenuProjection = .{ .active = true, .load_state = .failed, .catalog_state = .{ .failure = .{ .category = .transport, .retryable = true } } };
-    var failed_state = try composeModelMenuRow(alloc, failed, 2, 80, menuRowCount(failed, 80, 10));
+    const failed_prepared = prepareModelMenu(failed, 80, menuRowCount(failed, 80, 10));
+    var failed_state = try composeModelMenuRow(alloc, &failed_prepared, 2);
     defer failed_state.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, failed_state.items, "Could not reach AI Gateway; fx retries automatically.") != null);
 
@@ -753,16 +907,17 @@ test "empty model menu keeps catalog provenance below the empty state" {
     };
     const rows = menuRowCount(projection, 80, 10);
     try std.testing.expectEqual(@as(u16, 5), rows);
+    const prepared = prepareModelMenu(projection, 80, rows);
 
-    var state = try composeModelMenuRow(alloc, projection, 2, 80, rows);
+    var state = try composeModelMenuRow(alloc, &prepared, 2);
     defer state.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, state.items, "no models.") != null);
 
-    var gap = try composeModelMenuRow(alloc, projection, 3, 80, rows);
+    var gap = try composeModelMenuRow(alloc, &prepared, 3);
     defer gap.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), gap.items.len);
 
-    var status = try composeModelMenuRow(alloc, projection, 4, 80, rows);
+    var status = try composeModelMenuRow(alloc, &prepared, 4);
     defer status.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, status.items, "Using the public model catalog") != null);
 }
@@ -788,7 +943,8 @@ test "model menu caps inline browse at twenty and prioritizes tiny selection" {
     try std.testing.expectEqual(@as(u16, 20), visibleNavigationItemsForBudget(projection, 40));
     try std.testing.expectEqual(@as(u16, 22), menuRowCount(projection, 120, 40));
 
-    var tiny = try composeModelMenuRow(alloc, projection, 0, 40, 1);
+    const tiny_prepared = prepareModelMenu(projection, 40, 1);
+    var tiny = try composeModelMenuRow(alloc, &tiny_prepared, 0);
     defer tiny.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, tiny.items, "selected-model") != null);
     try std.testing.expect(std.mem.find(u8, tiny.items, "Models") == null);
@@ -811,20 +967,21 @@ test "model menu places catalog note after an item gap and preserves the heading
     };
     const rows = menuRowCount(projection, 120, 10);
     try std.testing.expectEqual(@as(u16, 6), rows);
+    const prepared = prepareModelMenu(projection, 120, rows);
 
-    var gap = try composeModelMenuRow(alloc, projection, 1, 120, rows);
+    var gap = try composeModelMenuRow(alloc, &prepared, 1);
     defer gap.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), gap.items.len);
 
-    var first = try composeModelMenuRow(alloc, projection, 2, 120, rows);
+    var first = try composeModelMenuRow(alloc, &prepared, 2);
     defer first.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, first.items, "provider/one") != null);
 
-    var status_gap = try composeModelMenuRow(alloc, projection, 4, 120, rows);
+    var status_gap = try composeModelMenuRow(alloc, &prepared, 4);
     defer status_gap.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), status_gap.items.len);
 
-    var status = try composeModelMenuRow(alloc, projection, 5, 120, rows);
+    var status = try composeModelMenuRow(alloc, &prepared, 5);
     defer status.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, status.items, "Note: Gateway catalog is authenticated with an API key") != null);
 }
@@ -836,14 +993,15 @@ test "model menu draws a catalog's escape bytes as text" {
     };
     const projection: ModelMenuProjection = .{ .active = true, .load_state = .ready, .items = &items };
     const rows = menuRowCount(projection, 80, 10);
+    const prepared = prepareModelMenu(projection, 80, rows);
     for (0..rows) |index| {
-        var row = try composeModelMenuRow(alloc, projection, @intCast(index), 80, rows);
+        var row = try composeModelMenuRow(alloc, &prepared, @intCast(index));
         defer row.deinit(alloc);
         try std.testing.expect(std.mem.find(u8, row.items, "\x1b[31m") == null);
         try std.testing.expect(std.mem.find(u8, row.items, "\x1b]0;") == null);
         try std.testing.expect(std.mem.find(u8, row.items, "\x07") == null);
     }
-    var item_row = try composeModelMenuRow(alloc, projection, 2, 80, rows);
+    var item_row = try composeModelMenuRow(alloc, &prepared, 2);
     defer item_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, item_row.items, "acme/\\x1b[31mred") != null);
 }
@@ -855,7 +1013,8 @@ test "model menu sizes the id column by the escaped id it draws" {
     };
     const projection: ModelMenuProjection = .{ .active = true, .load_state = .ready, .items = &items };
     const rows = menuRowCount(projection, 110, 10);
-    var item_row = try composeModelMenuRow(alloc, projection, 2, 110, rows);
+    const prepared = prepareModelMenu(projection, 110, rows);
+    var item_row = try composeModelMenuRow(alloc, &prepared, 2);
     defer item_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, item_row.items, "acme/\\x1b[31mred-model") != null);
     try std.testing.expect(std.mem.find(u8, item_row.items, "…") == null);
@@ -905,8 +1064,9 @@ test "model menu holds its height while a query or a provider tab narrows it" {
     const grouped = menuRowCount(projection, 120, 40);
     projection.provider_index = @backingInt(model_cache_runtime.ModelProviderFilter.anthropic);
     try std.testing.expectEqual(grouped, menuRowCount(projection, 120, 40));
+    const grouped_prepared = prepareModelMenu(projection, 120, grouped);
     for (0..grouped) |index| {
-        var row = try composeModelMenuRow(alloc, projection, @intCast(index), 120, grouped);
+        var row = try composeModelMenuRow(alloc, &grouped_prepared, @intCast(index));
         row.deinit(alloc);
     }
     try std.testing.expectEqual(@as(u16, 4), visibleNavigationItemsForBudget(projection, 40));
@@ -935,8 +1095,9 @@ test "configured model menu identifies profile settings without Gateway sign-in"
     };
     const rows = menuRowCount(projection, 120, 10);
     try std.testing.expectEqual(@as(u16, 5), rows);
+    const prepared = prepareModelMenu(projection, 120, rows);
 
-    var status = try composeModelMenuRow(alloc, projection, rows - 1, 120, rows);
+    var status = try composeModelMenuRow(alloc, &prepared, rows - 1);
     defer status.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, status.items, "Models from settings and, with fetch_models, the server; explicit model IDs need no catalog.") != null);
     try std.testing.expect(std.mem.find(u8, status.items, "public model catalog") == null);
@@ -984,7 +1145,8 @@ test "model menu header shows only the active vendor filter" {
         .items = &items,
     };
 
-    var header = try composeModelMenuRow(alloc, projection, 0, 60, 3);
+    const header_prepared = prepareModelMenu(projection, 60, 3);
+    var header = try composeModelMenuRow(alloc, &header_prepared, 0);
     defer header.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Anthropic") == null);
@@ -1009,7 +1171,8 @@ test "model menu header hides redundant vendor filters for a single-vendor catal
         .items = &items,
     };
 
-    var header = try composeModelMenuRow(alloc, projection, 0, 120, 3);
+    const header_prepared = prepareModelMenu(projection, 120, 3);
+    var header = try composeModelMenuRow(alloc, &header_prepared, 0);
     defer header.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, header.items, "< All >") != null);
     try std.testing.expect(std.mem.find(u8, header.items, "Anthropic") == null);
@@ -1039,10 +1202,11 @@ test "model menu facts share a left-aligned column" {
         .items = &items,
     };
     const rows = menuRowCount(projection, 80, 20);
+    const prepared = prepareModelMenu(projection, 80, rows);
 
-    var first = try composeModelMenuRow(alloc, projection, 2, 80, rows);
+    var first = try composeModelMenuRow(alloc, &prepared, 2);
     defer first.deinit(alloc);
-    var second = try composeModelMenuRow(alloc, projection, 3, 80, rows);
+    var second = try composeModelMenuRow(alloc, &prepared, 3);
     defer second.deinit(alloc);
 
     // The column starts three cells after the longest id, and numbers align
@@ -1056,7 +1220,8 @@ test "model menu facts share a left-aligned column" {
     try std.testing.expect(std.mem.endsWith(u8, first.items, "1M context" ++ "\x1b[0m"));
 
     const wide_rows = menuRowCount(projection, 160, 20);
-    var wide = try composeModelMenuRow(alloc, projection, 3, 160, wide_rows);
+    const wide_prepared = prepareModelMenu(projection, 160, wide_rows);
+    var wide = try composeModelMenuRow(alloc, &wide_prepared, 3);
     defer wide.deinit(alloc);
     const wide_label = std.mem.find(u8, wide.items, "256K context").?;
     try std.testing.expectEqual(expected_column, display_width.visibleWidthIgnoringAnsi(wide.items[0..wide_label]));
@@ -1107,8 +1272,9 @@ test "model menu keeps only compact facts beside the model" {
     };
     const rows = menuRowCount(projection, 100, 20);
     try std.testing.expectEqual(@as(u16, 3), rows);
+    const prepared = prepareModelMenu(projection, 100, rows);
 
-    var title = try composeModelMenuRow(alloc, projection, 2, 100, rows);
+    var title = try composeModelMenuRow(alloc, &prepared, 2);
     defer title.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, title.items, "anthropic/claude-opus-4.8") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "1M context   128K output   ⚡︎") != null);
@@ -1155,20 +1321,21 @@ test "model menu labels -fast models Fast and marks models that offer Fast mode 
         .items = &items,
     };
     const rows = menuRowCount(projection, 100, 20);
+    const prepared = prepareModelMenu(projection, 100, rows);
 
-    var regular = try composeModelMenuRow(alloc, projection, 2, 100, rows);
+    var regular = try composeModelMenuRow(alloc, &prepared, 2);
     defer regular.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, regular.items, "1M context   ⚡︎") != null);
     try std.testing.expect(std.mem.find(u8, regular.items, "Fast mode") == null);
 
-    var always_fast = try composeModelMenuRow(alloc, projection, 3, 100, rows);
+    var always_fast = try composeModelMenuRow(alloc, &prepared, 3);
     defer always_fast.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, always_fast.items, "anthropic/claude-opus-4.8-fast") != null);
     try std.testing.expect(std.mem.find(u8, always_fast.items, "1M context   Fast") != null);
     try std.testing.expect(std.mem.find(u8, always_fast.items, "Fast mode") == null);
     try std.testing.expect(std.mem.find(u8, always_fast.items, "⚡︎") == null);
 
-    var fast_with_option = try composeModelMenuRow(alloc, projection, 4, 100, rows);
+    var fast_with_option = try composeModelMenuRow(alloc, &prepared, 4);
     defer fast_with_option.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, fast_with_option.items, "openai/gpt-6-luna-fast") != null);
     try std.testing.expect(std.mem.find(u8, fast_with_option.items, "1M context   Fast ⚡︎") != null);
@@ -1197,17 +1364,18 @@ test "model menu tags Token Pass models for a team with Token Pass and leaves th
     };
     const rows = menuRowCount(projection, 100, 20);
     try std.testing.expectEqual(@as(u16, 7), rows);
+    const prepared = prepareModelMenu(projection, 100, rows);
 
     // Under the Token Pass heading the rows leave the tag out, and Fast mode
     // too, since Token Pass credit does not pay for it.
-    var featured = try composeModelMenuRow(alloc, projection, 3, 100, rows);
+    var featured = try composeModelMenuRow(alloc, &prepared, 3);
     defer featured.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, featured.items, "zai/glm-5.3") != null);
     try std.testing.expect(std.mem.find(u8, featured.items, "200K context") != null);
     try std.testing.expect(std.mem.find(u8, featured.items, "⚡︎") == null);
     try std.testing.expect(std.mem.find(u8, featured.items, "Token Pass") == null);
 
-    var other = try composeModelMenuRow(alloc, projection, 6, 100, rows);
+    var other = try composeModelMenuRow(alloc, &prepared, 6);
     defer other.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, other.items, "zai/glm-5.3-fast") != null);
     try std.testing.expect(std.mem.find(u8, other.items, "Token Pass") == null);
@@ -1217,11 +1385,12 @@ test "model menu tags Token Pass models for a team with Token Pass and leaves th
     var searched = projection;
     searched.query = "glm";
     const searched_rows = menuRowCount(searched, 100, 20);
-    var tagged = try composeModelMenuRow(alloc, searched, 2, 100, searched_rows);
+    const searched_prepared = prepareModelMenu(searched, 100, searched_rows);
+    var tagged = try composeModelMenuRow(alloc, &searched_prepared, 2);
     defer tagged.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, tagged.items, "Token Pass   200K context") != null);
     try std.testing.expect(std.mem.find(u8, tagged.items, "⚡︎") == null);
-    var untagged = try composeModelMenuRow(alloc, searched, 3, 100, searched_rows);
+    var untagged = try composeModelMenuRow(alloc, &searched_prepared, 3);
     defer untagged.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, untagged.items, "zai/glm-5.3-fast") != null);
     try std.testing.expect(std.mem.find(u8, untagged.items, "Token Pass") == null);
@@ -1235,11 +1404,12 @@ test "model menu tags Token Pass models for a team with Token Pass and leaves th
 /// terminal would show it.
 fn renderMenuGrid(alloc: Allocator, projection: ModelMenuProjection, width: u16, max_rows: u16) !vt_emulator.Grid {
     const rows = menuRowCount(projection, width, max_rows);
+    const prepared = prepareModelMenu(projection, width, rows);
     var grid = try vt_emulator.Grid.init(alloc, width, @max(rows, 1));
     errdefer grid.deinit();
     var row_index: u16 = 0;
     while (row_index < rows) : (row_index += 1) {
-        var row = try composeModelMenuRow(alloc, projection, row_index, width, rows);
+        var row = try composeModelMenuRow(alloc, &prepared, row_index);
         defer row.deinit(alloc);
         var cursor_buf: [32]u8 = undefined;
         try grid.feed(try std.mem.print(&cursor_buf, "\x1b[{d};1H", .{row_index + 1}));
@@ -1435,9 +1605,10 @@ test "model menu groups Token Pass models under their own heading until a search
     // Header, gap, then the Token Pass group, a gap, and every other model.
     const all_rows = menuRowCount(projection, 100, 40);
     try std.testing.expectEqual(@as(u16, 2 + 13 + group_heading_rows), all_rows);
+    const all_prepared = prepareModelMenu(projection, 100, all_rows);
     const expected = [_]?[]const u8{ null, null, "Token Pass", "moonshotai/kimi-k3", "zai/glm-5.3", "zai/glm-5.3-flash", null, "All Models", "acme/model-00" };
     for (expected, 0..) |text, index| {
-        var row = try composeModelMenuRow(alloc, projection, @intCast(index), 100, all_rows);
+        var row = try composeModelMenuRow(alloc, &all_prepared, @intCast(index));
         defer row.deinit(alloc);
         if (index == 0) continue;
         if (text) |needle| {
@@ -1451,7 +1622,7 @@ test "model menu groups Token Pass models under their own heading until a search
         .{ .row = 2, .name = "Token Pass" },
         .{ .row = 7, .name = "All Models" },
     }) |heading| {
-        var row = try composeModelMenuRow(alloc, projection, heading.row, 100, all_rows);
+        var row = try composeModelMenuRow(alloc, &all_prepared, heading.row);
         defer row.deinit(alloc);
         const expected_heading = try std.mem.concat(alloc, u8, &.{ "  ", ui_render.selected_completion_style, heading.name, ui_render.reset_style });
         defer alloc.free(expected_heading);
@@ -1466,7 +1637,8 @@ test "model menu groups Token Pass models under their own heading until a search
     try std.testing.expectEqual(@as(u16, 4), visibleNavigationItemsForBudget(projection, 9));
     projection.selected_index = 12;
     try std.testing.expectEqual(short_rows, menuRowCount(projection, 100, 9));
-    var last = try composeModelMenuRow(alloc, projection, short_rows - 1, 100, short_rows);
+    const short_prepared = prepareModelMenu(projection, 100, short_rows);
+    var last = try composeModelMenuRow(alloc, &short_prepared, short_rows - 1);
     defer last.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, last.items, "acme/model-09") != null);
     try std.testing.expect(std.mem.find(u8, last.items, ui_render.selected_completion_style) != null);
@@ -1477,7 +1649,8 @@ test "model menu groups Token Pass models under their own heading until a search
     projection.query = "a";
     const searched_rows = menuRowCount(projection, 100, 40);
     try std.testing.expectEqual(@as(u16, 2 + 13 + group_heading_rows), searched_rows);
-    var first = try composeModelMenuRow(alloc, projection, 2, 100, searched_rows);
+    const searched_prepared = prepareModelMenu(projection, 100, searched_rows);
+    var first = try composeModelMenuRow(alloc, &searched_prepared, 2);
     defer first.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, first.items, "/") != null);
 }
@@ -1599,4 +1772,126 @@ test "model menu keeps ids for gateway-style projections when entries have names
     try grid.rowTextTrimmed(3, &text);
     try std.testing.expect(std.mem.find(u8, text.items, "openai/gpt-6-astra") != null);
     try std.testing.expect(std.mem.find(u8, text.items, "GPT-6 Astra") == null);
+}
+
+test "model menu tokenCountWidth and speedFactsWidth match formatted output" {
+    const samples = [_]u32{
+        0,          1,          9,         10,        99,        100,       999,
+        1_000,      1_024,      65_536,    128_000,   131_072,   200_000,   999_499,
+        999_500,    999_999,    1_000_000, 1_048_576, 1_050_000, 1_100_000, 2_097_152,
+        10_000_000, 12_345_678,
+    };
+    for (samples) |tokens| {
+        var buf: [32]u8 = undefined;
+        const formatted = try formatTokenCount(&buf, tokens);
+        try std.testing.expectEqual(formatted.len, tokenCountWidth(tokens));
+    }
+
+    const fast_marker_width = display_width.visibleWidth(ui_render.fast_marker);
+    for ([_]bool{ false, true }) |intrinsic_fast| {
+        for ([_]bool{ false, true }) |supports_fast| {
+            for ([_]bool{ false, true }) |supports_ultrafast| {
+                const caps: model_capabilities.Capabilities = .{
+                    .intrinsic_fast = intrinsic_fast,
+                    .supports_fast_mode = supports_fast,
+                    .supports_ultrafast_mode = supports_ultrafast,
+                };
+                var buf: [speed_cell_bytes]u8 = undefined;
+                const formatted = speedFacts(&buf, caps, "");
+                try std.testing.expectEqual(
+                    display_width.visibleWidthIgnoringAnsi(formatted),
+                    speedFactsWidth(caps, fast_marker_width),
+                );
+            }
+        }
+    }
+}
+
+test "prepareModelMenu matches itemAt across queries, provider tabs, scrolling, and Token Pass groups" {
+    const alloc = std.testing.allocator;
+    const providers = [_][]const u8{ "anthropic", "openai", "xai", "zai", "provider04" };
+    const words = [_][]const u8{ "alpha", "bravo", "delta", "echo" };
+    const count = 80;
+    var items: std.ArrayList(model_cache_runtime.ModelMenuItem) = .empty;
+    defer {
+        for (items.items) |item| {
+            alloc.free(item.id);
+            if (item.name) |name| alloc.free(name);
+        }
+        items.deinit(alloc);
+    }
+    try items.ensureTotalCapacity(alloc, count);
+    for (0..count) |i| {
+        const provider = providers[i % providers.len];
+        const id = try alloc.print("{s}/model-{d:0>4}-{s}", .{ provider, i, words[i % words.len] });
+        const name = try alloc.print("Display {d:0>4} {s}", .{ i, words[i % words.len] });
+        items.appendAssumeCapacity(.{
+            .id = id,
+            .name = name,
+            .provider = provider,
+            .token_pass = i < 5,
+            .capabilities = .{
+                .context_window = if (i % 3 == 0) 1_048_576 else 200_000,
+                .max_output_tokens = if (i % 2 == 0) 65_536 else null,
+                .intrinsic_fast = i % 7 == 0,
+                .supports_fast_mode = i % 5 == 0,
+                .supports_ultrafast_mode = i % 11 == 0,
+            },
+        });
+    }
+
+    const cases = [_]struct {
+        query: []const u8,
+        provider_index: usize = 0,
+        selected: usize = 0,
+        window_start: usize = 0,
+        token_pass: bool = false,
+        shows_display_names: bool = false,
+    }{
+        .{ .query = "" },
+        .{ .query = "", .token_pass = true, .selected = 0, .window_start = 0 },
+        .{ .query = "", .token_pass = true, .selected = 4, .window_start = 2 },
+        .{ .query = "", .token_pass = true, .selected = 30, .window_start = 25 },
+        .{ .query = "", .token_pass = true, .selected = 79, .window_start = 60 },
+        .{ .query = "", .provider_index = 1, .token_pass = true, .selected = 3, .window_start = 0 },
+        .{ .query = "model", .selected = 0, .window_start = 0 },
+        .{ .query = "model", .selected = 35, .window_start = 22 },
+        .{ .query = "0042", .selected = 0, .window_start = 0 },
+        .{ .query = "delta", .provider_index = 2, .selected = 2, .window_start = 0 },
+        .{ .query = "Display 001", .shows_display_names = true, .selected = 0, .window_start = 0 },
+        .{ .query = "nomatch" },
+    };
+
+    for (cases) |c| {
+        const projection: ModelMenuProjection = .{
+            .active = true,
+            .load_state = .ready,
+            .items = items.items,
+            .provider_index = c.provider_index,
+            .selected_index = c.selected,
+            .window_start = c.window_start,
+            .query = c.query,
+            .token_pass = c.token_pass,
+            .shows_display_names = c.shows_display_names,
+        };
+        const row_count = menuRowCount(projection, 120, max_inline_rows);
+        const prepared = prepareModelMenu(projection, 120, row_count);
+        try std.testing.expectEqual(projection.filteredItemCount(), prepared.layout.match_count);
+        try std.testing.expectEqual(projection.filteredItemCount() > 0, prepared.hasItems());
+        try std.testing.expectEqual(hasOtherProvider(projection), prepared.canTab());
+
+        // Verify every visible slot matches projection.itemAt() in exact rank order.
+        for (0..prepared.visible_len) |offset| {
+            const display_index = prepared.visible_start + offset;
+            const expected_item = projection.itemAt(display_index).?;
+            const actual_item = prepared.visibleItemAt(display_index).?;
+            try std.testing.expectEqualStrings(expected_item.id, actual_item.id);
+        }
+
+        // Compose every row without errors.
+        for (0..row_count) |row_idx| {
+            var row = try composeModelMenuRow(alloc, &prepared, @intCast(row_idx));
+            row.deinit(alloc);
+        }
+    }
 }

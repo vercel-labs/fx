@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   mkdirSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   readFileSync,
   rmSync,
@@ -176,6 +177,321 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
     await stopSessionsAndServer(socketName, ended, keeper);
   }
 });
+
+// Killing or quitting the last session on a shared server must not tear down
+// the server out from under the next TmuxSession.create (server exited
+// unexpectedly).
+tmuxTest("starting a session on a shared server does not race with the last session ending", async () => {
+  const socketName = `fx-last-session-race-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  try {
+    // Path 1: kill-session on the last session concurrent with new-session.
+    for (let i = 0; i < 40; i++) {
+      first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      const killer = Bun.spawn(tmuxArgv(["kill-session", "-t", first.name], socketName), {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      await killer.exited;
+      expect(second.isAlive()).toBe(true);
+      await first.kill();
+      first = undefined;
+      await second.kill();
+      second = undefined;
+    }
+
+    // Path 2: last session exits on its own (as /quit does) as new-session runs.
+    for (let i = 0; i < 20; i++) {
+      const gate = `fx-race-go-${process.pid}-${i}`;
+      first = await TmuxSession.create({
+        cmd: `printf READY && exec ${tmuxShellCommand(["wait-for", gate], socketName)}`,
+        startupWaitMs: 0,
+        socketName,
+      });
+      await first.waitForText("READY", 5_000);
+      const releaser = Bun.spawn(tmuxArgv(["wait-for", "-S", gate], socketName), {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      await releaser.exited;
+      expect(second.isAlive()).toBe(true);
+      await first.kill();
+      first = undefined;
+      await second.kill();
+      second = undefined;
+    }
+
+    // The server stayed alive across empty gaps; run-end cleanup stops it.
+    await killLiveTmuxSessions();
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+  } finally {
+    await stopSessionsAndServer(socketName, second, first);
+  }
+}, 30_000);
+
+// When every session on a kept-alive shared server has already ended on its
+// own, killLiveTmuxSessions confirms the server is empty once instead of
+// running kill-session per session, removes their files, and stops the server.
+tmuxTest("killLiveTmuxSessions skips kill-session for ended sessions on an empty kept-alive server and stops it", async () => {
+  const socketName = `fx-empty-keepalive-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  let secondRun: TmuxSession["run"] | undefined;
+  try {
+    first = await TmuxSession.create({ cmd: "sh -c 'exit 0'", startupWaitMs: 0, socketName });
+    second = await TmuxSession.create({ cmd: "sh -c 'exit 0'", startupWaitMs: 0, socketName });
+    expect(await first.waitForSessionEnd()).toBe(true);
+    expect(await second.waitForSessionEnd()).toBe(true);
+    // Server stays alive with 0 sessions until run-end cleanup.
+    expect(tmux(["list-sessions", "-F", "#{session_name}"], { encoding: "utf8", stdio: "pipe", server: socketName }).trim()).toBe("");
+    const files = [
+      first["launchScriptPath"],
+      first["exitStatusPath"],
+      second["launchScriptPath"],
+      second["exitStatusPath"],
+    ];
+    expect(files.every((path) => existsSync(path))).toBe(true);
+
+    const calls: string[] = [];
+    const run = (secondRun = second["run"].bind(second));
+    second["run"] = ((args: string[], options: object) => {
+      calls.push(args[0]);
+      return run(args, options);
+    }) as typeof run;
+    await killLiveTmuxSessions();
+    expect(calls).toEqual([]);
+    expect(files.filter((path) => existsSync(path))).toEqual([]);
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+  } finally {
+    if (second && secondRun) second["run"] = secondRun;
+    await stopSessionsAndServer(socketName, second, first);
+  }
+});
+
+// SIGTERM and SIGINT do not fire Node/Bun's "exit" event, so kept-alive shared
+// servers must re-arm exit-empty on those signals and preserve the default
+// signal termination when no other listener handles the signal (R3.9).
+tmuxTest("a process terminated by SIGTERM or SIGINT stops its idle kept-alive tmux server", async () => {
+  const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
+  const runChild = async (socketName: string, extraAfterCreate: string, signal: "SIGTERM" | "SIGINT") => {
+    const script = [
+      `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+      `const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: ${JSON.stringify(socketName)} });`,
+      "await session.kill();",
+      extraAfterCreate,
+      'process.stdout.write("READY\\n");',
+      "process.stdin.resume();",
+    ].join("\n");
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const reader = child.stdout.getReader();
+      const decoder = new TextDecoder();
+      let stdout = "";
+      while (!stdout.includes("READY\n")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      expect(stdout).toContain("READY\n");
+      expect(tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName })).toBe(0);
+      child.kill(signal);
+      const exitCode = await child.exited;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      const stderr = await new Response(child.stderr).text();
+      return { exitCode, signalCode: child.signalCode, stdout, stderr };
+    } finally {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+  };
+
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    const socketName = `fx-sig-${signal.toLowerCase()}-${process.pid}-${Date.now().toString(36)}`;
+    try {
+      const result = await runChild(socketName, "", signal);
+      expect(result.signalCode, result.stderr).toBe(signal);
+      expect(await waitForCondition(() => tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName }) !== 0, 5_000)).toBe(true);
+    } finally {
+      try {
+        tmux(["kill-server"], { stdio: "pipe", server: socketName });
+      } catch {}
+    }
+  }
+
+  // When another listener handles SIGTERM, cleanup still re-arms exit-empty
+  // without overriding the caller's signal handler.
+  const handledSocket = `fx-sig-handled-${process.pid}-${Date.now().toString(36)}`;
+  try {
+    const result = await runChild(
+      handledSocket,
+      'process.on("SIGTERM", () => { process.stdout.write("CALLER_HANDLED\\n"); process.exit(42); });',
+      "SIGTERM",
+    );
+    expect(result.exitCode, result.stderr).toBe(42);
+    expect(result.signalCode).toBeNull();
+    expect(result.stdout).toContain("CALLER_HANDLED\n");
+    expect(await waitForCondition(() => tmuxStatus(["list-sessions"], { stdio: "pipe", server: handledSocket }) !== 0, 5_000)).toBe(true);
+  } finally {
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: handledSocket });
+    } catch {}
+  }
+}, 30_000);
+
+// On tmux >= 3.7 (tmux/tmux#5473), once a kept-alive server's own cwd is
+// unlinked, every later pane ignores `-c` and starts in the dead directory,
+// printing the 115-char `/bin/sh` `shell-init: ... getcwd` error into the pane.
+// Running the tmux CLI from `REPO_ROOT` and passing `-c <cwd>` to `new-session`
+// keeps the server's cwd on a directory that outlives every test.
+tmuxTest("shared tmux server keeps REPO_ROOT as its cwd after a session's temp workspace is deleted", async () => {
+  const readProcessCwd = (pid: string): string => {
+    if (process.platform === "linux") return readlinkSync(`/proc/${pid}/cwd`);
+    const out = execFileSync("lsof", ["-a", "-p", pid, "-d", "cwd", "-Fn"], { encoding: "utf8", timeout: 10_000 });
+    const line = out.split("\n").find((entry) => entry.startsWith("n"));
+    if (!line) throw new Error(`could not read cwd for pid ${pid}: ${out}`);
+    return line.slice(1);
+  };
+
+  const repoReal = realpathSync(REPO_ROOT);
+  for (const minimumHistoryLines of [undefined, 5000]) {
+    const socketName = `fx-cwd-${minimumHistoryLines ?? "std"}-${process.pid}-${Date.now().toString(36)}`;
+    const firstDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-cwd-first-")));
+    const secondDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-tmux-cwd-second-")));
+    let first: TmuxSession | undefined;
+    let second: TmuxSession | undefined;
+    try {
+      first = await TmuxSession.create({
+        cmd: "sleep 30",
+        cwd: firstDir,
+        startupWaitMs: 0,
+        socketName,
+        minimumHistoryLines,
+      });
+      const serverPid = tmux(["display-message", "-p", "#{pid}"], {
+        encoding: "utf8",
+        stdio: "pipe",
+        server: socketName,
+      }).trim();
+      await first.kill();
+      rmSync(firstDir, { recursive: true, force: true });
+
+      const serverCwd = readProcessCwd(serverPid);
+      expect(serverCwd).toBe(repoReal);
+      expect(serverCwd).not.toContain("deleted");
+
+      second = await TmuxSession.create({
+        cmd: `/bin/sh -c 'printf "PANE_CWD=%s SECOND_CWD_OK\\n" "$(pwd)"; exec sleep 30'`,
+        cwd: secondDir,
+        startupWaitMs: 0,
+        socketName,
+      });
+      const pane = await second.waitForText("SECOND_CWD_OK", 5_000);
+      expect(pane).toContain(`PANE_CWD=${secondDir} SECOND_CWD_OK`);
+      expect(pane).not.toContain("shell-init");
+      expect(pane).not.toContain("getcwd");
+    } finally {
+      await stopSessionsAndServer(socketName, second, first);
+      rmSync(firstDir, { recursive: true, force: true });
+      rmSync(secondDir, { recursive: true, force: true });
+    }
+  }
+}, 20_000);
+
+// A process.once SIGTERM handler registered before the first shared
+// TmuxSession.create must keep the process alive when it handles the signal
+// without exiting, run once, and still stop the idle kept-alive server (R3.9).
+tmuxTest("a process.once SIGTERM handler registered before TmuxSession.create stays alive and stops the idle server", async () => {
+  const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
+  const socketName = `fx-sig-once-before-${process.pid}-${Date.now().toString(36)}`;
+  const script = [
+    `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+    "let handled = 0;",
+    'process.once("SIGTERM", () => {',
+    "  handled += 1;",
+    '  process.stdout.write(`HANDLED:${handled}\\n`);',
+    "});",
+    `const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: ${JSON.stringify(socketName)} });`,
+    "await session.kill();",
+    'process.stdin.setEncoding("utf8");',
+    'let input = "";',
+    'process.stdin.on("data", (chunk) => {',
+    "  input += chunk;",
+    '  if (input.includes("PING\\n")) {',
+    '    process.stdout.write(`ALIVE:${handled}\\n`);',
+    "    process.exit(0);",
+    "  }",
+    "});",
+    'process.stdout.write("READY\\n");',
+    "process.stdin.resume();",
+  ].join("\n");
+  const child = Bun.spawn([process.execPath, "-e", script], {
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    const reader = child.stdout.getReader();
+    const decoder = new TextDecoder();
+    let stdout = "";
+    const readUntil = async (marker: string) => {
+      while (!stdout.includes(marker)) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+    };
+    await readUntil("READY\n");
+    expect(stdout).toContain("READY\n");
+    expect(tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName })).toBe(0);
+
+    child.kill("SIGTERM");
+    await readUntil("HANDLED:1\n");
+    expect(stdout).toContain("HANDLED:1\n");
+    expect(
+      await waitForCondition(
+        () => tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName }) !== 0,
+        5_000,
+      ),
+    ).toBe(true);
+
+    try {
+      child.stdin.write("PING\n");
+      await child.stdin.end();
+    } catch {
+      // Child may already have exited if SIGTERM terminated it.
+    }
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      stdout += decoder.decode(value, { stream: true });
+    }
+    const exitCode = await child.exited;
+    const stderr = await new Response(child.stderr).text();
+    expect(child.signalCode, stderr).toBeNull();
+    expect(exitCode, stderr).toBe(0);
+    expect(stdout).toContain("ALIVE:1\n");
+    expect(stdout).not.toContain("HANDLED:2");
+  } finally {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // Child already exited.
+    }
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+    } catch {
+      // Idle server already stopped.
+    }
+  }
+}, 30_000);
 
 // A kill that throws skips no later kill, the server still goes,
 // and the caller gets the first kill's own error.
@@ -997,7 +1313,10 @@ tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or
     // The server still runs, and tmux exits 0 for a target it cannot find.
     await one.kill();
     expect(() => one.remainOnExitFormat()).toThrow(`tmux found no pane ${one.name}:0.0`);
+    // A shared server stays alive after its last session ends until stopped.
     await two.kill();
+    expect(() => two.remainOnExitFormat()).toThrow(`tmux found no pane ${two.name}:0.0`);
+    tmux(["kill-server"], { stdio: "pipe", server: socketName });
     expect(() => two.remainOnExitFormat()).toThrow(/no server running|error connecting/);
   } finally {
     await stopSessionsAndServer(socketName, second, first);

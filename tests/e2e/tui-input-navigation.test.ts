@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { closeStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   droppedPath,
@@ -1455,7 +1455,7 @@ tmuxTest(
 tmuxTest(
   "a menu typed after a pending image searches with an empty query, and its close gives the image back",
   async () => {
-    testHome = mkdtempSync(join(tmpdir(), "fx-tui-input-"));
+    testHome = makeSkillFixtureRoot();
     stderrPath = join(testHome, "stderr.log");
     writeFileSync(stderrPath, "");
     mkdirSync(join(testHome, ".fx", "skills", "draft-review"), { recursive: true });
