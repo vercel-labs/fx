@@ -693,6 +693,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TRACE_SCOPES",
   "FX_TRACE_STDERR",
   "FX_BENCH",
+  // Nightly fuzz-coverage test runner folder override; tests inherit the binary's baked-in folder.
+  "FX_COVERAGE_DIR",
   "FX_UI_OBSERVE_DIR",
   "FX_AUTH_MODE",
   "FX_OAUTH_CLIENT_ID",
