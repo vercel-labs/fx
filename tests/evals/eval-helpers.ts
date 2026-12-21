@@ -142,7 +142,7 @@ function makeDigitTempDir(baseDir: string, prefix: string, resolveRealpath: bool
     const suffix = attempt === 0 ? `${process.pid}-${seq}` : `${process.pid}-${Date.now()}-${seq}-${attempt}`;
     const candidate = join(base, `${prefix}${suffix}`);
     try {
-      mkdirSync(candidate);
+      mkdirSync(candidate, { mode: 0o700 });
       return resolveRealpath ? realpathSync(candidate) : candidate;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
@@ -162,7 +162,7 @@ function makeDigitTempDir(baseDir: string, prefix: string, resolveRealpath: bool
  * unrelated fixture skills. Both prefix and suffix hold only digits and hyphens
  * so no alphabetic skill query can match the fixture folder's name.
  */
-export function makeSkillFixtureRoot(prefix = "0-", baseDir: string = tmpdir()): string {
+export function makeSkillFixtureRoot(prefix = "0-", baseDir = "/tmp"): string {
   if (!SKILL_FIXTURE_PREFIX.test(prefix)) {
     throw new Error(
       `makeSkillFixtureRoot prefix ${JSON.stringify(prefix)} must hold only digits and hyphens so skill path search cannot match it`,

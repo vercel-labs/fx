@@ -2059,6 +2059,51 @@ function matchingCloseBrace(text: string, openBrace: number): number {
   return -1;
 }
 
+function matchingStatementEnd(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const c = text[i]!;
+    const next = text[i + 1];
+    if (c === "/" && next === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (depth === 0) return i;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      const quote = c;
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      i += 1;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") {
+      depth += 1;
+    } else if (c === ")" || c === "]" || c === "}") {
+      depth = Math.max(0, depth - 1);
+    } else if ((c === ";" || c === "\n") && depth === 0) {
+      return i;
+    }
+  }
+  return text.length;
+}
+
 function lineNumberAt(text: string, offset: number): number {
   let line = 1;
   for (let i = 0; i < offset; i += 1) {
@@ -2072,20 +2117,25 @@ function callsIdentifier(body: string, name: string): boolean {
   return pattern.test(body);
 }
 
-// Each test or helper block in a `tests/e2e/*.test.ts` file that both installs
-// a `SKILL.md` file and creates a fixture directory with raw `mkdtempSync`
-// (directly or through a local helper in the same file). Skill search matches
-// `Skill.path`, so raw `mkdtempSync` suffixes can match alphabetic skill
+// Each test, `beforeEach`, or helper block in a `tests/e2e/*.test.ts` file that
+// both installs a `SKILL.md` file and creates a fixture directory with raw
+// `mkdtempSync` / `mkdtemp` (directly, via `fs.mkdtempSync` / `fs.promises.mkdtemp`,
+// or through a local function or arrow helper in the same file). Skill search
+// matches `Skill.path`, so raw `mkdtemp` suffixes can match alphabetic skill
 // queries; skill fixtures must use `makeSkillFixtureRoot()` or
 // `createIsolatedTestHome()` from `tests/evals/eval-helpers.ts`.
 function rawSkillFixtureRoots(root: string): string[] {
   const skillFile = ["SKILL", "md"].join(".");
+  const mkdtempWord = ["mkd", "temp"].join("");
   const skillWrite = new RegExp(
     `(?:\\bwriteFile(?:Sync)?\\s*\\([^)]*${skillFile.replace(".", "\\.")}\\b|\\bjoin\\s*\\([^)]*["'\`][^"'\`]*${skillFile.replace(".", "\\.")}["'\`]|["'\`][^"'\`]*/${skillFile.replace(".", "\\.")}["'\`]\\s*:)`,
   );
-  const mkdtempCall = new RegExp(`(?<![\\w$.])${["mkdtemp", "Sync"].join("")}\\s*\\(`);
+  const mkdtempCall = new RegExp(`(?<![\\w$])(?:${mkdtempWord}Sync|${mkdtempWord})\\s*\\(`);
   const fnHeader = /^[ \t]*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\(/gm;
+  const arrowHeader = /^[ \t]*(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|\w+)(?:\s*:\s*[^=]+)?\s*=>/gm;
   const testHeader = /(?<![\w$.])(?:test(?:\.(?:skipIf|if|only|todo|concurrent)\([^)]*\))?|tmuxTest)\s*\(/g;
+  const hookHeader = /(?<![\w$.])(?:beforeEach|beforeAll)\s*\(/g;
+  const describeHeader = /(?<![\w$.])describe(?:\.(?:skipIf|if|only|skip)\([^)]*\))?\s*\(/g;
   const findings: string[] = [];
 
   const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -2093,7 +2143,7 @@ function rawSkillFixtureRoots(root: string): string[] {
     if (!entry.isFile() || !entry.name.endsWith(".test.ts")) continue;
     const path = join(root, entry.name);
     const bytes = readFileSync(path);
-    if (bytes.indexOf(skillFile) < 0 || bytes.indexOf("mkdtempSync") < 0) continue;
+    if (bytes.indexOf(skillFile) < 0 || bytes.indexOf(mkdtempWord) < 0) continue;
     const text = bytes.toString("utf8");
 
     const functions = new Map<string, { line: number; body: string }>();
@@ -2106,6 +2156,24 @@ function rawSkillFixtureRoots(root: string): string[] {
       functions.set(name, {
         line: lineNumberAt(text, match.index),
         body: text.slice(openBrace, closeBrace + 1),
+      });
+    }
+    for (const match of text.matchAll(arrowHeader)) {
+      const name = match[1]!;
+      let bodyStart = match.index + match[0].length;
+      while (bodyStart < text.length && /\s/.test(text[bodyStart]!)) bodyStart += 1;
+      let body = "";
+      if (text[bodyStart] === "{") {
+        const closeBrace = matchingCloseBrace(text, bodyStart);
+        if (closeBrace < 0) continue;
+        body = text.slice(bodyStart, closeBrace + 1);
+      } else {
+        const stmtEnd = matchingStatementEnd(text, bodyStart);
+        body = text.slice(bodyStart, stmtEnd);
+      }
+      functions.set(name, {
+        line: lineNumberAt(text, match.index),
+        body,
       });
     }
 
@@ -2140,17 +2208,61 @@ function rawSkillFixtureRoots(root: string): string[] {
       }
     }
 
-    const checkBlock = (label: string, line: number, body: string) => {
-      const writesSkill = skillWrite.test(body) || [...skillFns].some((fn) => callsIdentifier(body, fn));
-      if (!writesSkill) return;
-      const directMkdtemp = mkdtempCall.test(body);
+    const usesRawMkdtemp = (body: string): { direct: boolean; viaHelper?: string } => {
+      if (mkdtempCall.test(body)) return { direct: true };
       const viaHelper = [...mkdtempFns].find((fn) => callsIdentifier(body, fn));
-      if (directMkdtemp) {
-        findings.push(`${entry.name}:${line}: ${label} installs SKILL.md under raw mkdtempSync`);
-      } else if (viaHelper) {
-        findings.push(`${entry.name}:${line}: ${label} installs SKILL.md using ${viaHelper}() which calls raw mkdtempSync`);
+      return { direct: false, viaHelper };
+    };
+
+    const writesSkillIn = (body: string): boolean =>
+      skillWrite.test(body) || [...skillFns].some((fn) => callsIdentifier(body, fn));
+
+    const checkBlock = (label: string, line: number, body: string) => {
+      if (!writesSkillIn(body)) return;
+      const raw = usesRawMkdtemp(body);
+      if (raw.direct) {
+        findings.push(`${entry.name}:${line}: ${label} installs SKILL.md under raw mkdtemp`);
+      } else if (raw.viaHelper) {
+        findings.push(`${entry.name}:${line}: ${label} installs SKILL.md using ${raw.viaHelper}() which calls raw mkdtemp`);
       }
     };
+
+    const describeRanges: Array<{ start: number; end: number }> = [];
+    for (const match of text.matchAll(describeHeader)) {
+      const arrow = text.indexOf("=>", match.index + match[0].length);
+      if (arrow < 0 || arrow - match.index > 300) continue;
+      const openBrace = text.indexOf("{", arrow);
+      if (openBrace < 0 || openBrace - arrow > 20) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      describeRanges.push({ start: openBrace, end: closeBrace });
+    }
+    const enclosingScope = (offset: number): { start: number; end: number } => {
+      let best = { start: 0, end: text.length };
+      for (const range of describeRanges) {
+        if (range.start <= offset && offset <= range.end && (range.end - range.start) < (best.end - best.start)) {
+          best = range;
+        }
+      }
+      return best;
+    };
+
+    const mkdtempHookScopes: Array<{ line: number; scope: { start: number; end: number }; viaHelper?: string }> = [];
+    for (const match of text.matchAll(hookHeader)) {
+      const arrow = text.indexOf("=>", match.index + match[0].length);
+      if (arrow < 0 || arrow - match.index > 100) continue;
+      const openBrace = text.indexOf("{", arrow);
+      if (openBrace < 0 || openBrace - arrow > 20) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      const line = lineNumberAt(text, match.index);
+      const body = text.slice(openBrace, closeBrace + 1);
+      checkBlock("beforeEach", line, body);
+      const raw = usesRawMkdtemp(body);
+      if (raw.direct || raw.viaHelper) {
+        mkdtempHookScopes.push({ line, scope: enclosingScope(match.index), viaHelper: raw.viaHelper });
+      }
+    }
 
     for (const [name, fn] of functions) {
       checkBlock(`function ${name}`, fn.line, fn.body);
@@ -2163,7 +2275,20 @@ function rawSkillFixtureRoots(root: string): string[] {
       if (openBrace < 0 || openBrace - arrow > 20) continue;
       const closeBrace = matchingCloseBrace(text, openBrace);
       if (closeBrace < 0) continue;
-      checkBlock("test", lineNumberAt(text, match.index), text.slice(openBrace, closeBrace + 1));
+      const line = lineNumberAt(text, match.index);
+      const body = text.slice(openBrace, closeBrace + 1);
+      const before = findings.length;
+      checkBlock("test", line, body);
+      if (findings.length === before && writesSkillIn(body)) {
+        const hook = mkdtempHookScopes.find((h) => h.scope.start <= match.index && match.index <= h.scope.end);
+        if (hook) {
+          findings.push(
+            hook.viaHelper
+              ? `${entry.name}:${line}: test installs SKILL.md under beforeEach (line ${hook.line}) using ${hook.viaHelper}() which calls raw mkdtemp`
+              : `${entry.name}:${line}: test installs SKILL.md under beforeEach (line ${hook.line}) which calls raw mkdtemp`,
+          );
+        }
+      }
     }
   }
   return findings;
@@ -2174,7 +2299,7 @@ describe("skill fixture roots", () => {
     expect(rawSkillFixtureRoots(import.meta.dir)).toEqual([]);
   }, 30_000);
 
-  test("the scan catches direct and helper mkdtempSync skill fixtures and allows makeSkillFixtureRoot", () => {
+  test("the scan catches direct, helper, arrow, fs.mkdtempSync, async mkdtemp, and beforeEach skill fixtures and allows makeSkillFixtureRoot", () => {
     // Each "@" keeps this file's own text out of the scan; the synthetic files
     // get the text without it.
     const write = (path: string, lines: string[]) => writeFileSync(path, lines.join("\n").replaceAll("@", ""));
@@ -2182,13 +2307,13 @@ describe("skill fixture roots", () => {
     try {
       write(join(dir, "direct.test.ts"), [
         'test("bad direct", () => {',
-        '  const root = @mkdtempSync(join(tmpdir(), "fx-bad-"));',
+        '  const root = mkd@tempSync(join(tmpdir(), "fx-bad-"));',
         '  writeFileSync(join(root, "SK@ILL.md"), "body");',
         "});",
       ]);
       write(join(dir, "helper.test.ts"), [
         "function makeRoot() {",
-        '  return @mkdtempSync(join(tmpdir(), "fx-bad-helper-"));',
+        '  return mkd@tempSync(join(tmpdir(), "fx-bad-helper-"));',
         "}",
         "function installSkill(home: string) {",
         '  writeFileSync(join(home, "SK@ILL.md"), "body");',
@@ -2198,22 +2323,65 @@ describe("skill fixture roots", () => {
         "  installSkill(root);",
         "});",
       ]);
+      write(join(dir, "arrow-helper.test.ts"), [
+        'const makeExprRoot = () => mkd@tempSync(join(tmpdir(), "fx-bad-arrow-"));',
+        "const makeBlockRoot = async (): Promise<string> => {",
+        '  return await fs.promises.mkd@temp(join(tmpdir(), "fx-bad-async-"));',
+        "};",
+        'test("bad expr arrow", () => {',
+        "  const root = makeExprRoot();",
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'test("bad block arrow", async () => {',
+        "  const root = await makeBlockRoot();",
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+      ]);
+      write(join(dir, "fs-and-async.test.ts"), [
+        'test("bad fs.mkd@tempSync", () => {',
+        '  const root = fs.mkd@tempSync(join(tmpdir(), "fx-bad-fs-"));',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'test("bad async mkd@temp", async () => {',
+        '  const root = await mkd@temp(join(tmpdir(), "fx-bad-async-"));',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+      ]);
+      write(join(dir, "before-each.test.ts"), [
+        "let root = \"\";",
+        "beforeEach(() => {",
+        '  root = mkd@tempSync(join(tmpdir(), "fx-bad-hook-"));',
+        "});",
+        'test("skill after beforeEach", () => {',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'describe("self-contained beforeEach", () => {',
+        "  beforeEach(() => {",
+        '    const r = fs.mkd@tempSync(join(tmpdir(), "fx-bad-hook2-"));',
+        '    writeFileSync(join(r, "SK@ILL.md"), "body");',
+        "  });",
+        "});",
+      ]);
       write(join(dir, "clean.test.ts"), [
-        "function makeRoot() {",
-        "  return makeSkillFixtureRoot();",
-        "}",
+        "const makeRoot = () => makeSkillFixtureRoot();",
         'test("good skill", () => {',
         "  const root = makeRoot();",
         '  writeFileSync(join(root, "SK@ILL.md"), "body");',
         "});",
         'test("unrelated non-skill test", () => {',
-        '  const root = @mkdtempSync(join(tmpdir(), "fx-non-skill-"));',
+        '  const root = mkd@tempSync(join(tmpdir(), "fx-non-skill-"));',
         '  writeFileSync(join(root, "notes.txt"), "ok");',
         "});",
       ]);
       expect(rawSkillFixtureRoots(dir)).toEqual([
-        "direct.test.ts:1: test installs SKILL.md under raw mkdtempSync",
-        "helper.test.ts:7: test installs SKILL.md using makeRoot() which calls raw mkdtempSync",
+        "arrow-helper.test.ts:5: test installs SKILL.md using makeExprRoot() which calls raw mkdtemp",
+        "arrow-helper.test.ts:9: test installs SKILL.md using makeBlockRoot() which calls raw mkdtemp",
+        "before-each.test.ts:9: beforeEach installs SKILL.md under raw mkdtemp",
+        "before-each.test.ts:5: test installs SKILL.md under beforeEach (line 2) which calls raw mkdtemp",
+        "direct.test.ts:1: test installs SKILL.md under raw mkdtemp",
+        "fs-and-async.test.ts:1: test installs SKILL.md under raw mkdtemp",
+        "fs-and-async.test.ts:5: test installs SKILL.md under raw mkdtemp",
+        "helper.test.ts:7: test installs SKILL.md using makeRoot() which calls raw mkdtemp",
       ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
