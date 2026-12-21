@@ -3144,6 +3144,9 @@ pub const KnownControlBoundary = struct {
 pub const FrameProofCell = struct {
     alloc: Allocator,
     measured: bool = false,
+    /// A key that waited stopped the measure's feed, so the frame proves
+    /// nothing, for every reader.
+    interrupted: bool = false,
     proof: ?MeasuredScreenProof = null,
 
     pub fn create(alloc: Allocator) !*FrameProofCell {
@@ -3157,6 +3160,7 @@ pub const FrameProofCell = struct {
         if (self.proof) |*proof| proof.deinit(self.alloc);
         self.proof = null;
         self.measured = false;
+        self.interrupted = false;
     }
 
     pub fn destroy(self: *FrameProofCell) void {
