@@ -12824,7 +12824,7 @@ test "compaction activity transaction settles only after publication and preserv
         // A tool call leaves work to summarize, so the model is asked. Its
         // output is larger than the kept budget, so the turn is compacted,
         // while its user message still fits word for word.
-        const notes = text_utils.repeat("recorded notes ", 400);
+        const notes = text_utils.repeat("recorded notes ", 1000);
         const calls = [_]types.ToolCall{.{ .id = "record-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
         const results = [_]types.PersistedToolResult{.{
             .tool_call_id = @constCast("record-1"),

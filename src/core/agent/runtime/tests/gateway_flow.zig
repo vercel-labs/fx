@@ -5179,9 +5179,11 @@ test "automatic compaction keeps the newest turns unchanged" {
 }
 
 test "a large fixed part of the request leaves less room for the kept turns" {
-    // The system prompt alone fills most of the room after compaction, so
-    // only the newest turn stays.
-    try std.testing.expectEqual(@as(usize, 2), try compactBehindSystemPrompt(104_000));
+    // The system prompt, about 80,800 tokens, fills most of the compaction
+    // point, 95,846, past what the compacted text's room can give up: the
+    // kept turns get about 3,000 tokens, room for the newest turn of about
+    // 2,000 but not for two.
+    try std.testing.expectEqual(@as(usize, 2), try compactBehindSystemPrompt(323_000));
 }
 
 test "compaction remeasures its rebuilt continuation after calibrated preflight" {
@@ -8272,8 +8274,8 @@ test "retained context automatic compaction archives oversized parallel results 
     const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(result_dir);
     const old_text = "OLDER_HISTORY_SENTINEL " ++ text_utils.repeat("o", 52_000);
-    const result_a = "RECENT_EXACT_A\n" ++ text_utils.repeat("a", 13_000);
-    const result_b = "RECENT_EXACT_B\n" ++ text_utils.repeat("b", 13_000);
+    const result_a = "RECENT_EXACT_A\n" ++ text_utils.repeat("a", 30_000);
+    const result_b = "RECENT_EXACT_B\n" ++ text_utils.repeat("b", 30_000);
     var old_steps = [_]types.ToolExecutionStep{.{ .assistant = @constCast(old_text) }};
     const history = [_]HistoryTurn{.{ .assistant = .{
         .user = .{ .text = @constCast("previous work") },
@@ -8295,10 +8297,12 @@ test "retained context automatic compaction archives oversized parallel results 
     const model = "provider/retained-context";
     const old_tokens = estimateTextTokens(old_text);
     const recent_tokens = estimateTextTokens(result_a) + estimateTextTokens(result_b);
-    // The input room the window leaves, with 100 more tokens for the notes
-    // request's own instructions, so one request notes both turns; with no
-    // output limit the window keeps an eighth of itself for the reply.
-    const usable = (old_tokens + recent_tokens / 2) * 5 / 4 + 100;
+    // The input room the window leaves, with an eighth more and 100 tokens
+    // for the notes request's own instructions, so one request notes both
+    // turns, and the request with both results is past the compaction point
+    // while the results are past the room the kept turns get; with no output
+    // limit the window keeps an eighth of itself for the reply.
+    const usable = (old_tokens + recent_tokens) * 9 / 8 + 100;
     const context_window = usable * 8 / 7;
     const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
     hooks.available_capability_overrides = &capabilities;
@@ -8349,8 +8353,8 @@ test "retained context automatic compaction archives oversized parallel results 
 test "a turn whose step a compaction summarized hands the session its whole turn, however the turn ends (D87)" {
     const alloc = std.testing.allocator;
     const old_text = "OLDER_HISTORY_SENTINEL " ++ text_utils.repeat("o", 52_000);
-    const result_a = "RECENT_EXACT_A\n" ++ text_utils.repeat("a", 13_000);
-    const result_b = "RECENT_EXACT_B\n" ++ text_utils.repeat("b", 13_000);
+    const result_a = "RECENT_EXACT_A\n" ++ text_utils.repeat("a", 30_000);
+    const result_b = "RECENT_EXACT_B\n" ++ text_utils.repeat("b", 30_000);
     const calls = [_]ToolCall{
         toolCall("retained-a", "read_file", "{\"path\":\"a.txt\"}"),
         toolCall("retained-b", "read_file", "{\"path\":\"b.txt\"}"),
@@ -8383,10 +8387,11 @@ test "a turn whose step a compaction summarized hands the session its whole turn
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         const model = "provider/retained-context";
-        // 100 more tokens for the notes request's own instructions, so one
-        // request notes both turns; with no output limit, an eighth of the
-        // window stays for the reply.
-        const context_window = ((estimateTextTokens(old_text) + (estimateTextTokens(result_a) + estimateTextTokens(result_b)) / 2) * 5 / 4 + 100) * 8 / 7;
+        // An eighth more and 100 tokens for the notes request's own
+        // instructions, so one request notes both turns, and the results are
+        // past the room the kept turns get; with no output limit, an eighth
+        // of the window stays for the reply.
+        const context_window = ((estimateTextTokens(old_text) + estimateTextTokens(result_a) + estimateTextTokens(result_b)) * 9 / 8 + 100) * 8 / 7;
         const capabilities = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = @intCast(context_window) } }};
         hooks.available_capability_overrides = &capabilities;
         hooks.permission_decisions = &.{ .once, .once };
