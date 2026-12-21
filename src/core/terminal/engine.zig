@@ -2775,19 +2775,19 @@ pub const Grid = struct {
         bottom_row: u16,
         out: *std.Io.Writer,
     ) !void {
-        return diffBandHoldingLink(prev, next, top_row, bottom_row, prev.current_style.hyperlink_id, out);
+        return diffBandHoldingStyle(prev, next, top_row, bottom_row, prev.current_style, out);
     }
 
-    /// `diffBand` for a terminal that holds `held_link`, 0 for none, where
-    /// `prev` may not know it: a band written earlier in the same frame
-    /// closed the link `prev` holds. A close goes out only while the terminal
-    /// holds a link, and the band leaves none open.
-    pub fn diffBandHoldingLink(
+    /// `diffBand` for a terminal that holds `held_style`, where `prev` may not
+    /// know it: an earlier band in the same frame reset SGR and closed any open
+    /// link, leaving `.{}`. A link close goes out only while the terminal holds
+    /// a link, and the band leaves both SGR and hyperlink reset.
+    pub fn diffBandHoldingStyle(
         prev: Grid,
         next: Grid,
         top_row: u16,
         bottom_row: u16,
-        held_link: u32,
+        held_style: Style,
         out: *std.Io.Writer,
     ) !void {
         std.debug.assert(prev.rows == next.rows);
@@ -2796,11 +2796,8 @@ pub const Grid = struct {
         const top = @max(top_row, 1);
         const bot = @min(bottom_row, next.rows);
 
-        // Only the link follows what the terminal holds. The pen stays the
-        // model's, link included, so a later band's first cell with another
-        // link, or none, still writes its style after an earlier band reset.
-        var cur_style = prev.current_style;
-        var cur_hyperlink = held_link;
+        var cur_style = held_style;
+        var cur_hyperlink = held_style.hyperlink_id;
         var r: u16 = top;
         while (r <= bot) : (r += 1) {
             const prev_base = prev.rowBase(r);

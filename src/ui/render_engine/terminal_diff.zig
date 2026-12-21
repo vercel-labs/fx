@@ -621,7 +621,7 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     const dimensions_changed = input.previous.rows != target.rows or input.previous.cols != target.cols;
     const previous_for_diff = movement.post_movement;
     const changed_cells = countChangedCells(previous_for_diff, target, repaint_window);
-    const full_repaint = input.surface.plan.reset_terminal or dimensions_changed or terminal_scroll_rows > 0 or invalidationRequiresFullRepaint(input.surface.plan.invalidation);
+    const full_repaint = input.surface.plan.reset_terminal or dimensions_changed or invalidationRequiresFullRepaint(input.surface.plan.invalidation);
     // A frame whose only change is the theme's default text color or
     // background still goes out, so the terminal gets OSC 10 or 11, or
     // OSC 110 or 111.
@@ -904,11 +904,11 @@ fn composeWireFrame(
     try wire_frame.writer.writeAll(movement.bytes[movement.sync_prefix_offset..]);
 
     if (!repaint_window.isEmpty()) {
-        // The link the terminal holds: the model's until the first band,
-        // which closes it, and none after that, since a band leaves no link
-        // open. Neither model takes the band bytes, so each band gets it
-        // from here, and a close goes out only while a link is open.
-        var held_link = previous_for_diff.current_style.hyperlink_id;
+        // The pen and link the terminal holds: the model's until the first
+        // band, which resets SGR and closes any link, and default after that.
+        // Neither model takes the band bytes, so each band gets the terminal's
+        // actual held style from here.
+        var held_style = previous_for_diff.current_style;
         if (full_repaint) {
             var clear_baseline = try cloneAuthoritativeShadow(
                 input.surface.alloc,
@@ -927,14 +927,16 @@ fn composeWireFrame(
                     const clear_start = wire_frame.written().len;
                     try writeBandClears(&wire_frame.writer, row, row);
                     try clear_baseline.feed(wire_frame.written()[clear_start..]);
-                    try vt_emulator.Grid.diffBandHoldingLink(clear_baseline, target.*, row, row, held_link, &wire_frame.writer);
-                    held_link = 0;
+                    // `writeBandClears` always starts with `\x1b[0m`, which
+                    // resets SGR while leaving any active OSC 8 hyperlink open.
+                    try vt_emulator.Grid.diffBandHoldingStyle(clear_baseline, target.*, row, row, .{ .hyperlink_id = held_style.hyperlink_id }, &wire_frame.writer);
+                    held_style = .{};
                 }
             }
         } else {
             for (repaint_window.ranges()) |range| {
-                try vt_emulator.Grid.diffBandHoldingLink(previous_for_diff.*, target.*, range.top, range.bottom, held_link, &wire_frame.writer);
-                held_link = 0;
+                try vt_emulator.Grid.diffBandHoldingStyle(previous_for_diff.*, target.*, range.top, range.bottom, held_style, &wire_frame.writer);
+                held_style = .{};
             }
         }
     }
@@ -2048,12 +2050,12 @@ fn consumeShadowTestFault(fault: ShadowTestFault) bool {
 fn invalidationRequiresFullRepaint(set: paint_plan.FrameInvalidationSet) bool {
     for (set.ranges()) |range| {
         switch (range.reason) {
-            // A cut's retry is a diff: the shadow holds what the terminal
-            // took (`recoverPartialFrame`).
-            .reserved_gap_clear, .owned_band_change, .partial_write, .screen_recolor => {},
+            // A cut's retry is a diff because the shadow holds what the terminal
+            // took (`recoverPartialFrame`), and a scroll is a diff because
+            // `movement.post_movement` holds the shifted screen.
+            .reserved_gap_clear, .owned_band_change, .partial_write, .screen_recolor, .terminal_scroll => {},
             .resize,
             .viewport_reanchor,
-            .terminal_scroll,
             .external_clear,
             .toggle_command_output,
             .shadow_feed_failure,
@@ -2403,9 +2405,15 @@ fn appendAlignmentScroll(
     clear_start_row: u16,
 ) !TerminalMovementSegment {
     const alignment_start = bytes.written().len;
-    if (alignment_scroll_rows > 0 and clear_start_row > 0) {
-        if (clear_start_row > target_rows) return error.InvalidFrameScrollPlan;
-        try writeBandClears(&bytes.writer, clear_start_row, target_rows);
+    if (alignment_scroll_rows > 0) {
+        if (clear_start_row > 0) {
+            if (clear_start_row > target_rows) return error.InvalidFrameScrollPlan;
+            try writeBandClears(&bytes.writer, clear_start_row, target_rows);
+        } else if (!post_movement.current_style.bg.eql(.default)) {
+            // Reset non-default background before `\n` scrolls so BCE and
+            // non-BCE terminals agree that newly exposed rows are default-blank.
+            try bytes.writer.writeAll("\x1b[0m");
+        }
     }
     try writeTerminalScroll(&bytes.writer, alignment_scroll_rows, target_rows);
     const alignment_segment = try feedMovementSegment(bytes, post_movement, alignment_start, null);
@@ -2845,9 +2853,12 @@ test "a full repaint closes a link the terminal holds once, before its first row
         const append: frame_scroll_plan.FrameDocumentAppend = .{ .bytes = prepared.bytes, .start_row = 4, .start_col = previous.cursor_col, .start_pending_wrap = prepared.start_pending_wrap };
         var movement = try prepareTerminalMovement(alloc, &previous, append, 5, 8, 4);
         defer movement.deinit(alloc);
+        var plan = testPlan();
+        try plan.invalidation.append(.{ .reason = .external_clear, .top = 2, .bottom = 4 });
+        plan.footer_clean_allowed = false;
         var sink = TestSink{};
         defer sink.deinit(alloc);
-        const result = try flush_test_frame(&previous, &sink, .{ .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = 5, .prepared_movement = &movement });
+        const result = try flush_test_frame(&previous, &sink, .{ .plan = plan, .surface_shadow = movement.post_movement, .document_append = append, .scroll_rows = 5, .prepared_movement = &movement });
         try std.testing.expect(result.is_committed());
         try std.testing.expect(result.full_repaint);
         const closes = countLinkCloses(sink.bytes.items, true);
@@ -4104,15 +4115,17 @@ test "flushFrame emits terminal scroll inside synchronized frame bytes" {
     });
 
     try std.testing.expectEqual(ShadowCommitState.committed, result.shadow_state);
+    try std.testing.expect(!result.full_repaint);
     const sync_begin = std.mem.find(u8, sink.bytes.items, "\x1b[?2026h") orelse return error.TestExpectedSyncBegin;
     const hide = std.mem.find(u8, sink.bytes.items, "\x1b[?25l") orelse return error.TestExpectedCursorHide;
     const scroll = std.mem.find(u8, sink.bytes.items, "\x1b[4;1H\n") orelse return error.TestExpectedScroll;
-    const clear = std.mem.find(u8, sink.bytes.items, "\x1b[2;1H\x1b[2K") orelse return error.TestExpectedClear;
+    const paint = std.mem.findPos(u8, sink.bytes.items, scroll, "\x1b[2;1Hhi") orelse return error.TestExpectedPaint;
     const sync_end = std.mem.find(u8, sink.bytes.items, "\x1b[?2026l") orelse return error.TestExpectedSyncEnd;
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[2K") == null);
     try std.testing.expect(sync_begin < hide);
     try std.testing.expect(hide < scroll);
-    try std.testing.expect(scroll < clear);
-    try std.testing.expect(clear < sync_end);
+    try std.testing.expect(scroll < paint);
+    try std.testing.expect(paint < sync_end);
     try std.testing.expectEqual(@as(usize, 1), sink.write_calls);
 }
 
@@ -6360,4 +6373,773 @@ test "a cut in an append's leading move or clear is before its document, and a c
         try std.testing.expect(seen.contains(.document_clear));
         try std.testing.expect(seen.contains(.document_append));
     }
+}
+
+fn scrollDiffTestPlan(cols: u16, rows: u16, transcript_bottom: u16) paint_plan.PaintPlan {
+    const footer_top = transcript_bottom + 1;
+    return .{
+        .layout = .{
+            .rows = rows,
+            .cols = cols,
+            .content_bottom = transcript_bottom,
+            .divider_top_row = footer_top,
+            .input_row = footer_top,
+            .divider_bottom_row = rows,
+            .hint_row = rows,
+        },
+        .viewport = .{
+            .top_row = 1,
+            .bottom_row = transcript_bottom,
+            .start_line = 0,
+            .partial_skip_rows = 0,
+            .line_count = transcript_bottom,
+            .last_visible_row = transcript_bottom,
+        },
+        .footer = .{
+            .top = footer_top,
+            .top_divider = footer_top,
+            .banner = footer_top,
+            .banner_active = false,
+            .input_base = footer_top,
+            .picker_divider = rows,
+            .picker_start = rows,
+            .bottom_divider = rows,
+            .hint = rows,
+            .total_rows = rows - footer_top + 1,
+        },
+        .activity = .none,
+        .preserved_band = paint_plan.FrameBand.empty(.preserved_shell),
+        .transcript_band = .{ .top = 1, .bottom = transcript_bottom, .owner = .transcript },
+        .activity_band = paint_plan.FrameBand.empty(.activity),
+        .footer_band = .{ .top = footer_top, .bottom = rows, .owner = .footer },
+        .invalidation = paint_plan.FrameInvalidationSet.empty(),
+        .footer_clean_allowed = false,
+        .synchronized_update = true,
+        .cursor_target = .{ .row = footer_top, .col = 3, .visible = true },
+        .bottom_reserved_rows = 0,
+        .preserve_scrollback = true,
+    };
+}
+
+test "scroll diff: scrolling by N rows and appending N new rows skips ESC[2K on unchanged rows and matches target" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 20;
+    const rows: u16 = 6;
+    // Case A: alignment scroll by 2 rows with 2 unchanged shifted rows and 2 new rows.
+    {
+        var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer previous.deinit();
+        previous.defer_sync_updates = false;
+        try previous.feed("\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3\x1b[4;1Hrow4\x1b[5;1H> prompt\x1b[6;1Hhint");
+        var physical = try previous.duplicate(alloc);
+        defer physical.deinit();
+        try expectSameFrameStart(previous, physical);
+
+        var plan = scrollDiffTestPlan(cols, rows, 4);
+        try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+        const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 2);
+        var movement = try prepareTerminalMovementForFrame(
+            alloc,
+            &previous,
+            .{},
+            scroll_plan.terminal_scroll_rows,
+            scroll_plan.preserved_release_rows,
+            cols,
+            rows,
+            5,
+            .none,
+            .none,
+            .styled,
+        );
+        defer movement.deinit(alloc);
+
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(1, 1, "row3", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(2, 1, "row4", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(3, 1, "row5", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(4, 1, "row6", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(5, 1, "> prompt", .footer, .same_owner);
+        _ = try surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+        surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+        var target = try surface.copyToTargetGrid(alloc);
+        defer target.deinit();
+
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        var metrics: Metrics = .{};
+        const result = try flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = scroll_plan,
+            .prepared_movement = &movement,
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+        });
+
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(!result.full_repaint);
+        try std.testing.expectEqual(@as(u16, 2), result.terminal_scroll_rows_committed);
+        // Unchanged shifted rows 1 and 2 must not be cleared or rewritten.
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[1;1H\x1b[2K") == null);
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[2;1H\x1b[2K") == null);
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "row3") == null);
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "row4") == null);
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "row5") != null);
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "row6") != null);
+        // Synchronized update wrapper stays intact.
+        try std.testing.expect(std.mem.startsWith(u8, sink.bytes.items, "\x1b[?2026h"));
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[?2026l") != null);
+
+        try physical.feed(sink.bytes.items);
+        try expectGridsMatch(physical, target);
+        try expectGridsMatch(physical, previous);
+    }
+
+    // Case B: document append + alignment scroll by 2 rows.
+    {
+        var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer previous.deinit();
+        previous.defer_sync_updates = false;
+        try previous.feed("\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3\x1b[4;1Hrow4\x1b[5;1H> prompt\x1b[6;1Hhint");
+        var physical = try previous.duplicate(alloc);
+        defer physical.deinit();
+        try expectSameFrameStart(previous, physical);
+
+        var plan = scrollDiffTestPlan(cols, rows, 4);
+        try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+        const append: frame_scroll_plan.FrameDocumentAppend = .{
+            .bytes = "\r\nrow5\r\nrow6",
+            .start_row = 4,
+            .start_col = 5,
+        };
+        const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 2);
+        var movement = try prepareTerminalMovementForFrame(
+            alloc,
+            &previous,
+            append,
+            scroll_plan.terminal_scroll_rows,
+            scroll_plan.preserved_release_rows,
+            cols,
+            rows,
+            5,
+            .none,
+            .none,
+            .styled,
+        );
+        defer movement.deinit(alloc);
+
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(1, 1, "row3", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(2, 1, "row4", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(3, 1, "row5", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(4, 1, "row6", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(5, 1, "> prompt", .footer, .same_owner);
+        _ = try surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+        surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+        var target = try surface.copyToTargetGrid(alloc);
+        defer target.deinit();
+
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        var metrics: Metrics = .{};
+        const result = try flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = scroll_plan,
+            .document_append = append,
+            .prepared_movement = &movement,
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+        });
+
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(!result.full_repaint);
+        try std.testing.expectEqual(@as(u16, 2), result.terminal_scroll_rows_committed);
+        // No ESC[2K anywhere in a normal streaming document-append scroll frame.
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[2K") == null);
+        // Rows 1..4 already match post_movement, so neither old nor newly appended rows are repainted.
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "row3") == null);
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "row4") == null);
+
+        try physical.feed(sink.bytes.items);
+        try expectGridsMatch(physical, target);
+        try expectGridsMatch(physical, previous);
+    }
+}
+
+test "scroll diff: styled backgrounds reset before alignment scroll so BCE and non-BCE terminals match" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 12;
+    const rows: u16 = 5;
+    var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer previous.deinit();
+    previous.defer_sync_updates = false;
+    try previous.feed("\x1b[1;1Hline1\x1b[2;1H\x1b[44mline2\x1b[0m\x1b[3;1Hline3\x1b[4;1H> in\x1b[5;1Hhint");
+    var physical = try previous.duplicate(alloc);
+    defer physical.deinit();
+
+    var plan = scrollDiffTestPlan(cols, rows, 3);
+    try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+    // Document append leaves a blue background open right before an alignment scroll.
+    const append: frame_scroll_plan.FrameDocumentAppend = .{
+        .bytes = "\r\n\x1b[44mblue-row",
+        .start_row = 3,
+        .start_col = 6,
+    };
+    const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 1);
+    var movement = try prepareTerminalMovementForFrame(
+        alloc,
+        &previous,
+        append,
+        scroll_plan.terminal_scroll_rows,
+        scroll_plan.preserved_release_rows,
+        cols,
+        rows,
+        4,
+        .none,
+        .none,
+        .styled,
+    );
+    defer movement.deinit(alloc);
+
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(1, 1, "\x1b[44mline2\x1b[0m", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(2, 1, "line3", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(3, 1, "\x1b[44mblue-row\x1b[0m", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(4, 1, "\x1b[42m> in\x1b[0m", .footer, .same_owner);
+    _ = try surface.writeAnsiBand(5, 1, "hint", .footer, .same_owner);
+    surface.cursor_target = .{ .row = 4, .col = 3, .visible = true };
+    var target = try surface.copyToTargetGrid(alloc);
+    defer target.deinit();
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    var metrics: Metrics = .{};
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = scroll_plan,
+        .document_append = append,
+        .prepared_movement = &movement,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    // SGR reset precedes the alignment scroll so newly scrolled-in rows are default-blank regardless of BCE.
+    const blue_pos = std.mem.find(u8, sink.bytes.items, "blue-row") orelse return error.TestExpectedBlueRow;
+    const scroll_pos = std.mem.findPos(u8, sink.bytes.items, blue_pos, "\x1b[5;1H\n") orelse return error.TestExpectedScroll;
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items[blue_pos..scroll_pos], "\x1b[0m") != null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[1;1H\x1b[2K") == null);
+
+    try physical.feed(sink.bytes.items);
+    try expectGridsMatch(physical, target);
+    try expectGridsMatch(physical, previous);
+    // Newly scrolled-in row 5 cells past "hint" have default background, not leaked blue.
+    try std.testing.expectEqual(vt_emulator.Color.default, physical.cellAt(5, 10).?.style.bg);
+}
+
+test "scroll diff: wide chars at last column, combining marks, and shifted wide overlaps match target" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 8;
+    const rows: u16 = 6;
+    var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer previous.deinit();
+    previous.defer_sync_updates = false;
+    try previous.feed("\x1b[1;1Htop00001\x1b[2;1H123456界\x1b[3;1Habcde\u{0301}fg\x1b[4;1Ha界bc\x1b[5;1H> in\x1b[6;1Hhint");
+    var physical = try previous.duplicate(alloc);
+    defer physical.deinit();
+
+    var plan = scrollDiffTestPlan(cols, rows, 4);
+    try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+    const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 1);
+    var movement = try prepareTerminalMovementForFrame(
+        alloc,
+        &previous,
+        .{},
+        scroll_plan.terminal_scroll_rows,
+        scroll_plan.preserved_release_rows,
+        cols,
+        rows,
+        5,
+        .none,
+        .none,
+        .styled,
+    );
+    defer movement.deinit(alloc);
+
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+    defer surface.deinit();
+    // Row 1 (wide char at last col) and row 2 (combining mark) shifted up unchanged.
+    _ = try surface.writeAnsiBand(1, 1, "123456界", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(2, 1, "abcde\u{0301}fg", .transcript, .same_owner);
+    // Row 3 changes with a shifted wide glyph overlap ("a界bc" -> "界abc").
+    _ = try surface.writeAnsiBand(3, 1, "界abc", .transcript, .same_owner);
+    // Row 4 is a new line with a wide char at the last column.
+    _ = try surface.writeAnsiBand(4, 1, "987654界", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(5, 1, "> in", .footer, .same_owner);
+    _ = try surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+    surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+    var target = try surface.copyToTargetGrid(alloc);
+    defer target.deinit();
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    var metrics: Metrics = .{};
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = scroll_plan,
+        .prepared_movement = &movement,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[1;1H\x1b[2K") == null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[2;1H\x1b[2K") == null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "123456界") == null);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "abcde\u{0301}fg") == null);
+
+    try physical.feed(sink.bytes.items);
+    try expectGridsMatch(physical, target);
+    try expectGridsMatch(physical, previous);
+}
+
+test "scroll diff: OSC 8 links crossing scroll and multi-band held bold SGR match target" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 16;
+    const rows: u16 = 6;
+    const open_a = "\x1b]8;;https://example.com/a\x1b\\";
+    const open_b = "\x1b]8;;https://example.com/b\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+
+    // Subcase A: OSC 8 link spans across shifted rows and an open link ends document_append.
+    {
+        var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer previous.deinit();
+        previous.defer_sync_updates = false;
+        try previous.feed("\x1b[1;1Hrow1\x1b[2;1H" ++ open_a ++ "linked-row2" ++ close ++ "\x1b[3;1H" ++ open_a ++ "linked-row3" ++ close ++ "\x1b[4;1Hrow4\x1b[5;1H> in\x1b[6;1Hhint");
+        var physical = try previous.duplicate(alloc);
+        defer physical.deinit();
+
+        var plan = scrollDiffTestPlan(cols, rows, 4);
+        try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+        const append: frame_scroll_plan.FrameDocumentAppend = .{
+            .bytes = "\r\n" ++ open_b ++ "new-link",
+            .start_row = 4,
+            .start_col = 5,
+        };
+        const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 1);
+        var movement = try prepareTerminalMovementForFrame(
+            alloc,
+            &previous,
+            append,
+            scroll_plan.terminal_scroll_rows,
+            scroll_plan.preserved_release_rows,
+            cols,
+            rows,
+            5,
+            .none,
+            .none,
+            .styled,
+        );
+        defer movement.deinit(alloc);
+
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(1, 1, open_a ++ "linked-row2" ++ close, .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(2, 1, open_a ++ "linked-row3" ++ close, .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(3, 1, "row4", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(4, 1, open_b ++ "new-link" ++ close, .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(5, 1, "> in", .footer, .same_owner);
+        _ = try surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+        surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+        var target = try surface.copyToTargetGrid(alloc);
+        defer target.deinit();
+
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        var metrics: Metrics = .{};
+        const result = try flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = scroll_plan,
+            .document_append = append,
+            .prepared_movement = &movement,
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+        });
+
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(!result.full_repaint);
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "linked-row2") == null);
+        try std.testing.expect(std.mem.find(u8, sink.bytes.items, "linked-row3") == null);
+        const closes = countLinkCloses(sink.bytes.items, false);
+        try std.testing.expectEqual(@as(usize, 0), closes.lone);
+
+        try physical.feed(sink.bytes.items);
+        try expectGridsMatch(physical, target);
+        try expectGridsMatch(physical, previous);
+        try std.testing.expectEqualStrings("https://example.com/a", physical.hyperlinkUrl(physical.cellAt(1, 1).?.style.hyperlink_id).?);
+        try std.testing.expectEqualStrings("https://example.com/b", physical.hyperlinkUrl(physical.cellAt(4, 1).?.style.hyperlink_id).?);
+    }
+
+    // Subcase B: held bold SGR (with no hyperlink) across two repaint bands must preserve bold on band 2.
+    {
+        var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer previous.deinit();
+        previous.defer_sync_updates = false;
+        try previous.feed("r1\r\nr2\r\nr3\r\nr4\r\nr5\r\nr6\x1b[1m");
+        var physical = try previous.duplicate(alloc);
+        defer physical.deinit();
+
+        const plan = scrollDiffTestPlan(cols, rows, 4);
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, previous);
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(1, 1, "plain", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(5, 1, "\x1b[1mBOLD", .footer, .same_owner);
+        surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+        var target = try surface.copyToTargetGrid(alloc);
+        defer target.deinit();
+
+        var window = paint_plan.FrameRepaintWindow{};
+        try window.set.append(.{ .reason = .owned_band_change, .top = 1, .bottom = 1 });
+        try window.set.append(.{ .reason = .owned_band_change, .top = 5, .bottom = 5 });
+
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        var metrics: Metrics = .{};
+        const result = try flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = window,
+            .synchronized_update = true,
+            .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(rows, 1),
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+        });
+
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(!result.full_repaint);
+        try physical.feed(sink.bytes.items);
+        try expectGridsMatch(physical, previous);
+        try std.testing.expect(vt_emulator.Grid.rowsMatch(physical, target, 1));
+        try std.testing.expect(vt_emulator.Grid.rowsMatch(physical, target, 5));
+        try std.testing.expect(physical.cellAt(5, 1).?.style.flags.bold);
+    }
+}
+
+test "scroll diff: pending wrap after margin-filling append clears cleanly and footer rows stay intact" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 8;
+    const rows: u16 = 6;
+    var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer previous.deinit();
+    previous.defer_sync_updates = false;
+    try previous.feed("\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3\x1b[4;1Hrow4\x1b[5;1H> prompt\x1b[6;1Hhint");
+    var physical = try previous.duplicate(alloc);
+    defer physical.deinit();
+
+    var plan = scrollDiffTestPlan(cols, rows, 4);
+    try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+    // Appending exactly 8 columns on row 5 leaves post_movement.pending_wrap == true.
+    const append: frame_scroll_plan.FrameDocumentAppend = .{
+        .bytes = "\r\n12345678",
+        .start_row = 4,
+        .start_col = 5,
+    };
+    const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 1);
+    var movement = try prepareTerminalMovementForFrame(
+        alloc,
+        &previous,
+        append,
+        scroll_plan.terminal_scroll_rows,
+        scroll_plan.preserved_release_rows,
+        cols,
+        rows,
+        5,
+        .none,
+        .none,
+        .styled,
+    );
+    defer movement.deinit(alloc);
+
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(1, 1, "row2", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(2, 1, "row3", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(3, 1, "row4", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(4, 1, "12345678", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(5, 1, "> prompt", .footer, .same_owner);
+    _ = try surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+    surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+    var target = try surface.copyToTargetGrid(alloc);
+    defer target.deinit();
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    var metrics: Metrics = .{};
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = scroll_plan,
+        .document_append = append,
+        .prepared_movement = &movement,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(!result.full_repaint);
+    try std.testing.expect(!previous.pending_wrap);
+    try std.testing.expectEqual(@as(u16, 5), previous.cursor_row);
+    try std.testing.expectEqual(@as(u16, 3), previous.cursor_col);
+
+    try physical.feed(sink.bytes.items);
+    try expectGridsMatch(physical, target);
+    try expectGridsMatch(physical, previous);
+    try std.testing.expect(!physical.pending_wrap);
+}
+
+test "scroll diff: partial write cuts and owed frame tails recover to target grid" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 16;
+    const rows: u16 = 6;
+
+    // Subcase A: non-owing cut mid-paint followed by diff retry.
+    {
+        var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer previous.deinit();
+        previous.defer_sync_updates = false;
+        try previous.feed("\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3\x1b[4;1Hrow4\x1b[5;1H> in\x1b[6;1Hhint");
+        var physical = try previous.duplicate(alloc);
+        defer physical.deinit();
+
+        var plan = scrollDiffTestPlan(cols, rows, 4);
+        try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+        const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 2);
+        var movement = try prepareTerminalMovementForFrame(
+            alloc,
+            &previous,
+            .{},
+            scroll_plan.terminal_scroll_rows,
+            scroll_plan.preserved_release_rows,
+            cols,
+            rows,
+            5,
+            .none,
+            .none,
+            .styled,
+        );
+        defer movement.deinit(alloc);
+
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(1, 1, "row3", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(2, 1, "row4", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(3, 1, "row5", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(4, 1, "row6", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(5, 1, "> in", .footer, .same_owner);
+        _ = try surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+        surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+        var target = try surface.copyToTargetGrid(alloc);
+        defer target.deinit();
+
+        // Cut after movement + part of row 3 paint.
+        var cut_sink = CutAtSink{ .take = movement.bytes.len + 20 };
+        defer cut_sink.deinit();
+        var metrics: Metrics = .{};
+        const cut_result = try flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = scroll_plan,
+            .prepared_movement = &movement,
+            .sink = cut_sink.frameSink(),
+            .metrics = &metrics,
+        });
+        try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, cut_result.shadow_state);
+        try std.testing.expect(!cut_result.full_repaint);
+        try physical.feed(cut_sink.taken.items);
+        try expectGridsMatch(physical, previous);
+
+        // Retry with the retry invalidation completes as a diff and lands on target.
+        var retry_plan = scrollDiffTestPlan(cols, rows, 4);
+        retry_plan.invalidation = cut_result.next_invalidation;
+        var retry_surface = try frame_surface.FrameSurface.initFromShadow(alloc, retry_plan, previous);
+        defer retry_surface.deinit();
+        _ = try retry_surface.writeAnsiBand(1, 1, "row3", .transcript, .same_owner);
+        _ = try retry_surface.writeAnsiBand(2, 1, "row4", .transcript, .same_owner);
+        _ = try retry_surface.writeAnsiBand(3, 1, "row5", .transcript, .same_owner);
+        _ = try retry_surface.writeAnsiBand(4, 1, "row6", .transcript, .same_owner);
+        _ = try retry_surface.writeAnsiBand(5, 1, "> in", .footer, .same_owner);
+        _ = try retry_surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+        retry_surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+
+        var retry_sink = TestSink{};
+        defer retry_sink.deinit(alloc);
+        const resumed_result = try flushFrame(.{
+            .previous = &previous,
+            .surface = &retry_surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(retry_plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(rows, 1),
+            .sink = retry_sink.frameSink(),
+            .metrics = &metrics,
+        });
+        try std.testing.expect(resumed_result.is_committed());
+        try std.testing.expect(!resumed_result.full_repaint);
+        try physical.feed(retry_sink.bytes.items);
+        try expectGridsMatch(physical, target);
+        try expectGridsMatch(physical, previous);
+    }
+
+    // Subcase B: non-blocking sink accepts 16 bytes and owes the rest.
+    {
+        const CapturingOwingSink = struct {
+            take: usize,
+            accepted: std.ArrayList(u8) = .empty,
+            owed: std.ArrayList(u8) = .empty,
+
+            fn deinit(self: *@This()) void {
+                self.accepted.deinit(std.testing.allocator);
+                self.owed.deinit(std.testing.allocator);
+            }
+
+            fn frameSink(self: *@This()) FrameSink {
+                return .{ .ctx = self, .write_frame = writeFrame, .owe_frame_bytes = oweFrameBytes };
+            }
+
+            fn writeFrame(ctx: *anyopaque, _: *Metrics, bytes: []const u8) FrameSinkWriteResult {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                const take = @min(self.take, bytes.len);
+                self.accepted.appendSlice(std.testing.allocator, bytes[0..take]) catch unreachable;
+                if (take < bytes.len) return .{ .partial = .{ .accepted_bytes = take, .err = error.WouldBlock } };
+                return .complete;
+            }
+
+            fn oweFrameBytes(ctx: *anyopaque, _: Allocator, tail: []const u8) bool {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.owed.appendSlice(std.testing.allocator, tail) catch return false;
+                return true;
+            }
+        };
+
+        var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer previous.deinit();
+        previous.defer_sync_updates = false;
+        try previous.feed("\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3\x1b[4;1Hrow4\x1b[5;1H> in\x1b[6;1Hhint");
+        var physical = try previous.duplicate(alloc);
+        defer physical.deinit();
+
+        var plan = scrollDiffTestPlan(cols, rows, 4);
+        try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+        const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 1);
+        var movement = try prepareTerminalMovementForFrame(
+            alloc,
+            &previous,
+            .{},
+            scroll_plan.terminal_scroll_rows,
+            scroll_plan.preserved_release_rows,
+            cols,
+            rows,
+            5,
+            .none,
+            .none,
+            .styled,
+        );
+        defer movement.deinit(alloc);
+
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, movement.post_movement);
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(1, 1, "row2", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(2, 1, "row3", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(3, 1, "row4", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(4, 1, "row5", .transcript, .same_owner);
+        _ = try surface.writeAnsiBand(5, 1, "> in", .footer, .same_owner);
+        _ = try surface.writeAnsiBand(6, 1, "hint", .footer, .same_owner);
+        surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+        var target = try surface.copyToTargetGrid(alloc);
+        defer target.deinit();
+
+        var owing = CapturingOwingSink{ .take = 16 };
+        defer owing.deinit();
+        var metrics: Metrics = .{};
+        const result = try flushFrame(.{
+            .previous = &previous,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = scroll_plan,
+            .prepared_movement = &movement,
+            .sink = owing.frameSink(),
+            .metrics = &metrics,
+        });
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(!result.full_repaint);
+        try std.testing.expect(owing.owed.items.len > 0);
+        try physical.feed(owing.accepted.items);
+        try physical.feed(owing.owed.items);
+        try expectGridsMatch(physical, target);
+        try expectGridsMatch(physical, previous);
+    }
+}
+
+test "scroll diff: scroll combined with external clear or collapsed invalidations still full-repaints" {
+    const alloc = std.testing.allocator;
+    const cols: u16 = 12;
+    const rows: u16 = 6;
+    var previous = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer previous.deinit();
+    previous.defer_sync_updates = false;
+    try previous.feed("\x1b[1;1Hrow1\x1b[2;1Hrow2\x1b[3;1Hrow3\x1b[4;1Hrow4\x1b[5;1H> in\x1b[6;1Hhint");
+
+    var plan = scrollDiffTestPlan(cols, rows, 4);
+    // Fill invalidation to capacity with .external_clear, then collapse with .terminal_scroll.
+    for (0..paint_plan.max_frame_invalidation_ranges) |_| {
+        try plan.invalidation.append(.{ .reason = .external_clear, .top = 1, .bottom = 4 });
+    }
+    _ = plan.invalidation.appendOrCollapse(.{ .reason = .terminal_scroll, .top = 1, .bottom = rows });
+
+    const scroll_plan = frame_scroll_plan.merge(rows, 1, 0, 1);
+    var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, previous);
+    defer surface.deinit();
+    _ = try surface.writeAnsiBand(1, 1, "row2", .transcript, .same_owner);
+    _ = try surface.writeAnsiBand(5, 1, "> in", .footer, .same_owner);
+    surface.cursor_target = .{ .row = 5, .col = 3, .visible = true };
+
+    var sink = TestSink{};
+    defer sink.deinit(alloc);
+    var metrics: Metrics = .{};
+    const result = try flushFrame(.{
+        .previous = &previous,
+        .surface = &surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = scroll_plan,
+        .sink = sink.frameSink(),
+        .metrics = &metrics,
+    });
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(result.full_repaint);
+    try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[1;1H\x1b[2K") != null);
 }
