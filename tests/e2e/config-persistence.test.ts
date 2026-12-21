@@ -16,7 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { readStatusPanel } from "./info-panel";
 import { waitForCondition } from "./fixtures/shared-helpers";
@@ -1416,7 +1416,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   test(
     "model picker selection persists when a matching skill exists",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-model-picker-skill-"));
+      const root = makeSkillFixtureRoot();
       const gateway = startFakeGateway([], {
         models: [{
           id: "xai/grok-build-0.1",

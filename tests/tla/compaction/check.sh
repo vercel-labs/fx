@@ -109,6 +109,28 @@
 #   open-turn-parts-older-fork-marker an older fork, as built               -
 #   older-fork-no-marker              no marker in new-form lines    SavedTurnExactOrLabeled
 #
+# CompactionHold.tla is one turn's automatic compactions and what fx does
+# after one that made no progress (`window.Headway`): it holds automatic
+# compaction until the request grows, stops the turn after three such
+# compactions (progress is measured against the last request sent), and never holds an overflow recovery, a manual /compact or a
+# refold. compaction-hold.cfg is the design and must pass.
+#
+#   compaction-hold-today                  fx before it: compacts whenever
+#                                          due                           NoCompactionLoop
+#   compaction-hold-mutation-holds-manual  holds a manual /compact       ForcedRuns
+#   compaction-hold-mutation-holds-overflow
+#                                          holds an overflow recovery    ForcedRuns
+#   compaction-hold-mutation-holds-refold  holds a refold                ForcedRuns
+#   compaction-hold-mutation-no-cap        never stops the turn          BoundedNoProgress
+#   compaction-hold-mutation-counts-every  counts every compaction       StopOnlyAtCap
+#   compaction-hold-mutation-before-compacted
+#                                          measures progress against the
+#                                          request it compacted, not the
+#                                          last one sent                 NoCompactionLoop
+#   compaction-hold-witness-never-stops    the design stops a turn       WitnessNeverStops
+#   compaction-hold-witness-no-overflow-while-held
+#                                          an overflow comes while held  WitnessNoOverflowWhileHeld
+#
 # Usage: ./check.sh [config ...]
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
@@ -159,4 +181,14 @@ OpenTurnParts open-turn-parts-mutation-a-prewrite-names-none NewerSavedExact -de
 OpenTurnParts open-turn-parts-mutation-resume-keeps-raise OlderReads -deadlock
 OpenTurnParts open-turn-parts-older-fork-marker - -deadlock
 OpenTurnParts open-turn-parts-older-fork-no-marker SavedTurnExactOrLabeled -deadlock
+CompactionHold compaction-hold - -deadlock
+CompactionHold compaction-hold-today NoCompactionLoop -deadlock
+CompactionHold compaction-hold-mutation-holds-manual ForcedRuns -deadlock
+CompactionHold compaction-hold-mutation-holds-overflow ForcedRuns -deadlock
+CompactionHold compaction-hold-mutation-holds-refold ForcedRuns -deadlock
+CompactionHold compaction-hold-mutation-no-cap BoundedNoProgress -deadlock
+CompactionHold compaction-hold-mutation-counts-every StopOnlyAtCap -deadlock
+CompactionHold compaction-hold-witness-never-stops WitnessNeverStops -deadlock
+CompactionHold compaction-hold-witness-no-overflow-while-held WitnessNoOverflowWhileHeld -deadlock
+CompactionHold compaction-hold-mutation-before-compacted NoCompactionLoop -deadlock
 VERDICTS

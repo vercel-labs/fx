@@ -3275,7 +3275,7 @@ fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(
 }
 
 pub fn formatCompactedContinuationMessage(alloc: Allocator, summary: []const u8) ![]u8 {
-    if (try compactor.modelText(alloc, summary)) |text| return text;
+    if (try compactor.modelText(alloc, summary, toolbox.call_name)) |text| return text;
     return alloc.print(
         "{s}{s}\n\n{s}\n{s}",
         .{ compact_continuation_preamble, summary, compact_recent_messages_note, compact_direct_resume_instruction },

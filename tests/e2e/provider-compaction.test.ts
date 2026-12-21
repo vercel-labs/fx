@@ -9,7 +9,7 @@ process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
 const { TmuxSession, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
 const { bunSpawnFx, bunSpawnFxSync } = await import("./fx-spawn");
-const { FX_BIN } = await import("../evals/eval-helpers");
+const { FX_BIN, makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 type Gateway = ReturnType<typeof startProviderGateway>;
 
 // Claude 4.6 and later, and OpenAI GPT-6 and later, bind each reply's
@@ -47,7 +47,7 @@ type Session = {
 };
 
 function fixture(model: string) {
-  const root = mkdtempSync(join(tmpdir(), `fx-provider-compaction-${model.replace(/\W+/g, "-")}-`));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home"), cwd = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   mkdirSync(cwd, { mode: 0o700 });
@@ -2218,3 +2218,83 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 });
+
+// A provider block keeps the instructions the conversation was sent with, and
+// the next turn sends the project rules it gathers again, so a nested folder
+// whose AGENTS.md is byte-identical to the root's gets the short same-as
+// reference after the block too. In the turn the block was written in, fx no
+// longer holds the rules it sent (the compaction's commit drops them,
+// `Agent.dropHistory`), so that turn sends the folder's rules whole; either
+// way the reference never names rules the request leaves out.
+test("a nested folder with the root's AGENTS.md gets a same-as reference in the turn after a provider block", async () => {
+  const model = FAMILIES.anthropic.model;
+  const { root, home, cwd } = fixture(model);
+  const rules = "# Rules\nROOT_RULE_SENTINEL\n";
+  writeFileSync(join(cwd, "AGENTS.md"), rules);
+  for (const folder of ["wt-1", "wt-2"]) {
+    mkdirSync(join(cwd, "tmp", folder), { recursive: true });
+    writeFileSync(join(cwd, "tmp", folder, "AGENTS.md"), rules);
+    writeFileSync(join(cwd, "tmp", folder, "file.txt"), `hello from tmp/${folder}\n`);
+  }
+  const started = startProviderGateway({
+    models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }],
+    defaultModel: model,
+    step: (request) => {
+      const turn = Number(lastUserText(request.body).match(/TURN (\d+)/)?.[1] ?? 0);
+      if (turn >= 3 && request.body.prompt.at(-1)?.role !== "tool") return { kind: "read", path: `tmp/wt-${turn - 2}/file.txt` };
+      return { kind: "final", text: turn <= 2 ? `Turn ${turn} done. ${OLDER_TEXT}` : `Turn ${turn} done.` };
+    },
+    compaction: () => ({ kind: "block" }),
+  });
+  const { gateway, observed, counts, edits } = started;
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-provider-compaction", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    ...sanitizerOptions(),
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  // The newest agent request: its instructions and the result of its tool call.
+  const latest = () => {
+    const body = observed.filter((request) => request.kind === "agent").at(-1)!.body;
+    const parts = body.prompt.flatMap((message) => (Array.isArray(message.content) ? message.content : [])) as any[];
+    return {
+      body,
+      instructions: JSON.stringify(body.prompt.slice(0, leadingSystem(body.prompt))),
+      result: JSON.stringify(parts.filter((part) => part.type === "tool-result").at(-1)?.output ?? null),
+    };
+  };
+  let passed = false;
+  try {
+    const first = await ask(env, cwd, root, "t1", [], "TURN 1 Start the work.");
+    expect(first.code).toBe(0);
+    const sessionId: string = first.json.session_id;
+    expect((await ask(env, cwd, root, "t2", ["--resume", sessionId], "TURN 2 Continue.")).code).toBe(0);
+    expect((await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t3", ["--resume", sessionId], "TURN 3 Read the first worktree file.")).code).toBe(0);
+    expect({ provider: counts.provider, blocks: counts.blocks, fx: counts.fx }).toEqual({ provider: 1, blocks: 1, fx: 0 });
+    const third = latest();
+    expect(blockKeyOf(conversationOf(third.body)[0]!)).not.toBeNull();
+    expect(third.instructions).toContain("ROOT_RULE_SENTINEL");
+    expect(third.result).toContain("hello from tmp/wt-1");
+    expect(third.result).toContain('scoped-rules from=\\"tmp/wt-1/AGENTS.md\\" scope=\\"tmp/wt-1\\"');
+
+    expect((await ask(env, cwd, root, "t4", ["--resume", sessionId], "TURN 4 Read the second worktree file.")).code).toBe(0);
+    expect(counts.provider).toBe(1);
+    const fourth = latest();
+    expect(blockKeyOf(conversationOf(fourth.body)[0]!)).not.toBeNull();
+    expect(fourth.instructions).toContain("ROOT_RULE_SENTINEL");
+    expect(fourth.result).toContain("hello from tmp/wt-2");
+    expect(fourth.result).toContain('scoped-rules from=\\"tmp/wt-2/AGENTS.md\\" scope=\\"tmp/wt-2\\" same-as=\\"AGENTS.md\\"');
+    expect(fourth.result).not.toContain("ROOT_RULE_SENTINEL");
+    expect(edits).toEqual([]);
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else {
+      writeFileSync(join(root, "requests.json"), JSON.stringify(observed.map((request) => request.body), null, 1));
+      console.error(`rules reuse evidence retained: ${root} edits=${JSON.stringify(edits)} counts=${JSON.stringify(counts)}`);
+    }
+  }
+}, 240_000);

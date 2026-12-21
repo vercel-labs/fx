@@ -17,6 +17,7 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   runFx,
 } from "../evals/eval-helpers";
 import {
@@ -2085,7 +2086,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   test(
     "a new repository sends the launch prompt and starts profile MCP servers at once, and holds an unapproved project server",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-new-folder-prompt-")));
+      const root = makeSkillFixtureRoot();
       const home = realpathSync(createIsolatedTestHome());
       const repo = join(root, "repo");
       const stderrPath = join(root, "stderr.log");

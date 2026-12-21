@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFile
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runTeardown } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import {
   FAKE_GATEWAY_MODEL,
@@ -667,7 +667,7 @@ async function withFx(
   let bodyFailed = false;
   try {
     home = createIsolatedTestHome();
-    workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-switch-")));
+    workspace = makeSkillFixtureRoot();
     const stderrPath = keepStderr ? join(home, "fx-stderr.log") : undefined;
     mkdirSync(join(home, ".fx"), { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none" }));
@@ -11027,7 +11027,7 @@ describe.skipIf(!tmuxAvailable())("TUI subagent turns that main did not send are
       const parentTurn = held();
       let parentTurnAsked = false;
       let probeAsked = false;
-      const traceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-handoff-trace-")));
+      const traceDir = makeSkillFixtureRoot();
       const tracePath = join(traceDir, "trace.log");
       try {
         await withFx(
