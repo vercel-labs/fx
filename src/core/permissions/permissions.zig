@@ -5,6 +5,7 @@ const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
 
 const io_mod = @import("../shared/io.zig");
+const name_fold = @import("../shared/name_fold.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const control_file_targets = @import("control_file_targets.zig");
 const pathing = @import("../workspace/pathing.zig");
@@ -403,15 +404,16 @@ const FileTargetPolicyDecision = union(enum) {
 /// Whether `target`, a canonical path from the resolver, is the hooks trust file of the profile fx uses. The
 /// folder is resolved the way a target is, so a symlinked parent cannot hide the file, and so is the file itself, so a
 /// trust file that is a symlink is the file it points to (`control_file_targets.classify` names the other control
-/// files the same two ways). A process with no home folder has no trust file, so nothing is refused. Names compare
-/// without case, because on macOS a name that differs only in case can be the same file.
+/// files the same two ways). A process with no home folder has no trust file, so nothing is refused. Names compare as
+/// a folding file system compares them (`name_fold.zig`), because on macOS a name that differs in case, or in a letter
+/// APFS reads as an ASCII one, can be the same file.
 fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     const home = io_mod.homeDir() orelse return false;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const trust_path = try hooks_host.trust.path(arena, home);
-    const folder = std.Io.Dir.path.dirname(trust_path) orelse return std.ascii.eqlIgnoreCase(target, trust_path);
+    const folder = std.Io.Dir.path.dirname(trust_path) orelse return name_fold.eql(target, trust_path);
     // The folder resolves through its nearest existing parent, as a new
     // file's target does, so a symlinked home names the file before the
     // folder exists. Out of memory is returned: the unresolved folder would
@@ -423,14 +425,14 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
         else => folder,
     };
     const resolved = try std.Io.Dir.path.join(arena, &.{ resolved_folder, std.Io.Dir.path.basename(trust_path) });
-    if (std.ascii.eqlIgnoreCase(target, resolved)) return true;
+    if (name_fold.eql(target, resolved)) return true;
     // A trust file fx cannot resolve, such as behind a folder it may not search, could be any file:
     // `control_file_targets.classify` makes every target `unchecked` then, so the change needs the person.
     const resolved_file = pathing.resolveAbsoluteCreateTargetPath(arena, trust_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
-    return std.ascii.eqlIgnoreCase(target, resolved_file);
+    return name_fold.eql(target, resolved_file);
 }
 
 /// The control dir's root (`--control-dir`), absolute, or empty when it is
@@ -470,9 +472,7 @@ fn controlRootPlace(alloc: std.mem.Allocator, target: []const u8) !ControlRootPl
         return .unchecked;
     };
     const trimmed = std.mem.trimEnd(u8, resolved, "/");
-    if (target.len < trimmed.len) return .outside;
-    if (!std.ascii.eqlIgnoreCase(target[0..trimmed.len], trimmed)) return .outside;
-    if (target.len == trimmed.len or target[trimmed.len] == '/') return .inside;
+    if (name_fold.eql(target, trimmed) or name_fold.isInside(trimmed, target)) return .inside;
     return .outside;
 }
 
@@ -1206,6 +1206,41 @@ test "the hooks trust file is refused as a file-mutation target, and a file besi
     defer beside.deinit(alloc);
 }
 
+test "the hooks trust file named with letters a file system reads as its ASCII name is refused" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    for ([_][]const u8{ ".fx/hook\u{17F}-trust.json", ".fx/hooks-tru\u{FB06}.json", ".fx/hoo\u{212A}s-trust.json", ".fx/hooks-tr\u{200C}ust.json" }) |path| {
+        switch (try prepareFileMutationTargets(alloc, home, testWriteMutationInput(path))) {
+            .target_resolution_failure => |failure| try std.testing.expectEqual(
+                file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+                failure,
+            ),
+            .prepared => |value| {
+                var prepared = value;
+                prepared.deinit(alloc);
+                std.debug.print("path {s}\n", .{path});
+                return error.TestExpectedRefusal;
+            },
+        }
+    }
+    // A fullwidth letter is another name, so the file is not the trust file.
+    var other = switch (try prepareFileMutationTargets(alloc, home, testWriteMutationInput(".fx/hook\u{FF53}-trust.json"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer other.deinit(alloc);
+}
+
 test "a hooks trust file that is a symlink is refused at the file it points to" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1458,6 +1493,40 @@ test "no file tool writes inside the control dir, and a file beside it is writte
     }
     // A name that only starts like the root is not inside it.
     var beside = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("ctrl-notes.txt"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer beside.deinit(alloc);
+}
+
+test "no file tool writes inside the control dir named with letters a file system reads as its ASCII name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    try tmp.dir.createDirPath(io_mod.getIo(), "tasks");
+    const root = try std.Io.Dir.path.join(alloc, &.{ workspace, "tasks" });
+    defer alloc.free(root);
+    try protectControlRoot(root);
+    defer control_root_len = 0;
+
+    for ([_][]const u8{ "ta\u{17F}ks/inbox/cmd-1.json", "ta\u{17F}\u{212A}s/wait.json", "task\u{17F}/wait.json" }) |path| {
+        switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
+            .target_resolution_failure => |failure| try std.testing.expectEqual(
+                file_mutation_contract.FileTargetResolutionFailure.control_dir,
+                failure,
+            ),
+            .prepared => |value| {
+                var prepared = value;
+                prepared.deinit(alloc);
+                std.debug.print("path {s}\n", .{path});
+                return error.TestExpectedRefusal;
+            },
+        }
+    }
+    // A name that only starts like the root, after folding, is not inside it.
+    var beside = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput("ta\u{17F}ks-notes.txt"))) {
         .target_resolution_failure => return error.TestUnexpectedResult,
         .prepared => |value| value,
     };
