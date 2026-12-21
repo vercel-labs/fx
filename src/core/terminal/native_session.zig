@@ -1877,10 +1877,8 @@ const Session = struct {
     }
 
     fn launchNative(self: *Session, request: contracts.StartRequest) !void {
-        var invocation = try shell_resolver.resolve(
-            null,
-            pinnedShell(request.shell, self.shell),
-        );
+        const pinned = pinnedShell(request.shell, self.shell);
+        var invocation = try shell_resolver.resolve(null, pinned);
 
         var nonce_bytes: [16]u8 = undefined;
         io_mod.getIo().random(&nonce_bytes);
@@ -1909,7 +1907,15 @@ const Session = struct {
 
         const executable = try self_exe.pathForPeerReexec(self.alloc);
         defer self.alloc.free(executable);
-        const bootstrap = try shell_resolver.buildBootstrap(
+        const path_restore = if (!pinned.executable.clean_start)
+            if (io_mod.getenv("PATH")) |inherited|
+                try shell_resolver.formatPathResetRestore(self.alloc, inherited)
+            else
+                null
+        else
+            null;
+        defer if (path_restore) |snippet| self.alloc.free(snippet);
+        const bootstrap = try shell_resolver.buildBootstrapWithPathRestore(
             self.alloc,
             shell_resolver.shellKind(invocation.path) orelse return error.UnsupportedShell,
             executable,
@@ -1918,6 +1924,7 @@ const Session = struct {
             command_path,
             request.identity,
             request.environment,
+            path_restore,
         );
         defer self.alloc.free(bootstrap);
         const source_command = try shell_resolver.buildSourceCommand(

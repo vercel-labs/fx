@@ -942,9 +942,9 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     var environment = if (request.environ) |given| try given.clone(scratch) else try io_mod.cloneEnvironMap(scratch);
     child_env.removeBridgeNames(&environment, .{ .identity = experiments.on(.child_cooperation) });
 
-    // The capture runs an interactive login shell. Without its own session
-    // it would share fx's controlling terminal, stop on job control, and its
-    // startup files could write over the fx interface.
+    // The capture runs a login shell (interactive for zsh, non-interactive for
+    // bash). Without its own session it would share fx's controlling terminal,
+    // stop on job control, and its startup files could write over the fx interface.
     var session = command_runner.spawnDetachedSession(
         scratch,
         invocation.argv(),
@@ -988,46 +988,20 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
             return .{ .failed = .incomplete };
         },
     };
-    try preserveInheritedPath(scratch, generation, environment.get("PATH"));
+    if (environment.get("PATH")) |inherited| {
+        if (generation.environ.get("PATH")) |captured| {
+            if (try shell_resolver.restoredPathForReset(scratch, inherited, captured)) |restored| {
+                defer scratch.free(restored);
+                try generation.environ.put("PATH", restored);
+            }
+        }
+    }
     debug_trace.logf("core", "shell snapshot capture payload parsed env_entries={d} names={d} replay_bytes={d}", .{
         generation.environ.count(),
         generation.names.count(),
         generation.replay.len,
     });
     return .{ .ready = generation };
-}
-
-// Appends absolute entries from the process's inherited PATH that the login
-// shell's startup files dropped (for example Debian /etc/profile resetting
-// PATH for root inside a container). Captured startup order stays first.
-fn preserveInheritedPath(scratch: Allocator, generation: *Generation, inherited: ?[]const u8) Allocator.Error!void {
-    const inherited_path = inherited orelse return;
-    if (inherited_path.len == 0) return;
-    const delimiter = std.Io.Dir.path.delimiter;
-    const captured_path = generation.environ.get("PATH") orelse "";
-
-    var merged: std.ArrayList(u8) = .empty;
-    defer merged.deinit(scratch);
-    try merged.appendSlice(scratch, captured_path);
-
-    var added = false;
-    var iter = std.mem.splitScalar(u8, inherited_path, delimiter);
-    while (iter.next()) |entry| {
-        if (entry.len == 0 or !std.Io.Dir.path.isAbsolute(entry)) continue;
-        if (pathContainsEntry(merged.items, delimiter, entry)) continue;
-        if (merged.items.len != 0) try merged.append(scratch, delimiter);
-        try merged.appendSlice(scratch, entry);
-        added = true;
-    }
-    if (added) try generation.environ.put("PATH", merged.items);
-}
-
-fn pathContainsEntry(path_value: []const u8, delimiter: u8, target: []const u8) bool {
-    var iter = std.mem.splitScalar(u8, path_value, delimiter);
-    while (iter.next()) |entry| {
-        if (std.mem.eql(u8, entry, target)) return true;
-    }
-    return false;
 }
 
 fn traceSupervisorExit(pid: std.posix.pid_t, term: std.process.Child.Term) void {
@@ -1700,6 +1674,10 @@ const TestFile = struct { path: []const u8, data: []const u8 };
 /// gets a `.bash_profile` that sources it. The caller destroys the returned
 /// generation.
 fn captureRealShell(shell_path: []const u8, files: []const TestFile) !*Generation {
+    return captureRealShellWithPath(shell_path, "/usr/bin:/bin", files);
+}
+
+fn captureRealShellWithPath(shell_path: []const u8, inherited_path: []const u8, files: []const TestFile) !*Generation {
     std.Io.Dir.accessAbsolute(io_mod.getIo(), shell_path, .{}) catch return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1718,7 +1696,7 @@ fn captureRealShell(shell_path: []const u8, files: []const TestFile) !*Generatio
     var environ = Environ.Map.init(scratch);
     try environ.put("HOME", home);
     try environ.put("ZDOTDIR", home);
-    try environ.put("PATH", "/usr/bin:/bin");
+    try environ.put("PATH", inherited_path);
     try environ.put("TERM", "dumb");
 
     const outcome = captureWithShell(.{ .shell_path = shell_path, .cwd = home, .environ = &environ });
@@ -1775,22 +1753,6 @@ test "snapshot capture reads a real zsh login shell" {
     );
 }
 
-test "snapshot capture preserves inherited PATH entries dropped by startup files" {
-    const generation = try Generation.create();
-    defer generation.destroy();
-    try generation.environ.put("PATH", "/opt/fx-snapshot-marker/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-
-    try preserveInheritedPath(
-        testing.allocator,
-        generation,
-        "/root/.local/bin:/go/bin:/usr/local/go/bin:/usr/bin::relative/bin:/go/bin",
-    );
-    try testing.expectEqualStrings(
-        "/opt/fx-snapshot-marker/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:/go/bin:/usr/local/go/bin",
-        generation.environ.get("PATH").?,
-    );
-}
-
 test "snapshot capture reads a real bash login shell" {
     try expectRealCapture(
         "/bin/bash",
@@ -1801,6 +1763,31 @@ test "snapshot capture reads a real bash login shell" {
             "alias fxll='echo alias-ok'\n" ++
             "fx_snapshot_function() { echo function-ok; }\n",
     );
+}
+
+test "snapshot capture restores inherited PATH only on exact system reset" {
+    if (comptime !isSupported()) return error.SkipZigTest;
+    const inherited = "/opt/fx-venv/bin:/go/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin";
+    const reset_script = "export PATH=\"" ++ shell_resolver.system_root_default_path ++ "\"\n";
+    for ([_][]const u8{ "/bin/bash", "/bin/zsh" }) |shell_path| {
+        const rc = if (std.mem.endsWith(u8, shell_path, "bash")) ".bash_profile" else ".zshrc";
+        const reset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = reset_script }});
+        defer reset_gen.destroy();
+        const restored = reset_gen.environ.get("PATH").?;
+        try testing.expect(std.mem.startsWith(u8, restored, "/opt/fx-venv/bin:/go/bin:/usr/local/go/bin:"));
+
+        const switched_gen = try captureRealShellWithPath(
+            shell_path,
+            inherited,
+            &.{.{ .path = rc, .data = "export PATH=\"/opt/fx-base/bin:/usr/bin:/bin\"\n" }},
+        );
+        defer switched_gen.destroy();
+        try testing.expectEqualStrings("/opt/fx-base/bin:/usr/bin:/bin", switched_gen.environ.get("PATH").?);
+
+        const unset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = "unset PATH\n" }});
+        defer unset_gen.destroy();
+        try testing.expectEqual(@as(?[]const u8, null), unset_gen.environ.get("PATH"));
+    }
 }
 
 // A wrapper such as Socket Firewall's `pnpm` calls a helper whose name starts

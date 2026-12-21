@@ -1033,7 +1033,15 @@ pub fn executeCommandInEnvironment(
         },
         else => {},
     }
-    const invocation = try shell_resolver.capturedInvocation(scratch, environment, command);
+    const effective_command = switch (environment) {
+        .user => blk: {
+            const inherited = io_mod.getenv("PATH") orelse break :blk command;
+            const prelude = try shell_resolver.formatPathResetRestore(scratch, inherited) orelse break :blk command;
+            break :blk try std.mem.concat(scratch, u8, &.{ prelude, command });
+        },
+        else => command,
+    };
+    const invocation = try shell_resolver.capturedInvocation(scratch, environment, effective_command);
     debug_trace.logf(
         "core",
         "command runner explicit environment={s} shell={s}",
