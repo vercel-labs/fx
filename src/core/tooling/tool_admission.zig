@@ -3231,6 +3231,44 @@ pub fn requestPreparedFileMutationPermissionOutcome(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
 ) !command_admission.PermissionOutcome {
+    // A root passes the session's saved rules as a provider: they are read
+    // here, as `requestPermissionOutcomeWithName` reads them, so a saved deny
+    // or allow decides a prepared change as it decides any other call.
+    if (input.session_permission_state == null) {
+        if (input.session_permission_state_provider) |provider| {
+            var snapshot = try provider.snapshot(arena);
+            defer snapshot.deinit(arena);
+            var resolved = input;
+            resolved.session_permission_state = &snapshot;
+            resolved.session_permission_state_provider = null;
+            return requestPreparedFileMutationPermissionOutcomeResolved(
+                resolved,
+                arena,
+                call,
+                prepared,
+                permission_mode,
+                local_grants,
+            );
+        }
+    }
+    return requestPreparedFileMutationPermissionOutcomeResolved(
+        input,
+        arena,
+        call,
+        prepared,
+        permission_mode,
+        local_grants,
+    );
+}
+
+fn requestPreparedFileMutationPermissionOutcomeResolved(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    prepared: *PreparedFileMutationCall,
+    permission_mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+) !command_admission.PermissionOutcome {
     return requestFileMutationPermissionOutcomeFromAdmission(
         input,
         arena,
@@ -11550,6 +11588,81 @@ test "hook ask prompts over a saved-session allow for a file change" {
         else => return error.TestExpectedEqual,
     };
     try std.testing.expect(authorization.prepared != null);
+}
+
+test "a prepared file change follows the saved session rules a root reads through its provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, "note.txt" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}",
+        .{target_path},
+    );
+    const call = ToolCall{
+        .id = "root-prepared-session-write",
+        .name = "write_file",
+        .arguments_json = arguments_json,
+    };
+    const identity = try preparePermissionStateAction(input, arena, call);
+
+    // A root's tool context passes the session's saved rules as a provider
+    // that admission reads when it decides, not as a loaded state
+    // (`tool_runtime.Context.admissionInput`).
+    const Saved = struct {
+        fn snapshot(raw: *anyopaque, snapshot_alloc: Allocator) anyerror!session_permission_state.State {
+            const saved: *const session_permission_state.State = @ptrCast(@alignCast(raw));
+            return session_permission_state.dupe(snapshot_alloc, saved.*);
+        }
+    };
+    for ([_]session_permission_state.Decision{ .deny, .allow }) |decision| {
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(alloc);
+        var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+            .key = identity.key,
+            .display_identity = identity.display_identity,
+            .decision = decision,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+        defer state.deinit(alloc);
+        var root_input = input;
+        root_input.session_permission_state = null;
+        root_input.session_permission_state_provider = .{ .context = &state, .snapshot_fn = Saved.snapshot };
+
+        var prepared = switch (try prepareFileMutationCall(arena, call, .{
+            .tool_registry = root_input.tool_registry,
+            .workspace_root = workspace,
+        })) {
+            .prepared => |value| value,
+            .tool_failure, .not_file_mutation => return error.TestExpectedPreparedFileMutation,
+        };
+        const prompts_before = recording.calls;
+        const outcome = try requestPreparedFileMutationPermissionOutcome(root_input, arena, call, &prepared, .ask, &.{});
+        // The saved rule decides the exact change, with no prompt, as it
+        // does for a subagent's prepared change and for an unprepared one.
+        try std.testing.expectEqual(prompts_before, recording.calls);
+        try std.testing.expectEqual(
+            if (decision == .deny) ToolPermissionDecision.policy_denied else ToolPermissionDecision.once,
+            outcome.decision,
+        );
+    }
 }
 
 test "hook allow approves a file change with no prompt" {
