@@ -3567,27 +3567,29 @@ test "closed full transcript skips prewarm while a reply streams and resumes whe
     defer runtime.deinit(alloc);
     _ = try runtime.appendRawTranscriptEntryClassified(alloc, "prior line\n", .unknown_raw);
 
+    // Prewarm while idle installs a page for the prior history.
+    _ = try awaitFullTranscriptPageForTest(&runtime);
+    try std.testing.expect(runtime.fullTranscriptPreparedForOpen());
+
     var events = [_]assistant_presentation.Event{.{ .text = @constCast("streaming reply") }};
     transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &events));
 
+    // Closed prewarm is skipped while the reply streams, and the stale idle
+    // page is not treated as ready for an open request.
     try runtime.prewarmFullTranscriptPage(null, null);
     try std.testing.expect(!runtime.full_transcript_page_load.busy());
+    try std.testing.expect(!runtime.fullTranscriptPreparedForOpen());
 
-    // Opening Ctrl+O explicitly mid-stream must still start loading immediately.
+    // Opening Ctrl+O explicitly mid-stream must build a fresh page with the live tail.
     try std.testing.expect(!runtime.requestFullTranscriptOpen());
-    try runtime.prewarmFullTranscriptPage(null, null);
-    try std.testing.expect(runtime.full_transcript_page_load.busy());
-    runtime.full_transcript_page_load.cancelActive();
+    _ = try awaitFullTranscriptPageForTest(&runtime);
+    try std.testing.expect(runtime.takeReadyFullTranscriptOpen());
+    try std.testing.expect(std.mem.find(
+        u8,
+        runtime.full_transcript_installed_page.?.prepared_window.?.source.bytes,
+        "streaming reply",
+    ) != null);
     runtime.closeFullTranscriptState();
-    while (runtime.full_transcript_page_load.busy()) {
-        if (runtime.full_transcript_page_load.task) |task| {
-            if (task.future) |*future| {
-                future.await(io_mod.getIo());
-                task.future = null;
-            }
-        }
-        _ = try runtime.pollFullTranscriptPageLoad();
-    }
 
     // Once the reply finishes and the tail clears, closed prewarm runs again.
     runtime.clearAssistantTail(alloc);
@@ -18373,7 +18375,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn markTranscriptTailDirty(self: *TranscriptRuntime) void {
         self.assistant_tail_revision +%= 1;
-        self.markTranscriptContentPaint();
+        self.markTranscriptContentDirty();
     }
 
     pub fn markTranscriptStructureDirty(self: *TranscriptRuntime) void {
