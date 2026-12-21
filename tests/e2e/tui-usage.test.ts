@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import {
   fakeGatewayFinalText,
   isComposerLine,
@@ -87,8 +87,8 @@ async function composerAfterDown(active: TmuxSession): Promise<string> {
 }
 
 /** `chat` answers model requests; without it, a model request fails. */
-function start(prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function start(_prefix: string, options: UsageFakeOptions, chat?: (body: string) => Response | Promise<Response>) {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   mkdirSync(home);
   const clock = join(root, "clock");

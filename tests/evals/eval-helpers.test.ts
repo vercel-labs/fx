@@ -21,6 +21,7 @@ import {
   fxEnvChanges,
   fxPaneEnvArgs,
   isFxChildEnv,
+  makeSkillFixtureRoot,
   PANE_OWN_ENV_KEYS,
   runEval,
   runTeardown,
@@ -382,7 +383,8 @@ describe("eval helpers", () => {
       isolatedHome = createIsolatedTestHome();
       evalHome = createEvalHome();
 
-      expect(isolatedHome.startsWith("/tmp/fx-test-home-")).toBe(true);
+      expect(isolatedHome.startsWith("/tmp/0-")).toBe(true);
+      expect(basename(isolatedHome)).toMatch(/^[0-9-]+$/);
       expect(evalHome.startsWith("/tmp/fx-eval-home-")).toBe(true);
       expect(evalHomes().has(basename(evalHome))).toBe(true);
       expect(homesBefore.has(basename(evalHome))).toBe(false);
@@ -464,9 +466,11 @@ describe("eval helpers", () => {
   test("fixture helpers remove temp roots and stop servers on a setup throw", async () => {
     const origServe = Bun.serve;
 
-    // 1. createConfiguredProviderFixture: throw in Bun.serve cleans /tmp/fx-test-home-*
+    const homeTag = `0-${process.pid}-`;
+
+    // 1. createConfiguredProviderFixture: throw in Bun.serve cleans /tmp/0-<pid>-*
     {
-      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-")));
+      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith(homeTag)));
       (Bun as unknown as { serve: typeof Bun.serve }).serve = (() => {
         throw new Error("forced-chat-completions-serve-fail");
       }) as unknown as typeof Bun.serve;
@@ -475,14 +479,14 @@ describe("eval helpers", () => {
       } finally {
         (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
       }
-      expect(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-") && !before.has(n))).toEqual([]);
+      expect(readdirSync("/tmp").filter((n) => n.startsWith(homeTag) && !before.has(n))).toEqual([]);
     }
 
-    // 2. Profile constructor (shell-sessions.ts): throw in mkdirSync cleans /tmp/fx-test-home-*
+    // 2. Profile constructor (shell-sessions.ts): throw in mkdirSync cleans /tmp/0-<pid>-*
     {
-      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-")));
+      const before = new Set(readdirSync("/tmp").filter((n) => n.startsWith(homeTag)));
       expect(() => new Profile("bad/nested/label")).toThrow("ENOENT");
-      expect(readdirSync("/tmp").filter((n) => n.startsWith("fx-test-home-") && !before.has(n))).toEqual([]);
+      expect(readdirSync("/tmp").filter((n) => n.startsWith(homeTag) && !before.has(n))).toEqual([]);
     }
 
     // 3. startRemoteSetupFixture: throw after startFakeVercelApi closes server port and removes dir
@@ -510,6 +514,24 @@ describe("eval helpers", () => {
         expect(open).toBe(false);
       }
       expect(readdirSync(tmpdir()).filter((n) => n.startsWith("fx-remote-setup-") && !before.has(n))).toEqual([]);
+    }
+  });
+
+  test("makeSkillFixtureRoot uses digit-and-hyphen names and rejects lettered prefixes", () => {
+    const first = makeSkillFixtureRoot();
+    const second = makeSkillFixtureRoot("1-", "/tmp");
+    try {
+      expect(first).not.toBe(second);
+      expect(existsSync(first)).toBe(true);
+      expect(existsSync(second)).toBe(true);
+      expect(basename(first)).toMatch(/^[0-9-]+$/);
+      expect(basename(second)).toMatch(/^1-[0-9-]+$/);
+      expect(second.startsWith("/tmp/") || second.startsWith("/private/tmp/")).toBe(true);
+      expect(() => makeSkillFixtureRoot("fx-skills-menu-many-")).toThrow(/digits and hyphens/);
+      expect(() => makeSkillFixtureRoot("fx-rename-menu-")).toThrow(/digits and hyphens/);
+    } finally {
+      rmSync(first, { recursive: true, force: true });
+      rmSync(second, { recursive: true, force: true });
     }
   });
 });
