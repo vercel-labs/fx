@@ -143,6 +143,51 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
     return .{ .control = if (settings) .settings else .none };
 }
 
+/// The file in fx's folder that holds the person's own rules for every session (`global-rules`).
+const guidance_files = [_][]const u8{"AGENTS.md"};
+
+/// The folders in fx's folder whose files fx offers every session as the person's own skills and mods.
+const guidance_folders = [_][]const u8{ "skills", "mods" };
+
+/// Whether `target`, a canonical path from the file tools' resolver, or `written`, the path as the agent wrote it, is
+/// one of the files fx reads from its folder as the person's own guidance for every session: `AGENTS.md`, or a file in
+/// `skills` or `mods`. These are not control files: the agent may change them, and no person is asked for that alone.
+/// In auto mode a change to one goes to the automatic review even when the file is new or in the workspace, so text
+/// that would steer later sessions is checked first (`tool_admission.zig`). The three forms `classify` reads count
+/// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` R4.2).
+pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const folder = (try fxFolder(arena)) orelse return false;
+    if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
+    if (isGuidancePlace(folder.resolved, target)) return true;
+    for (guidance_files) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
+        .resolved => |path| if (std.ascii.eqlIgnoreCase(path, target)) return true,
+        .nothing => {},
+        .unchecked => return true,
+    };
+    for (guidance_folders) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
+        .resolved => |path| if (isInside(path, target)) return true,
+        .nothing => {},
+        .unchecked => return true,
+    };
+    return false;
+}
+
+/// Whether `path` is a guidance file by its place under fx's folder `root`.
+fn isGuidancePlace(root: []const u8, path: []const u8) bool {
+    if (!isInside(root, path)) return false;
+    const rest = path[root.len + 1 ..];
+    for (guidance_files) |name| {
+        if (partsEqual(rest, &.{name})) return true;
+    }
+    for (guidance_folders) |name| {
+        if (isInsideFolderNamed(rest, name)) return true;
+    }
+    return false;
+}
+
 /// What `path` is by its place under fx's folder `root`, or null when it is not a control file's place.
 fn placeUnder(root: []const u8, path: []const u8) ?Control {
     const rest = name_fold.restInside(root, path) orelse return null;
@@ -153,6 +198,12 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     if (isProfileFile(rest)) return .person_only;
     if (isInsideFolderNamed(rest, person_only_folder)) return .person_only;
     return null;
+}
+
+fn isInside(folder: []const u8, target: []const u8) bool {
+    if (target.len <= folder.len) return false;
+    if (!std.ascii.eqlIgnoreCase(target[0..folder.len], folder)) return false;
+    return target[folder.len] == '/';
 }
 
 /// Whether `rest`, a path relative to fx's folder, lies inside its top folder `name`.
@@ -789,6 +840,42 @@ test "a control file or folder that is a symlink is the file it points to" {
             std.debug.print("path {s}\n", .{case.path});
             return err;
         };
+    }
+}
+
+test "guidance files count by their place and through symlinks, and are not control files" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/skills-real");
+    try fx.link(alloc, "home/dotfiles/skills-real", "home/.fx/skills", true);
+    try fx.link(alloc, "home/dotfiles/rules-not-yet.md", "home/.fx/AGENTS.md", false);
+
+    const Case = struct { path: []const u8, guides: bool };
+    for ([_]Case{
+        .{ .path = "home/.fx/AGENTS.md", .guides = true },
+        .{ .path = "home/.fx/agents.md", .guides = true },
+        .{ .path = "home/.fx/skills/release/SKILL.md", .guides = true },
+        .{ .path = "home/.fx/mods/.store/tools-0123456789abcdef/mod.json", .guides = true },
+        // A change straight to the file or folder a symlink leads to counts too.
+        .{ .path = "home/dotfiles/skills-real/release/SKILL.md", .guides = true },
+        .{ .path = "home/dotfiles/rules-not-yet.md", .guides = true },
+        // Names beside them, and the same names in a workspace, are not fx's guidance.
+        .{ .path = "home/.fx/skills.md", .guides = false },
+        .{ .path = "home/dotfiles/README.md", .guides = false },
+        .{ .path = "workspace/AGENTS.md", .guides = false },
+        .{ .path = "workspace/.fx/skills/build/SKILL.md", .guides = false },
+    }) |case| {
+        const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, case.path });
+        defer alloc.free(target);
+        std.testing.expectEqual(case.guides, try guidesAgent(alloc, null, target)) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+        // A guidance file is the review's to check, not the person's: it is no control file.
+        try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, case.path));
     }
 }
 

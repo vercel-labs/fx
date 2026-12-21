@@ -985,6 +985,9 @@ const App = struct {
             app_secret_store,
             auth_mode,
         );
+        // Wired here rather than only in `run` so a resume prewarm started
+        // during init also wakes the loop when it finishes.
+        app.auth.wakeLoopOnPromptRefresh(shell_runtime.wakeLoop);
         app.usage_dashboard = usage.Dashboard.init(
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
@@ -2206,7 +2209,10 @@ const App = struct {
             .open_ui_waiting = self.openUiWaitingForBackground(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
-            .draft_wake_ms = self.main_agent.session_persistence.draft.wakeMs(io_mod.milliTimestamp()),
+            .draft_wake_ms = if (comptime host_profile.durable_sessions)
+                SessionAppRuntime.draftWakeMs(self, io_mod.milliTimestamp())
+            else
+                null,
         };
     }
 
@@ -15870,6 +15876,243 @@ test "a secret key field over main's draft never reaches the draft file, at a ti
     try sendTerminalBytes(&app, "\x1b[27u");
     try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
     try std.testing.expect(!app.auth.picker_active);
+}
+
+test "poll timeout stays idle while a secret entry holds the composer over an unsaved draft, and saves once it closes" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    const login_flow = @import("core/auth/login_flow.zig");
+    const oauth = @import("core/auth/oauth.zig");
+    const DummySignIn = struct {
+        fn poll(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: oauth_transport.Provider,
+            _: oauth.Metadata,
+            _: []const u8,
+            _: []const u8,
+            _: *std.atomic.Value(bool),
+            _: std.Io.Clock.Timestamp,
+        ) !oauth.PollResult {
+            return .pending;
+        }
+        fn submit(_: ?*anyopaque, _: Allocator, _: []const u8) !void {}
+        fn prepared(a: Allocator) !login_flow.PreparedLogin {
+            const issuer = try a.dupe(u8, "https://issuer.test");
+            errdefer a.free(issuer);
+            const auth_endpoint = try a.dupe(u8, "https://issuer.test/authorize");
+            errdefer a.free(auth_endpoint);
+            const token_endpoint = try a.dupe(u8, "https://issuer.test/token");
+            errdefer a.free(token_endpoint);
+            const device_code = try a.dupe(u8, "device-code");
+            errdefer a.free(device_code);
+            const user_code = try a.dupe(u8, "");
+            errdefer a.free(user_code);
+            const verification_uri = try a.dupe(u8, "https://issuer.test/authorize");
+            errdefer a.free(verification_uri);
+            const client_id = try a.dupe(u8, "client-id");
+            errdefer a.free(client_id);
+            return .{
+                .metadata = .{
+                    .issuer = issuer,
+                    .device_authorization_endpoint = auth_endpoint,
+                    .token_endpoint = token_endpoint,
+                },
+                .device = .{
+                    .device_code = device_code,
+                    .user_code = user_code,
+                    .verification_uri = verification_uri,
+                    .expires_in = 300,
+                    .interval = 1,
+                },
+                .client_id = client_id,
+            };
+        }
+    };
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer app.main_agent.pending_images.deinit(alloc);
+    defer app.clearPendingImages(&app.main_agent);
+    defer app.auth.deinit(alloc);
+    defer app.auth.closePicker(alloc);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    // 1. Inline Google API key prompt (key_field_open = true) opened within
+    // quiet_ms of typing: loop must sleep at idle_ms instead of polling 0 ms.
+    try app.input_runtime.edit_state.setText(alloc, "main draft v2");
+    draftTick(&app);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+    try handlers.open_google_api_key_picker(handlers.ctx);
+    app.shell.render_requests.clearReason(.footer);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTick(&app);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // Closing the key field restores the draft and lets the overdue save land.
+    try sendTerminalBytes(&app, "\x1b[27u");
+    try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+    try std.testing.expect(!app.auth.picker_active);
+    draftTicksUntilIdle(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try lab.expectDraft(&app, "main draft v2");
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // 2. Direct inline key field (as from `/provider vercel api-key`),
+    // staged `/login` API key entry, and sign-in code entry must all sleep.
+    try app.input_runtime.edit_state.setText(alloc, "/provider vercel api-key ");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    app.input_runtime.picker.key_field_open = true;
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.input_runtime.picker.key_field_open = false;
+
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .api_key;
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.auth.picker_active = false;
+    app.auth.picker_stage = .provider;
+
+    try std.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, try DummySignIn.prepared(alloc), .{
+        .poll = .{ .poll_device_token = DummySignIn.poll },
+        .submit_manual_code = DummySignIn.submit,
+    }));
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .sign_in;
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+    try std.testing.expect(app.auth.signInCodeEntryActive());
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.auth.closePicker(alloc);
+}
+
+test "poll timeout stays active while a draft task finishes under a secret entry, then sleeps" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(alloc, "main draft v2");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTick(&app);
+    try std.testing.expect(saver.busy());
+
+    app.input_runtime.picker.key_field_open = true;
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    draftTicksUntilIdle(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expect(!saver.busy());
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.input_runtime.picker.key_field_open = false;
+}
+
+test "poll timeout stays idle when no writable session or draft move can save an overdue draft" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    var once: testing_allocator.OneShotFailure = .{ .child = alloc, .fail_index = std.math.maxInt(usize) };
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(once.allocator(), lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(app.alloc, "overdue draft");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    // Without a writable v2 session (such as a read-only resume), collectDraft
+    // cannot save, so the loop must sleep.
+    const saved_v2 = app.main_agent.session_persistence.v2;
+    {
+        app.main_agent.session_persistence.v2 = null;
+        defer app.main_agent.session_persistence.v2 = saved_v2;
+        draftTick(&app);
+        app.shell.render_requests.clearReason(.footer);
+        try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    }
+
+    // When moving to a new session fails, bindsAnother stays true for the new
+    // key and the old binding's overdue write must not spin the loop.
+    const next_v2 = try testExitSession(alloc, &lab.store, lab.home, true);
+    app.main_agent.session_persistence.v2 = next_v2;
+    defer {
+        app.main_agent.session_persistence.v2 = saved_v2;
+        next_v2.close();
+    }
+    once.fail_index = once.index;
+    draftTick(&app);
+    try std.testing.expect(once.induced);
+    try std.testing.expect(saver.bindsAnother(next_v2.draftKey()));
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+}
+
+test "poll timeout stays idle when reading an overdue draft fails, and saves after the next edit" {
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    const draft_saver = @import("core/session/draft_saver.zig");
+    var once: testing_allocator.OneShotFailure = .{ .child = std.testing.allocator, .fail_index = std.math.maxInt(usize) };
+    const alloc = once.allocator();
+    var lab: DraftTestLab = undefined;
+    try lab.init(std.testing.allocator);
+    defer lab.deinit(std.testing.allocator);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(alloc, "draft that fails read");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    // Fail `own_draft.read` when saveDue is true.
+    once.fail_index = once.index;
+    draftTick(&app);
+    try std.testing.expect(once.induced);
+    try std.testing.expect(!saver.busy());
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // A later edit notes the new text and saves normally.
+    try app.input_runtime.edit_state.setText(alloc, "draft after retry");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "draft after retry");
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
 }
 
 test "a menu that sets main's draft aside in the input runtime leaves the saved draft on disk" {
