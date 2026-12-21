@@ -1150,35 +1150,67 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 const liveSessions = new Set<TmuxSession>();
 // Shared servers where TmuxSession.create disabled `exit-empty` so ending the
 // last session never tears down the server out from under the next new-session.
-// Re-armed in killLiveTmuxSessions and on process exit so no idle server
-// outlives the process (R3.9).
+// Re-armed in killLiveTmuxSessions, on process exit, and on SIGINT/SIGTERM so
+// no idle server outlives the process (R3.9).
 const keepAliveServers = new Set<string>();
+const TERMINATION_SIGNALS = ["SIGINT", "SIGTERM"] as const;
+type TerminationSignal = (typeof TERMINATION_SIGNALS)[number];
 let keepAliveExitHookRegistered = false;
+let keepAliveSignalHooksRegistered = false;
+
+function unregisterTerminationSignalHooks(): void {
+  if (!keepAliveSignalHooksRegistered) return;
+  keepAliveSignalHooksRegistered = false;
+  for (const signal of TERMINATION_SIGNALS) {
+    process.off(signal, onTerminationSignal);
+  }
+}
+
+function rearmAllKeepAliveServers(): void {
+  for (const name of [...keepAliveServers]) {
+    rearmServerExitEmpty(name);
+  }
+  unregisterTerminationSignalHooks();
+}
+
+function onTerminationSignal(signal: TerminationSignal): void {
+  rearmAllKeepAliveServers();
+  if (process.listenerCount(signal) === 0) {
+    process.kill(process.pid, signal);
+  }
+}
 
 function trackKeepAliveServer(server: string): void {
   keepAliveServers.add(server);
-  if (keepAliveExitHookRegistered) return;
-  keepAliveExitHookRegistered = true;
-  process.once("exit", () => {
-    for (const name of [...keepAliveServers]) {
-      rearmServerExitEmpty(name);
+  if (!keepAliveExitHookRegistered) {
+    keepAliveExitHookRegistered = true;
+    process.once("exit", rearmAllKeepAliveServers);
+  }
+  if (!keepAliveSignalHooksRegistered) {
+    keepAliveSignalHooksRegistered = true;
+    for (const signal of TERMINATION_SIGNALS) {
+      process.on(signal, onTerminationSignal);
     }
-  });
+  }
 }
 
 function rearmServerExitEmpty(server: string): boolean {
   keepAliveServers.delete(server);
+  let stillRunning = false;
   try {
     tmux(["set-option", "-s", "exit-empty", "on"], { ...TMUX_STOP_CALL_OPTIONS, server });
-    return true;
+    stillRunning = true;
   } catch (err) {
     const stderr = String((err as { stderr?: unknown }).stderr ?? "");
-    return !tmuxReportsServerGone(stderr);
+    stillRunning = !tmuxReportsServerGone(stderr);
   }
+  if (keepAliveServers.size === 0) {
+    unregisterTerminationSignalHooks();
+  }
+  return stillRunning;
 }
 
-async function releaseKeepAliveServer(server: string): Promise<void> {
-  if (!rearmServerExitEmpty(server)) return;
+async function waitForServerExitOrSession(server: string): Promise<void> {
   const deadline = Date.now() + TMUX_SERVER_EXIT_WAIT_MS;
   while (Date.now() < deadline) {
     try {
@@ -1192,8 +1224,14 @@ async function releaseKeepAliveServer(server: string): Promise<void> {
       const stderr = String((err as { stderr?: unknown }).stderr ?? "");
       if (tmuxReportsServerGone(stderr)) return;
     }
+    // tmux daemonizes its server and emits no exit event, so poll until its socket is gone or another session is listed.
     await sleep(10);
   }
+}
+
+async function releaseKeepAliveServer(server: string): Promise<void> {
+  if (!rearmServerExitEmpty(server)) return;
+  await waitForServerExitOrSession(server);
 }
 
 /// Builds the `tmux new-session` command, credential `-e` flags, and private
@@ -2294,21 +2332,7 @@ export class TmuxSession {
     this.killed = true;
 
     if (!keepAliveServers.has(this.server)) {
-      const deadline = Date.now() + TMUX_SERVER_EXIT_WAIT_MS;
-      while (Date.now() < deadline) {
-        try {
-          execFileSync(
-            "tmux",
-            this.tmuxArgs(["list-sessions", "-F", "#{session_name}"]),
-            TMUX_STOP_CALL_OPTIONS,
-          );
-          break;
-        } catch (err) {
-          const stderr = String((err as { stderr?: unknown }).stderr ?? "");
-          if (tmuxReportsServerGone(stderr)) break;
-          await sleep(25);
-        }
-      }
+      await waitForServerExitOrSession(this.server);
     }
     rmSync(this.exitStatusPath, { force: true });
     rmSync(this.launchScriptPath, { force: true });

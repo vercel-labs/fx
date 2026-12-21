@@ -202,10 +202,18 @@ tmuxTest("starting a session on a shared server does not race with the last sess
 
     // Path 2: last session exits on its own (as /quit does) as new-session runs.
     for (let i = 0; i < 20; i++) {
-      const delaySec = ((i % 5) * 0.002).toFixed(3);
-      first = await TmuxSession.create({ cmd: `sh -c "sleep ${delaySec}"`, startupWaitMs: 0, socketName });
-      await Bun.sleep(i % 8);
+      const gate = `fx-race-go-${process.pid}-${i}`;
+      first = await TmuxSession.create({
+        cmd: `printf READY && exec ${tmuxShellCommand(["wait-for", gate], socketName)}`,
+        startupWaitMs: 0,
+        socketName,
+      });
+      await first.waitForText("READY", 5_000);
+      const releaser = Bun.spawn(tmuxArgv(["wait-for", "-S", gate], socketName), {
+        stdio: ["ignore", "pipe", "pipe"],
+      });
       second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+      await releaser.exited;
       expect(second.isAlive()).toBe(true);
       await first.kill();
       first = undefined;
@@ -259,6 +267,83 @@ tmuxTest("killLiveTmuxSessions skips kill-session for ended sessions on an empty
     await stopSessionsAndServer(socketName, second, first);
   }
 });
+
+// SIGTERM and SIGINT do not fire Node/Bun's "exit" event, so kept-alive shared
+// servers must re-arm exit-empty on those signals and preserve the default
+// signal termination when no other listener handles the signal (R3.9).
+tmuxTest("a process terminated by SIGTERM or SIGINT stops its idle kept-alive tmux server", async () => {
+  const helperUrl = pathToFileURL(join(import.meta.dir, "tmux-helpers.ts")).href;
+  const runChild = async (socketName: string, extraAfterCreate: string, signal: "SIGTERM" | "SIGINT") => {
+    const script = [
+      `import { TmuxSession } from ${JSON.stringify(helperUrl)};`,
+      `const session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: ${JSON.stringify(socketName)} });`,
+      "await session.kill();",
+      extraAfterCreate,
+      'process.stdout.write("READY\\n");',
+      "process.stdin.resume();",
+    ].join("\n");
+    const child = Bun.spawn([process.execPath, "-e", script], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const reader = child.stdout.getReader();
+      const decoder = new TextDecoder();
+      let stdout = "";
+      while (!stdout.includes("READY\n")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      expect(stdout).toContain("READY\n");
+      expect(tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName })).toBe(0);
+      child.kill(signal);
+      const exitCode = await child.exited;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        stdout += decoder.decode(value, { stream: true });
+      }
+      const stderr = await new Response(child.stderr).text();
+      return { exitCode, signalCode: child.signalCode, stdout, stderr };
+    } finally {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+  };
+
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    const socketName = `fx-sig-${signal.toLowerCase()}-${process.pid}-${Date.now().toString(36)}`;
+    try {
+      const result = await runChild(socketName, "", signal);
+      expect(result.signalCode, result.stderr).toBe(signal);
+      expect(await waitForCondition(() => tmuxStatus(["list-sessions"], { stdio: "pipe", server: socketName }) !== 0, 5_000)).toBe(true);
+    } finally {
+      try {
+        tmux(["kill-server"], { stdio: "pipe", server: socketName });
+      } catch {}
+    }
+  }
+
+  // When another listener handles SIGTERM, cleanup still re-arms exit-empty
+  // without overriding the caller's signal handler.
+  const handledSocket = `fx-sig-handled-${process.pid}-${Date.now().toString(36)}`;
+  try {
+    const result = await runChild(
+      handledSocket,
+      'process.on("SIGTERM", () => { process.stdout.write("CALLER_HANDLED\\n"); process.exit(42); });',
+      "SIGTERM",
+    );
+    expect(result.exitCode, result.stderr).toBe(42);
+    expect(result.signalCode).toBeNull();
+    expect(result.stdout).toContain("CALLER_HANDLED\n");
+    expect(await waitForCondition(() => tmuxStatus(["list-sessions"], { stdio: "pipe", server: handledSocket }) !== 0, 5_000)).toBe(true);
+  } finally {
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: handledSocket });
+    } catch {}
+  }
+}, 30_000);
 
 // A kill that throws skips no later kill, the server still goes,
 // and the caller gets the first kill's own error.
