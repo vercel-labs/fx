@@ -450,8 +450,30 @@ function fileMarkerCount(path: string, marker: string): number {
   return countOccurrences(readFileSync(path, "utf8"), marker);
 }
 
+let skillFixtureRootSeq = 0;
+
+// Skill search matches `Skill.path` too (`skillMatch` in
+// `src/core/skills/skill_runtime.zig`), so a random alphanumeric `mkdtempSync`
+// suffix like `hJfMaN` makes `$man` match every skill in the fixture. Use a
+// digit-only suffix so the random part never matches alphabetic skill queries.
+function makeSkillFixtureRoot(prefix: string): string {
+  const base = realpathSync(tmpdir());
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const suffix = `${process.pid}-${Date.now()}-${++skillFixtureRootSeq}-${attempt}`;
+    const candidate = join(base, `${prefix}${suffix}`);
+    try {
+      mkdirSync(candidate);
+      return realpathSync(candidate);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+  }
+  throw new Error(`Could not create unique fixture directory for ${prefix}`);
+}
+
 function createSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skills-menu-")));
+  const root = makeSkillFixtureRoot("fx-skills-menu-");
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -481,7 +503,7 @@ function createSkillsMenuFixture() {
 }
 
 function createSkillRankingFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skill-rank-")));
+  const root = makeSkillFixtureRoot("fx-skill-rank-");
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -502,7 +524,7 @@ function createSkillRankingFixture() {
 }
 
 function createLinkedSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-linked-skills-menu-")));
+  const root = makeSkillFixtureRoot("fx-linked-skills-menu-");
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -527,7 +549,7 @@ function createLinkedSkillsMenuFixture() {
 }
 
 function createLinkedMetadataSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-linked-skill-metadata-menu-")));
+  const root = makeSkillFixtureRoot("fx-linked-skill-metadata-menu-");
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -552,7 +574,7 @@ function createLinkedMetadataSkillsMenuFixture() {
 }
 
 function createUnavailableLinkedSkillFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unavailable-linked-skill-")));
+  const root = makeSkillFixtureRoot("fx-unavailable-linked-skill-");
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -705,7 +727,7 @@ function savedTokenPassAnswers(home: string): string[] {
 // not contain the substring "home": a "home" path segment would make the
 // query HOME match every installed skill.
 function createMentionGuardFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mention-guard-")));
+  const root = makeSkillFixtureRoot("fx-mention-guard-");
   workDirs.push(root);
   const home = join(root, "hq");
   const workspace = join(root, "workspace");
@@ -722,7 +744,7 @@ function createMentionGuardFixture() {
 }
 
 function createExactSkillsMenuFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-exact-skills-menu-")));
+  const root = makeSkillFixtureRoot("fx-exact-skills-menu-");
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -761,7 +783,7 @@ function createExactSkillsMenuFixture() {
 }
 
 function createManySkillsMenuFixture(count: number) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-skills-menu-many-")));
+  const root = makeSkillFixtureRoot("fx-skills-menu-many-");
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -4078,6 +4100,22 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "skill fixture roots use digit-only suffixes so random temp names never match skill queries",
+    () => {
+      const prefix = "fx-skills-menu-";
+      const first = makeSkillFixtureRoot(prefix);
+      workDirs.push(first);
+      const second = makeSkillFixtureRoot(prefix);
+      workDirs.push(second);
+      expect(first).not.toBe(second);
+      for (const dir of [first, second]) {
+        const suffix = basename(dir).slice(prefix.length);
+        expect(suffix).toMatch(/^[0-9-]+$/);
+      }
+    },
+  );
+
+  test(
     "command and completion menus stay inline with the composer",
     async () => {
       const fixture = createSkillsMenuFixture();
@@ -7333,7 +7371,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   test(
     "Up on a finished dollar mention moves the cursor when only a skill description matches it",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-hidden-mention-")));
+      const root = makeSkillFixtureRoot("fx-hidden-mention-");
       workDirs.push(root);
       const home = join(root, "hq");
       const workspace = join(root, "workspace");
@@ -7390,7 +7428,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   ] as const) test(
     `a pasted skill ${label} opens its menu and is used`,
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-pasted-mention-")));
+      const root = makeSkillFixtureRoot("fx-pasted-mention-");
       workDirs.push(root);
       const home = join(root, "hq");
       const workspace = join(root, "workspace");
