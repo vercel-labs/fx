@@ -369,7 +369,7 @@ describe("Ctrl+O full detail", () => {
         ["┃ Try the blocked route"],
         ["Blocked by the content filter · retrying (try 2)"],
         [`    gateway · ${MODEL} · content filter`],
-        ["Connection lost · retrying (try 3)"],
+        ["Response ended early · retrying (try 3)"],
         [`    gateway · ${MODEL} · interrupted`],
         ["Recovered answer."],
         [MODEL, "in 90", "out 4", "recovered on try 3", genId(9)],
