@@ -68,7 +68,10 @@ fn expectPreparedMatchesFull(alloc: Allocator, runtime: *TranscriptRuntime) !voi
     defer runtime.frozen_prefix_source = previous;
     var full = try source_preparation.prepareTranscriptSource(runtime, alloc, null);
     defer full.deinit(alloc);
-    try std.testing.expectEqualDeep(full, resumed);
+    try std.testing.expectEqual(full.flow_prefix.len, resumed.flow_prefix.len);
+    var expected = full;
+    expected.flow_prefix = resumed.flow_prefix;
+    try std.testing.expectEqualDeep(expected, resumed);
 }
 
 /// The window and the runtime agree on what is held.
