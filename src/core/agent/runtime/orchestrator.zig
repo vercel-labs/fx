@@ -9830,6 +9830,47 @@ fn renewRejectedCredentialForJob(
     return renewal.resend;
 }
 
+const ReviewCredentialRefresher = struct {
+    deps: *const AgentRuntimeDeps,
+    job: *QueuedPrompt,
+    job_arena: Allocator,
+    active_api_key: *[]const u8,
+    owned_api_key: *?[]u8,
+    trace_ctx: TraceContext,
+
+    fn asCallback(self: *ReviewCredentialRefresher) permission_auto_classifier.CredentialRefresher {
+        return .{ .context = @ptrCast(self), .renew_fn = renew };
+    }
+
+    fn renew(
+        raw: *anyopaque,
+        source: ?types.CredentialSource,
+        account_id: ?[]const u8,
+        rejected_token: []const u8,
+    ) error{OutOfMemory}!?permission_auto_classifier.RefreshedCredential {
+        const self: *ReviewCredentialRefresher = @ptrCast(@alignCast(raw));
+        if (self.job.credential_source != source) return null;
+        const same_account = if (account_id) |id| optionalBytesEqual(self.job.account_id, id) else self.job.account_id == null;
+        if (!same_account) return null;
+        if (self.active_api_key.*.len != 0 and !std.mem.eql(u8, self.active_api_key.*, rejected_token)) {
+            return .{ .token = self.active_api_key.*, .tenant = self.job.gateway_team };
+        }
+        var sign_in_detail: ?[]const u8 = null;
+        const resend = try renewRejectedCredentialForJob(
+            self.deps,
+            std.heap.c_allocator,
+            self.job,
+            self.job_arena,
+            self.active_api_key,
+            self.owned_api_key,
+            &sign_in_detail,
+            self.trace_ctx,
+        );
+        if (!resend) return null;
+        return .{ .token = self.active_api_key.*, .tenant = self.job.gateway_team };
+    }
+};
+
 const ProviderAdmission = struct {
     stream: *runtime_assistant_stream.StreamChunkContext,
     deps: *const AgentRuntimeDeps,
@@ -17844,6 +17885,7 @@ fn processQueuedPromptLoop(
         var settled_vision_ids: std.ArrayList(usize) = .empty;
         step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
+        var steering_yielded = false;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             // What the model called, which an interrupted turn saves; the
@@ -17859,7 +17901,8 @@ fn processQueuedPromptLoop(
                 null,
             );
 
-            const parallel_group = if (successful_vision_mode != .required and
+            const parallel_group = if (!steering_yielded and
+                successful_vision_mode != .required and
                 !context_delta and
                 deps.live_tool_authority == null)
                 runtime_parallel_execution.leadingParallelGroup(
@@ -18033,6 +18076,15 @@ fn processQueuedPromptLoop(
                     parallel_review_context.hook_permission = hook_permissions[tool_call_index + group_index];
                     parallel_review_context.permission_request_hook = user_hooks.permissionRequestHook();
                     parallel_review_context.wait_status = review_wait_line.status();
+                    var parallel_review_refresher: ReviewCredentialRefresher = .{
+                        .deps = deps,
+                        .job = &job,
+                        .job_arena = arena,
+                        .active_api_key = &active_api_key,
+                        .owned_api_key = &owned_refreshed_api_key,
+                        .trace_ctx = step_ctx,
+                    };
+                    parallel_review_context.credential_refresher = parallel_review_refresher.asCallback();
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -18517,6 +18569,24 @@ fn processQueuedPromptLoop(
                     &within_turn_suffix,
                     &completed_tool_names,
                     &step_batch,
+                );
+                continue;
+            }
+            if (steering_yielded) {
+                try appendNotExecutedToolResult(
+                    deps,
+                    &stream_ctx.provisional_statuses,
+                    stream_ctx.alloc,
+                    arena,
+                    turn_id,
+                    tool_call,
+                    advertised_dynamic_tool_names,
+                    step_ctx,
+                    &within_turn_suffix,
+                    &completed_tool_names,
+                    &step_batch,
+                    "steering_yield_deferred",
+                    types.deferred_tool_result_output,
                 );
                 continue;
             }
@@ -19107,6 +19177,15 @@ fn processQueuedPromptLoop(
             review_context.hook_permission = hook_permissions[tool_call_index];
             review_context.permission_request_hook = user_hooks.permissionRequestHook();
             review_context.wait_status = review_wait_line.status();
+            var review_refresher: ReviewCredentialRefresher = .{
+                .deps = deps,
+                .job = &job,
+                .job_arena = arena,
+                .active_api_key = &active_api_key,
+                .owned_api_key = &owned_refreshed_api_key,
+                .trace_ctx = step_ctx,
+            };
+            review_context.credential_refresher = review_refresher.asCallback();
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
                 call_allocator,
                 root_user_intent_context,
@@ -19228,6 +19307,7 @@ fn processQueuedPromptLoop(
                     validated_permission_generation = refreshed.authority.generation;
                     const prepared_authority = permission_result.execution_authority orelse
                         return error.MissingToolExecutionAuthority;
+                    review_context.credential = activeCredentialLease(active_api_key, job);
                     const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
                         deps,
                         call_allocator,
@@ -20106,6 +20186,7 @@ fn processQueuedPromptLoop(
                     &.{feedback},
                 );
             }
+            if (execution.yielded_for_steering) steering_yielded = true;
         }
         if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
             const transition = try runtime_vision_contracts.transition_pending_images(
@@ -21441,4 +21522,75 @@ test "auth rotation replay stops immediately on identical SHA-256 digest and cap
     cancel.store(true, .seq_cst);
     try std.testing.expect(!waitBeforeAuthReplay(&request, 1_000, &cancel));
     try std.testing.expectEqual(initial_now + 7_000, request.virtual_now_ms.load(.seq_cst));
+}
+
+test "ReviewCredentialRefresher guards source and account, reuses newer active key, and renews via deps" {
+    const FakeRefresh = struct {
+        calls: usize = 0,
+        last_mode: ?CredentialRefreshMode = null,
+
+        fn refresh(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: types.CredentialSource,
+            mode: CredentialRefreshMode,
+            _: ?[]const u8,
+            _: ?[]const u8,
+        ) anyerror!?RefreshedGatewayCredential {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.last_mode = mode;
+            return switch (mode) {
+                .reload => .{ .token = try alloc.dupe(u8, "stale-key") },
+                .force => .{ .token = try alloc.dupe(u8, "fresh-key"), .gateway_team = try alloc.dupe(u8, "team-b") },
+                else => null,
+            };
+        }
+    };
+    var fake = FakeRefresh{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = @ptrCast(&fake);
+    deps.refresh_gateway_credential = FakeRefresh.refresh;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var job: QueuedPrompt = undefined;
+    job.credential_source = .fx_login;
+    job.account_id = try arena_state.allocator().dupe(u8, "acct-1");
+    job.gateway_team = try arena_state.allocator().dupe(u8, "team-a");
+    job.gateway_team_label = null;
+
+    var active_api_key: []const u8 = "stale-key";
+    var owned_api_key: ?[]u8 = null;
+    defer if (owned_api_key) |owned| secret.zeroAndFree(std.heap.c_allocator, owned);
+
+    var state: ReviewCredentialRefresher = .{
+        .deps = &deps,
+        .job = &job,
+        .job_arena = arena_state.allocator(),
+        .active_api_key = &active_api_key,
+        .owned_api_key = &owned_api_key,
+        .trace_ctx = .{},
+    };
+    const cb = state.asCallback();
+
+    // Mismatched source or account_id never refreshes.
+    try std.testing.expect((try cb.renew_fn(cb.context, .chatgpt_subscription, "acct-1", "stale-key")) == null);
+    try std.testing.expect((try cb.renew_fn(cb.context, .fx_login, "acct-2", "stale-key")) == null);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    // If active_api_key already moved past rejected_token, return it without refreshing.
+    const already = (try cb.renew_fn(cb.context, .fx_login, "acct-1", "older-key")).?;
+    try std.testing.expectEqualStrings("stale-key", already.token);
+    try std.testing.expectEqualStrings("team-a", already.tenant.?);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    // Matching stale token triggers .reload (unchanged) then .force and adopts the new key + team.
+    const renewed = (try cb.renew_fn(cb.context, .fx_login, "acct-1", "stale-key")).?;
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(CredentialRefreshMode.force, fake.last_mode.?);
+    try std.testing.expectEqualStrings("fresh-key", renewed.token);
+    try std.testing.expectEqualStrings("fresh-key", active_api_key);
+    try std.testing.expectEqualStrings("team-b", renewed.tenant.?);
+    try std.testing.expectEqualStrings("team-b", job.gateway_team.?);
 }

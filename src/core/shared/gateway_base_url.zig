@@ -51,7 +51,14 @@ pub fn decide(value: ?[]const u8) Decision {
 /// credentials, no query or fragment, and an optional path (for endpoint
 /// overrides such as `/v4/ai/language-model` or `/v1/models`).
 pub fn isLoopbackHttpEndpoint(url: []const u8) bool {
-    return refusalOfWithPath(url, true) == null;
+    return refusalOfWithPath(url, true, false) == null;
+}
+
+/// Like `isLoopbackHttpEndpoint`, also permitting a query string (still no
+/// credentials or fragment), matching `sdk/engine.js` `validateGatewayChatUrl`
+/// for `FX_GATEWAY_CHAT_URL` overrides such as `/stream?chunks=1&bytes=1`.
+pub fn isLoopbackHttpEndpointWithQuery(url: []const u8) bool {
+    return refusalOfWithPath(url, true, true) == null;
 }
 
 /// The first rule `url` breaks, or null when it is a loopback `http://` base
@@ -59,10 +66,10 @@ pub fn isLoopbackHttpEndpoint(url: []const u8) bool {
 /// a single trailing `/`. The gateway client trusts a base URL only when this
 /// is null, because the base URL carries the bearer token.
 fn refusalOf(url: []const u8) ?Refusal {
-    return refusalOfWithPath(url, false);
+    return refusalOfWithPath(url, false, false);
 }
 
-fn refusalOfWithPath(url: []const u8, allow_path: bool) ?Refusal {
+fn refusalOfWithPath(url: []const u8, allow_path: bool, allow_query: bool) ?Refusal {
     // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
     if (url_authority.hasSpaceOrControl(url)) return .invalid_url;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return .invalid_url;
@@ -75,7 +82,7 @@ fn refusalOfWithPath(url: []const u8, allow_path: bool) ?Refusal {
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = host_component.toRaw(&host_buf) catch return .invalid_url;
     if (!isLoopbackHost(host)) return .host_not_loopback;
-    if (uri.query != null or uri.fragment != null) return .invalid_url;
+    if ((!allow_query and uri.query != null) or uri.fragment != null) return .invalid_url;
     if (!allow_path) {
         const path = switch (uri.path) {
             .raw => |raw| raw,
@@ -236,6 +243,10 @@ test "decide keeps localhost and single trailing slash while rejecting port 0, u
     }) |bad| {
         try std.testing.expect(!isLoopbackHttpEndpoint(bad));
     }
+    try std.testing.expect(isLoopbackHttpEndpointWithQuery("http://127.0.0.1:8080/stream?chunks=1&bytes=1"));
+    try std.testing.expect(!isLoopbackHttpEndpointWithQuery("http://127.0.0.1:8080/stream?chunks=1#frag"));
+    try std.testing.expect(!isLoopbackHttpEndpointWithQuery("http://user:pw@127.0.0.1:8080/stream?chunks=1"));
+    try std.testing.expect(!isLoopbackHttpEndpointWithQuery("http://example.com:8080/stream?chunks=1"));
 }
 
 test "decide names the credentials, not a bad URL, for a user and password before a host with no port" {

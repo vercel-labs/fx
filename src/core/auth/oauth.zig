@@ -1777,7 +1777,8 @@ fn fuzzOAuthDiscoveryAndOpenerUrl(_: void, smith: *std.testing.Smith) anyerror!v
         try std.testing.expect(
             std.mem.startsWith(u8, url, "https://") or
                 std.mem.startsWith(u8, url, "http://127.0.0.1:") or
-                std.mem.startsWith(u8, url, "http://[::1]:"),
+                std.mem.startsWith(u8, url, "http://[::1]:") or
+                std.mem.startsWith(u8, url, "http://localhost:"),
         );
     }
 }

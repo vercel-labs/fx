@@ -1326,6 +1326,7 @@ const PromptCredentialRefreshTask = struct {
     expected_account_id: ?[]u8,
     expected_team: ?[]u8 = null,
     binding: ?*oauth_session.RouteBinding = null,
+    wake: ?*const fn () void = null,
     thread: ?std.Thread = null,
     done: std.atomic.Value(bool) = .init(false),
     credential: ?credentials.Credential = null,
@@ -1337,6 +1338,7 @@ const PromptCredentialRefreshTask = struct {
         expected_account_id: ?[]const u8,
         expected_team: ?[]const u8,
         binding: ?*oauth_session.RouteBinding,
+        wake: ?*const fn () void,
     ) !*PromptCredentialRefreshTask {
         const alloc = std.heap.c_allocator;
         const task = try alloc.create(PromptCredentialRefreshTask);
@@ -1357,6 +1359,7 @@ const PromptCredentialRefreshTask = struct {
             .expected_account_id = owned_account_id,
             .expected_team = owned_team,
             .binding = binding,
+            .wake = wake,
         };
         task.thread = try std.Thread.spawn(.{}, workerMain, .{task});
         return task;
@@ -1377,7 +1380,9 @@ const PromptCredentialRefreshTask = struct {
             break :blk null;
         };
         if (self.credential == null and self.failure == null) self.failure = error.CredentialRefreshUnavailable;
+        const wake = self.wake;
         self.done.store(true, .release);
+        if (wake) |notify| notify();
     }
 
     fn poll(self: *const PromptCredentialRefreshTask) bool {
@@ -3424,6 +3429,9 @@ pub const Runtime = struct {
     api_key_save_ticket: ?ApiKeySaveTicket = null,
     inventory_refresh_task: ?*InventoryRefreshTask = null,
     prompt_credential_refresh_task: ?*PromptCredentialRefreshTask = null,
+    /// Optional loop-wake callback copied into each prompt refresh task so the
+    /// UI loop wakes when it finishes instead of waiting for its idle poll.
+    prompt_refresh_wake: ?*const fn () void = null,
     /// Refreshes a prompt stopped waiting for, still running. Each still saves
     /// the new login; finished ones are freed as the prompt refresh is used,
     /// `deinit` waits for the rest, and process exit leaves them.
@@ -3492,7 +3500,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 54) {
+            if (@typeInfo(Self).@"struct".field_names.len != 55) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -3538,6 +3546,7 @@ pub const Runtime = struct {
         storage.api_key_save_ticket = null;
         storage.inventory_refresh_task = null;
         storage.prompt_credential_refresh_task = null;
+        storage.prompt_refresh_wake = null;
         storage.abandoned_prompt_refreshes = .empty;
         storage.cancelled_provider_preparations = .empty;
         storage.remote_revocation_tasks = .empty;
@@ -5317,6 +5326,13 @@ pub const Runtime = struct {
         return .missing;
     }
 
+    /// `wake` wakes the terminal loop when a prompt credential refresh ends so
+    /// a waiting turn starts at once instead of waiting for the next idle poll.
+    /// Copied into each task at spawn and invoked on its worker thread.
+    pub fn wakeLoopOnPromptRefresh(self: *Self, wake: *const fn () void) void {
+        self.prompt_refresh_wake = wake;
+    }
+
     pub fn beginPromptCredentialRefresh(self: *Self) PromptCredentialRefreshStart {
         if (comptime host_target.is_wasm) return .not_needed;
         if (self.auth_mode == .host_managed) return .not_needed;
@@ -5330,6 +5346,7 @@ pub const Runtime = struct {
             credential.accountId(),
             if (credential.source == .fx_login) credential.gatewayTeam() else null,
             self.routeBinding(),
+            self.prompt_refresh_wake,
         ) catch |err| {
             debug_trace.logf("auth", "prompt credential refresh task unavailable err={s}", .{@errorName(err)});
             return .failed;
@@ -5771,6 +5788,7 @@ test "auth in-place initialization preserves empty runtime state" {
     try std.testing.expect(runtime.team_query.items.len == 0);
     try std.testing.expect(runtime.sign_in_code_input.items.len == 0);
     try std.testing.expect(runtime.api_key_input.items.len == 0);
+    try std.testing.expect(runtime.prompt_refresh_wake == null);
 }
 
 test "host-managed runtime exposes authority without local credential state" {
@@ -9260,7 +9278,7 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     defer runtime.deinit(alloc);
     // Before the deinit, which waits for the refresh, when a check fails first.
     defer transport.release.store(true, .seq_cst);
-    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null);
+    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
 
     // The prompt leaves while the token request is on the wire. Nothing waits
@@ -9307,7 +9325,7 @@ test "process exit leaves a prompt's credential refresh running instead of waiti
     defer runtime.deinit(alloc);
     // Before the deinit, which waits for the refresh, when a check fails first.
     defer transport.release.store(true, .seq_cst);
-    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null);
+    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
     runtime.cancelPromptCredentialRefresh();
     const task = runtime.abandoned_prompt_refreshes.items[0];
@@ -9363,7 +9381,7 @@ test "the input loop guard reports joining a prompt's running credential refresh
     try home.store("stale-token", "team-id", 1);
 
     var held: JoinReportRefreshTransport = .{ .hold = true, .seen = input_loop_guard.reportCountForTest() };
-    const running = try PromptCredentialRefreshTask.start(held.provider(), .fx_login, null, null, null);
+    const running = try PromptCredentialRefreshTask.start(held.provider(), .fx_login, null, null, null, null);
     while (!held.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
     // As `cancelPromptCredentialRefresh` does when it has no memory to keep the refresh.
     input_loop_guard.enter();
@@ -9374,7 +9392,7 @@ test "the input loop guard reports joining a prompt's running credential refresh
     var quick: JoinReportRefreshTransport = .{ .hold = false };
     var runtime: Runtime = .{ .oauth_transport = quick.provider() };
     defer runtime.deinit(alloc);
-    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(quick.provider(), .fx_login, null, null, null);
+    runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(quick.provider(), .fx_login, null, null, null, null);
     while (!runtime.prompt_credential_refresh_task.?.poll()) std.Thread.yield() catch {};
     const reports = input_loop_guard.reportCountForTest();
     input_loop_guard.enter();
@@ -9383,6 +9401,72 @@ test "the input loop guard reports joining a prompt's running credential refresh
     defer result.deinit();
     try std.testing.expect(result == .failed);
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+}
+
+test "prompt credential refresh wakes the loop after publishing done on success and failure" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Woken = struct {
+        var calls: std.atomic.Value(usize) = .init(0);
+        var task: std.atomic.Value(?*PromptCredentialRefreshTask) = .init(null);
+        var saw_done: std.atomic.Value(bool) = .init(false);
+
+        fn reset() void {
+            calls.store(0, .seq_cst);
+            task.store(null, .seq_cst);
+            saw_done.store(false, .seq_cst);
+        }
+
+        fn wake() void {
+            if (task.load(.acquire)) |current| {
+                if (current.poll()) saw_done.store(true, .seq_cst);
+            }
+            _ = calls.fetchAdd(1, .seq_cst);
+        }
+    };
+
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    // Success path through Runtime.wakeLoopOnPromptRefresh and beginPromptCredentialRefresh.
+    {
+        try home.store("stale-token", "team-id", 1);
+        Woken.reset();
+        var transport: HeldRefreshTransport = .{};
+        var runtime: Runtime = .{ .oauth_transport = transport.provider() };
+        defer runtime.deinit(alloc);
+        defer transport.release.store(true, .seq_cst);
+        runtime.selected_credential = try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" });
+        runtime.wakeLoopOnPromptRefresh(Woken.wake);
+        try std.testing.expectEqual(PromptCredentialRefreshStart.started, runtime.beginPromptCredentialRefresh());
+        while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
+        Woken.task.store(runtime.prompt_credential_refresh_task, .release);
+        transport.release.store(true, .seq_cst);
+        while (!runtime.prompt_credential_refresh_task.?.poll()) std.Thread.yield() catch {};
+        var result = runtime.pollPromptCredentialRefresh();
+        defer result.deinit();
+        try std.testing.expect(result == .ready);
+        try std.testing.expectEqual(@as(usize, 1), Woken.calls.load(.seq_cst));
+        try std.testing.expect(Woken.saw_done.load(.seq_cst));
+    }
+
+    // Failure path also invokes the wake callback.
+    {
+        try home.store("stale-token", "team-id", 1);
+        Woken.reset();
+        var transport: JoinReportRefreshTransport = .{ .hold = false };
+        var runtime: Runtime = .{ .oauth_transport = transport.provider() };
+        defer runtime.deinit(alloc);
+        runtime.wakeLoopOnPromptRefresh(Woken.wake);
+        const task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null, null, null, runtime.prompt_refresh_wake);
+        runtime.prompt_credential_refresh_task = task;
+        while (!task.poll()) std.Thread.yield() catch {};
+        var result = runtime.pollPromptCredentialRefresh();
+        defer result.deinit();
+        try std.testing.expect(result == .failed);
+        try std.testing.expectEqual(@as(usize, 1), Woken.calls.load(.seq_cst));
+    }
 }
 
 test "the input loop guard reports joining a running launch credential load, and not taking one that ended" {

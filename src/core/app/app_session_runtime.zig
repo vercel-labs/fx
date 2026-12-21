@@ -3526,6 +3526,21 @@ pub fn Runtime(comptime App: type) type {
             return saver.takeOpenedInputs();
         }
 
+        /// Milliseconds until `collectDraft` has work to do, or null when the
+        /// loop can sleep. Mirrors `collectDraft`'s guards so the loop never
+        /// polls with a 0 ms timeout when no save can start, such as while a
+        /// secret entry holds the composer or after a move fails (R3.9).
+        pub fn draftWakeMs(app: *App, now_ms: i64) ?i32 {
+            if (comptime !keepsDrafts()) return null;
+            const agent = &app.main_agent;
+            const v2 = agent.session_persistence.v2 orelse return null;
+            const saver = &agent.session_persistence.draft;
+            if (saver.busy()) return saver.wakeMs(now_ms);
+            if (saver.bindsAnother(v2.draftKey())) return null;
+            if (ownDraftHolder(app) == null) return null;
+            return saver.wakeMs(now_ms);
+        }
+
         /// Keeps the main conversation's unsent text in its session's draft
         /// file, off the input path (`draft_saver.zig`), and puts a kept
         /// draft back in the box once its session opens. Only the window
@@ -3565,6 +3580,7 @@ pub fn Runtime(comptime App: type) type {
             if (saver.needsNote(revision)) {
                 const draft = own_draft.read(app.alloc, holder) catch |err| {
                     debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                    if (saver.saveDue(now_ms)) saver.noteReadFailed();
                     return;
                 };
                 defer draft.deinit(app.alloc);
@@ -3573,6 +3589,7 @@ pub fn Runtime(comptime App: type) type {
             if (!saver.saveDue(now_ms)) return;
             const draft = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                saver.noteReadFailed();
                 return;
             };
             defer draft.deinit(app.alloc);

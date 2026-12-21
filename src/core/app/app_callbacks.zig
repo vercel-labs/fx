@@ -819,6 +819,7 @@ pub fn Bindings(comptime App: type) type {
                 .code_block = agentPushCodeBlock,
                 .thematic_rule = agentPushThematicRule,
                 .assistant_tail = agentPushAssistantTail,
+                .text_and_tail = agentPushTextAndAssistantTail,
                 .open_line_preview = .live,
             };
         }
@@ -1766,6 +1767,18 @@ pub fn Bindings(comptime App: type) type {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             try app_worker_runtime.Runtime(App).pushAssistantTail(app, agent, update);
+            update.deinit(alloc);
+        }
+
+        fn agentPushTextAndAssistantTail(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            text: []const u8,
+            update: assistant_presentation.AssistantTailUpdate,
+        ) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            try app_worker_runtime.Runtime(App).pushTextAndAssistantTail(app, agent, text, update);
             update.deinit(alloc);
         }
 

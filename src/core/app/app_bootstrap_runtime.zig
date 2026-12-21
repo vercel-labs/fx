@@ -340,9 +340,11 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Records skill discovery issues in the full transcript only. Most
-        /// roots belong to other agent tools, so the inline transcript stays
-        /// quiet. Claiming the body keeps later skill calls from repeating it.
+        /// Records skill discovery issues. Unreadable roots and unreadable skill
+        /// entries are shown inline as warnings so the user knows what was
+        /// skipped and why (R2.3); metadata and link diagnostics stay in the
+        /// full transcript because most roots belong to other agent tools.
+        /// Claiming the body keeps later refreshes and skill calls from repeating it.
         pub fn writeSkillDiagnosticsNotice(app: *App, agent: *AppAgent) !void {
             if (app.skills.diagnostics.len == 0) return;
             var notice_writer: std.Io.Writer.Allocating = .init(app.alloc);
@@ -351,9 +353,15 @@ pub fn Runtime(comptime App: type) type {
             const skills_body = notice_writer.toOwnedSlice() catch return error.OutOfMemory;
             defer app.alloc.free(skills_body);
             if (comptime agents.hasAgentField(App, "session") and @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
-                _ = try agent.session.claimContextNotice(app.alloc, skills_body);
+                if (!try agent.session.claimContextNotice(app.alloc, skills_body)) return;
             }
-            try app.writeDomainNotice(.{ .topic = "skills", .tone = .neutral, .body = skills_body, .visibility = .full_only }, true);
+            const inline_notice = skill_runtime.hasUnreadableDiagnostic(app.skills.diagnostics);
+            try app.writeDomainNotice(.{
+                .topic = "skills",
+                .tone = if (inline_notice) .warning else .neutral,
+                .body = skills_body,
+                .visibility = if (inline_notice) .compact_and_full else .full_only,
+            }, true);
         }
 
         /// Hands a Keychain-backed launch credential to an auth worker so the
@@ -1680,6 +1688,36 @@ test "app_bootstrap_runtime keeps skill discovery warnings in the full transcrip
     try std.testing.expect(std.mem.find(u8, notice, "metadata is invalid (missing_name)") != null);
     try std.testing.expect(std.mem.endsWith(u8, notice, " [full-only]"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, "» skills:"));
+}
+
+test "app_bootstrap_runtime shows unreadable skill root diagnostics inline as a warning" {
+    const alloc = std.testing.allocator;
+    var app = TestApp.init(alloc);
+    defer app.deinit();
+
+    const dir = try std.heap.c_allocator.dupe(u8, "/skills");
+    const diagnostics = try std.heap.c_allocator.alloc(skill_runtime.SkillDiagnostic, 1);
+    diagnostics[0] = .{
+        .path = try std.heap.c_allocator.dupe(u8, "/Users/example/.fx/skills"),
+        .source = .global_fx,
+        .scope = .root,
+        .cause = .unreadable,
+        .reason = "permission denied",
+    };
+    try app.skills.replaceLoaded(std.heap.c_allocator, dir, &.{}, diagnostics);
+
+    var capture = TestCapture.init(alloc);
+    active_capture = &capture;
+    defer active_capture = null;
+
+    try Runtime(TestApp).writeSkillDiagnosticsNotice(&app, app.agent());
+    // Repeating the same unreadable diagnostic in the same session does not spam a second notice.
+    try Runtime(TestApp).writeSkillDiagnosticsNotice(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.transcript.items, "! skills: skill discovery warning:"));
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "/Users/example/.fx/skills") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "permission denied") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, " [full-only]") == null);
 }
 
 test "app_bootstrap_runtime collapses config diagnostics into one neutral summary" {

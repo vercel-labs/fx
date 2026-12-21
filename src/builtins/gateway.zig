@@ -1757,7 +1757,7 @@ fn fetchCliModelCatalog(
 pub fn resolveChatUrl(fallback: []const u8, override: ?[]const u8) []const u8 {
     // The chat URL carries the bearer token and full request payload; only a
     // loopback HTTP override is trusted for local testing.
-    if (override) |candidate| if (gateway_client.isLoopbackHttpUrl(candidate)) return candidate;
+    if (override) |candidate| if (gateway_base_url.isLoopbackHttpEndpointWithQuery(candidate)) return candidate;
     return gateway_endpoint.chatUrl() orelse fallback;
 }
 

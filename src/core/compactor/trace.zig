@@ -8,7 +8,6 @@
 //! failed events, so a failure stays in the report however many events come
 //! after it.
 const std = @import("std");
-const build_options = @import("build_options");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -17,7 +16,7 @@ const chat_totals = @import("../shared/chat_totals.zig");
 const trace_scope = "context_compaction";
 /// `/trace` reports do not exist in the libfx ACP kernel, so omit the static
 /// compaction breadcrumb rings there while keeping `debug_trace` forwarding.
-const ring_enabled = !build_options.libfx_kernel;
+const ring_enabled = !debug_trace.is_libfx_kernel;
 
 /// Records an informational compaction decision in the always-on ring and
 /// forwards the same event to the opt-in debug-trace log unchanged.

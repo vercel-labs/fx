@@ -9,6 +9,9 @@ const Allocator = std.mem.Allocator;
 /// environment holds no `FX_TRACE*`, and the log's formatting is not built.
 const trace_compiled_in = build_options.trace_log;
 
+/// Whether this build targets the headless libfx ACP kernel (no `/trace` UI).
+pub const is_libfx_kernel = build_options.libfx_kernel;
+
 const State = struct {
     configured: bool = false,
     enabled: bool = false,

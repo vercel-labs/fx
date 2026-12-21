@@ -1002,9 +1002,9 @@ class ScanTests(unittest.TestCase):
                     "        const detail = self.toolDetailPtr(id) orelse return;\n"
                     "        detail.x = 2;\n"
                     "    }\n"
-                    "    fn sealFullToolGroup(self: *T, id: u32) void {\n"
+                    "    fn commitCompactToolRows(self: *T, id: u32) void {\n"
                     "        const detail = self.toolDetailPtr(id) orelse return;\n"
-                    "        detail.compact_sealed_group = id;\n"
+                    "        detail.compact_row_shown = true;\n"
                     "    }\n"
                     "};\n"
                     'test "t" {\n'

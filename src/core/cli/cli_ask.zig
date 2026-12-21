@@ -5053,9 +5053,13 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .raw => try writeRawAssistantBytes(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
+                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
-            .quiet => try writeSeparateStderr(ctx, text),
+            .quiet => {
+                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                try writeSeparateStderr(ctx, text);
+            },
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
@@ -5674,11 +5678,13 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (ctx.presenter) |presenter| {
         const body = try types.renderContextNoticeBody(ctx.alloc, text);
         defer ctx.alloc.free(body);
+        const inline_skill_warning = skill_runtime.isDiagnosticSummary(text) and
+            skill_runtime.hasUnreadableDiagnostic(ctx.loaded_skills.diagnostics);
         return presenter.pushNotice(.{
-            .topic = "context",
+            .topic = if (inline_skill_warning) "skills" else "context",
             .tone = .warning,
             .body = body,
-            .visibility = .full_only,
+            .visibility = if (inline_skill_warning) .compact_and_full else .full_only,
         });
     }
     try pushSystemNotice(raw_ctx, text);
@@ -13414,11 +13420,14 @@ test "fx ask --json, --quiet and --stream-events start stderr text with no blank
         try deps.push_text(deps.ctx, .{ .saved_reply = "\n\n" });
         try deps.push_text(deps.ctx, .{ .saved_reply = "The reply reached the limit." });
         try deps.push_text(deps.ctx, .{ .saved_reply = "\n" });
-        // A restart after fx's own open line ends that line once.
+        // A restart after fx's own open line ends that line once, whether the
+        // restart payload brings leading line breaks or none.
         try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 2)" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 3)" });
+        try deps.push_text(deps.ctx, .{ .assistant_restarted = "↻ Restarted the answer\n\n" });
         // A restart after an ended line starts with its own text.
-        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 3)\n" });
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 4)\n" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
 
         try std.testing.expectEqualStrings(
@@ -13426,6 +13435,8 @@ test "fx ask --json, --quiet and --stream-events start stderr text with no blank
                 "[notice] Unreadable reply · retrying (try 2)\n" ++
                 "↻ Restarted the answer\n" ++
                 "[notice] Unreadable reply · retrying (try 3)\n" ++
+                "↻ Restarted the answer\n" ++
+                "[notice] Unreadable reply · retrying (try 4)\n" ++
                 "↻ Restarted the answer\n",
             stderr_capture.bytes.items,
         );

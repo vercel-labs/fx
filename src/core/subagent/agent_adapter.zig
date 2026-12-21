@@ -1471,7 +1471,7 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
-            metrics.callStarted(started.id.call_id, label, io_mod.milliTimestamp());
+            metrics.callStarted(started.id.call_id, label, io_mod.awakeMilliTimestamp());
         },
         .terminal => |terminal| {
             if (context.turn.live_metrics) |metrics| metrics.callEnded(terminal.id.call_id);
@@ -2526,4 +2526,126 @@ test "subagent pins fx_login route binding and rejects credential authority drif
         try std.testing.expectEqualStrings("acct_sub_1", context.config.tool_context.account_id.?);
         try std.testing.expectEqualStrings("team_1", context.config.tool_context.gateway_team.?);
     }
+}
+
+test "noteCallActivity records live call start time on the awake clock" {
+    const authority = @import("authority.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const live_metrics = @import("live_metrics.zig");
+    const managed_execution = @import("../execution/managed_execution.zig");
+    const session_adapter = @import("../session/session_adapter.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{"read_file"}, &.{}, .{}, &.{});
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    const NowClock = struct {
+        previous: ?std.Io,
+        var vtable: std.Io.VTable = undefined;
+        var base: std.Io = undefined;
+        var real_ms: std.atomic.Value(i64) = .init(0);
+        var awake_ms: std.atomic.Value(i64) = .init(0);
+
+        fn install() @This() {
+            base = io_mod.getIo();
+            vtable = base.vtable.*;
+            vtable.now = now;
+            real_ms.store(1_700_000_000_000, .seq_cst);
+            awake_ms.store(0, .seq_cst);
+            return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
+        }
+
+        fn deinit(self: *@This()) void {
+            io_mod.restoreIoForTest(self.previous);
+        }
+
+        fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            return switch (clock) {
+                .awake => .fromNanoseconds(@as(i96, awake_ms.load(.seq_cst)) * std.time.ns_per_ms),
+                .real => .fromNanoseconds(@as(i96, real_ms.load(.seq_cst)) * std.time.ns_per_ms),
+                else => base.vtable.now(userdata, clock),
+            };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "clock-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var metrics: live_metrics.LiveMetrics = .{};
+    turn.live_metrics = &metrics;
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    defer admission.deinit(alloc);
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    var context: Context = .{
+        .config = .{
+            .host = host,
+            .tool_context = .{
+                .workspace_root = parent.home,
+                .ignored_list_entries = &.{},
+                .max_list_entries = 100,
+                .max_read_file_bytes = 65536,
+                .max_read_file_lines = 400,
+                .max_read_file_line_len = 2000,
+                .max_command_output_bytes = 65536,
+                .api_key = "",
+                .model = "parent-model",
+                .provider = .gateway,
+                .credential_source = .host_managed,
+                .gateway_retry_count = 1,
+                .gateway_chat_url = "",
+                .agent_step_limit = 8,
+                .permission_mode = .yolo,
+                .permission_grants = &.{},
+                .permission_rules = .{},
+                .worker = turn.workerRuntime(),
+                .session = turn.sessionRuntime(),
+                .context_registry = registry,
+                .tool_registry = builtin_tools.registry,
+                .managed_executions = &managed,
+                .output_chunk_ctx = undefined,
+                .on_output_chunk = Hooks.output,
+                .cancel_flag = &cancel,
+            },
+            .provider_set = .{ .gateway = .{}, .codex = .{}, .grok = .{}, .google = .{} },
+            .system_prompt = "",
+            .context_registry = registry,
+            .context_enabled = false,
+        },
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 1,
+    };
+
+    var clock = NowClock.install();
+    defer clock.deinit();
+    noteCallActivity(&context, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .step_id = 1, .call_id = "tc-1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{}",
+    } });
+    NowClock.real_ms.store(1_700_000_060_000, .seq_cst);
+    NowClock.awake_ms.store(5_000, .seq_cst);
+    const current = metrics.currentCall() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(i64, 0), current.started_ms);
+    try std.testing.expectEqual(@as(u64, 5_000), current.runningMs(io_mod.awakeMilliTimestamp()));
 }

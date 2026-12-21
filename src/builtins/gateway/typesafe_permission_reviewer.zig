@@ -502,8 +502,12 @@ fn sendReview(
     const status_code: u16 = @backingInt(result.status);
     if (result.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
-        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone.
-        if (config.via_gateway) failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key);
+        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone
+        // and authenticates with static TYPESAFE_API_KEY, never the session's refreshable login.
+        if (config.via_gateway)
+            failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key)
+        else
+            failure.authentication_rejected = false;
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
         return .{ .failed = failure };
     }
@@ -906,7 +910,16 @@ test "a review AI Gateway refuses keeps its reason, with the key masked" {
     const reason = refused.failed.gateway_reason.text();
     try std.testing.expect(std.mem.startsWith(u8, reason, "refused *********** x"));
     try std.testing.expect(std.mem.find(u8, reason, "SECRET_MARK") == null);
+    try std.testing.expect(refused.failed.authentication_rejected);
     try scan.expectWiped();
+
+    var direct = try FakeJevServer.init(.echoing_unauthorized);
+    defer direct.deinit();
+    try direct.start();
+    var direct_config = Config{ .api_key = "direct-typesafe-key", .endpoint = direct.url, .via_gateway = false };
+    const direct_refused = try sendReview(@ptrCast(&direct_config), std.testing.allocator, gateway_model_id, "{}", deadline, &cancel);
+    try std.testing.expectEqual(@as(u16, 401), direct_refused.failed.http_status);
+    try std.testing.expect(!direct_refused.failed.authentication_rejected);
 }
 
 test "a review that TypeSafe's own server refuses keeps no gateway reason" {
