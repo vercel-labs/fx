@@ -290,6 +290,7 @@ pub fn writeModelCallNotice(
     record: types.ModelCallRecord,
     of_stopped_turn: bool,
 ) !void {
+    if (!full_transcript_metadata.isVisibleInFullTranscript(record)) return;
     var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer body.deinit();
     try full_transcript_metadata.writeModelCallText(&body.writer, record);
@@ -2200,7 +2201,7 @@ pub fn Runtime(comptime App: type) type {
                         // in Ctrl+O, so it waits for text still being paced
                         // out instead of showing that text early, as in
                         // front of an approval.
-                        if (!try handlers.hold_model_call(handlers.ctx, record.*)) {
+                        if (full_transcript_metadata.isVisibleInFullTranscript(record.*) and !try handlers.hold_model_call(handlers.ctx, record.*)) {
                             // A call of a turn the person stopped can settle
                             // after fx wrote the turn's Cancelled line.
                             try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record.*, interrupted_segment);

@@ -2128,10 +2128,10 @@ pub const PersistedContextNote = struct {
     sources: []ContextNoteSource = &.{},
 };
 
-/// What a model call was for: the turn's own request, or a compaction the
-/// turn ran. A record with a purpose this fx doesn't know is left out when
-/// read, as one written by a newer fx can be.
-pub const ModelCallPurpose = enum { turn, compaction };
+/// What a model call was for: the turn's own request, a compaction the turn
+/// ran, or an automatic permission review. A record with a purpose this fx
+/// doesn't know is left out when read, as one written by a newer fx can be.
+pub const ModelCallPurpose = enum { turn, compaction, permission_review };
 
 /// How a model call ended.
 pub const ModelCallOutcome = enum { completed, failed, cancelled };

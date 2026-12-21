@@ -7884,6 +7884,7 @@ pub fn Runtime(comptime App: type) type {
             const records = if (part == .before) calls.before else calls.after;
             const first = if (part == .before) 0 else calls.before.len;
             for (records, first..) |saved, index| {
+                if (!full_transcript_metadata.isVisibleInFullTranscript(saved)) continue;
                 var record = saved;
                 if (record.next_try == null) {
                     record.next_try = full_transcript_metadata.savedNextTry(calls.all, index);

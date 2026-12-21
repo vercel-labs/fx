@@ -701,6 +701,7 @@ const LearnedWindowWalk = struct {
             .compaction => if (call.outcome == .completed and self.refused_tokens != null) {
                 self.compacted = true;
             },
+            .permission_review => {},
             .turn => {
                 if (!model_provider.routeKeyMatches(route, call.provider, call.model)) continue;
                 switch (call.outcome) {
@@ -793,6 +794,43 @@ test "a resumed Agent learns the context window its saved calls show a compactio
     } }};
     live.restoreLearnedContextWindow(&history, route);
     try std.testing.expectEqual(@as(?usize, 90_000), live.learnedContextWindow("gateway", "private/model"));
+}
+
+test "LearnedWindowWalk ignores permission_review records" {
+    const alloc = std.testing.allocator;
+    const route = "gateway\x00private/model";
+    const refused = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 600_000, .text_tokens = 150_000, .estimated_input_tokens = 150_000 });
+    const compacted = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 160_000, .text_tokens = 40_000, .estimated_input_tokens = 40_000 });
+    const larger = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 640_000, .text_tokens = 160_000, .estimated_input_tokens = 160_000 });
+    const turn_refused: types.ModelCallRecord = .{ .at_ms = 1, .provider = "gateway", .model = "private/model", .outcome = .failed, .failure = "invalid_request", .request_estimate = refused };
+    const compact: types.ModelCallRecord = .{ .at_ms = 2, .provider = "gateway", .model = "private/model", .purpose = .compaction };
+    const turn_taken: types.ModelCallRecord = .{ .at_ms = 3, .provider = "gateway", .model = "private/model", .finish = "stop", .input_tokens = 40_000, .request_estimate = compacted };
+    const review_ok: types.ModelCallRecord = .{ .at_ms = 2, .provider = "gateway", .model = "private/model", .purpose = .permission_review, .finish = "tool_calls", .input_tokens = 999, .request_estimate = larger };
+    const review_refused: types.ModelCallRecord = .{ .at_ms = 1, .provider = "gateway", .model = "private/model", .purpose = .permission_review, .outcome = .failed, .failure = "request_too_large", .request_estimate = refused };
+    const Case = struct { calls: []const types.ModelCallRecord, learned: ?usize };
+    const cases = [_]Case{
+        .{ .calls = &.{ turn_refused, review_ok, turn_taken }, .learned = null },
+        .{ .calls = &.{ turn_refused, review_ok, compact, review_ok, turn_taken }, .learned = 150_000 },
+        .{ .calls = &.{ review_refused, compact, turn_taken }, .learned = null },
+    };
+    for (cases) |case| {
+        const history = [_]types.HistoryTurn{.{ .assistant = .{
+            .user = .{ .text = @constCast("question") },
+            .assistant = @constCast("answer"),
+            .execution = .{ .model_calls = @constCast(case.calls) },
+        } }};
+        var agent: Agent = .{};
+        defer agent.deinit(alloc);
+        agent.restoreLearnedContextWindow(&history, route);
+        try std.testing.expectEqual(case.learned, agent.learnedContextWindow("gateway", "private/model"));
+    }
+
+    var calibrated_calls = [_]types.ModelCallRecord{ turn_taken, review_ok };
+    var calibrated_history = calibratedHistory(&calibrated_calls);
+    var calibrated: Agent = .{};
+    defer calibrated.deinit(alloc);
+    calibrated.restoreRequestTokenCalibration(&calibrated_history, route);
+    try std.testing.expectEqual(@as(usize, 40_000), calibrated.request_token_calibration.?.cost.exact_input_tokens);
 }
 
 test "a learned context window keeps the smallest refusal for its model and outlives the turns" {

@@ -74,6 +74,7 @@ const effort_anchor_state = @import("effort_anchor.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const runtime_text_completion = @import("text_completion.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
+const full_transcript_metadata = @import("../../output/full_transcript_metadata.zig");
 const runtime_telemetry = @import("telemetry.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const runtime_gateway_step = @import("gateway_step.zig");
@@ -7914,7 +7915,7 @@ const TurnModelCalls = struct {
     fn record(context: *anyopaque, value: types.ModelCallRecord) void {
         const self: *TurnModelCalls = @ptrCast(@alignCast(context));
         self.finalization.recordModelCall(value);
-        self.rows.showOther(value);
+        if (full_transcript_metadata.isVisibleInFullTranscript(value)) self.rows.showOther(value);
     }
 };
 
@@ -17778,6 +17779,8 @@ fn processQueuedPromptLoop(
                     parallel_review_context.hook_permission = hook_permissions[tool_call_index + group_index];
                     parallel_review_context.permission_request_hook = user_hooks.permissionRequestHook();
                     parallel_review_context.wait_status = review_wait_line.status();
+                    var parallel_review_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization, .rows = &call_rows };
+                    parallel_review_context.model_calls = parallel_review_model_calls.sink(&job.provider);
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -18852,6 +18855,8 @@ fn processQueuedPromptLoop(
             review_context.hook_permission = hook_permissions[tool_call_index];
             review_context.permission_request_hook = user_hooks.permissionRequestHook();
             review_context.wait_status = review_wait_line.status();
+            var review_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization, .rows = &call_rows };
+            review_context.model_calls = review_model_calls.sink(&job.provider);
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
                 call_allocator,
                 root_user_intent_context,
