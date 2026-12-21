@@ -296,7 +296,7 @@ pub fn foldedImageNotes(arena: Allocator, previous: Payload) Allocator.Error!Ima
         var user_lines = std.mem.splitScalar(u8, user, '\n');
         while (user_lines.next()) |line| {
             if (!std.mem.startsWith(u8, line, image_note_open)) continue;
-            try lines.append(arena, if (turn.number > 0) try std.fmt.allocPrint(arena, "M{d}: {s}", .{ turn.number, line }) else line);
+            try lines.append(arena, if (turn.number > 0) try arena.print("M{d}: {s}", .{ turn.number, line }) else line);
         }
     };
     const left = lines.items.len -| max_image_notes;
