@@ -107,9 +107,11 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
 }
 
 /// The section for the summary that stands in for the previous compaction,
-/// saved whole as L<fold>.
+/// saved whole as L<fold>. Its rules stay in view; its status and open
+/// entries leave with it (`summarize.zig` foldPrevious), so the model writes
+/// again those still in force.
 fn writeEarlierSection(alloc: Allocator, text: *std.ArrayList(u8), fold: usize, after_conversation: bool) Allocator.Error!void {
-    try text.print(alloc, "Earlier:\nthree to five sentences that stand in for the earlier compacted conversation {s}, which is saved whole as L{d} and leaves what the next assistant sees: what the user wanted, what was done and found, the decisions still in force, and where the work stood when it ended. Cover only that conversation; the turns after it and any turn in progress stay in view with the user's messages word for word, so leave them out. Its rules, status and open entries stay as they are, so do not repeat them.\n\n", .{
+    try text.print(alloc, "Earlier:\nthree to five sentences that stand in for the earlier compacted conversation {s}, which is saved whole as L{d} and leaves what the next assistant sees: what the user wanted, what was done and found, the decisions still in force, and where the work stood when it ended. Cover only that conversation; the turns after it and any turn in progress stay in view with the user's messages word for word, so leave them out. Its rules stay as they are, so do not repeat them. Its status and open entries leave with it: write again, as new Status and Open entries, each one still in force after the turns that follow it, and leave out those they answered or finished.\n\n", .{
         if (after_conversation) "at the start of the conversation above" else "shown above",
         fold,
     });
@@ -123,9 +125,11 @@ const entry_kinds = checkpoint.entry_kinds;
 /// the first reply's too.
 pub fn writeFollowUp(alloc: Allocator, text: *std.ArrayList(u8), missing: []const Heading, highest: [entry_kinds.len]usize, after_conversation: bool, fold: usize) Allocator.Error!void {
     if (missing.len == 0) {
-        try text.appendSlice(alloc, "Your notes left out the summary of the earlier compacted conversation. Write only that now, under this heading:\n\n");
+        try text.appendSlice(alloc, "Your notes left out the summary of the earlier compacted conversation. Write it now, under this heading:\n\n");
         try writeEarlierSection(alloc, text, fold, after_conversation);
-        if (after_conversation) try text.appendSlice(alloc, "Answer with text only and call no tools." ++ from_fx);
+        try text.appendSlice(alloc, "Write those Status and Open entries after it, unless your notes above already have them, each starting with its ID and where it comes from.");
+        try writeHighestIds(alloc, text, highest);
+        try text.appendSlice(alloc, if (after_conversation) " Answer with text only and call no tools." ++ from_fx else " Write only these notes.");
         return;
     }
     try text.appendSlice(alloc, "Your notes on the turns above left some out. Write the notes for only these turns now, each heading followed by its notes:\n\n");
@@ -382,6 +386,9 @@ pub const Written = struct {
     earlier: []const u8 = "",
     /// Entries left out because they repeat an existing entry word for word.
     repeated: usize = 0,
+    /// The IDs of the earlier entries those repeated: the model still holds
+    /// them in force, so they count as current (`summarize.zig` fitWithin).
+    reasserted: []const []const u8 = &.{},
     /// Entries kept under the next free ID because theirs was taken.
     renumbered: usize = 0,
     /// Notes left out because this request has no such turn or tool call.
@@ -548,6 +555,7 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
     const fates = try arena.alloc(Fate, found.len);
     const before = checkpoint.highestIds(.{ .entries = earlier, .highest = highest });
     var next = before;
+    var reasserted: std.ArrayList([]const u8) = .empty;
     // An entry another one replaced is no longer in force, so the same words
     // under a new ID state it again rather than repeat it.
     var replaced: std.ArrayList([]const u8) = .empty;
@@ -557,15 +565,16 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
         // The request asks for new entries numbered after the highest, so a
         // model that files an entry again gives it a new ID: the same words
         // in the same section repeat it, whatever the ID.
-        const repeats_earlier = for (earlier) |entry| {
-            if (std.mem.eql(u8, entry.id, item.id) and std.mem.eql(u8, entry.text[entry.id.len..], rest)) break true;
+        const repeated: ?[]const u8 = for (earlier) |entry| {
+            if (std.mem.eql(u8, entry.id, item.id) and std.mem.eql(u8, entry.text[entry.id.len..], rest)) break entry.id;
             if (entry.id.len == 0 or entry.id[0] != item.id[0] or !std.mem.startsWith(u8, entry.text, entry.id)) continue;
-            if (sameWords(entry.text[entry.id.len..], rest) and !isReplaced(replaced.items, entry.id)) break true;
-        } else false;
+            if (sameWords(entry.text[entry.id.len..], rest) and !isReplaced(replaced.items, entry.id)) break entry.id;
+        } else null;
+        if (repeated) |id| try reasserted.append(arena, id);
         const repeats_reply = for (found[0..index], fates[0..index]) |other, other_fate| {
             if (other_fate != .repeat and other.id[0] == item.id[0] and sameWords(entryRest(other), rest)) break true;
         } else false;
-        if (repeats_earlier or repeats_reply or copiesReplaced(rest)) {
+        if (repeated != null or repeats_reply or copiesReplaced(rest)) {
             fate.* = .repeat;
             written.repeated += 1;
             continue;
@@ -600,6 +609,7 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
     }
     if (written.renumbered > 0) trace.log(false, "compaction entries renumbered because their IDs were taken or far above the highest count={d}", .{written.renumbered});
     written.entries = entries.items;
+    written.reasserted = reasserted.items;
     return written;
 }
 

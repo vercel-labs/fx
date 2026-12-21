@@ -140,8 +140,9 @@ pub const Used = struct {
 
 pub const Payload = struct {
     /// The session's rules, facts, decisions and status, oldest first. After
-    /// earlier compactions' ledgers are saved away, only their rules, status
-    /// and open entries still in force stay here.
+    /// earlier compactions' ledgers are saved away, only their rules still in
+    /// force stay here, and the status and open entries the next compaction
+    /// wrote again.
     entries: []const Entry = &.{},
     /// Skills and MCP tools used, in the order first used.
     used: []const Used = &.{},
