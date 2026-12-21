@@ -566,7 +566,7 @@ pub const CapabilityResolver = struct {
             );
             return model_capabilities.mergeCapabilities(
                 fallback,
-                model_catalog_metadata.fromCatalogEntry(entry.*),
+                model_catalog_metadata.fromCatalogEntryForProvider(provider.provider_id, entry.*),
             );
         }
         debug_trace.logf(
@@ -586,7 +586,7 @@ pub const CapabilityResolver = struct {
             if (model_catalog.findEntry(self.catalog.items, model)) |entry| {
                 return model_capabilities.mergeCapabilities(
                     fallback,
-                    model_catalog_metadata.fromCatalogEntry(entry.*),
+                    model_catalog_metadata.fromCatalogEntryForProvider(self.provider_id, entry.*),
                 );
             }
         }
@@ -1859,4 +1859,48 @@ test "CapabilityResolver matches provider-owned model aliases across resolve, av
     try std.testing.expectEqualStrings("canonical-lite", snap.listedModelId("lite-latest").?);
     try std.testing.expect(snap.listedModelId("unlisted-model") == null);
     try std.testing.expectEqual(@as(?u32, 1_048_576), snap.available("lite-latest", .{}).context_window);
+}
+
+test "CapabilityResolver applies the scoped long-decode bound only for gateway catalogs" {
+    const alloc = std.testing.allocator;
+    const Fake = struct {
+        fn fetch(_: ?*anyopaque, a: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            for ([_][]const u8{ "google/gemini-4-neon", "amazon/nova-2-lite" }) |name| {
+                const id = try a.dupe(u8, name);
+                errdefer a.free(id);
+                const model_type = try a.dupe(u8, "language");
+                errdefer a.free(model_type);
+                try entries.append(a, .{
+                    .id = id,
+                    .model_type = model_type,
+                    .context_window = 1_000_000,
+                    .max_tokens = 1_000_000,
+                });
+            }
+            return .{ .catalog = entries };
+        }
+    };
+
+    const gateway_provider: model_catalog.Provider = .{ .fetch_fn = Fake.fetch, .provider_id = .gateway };
+    var gateway_resolver: CapabilityResolver = .{};
+    defer gateway_resolver.deinit(alloc);
+
+    const gw_neon = try gateway_resolver.resolve(alloc, gateway_provider, .{ .endpoint = "" }, "google/gemini-4-neon", .{});
+    try std.testing.expectEqual(@as(?u32, 125_000), model_capabilities.requestOutputTokens(gw_neon));
+    try std.testing.expectEqual(@as(?u32, 125_000), model_capabilities.requestOutputTokens(gateway_resolver.available("google/gemini-4-neon", .{})));
+    var gw_snap = try gateway_resolver.snapshot(alloc);
+    defer gw_snap.deinit(alloc);
+    try std.testing.expectEqual(@as(?u32, 125_000), model_capabilities.requestOutputTokens(gw_snap.available("google/gemini-4-neon", .{})));
+
+    const gw_nova = try gateway_resolver.resolve(alloc, gateway_provider, .{ .endpoint = "" }, "amazon/nova-2-lite", .{});
+    try std.testing.expectEqual(@as(?u32, 65_536), model_capabilities.requestOutputTokens(gw_nova));
+
+    const configured_provider: model_catalog.Provider = .{ .fetch_fn = Fake.fetch, .provider_id = .{ .configured = .{ .len = 0 } } };
+    var configured_resolver: CapabilityResolver = .{};
+    defer configured_resolver.deinit(alloc);
+    const cfg_neon = try configured_resolver.resolve(alloc, configured_provider, .{ .endpoint = "" }, "google/gemini-4-neon", .{});
+    try std.testing.expectEqual(@as(?u32, 65_536), model_capabilities.requestOutputTokens(cfg_neon));
+    try std.testing.expectEqual(@as(?u32, 65_536), model_capabilities.requestOutputTokens(configured_resolver.available("google/gemini-4-neon", .{})));
 }

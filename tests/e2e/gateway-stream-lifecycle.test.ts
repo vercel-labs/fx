@@ -14944,6 +14944,45 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(trace).toContain("cut reply dropped a tool call");
   }, 40_000);
 
+  test("full-window gateway catalog raises maxOutputTokens to 125000 only for verified Gemini 4 models", async () => {
+    const cases = [
+      { label: "neon-full", id: "google/gemini-4-neon", context_window: 1_000_000, max_tokens: 1_000_000, expected: 125_000 },
+      { label: "nova-full", id: "amazon/nova-2-lite", context_window: 1_000_000, max_tokens: 1_000_000, expected: 65_536 },
+      { label: "neon-explicit", id: "google/gemini-4-neon", context_window: 1_000_000, max_tokens: 60_000, expected: 60_000 },
+      { label: "neon-small", id: "google/gemini-4-neon", context_window: 100_000, max_tokens: 100_000, expected: 12_500 },
+    ] as const;
+    for (const entry of cases) {
+      const root = createFixtureRoot(`g4-cap-${entry.label}`);
+      const tracePath = join(root.root, "trace.log");
+      const gateway = startDynamicFakeGateway(
+        () => fakeGatewayFinalText("ok"),
+        { models: [{ id: entry.id, type: "language", tags: ["tool-use"], context_window: entry.context_window, max_tokens: entry.max_tokens }] },
+      );
+      try {
+        const result = await runFx(
+          ["ask", "--json", "--auto", "--no-save", "--model", entry.id, "Reply ok."],
+          {
+            cwd: root.workspace,
+            env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "context_compaction" },
+            timeoutMs: 30_000,
+          },
+        );
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(1);
+        const body = JSON.parse(gateway.requests[0]!.body) as { maxOutputTokens?: number };
+        expect(body.maxOutputTokens).toBe(entry.expected);
+        if (entry.label === "neon-full") {
+          const trace = readFileSync(tracePath, "utf8");
+          expect(trace).toContain("usable_tokens=875000");
+          expect(trace).toContain("compact_at_tokens=700000");
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
   // fx ask without --json, as a pipe or a file gets it: stdout and stderr
   // apart, or on one file in the order fx wrote them, as `2>&1` gives them.
   async function askPipedWithReplies(label: string, replies: Array<() => Response>, model: Record<string, unknown> = {}) {

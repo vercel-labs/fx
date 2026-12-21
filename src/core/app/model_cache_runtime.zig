@@ -1387,7 +1387,9 @@ pub const Runtime = struct {
     /// `model`'s entry in the catalog readers see or, while that is the
     /// saved copy, in the fetched list waiting for `pollLoadTransition`.
     fn newestMetadataLocked(self: *const Self, model: []const u8) ?model_capabilities.GatewayMetadata {
-        if (model_catalog.findEntry(self.catalog.items, model)) |entry| return model_catalog_metadata.fromCatalogEntry(entry.*);
+        if (model_catalog.findEntry(self.catalog.items, model)) |entry| {
+            return model_catalog_metadata.fromCatalogEntryForProvider(self.catalog_provider, entry.*);
+        }
         if (self.catalog_source != .disk_copy) return null;
         const staged = self.staged orelse return null;
         const loaded = switch (staged) {
@@ -1395,7 +1397,7 @@ pub const Runtime = struct {
             .failed => return null,
         };
         const entry = model_catalog.findEntry(loaded.catalog.items, model) orelse return null;
-        return model_catalog_metadata.fromCatalogEntry(entry.*);
+        return model_catalog_metadata.fromCatalogEntryForProvider(self.catalog_provider, entry.*);
     }
 
     pub fn catalogModelCompletion(self: *Self, model: []const u8) ?[]const u8 {
@@ -1773,7 +1775,7 @@ fn appendMenuItem(alloc: Allocator, items: *std.ArrayList(ModelMenuItem), entry:
         .name = name,
         .provider = modelProvider(id),
         .capabilities = model_capabilities.withUltrafastRule(
-            model_capabilities.resolveCapabilities(id, model_catalog_metadata.fromCatalogEntry(entry)),
+            model_capabilities.resolveCapabilities(id, model_catalog_metadata.fromCatalogEntryForProvider(provider, entry)),
             provider,
             id,
         ),
@@ -2142,6 +2144,36 @@ test "a model the saved copy does not list reads the fetched list before the UI 
     // what it shows, but a request's capabilities read the fetched list.
     try std.testing.expectEqualStrings("saved/model", runtime.catalog.items[0].id);
     try std.testing.expectEqual(@as(?u32, 555_000), runtime.metadataForModel("new/model").?.context_window);
+}
+
+test "a stale saved gateway copy with full-window max_tokens still yields the scoped 125k bound immediately" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var saved = try testCatalog(alloc, "google/gemini-4-neon");
+    defer model_catalog.freeModelCatalog(alloc, &saved);
+    saved.items[0].context_window = 1_000_000;
+    saved.items[0].max_tokens = 1_000_000;
+    const name = model_catalog_cache.fileName("test-scope", .init(no_credential_access));
+    try model_catalog_cache.write(alloc, home, &name, saved.items);
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.keepCopiesUnder(home);
+    var source = CopyCatalog{ .hold = true, .model_id = "other/model", .context_window = 200_000 };
+    runtime.startWarmup(source.provider(), no_credential_access, .activity);
+    try source.started.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+    defer {
+        source.release.set(io_mod.getIo());
+        waitForFetchToSettle(&runtime) catch {};
+    }
+
+    // Before the background fetch returns, the disk copy keeps raw max_tokens=1M
+    // while resolved metadata yields 125,000.
+    try std.testing.expectEqual(@as(u32, 1_000_000), runtime.catalog.items[0].max_tokens);
+    try std.testing.expectEqual(@as(?u32, 125_000), runtime.metadataForModel("google/gemini-4-neon").?.max_output_tokens);
 }
 
 test "a launch effort, a request, and a launch's model wait for the launch's fetch for a model the saved copy does not list" {
