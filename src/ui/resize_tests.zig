@@ -18703,10 +18703,21 @@ fn deferredCutTop(
 
 /// Lands items 0 to 7, the last through a frame the terminal took none of,
 /// then types a draft that makes the area a row shorter: the next frame is
-/// the deferred one.
+/// the deferred one. Items 4 and 5 carry a non-blank second line so shrinking
+/// the area by one row replaces `item 4` at the top row with `continuation 4`
+/// rather than an atomic `ESC[K` blank erase, exercising mid-row torn cuts.
 fn setUpDeferredCut(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
     try h.shell.initViewport(&h.metrics, 1);
-    try landItemsThroughFx(h, screen, input, approval);
+    for (0..7) |row| {
+        var line_buf: [64]u8 = undefined;
+        const text = if (row == 4 or row == 5)
+            try std.mem.print(&line_buf, "item {d}\ncontinuation {d}\n", .{ row, row })
+        else
+            try std.mem.print(&line_buf, "item {d}\n", .{row});
+        _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, text, .unknown_raw);
+        if (row == 3 or row == 6) try fillFrame(h, screen, input, approval);
+    }
+    try std.testing.expectEqual(.stable, h.shell.transcriptCommitDiagnostic().state);
     _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "item 7\n", .unknown_raw);
     var cut_init = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
     h.shell.test_frame_sink = cut_init.sink();
