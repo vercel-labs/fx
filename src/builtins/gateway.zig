@@ -5185,7 +5185,11 @@ test "gateway endpoint refuses non-endpoint credentials and unusable configs acr
                 .tenant = "team_1",
             });
             defer credits.deinit(alloc);
-            try std.testing.expectEqualStrings(gateway_endpoint.inUseNote().?, credits.err_message.?);
+            const expected_credits_err = if (source == .configured)
+                "AI Gateway credits are unavailable for a custom provider connection."
+            else
+                gateway_endpoint.inUseNote().?;
+            try std.testing.expectEqualStrings(expected_credits_err, credits.err_message.?);
             try std.testing.expectError(error.GatewayEndpointInUse, executeWebSearchProvider(null, alloc, .{
                 .api_key = "login-token",
                 .credential_source = source,
