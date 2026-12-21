@@ -1134,6 +1134,7 @@ pub const PreparedTranscriptSurfacePaint = struct {
     source_line_visual_rows: []const u16 = &.{},
     source_line_provenance: []const transcript_blocks.LineProvenance = &.{},
     source_visual_row_offsets: []const u32 = &.{},
+    flow_prefix: source_preparation.FlowPrefixIdentity = .{},
     selected_visible_lines: std.ArrayList(VisibleTranscriptLine) = .empty,
     selected_line_visual_rows: std.ArrayList(u16) = .empty,
     selected_line_provenance: std.ArrayList(transcript_blocks.LineProvenance) = .empty,
@@ -1727,13 +1728,27 @@ fn resolveResizeHistoryTarget(
     return target;
 }
 
-fn visualRowsBeforeFlowOffset(
+pub fn visualRowsBeforeFlowOffset(
     prepared: *const PreparedTranscriptSurfacePaint,
     flow_offset: usize,
 ) u32 {
     if (flow_offset == 0) return 0;
     if (flow_offset >= prepared.bytes.len) return prepared.sourceTotalVisualRows();
     const lines = prepared.sourceVisibleLines();
+    const offsets = prepared.source_visual_row_offsets;
+    if (offsets.len == lines.len + 1) {
+        var lo: usize = 0;
+        var hi: usize = lines.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (lines[mid]) {
+                .transcript => |t| {
+                    if (t.ref.ref.start < flow_offset) lo = mid + 1 else hi = mid;
+                },
+                .folded_line => break,
+            }
+        } else return offsets[lo];
+    }
     const visual_rows = prepared.sourceVisualRows();
     var rows: u32 = 0;
     for (lines, 0..) |line, index| {
@@ -1826,6 +1841,7 @@ fn prepareTranscriptSurfacePaintInternal(
     var prepared = PreparedTranscriptSurfacePaint{
         .bytes = @constCast(transcript_bytes),
         .owns_bytes = false,
+        .flow_prefix = source.flow_prefix,
         .selection = empty_selection,
         .bottom_reserved_rows = reserved_bottom_rows,
         .tracked_entry_id = tracked_entry_id,

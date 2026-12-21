@@ -28,7 +28,10 @@ const PreparationResume = transcript_blocks.PreparationResume;
 /// tool groups, the store keeps when a command's output changes.
 pub const Mode = enum { prepared, plain, compact };
 
+var next_slot_id: std.atomic.Value(u64) = .init(1);
+
 pub const Slot = struct {
+    id: u64 = 0,
     key: u64,
     state: PreparationResume,
     /// The allocator `state` and `lines` use.
@@ -79,8 +82,20 @@ pub const FrozenPrefix = struct {
     pub fn store(self: *FrozenPrefix, mode: Mode, slot_key: u64, state: PreparationResume, alloc: Allocator) void {
         const slot = &self.slots[@backingInt(mode)];
         clear(slot);
-        slot.* = .{ .key = slot_key, .state = state, .alloc = alloc };
+        slot.* = .{
+            .id = next_slot_id.fetchAdd(1, .monotonic),
+            .key = slot_key,
+            .state = state,
+            .alloc = alloc,
+        };
         self.captures += 1;
+    }
+
+    /// Monotonic identity of the immutable bytes held in the slot for `mode`,
+    /// or 0 when the slot is empty.
+    pub fn slotId(self: *const FrozenPrefix, mode: Mode) u64 {
+        const slot = &(self.slots[@backingInt(mode)] orelse return 0);
+        return slot.id;
     }
 
     /// The cached lines of the slot for `mode`, when they have been attached.
