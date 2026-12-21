@@ -11784,7 +11784,7 @@ test "logout files go to the auto reviewer but are not shell snapshot startup fi
     var buffer: [64]u8 = undefined;
     for (shell_exit_file_names) |name| {
         try std.testing.expect(!shell_snapshot.isUserStartupFileName(name));
-        try std.testing.expect(sensitiveAutoWriteTarget(try std.fmt.bufPrint(&buffer, "/Users/example/{s}", .{name})));
+        try std.testing.expect(sensitiveAutoWriteTarget(try std.mem.print(&buffer, "/Users/example/{s}", .{name})));
     }
 }
 
