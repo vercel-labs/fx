@@ -3624,6 +3624,7 @@ test "full transcript resized close queues primary recovery" {
         .divider_bottom_row = 23,
         .hint_row = 24,
     } };
+    var metrics = Metrics{};
     runtime.render_requests.completeResizeGeometry(true);
     runtime.pending_resize_observation = .{
         .layout = runtime.layout,
@@ -3635,42 +3636,52 @@ test "full transcript resized close queues primary recovery" {
     runtime.terminal_reset_pending = true;
     runtime.resize_history_row_delta = 4;
     runtime.owned_top_row = 5;
+    runtime.viewport_top_row = 5;
+    runtime.cursor_row = 5;
+    runtime.footer_viewport.has_frame = true;
 
-    runtime.repaintRestoredPrimaryTranscriptAfterResize();
+    try runtime.repaintRestoredPrimaryTranscriptAfterResize(&metrics);
 
     try std.testing.expect(!runtime.render_requests.pending_settled_width_reflow);
     try std.testing.expectEqual(@as(?ResizeObservation, null), runtime.pending_resize_observation);
     try std.testing.expect(runtime.terminal_reset_pending);
     try std.testing.expectEqual(@as(?i32, null), runtime.resize_history_row_delta);
+    try std.testing.expectEqual(@as(u16, 1), runtime.owned_top_row);
+    try std.testing.expectEqual(@as(u16, 1), runtime.viewport_top_row);
+    try std.testing.expectEqual(@as(u16, 1), runtime.cursor_row);
+    try std.testing.expect(!runtime.footer_viewport.has_frame);
     const invalidations = runtime.render_requests.pendingInvalidations();
     try std.testing.expectEqual(@as(u8, 1), invalidations.len);
-    try std.testing.expectEqual(@as(u16, 5), invalidations.ranges()[0].top);
+    try std.testing.expectEqual(@as(u16, 1), invalidations.ranges()[0].top);
     try std.testing.expectEqual(@as(u16, 24), invalidations.ranges()[0].bottom);
     try std.testing.expect(runtime.render_requests.hasReason(.external_damage));
 }
 
 test "full transcript resized restore bounds invalidation to the current terminal" {
-    for ([_]u16{ 0, 25 }) |owned_top| {
+    var metrics = Metrics{};
+    for ([_]u16{ 0, 5, 25 }) |owned_top| {
         var runtime = TranscriptRuntime{ .layout = std.mem.zeroes(Layout), .owned_top_row = owned_top };
         runtime.layout.rows = 24;
-        runtime.repaintRestoredPrimaryTranscriptAfterResize();
+        try runtime.repaintRestoredPrimaryTranscriptAfterResize(&metrics);
+        try std.testing.expectEqual(@as(u16, 1), runtime.owned_top_row);
         const invalidations = runtime.render_requests.pendingInvalidations();
         try std.testing.expectEqual(@as(u8, 1), invalidations.len);
         try std.testing.expectEqual(@as(u16, 1), invalidations.ranges()[0].top);
         try std.testing.expectEqual(@as(u16, 24), invalidations.ranges()[0].bottom);
     }
     var empty = TranscriptRuntime{ .layout = std.mem.zeroes(Layout) };
-    empty.repaintRestoredPrimaryTranscriptAfterResize();
+    try empty.repaintRestoredPrimaryTranscriptAfterResize(&metrics);
     try std.testing.expect(empty.render_requests.pendingInvalidations().isEmpty());
 }
 
 test "full transcript opening waits for primary damage and remains cancellable" {
     var runtime = TranscriptRuntime{ .layout = std.mem.zeroes(Layout) };
+    var metrics = Metrics{};
     runtime.layout.rows = 24;
     runtime.layout.cols = 80;
     try std.testing.expect(runtime.requestFullTranscriptOpen());
 
-    runtime.repaintRestoredPrimaryTranscriptAfterResize();
+    try runtime.repaintRestoredPrimaryTranscriptAfterResize(&metrics);
     try std.testing.expect(!runtime.requestFullTranscriptOpen());
     try std.testing.expect(runtime.full_transcript_open_request != null);
     var interrupted = (try runtime.render_requests.beginAttempt()).?;
@@ -6828,6 +6839,7 @@ pub const TranscriptRuntime = struct {
             entry.* = null;
         }
         result.notebook.compact_transcript_source_cache.next_replacement = 0;
+        result.notebook.compact_transcript_source_cache.live_rows = null;
         return result;
     }
 
@@ -7216,26 +7228,14 @@ pub const TranscriptRuntime = struct {
         return switch (paused_kind) {
             .assistant_table => switch (current[paused_index]) {
                 .assistant_table => |cur| switch (candidate[paused_index]) {
-                    .table => |cand| blk: {
-                        if (cur.table.column_count != cand.column_count) break :blk false;
-                        if (cur.table.rows.len == 0 or cand.rows.len < cur.table.rows.len) break :blk false;
-                        const cur_hdr = cur.table.rows[0].cells;
-                        const cand_hdr = cand.rows[0].cells;
-                        if (cur_hdr.len != cand_hdr.len) break :blk false;
-                        for (cur_hdr, cand_hdr) |a, b| {
-                            if (!std.mem.eql(u8, a, b)) break :blk false;
-                        }
-                        break :blk true;
-                    },
+                    .table => |cand| render_engine.transcript_blocks.TailBlockPreviewState.isTableContinuation(cur.table, cand),
                     else => false,
                 },
                 else => false,
             },
             .assistant_code_block => switch (current[paused_index]) {
                 .assistant_code_block => |cur| switch (candidate[paused_index]) {
-                    .code_block => |cand| std.mem.eql(u8, cur.block.language, cand.language) and
-                        cand.code.len >= cur.block.code.len and
-                        std.mem.startsWith(u8, cand.code, cur.block.code),
+                    .code_block => |cand| render_engine.transcript_blocks.TailBlockPreviewState.isCodeBlockContinuation(cur.block, cand),
                     else => false,
                 },
                 else => false,
@@ -7992,47 +7992,15 @@ pub const TranscriptRuntime = struct {
         return lifecycleStartLine(alloc, name, mcp_tool);
     }
 
-    fn hasVisibleAssistantEntryAfter(self: *const TranscriptRuntime, entry_id: u32) bool {
-        const entries = self.notebook.entries.items;
-        var saw_visible_assistant = false;
-        var index = entries.len;
-        while (index > 0) {
-            index -= 1;
-            const entry = entries[index];
-            if (entry.id() == entry_id) return saw_visible_assistant;
-            switch (entry) {
-                .user_turn => return false,
-                .raw_bytes => |raw| if (raw.class == .turn_summary or raw.class == .turn_cancellation) return false,
-                .assistant_turn => |turn| if (!turn.inline_hidden) {
-                    saw_visible_assistant = true;
-                },
-                .assistant_table, .assistant_code_block, .assistant_thematic_rule => {
-                    saw_visible_assistant = true;
-                },
-                else => {},
-            }
-        }
-        return false;
-    }
-
     fn replacePinnedLifecycleStatus(
         self: *TranscriptRuntime,
         alloc: Allocator,
         entry_id: u32,
         line: []const u8,
         place_after_current_transcript: bool,
-        place_after_streamed_prose: bool,
     ) !bool {
         if (place_after_current_transcript) {
             return transcript_store.replacePinnedToolStatusAtEndAtomic(
-                self,
-                alloc,
-                entry_id,
-                line,
-            );
-        }
-        if (place_after_streamed_prose) {
-            return transcript_store.replacePinnedToolStatusAfterProseAtomic(
                 self,
                 alloc,
                 entry_id,
@@ -8089,7 +8057,6 @@ pub const TranscriptRuntime = struct {
                 alloc,
                 record.entry_id,
                 line,
-                false,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
             if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
@@ -8203,7 +8170,6 @@ pub const TranscriptRuntime = struct {
                         alias_record.entry_id,
                         line,
                         place_after_current_transcript,
-                        alias_record.phase == .provisional and self.hasVisibleAssistantEntryAfter(alias_record.entry_id),
                     )) return error.MissingLifecycleTranscriptEntry;
                     if (comptime experiment_build.included) self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
                 }
@@ -8252,7 +8218,6 @@ pub const TranscriptRuntime = struct {
                 record.entry_id,
                 line,
                 place_after_current_transcript,
-                record.phase == .provisional and self.hasVisibleAssistantEntryAfter(record.entry_id),
             )) return error.MissingLifecycleTranscriptEntry;
             if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
@@ -8328,7 +8293,6 @@ pub const TranscriptRuntime = struct {
             record.entry_id,
             line,
             false,
-            false,
         )) return error.MissingLifecycleTranscriptEntry;
         if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
         return null;
@@ -8368,7 +8332,6 @@ pub const TranscriptRuntime = struct {
             alloc,
             record.entry_id,
             line,
-            false,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
         return null;
@@ -10480,21 +10443,18 @@ pub const TranscriptRuntime = struct {
         );
     }
 
-    pub fn repaintRestoredPrimaryTranscriptAfterResize(self: *TranscriptRuntime) void {
-        self.terminal_reset_pending = true;
-        self.resize_history_row_delta = null;
+    pub fn repaintRestoredPrimaryTranscriptAfterResize(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+    ) !void {
         self.pending_resize_observation = null;
         self.render_requests.acknowledgeSettledResizeCommit();
-        self.invalidateTranscriptAnchor("full transcript restored resized primary");
         // A visible-band repaint can discard rows displaced by terminal reflow.
-        // Rebuild them through normal resize recovery after restoring the primary screen.
-        if (self.layout.rows > 0) {
-            self.render_requests.requestInvalidation(.{
-                .reason = .external_clear,
-                .top = if (self.owned_top_row == 0 or self.owned_top_row > self.layout.rows) 1 else self.owned_top_row,
-                .bottom = self.layout.rows,
-            });
-        }
+        // Hand recovery to the single reset owner so `owned_top_row` reanchors
+        // to row 1 with `terminal_reset_pending` (`src/ui/resize_tests.zig`
+        // "closing Ctrl+O during resize debounce shrink from inline launch row
+        // recovers without scroll plan error").
+        try self.requestTerminalReset(metrics);
         debug_trace.logf(
             "full_transcript_cache",
             "close repaints restored resized primary revision={d} layout={d}x{d}",
@@ -12619,9 +12579,10 @@ pub const TranscriptRuntime = struct {
             !anchor.normal_buffer_recovery_pending and
             self.render_requests.input_awaits_frame;
         const tail_commit_replay = anchor.sealed_header_id != null or anchorHasProvisionalBlockTail(anchor);
+        const empty_view_replay = self.anchorHasEmptyView(anchor);
         const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
             anchor.history_visual_offset
-        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay)
+        else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay or empty_view_replay)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
         else
             std.math.maxInt(u32);
@@ -12666,7 +12627,13 @@ pub const TranscriptRuntime = struct {
                 replay_end,
             ) != null;
         const geometry_history_rows: u32 = if (geometry_rebase and
-            ((source_compatible and source_visual_growth) or
+            ((source_compatible and source_visual_growth and
+                (!empty_view_replay or self.compatibleCommittedHistoryReplayRange(
+                    prepared,
+                    anchor,
+                    prepared.bytes,
+                    geometry_history_end,
+                ) != null)) or
                 displaced_history_replay != null))
             geometry_history_end -| anchor.history_visual_offset
         else if (geometry_catchup_replay)
@@ -12699,13 +12666,26 @@ pub const TranscriptRuntime = struct {
                     replay_advance
                 else
                     0
+            else if (empty_view_replay)
+                // Plain append cannot resume from an empty screen view with
+                // prior flow already in scrollback (`resolveTransitionAppendBase`),
+                // so new rows leaving the top must materialize via history replay.
+                if (self.compatibleCommittedHistoryReplayRange(
+                    prepared,
+                    anchor,
+                    prepared.bytes,
+                    replay_end,
+                ) != null)
+                    replay_advance
+                else
+                    0
             else
                 // Rows leaving the screen top are [visual..visual+scroll);
                 // the floor clamps that range, so the budget is measured
                 // from the committed viewport, not from history.
                 releasable_offset -| anchor.visual_offset
         else if (((!history_behind_viewport and !history_beyond_screen) or
-            stableHistoryReplayWanted(anchor, false, releasable_offset)) and
+            self.stableHistoryReplayWanted(anchor, false, releasable_offset)) and
             self.compatibleCommittedHistoryReplayRange(
                 prepared,
                 anchor,
@@ -12720,7 +12700,7 @@ pub const TranscriptRuntime = struct {
         // that had permission to release but no ability to materialize;
         // geometry-driven recovery (resize, reflow) owns its own debt.
         const finality_hold = releasable_offset < target_offset or
-            (recovery_rebase and
+            ((recovery_rebase or empty_view_replay) and
                 width_stable and
                 self.committed_frame_layout.terminal_rows == self.layout.rows and
                 self.resize_history_row_delta == null and
@@ -12759,7 +12739,14 @@ pub const TranscriptRuntime = struct {
             !geometry_rebase and
             resize_reflow_rows == 0 and
             semantic_rows > 0;
-        const writes_behind_live_view = replay_behind_live_view or geometry_replay_behind_live_view or tail_replay_behind_live_view;
+        const empty_view_replay_behind_live_view = empty_view_replay and
+            !geometry_rebase and
+            resize_reflow_rows == 0 and
+            semantic_rows > 0;
+        const writes_behind_live_view = replay_behind_live_view or
+            geometry_replay_behind_live_view or
+            tail_replay_behind_live_view or
+            empty_view_replay_behind_live_view;
         // Owed rows written behind the live view leave the view where it is,
         // so they count as written rows only, never as rows the view moved;
         // a frame the terminal took part of then cannot move the view past
@@ -13332,8 +13319,10 @@ pub const TranscriptRuntime = struct {
                     );
                 }
                 if (target.normal_buffer_recovery_pending and
-                    scroll_facts.geometry_rebase and
-                    target.history_visual_offset >= target.visual_offset)
+                    ((scroll_facts.geometry_rebase and target.history_visual_offset >= target.visual_offset) or
+                        (target.body_disposition == .paint and
+                            (target.history_visual_offset >= target.visual_offset or
+                                (anchor.history_visual_offset >= anchor.visual_offset and scroll_facts.finality_hold)))))
                 {
                     target.normal_buffer_recovery_pending = false;
                 }
@@ -13788,11 +13777,30 @@ pub const TranscriptRuntime = struct {
         return false;
     }
 
+    /// Whether a stable anchor has non-empty flow already in scrollback and
+    /// zero visible rows on screen (e.g. when a provisional block preview was
+    /// omitted or dropped on shrink). Plain append cannot resume from the
+    /// screen cursor in that state (`resolveTransitionAppendBase`), so new
+    /// rows leaving the top must materialize via history replay.
+    fn anchorHasEmptyView(
+        self: *const TranscriptRuntime,
+        anchor: CommittedTranscriptAnchor,
+    ) bool {
+        return anchor.flow.len > 0 and
+            !self.committed_frame_layout.transcript_area.isEmpty() and
+            projectionVisualRowsInArea(
+                anchor.total_visual_rows,
+                committedProjectionVisualOffset(anchor),
+                self.committed_frame_layout.transcript_area,
+            ) == 0;
+    }
+
     /// Whether a stable frame replays history to reach `target_history_visual_offset`.
     /// The plan grants rows past the viewport only when this holds, and the
     /// append base replays them under the same rule, so no frame scrolls rows
     /// that nothing writes.
     fn stableHistoryReplayWanted(
+        self: *const TranscriptRuntime,
         anchor: CommittedTranscriptAnchor,
         geometry_rebase: bool,
         target_history_visual_offset: u32,
@@ -13802,7 +13810,8 @@ pub const TranscriptRuntime = struct {
                 anchor.normal_buffer_recovery_pending or
                 anchor.history_catchup_pending or
                 anchor.sealed_header_id != null or
-                anchorHasProvisionalBlockTail(anchor));
+                anchorHasProvisionalBlockTail(anchor) or
+                self.anchorHasEmptyView(anchor));
     }
 
     /// Whether the shadow shows no character from row `top` to `bottom`.
@@ -14353,7 +14362,7 @@ pub const TranscriptRuntime = struct {
         if (self.terminal_reset_pending) return null;
         switch (self.transcript_commit_state) {
             .stable => |anchor| {
-                const replay_from_history = stableHistoryReplayWanted(
+                const replay_from_history = self.stableHistoryReplayWanted(
                     anchor,
                     scroll_facts.geometry_rebase,
                     target_history_visual_offset,
@@ -15315,40 +15324,6 @@ pub const TranscriptRuntime = struct {
             result,
             terminal_reset_commit,
         );
-    }
-
-    /// Measure the compact block, not the number of calls. A burst can take
-    /// the header off screen without ever painting it at the top first.
-    pub fn sealFullToolGroup(self: *TranscriptRuntime, actions: []const transcript_blocks.EntryRenderAction, capacity: u16) bool {
-        if (self.assistant_tail.items.len > 0 or self.fullTranscriptActive()) return false;
-        var i = actions.len;
-        while (i > 0) {
-            i -= 1;
-            if (actions[i] == .hide) continue;
-            const raw = switch (self.notebook.entries.items[i]) {
-                .raw_bytes => |raw| raw,
-                else => continue,
-            };
-            if (raw.class != .tool_status) continue;
-            if (actions[i] != .override) return false;
-            const lines = actions[i].override.line_provenance;
-            if (lines.len < 2 or lines.len < capacity or lines[0] != .entry or lines[0].entry.projection_part != .group_header) return false;
-            const header_id = lines[0].entry.entry_id;
-            const entries = self.notebook.entries.items;
-            const prefix = tool_group_projection.clippedGroupPrefix(entries, self.notebook.tool_details.items, header_id) orelse return false;
-            if (prefix.group.turn_id <= self.finalizedToolTurnWatermark()) return false;
-            const anchor = entries[prefix.first].id();
-            for (entries[prefix.first..prefix.end]) |entry| {
-                const detail = self.toolDetailPtr(entry.id()) orelse continue;
-                const group = detail.presentation_group_id orelse continue;
-                if (std.meta.eql(group, prefix.group)) detail.compact_sealed_group = anchor;
-            }
-            if (self.transcript_commit_state == .stable) self.transcript_commit_state.stable.sealed_header_id = header_id;
-            derived.noteAt(&self.notebook, prefix.first);
-            self.markTranscriptStructureDirty();
-            return true;
-        }
-        return false;
     }
 
     fn commitCompactToolRows(self: *TranscriptRuntime, rows: []const transcript_blocks.RowProvenance) void {
@@ -17316,8 +17291,10 @@ pub const TranscriptRuntime = struct {
             const content = resolver.full_for_marker(
                 resolver.context,
                 marker_id,
-            ) orelse continue;
-            try source.appendFullDiff(alloc, marker_id, content);
+            );
+            const lifecycle_id = resolver.lifecycleForMarker(marker_id);
+            if (content == null and lifecycle_id == null) continue;
+            try source.appendFullDiff(alloc, marker_id, content, lifecycle_id);
         }
 
         for (source.details.items) |detail| {

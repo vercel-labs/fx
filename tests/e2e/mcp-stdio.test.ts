@@ -586,8 +586,15 @@ describe("modern MCP stdio compatibility", () => {
       await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Preparing to use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        expect(pane).toContain("· preparing 1 call");
-        expect(pane.split("\n").filter((line) => /^[●├└] Preparing\b/.test(line))).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
+        const groupRows = pane.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
+        // The pending call is shown on its visible row and is not double-counted
+        // as `· preparing 1 call` in the header (UI-4.1, UI-4.14).
+        expect(groupRows).toEqual([
+          "● Used MCP tools, loaded a tool",
+          "├ Loaded Fixture echo tool",
+          `└ Preparing to use ${TOOL_ROW} · 2 completed`,
+        ]);
+        expect(pane).not.toContain("· preparing ");
         expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
         expect(toolRows(pane)).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
         expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
