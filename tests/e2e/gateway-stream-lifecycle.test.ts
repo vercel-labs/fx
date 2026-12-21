@@ -11640,10 +11640,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(result.code).toBe(0);
         expect(result.signal).toBeNull();
         expect(result.stderr).toMatch(
-          /^\[notice\] Connection lost · retrying in 1s \(try 2\)$/m,
+          /^\[notice\] Connection reset · retrying in 1s \(try 2\)$/m,
         );
         expect(result.stderr).toMatch(
-          /^\[notice\] Connection lost · retrying \(try 2\)$/m,
+          /^\[notice\] Connection reset · retrying \(try 2\)$/m,
         );
         expect(json.exit_code).toBe(0);
         expect(json.output).toBe(expectedOutput);
@@ -12065,8 +12065,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       // backoff, so the reset that follows starts again at one second.
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 6\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 1s \(try 7\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 7\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying in 1s \(try 7\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Connection reset · retrying \(try 7\)$/m);
       expect(result.stderr).not.toMatch(/retrying in (?:[2-9]|\d\d)s/);
       expect(connections).toBe(7);
       expect(requests).toBe(6);
@@ -16130,8 +16130,8 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requestCount()).toBe(3);
       // Each timeout is one counted send; nothing probes the connection.
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "dropped" });
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 1s \(try 2\)$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 2s \(try 3\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 2s \(try 3\)$/m);
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("retry=true");
       expect(trace).toContain("detail=gateway_stream_timeout: stream exceeded maximum duration");
@@ -16167,7 +16167,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).toBe("Recovered after the finish-only timeout.");
       expect(gateway.requestCount()).toBe(3);
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "dropped" });
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 1s \(try 2\)$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway stream timed out · retrying in 1s \(try 2\)$/m);
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("http_status=200");
       expect(trace).toContain("retry=true");
@@ -17846,9 +17846,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(retryBody).not.toContain("previous response was interrupted");
         expect(trace).toContain("event=prompt_finish");
         expect(trace).toContain("outcome_kind=assistant");
-        // A stream that ends without its finish is a dropped connection.
-        expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying in 1s \(try 2\)$/m);
-        expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 2\)$/m);
+        // A stream that ends without its finish shares dropped recovery and says it ended early.
+        expect(result.stderr).toMatch(/^\[notice\] Response ended early · retrying in 1s \(try 2\)$/m);
+        expect(result.stderr).toMatch(/^\[notice\] Response ended early · retrying \(try 2\)$/m);
         expect(result.stderr).not.toContain("/10");
 
         const json = parseAskJson(result.stdout);
