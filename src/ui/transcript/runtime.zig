@@ -6759,6 +6759,7 @@ pub const TranscriptRuntime = struct {
             entry.* = null;
         }
         result.notebook.compact_transcript_source_cache.next_replacement = 0;
+        result.notebook.compact_transcript_source_cache.live_rows = null;
         return result;
     }
 
@@ -7923,47 +7924,15 @@ pub const TranscriptRuntime = struct {
         return lifecycleStartLine(alloc, name, mcp_tool);
     }
 
-    fn hasVisibleAssistantEntryAfter(self: *const TranscriptRuntime, entry_id: u32) bool {
-        const entries = self.notebook.entries.items;
-        var saw_visible_assistant = false;
-        var index = entries.len;
-        while (index > 0) {
-            index -= 1;
-            const entry = entries[index];
-            if (entry.id() == entry_id) return saw_visible_assistant;
-            switch (entry) {
-                .user_turn => return false,
-                .raw_bytes => |raw| if (raw.class == .turn_summary or raw.class == .turn_cancellation) return false,
-                .assistant_turn => |turn| if (!turn.inline_hidden) {
-                    saw_visible_assistant = true;
-                },
-                .assistant_table, .assistant_code_block, .assistant_thematic_rule => {
-                    saw_visible_assistant = true;
-                },
-                else => {},
-            }
-        }
-        return false;
-    }
-
     fn replacePinnedLifecycleStatus(
         self: *TranscriptRuntime,
         alloc: Allocator,
         entry_id: u32,
         line: []const u8,
         place_after_current_transcript: bool,
-        place_after_streamed_prose: bool,
     ) !bool {
         if (place_after_current_transcript) {
             return transcript_store.replacePinnedToolStatusAtEndAtomic(
-                self,
-                alloc,
-                entry_id,
-                line,
-            );
-        }
-        if (place_after_streamed_prose) {
-            return transcript_store.replacePinnedToolStatusAfterProseAtomic(
                 self,
                 alloc,
                 entry_id,
@@ -8020,7 +7989,6 @@ pub const TranscriptRuntime = struct {
                 alloc,
                 record.entry_id,
                 line,
-                false,
                 false,
             )) return error.MissingLifecycleTranscriptEntry;
             if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
@@ -8134,7 +8102,6 @@ pub const TranscriptRuntime = struct {
                         alias_record.entry_id,
                         line,
                         place_after_current_transcript,
-                        alias_record.phase == .provisional and self.hasVisibleAssistantEntryAfter(alias_record.entry_id),
                     )) return error.MissingLifecycleTranscriptEntry;
                     if (comptime experiment_build.included) self.notebook.lifecycle_state.recordPtr(alias).?.dropCommandStatusBase(alloc);
                 }
@@ -8183,7 +8150,6 @@ pub const TranscriptRuntime = struct {
                 record.entry_id,
                 line,
                 place_after_current_transcript,
-                record.phase == .provisional and self.hasVisibleAssistantEntryAfter(record.entry_id),
             )) return error.MissingLifecycleTranscriptEntry;
             if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
             const first_authoritative = self.notebook.lifecycle_state.promoteOwned(
@@ -8259,7 +8225,6 @@ pub const TranscriptRuntime = struct {
             record.entry_id,
             line,
             false,
-            false,
         )) return error.MissingLifecycleTranscriptEntry;
         if (comptime experiment_build.included) record.dropCommandStatusBase(alloc);
         return null;
@@ -8299,7 +8264,6 @@ pub const TranscriptRuntime = struct {
             alloc,
             record.entry_id,
             line,
-            false,
             false,
         )) return error.MissingLifecycleTranscriptEntry;
         return null;
@@ -13099,8 +13063,10 @@ pub const TranscriptRuntime = struct {
                     );
                 }
                 if (target.normal_buffer_recovery_pending and
-                    scroll_facts.geometry_rebase and
-                    target.history_visual_offset >= target.visual_offset)
+                    ((scroll_facts.geometry_rebase and target.history_visual_offset >= target.visual_offset) or
+                        (target.body_disposition == .paint and
+                            (target.history_visual_offset >= target.visual_offset or
+                                (anchor.history_visual_offset >= anchor.visual_offset and scroll_facts.finality_hold)))))
                 {
                     target.normal_buffer_recovery_pending = false;
                 }
@@ -15082,40 +15048,6 @@ pub const TranscriptRuntime = struct {
             result,
             terminal_reset_commit,
         );
-    }
-
-    /// Measure the compact block, not the number of calls. A burst can take
-    /// the header off screen without ever painting it at the top first.
-    pub fn sealFullToolGroup(self: *TranscriptRuntime, actions: []const transcript_blocks.EntryRenderAction, capacity: u16) bool {
-        if (self.assistant_tail.items.len > 0 or self.fullTranscriptActive()) return false;
-        var i = actions.len;
-        while (i > 0) {
-            i -= 1;
-            if (actions[i] == .hide) continue;
-            const raw = switch (self.notebook.entries.items[i]) {
-                .raw_bytes => |raw| raw,
-                else => continue,
-            };
-            if (raw.class != .tool_status) continue;
-            if (actions[i] != .override) return false;
-            const lines = actions[i].override.line_provenance;
-            if (lines.len < 2 or lines.len < capacity or lines[0] != .entry or lines[0].entry.projection_part != .group_header) return false;
-            const header_id = lines[0].entry.entry_id;
-            const entries = self.notebook.entries.items;
-            const prefix = tool_group_projection.clippedGroupPrefix(entries, self.notebook.tool_details.items, header_id) orelse return false;
-            if (prefix.group.turn_id <= self.finalizedToolTurnWatermark()) return false;
-            const anchor = entries[prefix.first].id();
-            for (entries[prefix.first..prefix.end]) |entry| {
-                const detail = self.toolDetailPtr(entry.id()) orelse continue;
-                const group = detail.presentation_group_id orelse continue;
-                if (std.meta.eql(group, prefix.group)) detail.compact_sealed_group = anchor;
-            }
-            if (self.transcript_commit_state == .stable) self.transcript_commit_state.stable.sealed_header_id = header_id;
-            derived.noteAt(&self.notebook, prefix.first);
-            self.markTranscriptStructureDirty();
-            return true;
-        }
-        return false;
     }
 
     fn commitCompactToolRows(self: *TranscriptRuntime, rows: []const transcript_blocks.RowProvenance) void {

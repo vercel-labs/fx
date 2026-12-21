@@ -1669,8 +1669,11 @@ describe("fx ask presentation", () => {
           .split("\n")
           .map((line) => line.trimEnd())
           .filter((line) => /^[●├└] /.test(line));
-        // Both run the same script, so one row counts them.
-        expect({ width, rows }).toEqual({ width, rows: ["● Running sh send.sh · 2 calls"] });
+        // Distinct commands keep one row per call in call order (UI-4.2, UI-4.7).
+        expect({ width, rows }).toEqual({
+          width,
+          rows: ["● Ran commands ✓", "├ Running sh send.sh", "└ Running sh send.sh"],
+        });
       }
     },
     TIMEOUT * 2,

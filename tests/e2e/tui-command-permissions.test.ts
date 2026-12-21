@@ -918,9 +918,13 @@ describe("effect-aware command permissions", () => {
       const scrollback = await activeSession.captureFullScrollback();
       const expectBatchBeforeFeedback = (text: string) => {
         const lines = text.split("\n");
-        const batch = "● Ran touch, printf · 2 calls ✓";
-        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([batch]);
-        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(batch));
+        const header = "● Ran commands ✓";
+        expect(lines.filter((line) => /^[●├└] Ran /.test(line))).toEqual([
+          header,
+          "├ Ran touch, printf",
+          "└ Ran touch, printf",
+        ]);
+        expect(lines.findIndex((line) => line.includes(feedback))).toBeGreaterThan(lines.indexOf(header));
       };
       expectBatchBeforeFeedback(scrollback);
       const rawAnsiScrollback = await activeSession.captureFullScrollbackEscapes();
@@ -1321,20 +1325,24 @@ describe("effect-aware command permissions", () => {
       } finally {
         batch.close();
       }
-      const runningRow = "● Running ./tst110-fast.sh, ./tst110-stream.sh · 2 calls";
+      const runningRow = "├ Running ./tst110-stream.sh";
       await activeSession.waitForText(runningRow, TIMEOUT);
       const running = await activeSession.captureFullScrollback();
+      expect(running).toContain("├ Ran ./tst110-fast.sh");
       expect(running).toContain(runningRow);
       expect(running).not.toContain("└ Writing a command");
       expectNoOutputRows(running);
 
-      // The last command failed, so the group ends in ✗, and its row shows
-      // one line of the error after the command while the full output stays
-      // in Ctrl-O.
-      const header = "● Ran commands ✗";
+      // The last command failed, so the group ends in ✗ · 1 failed, and each
+      // command keeps its own row in call order while full output stays in Ctrl-O.
+      const header = "● Ran commands ✗ · 1 failed";
       await activeSession.waitForText(header, TIMEOUT);
       const completed = await activeSession.captureFullScrollback();
-      expect(completed).toContain("├ Ran ./tst110-fast.sh, ./tst110-stream.sh · 2 calls\n└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR");
+      expect(completed).toContain([
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
+        "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
+      ].join("\n"));
       expect(completed).not.toContain("✗ exit 7");
       for (const script of scripts) expect(completed).toContain(script.name);
       expectNoOutputRows(completed);
@@ -1374,7 +1382,8 @@ describe("effect-aware command permissions", () => {
       const resumedCompact = await activeSession.captureFullScrollback();
       expect(resumedCompact).toContain([
         header,
-        "├ Ran ./tst110-fast.sh, ./tst110-stream.sh · 2 calls",
+        "├ Ran ./tst110-fast.sh",
+        "├ Ran ./tst110-stream.sh",
         "└ Exited 7 ./tst110-failed.sh · TST110_FAILED_STDERR",
       ].join("\n"));
       expectNoOutputRows(resumedCompact);

@@ -12711,8 +12711,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
 
       const compact = await session.captureFullScrollback();
-      // Live and resumed group all three commands into one compact row.
-      const liveRows = "● Ran pwd, printf · 3 calls ✓";
+      // Live and resumed keep one header and one row per distinct command in call order (UI-4.2, UI-4.7).
+      const liveRows = [
+        "● Ran commands ✓",
+        "├ Ran printf",
+        "├ Ran pwd",
+        `└ Ran ${thirdCommand}`,
+      ].join("\n");
       expect(compact).toContain(liveRows);
       expect(withoutWorkspaceStatusline(compact)).not.toContain(workspace);
       expect(compact).not.toContain(`Ran ${firstCommand}`);
@@ -12781,7 +12786,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       });
       await session.waitForText(finalText, TIMEOUT);
       const resumed = await session.captureFullScrollback();
-      expect(resumed).toContain("● Ran pwd, printf · 3 calls ✓\n");
+      expect(resumed).toContain(`${liveRows}\n`);
       expect(resumed).not.toContain(`Ran ${firstCommand}`);
       expect(withoutWorkspaceStatusline(resumed)).not.toContain(workspace);
       expect(summaryGateway.requests).toHaveLength(2);
