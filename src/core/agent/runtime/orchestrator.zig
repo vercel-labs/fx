@@ -17796,11 +17796,13 @@ fn processQueuedPromptLoop(
             if (prepared_tool_calls.len > 1 and cap_is_auto and !cap_yielded and
                 !try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))
             {
-                var cap_scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-                defer cap_scratch.deinit();
-                const cap_arena = cap_scratch.allocator();
                 var seen_action_ids: std.ArrayList(runtime_tool_admission.PermissionActionId) = .empty;
+                defer seen_action_ids.deinit(std.heap.c_allocator);
+                var capture_budget: permission_auto_classifier.CaptureBudget = .{ .child = std.heap.c_allocator, .limit = permission_auto_classifier.max_capture_bytes };
+                var shared_capture: permission_auto_classifier.SharedCaptureContext = .{};
+                defer shared_capture.deinit();
                 for (prepared_tool_calls, 0..) |cap_prepared, cap_index| {
+                    if (capture_budget.exhausted or step_review_pool.isFull()) break;
                     if (cap_prepared != .ready) continue;
                     if (preparation_batch.preparations[cap_index]) |p| switch (p) {
                         .terminal => continue,
@@ -17820,6 +17822,9 @@ fn processQueuedPromptLoop(
                         break;
                     };
                     if (is_dup) continue;
+                    var cap_scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                    defer cap_scratch.deinit();
+                    const cap_arena = cap_scratch.allocator();
                     if (deps.resolve_command_placement) |resolve| {
                         cap_call.command_placement = resolve(deps.ctx, cap_arena, cap_call) catch |err| switch (err) {
                             error.OutOfMemory => return err,
@@ -17831,18 +17836,22 @@ fn processQueuedPromptLoop(
                     defer if (captured_packet) |*pkt| pkt.deinit();
                     var cap_review = buildReviewTurnContext(config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, pending_assistant, activeCredentialLease(active_api_key, job), cap_call.id, turn_review_cache.reviewAttemptAvailable());
                     cap_review.hook_permission = hook_permissions[cap_index];
-                    cap_review.preflight = .{ .capture_packet = .{ .backing_alloc = std.heap.c_allocator, .policy_epoch = step_policy_epoch, .out = &captured_packet } };
+                    cap_review.preflight = .{ .capture_packet = .{ .backing_alloc = std.heap.c_allocator, .policy_epoch = step_policy_epoch, .out = &captured_packet, .budget = &capture_budget, .shared = &shared_capture } };
                     _ = runtime_tool_admission.requestToolPermissionTraced(deps, cap_arena, cap_call, cap_review, .auto, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         error.Cancelled => break,
                         else => continue,
                     };
                     if (captured_packet) |pkt| {
-                        try seen_action_ids.append(cap_arena, action_id);
-                        if (!step_review_pool.isInitialized()) try step_review_pool.init(io_mod.getIo(), std.heap.c_allocator, &turn_review_cache, prepared_tool_calls.len);
+                        try seen_action_ids.append(std.heap.c_allocator, action_id);
+                        if (!step_review_pool.isInitialized()) try step_review_pool.init(io_mod.getIo(), std.heap.c_allocator, &turn_review_cache, @min(prepared_tool_calls.len, runtime_step_review_pool.max_capture_slots));
                         step_review_pool.enqueue(cap_index, pkt);
                         captured_packet = null;
                     }
+                }
+                if (step_review_pool.isInitialized() and shared_capture.isPopulated()) {
+                    step_review_pool.attachSharedContext(shared_capture);
+                    shared_capture = .{};
                 }
                 if (!config.cancel_flag.load(.seq_cst) and step_review_pool.shouldStart()) step_review_pool.start() else step_review_pool.cancelAndJoin();
             }

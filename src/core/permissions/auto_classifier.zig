@@ -555,9 +555,95 @@ pub const CapturedReview = struct {
     result: CapturedReviewOutcome,
 };
 
+/// Aggregate backing-byte cap for all speculative review packets captured in one step.
+pub const max_capture_bytes: usize = 16 * 1024 * 1024;
+
+/// Passthrough allocator capping live bytes requested during one step's capture.
+/// Sets `exhausted` only when `limit` rejects `alloc` (not `resize` or `remap`,
+/// which callers such as `ArenaAllocator` may probe before a smaller fallback
+/// `alloc`); child allocation failures leave `exhausted` false so genuine OOM
+/// propagates. Allocations come straight from `child` with no wrapper header,
+/// so arenas may rebind `child_allocator` to `child` once capture succeeds.
+pub const CaptureBudget = if (preflight_enabled) struct {
+    child: std.mem.Allocator,
+    limit: usize,
+    used: usize = 0,
+    exhausted: bool = false,
+
+    pub fn allocator(self: *CaptureBudget) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *CaptureBudget = @ptrCast(@alignCast(context));
+        if (len > self.limit -| self.used) {
+            self.exhausted = true;
+            return null;
+        }
+        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.used += len;
+        return memory;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *CaptureBudget = @ptrCast(@alignCast(context));
+        if (new_len > memory.len) {
+            const delta = new_len - memory.len;
+            if (delta > self.limit -| self.used) return false;
+            if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+            self.used += delta;
+            return true;
+        }
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.used -|= memory.len - new_len;
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *CaptureBudget = @ptrCast(@alignCast(context));
+        if (new_len > memory.len) {
+            const delta = new_len - memory.len;
+            if (delta > self.limit -| self.used) return null;
+            const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+            self.used += delta;
+            return moved;
+        }
+        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.used -|= memory.len - new_len;
+        return moved;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *CaptureBudget = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.used -|= memory.len;
+    }
+} else struct {};
+
+/// Step-invariant review context cloned once on the first captured packet and
+/// borrowed read-only by packets in the same `StepReviewPool`. `deinit` is
+/// idempotent; callers transfer ownership via `attachSharedContext` before start.
+pub const SharedCaptureContext = if (preflight_enabled) struct {
+    arena: ?std.heap.ArenaAllocator = null,
+    model: []const u8 = "",
+    trusted_root_context: []const u8 = "",
+    prior_tool_results: PriorToolResults = .{},
+
+    pub fn isPopulated(self: *const SharedCaptureContext) bool {
+        return self.arena != null;
+    }
+
+    pub fn deinit(self: *SharedCaptureContext) void {
+        if (self.arena) |*arena| arena.deinit();
+        self.* = .{};
+    }
+} else struct {};
+
 const ReviewPreflight = if (preflight_enabled) union(enum) {
     normal,
-    capture_packet: struct { backing_alloc: std.mem.Allocator, policy_epoch: u64, live_authority_generation: u64 = 0, out: *?CapturedPacket },
+    capture_packet: struct { backing_alloc: std.mem.Allocator, policy_epoch: u64, live_authority_generation: u64 = 0, out: *?CapturedPacket, budget: ?*CaptureBudget = null, shared: ?*SharedCaptureContext = null },
     use_captured: struct { policy_epoch: u64, live_authority_generation: u64 = 0, captured: *const CapturedReview },
 } else enum { normal };
 
@@ -7390,4 +7476,79 @@ test "command environment evidence keeps its lines on fuzzed shells" {
             "\x00/\xff\xfe/zsh",
         }) ++ @import("fuzz_corpus").command_environment_evidence.*),
     });
+}
+
+test "CaptureBudget distinguishes limit exhaustion from backing OOM and tracks resize and remap" {
+    if (comptime !preflight_enabled) return;
+    var buf: [64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    var budget: CaptureBudget = .{ .child = fba.allocator(), .limit = 48 };
+    const ba = budget.allocator();
+
+    const slice = try ba.alloc(u8, 16);
+    try std.testing.expectEqual(@as(usize, 16), budget.used);
+    try std.testing.expect(!budget.exhausted);
+
+    try std.testing.expectError(error.OutOfMemory, ba.alloc(u8, std.math.maxInt(usize)));
+    try std.testing.expect(budget.exhausted);
+    try std.testing.expectEqual(@as(usize, 16), budget.used);
+    budget.exhausted = false;
+
+    try std.testing.expect(ba.resize(slice, 32));
+    try std.testing.expectEqual(@as(usize, 32), budget.used);
+    try std.testing.expect(!ba.resize(slice.ptr[0..32], 49));
+    try std.testing.expect(!budget.exhausted);
+    try std.testing.expectEqual(@as(usize, 32), budget.used);
+
+    const active = if (ba.remap(slice.ptr[0..32], 12)) |shrunk| blk: {
+        try std.testing.expectEqual(@as(usize, 12), budget.used);
+        break :blk shrunk;
+    } else slice.ptr[0..32];
+    try std.testing.expect(ba.remap(active, 49) == null);
+    try std.testing.expect(!budget.exhausted);
+    try std.testing.expectError(error.OutOfMemory, ba.realloc(active, 49));
+    try std.testing.expect(budget.exhausted);
+    ba.free(active);
+    try std.testing.expectEqual(@as(usize, 0), budget.used);
+
+    // An `ArenaAllocator` probe `rawResize` over `limit` leaves `exhausted` false
+    // when its smaller fallback `rawAlloc` still fits within `limit`.
+    const Probe = struct {
+        child: std.mem.Allocator,
+        rejected_resizes: usize = 0,
+        const vt: std.mem.Allocator.VTable = .{ .alloc = pAlloc, .resize = pResize, .remap = pRemap, .free = pFree };
+        fn pAlloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawAlloc(len, a, ra);
+        }
+        fn pResize(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const ok = self.child.rawResize(mem, a, new_len, ra);
+            if (!ok) self.rejected_resizes += 1;
+            return ok;
+        }
+        fn pRemap(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(mem, a, new_len, ra);
+        }
+        fn pFree(ctx: *anyopaque, mem: []u8, a: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(mem, a, ra);
+        }
+    };
+    var arena_budget: CaptureBudget = .{ .child = std.testing.allocator, .limit = 7000 };
+    var probe: Probe = .{ .child = arena_budget.allocator() };
+    var arena = std.heap.ArenaAllocator.init(.{ .ptr = &probe, .vtable = &Probe.vt });
+    defer arena.deinit();
+    _ = try arena.allocator().alloc(u8, 16);
+    _ = try arena.allocator().alloc(u8, 4096);
+    try std.testing.expect(probe.rejected_resizes > 0);
+    try std.testing.expect(!arena_budget.exhausted);
+    try std.testing.expect(arena_budget.used <= arena_budget.limit);
+
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var oom_budget: CaptureBudget = .{ .child = failing.allocator(), .limit = 64 };
+    try std.testing.expectError(error.OutOfMemory, oom_budget.allocator().alloc(u8, 16));
+    try std.testing.expect(!oom_budget.exhausted);
+    try std.testing.expectEqual(@as(usize, 0), oom_budget.used);
 }

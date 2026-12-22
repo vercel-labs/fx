@@ -1706,17 +1706,34 @@ fn computeEvidenceDigest(input: Input, request: permission_auto_classifier.Revie
     return h.finalResult();
 }
 
-/// Deep-clones `request` and `provider_input` into a self-contained `CapturedPacket`
-/// backed by `backing_alloc`. Returns null for excluded action kinds.
-fn captureReviewPacket(backing_alloc: Allocator, input: Input, request: permission_auto_classifier.ReviewRequest, evidence_digest: permission_auto_classifier.ReviewDigest) !?permission_auto_classifier.CapturedPacket {
+fn sameSlice(a: []const u8, b: []const u8) bool {
+    return a.ptr == b.ptr and a.len == b.len;
+}
+
+/// Deep-clones `request` (trimmed to its unique target call) and `provider_input`
+/// into a `CapturedPacket` backed by `backing_alloc`. Returns null for excluded
+/// action kinds, invalid or non-unique target context, or an exhausted `budget`.
+fn captureReviewPacket(backing_alloc: Allocator, budget: ?*permission_auto_classifier.CaptureBudget, shared: ?*permission_auto_classifier.SharedCaptureContext, input: Input, request: permission_auto_classifier.ReviewRequest, evidence_digest: permission_auto_classifier.ReviewDigest) !?permission_auto_classifier.CapturedPacket {
     if (request.action == .shell_input or request.action == .file_mutation) return null;
-    var slot_arena = std.heap.ArenaAllocator.init(backing_alloc);
+    if (budget) |b| if (b.exhausted) return null;
+    const src_turn = request.review_turn;
+    if (src_turn.model.len == 0 or src_turn.target_call_id.len == 0 or src_turn.pending_assistant.role != .assistant) return null;
+    var matched_call: ?ToolCall = null;
+    for (src_turn.pending_assistant.tool_calls) |tc| {
+        if (!std.mem.eql(u8, tc.id, src_turn.target_call_id)) continue;
+        if (matched_call != null) return null;
+        matched_call = tc;
+    }
+    const target_call = matched_call orelse return null;
+
+    const cap_alloc = if (budget) |b| b.allocator() else backing_alloc;
+    var slot_arena = std.heap.ArenaAllocator.init(cap_alloc);
     errdefer slot_arena.deinit();
     const arena = slot_arena.allocator();
 
     const src_pi = input.auto_classifier.provider_input;
-    const owned_credential = try backing_alloc.dupe(u8, src_pi.credential);
-    errdefer auth_secret.zeroAndFree(backing_alloc, owned_credential);
+    const owned_credential = try cap_alloc.dupe(u8, src_pi.credential);
+    errdefer auth_secret.zeroAndFree(cap_alloc, owned_credential);
     var owned_capability: ?permission_auto_classifier.OwnedCapability = null;
     errdefer if (owned_capability) |cap| cap.destroy_fn(backing_alloc, cap.ptr);
 
@@ -1728,13 +1745,18 @@ fn captureReviewPacket(backing_alloc: Allocator, input: Input, request: permissi
     const gateway_routing = try cloneValue(arena, src_pi.gateway_routing);
     classifier.provider_input = .{ .credential = owned_credential, .credential_source = src_pi.credential_source, .account_id = account_id, .tenant = tenant, .endpoint = endpoint, .reviewer_model = reviewer_model, .gateway_routing = gateway_routing, .cancel_flag = null };
 
-    const src_turn = request.review_turn;
-    const dup_calls = try types.dupeToolCallSlice(arena, src_turn.pending_assistant.tool_calls);
-    const dup_prior = try cloneValue(arena, request.prior_tool_results);
+    const dup_calls = try arena.alloc(ToolCall, 1);
+    dup_calls[0] = try types.dupeToolCall(arena, target_call);
+    const dup_target_id = dup_calls[0].id;
     const dup_targets = try cloneValue(arena, request.targets);
     const dup_action: permission_auto_classifier.Action = switch (request.action) {
         .command => |cmd| .{ .command = try cloneValue(arena, cmd) },
-        .tool => |tool| .{ .tool = try cloneValue(arena, tool) },
+        .tool => |tool| blk: {
+            const dup_name = if (sameSlice(tool.tool_name, target_call.name)) dup_calls[0].name else try arena.dupe(u8, tool.tool_name);
+            const dup_args = if (sameSlice(tool.arguments_json, target_call.arguments_json)) dup_calls[0].arguments_json else try arena.dupe(u8, tool.arguments_json);
+            const dup_schema = try cloneValue(arena, tool.schema_json);
+            break :blk .{ .tool = .{ .tool_name = dup_name, .arguments_json = dup_args, .schema_json = dup_schema, .schema_required = tool.schema_required } };
+        },
         .shell_input, .file_mutation => unreachable,
     };
 
@@ -1742,6 +1764,8 @@ fn captureReviewPacket(backing_alloc: Allocator, input: Input, request: permissi
     if (input.review_result_store) |store| {
         var cloned_store: ReviewResultStore = .{};
         if (store.capability) |src_cap| {
+            // `SessionChildCapability` retains `alloc` internally for `deinit`,
+            // so it must allocate from `backing_alloc` rather than `cap_alloc`.
             const cap_ptr = try backing_alloc.create(session_child_store.SessionChildCapability);
             errdefer backing_alloc.destroy(cap_ptr);
             cap_ptr.* = try src_cap.duplicate(backing_alloc);
@@ -1756,10 +1780,26 @@ fn captureReviewPacket(backing_alloc: Allocator, input: Input, request: permissi
         }
     }
 
-    const dup_model = try arena.dupe(u8, src_turn.model);
-    const dup_target_id = try arena.dupe(u8, src_turn.target_call_id);
-    const dup_root = try arena.dupe(u8, src_turn.trusted_root_context);
     const dup_branch = try cloneValue(arena, request.proven_bindings.current_branch);
+    if (shared) |s| {
+        if (!s.isPopulated()) {
+            var shared_arena = std.heap.ArenaAllocator.init(cap_alloc);
+            errdefer shared_arena.deinit();
+            const sa = shared_arena.allocator();
+            const s_model = try sa.dupe(u8, src_turn.model);
+            const s_root = try sa.dupe(u8, src_turn.trusted_root_context);
+            const s_prior = try cloneValue(sa, request.prior_tool_results);
+            shared_arena.child_allocator = backing_alloc;
+            s.* = .{ .arena = shared_arena, .model = s_model, .trusted_root_context = s_root, .prior_tool_results = s_prior };
+        } else {
+            std.debug.assert(std.mem.eql(u8, s.model, src_turn.model));
+            std.debug.assert(std.mem.eql(u8, s.trusted_root_context, src_turn.trusted_root_context));
+        }
+    }
+    const dup_model = if (shared) |s| s.model else try arena.dupe(u8, src_turn.model);
+    const dup_root = if (shared) |s| s.trusted_root_context else try arena.dupe(u8, src_turn.trusted_root_context);
+    const dup_prior = if (shared) |s| s.prior_tool_results else try cloneValue(arena, request.prior_tool_results);
+    slot_arena.child_allocator = backing_alloc;
     return .{
         .backing_alloc = backing_alloc,
         .arena = slot_arena,
@@ -1846,12 +1886,17 @@ fn automaticReviewOutcome(
         if (!review_turn.review_attempt_available or file_authorization != null) return .{ .decision = .deny };
         if (builtin_tools_built and try isShellInputCall(input, arena, call)) return .{ .decision = .deny };
         const capture = review_turn.preflight.capture_packet;
+        if (capture.budget) |b| if (b.exhausted) return .{ .decision = .deny };
         const req = reviewRequestForCall(input, arena, call, targets, is_dynamic_tool, null) catch |err| return switch (@as(anyerror, err)) {
             error.OutOfMemory, error.Cancelled => err,
             else => .{ .decision = .deny },
         };
         const digest = computeEvidenceDigest(input, req, permission_mode, capture.live_authority_generation, local_grants_len, capture.policy_epoch);
-        if (try captureReviewPacket(capture.backing_alloc, input, req, digest)) |packet| {
+        const maybe_packet = captureReviewPacket(capture.backing_alloc, capture.budget, capture.shared, input, req, digest) catch |err| switch (err) {
+            error.OutOfMemory => if (capture.budget) |b| (if (b.exhausted) null else return err) else return err,
+            else => return err,
+        };
+        if (maybe_packet) |packet| {
             if (capture.out.*) |*prev| prev.deinit();
             capture.out.* = packet;
         }
@@ -17810,4 +17855,179 @@ test "use_captured reuses matching digest, re-reviews on drift, and replays refr
         try std.testing.expectEqual(@as(usize, 1), cp.sends);
         try std.testing.expectEqual(if (reply_clear) ToolPermissionDecision.once else ToolPermissionDecision.deny, confirmed.decision);
     }
+}
+
+test "captureReviewPacket trims to target call, shares step context, aliases tool args, and skips invalid targets" {
+    if (comptime !preflight_enabled) return;
+    const alloc = std.testing.allocator;
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const input = testInputWithClassifier(&worker, .{});
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    const backing = live.allocator();
+    var shared: permission_auto_classifier.SharedCaptureContext = .{};
+    defer shared.deinit();
+    var packets: [16]?permission_auto_classifier.CapturedPacket = @splat(null);
+    defer for (&packets) |*slot| if (slot.*) |*pkt| pkt.deinit();
+
+    {
+        var src = std.heap.ArenaAllocator.init(alloc);
+        defer src.deinit();
+        const sa = src.allocator();
+        var calls: [16]ToolCall = undefined;
+        for (&calls, 0..) |*call, i| {
+            var id_buf: [16]u8 = undefined;
+            const id = try std.mem.print(&id_buf, "c{d}", .{i});
+            const args = try sa.alloc(u8, 4096);
+            @memset(args, 'a');
+            const dup_id = try sa.dupe(u8, id);
+            call.* = .{ .id = dup_id, .name = "custom_tool", .arguments_json = args };
+        }
+        const prior_body = try sa.alloc(u8, 8192);
+        @memset(prior_body, 'p');
+        const prior_entries = [_]permission_auto_classifier.PriorToolResultEntry{.{
+            .tool_call_id = "prev",
+            .tool_name = "read_file",
+            .content = prior_body,
+        }};
+        const root_ctx = try sa.alloc(u8, 4096);
+        @memset(root_ctx, 'r');
+
+        for (calls, 0..) |call, i| {
+            const action: permission_auto_classifier.Action = if (i == 1)
+                .{ .tool = .{ .tool_name = "unwrapped", .arguments_json = "{\"x\":1}" } }
+            else
+                .{ .tool = .{ .tool_name = call.name, .arguments_json = call.arguments_json } };
+            const req: permission_auto_classifier.ReviewRequest = .{
+                .review_turn = .{
+                    .model = "openai/gpt-5",
+                    .pending_assistant = .{ .role = .assistant, .tool_calls = &calls },
+                    .target_call_id = call.id,
+                    .origin = .root,
+                    .trusted_root_context = root_ctx,
+                },
+                .proven_bindings = .{ .current_branch = if (i == 0) "main" else "feature" },
+                .prior_tool_results = .{ .entries = &prior_entries },
+                .targets = &.{},
+                .action = action,
+            };
+            const digest = computeEvidenceDigest(input, req, .auto, 0, 0, 0);
+            packets[i] = (try captureReviewPacket(backing, null, &shared, input, req, digest)).?;
+            try std.testing.expectEqual(digest, packets[i].?.evidence_digest);
+        }
+
+        // Missing, duplicate, empty model/id, or non-assistant role returns null for sync rejection.
+        const dup_calls = [_]ToolCall{ calls[0], calls[0] };
+        const invalid_turns = [_]permission_auto_classifier.ReviewTurnContext{
+            .{ .model = "m", .pending_assistant = .{ .role = .assistant, .tool_calls = &calls }, .target_call_id = "missing", .origin = .root },
+            .{ .model = "m", .pending_assistant = .{ .role = .assistant, .tool_calls = &dup_calls }, .target_call_id = calls[0].id, .origin = .root },
+            .{ .model = "", .pending_assistant = .{ .role = .assistant, .tool_calls = &calls }, .target_call_id = calls[0].id, .origin = .root },
+            .{ .model = "m", .pending_assistant = .{ .role = .assistant, .tool_calls = &calls }, .target_call_id = "", .origin = .root },
+            .{ .model = "m", .pending_assistant = .{ .role = .user, .tool_calls = &calls }, .target_call_id = calls[0].id, .origin = .root },
+        };
+        for (invalid_turns) |turn| {
+            const bad_req: permission_auto_classifier.ReviewRequest = .{ .review_turn = turn, .targets = &.{}, .action = .{ .tool = .{ .tool_name = "custom_tool", .arguments_json = "{}" } } };
+            try std.testing.expect((try captureReviewPacket(backing, null, &shared, input, bad_req, @splat(0))) == null);
+        }
+    }
+
+    try std.testing.expect(shared.isPopulated());
+    const first = &packets[0].?;
+    const second = &packets[1].?;
+    for (&packets) |*slot| {
+        const pkt = &slot.*.?;
+        try std.testing.expectEqual(@as(usize, 1), pkt.request.review_turn.pending_assistant.tool_calls.len);
+        try std.testing.expectEqual(first.request.prior_tool_results.entries[0].content.ptr, pkt.request.prior_tool_results.entries[0].content.ptr);
+        try std.testing.expectEqual(shared.trusted_root_context.ptr, pkt.request.review_turn.trusted_root_context.ptr);
+    }
+    try std.testing.expectEqual(first.request.review_turn.pending_assistant.tool_calls[0].arguments_json.ptr, first.request.action.tool.arguments_json.ptr);
+    try std.testing.expect(second.request.review_turn.pending_assistant.tool_calls[0].arguments_json.ptr != second.request.action.tool.arguments_json.ptr);
+    try std.testing.expectEqualStrings("{\"x\":1}", second.request.action.tool.arguments_json);
+    try std.testing.expectEqualStrings("main", first.request.proven_bindings.current_branch.?);
+    try std.testing.expectEqualStrings("feature", second.request.proven_bindings.current_branch.?);
+    try std.testing.expect(live.peak < 512 * 1024);
+}
+
+test "capture_packet skips on budget exhaustion, falls back to sync review, and propagates real OOM" {
+    if (comptime !preflight_enabled) return;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    const Provider = struct {
+        calls: usize = 0,
+        fn review(raw: ?*anyopaque, _: Allocator, _: permission_auto_classifier.ProviderInput, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = "ok" } };
+        }
+    };
+    var provider: Provider = .{};
+    const call = ToolCall{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch x\"}" };
+    const big_root = try arena.alloc(u8, 4096);
+    @memset(big_root, 'u');
+
+    var input = testInputWithClassifier(&worker, .{ .provider = .{ .context = &provider, .review_fn = Provider.review } });
+    // Measure `slot_arena + shared.model` bytes against `slot_arena`-only bytes so the
+    // limit is guaranteed to fail midway through `shared` population on `big_root`.
+    const limit_mid = blk: {
+        var probe_budget: permission_auto_classifier.CaptureBudget = .{ .child = testing_allocator.no_resize, .limit = permission_auto_classifier.max_capture_bytes };
+        var probe_shared: permission_auto_classifier.SharedCaptureContext = .{};
+        defer probe_shared.deinit();
+        var p1: ?permission_auto_classifier.CapturedPacket = null;
+        defer if (p1) |*pkt| pkt.deinit();
+        var p2: ?permission_auto_classifier.CapturedPacket = null;
+        defer if (p2) |*pkt| pkt.deinit();
+        input.permission_review_turn.?.trusted_root_context = "ok";
+        input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = testing_allocator.no_resize, .policy_epoch = 0, .out = &p1, .budget = &probe_budget, .shared = &probe_shared } };
+        _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expect(p1 != null and probe_shared.isPopulated());
+        const with_small_shared = probe_budget.used;
+        input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = testing_allocator.no_resize, .policy_epoch = 0, .out = &p2, .budget = &probe_budget, .shared = &probe_shared } };
+        _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expect(p2 != null);
+        const slot_only = probe_budget.used - with_small_shared;
+        try std.testing.expect(slot_only < with_small_shared and with_small_shared < slot_only + big_root.len);
+        break :blk with_small_shared;
+    };
+    input.permission_review_turn.?.trusted_root_context = big_root;
+    var budget: permission_auto_classifier.CaptureBudget = .{ .child = testing_allocator.no_resize, .limit = limit_mid };
+    var shared: permission_auto_classifier.SharedCaptureContext = .{};
+    defer shared.deinit();
+    var captured: ?permission_auto_classifier.CapturedPacket = null;
+    defer if (captured) |*pkt| pkt.deinit();
+    input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = testing_allocator.no_resize, .policy_epoch = 0, .out = &captured, .budget = &budget, .shared = &shared } };
+
+    const skipped = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, skipped.decision);
+    try std.testing.expect(captured == null);
+    try std.testing.expect(budget.exhausted);
+    try std.testing.expect(!shared.isPopulated());
+    try std.testing.expectEqual(@as(usize, 0), budget.used);
+    try std.testing.expectEqual(@as(usize, 0), provider.calls);
+
+    // Once exhausted, subsequent tiny captures skip immediately without invoking the provider.
+    input.permission_review_turn.?.trusted_root_context = "ok";
+    const skipped_next = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, skipped_next.decision);
+    try std.testing.expect(captured == null);
+    try std.testing.expectEqual(@as(usize, 0), provider.calls);
+
+    // The uncaptured call still runs synchronous review and clears (`.once`).
+    input.permission_review_turn.?.trusted_root_context = big_root;
+    input.permission_review_turn.?.preflight = .normal;
+    const sync_out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, sync_out.decision);
+    try std.testing.expectEqual(@as(usize, 1), provider.calls);
+
+    // Genuine backing-allocator failure leaves `exhausted` false and propagates `OutOfMemory`.
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var oom_budget: permission_auto_classifier.CaptureBudget = .{ .child = failing.allocator(), .limit = permission_auto_classifier.max_capture_bytes };
+    input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = failing.allocator(), .policy_epoch = 0, .out = &captured, .budget = &oom_budget } };
+    try std.testing.expectError(error.OutOfMemory, requestPermissionOutcome(input, arena, call, .auto, &.{}));
+    try std.testing.expect(!oom_budget.exhausted);
+    try std.testing.expect(captured == null);
 }

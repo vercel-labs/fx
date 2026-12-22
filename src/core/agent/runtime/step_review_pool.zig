@@ -26,9 +26,12 @@ const preflight_enabled = permission_auto_classifier.preflight_enabled;
 const Allocator = std.mem.Allocator;
 const CapturedPacket = permission_auto_classifier.CapturedPacket;
 const CapturedReview = permission_auto_classifier.CapturedReview;
+const SharedCaptureContext = permission_auto_classifier.SharedCaptureContext;
 
 /// Maximum in-flight speculative safety review workers per step.
 const max_concurrent_reviews: usize = 8;
+/// Maximum speculative review packets queued for one step; remaining calls run synchronously.
+pub const max_capture_slots: usize = 128;
 /// Poll interval while waiting for a slot so cancel, yield, and cooperative
 /// pulses wake promptly (`cond_wait.waitUntil`).
 const review_wait_poll_ms: i64 = 10;
@@ -66,6 +69,7 @@ pub const StepReviewPool = if (preflight_enabled) struct {
     next_queue_index: usize = 0,
     started: bool = false,
     closed: bool = true,
+    shared_context: SharedCaptureContext = .{},
 
     pub fn init(self: *StepReviewPool, io: std.Io, backing_alloc: Allocator, cache: *runtime_tool_admission.TurnReviewCache, capacity: usize) Allocator.Error!void {
         std.debug.assert(self.slots.len == 0 and !self.started);
@@ -76,6 +80,16 @@ pub const StepReviewPool = if (preflight_enabled) struct {
 
     pub fn isInitialized(self: *const StepReviewPool) bool {
         return self.slots.len > 0 and !self.closed;
+    }
+
+    pub fn isFull(self: *const StepReviewPool) bool {
+        return self.slots.len > 0 and self.slot_len >= self.slots.len;
+    }
+
+    /// Transfers ownership of step-invariant capture memory to the pool before `start`.
+    pub fn attachSharedContext(self: *StepReviewPool, ctx: SharedCaptureContext) void {
+        std.debug.assert(!self.started and !self.closed and !self.shared_context.isPopulated());
+        self.shared_context = ctx;
     }
 
     pub fn enqueue(self: *StepReviewPool, call_index: usize, packet: CapturedPacket) void {
@@ -196,6 +210,7 @@ pub const StepReviewPool = if (preflight_enabled) struct {
         if (self.slots.len > 0) self.backing_alloc.?.free(self.slots);
         self.slots = &.{};
         self.slot_len = 0;
+        self.shared_context.deinit();
     }
 
     fn findSlotIndex(self: *const StepReviewPool, call_index: usize) ?usize {
@@ -638,4 +653,116 @@ test "StepReviewPool waitSlot exits and cancels pool on mid-wait guard flip, and
     // Reclaiming canceled the speculative worker, restoring the turn-thread slot (63 < 64).
     try std.testing.expectEqual(@as(usize, 0), cache.reserved_reviews);
     try std.testing.expect(cache.reviewAttemptAvailable());
+}
+
+test "StepReviewPool workers read attached SharedCaptureContext after CaptureBudget exits scope" {
+    if (comptime !preflight_enabled or builtin.single_threaded) return;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const Reader = struct {
+        seen: std.atomic.Value(usize) = .init(0),
+        fn review(raw: ?*anyopaque, a: Allocator, _: permission_auto_classifier.ProviderInput, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (!std.mem.eql(u8, req.review_turn.model, "shared/model")) return error.TestExpectedEqual;
+            if (!std.mem.eql(u8, req.review_turn.trusted_root_context, "shared root")) return error.TestExpectedEqual;
+            _ = self.seen.fetchAdd(1, .seq_cst);
+            const rationale = try a.alloc(u8, 512);
+            @memset(rationale, 'r');
+            return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = rationale } };
+        }
+    };
+
+    var cache: runtime_tool_admission.TurnReviewCache = .{};
+    defer cache.deinit(alloc);
+    var reader: Reader = .{};
+    const cls: permission_auto_classifier.Classifier = .{ .provider = .{ .context = &reader, .review_fn = Reader.review } };
+    var pool: StepReviewPool = .{};
+    try pool.init(io, alloc, &cache, 2);
+    defer pool.cancelAndJoin();
+    {
+        var budget: permission_auto_classifier.CaptureBudget = .{ .child = alloc, .limit = 4096 };
+        const ba = budget.allocator();
+        var shared_arena = std.heap.ArenaAllocator.init(ba);
+        errdefer shared_arena.deinit();
+        const sa = shared_arena.allocator();
+        const s_model = try sa.dupe(u8, "shared/model");
+        const s_root = try sa.dupe(u8, "shared root");
+        shared_arena.child_allocator = alloc;
+        var shared: SharedCaptureContext = .{ .arena = shared_arena, .model = s_model, .trusted_root_context = s_root };
+        errdefer shared.deinit();
+        for ([_][]const u8{ "c0", "c1" }, 0..) |id, i| {
+            var pkt_arena = std.heap.ArenaAllocator.init(ba);
+            errdefer pkt_arena.deinit();
+            const pa = pkt_arena.allocator();
+            const dup_id = try pa.dupe(u8, id);
+            const calls = try pa.alloc(types.ToolCall, 1);
+            calls[0] = .{ .id = dup_id, .name = "shell", .arguments_json = "{}" };
+            pkt_arena.child_allocator = alloc;
+            pool.enqueue(i, .{
+                .backing_alloc = alloc,
+                .arena = pkt_arena,
+                .classifier = cls,
+                .request = .{
+                    .review_turn = .{ .model = shared.model, .pending_assistant = .{ .role = .assistant, .tool_calls = calls }, .target_call_id = dup_id, .origin = .root, .trusted_root_context = shared.trusted_root_context },
+                    .targets = &.{},
+                    .action = .{ .tool = .{ .tool_name = "shell", .arguments_json = calls[0].arguments_json } },
+                },
+                .owned_credential = &.{},
+                .credential_digest = @splat(0),
+                .evidence_digest = @splat(0),
+            });
+        }
+        try std.testing.expect(pool.isFull());
+        pool.attachSharedContext(shared);
+    }
+    pool.start();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    for (0..2) |i| {
+        const cap = (try pool.waitSlot(i, &cancel, null, null, null)).?;
+        try std.testing.expectEqual(@as(usize, 512), cap.result.completed.outcome.valid.rationale.len);
+    }
+    try std.testing.expectEqual(@as(usize, 2), reader.seen.load(.seq_cst));
+    pool.cancelAndJoin();
+    pool.cancelAndJoin();
+
+    var unstarted: StepReviewPool = .{};
+    try unstarted.init(io, alloc, &cache, 1);
+    defer unstarted.cancelAndJoin();
+    var u_arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer u_arena.deinit();
+    const u_model = try u_arena.allocator().dupe(u8, "m");
+    unstarted.attachSharedContext(.{ .arena = u_arena, .model = u_model });
+    unstarted.cancelAndJoin();
+    unstarted.cancelAndJoin();
+}
+
+test "StepReviewPool supports sparse call_index at or above capacity for waitSlot and cancelSlot" {
+    if (comptime !preflight_enabled or builtin.single_threaded) return;
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+
+    const Echo = struct {
+        fn review(_: ?*anyopaque, a: Allocator, _: permission_auto_classifier.ProviderInput, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = try a.dupe(u8, req.review_turn.target_call_id) } };
+        }
+    };
+
+    var cache: runtime_tool_admission.TurnReviewCache = .{};
+    defer cache.deinit(alloc);
+    var pool: StepReviewPool = .{};
+    try pool.init(io, alloc, &cache, 2);
+    defer pool.cancelAndJoin();
+    const cls: permission_auto_classifier.Classifier = .{ .provider = .{ .review_fn = Echo.review } };
+    pool.enqueue(128, try TestPacket.make(alloc, "c128", "tok", cls, null));
+    pool.enqueue(200, try TestPacket.make(alloc, "c200", "tok", cls, null));
+    try std.testing.expect(pool.isFull());
+    pool.cancelSlot(200);
+    pool.start();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    try std.testing.expect((try pool.waitSlot(0, &cancel, null, null, null)) == null);
+    const cap = (try pool.waitSlot(128, &cancel, null, null, null)).?;
+    try std.testing.expectEqualStrings("c128", cap.result.completed.outcome.valid.rationale);
+    try std.testing.expect((try pool.waitSlot(200, &cancel, null, null, null)) == null);
 }
