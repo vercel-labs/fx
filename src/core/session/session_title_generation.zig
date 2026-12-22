@@ -14,6 +14,7 @@ const stream_provider = @import("../agent/stream_provider.zig");
 const gateway_step = @import("../agent/runtime/gateway_step.zig");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const model_provider = @import("../config/model_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const stored_login_testing = @import("../auth/stored_login_testing.zig");
@@ -273,6 +274,15 @@ fn capUtf8(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..end];
 }
 
+/// Turns reasoning off for an AI Gateway title call when the model lists
+/// `none`; other providers and models without `none` omit the field so the
+/// provider keeps its default.
+pub fn reasoningFor(provider: model_provider.ProviderId, capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
+    if (provider != .gateway) return null;
+    const lowest = model_capabilities.lowestReasoningEffort(capabilities) orelse return null;
+    return if (lowest.eql(.literal("none"))) lowest else null;
+}
+
 pub const Request = struct {
     observer: ?*observation.Observer = null,
     stream_provider: stream_provider.Provider,
@@ -294,6 +304,8 @@ pub const Request = struct {
     /// The session's AI Gateway routing; the title request sends what a side
     /// request sends.
     gateway_routing: model_capabilities.GatewayRouting = .{},
+    /// Optional reasoning effort forwarded to the provider (`reasoningFor`).
+    reasoning: ?types.ReasoningEffort = null,
     /// The chat the title is for, which its trace record carries
     /// (`diagnostics.openChat`).
     trace_chat: u64 = 0,
@@ -463,7 +475,7 @@ fn send(alloc: Allocator, request: Request, token: []const u8, deadline: std.Io.
             .messages = &messages,
             .tools = .{},
             .tool_choice = .none,
-            .provider_options = request.gateway_routing.apply(.{}, .side),
+            .provider_options = request.gateway_routing.apply(.{ .reasoning = request.reasoning }, .side),
             .max_output_tokens = max_output_tokens,
             .budget = .{ .cancel_flag = request.cancel_flag, .deadline = deadline },
             .deadline = deadline,
@@ -540,6 +552,7 @@ pub const Task = struct {
     /// An owned copy of the session's provider list, and its strict flag.
     gateway_order: []const []const u8 = &.{},
     gateway_strict: bool = false,
+    reasoning: ?types.ReasoningEffort = null,
     title: ?[]u8 = null,
     failure: ?anyerror = null,
     started_at_ms: i64 = 0,
@@ -566,6 +579,7 @@ pub const Task = struct {
         reads_shared_sign_in: bool = false,
         stream_provider: stream_provider.Provider,
         gateway_routing: model_capabilities.GatewayRouting = .{},
+        reasoning: ?types.ReasoningEffort = null,
         trace_chat: u64 = 0,
     };
 
@@ -603,6 +617,7 @@ pub const Task = struct {
             .stream_provider = init.stream_provider,
             .gateway_order = gateway_order,
             .gateway_strict = init.gateway_routing.strict,
+            .reasoning = init.reasoning,
             .trace_chat = init.trace_chat,
         };
         return task;
@@ -729,6 +744,7 @@ pub const Task = struct {
             else
                 null,
             .gateway_routing = .{ .order = self.gateway_order, .strict = self.gateway_strict },
+            .reasoning = self.reasoning,
             .trace_chat = self.trace_chat,
         }) catch |err| {
             self.failure = err;
@@ -1526,4 +1542,80 @@ test "joining a title request on the input loop is reported while it runs, and n
     ended.destroy();
     input_loop_guard.leave();
     try std.testing.expectEqual(held.seen + 1, input_loop_guard.reportCountForTest());
+}
+
+test "reasoningFor returns none only on AI Gateway when the model lists none" {
+    const e = types.ReasoningEffort.literal;
+    const none = e("none");
+    const with_none_later: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), none }) };
+    const with_none_first: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ none, e("low") }) };
+    const without_none: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("medium"), e("high") }) };
+    const minimal_only: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("minimal"), e("low") }) };
+    const unranked: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{ e("fast"), e("deep") }) };
+    const auto_only: model_capabilities.Capabilities = .{ .reasoning_efforts = .fromSlice(&.{types.ReasoningEffort.auto}) };
+
+    try std.testing.expect(reasoningFor(.gateway, with_none_later).?.eql(none));
+    try std.testing.expect(reasoningFor(.gateway, with_none_first).?.eql(none));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, without_none));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, minimal_only));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, unranked));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, auto_only));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(.gateway, .{}));
+
+    const configured = model_provider.parse("local").?;
+    for ([_]model_provider.ProviderId{ .codex, .grok, .google, configured }) |provider| {
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), reasoningFor(provider, with_none_later));
+    }
+}
+
+test "run and Task forward reasoning or omit it when null" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const Recorder = struct {
+        seen: ?types.ReasoningEffort = null,
+        strict: bool = false,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.seen = request.provider_options.reasoning;
+            self.strict = request.provider_options.provider_strict;
+            try request.admission.admit();
+            return .{ .completed = .{ .completion = .{ .content = "Short title", .finish_reason = .stop }, .ownership = .borrowed } };
+        }
+    };
+    const none = types.ReasoningEffort.literal("none");
+    const order = [_][]const u8{"openai"};
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    for ([_]?types.ReasoningEffort{ none, null }) |expected| {
+        var run_rec: Recorder = .{};
+        const outcome = try run(std.testing.allocator, .{
+            .stream_provider = .{ .context = &run_rec, .stream_fn = Recorder.stream },
+            .model = "test/title",
+            .api_key = "key",
+            .prompt_excerpt = "fix the renderer",
+            .cancel_flag = &cancelled,
+            .gateway_routing = .{ .order = &order, .strict = true },
+            .reasoning = expected,
+        });
+        std.testing.allocator.free(outcome.generated);
+        try std.testing.expect(run_rec.strict);
+        if (expected) |want| try std.testing.expect(run_rec.seen.?.eql(want)) else try std.testing.expectEqual(@as(?types.ReasoningEffort, null), run_rec.seen);
+
+        var task_rec: Recorder = .{};
+        const task = try Task.create(.{
+            .session_id = "session-reasoning",
+            .model = "test/title",
+            .prompt_excerpt = "fix the renderer",
+            .api_key = "key",
+            .stream_provider = .{ .context = &task_rec, .stream_fn = Recorder.stream },
+            .gateway_routing = .{ .order = &order, .strict = true },
+            .reasoning = expected,
+        });
+        defer task.destroy();
+        try task.spawn();
+        task.join();
+        try std.testing.expectEqual(Task.Status.generated, task.status);
+        try std.testing.expect(task_rec.strict);
+        if (expected) |want| try std.testing.expect(task_rec.seen.?.eql(want)) else try std.testing.expectEqual(@as(?types.ReasoningEffort, null), task_rec.seen);
+    }
 }

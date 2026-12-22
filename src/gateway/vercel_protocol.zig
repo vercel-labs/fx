@@ -462,10 +462,10 @@ fn buildGatewayRequestBodyValidated(
         try fmt_rt.print(&out.writer, ",\"maxOutputTokens\":{d}", .{sent});
     }
 
-    if (options.reasoning) |*reasoning| {
+    if (options.reasoning) |*reasoning| if (reasoning.gatewayValue()) |value| {
         try out.writer.writeAll(",\"reasoning\":");
-        try text_utils.writeJsonCompact(reasoning.label(), &out.writer);
-    }
+        try text_utils.writeJsonCompact(value, &out.writer);
+    };
     try writeProviderOptions(&out.writer, options);
 
     try out.writer.writeByte('}');
@@ -2267,6 +2267,30 @@ test "buildGatewayRequestBodyWithOptions keeps Anthropic default silent and name
     defer named_parsed.deinit();
     try std.testing.expectEqualStrings("future-tier", named_parsed.value.object.get("reasoning").?.string);
     try std.testing.expect(named_parsed.value.object.get("providerOptions") == null);
+}
+
+test "buildGatewayRequestBodyWithOptions omits reasoning for auto and sends none verbatim" {
+    const alloc = std.testing.allocator;
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "question" },
+    };
+
+    const omitted = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{}, .auto);
+    defer alloc.free(omitted);
+    const auto_body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{
+        .reasoning = types.ReasoningEffort.auto,
+    }, .auto);
+    defer alloc.free(auto_body);
+    try std.testing.expectEqualStrings(omitted, auto_body);
+
+    const none_body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{
+        .reasoning = types.ReasoningEffort.literal("none"),
+    }, .auto);
+    defer alloc.free(none_body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, none_body, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("none", parsed.value.object.get("reasoning").?.string);
+    try std.testing.expect(parsed.value.object.get("providerOptions") == null);
 }
 
 test "buildGatewayRequestBodyWithOptions sends max effort unchanged" {

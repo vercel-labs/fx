@@ -127,11 +127,11 @@ pub fn buildRequest(
     }
     try writer.writeByte('}');
 
-    if (request.provider_options.reasoning) |effort| {
+    if (request.provider_options.reasoning) |*effort| if (effort.gatewayValue()) |label| {
         try writer.writeAll(",\"reasoning\":{\"effort\":");
-        try text_utils.writeJsonCompact(effort.label(), writer);
+        try text_utils.writeJsonCompact(label, writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
-    }
+    };
     // xAI exposes Fast mode as its priority service tier; the subscription
     // proxy accepts the parameter endpoint-wide, independent of the model.
     if (request.provider_options.fast) try writer.writeAll(",\"service_tier\":\"priority\"");
@@ -567,6 +567,26 @@ test "xAI Grok fast requests use the priority service tier" {
     defer std.testing.allocator.free(body);
 
     try std.testing.expect(std.mem.find(u8, body, "\"service_tier\":\"priority\"") != null);
+}
+
+test "xAI Grok omits reasoning when effort is auto" {
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const omitted = try buildRequest(std.testing.allocator, .{
+        .model = "grok-4.20",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{},
+    });
+    defer std.testing.allocator.free(omitted);
+    const auto_body = try buildRequest(std.testing.allocator, .{
+        .model = "grok-4.20",
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.auto },
+    });
+    defer std.testing.allocator.free(auto_body);
+    try std.testing.expectEqualStrings(omitted, auto_body);
+    try std.testing.expect(std.mem.find(u8, auto_body, "\"reasoning\"") == null);
 }
 
 test "xAI Grok standard requests omit the priority service tier" {

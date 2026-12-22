@@ -593,6 +593,19 @@ pub fn effectiveEffort(capabilities: Capabilities, wish: types.ReasoningEffort) 
     return effectiveEffortIn(capabilities.reasoning_efforts.slice(), wish);
 }
 
+/// The lowest level on `effort_ladder` in `listed`, `none` included, or null
+/// when none is ranked. Never returns `.auto` or truncates slices past
+/// `types.ReasoningEffort.max_options`.
+pub fn lowestReasoningEffortIn(listed: []const types.ReasoningEffort) ?types.ReasoningEffort {
+    const lowest = effectiveEffortIn(listed, .literal("none"));
+    return if (lowest.isDefault()) null else lowest;
+}
+
+/// The lowest ranked reasoning effort `capabilities` lists, or null.
+pub fn lowestReasoningEffort(capabilities: Capabilities) ?types.ReasoningEffort {
+    return lowestReasoningEffortIn(capabilities.reasoning_efforts.slice());
+}
+
 /// The name of the effort the model runs at for `wish`, as `effectiveEffort`
 /// picks it, or "" for the provider's default. Borrows `wish` when the model
 /// lists it; a level fitted in its place is a static ladder name.
@@ -1263,4 +1276,22 @@ test "chosenEffortRejection reports models without advertised efforts" {
     const rejection = (try chosenEffortRejection(alloc, .{}, .literal("high"), "provider/plain")).?;
     defer alloc.free(rejection);
     try std.testing.expectEqualStrings("Reasoning effort is unavailable for the active model", rejection);
+}
+
+test "lowestReasoningEffortIn picks the lowest ranked effort without truncating or returning auto" {
+    const e = types.ReasoningEffort.literal;
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{}));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{.auto}));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffortIn(&.{ e("fast"), e("deep") }));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ e("high"), e("low"), e("minimal") }).?.eql(e("minimal")));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ e("high"), e("low"), e("none") }).?.eql(e("none")));
+    try std.testing.expect(lowestReasoningEffortIn(&.{ .auto, e("custom"), e("high") }).?.eql(e("high")));
+    var wide: [types.ReasoningEffort.max_options + 1]types.ReasoningEffort = @splat(e("high"));
+    wide[types.ReasoningEffort.max_options] = e("none");
+    try std.testing.expect(lowestReasoningEffortIn(&wide).?.eql(e("none")));
+    wide[types.ReasoningEffort.max_options] = e("low");
+    try std.testing.expect(lowestReasoningEffortIn(&wide).?.eql(e("low")));
+    try std.testing.expect(lowestReasoningEffort(.{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("none") }) }).?.eql(e("none")));
+    try std.testing.expect(lowestReasoningEffort(.{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) }).?.eql(e("low")));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), lowestReasoningEffort(.{}));
 }

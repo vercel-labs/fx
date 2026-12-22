@@ -2819,6 +2819,7 @@ fn titleFromRecentMessages(
         .cancel_flag = &session.cancel_flag,
         .shared_sign_in = auth_runtime.SharedSignIn.forSource(session.credential_source, session.account_id, state.gateway_team),
         .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
+        .reasoning = call.reasoning,
     });
     return switch (outcome) {
         .generated => |title| .{ .title = title },
@@ -3442,6 +3443,7 @@ fn maybeStartAcpTitleTask(
         .reads_shared_sign_in = true,
         .stream_provider = call.stream,
         .gateway_routing = .on(session.provider, session.turn_settings.provider_order, session.turn_settings.provider_strict),
+        .reasoning = call.reasoning,
     }) catch return;
     task.spawn() catch |err| {
         debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
@@ -3457,6 +3459,7 @@ const AcpTitleCall = union(enum) {
     ready: struct {
         model: []const u8,
         stream: agent_stream_provider.Provider,
+        reasoning: ?types.ReasoningEffort = null,
     },
     unavailable: []const u8,
 };
@@ -3529,7 +3532,14 @@ fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSession
     if (session.credential_source != .host_managed and session.credential_source != .configured and session.api_key.len == 0) {
         return .{ .unavailable = session_title_generation.needs_sign_in_text };
     }
-    return .{ .ready = .{ .model = title_model, .stream = agent_stream } };
+    const reasoning = if (session.provider == .gateway)
+        session_title_generation.reasoningFor(
+            session.provider,
+            state.capability_resolver.available(title_model, bundle.fallbackModelCapabilities(title_model)),
+        )
+    else
+        null;
+    return .{ .ready = .{ .model = title_model, .stream = agent_stream, .reasoning = reasoning } };
 }
 
 /// Gives the title task a short grace after the turn, then installs the
@@ -12941,6 +12951,86 @@ test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the t
     try std.testing.expectEqualStrings("", missing.kept.detail);
     const unreadable = try titleWithoutSignIn(error.CredentialStorageUnavailable);
     try std.testing.expectEqualStrings("CredentialStorageUnavailable", unreadable.kept.detail);
+}
+
+test "acpTitleCall requests none reasoning only on AI Gateway when the title model lists none" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const Caps = struct {
+        fn forModel(model: []const u8) model_capabilities.Capabilities {
+            const e = types.ReasoningEffort.literal;
+            if (std.mem.eql(u8, model, "test/title-none") or std.mem.eql(u8, model, "test/main-none")) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), e("none") }) };
+            }
+            if (std.mem.eql(u8, model, "test/title-low")) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) };
+            }
+            return .{};
+        }
+    };
+    var state: server.ServerState = .{
+        .alloc = std.testing.allocator,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    state.cfg.provider_set.gateway.title_model = "test/title-none";
+    state.cfg.provider_set.gateway.agent_stream = .{ .stream_fn = undefined };
+    state.cfg.provider_set.gateway.fallback_model_capabilities_fn = Caps.forModel;
+    state.cfg.provider_set.codex.title_model = "test/title-none";
+    state.cfg.provider_set.codex.agent_stream = .{ .stream_fn = undefined };
+    state.cfg.provider_set.codex.fallback_model_capabilities_fn = Caps.forModel;
+
+    var session: server.ActiveSessionState = .{
+        .session_id = @constCast("s1"),
+        .provider = .gateway,
+        .model = @constCast("test/main-high"),
+        .api_key = @constCast("test-key"),
+        .credential_source = .ai_gateway_api_key,
+        .mode = "ask",
+        .workspace_root = @constCast("/Users/example/work"),
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = .init(false),
+        .pending_prompt_id = null,
+    };
+
+    const gw_none = acpTitleCall(&state, &session);
+    try std.testing.expect(gw_none == .ready);
+    try std.testing.expect(gw_none.ready.reasoning.?.eql(.literal("none")));
+
+    // Reads the title model's capabilities, not the session's main model.
+    state.cfg.provider_set.gateway.title_model = "test/title-low";
+    session.model = @constCast("test/main-none");
+    const gw_low = acpTitleCall(&state, &session);
+    try std.testing.expect(gw_low == .ready);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), gw_low.ready.reasoning);
+
+    session.provider = .codex;
+    const codex_none = acpTitleCall(&state, &session);
+    try std.testing.expect(codex_none == .ready);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), codex_none.ready.reasoning);
 }
 
 test "grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {

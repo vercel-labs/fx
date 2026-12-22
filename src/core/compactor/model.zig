@@ -153,17 +153,6 @@ fn keepsSummaryOnModel(primary: []const u8) bool {
     return std.mem.startsWith(u8, primary, "private/");
 }
 
-/// The least reasoning a model accepts: `none` when it can turn reasoning
-/// off, otherwise its lowest level (levels are listed lowest first). Null
-/// when the model offers no levels to choose from.
-fn lowestReasoningEffort(capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
-    const options = capabilities.reasoning_efforts.slice();
-    for (options) |option| {
-        if (option.eql(types.ReasoningEffort.literal("none"))) return option;
-    }
-    return if (options.len > 0) options[0] else null;
-}
-
 /// The model the summary step calls, remembering how many summaries it
 /// wrote and whether it fell back.
 pub const Summarizer = struct {
@@ -234,7 +223,7 @@ pub const Summarizer = struct {
         }
         const reply = try caller.vtable.send(caller.context, alloc, .{
             .model = model_name,
-            .reasoning = if (prompt.after_conversation) null else lowestReasoningEffort(caller.vtable.capabilities(caller.context, model_name)),
+            .reasoning = if (prompt.after_conversation) null else model_capabilities.lowestReasoningEffort(caller.vtable.capabilities(caller.context, model_name)),
             .system = prompt.system,
             .user = prompt.user,
             .after_conversation = prompt.after_conversation,
@@ -274,9 +263,9 @@ test "lowest reasoning effort turns reasoning off when the model allows it" {
     const Options = model_capabilities.ReasoningEffortOptions;
     const with_off = [_]types.ReasoningEffort{ none, types.ReasoningEffort.literal("minimal"), low, types.ReasoningEffort.literal("xhigh") };
     const without_off = [_]types.ReasoningEffort{ low, types.ReasoningEffort.literal("medium"), types.ReasoningEffort.literal("xhigh"), types.ReasoningEffort.literal("max") };
-    try std.testing.expect(lowestReasoningEffort(.{ .reasoning_efforts = Options.fromSlice(&with_off) }).?.eql(none));
-    try std.testing.expect(lowestReasoningEffort(.{ .reasoning_efforts = Options.fromSlice(&without_off) }).?.eql(low));
-    try std.testing.expect(lowestReasoningEffort(.{}) == null);
+    try std.testing.expect(model_capabilities.lowestReasoningEffort(.{ .reasoning_efforts = Options.fromSlice(&with_off) }).?.eql(none));
+    try std.testing.expect(model_capabilities.lowestReasoningEffort(.{ .reasoning_efforts = Options.fromSlice(&without_off) }).?.eql(low));
+    try std.testing.expect(model_capabilities.lowestReasoningEffort(.{}) == null);
 }
 
 test "the fallback is another model family" {
