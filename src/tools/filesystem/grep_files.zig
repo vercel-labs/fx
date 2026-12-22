@@ -1,4 +1,5 @@
 const std = @import("std");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const build_options = @import("build_options");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
@@ -257,6 +258,10 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         include_pattern = glob_pattern.Pattern.compile(arena, include) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"include\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
+            error.TooManyBraceExpansions => {
+                debug_trace.logf("tool", "grep_files include rejected reason=too_many_brace_expansions include_len={d} limit={d}", .{ include.len, glob_pattern.max_brace_expansions });
+                return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"include\" must expand to at most {d} brace alternatives", .{glob_pattern.max_brace_expansions}) };
+            },
         };
     }
 
@@ -1209,6 +1214,30 @@ test "grep_files reports overlong include patterns before scanning" {
     defer alloc.free(expected);
     try std.testing.expectEqual(.failure, result.status);
     try std.testing.expectEqualStrings(expected, result.body);
+}
+
+test "grep_files rejects include patterns exceeding the brace expansion cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const path = try writeTempFile(alloc, &tmp, "file.txt", "needle\n");
+    defer alloc.free(path);
+
+    const include = "{0,1,2,3,4,5,6,7,8,9,a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w}";
+    var result = try dispatchGrepFiles(alloc, workspace, "needle", path, include, null, null, null);
+    defer result.deinit(alloc);
+
+    const expected = try alloc.print("grep_files field \"include\" must expand to at most {d} brace alternatives", .{glob_pattern.max_brace_expansions});
+    defer alloc.free(expected);
+    try std.testing.expectEqual(.failure, result.status);
+    try std.testing.expectEqualStrings(expected, result.body);
+
+    var matched = try dispatchGrepFiles(alloc, workspace, "needle", path, "*.{txt,md}", null, null, null);
+    defer matched.deinit(alloc);
+    try std.testing.expectEqual(.success, matched.status);
+    try std.testing.expect(std.mem.find(u8, matched.body, "file.txt:1: needle") != null);
 }
 
 test "grep_files reports stat failures after root resolution" {
