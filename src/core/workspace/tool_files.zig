@@ -211,8 +211,9 @@ fn isSkippedName(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-fn isHiddenName(name: []const u8) bool {
-    return name.len > 1 and name[0] == '.';
+/// Whether a single path component names a hidden entry (excluding `.` and `..`).
+pub fn isHiddenName(name: []const u8) bool {
+    return name.len > 1 and name[0] == '.' and !std.mem.eql(u8, name, "..");
 }
 
 fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -327,8 +328,7 @@ pub const Completeness = struct {
 pub fn pathContainsHiddenDirectoryComponent(path: []const u8) bool {
     var rest = path;
     while (std.mem.findScalar(u8, rest, '/')) |slash| {
-        const component = rest[0..slash];
-        if (component.len > 1 and component[0] == '.') return true;
+        if (isHiddenName(rest[0..slash])) return true;
         rest = rest[slash + 1 ..];
     }
     return false;
@@ -337,9 +337,23 @@ pub fn pathContainsHiddenDirectoryComponent(path: []const u8) bool {
 test "hidden directory components exclude descendants but not hidden files" {
     try std.testing.expect(pathContainsHiddenDirectoryComponent(".github/workflows/ci.yml"));
     try std.testing.expect(pathContainsHiddenDirectoryComponent("src/.cache/item"));
+    try std.testing.expect(pathContainsHiddenDirectoryComponent(".../item"));
+    try std.testing.expect(pathContainsHiddenDirectoryComponent("..hidden/item"));
     try std.testing.expect(!pathContainsHiddenDirectoryComponent(".gitignore"));
     try std.testing.expect(!pathContainsHiddenDirectoryComponent("src/.env"));
     try std.testing.expect(!pathContainsHiddenDirectoryComponent("./src/main.zig"));
+    try std.testing.expect(!pathContainsHiddenDirectoryComponent("../src/main.zig"));
+    try std.testing.expect(!pathContainsHiddenDirectoryComponent("src/../main.zig"));
+    try std.testing.expect(!pathContainsHiddenDirectoryComponent(".."));
+
+    try std.testing.expect(!isHiddenName(""));
+    try std.testing.expect(!isHiddenName("."));
+    try std.testing.expect(!isHiddenName(".."));
+    try std.testing.expect(!isHiddenName("visible"));
+    try std.testing.expect(isHiddenName("..."));
+    try std.testing.expect(isHiddenName(".env"));
+    try std.testing.expect(isHiddenName("..hidden"));
+    try std.testing.expect(isHiddenName(".github"));
 }
 
 test "listing sees a file created a moment earlier and honors hidden and custom names" {
