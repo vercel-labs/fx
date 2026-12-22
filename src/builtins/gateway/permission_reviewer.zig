@@ -282,7 +282,18 @@ fn sendGatewayReview(
     }
     if (stream.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
-        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, retry.retry_token orelse config.api_key);
+        // A refusal after 401 rotation can echo either the original or rotated key (R4.8).
+        var key_slots: [2][]const u8 = undefined;
+        var key_count: usize = 0;
+        if (config.api_key) |orig| if (orig.len > 0) {
+            key_slots[key_count] = orig;
+            key_count += 1;
+        };
+        if (retry.retry_token) |next| if (next.len > 0) {
+            key_slots[key_count] = next;
+            key_count += 1;
+        };
+        failure.gateway_reason = try refusal_reason.ofKeys(alloc, stream.status, stream.err_body, key_slots[0..key_count]);
         debug_trace.logf(
             "permission",
             "event=auto_review_transport result=failed kind={s} http_status={d}",

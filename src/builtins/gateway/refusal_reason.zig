@@ -20,7 +20,20 @@ pub fn of(
     body: ?[]const u8,
     api_key: ?[]const u8,
 ) std.mem.Allocator.Error!permission_auto_classifier.GatewayReason {
-    return format(alloc, status, body, api_key) catch |err| switch (err) {
+    var key_slot: [1][]const u8 = undefined;
+    return ofKeys(alloc, status, body, chat_completions_protocol.secretList(&key_slot, api_key));
+}
+
+/// Like `of`, masking every secret in `secrets` together before formatting or
+/// truncating `body` (for example both the original and rotated keys after a
+/// 401 retry).
+pub fn ofKeys(
+    alloc: std.mem.Allocator,
+    status: std.http.Status,
+    body: ?[]const u8,
+    secrets: []const []const u8,
+) std.mem.Allocator.Error!permission_auto_classifier.GatewayReason {
+    return format(alloc, status, body, secrets) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => .{},
     };
@@ -30,12 +43,11 @@ fn format(
     alloc: std.mem.Allocator,
     status: std.http.Status,
     body: ?[]const u8,
-    api_key: ?[]const u8,
+    secrets: []const []const u8,
 ) !permission_auto_classifier.GatewayReason {
     const raw = body orelse return .{};
     if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return .{};
-    var key_slot: [1][]const u8 = undefined;
-    const masked = try chat_completions_protocol.redact_error_detail(alloc, raw, chat_completions_protocol.secretList(&key_slot, api_key));
+    const masked = try chat_completions_protocol.redact_error_detail(alloc, raw, secrets);
     defer secret.zeroAndFree(alloc, masked);
     const notice = try gateway_error_format.formatHttpErrorNotice(alloc, status, masked);
     defer notice.deinit(alloc);
@@ -53,4 +65,12 @@ test "a secret the provider cut short leaves no piece when the reason is cut" {
     const reason = try of(std.testing.allocator, .payment_required, body, "fake-key");
     try std.testing.expect(std.mem.find(u8, reason.text(), "ghp_Sp") == null);
     try std.testing.expect(std.mem.find(u8, reason.text(), "[redacted]") != null);
+}
+
+test "ofKeys masks both the original and rotated opaque keys before truncating" {
+    const body = "{\"error\":{\"message\":\"rejected orig-opaque-token-111 and next-opaque-token-222\"}}";
+    const reason = try ofKeys(std.testing.allocator, .unauthorized, body, &.{ "orig-opaque-token-111", "next-opaque-token-222" });
+    try std.testing.expect(std.mem.find(u8, reason.text(), "orig-opaque-token-111") == null);
+    try std.testing.expect(std.mem.find(u8, reason.text(), "next-opaque-token-222") == null);
+    try std.testing.expect(std.mem.find(u8, reason.text(), "rejected") != null);
 }
