@@ -2062,6 +2062,62 @@ class DistributedBenchmarkSplitTests(unittest.TestCase):
                     merged_supp[plan.selector]["candidate_sha256"],
                 )
 
+            # Verify run_aggregate populates cold_pre_minsize['benchmarks'] (matching inline schema).
+            beh_dir = root / "beh"
+            beh_dir.mkdir()
+            (beh_dir / "manifest.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+            st_dir = root / "startup"
+            st_dir.mkdir()
+            (st_dir / "manifest.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+            hv_dir = root / "heavy"
+            hv_dir.mkdir()
+            (hv_dir / "manifest.json").write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+            cand_doc = json.loads((cand_dir / "manifest.json").read_text())
+            cand_doc["evidence"]["artifacts"]["cold_pre_minsize"] = {
+                "fx": {"applied": True, "fallback": False, "attempts": 3, "marked_cold": 100},
+                "benchmarks": {},
+                "any_fallback": False,
+                "fallbacks": [],
+            }
+            cand_doc["evidence"]["artifacts"]["control"]["size"] = {"size_bytes": 100}
+            cand_doc["evidence"]["artifacts"]["candidate"]["size"] = {"size_bytes": 90, "preferred_headroom_met": True}
+            cand_doc["evidence"]["training"] = {"passed": True, "scenarios": []}
+            (cand_dir / "manifest.json").write_text(json.dumps(cand_doc), encoding="utf-8")
+
+            agg_out = root / "aggregate"
+            agg_args = distributed_module._parser().parse_args([
+                "aggregate",
+                "--candidate-dir", str(cand_dir),
+                "--benchmarks-dir", str(relinks_root),
+                "--behavior-dir", str(beh_dir),
+                "--startup-dir", str(st_dir),
+                "--heavy-dir", str(hv_dir),
+                "--output-dir", str(agg_out),
+            ])
+            fake_corpus = mock.Mock(
+                scenarios=(),
+                candidate_scenarios=(),
+                intentional_exclusions=(),
+                manifest_sha256=identity.corpus_sha256,
+            )
+            with (
+                mock.patch.object(distributed_module, "load_corpus", return_value=fake_corpus),
+                mock.patch.object(distributed_module, "_load_candidate", return_value=(cand_paths, cand_doc["evidence"], identity, cand_hash)),
+                mock.patch.object(distributed_module, "aggregate_scenario_shards", return_value={"passed": True, "scenarios": []}),
+                mock.patch.object(distributed_module, "aggregate_measurement_shards", return_value=[]),
+                mock.patch.object(distributed_module, "measurements_eligible", return_value=True),
+            ):
+                distributed_module.run_aggregate(agg_args)
+            agg_manifest = json.loads((agg_out / "manifest.json").read_text())
+            agg_cpm = agg_manifest["evidence"]["artifacts"]["cold_pre_minsize"]
+            self.assertNotIn("heavy", agg_cpm)
+            self.assertEqual(
+                sorted(p.selector for p in BENCHMARK_PLANS),
+                sorted(agg_cpm["benchmarks"].keys()),
+            )
+            self.assertFalse(agg_cpm["any_fallback"])
+            self.assertEqual([], agg_cpm["fallbacks"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2335,13 +2335,16 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         profile["supplements"] = supplements
         if isinstance(cand_artifacts, dict) and isinstance(cand_artifacts.get("cold_pre_minsize"), Mapping):
             cpm = dict(cand_artifacts["cold_pre_minsize"])
-            heavy_cpm = dict(cpm.get("heavy")) if isinstance(cpm.get("heavy"), Mapping) else {}
-            heavy_cpm.update(relink_cpm)
-            fallbacks = list(cpm.get("fallbacks") or [])
-            for name, entry in sorted(relink_cpm.items()):
-                if entry.get("fallback") and name not in fallbacks:
+            bench_cpm = dict(cpm.get("benchmarks")) if isinstance(cpm.get("benchmarks"), Mapping) else {}
+            bench_cpm.update(relink_cpm)
+            fallbacks: list[str] = []
+            fx_entry = cpm.get("fx")
+            if isinstance(fx_entry, Mapping) and fx_entry.get("fallback"):
+                fallbacks.append("fx")
+            for name, entry in sorted(bench_cpm.items()):
+                if isinstance(entry, Mapping) and entry.get("fallback"):
                     fallbacks.append(name)
-            cpm["heavy"] = heavy_cpm
+            cpm["benchmarks"] = dict(sorted(bench_cpm.items()))
             cpm["fallbacks"] = fallbacks
             cpm["any_fallback"] = bool(fallbacks)
             cand_artifacts["cold_pre_minsize"] = cpm
