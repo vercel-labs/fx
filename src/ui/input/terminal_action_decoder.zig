@@ -54,6 +54,12 @@ pub const Decoder = struct {
     /// or auth surface is focused (`RULES.md` R4.1). Timing-independent: no
     /// idle timeout while the decision/auth surface remains focused.
     orphan_csi: OrphanCsi = .{},
+    /// Remaining UTF-8 continuation bytes expected for an in-progress
+    /// multi-byte character so valid UTF-8 continuations in `0x80..0x9F`
+    /// (`国` = `E5 9B BD`, `😀` = `F0 9F 98 80`, `ě` = `C4 9B`) stay trusted
+    /// while bare 8-bit C1 controls outside UTF-8 (`0x9B` CSI, `0x9D` OSC,
+    /// etc.) are treated as untrusted terminal output (`RULES.md` R4.1, R3.8).
+    utf8_continuations_remaining: u8 = 0,
 
     const OrphanCsi = struct {
         active: bool = false,
@@ -264,15 +270,56 @@ pub const Decoder = struct {
             self.alt_string_replay = .{};
         }
         if (self.stage == 0 and self.late_marker.next != null) {
-            if (self.feedLateMarker(byte, context.now_ms, untrusted, &ingress)) return ingress;
+            const late_untrusted = untrusted or (context.cpr_fence_active and isCprPlainByte(byte));
+            if (self.feedLateMarker(byte, context.now_ms, late_untrusted, &ingress)) return ingress;
         }
         if (self.x10_escape != .none) {
             if (self.feedAfterX10Escape(byte, context, untrusted, &ingress)) return ingress;
         }
 
         if (byte == 0x1b and self.stage == 0) {
+            self.utf8_continuations_remaining = 0;
             self.beginEscape(context.now_ms, context.cancel_pending, untrusted);
             return ingress;
+        }
+
+        if (self.stage == 0) {
+            if (self.utf8_continuations_remaining > 0) {
+                if (byte >= 0x80 and byte <= 0xBF) {
+                    self.utf8_continuations_remaining -= 1;
+                } else {
+                    self.utf8_continuations_remaining = 0;
+                }
+            } else if (byte >= 0x80 and byte <= 0x9F) {
+                // fx never enables 8-bit S8C1T controls, so a bare `0x80..0x9F`
+                // outside a UTF-8 lead byte is an 8-bit C1 terminal control.
+                // On decision/auth surfaces, `0x9B` starts timing-independent
+                // `orphan_csi`, C1 control-string introducers start
+                // `orphan_control_string`, and any other bare C1 is dropped
+                // (`RULES.md` R4.1).
+                if (context.decision_surface_focused) {
+                    if (byte == 0x9B) {
+                        self.orphan_csi = .{ .active = true, .paste_next = null };
+                        debug_trace.logf("input", "orphan csi entered c1=true", .{});
+                    } else if (byte == 0x9D or byte == 0x90 or byte == 0x98 or byte == 0x9E or byte == 0x9F) {
+                        self.enterOrphanForIntroducer(byte == 0x9D, context.now_ms);
+                    } else {
+                        debug_trace.logf("input", "dropped bare c1 control byte code=0x{x:0>2}", .{byte});
+                    }
+                    ingress.discarded = .all;
+                    appendAction(&ingress, .ignore, false, null, true);
+                    return ingress;
+                }
+                appendRaw(&ingress, byte, null, true);
+                return ingress;
+            }
+            if (byte >= 0xC2 and byte <= 0xDF) {
+                self.utf8_continuations_remaining = 1;
+            } else if (byte >= 0xE0 and byte <= 0xEF) {
+                self.utf8_continuations_remaining = 2;
+            } else if (byte >= 0xF0 and byte <= 0xF4) {
+                self.utf8_continuations_remaining = 3;
+            }
         }
 
         if (escape_parser.isMouseReportDiscardStage(self.stage)) {
@@ -493,13 +540,18 @@ pub const Decoder = struct {
             }
         }
 
-        const control_chord = if (names_chord and !untrusted) shortcut_rules.fromControlByte(byte) else null;
+        const cpr_fence_untrusted = untrusted or (context.cpr_fence_active and isCprPlainByte(byte));
+        const control_chord = if (names_chord and !cpr_fence_untrusted) shortcut_rules.fromControlByte(byte) else null;
         if (escape_parser.controlByteFeatureAction(byte)) |resolved| {
-            appendAction(&ingress, resolved, false, control_chord, untrusted);
+            appendAction(&ingress, resolved, false, control_chord, cpr_fence_untrusted);
         } else {
-            appendRaw(&ingress, byte, control_chord, untrusted);
+            appendRaw(&ingress, byte, control_chord, cpr_fence_untrusted);
         }
         return ingress;
+    }
+
+    fn isCprPlainByte(byte: u8) bool {
+        return byte == '[' or byte == ';' or byte == '?' or byte == 'R' or (byte >= '0' and byte <= '9');
     }
 
     /// Whether the pending sequence is a lone bare Escape byte (`stage == 1`).
@@ -784,7 +836,7 @@ pub const Decoder = struct {
         paste_active: bool,
         enter_orphan: bool,
     ) input_action.TerminalInputIngress {
-        return self.flushWithOrphans(now_ms, timeout_ms, paste_active, enter_orphan, enter_orphan);
+        return self.flushWithOrphans(now_ms, timeout_ms, paste_active, enter_orphan, enter_orphan, false);
     }
 
     pub fn flushWithOrphans(
@@ -794,6 +846,7 @@ pub const Decoder = struct {
         paste_active: bool,
         enter_orphan_control_string: bool,
         enter_orphan_csi: bool,
+        cpr_fence_active: bool,
     ) input_action.TerminalInputIngress {
         var ingress = input_action.TerminalInputIngress{};
         if (!self.flushDue(now_ms, timeout_ms)) return ingress;
@@ -886,8 +939,8 @@ pub const Decoder = struct {
 
         const was_cancel_pending = self.cancel_pending;
         const was_double = escape_parser.isDoubleBareEscapeStage(self.stage);
-        const first_untrusted = self.pending_untrusted;
-        const second_untrusted = self.second_escape_untrusted;
+        const first_untrusted = self.pending_untrusted or cpr_fence_active;
+        const second_untrusted = self.second_escape_untrusted or cpr_fence_active;
         if (self.orphan_control_string.active and self.orphan_control_string.saw_escape) {
             debug_trace.logf(
                 "input",

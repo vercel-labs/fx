@@ -2598,7 +2598,7 @@ pub fn Runtime(comptime App: type) type {
                         &app.shell,
                     ),
                 }
-            } else if (paste_events_transition == .disable and result.bytes_written > 0) {
+            } else if ((paste_events_transition == .disable or paste_events_transition == .fence_only) and result.bytes_written > 0) {
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 }
@@ -2767,12 +2767,16 @@ pub fn Runtime(comptime App: type) type {
 
             var wrapped_bytes: std.ArrayList(u8) = .empty;
             defer wrapped_bytes.deinit(app.alloc);
-            const screen_bytes: []const u8 = if (paste_events_transition == .disable or
+            const attaches_fence = paste_events_transition == .disable or paste_events_transition == .fence_only;
+            const screen_bytes: []const u8 = if (attaches_fence or
                 (orphan_hint.len > 0 and app.shell.layout.rows > 0))
             blk: {
                 const ui_terminal = @import("../../ui/terminal/terminal.zig");
                 if (paste_events_transition == .disable) {
                     wrapped_bytes.appendSlice(app.alloc, ui_terminal.paste_events_disable_with_fence_sequence) catch |err|
+                        return failApprovalScreen(app, agent, request.id, err);
+                } else if (paste_events_transition == .fence_only) {
+                    wrapped_bytes.appendSlice(app.alloc, ui_terminal.theme_response_fence_query) catch |err|
                         return failApprovalScreen(app, agent, request.id, err);
                 }
                 wrapped_bytes.appendSlice(app.alloc, screen.bytes) catch |err|
@@ -2796,7 +2800,7 @@ pub fn Runtime(comptime App: type) type {
             // larger than one write still reaches it whole. The request
             // stays open: a busy terminal never decides it (R3.8).
             const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen_bytes) catch |err| {
-                if (paste_events_transition == .disable) {
+                if (attaches_fence) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
                         app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                     }
@@ -2804,7 +2808,7 @@ pub fn Runtime(comptime App: type) type {
                 return failApprovalScreen(app, agent, request.id, err);
             };
             if (painted == .cut) {
-                if (paste_events_transition == .disable) {
+                if (attaches_fence) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
                         app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                     }

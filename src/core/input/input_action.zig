@@ -153,6 +153,18 @@ pub const TerminalDecodeContext = struct {
     /// orphan-control-string discard instead of flushing as an Alt key and
     /// exposing stalled protocol tails as raw input (R4.1).
     orphan_control_string: bool = false,
+    /// True whenever any decision or auth surface is focused (independent of
+    /// the DA1 fence window): bare 8-bit C1 controls outside UTF-8 (`0x9B`
+    /// CSI, C1 control-string introducers, etc.) enter orphan discard instead
+    /// of exposing raw digits as approval/question shortcuts (`RULES.md` R4.1).
+    decision_surface_focused: bool = false,
+    /// Protocol-bound CPR drain fence: true on a focused decision/auth surface
+    /// while earlier cursor probes could still have unread replies in flight
+    /// (DA1 fence frame pending, DA1 reply not yet at ledger target, or ledger
+    /// unknown). Any raw byte that can belong to a CPR (`[`, `0-9`, `;`, `?`,
+    /// `R`, bare `0x9B`) or a timed-out bare `ESC` is marked untrusted until
+    /// the fence clears, regardless of dribble timing (`RULES.md` R4.1).
+    cpr_fence_active: bool = false,
     /// Per-byte provenance bit: true when this byte was released from an
     /// expected-reply hold (`theme_monitor`, `cursor_probe`) or an internal
     /// decoder give-back buffer rather than received directly as trusted user

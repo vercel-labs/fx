@@ -1135,6 +1135,8 @@ pub fn Runtime(comptime App: type) type {
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
                 .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
                 .orphan_control_string = strictControlStringWindowActive(app, agent),
+                .decision_surface_focused = orphanControlStringSurfaceActive(app, agent),
+                .cpr_fence_active = cprFenceActive(app, agent),
             };
         }
 
@@ -1315,6 +1317,14 @@ pub fn Runtime(comptime App: type) type {
                                 return replay_byte;
                             }
                         }
+                        if (!decoded.from_control_string_replay) {
+                            switch (decoded.action) {
+                                .cursor_up, .cursor_down, .cursor_left, .cursor_right => {
+                                    app.terminal_input_runtime.cpr_fence_hint_active = false;
+                                },
+                                else => {},
+                            }
+                        }
                         switch (try routeResolvedEscapeAction(
                             app,
                             decoded.action,
@@ -1342,12 +1352,35 @@ pub fn Runtime(comptime App: type) type {
         /// Applies the theme monitor's reply deadlines. Like an escape
         /// sequence, a reply whose rest waits unread was only read late, so a
         /// due deadline waits while terminal bytes wait.
-        fn syncOrphanDiscardHint(app: *App) void {
+        pub fn syncOrphanDiscardHint(app: *App) void {
             const rt = &app.terminal_input_runtime;
             const show = decisionOrAuthSurfaceVisible(app) and rt.orphanDiscardHintActive();
             if (rt.orphan_discard_hint_shown == show) return;
             rt.orphan_discard_hint_shown = show;
             app.shell.render_requests.request(.footer);
+        }
+
+        /// Protocol-bound CPR drain fence on a focused decision or auth
+        /// surface (`RULES.md` R4.1). True whenever earlier cursor probes could
+        /// still have unread replies in flight: the surface's DA1 fence frame
+        /// has not yet committed, the DA1 reply has not yet reached the target
+        /// ledger position, the DA1 ledger is unknown, or a cursor probe is
+        /// still intercepting input. Once the DA1 fence reply arrives (and
+        /// because fx starts no probes on decision/auth surfaces), FIFO order
+        /// guarantees no earlier CPR reply remains in flight.
+        fn cprFenceActive(app: *App, agent: *AppAgent) bool {
+            return cprFenceActiveWithTmux(app, agent, io_mod.getenv("TMUX"));
+        }
+
+        fn cprFenceActiveWithTmux(app: *App, agent: *AppAgent, tmux: ?[]const u8) bool {
+            if (!orphanControlStringSurfaceActive(app, agent)) return false;
+            const rt = &app.terminal_input_runtime;
+            if (rt.terminal_theme_monitor.cprFencePending()) return true;
+            if (rt.decision_cpr_fence_committed) return false;
+            const pending = rt.pendingPasteEventsTransition(tmux);
+            if (pending == .disable or pending == .fence_only) return true;
+            return rt.cursorProbePendingSinceFence() or
+                (rt.terminal_theme_monitor.enabled and rt.paste_events_enabled and tmux == null);
         }
 
         /// True while a decision or auth surface is visible AND either:
@@ -1426,16 +1459,16 @@ pub fn Runtime(comptime App: type) type {
                 // Closing the decision/auth surface ends any active fence and
                 // orphan discard so normal composer typing resumes cleanly (R4.1, R3.8).
                 rt.terminal_theme_monitor.clearDecisionFence();
+                rt.decision_cpr_fence_committed = false;
+                rt.cpr_fence_hint_active = false;
                 _ = rt.clearOrphanControlString("surface_closed");
             }
             syncOrphanDiscardHint(app);
 
-            if (!rt.paste_events_enabled) {
-                rt.decision_paste_events_desired_suppressed = false;
-                rt.paste_events_suppressed_for_decision = false;
-                return;
-            }
             rt.decision_paste_events_desired_suppressed = decision_visible;
+            if (!rt.paste_events_enabled) {
+                rt.paste_events_suppressed_for_decision = false;
+            }
             if (rt.pendingPasteEventsTransition(tmux) != .none) {
                 app.shell.render_requests.request(.footer);
             }
@@ -1479,6 +1512,7 @@ pub fn Runtime(comptime App: type) type {
                 terminalPasteActive(app),
                 strictControlStringWindowActive(app, screen_agent),
                 orphanControlStringSurfaceActive(app, screen_agent),
+                cprFenceActive(app, screen_agent),
             );
             if (ingress.event != null or ingress.replay_byte_after_routing != null) {
                 app.terminal_input_runtime.noteQuietInputFlushed();
@@ -2165,11 +2199,15 @@ pub fn Runtime(comptime App: type) type {
             if (raw.from_control_string_replay) {
                 if (comptime runtime_profile.allows(App, .native_auth)) {
                     if (authPickerShows(app, agent)) {
+                        if (cprFenceActive(app, agent)) app.terminal_input_runtime.cpr_fence_hint_active = true;
                         debug_trace.logf("input", "dropped replayed control-string byte surface=auth_picker", .{});
                         return;
                     }
                 }
                 if (decisionSurfaceActiveForReplayGuard(app, agent)) {
+                    if (cprFenceActive(app, agent) and raw.byte >= '1' and raw.byte <= '9') {
+                        app.terminal_input_runtime.cpr_fence_hint_active = true;
+                    }
                     debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
                     return;
                 }

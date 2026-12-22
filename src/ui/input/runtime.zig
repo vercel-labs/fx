@@ -640,6 +640,16 @@ pub const Runtime = struct {
     /// True while the footer shows the orphan control-string recovery hint on a
     /// decision or auth surface so bytes are never dropped silently (R3.8).
     orphan_discard_hint_shown: bool = false,
+    /// Snapshot of `terminal_cursor_probe.probes_started` covered by the last
+    /// completed decision CPR drain fence (`RULES.md` R4.1).
+    fenced_cursor_probes_started: u64 = 0,
+    /// True once the currently visible decision/auth surface has committed its
+    /// frame-attached DA1 fence (either via `.disable` or `.fence_only`).
+    decision_cpr_fence_committed: bool = false,
+    /// True after a CPR byte was dropped by the active CPR drain fence on a
+    /// decision/auth surface; cleared on arrow key, DA1 fence completion, or
+    /// surface close (`RULES.md` R3.8, R4.1).
+    cpr_fence_hint_active: bool = false,
     /// Set once the terminal has sent a paste-event listing, which proves it
     /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
     /// for an image only after this is set.
@@ -683,19 +693,42 @@ pub const Runtime = struct {
         return self.paste_events_enabled and !self.decision_paste_events_desired_suppressed;
     }
 
-    /// Computes the frame-attached DEC mode 5522 transition needed to reconcile
-    /// the terminal's committed suppression state with the desired state (R1.8).
+    pub fn cursorProbePendingSinceFence(self: *const Runtime) bool {
+        return self.terminal_cursor_probe.probes_started > self.fenced_cursor_probes_started;
+    }
+
+    pub fn syncAfterResponseFence(self: *Runtime) void {
+        if (!self.terminal_theme_monitor.cprFencePending()) {
+            self.fenced_cursor_probes_started = self.terminal_cursor_probe.probes_started;
+            self.cpr_fence_hint_active = false;
+        }
+    }
+
+    /// Computes the frame-attached DEC mode 5522 / DA1 decision-fence
+    /// transition needed to reconcile the terminal's committed state with the
+    /// desired decision/auth suppression state (R1.8, R4.1).
     pub fn pendingPasteEventsTransition(
         self: *const Runtime,
         tmux: ?[]const u8,
     ) ui_terminal.PasteEventsTransition {
         if (comptime builtin.target.os.tag == .wasi) return .none;
-        if (tmux != null or !self.paste_events_enabled) return .none;
-        if (self.decision_paste_events_desired_suppressed and !self.paste_events_suppressed_for_decision) {
-            return .disable;
+        if (tmux == null and self.paste_events_enabled) {
+            if (self.decision_paste_events_desired_suppressed and !self.paste_events_suppressed_for_decision) {
+                return .disable;
+            }
+            if (!self.decision_paste_events_desired_suppressed and self.paste_events_suppressed_for_decision) {
+                return .enable;
+            }
+            return .none;
         }
-        if (!self.decision_paste_events_desired_suppressed and self.paste_events_suppressed_for_decision) {
-            return .enable;
+        // Under tmux or when DEC mode 5522 is not enabled, attach a lightweight
+        // standalone DA1 (`CSI c`) CPR drain fence to the decision surface's
+        // first frame whenever a cursor probe was issued (`RULES.md` R4.1).
+        if (self.decision_paste_events_desired_suppressed and
+            !self.decision_cpr_fence_committed and
+            self.cursorProbePendingSinceFence())
+        {
+            return .fence_only;
         }
         return .none;
     }
@@ -709,11 +742,18 @@ pub const Runtime = struct {
             .none => {},
             .disable => {
                 self.paste_events_suppressed_for_decision = true;
+                self.decision_cpr_fence_committed = true;
                 self.terminal_theme_monitor.beginDecisionFence();
                 debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
             },
+            .fence_only => {
+                self.decision_cpr_fence_committed = true;
+                self.terminal_theme_monitor.beginCprOnlyDecisionFence();
+            },
             .enable => {
                 self.paste_events_suppressed_for_decision = false;
+                self.decision_cpr_fence_committed = false;
+                self.cpr_fence_hint_active = false;
                 self.terminal_theme_monitor.clearDecisionFence();
                 debug_trace.logf("clipboard", "decision_paste_events_suppressed active=false", .{});
             },
@@ -875,6 +915,7 @@ pub const Runtime = struct {
         paste_active: bool,
         enter_orphan_control_string: bool,
         enter_orphan_csi: bool,
+        cpr_fence_active: bool,
     ) input_action.TerminalInputIngress {
         return self.terminal_action_decoder.flushWithOrphans(
             now_ms,
@@ -882,6 +923,7 @@ pub const Runtime = struct {
             paste_active,
             enter_orphan_control_string,
             enter_orphan_csi,
+            cpr_fence_active,
         );
     }
 
@@ -916,7 +958,7 @@ pub const Runtime = struct {
     }
 
     pub fn orphanDiscardHintActive(self: *const Runtime) bool {
-        return self.terminal_action_decoder.orphanDiscardHintActive();
+        return self.terminal_action_decoder.orphanDiscardHintActive() or self.cpr_fence_hint_active;
     }
 
     pub fn flushPendingControlString(
@@ -5537,6 +5579,12 @@ test "per-byte decoder provenance property: untrusted bytes never produce approv
         "\x1b[M \x1b1",
         "\x1b[B",
         ";1R",
+        "\x9b14;1R",
+        "\x9b14;2R",
+        "\x9b21;1R",
+        "\x9b",
+        "\x9d11;123",
+        "\x90123",
     };
     const trusted_chunks = [_][]const u8{
         "1",
@@ -5714,5 +5762,31 @@ test "per-byte decoder provenance property: untrusted bytes never produce approv
         for ("\x1b[200") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 610, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
         const paste = rt.decodeTerminalByte('~', .{ .now_ms = 610, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
         try std.testing.expectEqual(input_action.Action.paste_start, paste.event.?.action.action);
+
+        // Bare 8-bit C1 CSI (`0x9B 14;2R`) on a decision surface enters orphan_csi
+        // and drops every parameter + final byte even when `from_reply_hold = false`,
+        // while valid UTF-8 with `0x80..0x9F` continuations (`中国ěé—😀`) stays trusted.
+        var c1_rt: Runtime = .{};
+        for ("\x9b14;2R") |b| {
+            const ing = c1_rt.decodeTerminalByte(b, .{
+                .now_ms = 700,
+                .paste_active = false,
+                .cancel_pending = false,
+                .decision_surface_focused = true,
+            });
+            try std.testing.expect(ing.event != null);
+            try std.testing.expectEqual(input_action.Action.ignore, ing.event.?.action.action);
+            try std.testing.expect(ing.event.?.action.from_control_string_replay);
+        }
+        for ("中国ěé—😀") |b| {
+            const ing = c1_rt.decodeTerminalByte(b, .{
+                .now_ms = 705,
+                .paste_active = false,
+                .cancel_pending = false,
+                .decision_surface_focused = true,
+            });
+            try std.testing.expectEqual(b, ing.event.?.raw.byte);
+            try std.testing.expect(!ing.event.?.raw.from_control_string_replay);
+        }
     }
 }

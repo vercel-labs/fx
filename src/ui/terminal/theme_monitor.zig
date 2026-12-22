@@ -138,9 +138,14 @@ pub const Monitor = struct {
     /// Set if any write containing a DA1 query failed or was partial/cut so the
     /// exact number of terminal-received DA1 queries is unknown (fail closed).
     da1_ledger_unknown: bool = false,
-    /// Target `da1_sent` position for the active decision/auth surface's fence,
-    /// or null when no decision fence is pending.
+    /// Target `da1_sent` position for the active decision/auth surface's
+    /// mode-5522 fence (requires DECRPM confirmation + DA1), or null when none
+    /// is pending.
     decision_fence_target: ?u64 = null,
+    /// Target `da1_sent` position for the active decision/auth surface's CPR
+    /// drain fence (cleared by the DA1 ledger alone once every earlier cursor
+    /// probe's FIFO reply has necessarily arrived, `RULES.md` R4.1).
+    cpr_fence_target: ?u64 = null,
     /// True when the immediately preceding reply before the fence DA1 was a
     /// DECRPM for mode 5522 reporting reset (`Ps=2`) or unrecognized (`Ps=0`),
     /// tagging our fence reply against stale external DA1 replies (R4.1).
@@ -431,6 +436,7 @@ pub const Monitor = struct {
     pub fn beginDecisionFence(self: *Monitor) void {
         self.da1_sent += 1;
         self.decision_fence_target = self.da1_sent;
+        self.cpr_fence_target = self.da1_sent;
         self.decision_fence_decrpm_confirmed = false;
         debug_trace.logf(
             "theme",
@@ -439,16 +445,37 @@ pub const Monitor = struct {
         );
     }
 
-    /// Clears the active decision-surface fence target when the surface closes.
+    /// Marks that a decision/auth surface committed a standalone DA1 (`CSI c`)
+    /// CPR drain fence (used under tmux or when DEC mode 5522 is not enabled
+    /// and a cursor probe was issued prior to the decision surface, R4.1).
+    pub fn beginCprOnlyDecisionFence(self: *Monitor) void {
+        self.da1_sent += 1;
+        self.cpr_fence_target = self.da1_sent;
+        debug_trace.logf(
+            "theme",
+            "cpr_fence_started target={d} received={d} unknown={}",
+            .{ self.da1_sent, self.da1_received, self.da1_ledger_unknown },
+        );
+    }
+
+    /// Clears the active decision-surface fence targets when the surface closes.
     /// Does NOT alter `da1_sent` or `da1_received`, so any still-unconsumed DA1
     /// from this surface remains accounted for by future surfaces.
     pub fn clearDecisionFence(self: *Monitor) void {
         self.decision_fence_target = null;
+        self.cpr_fence_target = null;
         self.decision_fence_decrpm_confirmed = false;
     }
 
     pub fn decisionFencePending(self: *const Monitor) bool {
         return self.decision_fence_target != null;
+    }
+
+    /// True while a decision/auth surface's CPR drain fence has not yet been
+    /// satisfied by its matching DA1 reply (or the process DA1 ledger is
+    /// unknown after a cut/failed write, failing closed per R4.1).
+    pub fn cprFencePending(self: *const Monitor) bool {
+        return self.cpr_fence_target != null or self.da1_ledger_unknown;
     }
 
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
@@ -562,6 +589,16 @@ pub const Monitor = struct {
                         debug_trace.logf(
                             "theme",
                             "decision_fence_cleared received={d} target={d}",
+                            .{ self.da1_received, target },
+                        );
+                    }
+                }
+                if (self.cpr_fence_target) |target| {
+                    if (!self.da1_ledger_unknown and self.da1_received >= target) {
+                        self.cpr_fence_target = null;
+                        debug_trace.logf(
+                            "theme",
+                            "cpr_fence_cleared received={d} target={d}",
                             .{ self.da1_received, target },
                         );
                     }

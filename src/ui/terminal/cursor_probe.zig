@@ -79,7 +79,17 @@ pub const Parser = struct {
     /// Set when a probe timed out while holding a partial candidate so trailing
     /// CPR-tail bytes arriving during `.discarding_late` carry replay provenance
     /// and can never authorize a decision or auth surface (`RULES.md` R4.1).
+    /// Monotonic count of cursor probes started by this parser (`begin` or
+    /// `beginOrQueueWithTimeout`) so the decision CPR drain fence knows
+    /// whether any native-clear or resize cursor probe ran since the last
+    /// completed fence (`RULES.md` R4.1).
+    probes_started: u64 = 0,
     abandoned_csi_tail: bool = false,
+    /// Remaining continuation bytes expected for an in-progress multi-byte
+    /// UTF-8 character so UTF-8 bytes in `0x80..0x9F` (such as `0x9B` in
+    /// `国` `E5 9B BD` or `ě` `C4 9B`) pass straight through instead of being
+    /// treated as an 8-bit C1 CSI introducer (`RULES.md` R3.8).
+    utf8_continuations_remaining: u8 = 0,
     candidate: [max_candidate_bytes]u8 = undefined,
     candidate_len: u8 = 0,
     pending_response: [max_response_bytes]u8 = undefined,
@@ -99,6 +109,7 @@ pub const Parser = struct {
         self.waiting_count = 1;
         self.discarding_count = 0;
         self.abandoned_csi_tail = false;
+        self.probes_started +|= 1;
         self.candidate_len = 0;
         self.pending_response_len = 0;
         self.pending_position = null;
@@ -129,6 +140,7 @@ pub const Parser = struct {
         }
         if (!self.canBeginOrQueue(protocol)) return error.CursorProbeBusy;
         self.waiting_count += 1;
+        self.probes_started +|= 1;
     }
 
     pub fn cancel(self: *Parser) void {
@@ -271,8 +283,38 @@ pub const Parser = struct {
         return byte == '[' or byte == '?' or byte == ';' or byte == 'R' or (byte >= '0' and byte <= '9');
     }
 
+    fn utf8ExpectedContinuations(byte: u8) u8 {
+        return switch (byte) {
+            0xC2...0xDF => 1,
+            0xE0...0xEF => 2,
+            0xF0...0xF4 => 3,
+            else => 0,
+        };
+    }
+
     pub fn feed(self: *Parser, byte: u8) FeedResult {
-        if (!self.interceptsInput()) return forwardByte(byte);
+        if (!self.interceptsInput()) {
+            if (self.utf8_continuations_remaining > 0 and byte >= 0x80 and byte <= 0xBF) {
+                self.utf8_continuations_remaining -= 1;
+            } else {
+                self.utf8_continuations_remaining = utf8ExpectedContinuations(byte);
+            }
+            return forwardByte(byte);
+        }
+        if (self.candidate_len == 0) {
+            if (self.utf8_continuations_remaining > 0) {
+                if (byte >= 0x80 and byte <= 0xBF) {
+                    self.utf8_continuations_remaining -= 1;
+                    return forwardByte(byte);
+                }
+                self.utf8_continuations_remaining = 0;
+            }
+            const expected_cont = utf8ExpectedContinuations(byte);
+            if (expected_cont > 0) {
+                self.utf8_continuations_remaining = expected_cont;
+                return forwardByte(byte);
+            }
+        }
         if (self.mode == .discarding_late and
             self.abandoned_csi_tail and
             self.candidate_len == 0 and
@@ -373,7 +415,20 @@ pub const Parser = struct {
         }
 
         if (position.col != first_tag_column) {
-            return self.forwardInvalidCandidate(self.protocol);
+            // A complete CPR whose column did not match the expected col-1 tag
+            // (for example, an orphaned col-2 report after a >400 ms gap on an
+            // 8-bit C1 `0x9B` or 7-bit `ESC [` terminal) is terminal reply
+            // output, never a user keystroke: release every byte untrusted
+            // (`RULES.md` R4.1).
+            var forwarded = ForwardBytes{};
+            @memcpy(
+                forwarded.storage[0..self.candidate_len],
+                self.candidate[0..self.candidate_len],
+            );
+            forwarded.len = self.candidate_len;
+            forwarded.held_prefix_len = forwarded.len;
+            self.candidate_len = 0;
+            return .{ .forward = forwarded };
         }
         self.storePendingPosition(position);
         return .pending;
@@ -433,13 +488,16 @@ pub const Parser = struct {
         );
         forwarded.len += @intCast(forward_len);
         // Bytes released because a following byte DISPROVES the CPR grammar
-        // (such as arrows `ESC [ B`, Home/End/PgDn, Kitty keys, `ESC [ 200 ~`,
-        // or a real user `Esc` followed by the CPR's own `ESC`) are user bytes
-        // and stay trusted (`held_prefix_len = 0`). Only an already-matched
-        // col-1 CPR prefix (`prior_pending_len > 0`) carries replay provenance;
-        // ambiguous stalled prefixes are marked untrusted on timeout
-        // (`deferProbeBytes`) and in `abandoned_csi_tail` (`RULES.md` R4.1).
-        forwarded.held_prefix_len = prior_pending_len;
+        // stay trusted ONLY for non-C1 encodings (7-bit `ESC` sequences like
+        // arrows `ESC [ B`, Home/End/PgDn, Kitty keys, `ESC [ 200 ~`, real
+        // user `Esc` before CPR's `ESC`, or a fresh plain byte like `\r`).
+        // Buffered 8-bit C1 (`0x9B`) candidates are never parsed as CSI by
+        // `terminal_action_decoder` and are always released untrusted (R4.1).
+        const is_c1_csi_candidate = bytes.len > 0 and bytes[0] == 0x9b;
+        forwarded.held_prefix_len = if (is_c1_csi_candidate)
+            forwarded.len
+        else
+            prior_pending_len;
 
         if (suffix_start) |start| {
             const retained_len = bytes.len - start;
