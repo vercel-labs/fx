@@ -398,6 +398,8 @@ pub fn run(
     defer context.mcp_call.end(turn);
     turn.workspace_capture = config.workspace_capture;
     turn.capture_cancel = cancel;
+    // Name the turn before opening its log turn so `open_owner` keeps cancels (D108).
+    const turn_cancel = watchChildCancel(&context);
     turn.beginTurn() catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         turn.setFailureDiagnostic("turn_open_failed", @errorName(err));
@@ -482,7 +484,7 @@ pub fn run(
     var toolbox_arena_state = std.heap.ArenaAllocator.init(turn.alloc);
     defer toolbox_arena_state.deinit();
     const arena_for_toolbox = toolbox_arena_state.allocator();
-    const deps = runtimeDeps(&context);
+    const deps = runtimeDeps(&context, turn_cancel);
     agent_runtime.processAgentPrompt(
         &turn.sessionRuntime().agent,
         &deps,
@@ -678,7 +680,7 @@ pub fn childFunctions(
     return kept.items;
 }
 
-fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
+fn runtimeDeps(context: *Context, turn_cancel: ?agent_runtime.AgentRuntimeDeps.TurnCancel) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = context,
         .observer = context.config.tool_context.observer,
@@ -733,7 +735,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
-        .turn_cancel = watchChildCancel(context),
+        .turn_cancel = turn_cancel,
     };
 }
 
@@ -871,7 +873,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
     var work_marks: session_adapter.TurnMarks = .{};
     turn.turn_marks = &work_marks;
     turn.host_turn = 3;
-    const deps = runtimeDeps(&context);
+    const deps = runtimeDeps(&context, watchChildCancel(&context));
     // The child's session and the turn's request read the work's record,
     // never the worker's in the turn's context: that is freed before the
     // child's session closes. Both read the work's turn, which a stop that
@@ -2552,4 +2554,253 @@ test "noteCallActivity records live call start time on the awake clock" {
     try std.testing.expectEqual(@as(u32, 1), activity.step_count);
     try std.testing.expectEqual(@as(?types.TurnPhase, .thinking), activity.phase);
     try std.testing.expectEqual(@as(i64, 5_000), activity.phase_started_ms);
+}
+
+const CancelMarkTest = struct {
+    const agent_stream = @import("../agent/stream_provider.zig");
+    const session_adapter = @import("../session/session_adapter.zig");
+
+    fn message() domain.QueuedMessage {
+        return .{
+            .id = @constCast("cancel-message"),
+            .source_id = @constCast("parent"),
+            .content = @constCast("hello"),
+            .created_at_ms = 0,
+        };
+    }
+
+    fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+        return authority_mod.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+
+    fn unexpectedStream(_: ?*anyopaque, _: Allocator, _: agent_stream.ModelRequest) anyerror!agent_stream.Result {
+        return error.TestUnexpectedResult;
+    }
+
+    fn config(
+        host: *tool_host.Runtime,
+        turn: *execution.TurnContext,
+        workspace: []const u8,
+        parent_cancel: *std.atomic.Value(bool),
+        stream: agent_stream.Provider,
+    ) Config {
+        const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+        return .{
+            .host = host,
+            .tool_context = .{
+                .workspace_root = workspace,
+                .ignored_list_entries = &.{},
+                .max_list_entries = 100,
+                .max_read_file_bytes = 65536,
+                .max_read_file_lines = 400,
+                .max_read_file_line_len = 2000,
+                .max_command_output_bytes = 65536,
+                .api_key = "",
+                .model = "parent-model",
+                .provider = .gateway,
+                .credential_source = .host_managed,
+                .gateway_retry_count = 1,
+                .gateway_chat_url = "",
+                .agent_step_limit = 8,
+                .permission_mode = .yolo,
+                .permission_grants = &.{},
+                .permission_rules = .{},
+                .worker = turn.workerRuntime(),
+                .session = turn.sessionRuntime(),
+                .context_registry = registry,
+                .output_chunk_ctx = undefined,
+                .on_output_chunk = output,
+                .cancel_flag = parent_cancel,
+            },
+            .provider_set = .{
+                .gateway = .{ .agent_stream = stream },
+                .codex = .{},
+                .grok = .{},
+                .google = .{},
+            },
+            .system_prompt = "",
+            .context_registry = registry,
+            .context_enabled = false,
+        };
+    }
+
+    fn readLog(alloc: Allocator, parent: *const child_state.TestParent, child: *const session_adapter.Session) ![]u8 {
+        const path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", child.id(), "log.jsonl" });
+        defer alloc.free(path);
+        return parent.tmp.dir.readFileAlloc(io_mod.getIo(), path, alloc, .limited(1 << 24));
+    }
+};
+
+test "plain subagent run owns its open log turn and writes turn_cancelling on mid-turn cancel (D108)" {
+    const cancel_marker = @import("../session/cancel_marker.zig");
+    const session_adapter = @import("../session/session_adapter.zig");
+    const agent_stream = @import("../agent/stream_provider.zig");
+    const Model = struct {
+        child: *session_adapter.Session,
+        marks: *session_adapter.TurnMarks,
+        cancel: *std.atomic.Value(bool),
+        called: bool = false,
+        saw_open: bool = false,
+        saw_owner: u64 = 0,
+        saw_final: bool = false,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream.ModelRequest) anyerror!agent_stream.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.called = true;
+            self.saw_open = self.child.turn_open;
+            self.saw_owner = self.child.open_owner;
+            if (self.saw_open and self.saw_owner == 3) {
+                self.marks.request(3);
+                const deadline = io_mod.awakeMilliTimestamp() + 10_000;
+                while (!self.marks.isFinal(3) and io_mod.awakeMilliTimestamp() < deadline) {
+                    std.Thread.yield() catch {};
+                }
+                self.saw_final = self.marks.isFinal(3);
+            }
+            self.cancel.store(true, .seq_cst);
+            return error.Cancelled;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = CancelMarkTest.resolve }, .{});
+    defer host.deinit();
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "mid-cancel-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var work_marks: session_adapter.TurnMarks = .{};
+    turn.active_work_id = "mid-cancel-work";
+    turn.turn_marks = &work_marks;
+    turn.host_turn = 3;
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .gateway,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    var model: Model = .{ .child = child, .marks = &work_marks, .cancel = &cancel };
+    const cfg = CancelMarkTest.config(host, &turn, parent.home, &parent_cancel, .{ .context = &model, .stream_fn = Model.stream });
+    const outcome = run(cfg, &turn, CancelMarkTest.message(), admission, &cancel) catch |err| switch (err) {
+        error.Cancelled => execution.RunOutcome.paused,
+        else => return err,
+    };
+    try std.testing.expectEqual(execution.RunOutcome.paused, outcome);
+    try std.testing.expect(model.called);
+    try std.testing.expect(model.saw_open);
+    try std.testing.expectEqual(@as(u64, 3), model.saw_owner);
+    try std.testing.expect(model.saw_final);
+    const log = try CancelMarkTest.readLog(alloc, &parent, child);
+    defer alloc.free(log);
+    const cancelling_at = std.mem.find(u8, log, "\"kind\":\"turn_cancelling\"") orelse return error.TestExpectedEqual;
+    const interrupted_at = std.mem.find(u8, log, "\"kind\":\"turn_interrupted\"") orelse return error.TestExpectedEqual;
+    try std.testing.expect(cancelling_at < interrupted_at);
+}
+
+test "plain subagent run embeds turn_cancelling when stopped before beginTurn (D108)" {
+    const cancel_marker = @import("../session/cancel_marker.zig");
+    const session_adapter = @import("../session/session_adapter.zig");
+    const alloc = std.testing.allocator;
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = CancelMarkTest.resolve }, .{});
+    defer host.deinit();
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "pre-cancel-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var work_marks: session_adapter.TurnMarks = .{};
+    turn.active_work_id = "pre-cancel-work";
+    turn.turn_marks = &work_marks;
+    turn.host_turn = 3;
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .gateway,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(true);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    work_marks.request(3);
+    const cfg = CancelMarkTest.config(host, &turn, parent.home, &parent_cancel, .{ .context = null, .stream_fn = CancelMarkTest.unexpectedStream });
+    const outcome = run(cfg, &turn, CancelMarkTest.message(), admission, &cancel) catch |err| switch (err) {
+        error.Cancelled => execution.RunOutcome.paused,
+        else => return err,
+    };
+    try std.testing.expectEqual(execution.RunOutcome.paused, outcome);
+    try std.testing.expect(work_marks.isFinal(3));
+    const log = try CancelMarkTest.readLog(alloc, &parent, child);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "\"kind\":\"turn_cancelling\"") != null);
+}
+
+test "plain subagent run releases cancel marker watch when beginTurn fails" {
+    const cancel_marker = @import("../session/cancel_marker.zig");
+    const session_adapter = @import("../session/session_adapter.zig");
+    const alloc = std.testing.allocator;
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = CancelMarkTest.resolve }, .{});
+    defer host.deinit();
+    var failing = std.testing.FailingAllocator.init(alloc, .{});
+    const child = try session_adapter.Session.openChild(failing.allocator(), &parent.store, parent.parent.id(), "fail-open-child", parent.home, parent.seed(""));
+    var child_open = true;
+    defer if (child_open) {
+        failing.fail_index = std.math.maxInt(usize);
+        child.close();
+    };
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    var turn_open = true;
+    defer if (turn_open) turn.deinit();
+    var work_marks: session_adapter.TurnMarks = .{};
+    turn.active_work_id = "fail-open-work";
+    turn.turn_marks = &work_marks;
+    turn.host_turn = 3;
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .gateway,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const cfg = CancelMarkTest.config(host, &turn, parent.home, &parent_cancel, .{ .context = null, .stream_fn = CancelMarkTest.unexpectedStream });
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, run(cfg, &turn, CancelMarkTest.message(), admission, &cancel));
+    try std.testing.expect(child.watches_cancel);
+    try std.testing.expect(!child.turn_open);
+    try std.testing.expectEqual(@as(u64, 0), child.open_owner);
+    failing.fail_index = std.math.maxInt(usize);
+    turn_open = false;
+    turn.deinit();
+    child_open = false;
+    child.close();
+    session_adapter.stopCancelMarker();
+    try std.testing.expect(!cancel_marker.runningForTest());
+    try std.testing.expectEqual(@as(u32, 0), cancel_marker.markersRunningForTest());
 }
