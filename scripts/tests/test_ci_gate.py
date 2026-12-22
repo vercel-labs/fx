@@ -6,6 +6,8 @@ from __future__ import annotations
 import io
 import json
 import pathlib
+import re
+import shlex
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -21,6 +23,28 @@ GROUPS = [
 
 def needs_of(**results: str) -> dict[str, dict[str, object]]:
     return {name: {"result": result} for name, result in results.items()}
+
+
+def _push_select_checks_argv(pr_yml: str) -> list[str]:
+    """Extract the `python3 -m scripts.select_checks ...` argv from the `plan`
+    job's `EVENT_NAME = "push"` branch in `.github/workflows/pr.yml`."""
+    plan_job = ci_gate._parse_workflow_jobs(pr_yml)["plan"]
+    match = re.search(
+        r'if \[ "\$EVENT_NAME" = "push" \]; then\n(?P<body>.*?)\n\s*else\b',
+        plan_job,
+        re.DOTALL,
+    )
+    if match is None:
+        raise AssertionError("plan job in pr.yml has no `EVENT_NAME = push` branch")
+    commands = [
+        line.strip()
+        for line in match.group("body").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if len(commands) != 1:
+        raise AssertionError(f"expected one command in push branch, got: {commands!r}")
+    command = commands[0].split(">", 1)[0].strip()
+    return shlex.split(command)
 
 
 class GateEvaluationTests(unittest.TestCase):
@@ -233,8 +257,18 @@ class WorkflowAgreementTests(unittest.TestCase):
         groups = select_checks.read_groups_dir(ci_gate.REPO_ROOT / select_checks.GROUPS)
         gate_needs = ci_gate._parse_job_needs(ci_gate._parse_workflow_jobs(pr_yml)["ci"])
 
-        # Simulate push to main: --all --exclude-group macos-e2e.
-        push_groups = [group.name for group in groups if group.name != "macos-e2e"]
+        # Parse the real push branch from pr.yml and verify it excludes only macos-e2e.
+        push_argv = _push_select_checks_argv(pr_yml)
+        self.assertEqual(
+            push_argv,
+            ["python3", "-m", "scripts.select_checks", "--all", "--exclude-group", "macos-e2e"],
+        )
+        plan_buf = io.StringIO()
+        with redirect_stdout(plan_buf):
+            code = select_checks.main(["select_checks", *push_argv[3:]])
+        self.assertEqual(code, 0)
+        push_groups = json.loads(plan_buf.getvalue())["groups"]
+        self.assertNotIn("macos-e2e", push_groups)
         push_needs = {job: {"result": "skipped" if job == "macos-e2e" else "success"} for job in gate_needs}
         self.assertTrue(ci_gate.evaluate(push_needs, push_groups, groups).passed)
 
