@@ -7896,4 +7896,98 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
     },
     TIMEOUT * 8,
   );
+
+  test(
+    "SIGTERM and SIGHUP while a code block or table is held print the received block once before the resume hint",
+    async () => {
+      for (const cfg of [
+        { kind: "code" as const, signal: "SIGTERM" as const },
+        { kind: "table" as const, signal: "SIGTERM" as const },
+        { kind: "code" as const, signal: "SIGHUP" as const },
+        { kind: "table" as const, signal: "SIGHUP" as const },
+      ]) {
+        const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-sig-held-${cfg.kind}-${cfg.signal}-`)));
+        tempDirs.push(root);
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), "{}");
+        writeFileSync(stderrPath, "");
+
+        const prefix = cfg.kind === "table" ? "STBL" : "SCOD";
+        const opener = cfg.kind === "table"
+          ? "Signal intro.\n\n| id | val |\n| --- | --- |\n"
+          : "Signal intro.\n\n```python\n";
+        const holdGate = createGate();
+
+        const gateway = startDynamicFakeGateway((raw) => {
+          if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Signal held title");
+          return createHeldSseResponse([holdGate], async (send, _finish, _isClosed) => {
+            send({ type: "text-delta", id: "sig_1", delta: opener });
+            send({ type: "text-delta", id: "sig_1", delta: buildBlockRows(cfg.kind, prefix, 1, 6).join("") });
+            if (cfg.kind === "code") {
+              send({ type: "text-delta", id: "sig_1", delta: "open_tail \x1b]52;c;cHdu\x07" });
+            }
+            await holdGate.wait();
+          });
+        });
+        gateways.push(gateway);
+
+        try {
+          session = await createResizeSession({
+            cmd: shellQuote(FX_BIN),
+            cwd: workspace,
+            env: {
+              HOME: home,
+              AI_GATEWAY_API_KEY: "fake-sig-held-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              FX_AUTO_UPGRADE: "0",
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+              FX_SOUND: "0",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              NO_COLOR: "1",
+            },
+            width: 80,
+            height: 24,
+            remainOnExit: true,
+            stderrPath,
+          });
+          const active = session;
+          await active.waitForComposer(TIMEOUT);
+          await active.sendText("Stream a held block.");
+          const wantStatus = cfg.kind === "table" ? "Writing table… 8 rows" : "Writing code… 7 lines";
+          await active.waitForText(wantStatus, TIMEOUT);
+          expect(await active.capturePane()).not.toContain(`${prefix}01`);
+
+          const pid = active.processPid();
+          expect(pid).toBeGreaterThan(0);
+          process.kill(pid, cfg.signal);
+          expect(await waitForCondition(() => active.paneStatus().dead, TIMEOUT)).toBe(true);
+          holdGate.release();
+
+          const full = await active.captureFullScrollback();
+          expectExactlyOnceInOrder(full, prefix, 6);
+          expect(full).toContain("fx --resume");
+          expect(full.lastIndexOf(`${prefix}06`)).toBeLessThan(full.lastIndexOf("fx --resume"));
+          expect(full).not.toContain(wantStatus);
+          if (cfg.kind === "code") {
+            expect(full).toContain("\\x1b]52;c;cHdu\\x07");
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+          await active.kill();
+          session = null;
+        } finally {
+          holdGate.release();
+        }
+      }
+    },
+    TIMEOUT * 4,
+  );
 });

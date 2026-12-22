@@ -602,19 +602,41 @@ pub const MarkdownProcessor = struct {
 
     /// Discards an unclosed, undrawn held code block or table on a recovery
     /// retry (`beginRecoveryAttempt`), leaving any earlier committed prose
-    /// Raw slice snapshot of the currently held code block or confirmed table,
+    /// Safe snapshot of the currently held code block or confirmed table,
     /// used to ship O(new bytes) cancel-freeze deltas without re-parsing.
+    /// `committed` already passed `handleModelLine` (`appendTerminalSafeText`);
+    /// `open_line` is escaped with the exact same encoding (plus fence/code
+    /// indent stripping) so model-controlled terminal escapes can never reach
+    /// the terminal on cancel or exit.
     pub const HeldBlockRaw = struct {
         kind: types.HeldBlockProgress.Kind,
         language: []const u8,
         committed: []const u8,
-        open_line: []const u8,
+        open_line: []u8,
+
+        pub fn deinit(self: *HeldBlockRaw, alloc: Allocator) void {
+            if (self.open_line.len > 0) alloc.free(self.open_line);
+            self.* = undefined;
+        }
     };
 
-    pub fn heldBlockRaw(self: *const MarkdownProcessor) ?HeldBlockRaw {
+    pub fn heldBlockRaw(self: *const MarkdownProcessor, alloc: Allocator) !?HeldBlockRaw {
         if (self.in_code_block) {
             const partial = withoutIncompleteUtf8(self.line_buf.items);
-            const open_line = if (self.isPartialClosingFence(partial)) "" else partial;
+            const open_line: []u8 = if (partial.len == 0 or self.isPartialClosingFence(partial))
+                &.{}
+            else blk: {
+                var safe: std.ArrayList(u8) = .empty;
+                defer safe.deinit(alloc);
+                try text_utils.appendTerminalSafeText(alloc, &safe, partial);
+                const stripped = if (self.code_fence) |fence|
+                    bp.stripFenceIndent(safe.items, fence.indent)
+                else if (!tu.isBlankMarkdownLine(safe.items))
+                    bp.deindentCodeLine(safe.items)
+                else
+                    safe.items;
+                break :blk if (stripped.len > 0) try alloc.dupe(u8, stripped) else &.{};
+            };
             return .{
                 .kind = .code,
                 .language = self.code_language.items,
@@ -624,7 +646,10 @@ pub const MarkdownProcessor = struct {
         }
         if (self.in_pipe_block and bp.isValidTable(self.pipe_buf.items)) {
             const partial = withoutIncompleteUtf8(self.line_buf.items);
-            const open_line = if (bp.isPipeLine(partial)) partial else "";
+            const open_line: []u8 = if (partial.len > 0 and bp.isPipeLine(partial))
+                try text_utils.dupeTerminalSafeText(alloc, partial)
+            else
+                &.{};
             return .{
                 .kind = .table,
                 .language = "",
@@ -660,7 +685,7 @@ pub const MarkdownProcessor = struct {
             fn deliver(ctx: *anyopaque, table_payload: TablePayload, _: *std.ArrayList(u8)) anyerror!void {
                 const self: *@This() = @ptrCast(@alignCast(ctx));
                 if (self.table) |*prev| prev.deinit(self.alloc);
-                self.table = try table_payload.clone(self.alloc);
+                self.table = table_payload;
             }
         };
         var capture = Capture{ .alloc = alloc };

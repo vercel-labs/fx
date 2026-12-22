@@ -140,6 +140,15 @@ pub const Harness = struct {
         self.read_offset += n;
     }
 
+    /// Returns all raw wire bytes written to the test terminal so far. Caller frees.
+    pub fn readAllWritten(self: *Harness) ![]u8 {
+        const total = try self.file.length(io_mod.getIo());
+        const buf = try self.alloc.alloc(u8, @intCast(total));
+        errdefer self.alloc.free(buf);
+        const n = try self.file.readPositionalAll(io_mod.getIo(), buf, 0);
+        return self.alloc.realloc(buf, n);
+    }
+
     pub fn driveResize(self: *Harness, cols: u16, rows: u16, footer_rows: u16, settled: bool) !void {
         const new_layout = layoutFor(cols, rows, footer_rows);
         try self.vt.resize(cols, rows);
@@ -3386,6 +3395,135 @@ fn gridHasText(h: *Harness, needle: []const u8) !bool {
         if (std.mem.find(u8, buf.items, needle) != null) return true;
     }
     return false;
+}
+
+test "cancelling a held open code block or table escapes terminal controls on the unfinished line" {
+    const alloc = std.testing.allocator;
+    const payload_line = "echo \x1b]52;c;cHdu\x07 \x1b[31mred\x1b[0m \xc2\x9b31m \xc2\x9d52;c;cHdu\xc2\x9c";
+
+    // 1. Held open code block cancelled mid-line (Ctrl+C / Esc Esc).
+    {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.pushWithCompletions(alloc, "```sh\ncommitted_ok \x1b]52;c;cHdu\x07\n" ++ payload_line, &out, .{});
+
+        var raw = (try processor.heldBlockRaw(alloc)) orelse return error.TestUnexpectedResult;
+        defer raw.deinit(alloc);
+        // Neither committed bytes nor open_line may contain raw ESC, BEL, or C1 controls.
+        try std.testing.expect(std.mem.findScalar(u8, raw.committed, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, raw.committed, 0x07) == null);
+        try std.testing.expect(std.mem.findScalar(u8, raw.open_line, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, raw.open_line, 0x07) == null);
+        try std.testing.expect(std.mem.find(u8, raw.open_line, "\xc2\x9b") == null);
+        try std.testing.expect(std.mem.find(u8, raw.open_line, "\xc2\x9d") == null);
+        try std.testing.expect(std.mem.find(u8, raw.open_line, "\xc2\x9c") == null);
+
+        try h.shell.applyHeldBlockUpdate(alloc, .{
+            .progress = processor.heldBlockProgress(),
+            .reset = true,
+            .language = raw.language,
+            .committed_delta = raw.committed,
+            .open_line = raw.open_line,
+        });
+        try h.shell.freezeAssistantTail(alloc, "cancel");
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        // Wire output must never emit the attacker-controlled OSC 52 sequence.
+        const wire = try h.readAllWritten();
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.find(u8, wire, "\x1b]52;c;") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9b") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9d") == null);
+        // Visible escaped forms appear in the rendered code row.
+        try std.testing.expect(try gridHasText(&h, "echo"));
+        try std.testing.expect(try gridHasText(&h, "\\x1b]52;c;cHdu\\x07"));
+    }
+
+    // 2. Defense-in-depth: even if a raw open_line reaches TranscriptRuntime directly,
+    //    freezeAssistantTail must still escape it before building CodeBlockPayload.
+    {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        try h.shell.applyHeldBlockUpdate(alloc, .{
+            .progress = .{ .kind = .code, .lines = 1 },
+            .reset = true,
+            .language = "sh\x1b]52;c;bGFuZw==\x07",
+            .committed_delta = "",
+            .open_line = payload_line,
+        });
+        try h.shell.freezeAssistantTail(alloc, "cancel");
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        const wire = try h.readAllWritten();
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.find(u8, wire, "\x1b]52;c;") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9b") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9d") == null);
+        try std.testing.expect(try gridHasText(&h, "\\x1b]52;c;cHdu\\x07"));
+    }
+
+    // 3. Held open table cancelled mid-row with OSC 52 / CSI / C1 controls.
+    {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.pushWithCompletions(alloc, "| k | v |\n|---|---|\n| row1 | " ++ payload_line, &out, .{});
+
+        var raw = (try processor.heldBlockRaw(alloc)) orelse return error.TestUnexpectedResult;
+        defer raw.deinit(alloc);
+        try std.testing.expect(std.mem.findScalar(u8, raw.open_line, 0x1b) == null);
+        try std.testing.expect(std.mem.find(u8, raw.open_line, "\xc2\x9b") == null);
+
+        try h.shell.applyHeldBlockUpdate(alloc, .{
+            .progress = processor.heldBlockProgress(),
+            .reset = true,
+            .language = raw.language,
+            .committed_delta = raw.committed,
+            .open_line = raw.open_line,
+        });
+        try h.shell.freezeAssistantTail(alloc, "cancel");
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        const wire = try h.readAllWritten();
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.find(u8, wire, "\x1b]52;c;") == null);
+        try std.testing.expect(try gridHasText(&h, "row1"));
+    }
+
+    // 4. Reply end without closing fence (EOF flush) also escapes controls on the wire.
+    {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var open = DocumentStream{ .h = &h };
+        defer open.deinit();
+        try open.push("```sh\n" ++ payload_line);
+        try open.finish();
+
+        const wire = try h.readAllWritten();
+        defer alloc.free(wire);
+        try std.testing.expect(std.mem.find(u8, wire, "\x1b]52;c;") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9b") == null);
+        try std.testing.expect(std.mem.find(u8, wire, "\xc2\x9d") == null);
+        try std.testing.expect(try gridHasText(&h, "\\x1b]52;c;cHdu\\x07"));
+    }
 }
 
 test "a tall open table stays held off screen and history until it commits once" {

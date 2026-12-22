@@ -8048,6 +8048,10 @@ pub const TranscriptRuntime = struct {
         self.held_block_buffer.clear();
     }
 
+    pub fn hasHeldBlock(self: *const TranscriptRuntime) bool {
+        return self.held_block_buffer.hasContent();
+    }
+
     pub fn applyHeldBlockUpdate(self: *TranscriptRuntime, alloc: Allocator, update: types.HeldBlockUpdate) !void {
         const progress = update.progress orelse {
             self.held_block_buffer.clear();
@@ -8112,11 +8116,15 @@ pub const TranscriptRuntime = struct {
         combined.appendSliceAssumeCapacity(self.held_block_buffer.open_line.items);
         switch (kind) {
             .code => {
-                const lang = try alloc.dupe(u8, self.held_block_buffer.language.items);
+                // Defense-in-depth: `committed` passed `handleModelLine` and
+                // `open_line` passed `heldBlockRaw`, both using `appendTerminalSafeText`
+                // (idempotent on already-safe text), so escaping again guarantees
+                // raw model terminal controls can never reach `writeRawStyles(.all)`.
+                const lang = try text_utils.dupeTerminalSafeText(alloc, self.held_block_buffer.language.items);
                 errdefer alloc.free(lang);
-                const code = try alloc.dupe(u8, combined.items);
+                const code = try text_utils.dupeTerminalSafeText(alloc, combined.items);
                 errdefer alloc.free(code);
-                const last_line_has_lf = combined.items.len > 0 and combined.items[combined.items.len - 1] == '\n';
+                const last_line_has_lf = code.len > 0 and code[code.len - 1] == '\n';
                 try self.assistant_tail.append(alloc, .{ .assistant_code_block = .{
                     .id = std.math.maxInt(u32),
                     .created_at_ms = 0,

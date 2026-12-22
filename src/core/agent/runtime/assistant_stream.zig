@@ -527,7 +527,11 @@ fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBl
         return;
     }
     const processor = if (stream_ctx.response_language_staging()) &stream_ctx.staged_markdown else &stream_ctx.markdown;
-    const raw = processor.heldBlockRaw();
+    var raw = processor.heldBlockRaw(stream_ctx.alloc) catch |err| {
+        debug_trace.logf("agent", "held block snapshot failed err={s}", .{@errorName(err)});
+        return;
+    };
+    defer if (raw) |*r| r.deinit(stream_ctx.alloc);
     const progress_changed = !std.meta.eql(stream_ctx.published_held_block, next);
     const kind_changed = if (stream_ctx.published_held_block) |prev| prev.kind != next.?.kind else true;
     const committed_body = if (raw) |r| r.committed else "";
