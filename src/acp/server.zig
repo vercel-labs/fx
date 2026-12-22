@@ -1480,14 +1480,17 @@ pub fn takeQueuedReportContinuations(
         worker_runtime.max_absorbed_bytes,
         &popped,
     );
-    if (messages.len == 0) return .{};
-    var batch: QueuedReportBatch = .{};
+    // Avoid default-initializing `DrainedReportContinuations` /
+    // `QueuedReportBatch` with `.{}` so Zig does not emit a ~41.5 KiB (wasm32)
+    // zeroed `.rodata` template or copy an extra `batch` on the stack.
+    var drained: DrainedReportContinuations = undefined;
+    drained.messages = messages;
+    drained.batch.len = messages.len;
     for (popped[0..messages.len], 0..) |prompt, i| {
         const call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
-        batch.items[i] = .{ .prompt = prompt, .call = call };
+        drained.batch.items[i] = .{ .prompt = prompt, .call = call };
     }
-    batch.len = messages.len;
-    return .{ .messages = messages, .batch = batch };
+    return drained;
 }
 
 test "takeQueuedReport and takeQueuedReportContinuations pair atomically, honor caps, and preserve queue on OOM" {

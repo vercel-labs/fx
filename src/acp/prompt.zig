@@ -4420,7 +4420,10 @@ fn takeSteeringBoundary(
         server.releaseSteeringInterrupt(ctx.state);
         return .none;
     }
-    if (kind == .model) if (ctx.pending_report_batch_author) |author| {
+    // Only `runReportTurns` sets `pending_report_batch_author`, and it returns
+    // early when `allowsNativeTools()` is false (constant false in libfx
+    // builds, keeping `QueuedReportBatch` out of `fx-core.wasm` and the addon).
+    if (ctx.state.cfg.allowsNativeTools()) if (kind == .model) if (ctx.pending_report_batch_author) |author| {
         var drained = try server.takeQueuedReportContinuations(ctx.state, arena, author);
         defer drained.batch.deinit(std.heap.c_allocator);
         ctx.pending_report_batch_author = null;
