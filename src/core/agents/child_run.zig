@@ -24,9 +24,12 @@ pub const ChildRun = struct {
     /// Resolves the child's live tool authority on every tool call. Borrowed
     /// from the subagent host, which outlives every child agent.
     authority_resolver: *subagent_authority.Resolver,
-    /// The system prompt with the run's `<subagent_instructions>` overlay, or
-    /// empty to use the app's own. Owned.
+    /// The child's profile-resolved base system prompt, or empty to use the
+    /// app's own. Owned.
     system_prompt: []u8 = &.{},
+    /// The child's `<subagent_role>` and optional `<subagent_instructions>`
+    /// overlay, placed after breakpoint 2. Owned.
+    subagent_context: []u8 = &.{},
     /// The credential for the admission's provider when main's credential
     /// does not authorize it. Prepared off the main loop before the run is
     /// handed over. Owned.
@@ -110,6 +113,7 @@ pub const ChildRun = struct {
         alloc.free(self.program_agent_path);
         self.admission.deinit(alloc);
         alloc.free(self.system_prompt);
+        alloc.free(self.subagent_context);
         if (self.credential) |*credential| credential.deinit(alloc);
         alloc.free(self.root_user_intent_context);
         for (self.root_user_messages) |message| alloc.free(message);
@@ -181,4 +185,13 @@ test "freeing a child's run still in flight ends it as cancelled" {
     var run = try testRun(alloc, &completion);
     run.deinit(alloc);
     try std.testing.expectEqual(@as(?Completion.Outcome, .cancelled), completion.result());
+}
+
+test "freeing a child's run frees its owned subagent_context" {
+    const alloc = std.testing.allocator;
+    var completion: Completion = .{};
+    var run = try testRun(alloc, &completion);
+    run.system_prompt = try alloc.dupe(u8, "base");
+    run.subagent_context = try alloc.dupe(u8, "<subagent_role>worker</subagent_role>");
+    run.deinit(alloc);
 }
