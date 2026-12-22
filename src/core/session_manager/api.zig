@@ -2441,12 +2441,18 @@ const api_tests = struct {
     }
 
     test "a listing pays the store's lock wait once, however many entries need a write (D107, R2.3)" {
+        const Marks = struct {
+            waits: usize = 0,
+
+            fn note(context: *anyopaque, name: []const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                if (std.mem.eql(u8, name, "index_lock_wait")) self.waits += 1;
+            }
+        };
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // A wait long enough to measure, and short enough for a test.
-        m.env.options.lock_wait_ms = 100;
 
         const first = try m.openNew(.{ .workspace = "/w", .host = .app });
         _ = try first.append(&.{ .turn_started, piece, .turn_committed });
@@ -2475,38 +2481,56 @@ const api_tests = struct {
         var held = true;
         defer if (held) releaseIndexLockOfTest(m, lock);
 
+        var recorder: Recorder = .{};
+        defer recorder.kinds.deinit(gpa);
+        const wait_ms: u64 = 100;
+        const lister = try api.Manager.init(gpa, SlowSleeps.wrap(1), .{
+            .root = f.root,
+            .lock_wait_ms = wait_ms,
+            .diagnostics = recorder.sink(),
+        });
+        defer lister.deinit();
+
         // One refusal for the damaged line, then the same listing again with
         // three more sessions whose folders are gone. The pass pays the wait
-        // once, so the second costs one wait, not one wait per entry that
-        // wanted a write. A bound tied to the wait itself, not to what the
-        // first listing happened to cost, so a slow machine cannot pass it
-        // for the wrong reason.
-        const one = try timeList(m, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
+        // once, so the second costs one lock wait and one budget on the fake
+        // monotonic clock, not one wait per entry that wanted a write.
+        var marks: Marks = .{};
+        const scope = api.CloseTrace.start(.{ .context = &marks, .begin_fn = Marks.note });
+        defer scope.end();
+
+        SlowSleeps.restart();
+        try expectList(lister, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
+        try testing.expectEqual(@as(usize, 1), marks.waits);
+        try testing.expectEqual(@as(usize, 1), recorder.count(.index_stale));
+        try expectWaitEndsAtBudget(wait_ms, 5);
+
         for (gone) |id| {
             const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
             defer gpa.free(path);
             try f.tmp.dir.deleteTree(io, path);
         }
-        const many = try timeList(m, &.{kept}, &.{ gone[0], gone[1], gone[2] });
+        marks = .{};
+        recorder.kinds.clearRetainingCapacity();
+        SlowSleeps.restart();
+        try expectList(lister, &.{kept}, &.{ gone[0], gone[1], gone[2] });
         releaseIndexLockOfTest(m, lock);
         held = false;
 
-        try testing.expect(one >= m.env.options.lock_wait_ms / 2);
-        try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
+        try testing.expectEqual(@as(usize, 1), marks.waits);
+        try testing.expectEqual(@as(usize, 4), recorder.count(.index_stale));
+        try expectWaitEndsAtBudget(wait_ms, 5);
     }
 
-    /// Times one listing and holds it to what it must answer: exactly these
+    /// Runs one listing and holds it to what it must answer: exactly these
     /// sessions, once each, and none of `gone`.
-    fn timeList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !u64 {
-        const started = std.Io.Timestamp.now(io, .awake);
+    fn expectList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !void {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        const elapsed = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
         try expectListedSet(page.items, expected);
         for (page.items) |item| {
             for (gone) |id| try testing.expect(!std.mem.eql(u8, item.id, id));
         }
-        return elapsed;
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {
