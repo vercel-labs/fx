@@ -7907,3 +7907,98 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
     TIMEOUT * 8,
   );
 });
+
+test.skipIf(SKIP)("agent preview footer stays at the bottom through resize and restores each draft", async () => {
+  const longTail = "PIN_PREVIEW_LONG_TAIL";
+  const longReply = [...Array.from({ length: 50 }, (_, i) => `PIN_PREVIEW_LONG_${i + 1}.`), longTail].join("\n\n");
+  const gateway = startFakeGateway([() => fakeGatewayFinalText(longReply)]);
+  gateways.push(gateway);
+  const { active, stderrPath } = await launchRecordedSurfaceSession("agent-preview", 100, 40, {
+    AI_GATEWAY_API_KEY: "fake-preview-key",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_TEST_INSTANCES: "2",
+  });
+  session = active;
+  const heading = "Agents 2";
+  const shortDraft = "PIN_PREVIEW_SHORT_DRAFT";
+  const longDraft = "PIN_PREVIEW_LONG_DRAFT";
+  const waitDraft = (draft: string) => active.waitForPane((pane) =>
+    !pane.includes(heading) && pane.split("\n").some((row) => isInputRow(row) && row.includes(draft)), TIMEOUT);
+
+  await active.sendLiteralText(shortDraft);
+  await waitDraft(shortDraft);
+  await active.sendKeys("C-x");
+  await active.waitForText(heading, TIMEOUT);
+  await active.sendKeys("Down");
+  await active.sendKeys("Enter");
+  await active.waitForText("fx 2/2", TIMEOUT);
+  await active.sendText("PIN_PREVIEW_LONG_PROMPT");
+  await active.waitForReplyAndTurnEnd(longTail, TIMEOUT);
+  await active.sendLiteralText(longDraft);
+  await waitDraft(longDraft);
+
+  const footerRows = (grid: string[]) => {
+    const headingIndex = grid.findIndex((row) => row.includes(heading));
+    const composerIndex = grid.findIndex(isInputRow);
+    const dividerIndex = grid.findIndex((row, index) => index > headingIndex && isDividerRow(row));
+    expect(Math.min(headingIndex, composerIndex, dividerIndex)).toBeGreaterThanOrEqual(0);
+    return [headingIndex + 1, dividerIndex + 1, composerIndex + 1];
+  };
+  const waitPreview = async (long: boolean) => {
+    const pane = await active.waitForPane((pane) => pane.includes(heading) && pane.includes(longTail) === long, TIMEOUT);
+    if (!long) expect((await active.captureFullScrollback()).trimEnd()).toBe(pane.trimEnd());
+    return footerRows(pane.trimEnd().split("\n"));
+  };
+  await active.sendKeys("C-x");
+  const observed: Array<{ height: number; long: number[]; short: number[]; back: number[] }> = [];
+  for (const height of [40, 32, 40]) {
+    if (active.paneSize().rows !== height) await active.resizeWindow(100, height);
+    const long = await waitPreview(true);
+    await active.sendKeys("Up");
+    const short = await waitPreview(false);
+    await active.sendKeys("Down");
+    const back = await waitPreview(true);
+    observed.push({ height, long, short, back });
+  }
+  expect(observed).toEqual(observed.map(({ height, long }) => ({ height, long, short: long, back: long })));
+  expect(observed[0].long.map((row) => row - 8)).toEqual(observed[1].long);
+  expect(observed[2].long).toEqual(observed[0].long);
+  for (const { height, long: [, divider] } of observed) expect(divider).toBe(height - 1);
+
+  await active.sendKeys("Up");
+  await waitPreview(false);
+  await active.sendKeys("Escape");
+  await waitDraft(longDraft);
+  const beforeViewer = await active.captureFullScrollback();
+  await active.sendKeys("C-o");
+  await active.waitForText("esc close", TIMEOUT);
+  await active.sendKeys("Escape");
+  await waitDraft(longDraft);
+  expect(await active.captureFullScrollback()).toBe(beforeViewer);
+  expect(countOccurrences(beforeViewer, longTail)).toBe(1);
+  for (let i = 1; i <= 50; i++) {
+    expect(countOccurrences(beforeViewer, `PIN_PREVIEW_LONG_${i}.`)).toBe(1);
+  }
+  expect(countOccurrences(beforeViewer, "PIN_PREVIEW_LONG_PROMPT")).toBe(1);
+  expect(beforeViewer).not.toContain(heading);
+
+  await active.sendKeys("C-x");
+  await waitPreview(true);
+  await active.sendKeys("Up");
+  await waitPreview(false);
+  await active.sendKeys("Enter");
+  await waitDraft(shortDraft);
+  const grid = await active.capturePaneGrid();
+  expect(grid.findIndex((row) => row.includes(shortDraft))).toBeLessThan(20);
+  const scrollback = await active.captureFullScrollback();
+  expect(scrollback.trimEnd()).toBe(grid.join("\n").trimEnd());
+  expect(scrollback).not.toContain(longTail);
+  await active.sendKeys("C-u");
+  await active.waitForComposer(TIMEOUT);
+  await active.sendText("/quit");
+  expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+  expect(active.paneStatus().status).toBe(0);
+  expectEmptyStderr(stderrPath);
+}, TIMEOUT * 2);
