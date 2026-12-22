@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
 import { fakeGatewayFinalText, TmuxSession } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -64,7 +64,7 @@ describe("host-managed authentication", () => {
             visibility: "list",
             supported_in_api: true,
             priority: 2,
-            supported_reasoning_levels: [{ effort: "medium" }],
+            supported_reasoning_levels: [{ effort: "medium" }, { effort: "ultra" }],
             additional_speed_tiers: [],
             input_modalities: ["text"],
             context_window: 272000,
@@ -255,6 +255,29 @@ describe("host-managed authentication", () => {
     const after = requests.filter((request) => request.path === "/codex/responses").length;
     expect(after - before).toBe(1);
     expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+  }, TIMEOUT);
+
+  test("Codex uses the provider default for a saved ultra effort and sends an explicit medium effort", async () => {
+    const isolatedHome = createIsolatedTestHome();
+    const options = { cwd: workspace, env: { ...env(), HOME: isolatedHome }, timeoutMs: TIMEOUT };
+    try {
+      const saved = await runFx(["config", "set", "effort", "ultra"], options);
+      expect(saved.code).toBe(0);
+
+      const before = responseBodies.length;
+      const ask = ["ask", "--provider", "codex", "--model", "gpt-5.6-luna", "--no-save"];
+      for (const flags of [[], ["--effort", "medium"]]) {
+        const reply = await runFx([...ask, ...flags, "Check the Codex effort."], options);
+        expect(reply.code).toBe(0);
+        expect(reply.stdout).toContain("CODEX_HOST_MANAGED_OK");
+      }
+      const efforts = responseBodies.slice(before)
+        .filter(({ path, body }) => path === "/codex/responses" && body.includes("Check the Codex effort."))
+        .map(({ body }) => JSON.parse(body).reasoning?.effort);
+      expect(efforts).toEqual([undefined, "medium"]);
+    } finally {
+      cleanupIsolatedTestHome(isolatedHome);
+    }
   }, TIMEOUT);
 
   test("an empty reply cut short gets a note with fx's limit through Grok and at low effort through Codex", async () => {
