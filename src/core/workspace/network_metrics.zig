@@ -1318,6 +1318,16 @@ test "setXVercelId strips ASCII control bytes and stays bounded" {
     try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
     call.setXVercelId("cle1::vck_\x01SecretToken0123456789abcdef");
     try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("foo\tvck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("foo\x01vck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("foo\x7fvck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::bearer  SecretBearerToken0123456789");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::BeArEr\tSecretBearerToken0123456789");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
     call.setXVercelId("iad1::cle1::abcde-1234567890-abcdef012345");
     try std.testing.expectEqualStrings("iad1::cle1::abcde-1234567890-abcdef012345", call.xVercelId());
 }

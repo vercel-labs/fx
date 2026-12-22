@@ -3664,8 +3664,9 @@ pub fn hostHoldsKey(host: []const u8) bool {
     return hostLabelHoldsKey(host[start..]);
 }
 
-/// Whether `value` holds a credential token on its own, a cut-short secret, or
-/// a key-bearing segment starting at byte 0 or immediately after a common
+/// Whether `value` holds a credential token on its own, a cut-short secret, a
+/// case-insensitive `bearer` scheme followed by whitespace and a token, or a
+/// key-bearing segment starting at byte 0 or immediately after a common
 /// delimiter (`.`, `-`, `_`, `:`, `/`, `=`, `?`, `&`, `,`, or whitespace).
 /// Reuses `hasSecretTokenCutShort` and `hostHoldsKey` so token shapes live in
 /// one place (R1.8, R4.8).
@@ -3674,6 +3675,18 @@ pub fn textHoldsDelimitedKey(value: []const u8) bool {
     if (hasSecretTokenCutShort(value)) return true;
     if (hostHoldsKey(value)) return true;
     for (value, 0..) |byte, at| {
+        if ((at == 0 or !std.ascii.isAlphanumeric(value[at - 1])) and
+            std.ascii.startsWithIgnoreCase(value[at..], "bearer"))
+        {
+            var pos = at + "bearer".len;
+            const ws_start = pos;
+            while (pos < value.len and (value[pos] == ' ' or value[pos] == '\t' or value[pos] < 0x20 or value[pos] == 0x7f)) : (pos += 1) {}
+            if (pos > ws_start) {
+                var tok_len: usize = 0;
+                while (pos + tok_len < value.len and !std.ascii.isWhitespace(value[pos + tok_len]) and value[pos + tok_len] >= 0x20 and value[pos + tok_len] != 0x7f) : (tok_len += 1) {}
+                if (tok_len >= min_bearer_token_bytes) return true;
+            }
+        }
         if (at + 1 >= value.len) break;
         const is_delim = switch (byte) {
             '-', '_', ':', '/', '=', '?', '&', ',', ' ', '\t', '\r', '\n' => true,
@@ -3686,26 +3699,35 @@ pub fn textHoldsDelimitedKey(value: []const u8) bool {
     return false;
 }
 
-/// Strips ASCII control bytes (`< 0x20` or `0x7f`) from `value`, checks the
-/// full sanitized text for delimited or cut-short secrets *before* truncating
-/// to `out.len`, and copies the result into `out` on a UTF-8 boundary (R1.8,
-/// R4.8). Replaces the whole value with `[redacted]` when a secret is found or
-/// when `value` has more than 4096 non-control bytes.
+/// Strips ASCII control bytes (`< 0x20` or `0x7f`) from `value`, checks both
+/// a space-separated view (so control bytes cannot glue a prefix onto a secret,
+/// e.g. `foo\tvck_...`) and the stripped view (so control bytes cannot hide
+/// inside a secret, e.g. `vck_\x01...`) *before* truncating to `out.len`, and
+/// copies the stripped text into `out` on a UTF-8 boundary (R1.8, R4.8).
+/// Replaces the whole value with `[redacted]` when a secret is found or when
+/// `value` exceeds 4096 bytes.
 pub fn sanitizeHeaderForTrace(out: []u8, value: []const u8) []const u8 {
-    var clean: [4096]u8 = undefined;
-    var len: usize = 0;
-    for (value) |byte| {
-        if (byte < 0x20 or byte == 0x7f) continue;
-        if (len == clean.len) {
-            const kept = utf8PrefixByBytes("[redacted]", out.len);
-            @memcpy(out[0..kept.len], kept);
-            return out[0..kept.len];
-        }
-        clean[len] = byte;
-        len += 1;
+    if (value.len > 4096) {
+        const kept = utf8PrefixByBytes("[redacted]", out.len);
+        @memcpy(out[0..kept.len], kept);
+        return out[0..kept.len];
     }
-    const sanitized = clean[0..len];
-    const chosen = if (textHoldsDelimitedKey(sanitized)) "[redacted]" else sanitized;
+    var spaced: [4096]u8 = undefined;
+    var clean: [4096]u8 = undefined;
+    var clean_len: usize = 0;
+    for (value, 0..) |byte, i| {
+        if (byte < 0x20 or byte == 0x7f) {
+            spaced[i] = ' ';
+        } else {
+            spaced[i] = byte;
+            clean[clean_len] = byte;
+            clean_len += 1;
+        }
+    }
+    const sanitized = clean[0..clean_len];
+    const has_secret = textHoldsDelimitedKey(spaced[0..value.len]) or
+        (clean_len != value.len and textHoldsDelimitedKey(sanitized));
+    const chosen = if (has_secret) "[redacted]" else sanitized;
     const kept = utf8PrefixByBytes(chosen, out.len);
     @memcpy(out[0..kept.len], kept);
     return out[0..kept.len];
@@ -6240,6 +6262,9 @@ test "textHoldsDelimitedKey catches secrets after hyphens, underscores, and colo
         "cle1::" ++ repeat("a", 44) ++ "::vck_SecretToken0123456789abcdef",
         "cle1::" ++ repeat("a", 38) ++ "::ghp_" ++ repeat("A", 36),
         "cle1::Bearer " ++ repeat("t", 32),
+        "cle1::bearer " ++ repeat("t", 32),
+        "cle1::BEARER  " ++ repeat("t", 32),
+        "cle1::BeArEr\t" ++ repeat("t", 32),
         "prefix-sk-proj-abcdefghijklmnopqrstuvwxyz0123456789.invalid",
     }) |sample| {
         if (!textHoldsDelimitedKey(sample)) {

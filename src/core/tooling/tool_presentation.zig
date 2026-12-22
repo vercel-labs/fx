@@ -1394,21 +1394,26 @@ pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) 
         if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
         return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
-    // `subagent(action="approve")` returns `ok: true` even when the user or
-    // permission gate refused the request or it stopped waiting
-    // (`src/core/subagent/tool_host.zig`). Emit an accurate label so live,
-    // CLI, ACP, and resumed views never display `Approved` on a refusal.
+    // `subagent` `approve` and `deny` return `ok: true` even when refused, when
+    // no approval request was waiting, or when it ended before answering
+    // (`src/core/subagent/tool_host.zig`). Allowlist the confirmed outcome
+    // prefixes so live, CLI, ACP, and resumed views never display `Approved` or
+    // `Denied` unless the action actually succeeded.
     if (result.object.get("ok")) |ok_val| if (ok_val == .bool and ok_val.bool) {
         if (tool_args.optionalStringArg(result.object, "result")) |msg| {
-            if (try subagentAction(scratch, call, .completed)) |done| if (std.mem.startsWith(u8, done.label, "approved ")) {
-                const target = done.label["approved ".len..];
-                if (std.mem.startsWith(u8, msg, "Refused ")) {
-                    return try alloc.print("refused {s}", .{target});
-                }
-                if (std.mem.endsWith(u8, msg, " is no longer waiting.")) {
+            if (try subagentAction(scratch, call, .completed)) |done| {
+                if (std.mem.startsWith(u8, done.label, "approved ")) {
+                    const target = done.label["approved ".len..];
+                    if (std.mem.startsWith(u8, msg, "Allowed ")) return null;
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return try alloc.print("refused {s}", .{target});
                     return try alloc.print("couldn't approve {s}", .{target});
                 }
-            };
+                if (std.mem.startsWith(u8, done.label, "denied ")) {
+                    const target = done.label["denied ".len..];
+                    if (std.mem.startsWith(u8, msg, "Refused ")) return null;
+                    return try alloc.print("couldn't deny {s}", .{target});
+                }
+            }
         }
     };
     const pending = result.object.get("pending") orelse return null;
@@ -1469,6 +1474,14 @@ test "subagent pending result does not claim completion" {
     defer alloc.free(expired_line);
     try std.testing.expectEqualStrings("couldn't approve worker", expired_line);
     try std.testing.expect((try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"Allowed worker's request: run touch ok.\"}")) == null);
+    const none_approve = (try subagentStatusLine(alloc, approve_call, "{\"ok\":true,\"result\":\"worker has no approval request waiting.\"}")).?;
+    defer alloc.free(none_approve);
+    try std.testing.expectEqualStrings("couldn't approve worker", none_approve);
+    const deny_call: ToolCall = .{ .id = "d", .name = "subagent", .arguments_json = "{\"action\":\"deny\",\"agent\":\"worker\"}" };
+    try std.testing.expect((try subagentStatusLine(alloc, deny_call, "{\"ok\":true,\"result\":\"Refused worker's request: run touch ok.\"}")) == null);
+    const none_deny = (try subagentStatusLine(alloc, deny_call, "{\"ok\":true,\"result\":\"worker has no approval request waiting.\"}")).?;
+    defer alloc.free(none_deny);
+    try std.testing.expectEqualStrings("couldn't deny worker", none_deny);
 }
 
 test "subagent rows project request identity state and bounded safe previews" {

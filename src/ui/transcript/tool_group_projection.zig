@@ -3957,18 +3957,23 @@ fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record
     if (action == null) return rewordSubagentLead(lead, &report_rewordings) orelse
         namedLeadParts(lead, lead[0 .. findByte(lead, ' ') orelse lead.len]);
     if (stoppedWaitNames(scratch, record, lead)) |names| return .{ .before = "Stopped waiting for ", .names = names };
-    // `subagent(action="approve")` returns `ok: true` even when the user or
-    // permission gate refused the request or the request ended before answering
-    // (`src/core/subagent/tool_host.zig`), so check the recorded result before
-    // showing `Approved`.
-    if (std.mem.startsWith(u8, lead, "approved ")) {
+    // `subagent` `approve` and `deny` return `ok: true` even when refused, when
+    // no approval request was waiting, or when it ended before answering
+    // (`src/core/subagent/tool_host.zig`). Allowlist the confirmed prefixes for
+    // recorded rows whose phrase was saved before `subagentStatusLine` checked it.
+    if (std.mem.startsWith(u8, lead, "approved ") or std.mem.startsWith(u8, lead, "denied ")) {
         if (record.result) |result| if (jsonField(scratch, result, "result")) |field| if (field == .string) {
-            const target = lead["approved ".len..];
-            if (std.mem.startsWith(u8, field.string, "Refused ")) {
-                return .{ .before = "Refused ", .names = try scratch.dupe(u8, target) };
-            }
-            if (std.mem.endsWith(u8, field.string, " is no longer waiting.")) {
-                return .{ .before = "Couldn't approve ", .names = try scratch.dupe(u8, target) };
+            if (std.mem.startsWith(u8, lead, "approved ")) {
+                const target = lead["approved ".len..];
+                if (!std.mem.startsWith(u8, field.string, "Allowed ")) {
+                    const prefix = if (std.mem.startsWith(u8, field.string, "Refused ")) "Refused " else "Couldn't approve ";
+                    return .{ .before = prefix, .names = try scratch.dupe(u8, target) };
+                }
+            } else {
+                const target = lead["denied ".len..];
+                if (!std.mem.startsWith(u8, field.string, "Refused ")) {
+                    return .{ .before = "Couldn't deny ", .names = try scratch.dupe(u8, target) };
+                }
             }
         };
     }
