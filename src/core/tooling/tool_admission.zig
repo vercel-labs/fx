@@ -1161,6 +1161,14 @@ fn shellInputReceiver(
     const snapshot = terminal_managed_observer.inspectInput(context, session_id) catch |err| {
         if (err == error.OutOfMemory or err == error.Cancelled) return err;
         debug_trace.logf("permission", "event=shell_input_review_receiver_unavailable call_id={s} session_id={s} reason={s}", .{ call.id, session_id, @errorName(err) });
+        // Captured commands never write a terminal record; distinguish them
+        // from missing or corrupt TTY records, which stay fail-closed below (R4.2).
+        if (err == error.TerminalRecordNotFound and context.managed_runtime.backendFor(session_id) == .captured) {
+            return if (context.managed_runtime.stateFor(session_id)) |state| switch (state) {
+                .running => error.ShellInputNotTty,
+                .completed, .stopped, .lost => error.ShellInputSessionEnded,
+            } else error.ShellInputSessionEnded;
+        }
         // A session that has exited, closed, or gone missing can no longer
         // take input. Closing it revokes its authority, so that error means
         // the same. Any other failure keeps the review hold.
@@ -1184,6 +1192,17 @@ fn shellInputSessionEndedText(arena: Allocator, call: ToolCall) ![]const u8 {
     const session_id = try tool_args.requiredStringArg(args, "session_id");
     return arena.print(
         "Session {f} is no longer running, so it can't take input. Nothing was sent. Start a new session, or read the old session's final output with an interact call that sends no input.",
+        .{text_utils.terminalSafe(session_id)},
+    );
+}
+
+/// Tells the agent that its input went nowhere because the target session is
+/// a captured (non-TTY) command, and what to do instead.
+fn shellInputNotTtyText(arena: Allocator, call: ToolCall) ![]const u8 {
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    const session_id = try tool_args.requiredStringArg(args, "session_id");
+    return arena.print(
+        "Session {f} is a captured (non-TTY) session (InvalidBackend), so it can't receive stdin input. Nothing was sent. Call interact without chars to poll output, or start a new session with tty=true.",
         .{text_utils.terminalSafe(session_id)},
     );
 }
@@ -1636,9 +1655,10 @@ fn automaticReviewOutcome(
         is_dynamic_tool,
         file_authorization,
     ) catch |err| {
-        // Input cannot reach a session that has ended, so nothing would run
-        // and there is nothing to review. Only fx's own shell input tool ends that way.
+        // Input cannot reach an ended or non-TTY captured session, so nothing would
+        // run and there is nothing to review. Only fx's own shell input tool ends that way.
         if (builtin_tools_built and err == error.ShellInputSessionEnded) return .{ .tool_failure = try shellInputSessionEndedText(arena, call) };
+        if (builtin_tools_built and err == error.ShellInputNotTty) return .{ .tool_failure = try shellInputNotTtyText(arena, call) };
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
     };
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
@@ -17269,4 +17289,167 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
         try std.testing.expectEqual(@as(usize, 0), refresher.calls);
         try std.testing.expectEqual(@as(usize, 1), provider.sends);
     }
+}
+
+test "shell input admission returns non-TTY error for running captured sessions and no longer running for exited ones" {
+    if (comptime !builtin_tools_built or (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux)) return;
+    const managed_execution = @import("../execution/managed_execution.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(std.testing.io, "session", .{ .iterate = true, .follow_symlinks = false });
+    defer session_dir.close(std.testing.io);
+    const session_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, "session");
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
+    defer capability.deinit();
+
+    const makeAuthority = struct {
+        fn forCommand(cmd: []const u8) command_admission.CommandExecutionAuthority {
+            return .{ .shell_allowed = .{
+                .fingerprint = .init(.{
+                    .command = cmd,
+                    .resolved_cwd = "/tmp",
+                    .target_os = builtin.target.os.tag,
+                    .environment = .legacy,
+                }),
+                .source = .yolo,
+            } };
+        }
+    }.forCommand;
+
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    var running_started = try runtime.startCaptured(alloc, .{
+        .execution_id = "captured-running",
+        .command = "sleep 30",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = makeAuthority("sleep 30"),
+        .max_output_bytes = 4096,
+        .timeout_ms = 30_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    });
+    defer running_started.deinit(alloc);
+    try runtime.commitDelivery(running_started.snapshot.execution_id, running_started.reservation_id);
+
+    var exited_started = try runtime.startCaptured(alloc, .{
+        .execution_id = "captured-exited",
+        .command = "true",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = makeAuthority("true"),
+        .max_output_bytes = 4096,
+        .timeout_ms = 5_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    });
+    defer exited_started.deinit(alloc);
+    try runtime.commitDelivery(exited_started.snapshot.execution_id, exited_started.reservation_id);
+    if (exited_started.snapshot.state == .running) {
+        var waited = try runtime.wait(alloc, "captured-exited", 5_000, null);
+        defer waited.deinit(alloc);
+        try std.testing.expect(waited.snapshot.state != .running);
+        try runtime.commitDelivery(waited.snapshot.execution_id, waited.reservation_id);
+    }
+
+    var tty_started = try runtime.registerTty(alloc, .{
+        .execution_id = "tty-missing",
+        .command = "sh",
+        .state = .running,
+        .max_output_bytes = 64,
+        .published_running = true,
+    });
+    defer tty_started.deinit(alloc);
+    try runtime.commitDelivery(tty_started.snapshot.execution_id, tty_started.reservation_id);
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.shell} };
+    input.terminal_review_context = .{
+        .alloc = alloc,
+        .lifecycle_allocator = alloc,
+        .terminal_client = undefined,
+        .managed_runtime = &runtime,
+        .owner = &capability,
+        .durable_session_id = "review-session",
+        .workspace_root = input.workspace_root,
+        .transport_role = .headless,
+        .max_output_bytes = 0,
+    };
+
+    const running_call: ToolCall = .{ .id = "cap-run", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"captured-running\",\"chars\":\"x\\n\"}" };
+    const exited_call: ToolCall = .{ .id = "cap-exit", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"captured-exited\",\"chars\":\"x\\n\"}" };
+    const missing_call: ToolCall = .{ .id = "missing", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"unknown-id\",\"chars\":\"x\\n\"}" };
+    const tty_call: ToolCall = .{ .id = "tty-miss", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"tty-missing\",\"chars\":\"x\\n\"}" };
+    const invalid_id_call: ToolCall = .{ .id = "bad-id", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"../escape\",\"chars\":\"x\\n\"}" };
+
+    try std.testing.expectError(error.ShellInputNotTty, shellInputReceiver(input, arena, running_call));
+    const running_outcome = try requestPermissionOutcome(input, arena, running_call, .auto, &.{});
+    try std.testing.expect(running_outcome.decision.isDenied());
+    try std.testing.expect(running_outcome.execution_authority == null);
+    const running_msg = running_outcome.tool_failure orelse return error.TestExpectedToolFailure;
+    try std.testing.expect(std.mem.find(u8, running_msg, "captured-running") != null);
+    try std.testing.expect(std.mem.find(u8, running_msg, "non-TTY") != null);
+    try std.testing.expect(std.mem.find(u8, running_msg, "InvalidBackend") != null);
+    try std.testing.expect(std.mem.find(u8, running_msg, "Nothing was sent.") != null);
+    try std.testing.expect(std.mem.find(u8, running_msg, "no longer running") == null);
+    try std.testing.expect(std.mem.find(u8, running_msg, "review_evidence_incomplete") == null);
+    try std.testing.expect(std.mem.find(u8, running_msg, "ShellInputSessionEnded") == null);
+    try std.testing.expect(std.mem.find(u8, running_msg, "TerminalRecordNotFound") == null);
+
+    try std.testing.expectError(error.ShellInputSessionEnded, shellInputReceiver(input, arena, exited_call));
+    const exited_outcome = try requestPermissionOutcome(input, arena, exited_call, .auto, &.{});
+    try std.testing.expect(exited_outcome.decision.isDenied());
+    try std.testing.expect(exited_outcome.execution_authority == null);
+    const exited_msg = exited_outcome.tool_failure orelse return error.TestExpectedToolFailure;
+    try std.testing.expect(std.mem.find(u8, exited_msg, "no longer running") != null);
+
+    // Empty or omitted chars continues polling without hitting the reviewer.
+    for ([_][]const u8{
+        "{\"action\":\"interact\",\"session_id\":\"captured-running\",\"chars\":\"\"}",
+        "{\"action\":\"interact\",\"session_id\":\"captured-running\"}",
+    }) |args_json| {
+        const poll_call: ToolCall = .{ .id = "poll", .name = "shell", .arguments_json = args_json };
+        const poll_outcome = try requestPermissionOutcome(input, arena, poll_call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, poll_outcome.decision);
+        try std.testing.expect(poll_outcome.tool_failure == null);
+    }
+
+    // Configured deny rules still win before backend inspection.
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("terminal"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    var denied_input = input;
+    denied_input.permission_rules = .{ .rules = &deny_rules };
+    const denied_outcome = try requestPermissionOutcome(denied_input, arena, running_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied_outcome.decision);
+    try std.testing.expect(denied_outcome.tool_failure == null);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    // Missing IDs, TTY sessions lacking a terminal record, invalid IDs, and
+    // corrupt terminal records all return null so review stays fail-closed.
+    try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, missing_call));
+    try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, tty_call));
+    try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, invalid_id_call));
+
+    var corrupt_entry = try capability.atomicReplace(alloc, .terminal_state, "record-captured-running.json", "{");
+    corrupt_entry.deinit(alloc);
+    try std.testing.expectEqual(@as(?permission_auto_classifier.ShellInputReceiver, null), try shellInputReceiver(input, arena, running_call));
+
+    // Session IDs are rendered through terminalSafe (R4.6).
+    const ansi_call: ToolCall = .{ .id = "ansi", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"\\u001b[31mcap\\u001b[0m\",\"chars\":\"x\\n\"}" };
+    const ansi_text = try shellInputNotTtyText(arena, ansi_call);
+    try std.testing.expect(std.mem.findScalar(u8, ansi_text, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, ansi_text, "non-TTY") != null);
 }
