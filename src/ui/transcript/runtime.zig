@@ -8027,6 +8027,11 @@ pub const TranscriptRuntime = struct {
         return self.terminal_reset_pending or self.transcript_commit_state != .stable;
     }
 
+    fn deferResetHistoryReplay(self: *const TranscriptRuntime) bool {
+        return self.flowStartsUnwritten() or
+            (self.terminal_reset_pending and self.history_fill_hold.isHeld());
+    }
+
     pub fn committedRowProvenance(
         self: *const TranscriptRuntime,
     ) []const transcript_blocks.RowProvenance {
@@ -13482,8 +13487,7 @@ pub const TranscriptRuntime = struct {
             !anchor.normal_buffer_recovery_pending and
             self.full_transcript_open_request != null and
             !self.fullTranscriptActive();
-        const fill_paused_for_test = history_behind_viewport and
-            !anchor.normal_buffer_recovery_pending and
+        const fill_paused_for_test = (history_behind_viewport or anchor.normal_buffer_recovery_pending) and
             self.history_fill_hold.isHeld();
         // A frame that shows input fx just read writes none of them either,
         // so a key never waits behind a slice; the next frame goes on with
@@ -13725,7 +13729,7 @@ pub const TranscriptRuntime = struct {
                 semantic_rows,
                 semantic_rows,
             );
-        const debt_held_empty_view = empty_view_replay and !fill_paused_for_open and !fill_yields_to_input;
+        const debt_held_empty_view = empty_view_replay and !fill_paused_for_open and !fill_paused_for_test and !fill_yields_to_input;
         const debt_held_non_geometry = !geometry_rebase and
             (recovery_rebase or anchor.history_catchup_pending or unshown_view_hold);
         if (semantic_rows == 0 and releasable_advance > 0 and
@@ -13744,7 +13748,12 @@ pub const TranscriptRuntime = struct {
                     if (anchor.normal_buffer_recovery_pending) "true" else "false",
                     if (geometry_rebase) "true" else "false",
                     if (empty_view_replay) "true" else "false",
-                    if (unshown_view_hold) "unshown_view_hold" else "no_history_replay",
+                    if (fill_paused_for_test)
+                        "test_history_fill_held"
+                    else if (unshown_view_hold)
+                        "unshown_view_hold"
+                    else
+                        "no_history_replay",
                 },
             );
         }
@@ -14477,7 +14486,7 @@ pub const TranscriptRuntime = struct {
                 );
             },
         };
-        if (self.flowStartsUnwritten()) {
+        if (self.deferResetHistoryReplay()) {
             target.history_visual_offset = 0;
             target.history_catchup_pending = target.visual_offset > 0;
             target.normal_buffer_recovery_pending = false;
@@ -16111,7 +16120,7 @@ pub const TranscriptRuntime = struct {
         errdefer if (document_append_bytes.len > 0) {
             alloc.free(document_append_bytes);
         };
-        if (plan.reset_terminal and !self.flowStartsUnwritten()) {
+        if (plan.reset_terminal and !self.deferResetHistoryReplay()) {
             // The replay's last row lands where the frame paints the view's
             // last row; the cursor may stay on that row (the area's last), so
             // it does not say how far the replay moves down.
@@ -16340,9 +16349,24 @@ pub const TranscriptRuntime = struct {
         // model empty-view replay, layout_id mismatch, or same-width height changes.
         const history_settle_reason: ?[]const u8 = settle: {
             if (self.fullTranscriptActive()) break :settle null;
+            if (self.history_fill_hold.isHeld()) {
+                if ((target.history_catchup_pending or target.visual_offset > target.history_visual_offset) and
+                    self.history_fill_hold.claimHoldTrace())
+                {
+                    debug_trace.logf(
+                        "scroll",
+                        "transcript_history_fill_hold state=held reason=test_history_fill_held owed_rows={d} history={d} viewport={d}",
+                        .{
+                            target.visual_offset -| target.history_visual_offset,
+                            target.history_visual_offset,
+                            target.visual_offset,
+                        },
+                    );
+                }
+                break :settle null;
+            }
             const catchup_unpaused = target.history_catchup_pending and
-                self.full_transcript_open_request == null and
-                !self.history_fill_hold.isHeld();
+                self.full_transcript_open_request == null;
             if (catchup_unpaused) {
                 // Rows are still owed above the live view: the next frame
                 // writes the next slice. Only a frame that moved history,
@@ -18047,7 +18071,12 @@ pub const TranscriptRuntime = struct {
     /// Polls `FX_TEST_HISTORY_FILL_RELEASE` and requests a transcript frame
     /// once the hold releases so owed history slices resume immediately.
     pub fn pollHistoryFillHold(self: *TranscriptRuntime) void {
-        if (!self.history_fill_hold.pollReleased()) return;
+        const reason = self.history_fill_hold.pollReleased() orelse return;
+        debug_trace.logf(
+            "scroll",
+            "transcript_history_fill_hold state=released reason={s} catchup={s}",
+            .{ @tagName(reason), if (self.historyCatchupPending()) "true" else "false" },
+        );
         if (self.historyCatchupPending() and !self.fullTranscriptOpenOrOpening()) {
             self.render_requests.request(.transcript);
         }
@@ -18055,7 +18084,16 @@ pub const TranscriptRuntime = struct {
 
     /// Permanently releases any active history-fill test hold (for example on exit).
     pub fn releaseHistoryFillHold(self: *TranscriptRuntime) void {
-        self.history_fill_hold.release();
+        if (self.history_fill_hold.release()) {
+            debug_trace.logf(
+                "scroll",
+                "transcript_history_fill_hold state=released reason={s} catchup={s}",
+                .{
+                    @tagName(history_fill_test_controls.ReleaseReason.exit),
+                    if (self.historyCatchupPending()) "true" else "false",
+                },
+            );
+        }
     }
 
     pub fn takeReadyFullTranscriptOpen(self: *TranscriptRuntime) bool {

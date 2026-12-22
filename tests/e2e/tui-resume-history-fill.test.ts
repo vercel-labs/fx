@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { owesTerminal, refusalAfterStop, refusalOfStoppedTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, type OutputEvent } from "./resume-fill-harness";
+import { DONE, FRAME_BYTES, PROMPT_ROW, TIMEOUT, TRANSCRIPT_VIEW_HINT, endedFrames, exitStatus, frameFacts, historyWritten, measureResizes, outputEvents, owedFrameTails, paintedRead, progressSent, resumeWithLiveTurn, scrollbackFacts, type OutputEvent } from "./resume-fill-harness";
 import { composerContains, tmuxAvailable, turnSettled } from "./tmux-helpers";
 
 /// The stress cases run only with `FX_RESUME_FILL_STRESS=1`. They take
@@ -849,6 +849,45 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
       },
     });
     expect(result.scrollback).toEqual({ history_rows: 3000, repeats: 0, out_of_order: 0, first_missing: [] });
+    expect(result.prompt_rows).toBe(1);
+  }, TIMEOUT * 6);
+
+  test("a resize while FX_TEST_HISTORY_FILL_RELEASE is active keeps history held until release, then writes every row once", async () => {
+    let traceAtHold = "";
+    let rowsWhileHeld = -1;
+    let traceAfterFill = "";
+    // 1000 long lines wrap to ~7400 rows at 60 columns, fitting inside tmux's
+    // 10000-row history-limit allocated for the initial 100-column pane.
+    const result = await resumeWithLiveTurn({
+      lines: 1000,
+      send: "launch",
+      holdFill: true,
+      duringFill: async (terminal, trace, steps) => {
+        await terminal.waitForComposer(TIMEOUT);
+        if (historyWritten(trace())) throw new Error("History was written before resize while held.");
+        await terminal.resizeWindow(100, 30);
+        await terminal.waitForComposer(TIMEOUT);
+        await terminal.resizeWindow(60, 20);
+        await terminal.waitForComposer(TIMEOUT);
+        // Paint and observe a key at the resized geometry so any post-resize
+        // frame has committed before checking that history stayed held.
+        await terminal.sendLiteral("R");
+        await terminal.waitForPane((pane) => composerContains(pane, "R"), TIMEOUT);
+        await terminal.sendKeys("BSpace");
+        await terminal.waitForComposer(TIMEOUT);
+        traceAtHold = trace();
+        rowsWhileHeld = scrollbackFacts(await terminal.captureFullScrollback(), 1000).history_rows;
+        if (historyWritten(traceAtHold)) throw new Error("History drained on resize while FX_TEST_HISTORY_FILL_RELEASE was held.");
+        steps.releaseFill();
+      },
+      afterFill: async (_terminal) => {
+        traceAfterFill = "settled";
+      },
+    });
+    expect(traceAtHold).toContain("transcript_history_fill_hold state=held reason=test_history_fill_held");
+    expect(rowsWhileHeld).toBeLessThan(100);
+    expect(traceAfterFill).toBe("settled");
+    expect(result.scrollback).toEqual({ history_rows: 1000, repeats: 0, out_of_order: 0, first_missing: [] });
     expect(result.prompt_rows).toBe(1);
   }, TIMEOUT * 6);
 });
