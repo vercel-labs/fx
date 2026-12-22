@@ -41,6 +41,7 @@ const InsertResult = composer_insertion.InsertResult;
 const DeferredTerminalInputSource = enum {
     theme_monitor,
     cursor_probe,
+    launch_cursor,
 };
 
 const TerminalInputOwner = enum {
@@ -786,7 +787,8 @@ pub const Runtime = struct {
     pub fn hasPendingTerminalInput(self: *const Runtime) bool {
         return self.hasPendingTerminalAction() or
             self.terminal_theme_monitor.hasPendingInput() or
-            self.terminal_cursor_probe.hasPendingInput();
+            self.terminal_cursor_probe.hasPendingInput() or
+            self.terminal_launch_cursor.hasPendingCandidate();
     }
 
     pub fn decodeTerminalByte(
@@ -901,11 +903,15 @@ pub const Runtime = struct {
             self.deferred_terminal_input_source = .cursor_probe;
             return byte;
         }
-        // A byte read at launch that no launch reader owned, such as a key
-        // typed while fx waited for the cursor answer. It came before every
-        // byte still in the terminal, and no reader has seen it, so it goes
-        // through every one as a fresh byte (no deferred source).
-        return self.terminal_launch_cursor.takeHeldByte();
+        // A byte held from a launch read always arrived before any partial
+        // candidate still sitting in the launch probe; drain it first so wire
+        // order (including split bracketed-paste markers) is never inverted.
+        if (self.terminal_launch_cursor.takeHeldByte()) |byte| return byte;
+        if (self.terminal_launch_cursor.takeDeferredEventLoopByte()) |byte| {
+            self.deferred_terminal_input_source = .launch_cursor;
+            return byte;
+        }
+        return null;
     }
 
     /// Whether the byte `takeDeferredTerminalInputByte` gave last was a
@@ -943,6 +949,10 @@ pub const Runtime = struct {
             .cursor_probe => blk: {
                 std.debug.assert(self.terminal_cursor_probe.consumeDeferredInputDispatch());
                 break :blk .cursor_probe;
+            },
+            .launch_cursor => blk: {
+                std.debug.assert(self.terminal_launch_cursor.consumeDeferredEventLoopDispatch());
+                break :blk .launch_cursor;
             },
         };
     }

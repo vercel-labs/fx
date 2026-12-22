@@ -1474,11 +1474,15 @@ pub fn Runtime(comptime App: type) type {
             if (offScreen(app, agent)) return;
             app.program_status.noteCompaction(compaction);
             var message: program_status.MessageBuilder = .{};
+            const resume_pending = if (comptime @hasField(@TypeOf(agent.*), "session_persistence"))
+                agent.session_persistence.pending_request_resume != null
+            else
+                false;
             const activity: program_status.Activity = if (agent.approval_prompt.isActive())
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
-            else if (busy or runWorkBesidesScreen(app, agent))
+            else if (busy or resume_pending or runWorkBesidesScreen(app, agent))
                 .working
             else
                 .settled;

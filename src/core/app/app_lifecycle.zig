@@ -798,7 +798,10 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         },
         .named => |name| {
             shared_theme.setSource(name, .none);
-            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            const probe = ui_render.beginLaunchThemeDetection(cfg.terminal);
+            const detected = probe.detection;
+            state.theme_background_probe_asked = probe.probe_asked;
+            state.theme_background_probe_write_uncertain = probe.probe_write_uncertain;
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
                 debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
@@ -814,7 +817,10 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         },
         .fx => {
             shared_theme.setSource(null, .none);
-            const detected = ui_render.detectTheme(cfg.alloc, cfg.terminal, cfg.launch_cursor);
+            const probe = ui_render.beginLaunchThemeDetection(cfg.terminal);
+            const detected = probe.detection;
+            state.theme_background_probe_asked = probe.probe_asked;
+            state.theme_background_probe_write_uncertain = probe.probe_write_uncertain;
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             ui_render.initTheme(detected.light, detected.rgb);
         },
@@ -840,16 +846,25 @@ const LaunchViewportConfig = struct {
     takes_over_screen: bool = false,
 };
 
-/// Places fx's first row, right before the first frame: where the launch
-/// cursor answer puts it, the row below the shell's text. Only when the
-/// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
-/// of the query, or answered the theme probe's later query first, does fx
-/// put it at the footer row, and it traces
-/// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
-/// `NoInventedRows`). The interactive terminal modes are already on
-/// (`bootstrapInteractiveApp`).
+/// Places fx's first row, right before the first frame, without waiting on
+/// any terminal reply (`RULES.md` R2.1). If the terminal already answered the
+/// launch cursor query during startup work, fx places its first row directly
+/// below the shell's text. Otherwise fx opens a provisional viewport without
+/// scrolling the shell, and the event loop corrects the layout if a late reply
+/// arrives before the viewport scrolls (`applyLateLaunchCursorPosition`).
 pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
-    const cursor = launchCursorPosition(cfg);
+    const resolved = nonBlockingLaunchCursor(cfg);
+    if (resolved.provisional) {
+        if (cfg.takes_over_screen) {
+            cfg.shell.provisional_launch = null;
+            try cfg.shell.initViewportWithReservedRows(cfg.metrics, 1, cfg.startup_min_body_rows);
+        } else {
+            try cfg.shell.initProvisionalLaunchViewport(cfg.metrics, cfg.startup_min_body_rows);
+        }
+        return;
+    }
+
+    const cursor = resolved.position;
     const start_row = shell_runtime.normalizeStartCursor(cfg.shell.layout, cursor).row;
     if (cursor.row == 0 or cursor.row > cfg.shell.layout.rows) {
         debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
@@ -871,29 +886,86 @@ pub fn finishLaunchViewport(cfg: LaunchViewportConfig) !void {
         &launch_start_row,
         cfg.startup_min_body_rows,
     );
+    cfg.shell.provisional_launch = null;
     try cfg.shell.initViewportWithReservedRows(cfg.metrics, launch_start_row, effective_startup_min_body_rows);
 }
 
-/// The launch cursor answer, read until it comes or its deadline passes, or
-/// the footer row when there is none.
-fn launchCursorPosition(cfg: LaunchViewportConfig) CursorPosition {
+/// Applies a launch cursor reply that arrived in the event loop after
+/// `finishLaunchViewport` opened a provisional relative viewport. Before the
+/// first frame commits, this pushes scrollback if the shell was near the
+/// bottom; after the first frame commits, it shifts `shadow_vt` and
+/// `owned_top_row` onto the true physical row without flickering or losing
+/// shell lines.
+pub fn applyLateLaunchCursorPosition(
+    shell: *TranscriptRuntime,
+    metrics: *Metrics,
+    cursor: CursorPosition,
+    takes_over_screen: bool,
+) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    if (shell.provisional_launch == null) return;
+    const start_row = shell_runtime.normalizeStartCursor(shell.layout, cursor).row;
+    if (cursor.row == 0 or cursor.row > shell.layout.rows) {
+        debug_trace.logf("render", "launch_cursor_clamped raw_row={d} raw_col={d} clamped_row={d} rows={d}", .{
+            cursor.row,
+            cursor.col,
+            start_row,
+            shell.layout.rows,
+        });
+    }
+    if (!shell.has_committed_frame) {
+        var launch_start_row = start_row;
+        const effective_min = if (takes_over_screen) kept: {
+            debug_trace.logf("render", "launch_scrollback_push skipped start_row={d} reason=first_frame_clears_terminal", .{start_row});
+            break :kept shell.min_visible_viewport_rows;
+        } else try prepareStartupViewport(
+            shell,
+            metrics,
+            &launch_start_row,
+            shell.min_visible_viewport_rows,
+        );
+        shell.provisional_launch = null;
+        try shell.initViewportWithReservedRows(metrics, launch_start_row, effective_min);
+        return;
+    }
+    _ = shell.settleProvisionalLaunchWithRow(metrics, start_row);
+}
+
+/// Traces `launch_cursor_unknown` once when the launch cursor listener gives up
+/// without an answer.
+pub fn traceLaunchCursorUnknown(
+    shell: *const TranscriptRuntime,
+    launch: *LaunchCursor,
+) void {
+    const miss = launch.takeMissToTrace() orelse return;
+    debug_trace.logf("render", "launch_cursor_unknown reason={s} deadline_ms={d} fallback_row={d} held_bytes={d}", .{
+        @tagName(miss),
+        launch_cursor.cursor_reply_deadline_ms,
+        shell.layout.content_bottom,
+        launch.heldBytes().len,
+    });
+}
+
+const LaunchCursorResolution = struct {
+    position: CursorPosition,
+    provisional: bool = false,
+};
+
+/// Resolves the launch cursor without blocking or prereading stdin.
+/// Any ready terminal bytes stay in the terminal for the event loop's single
+/// ordered input pipeline so early keystrokes and fragmented pastes cannot be
+/// split across queues before the first frame.
+fn nonBlockingLaunchCursor(cfg: LaunchViewportConfig) LaunchCursorResolution {
     const fallback: CursorPosition = .{ .row = cfg.shell.layout.content_bottom, .col = 1 };
     const launch = cfg.launch_cursor orelse {
         debug_trace.logf("render", "launch_cursor_unknown reason=not_asked fallback_row={d}", .{fallback.row});
-        return fallback;
+        return .{ .position = fallback };
     };
-    if (launch.waiting()) cfg.terminal.awaitLaunchCursorAnswer(launch);
     if (!launch.asked and launch.position == null) launch.giveUp(.not_asked);
-    // The input loop reads these bytes before any it reads itself.
-    record_tape.recordStdin(launch.heldBytes());
-    if (launch.position) |position| return position;
-    debug_trace.logf("render", "launch_cursor_unknown reason={s} deadline_ms={d} fallback_row={d} held_bytes={d}", .{
-        @tagName(launch.miss.?),
-        launch_cursor.cursor_reply_deadline_ms,
-        fallback.row,
-        launch.heldBytes().len,
-    });
-    return fallback;
+    if (launch.position) |position| return .{ .position = position };
+    if (launch.waiting()) return .{ .position = fallback, .provisional = true };
+    traceLaunchCursorUnknown(cfg.shell, launch);
+    return .{ .position = fallback };
 }
 
 fn prepareStartupViewport(
@@ -1788,6 +1860,7 @@ pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptR
     terminal.alternate_mouse_tracking_active = false;
     terminal.alternate_kitty_keyboard_active = false;
     setAlternateScreenOwner(terminal, shell, .none);
+    shell.adoptPendingLaunchCursor();
 }
 
 pub fn setApprovalScreenMouseTracking(
@@ -1844,6 +1917,7 @@ pub fn closeFullTranscript(
         try leaveFullTranscriptScreen(terminal, shell, metrics);
     }
     try setFullTranscriptProjection(alloc, shell, .inline_mode);
+    shell.adoptPendingLaunchCursor();
     switch (primary_restore) {
         .changed => if (!shell.footer_viewport.has_frame) {
             try shell.recordPrimaryViewportReanchorInvalidation();
@@ -1931,6 +2005,7 @@ fn leaveAlternateScreen(
     terminal.alternate_mouse_tracking_active = false;
     terminal.alternate_kitty_keyboard_active = false;
     setAlternateScreenOwner(terminal, shell, .none);
+    shell.adoptPendingLaunchCursor();
 }
 
 /// Every change of the alternate screen's owner goes through here. The new
@@ -2018,6 +2093,32 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
         return;
     }
 
+    if (comptime builtin.target.os.tag != .wasi) {
+        if (shell.provisional_launch) |state| {
+            // `restoreTerminalModesOnLeave` wrapped `\x1b[?6l` in DECSC/DECRC
+            // because `primaryScreenCleanupAnchorValid` is false while
+            // provisional, so the terminal cursor is back on `state.cursor_rel_row`.
+            if (state.band_rows > 0 and primaryScreenGeometryValid(shell)) {
+                var cursor_buf: [32]u8 = undefined;
+                const target_rel: u16 = shutdownCleanupRow(shell) -| 1;
+                if (state.cursor_rel_row > target_rel) {
+                    const move = std.mem.print(&cursor_buf, "\x1b[{d}A\r", .{state.cursor_rel_row - target_rel}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+                } else if (target_rel > state.cursor_rel_row) {
+                    const move = std.mem.print(&cursor_buf, "\x1b[{d}B\r", .{target_rel - state.cursor_rel_row}) catch "\r";
+                    _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+                } else {
+                    _ = writeLifecycleTerminalBytes(shell, metrics, "\r") catch {};
+                }
+                const cleanup = "\x1b[J\x1b[?25h";
+                const bytes = if (shell.footer_viewport.has_frame) cleanup else cleanup ++ "\n";
+                // Best effort: the terminal can close while fx returns it to the shell.
+                _ = writeLifecycleTerminalBytes(shell, metrics, bytes) catch {};
+                return;
+            }
+        }
+    }
+
     if (!primaryScreenCleanupAnchorValid(shell)) {
         // The primary screen was resized or queued for a reset that never
         // committed (for example exiting or suspending from a resized full
@@ -2038,12 +2139,9 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     _ = writeLifecycleTerminalBytes(shell, metrics, bytes) catch {};
 }
 
-/// Whether `shell` still holds a committed primary-screen footer anchor that
-/// matches the terminal's current geometry. When a reset is pending (which
-/// reanchors `cursor_row` to 1 and clears `footer_viewport.has_frame` for the
-/// next frame) or a resize has not yet repainted the primary screen, those
-/// fields do not describe the physical primary screen.
-fn primaryScreenCleanupAnchorValid(shell: *const TranscriptRuntime) bool {
+/// Whether `shell` holds an uncommitted resize or reset that invalidates its
+/// primary-screen row geometry.
+fn primaryScreenGeometryValid(shell: *const TranscriptRuntime) bool {
     if (shell.terminal_reset_pending or !shell_runtime.resizeLifecycleIdle(shell)) return false;
     if (shell.resize_history_row_delta != null) return false;
     const committed = shell.committed_frame_layout;
@@ -2055,6 +2153,16 @@ fn primaryScreenCleanupAnchorValid(shell: *const TranscriptRuntime) bool {
         }
     }
     return true;
+}
+
+/// Whether `shell` still holds a committed primary-screen footer anchor that
+/// matches the terminal's current geometry. When a launch is still provisional
+/// (cursor-relative rows without an absolute physical anchor), a reset is
+/// pending, or a resize has not yet repainted the primary screen, absolute row
+/// fields do not describe the physical primary screen.
+fn primaryScreenCleanupAnchorValid(shell: *const TranscriptRuntime) bool {
+    if (shell.provisional_launch != null) return false;
+    return primaryScreenGeometryValid(shell);
 }
 
 /// Writes `bytes` whole after the bytes the terminal still owes, so they never
@@ -2081,9 +2189,10 @@ fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
     else
         shell.cursor_row;
 
-    if (row == 0) return 1;
-    if (shell.layout.rows == 0) return row;
-    return @min(row, shell.layout.rows);
+    const floor = @max(@as(u16, 1), shell.owned_top_row);
+    const clamped = @max(floor, row);
+    if (shell.layout.rows == 0) return clamped;
+    return @min(clamped, shell.layout.rows);
 }
 
 fn minimalLayout() types.Layout {
@@ -3243,6 +3352,114 @@ test "prepare startup viewport with welcome reservation does not push ten blank 
     try std.testing.expectEqualStrings("\x1b[49;1H\n", bytes);
 }
 
+test "finishLaunchViewport does not wait for a silent terminal before the first frame" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer {
+        _ = std.c.close(pipe[0]);
+        _ = std.c.close(pipe[1]);
+    }
+
+    const out_path = "silent_launch.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 49,
+            .cols = 146,
+            .content_bottom = 45,
+            .divider_top_row = 46,
+            .input_row = 47,
+            .divider_bottom_row = 48,
+            .hint_row = 49,
+        },
+    };
+    defer shell.deinit(alloc);
+
+    var terminal = TerminalState{ .stdin_fd = pipe[0] };
+    var metrics = Metrics{};
+    var launch: LaunchCursor = .{};
+    const started_ms = io_mod.milliTimestamp();
+    launch.noteAsked(started_ms);
+
+    try finishLaunchViewport(.{
+        .terminal = &terminal,
+        .shell = &shell,
+        .metrics = &metrics,
+        .launch_cursor = &launch,
+        .startup_min_body_rows = ui_render.welcome_message_reserved_rows,
+    });
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 1024);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(elapsed_ms < 200);
+    try std.testing.expect(launch.waiting());
+    try std.testing.expect(shell.provisional_launch != null);
+    try std.testing.expectEqual(@as(u16, 1), shell.owned_top_row);
+    try std.testing.expectEqualStrings("", bytes);
+}
+
+test "finishLaunchViewport leaves pending terminal bytes in wire order for the event loop" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer {
+        _ = std.c.close(pipe[0]);
+        _ = std.c.close(pipe[1]);
+    }
+    const pending = "a\x1b[20";
+    try std.testing.expectEqual(@as(isize, pending.len), std.c.write(pipe[1], pending.ptr, pending.len));
+
+    const out_path = "wire_order_launch.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{
+        .stdout_file = out_file,
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+    };
+    defer shell.deinit(alloc);
+
+    var terminal = TerminalState{ .stdin_fd = pipe[0] };
+    var metrics = Metrics{};
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+
+    try finishLaunchViewport(.{
+        .terminal = &terminal,
+        .shell = &shell,
+        .metrics = &metrics,
+        .launch_cursor = &launch,
+        .startup_min_body_rows = ui_render.welcome_message_reserved_rows,
+    });
+    shell.stdout_file.close(io_mod.getIo());
+
+    // Prereading into `launch.held` + `launch.probe` would split the letter and
+    // paste-start prefix across two queues; all bytes stay in the terminal for
+    // the event loop's single ordered pipeline.
+    try std.testing.expectEqualStrings("", launch.heldBytes());
+    try std.testing.expect(!launch.hasPendingCandidate());
+    var read_back: [16]u8 = undefined;
+    const n = try std.posix.read(pipe[0], &read_back);
+    try std.testing.expectEqualStrings(pending, read_back[0..n]);
+}
+
 test "shutdown cleanup erases from footer frame top after frame commit" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3616,6 +3833,264 @@ test "shutdown with pending inline terminal reset preserves primary conversation
     try std.testing.expect(std.mem.find(u8, snap.items, "$ echo before-fx") != null);
     try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_SENTINEL") != null);
     try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+}
+
+test "shutdown and suspend while launch is provisional preserve shell lines and conversation across DECOM reset" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |is_suspend| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const out_path = if (is_suspend) "suspend_provisional.out" else "shutdown_provisional.out";
+        const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+        var shell = TranscriptRuntime{
+            .stdout_file = out_file,
+            .sync_updates_enabled = false,
+            .layout = layoutForShutdownTest(80, 24),
+        };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{};
+
+        // Seed physical screen: SHELL-1..5 on rows 1..5, provisional fx band on rows 6..15
+        // (virtual rows 1..10: welcome at 1, prompt at 3, answer at 5, footer at 7..10,
+        // composer cursor at virtual row 8 = physical row 13, col 3).
+        try shell.enableShadowVt(alloc);
+        try writeLifecycleTerminalBytes(
+            &shell,
+            &metrics,
+            "\x1b[1;1HSHELL-1\x1b[2;1HSHELL-2\x1b[3;1HSHELL-3\x1b[4;1HSHELL-4\x1b[5;1HSHELL-5" ++
+                "\x1b[6;1Hfx v0.0.21 · Run /help for commands" ++
+                "\x1b[8;1H┃ hi" ++
+                "\x1b[10;1HCONVERSATION_ANSWER" ++
+                "\x1b[12;1H────────" ++
+                "\x1b[13;1H┃ " ++
+                "\x1b[14;1H────────" ++
+                "\x1b[15;1Hauto · test-model" ++
+                "\x1b[13;3H",
+        );
+        shell.has_committed_frame = true;
+        shell.owned_top_row = 1;
+        shell.viewport_top_row = 1;
+        shell.cursor_row = 6;
+        shell.cursor_col = 1;
+        shell.footer_viewport.has_frame = true;
+        shell.footer_viewport.geometry = .{
+            .top = 7,
+            .top_divider = 7,
+            .input_base = 8,
+            .bottom_divider = 9,
+            .hint = 10,
+        };
+        shell.provisional_launch = .{
+            .band_rows = 10,
+            .max_band_rows = 10,
+            .cursor_rel_row = 7,
+        };
+
+        if (is_suspend) {
+            _ = suspendTerminalForJobControl(&terminal, &shell, &metrics);
+        } else {
+            shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+        }
+        shell.stdout_file.close(io_mod.getIo());
+
+        var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+        defer read_file.close(io_mod.getIo());
+        const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+        defer alloc.free(bytes);
+
+        // DECOM reset (`\x1b[?6l`) homes the cursor to (1,1); restore must wrap it in DECSC/DECRC.
+        const decsc = std.mem.find(u8, bytes, "\x1b7") orelse return error.TestExpectedDecsc;
+        const decom_reset = std.mem.find(u8, bytes, "\x1b[?6l") orelse return error.TestExpectedDecomReset;
+        const decrc = std.mem.find(u8, bytes, "\x1b8") orelse return error.TestExpectedDecrc;
+        try std.testing.expect(decsc < decom_reset);
+        try std.testing.expect(decom_reset < decrc);
+
+        var snap: std.ArrayList(u8) = .empty;
+        defer snap.deinit(alloc);
+        try shell.shadow_vt.?.snapshot(&snap);
+        try std.testing.expect(std.mem.find(u8, snap.items, "SHELL-1") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "SHELL-5") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "┃ hi") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "CONVERSATION_ANSWER") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+        try std.testing.expectEqual(@as(u16, 12), shell.shadow_vt.?.cursor_row);
+    }
+}
+
+test "late launch cursor reply arriving during an alt screen defers until close and preserves conversation on exit" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |use_full_transcript| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        const out_path = if (use_full_transcript) "f8e_ctrlo.out" else "f8e_approval.out";
+        const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+        var shell = TranscriptRuntime{
+            .stdout_file = out_file,
+            .sync_updates_enabled = false,
+            .layout = layoutForShutdownTest(80, 24),
+        };
+        defer shell.deinit(alloc);
+        var metrics = Metrics{};
+        var terminal = TerminalState{};
+
+        // Real terminal (`physical_vt`) holds SHELL-1..5 on rows 1..5 and the
+        // provisional fx band on physical rows 6..15. `shell.shadow_vt` holds
+        // the same provisional band in virtual rows 1..10 (offset by shift=5).
+        var physical_vt = try @import("../terminal/engine.zig").Grid.init(alloc, 80, 24);
+        defer physical_vt.deinit();
+        try physical_vt.feed(
+            "\x1b[1;1HSHELL-1\x1b[2;1HSHELL-2\x1b[3;1HSHELL-3\x1b[4;1HSHELL-4\x1b[5;1HSHELL-5" ++
+                "\x1b[6;1Hfx v0.0.21 · Run /help for commands" ++
+                "\x1b[8;1H┃ hi" ++
+                "\x1b[10;1HEVID-ANSWER-OK" ++
+                "\x1b[12;1H────────" ++
+                "\x1b[13;1H┃ " ++
+                "\x1b[14;1H────────" ++
+                "\x1b[15;1Hauto · test-model" ++
+                "\x1b[13;3H",
+        );
+        try shell.enableShadowVt(alloc);
+        try shell.shadow_vt.?.feed(
+            "\x1b[1;1Hfx v0.0.21 · Run /help for commands" ++
+                "\x1b[3;1H┃ hi" ++
+                "\x1b[5;1HEVID-ANSWER-OK" ++
+                "\x1b[7;1H────────" ++
+                "\x1b[8;1H┃ " ++
+                "\x1b[9;1H────────" ++
+                "\x1b[10;1Hauto · test-model" ++
+                "\x1b[8;3H",
+        );
+        shell.has_committed_frame = true;
+        shell.owned_top_row = 1;
+        shell.viewport_top_row = 1;
+        shell.cursor_row = 6;
+        shell.cursor_col = 1;
+        shell.footer_viewport.has_frame = true;
+        shell.footer_viewport.geometry = .{
+            .top = 7,
+            .top_divider = 7,
+            .input_base = 8,
+            .bottom_divider = 9,
+            .hint = 10,
+        };
+        shell.provisional_launch = .{
+            .band_rows = 10,
+            .max_band_rows = 10,
+            .cursor_rel_row = 7,
+        };
+
+        if (use_full_transcript) {
+            try openFullTranscript(alloc, &terminal, &shell, &metrics);
+        } else {
+            try enterApprovalScreen(&terminal, &shell, &metrics);
+        }
+
+        // Delayed launch CPR reply lands while the alternate screen is active.
+        try applyLateLaunchCursorPosition(&shell, &metrics, .{ .row = 6, .col = 1 }, false);
+        try std.testing.expect(shell.provisional_launch != null);
+
+        if (use_full_transcript) {
+            try closeFullTranscript(alloc, &terminal, &shell, &metrics);
+        } else {
+            try leaveApprovalScreen(&terminal, &shell, &metrics);
+        }
+        try std.testing.expect(shell.provisional_launch == null);
+        try std.testing.expectEqual(@as(u16, 6), shell.owned_top_row);
+        try std.testing.expectEqual(@as(u16, 12), shell.footer_viewport.geometry.top);
+
+        // Immediate exit with no intermediate frame must erase from physical row 12, never row 7 or 6.
+        shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+        shell.stdout_file.close(io_mod.getIo());
+
+        var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+        defer read_file.close(io_mod.getIo());
+        const bytes = try io_mod.readFileToEnd(alloc, &read_file, 4096);
+        defer alloc.free(bytes);
+
+        try std.testing.expect(std.mem.find(u8, bytes, "\x1b[12;1H\x1b[J") != null);
+        try std.testing.expect(std.mem.find(u8, bytes, "\x1b[7;1H\x1b[J") == null);
+        try std.testing.expect(std.mem.find(u8, bytes, "\x1b[6;1H\x1b[J") == null);
+
+        try physical_vt.feed(bytes);
+        var snap: std.ArrayList(u8) = .empty;
+        defer snap.deinit(alloc);
+        try physical_vt.snapshot(&snap);
+        try std.testing.expect(std.mem.find(u8, snap.items, "SHELL-1") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "SHELL-5") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "┃ hi") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "EVID-ANSWER-OK") != null);
+        try std.testing.expect(std.mem.find(u8, snap.items, "auto · test-model") == null);
+    }
+}
+
+test "settleProvisionalLaunchWithRow shifts footer cursor row so native clear probe matches physical cursor" {
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{
+        .layout = layoutForShutdownTest(80, 24),
+        .has_committed_frame = true,
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+        .cursor_row = 1,
+        .cursor_col = 1,
+    };
+    defer shell.deinit(alloc);
+    shell.footer_viewport.has_frame = true;
+    shell.footer_viewport.geometry = .{
+        .top = 2,
+        .top_divider = 2,
+        .input_base = 3,
+        .bottom_divider = 4,
+        .hint = 5,
+    };
+    shell.footer_viewport.cursor = .{ .row = 3, .col = 3 };
+    shell.provisional_launch = .{
+        .band_rows = 5,
+        .max_band_rows = 5,
+        .cursor_rel_row = 2,
+    };
+    var metrics = Metrics{};
+    try std.testing.expect(shell.settleProvisionalLaunchWithRow(&metrics, 6));
+    try std.testing.expectEqual(@as(u16, 6), shell.owned_top_row);
+    try std.testing.expectEqual(@as(u16, 7), shell.footer_viewport.geometry.top);
+    try std.testing.expectEqual(@as(u16, 8), shell.footer_viewport.cursor.row);
+}
+
+test "repaintInlineInActiveStyles preserves owed resumed history rows when launch theme arrives after frame 1" {
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{
+        .layout = layoutForShutdownTest(80, 24),
+        .has_committed_frame = true,
+        .owned_top_row = 1,
+        .viewport_top_row = 1,
+    };
+    defer shell.deinit(alloc);
+    try shell.enableShadowVt(alloc);
+    shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{ .top_row = 1, .bottom_row = 20, .start_line = 136, .partial_skip_rows = 0, .line_count = 20 },
+        .flow = &.{},
+        .visual_offset = 136,
+        .history_visual_offset = 0,
+        .total_visual_rows = 156,
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+    } };
+    shell.footer_viewport.has_frame = true;
+
+    shell.repaintInlineInActiveStyles();
+
+    const diag = shell.transcriptCommitDiagnostic();
+    try std.testing.expectEqual(.stable, diag.state);
+    try std.testing.expectEqual(@as(u32, 0), diag.history_visual_offset);
+    try std.testing.expectEqual(@as(u32, 136), diag.visual_offset);
+    try std.testing.expect(shell.historyCatchupPending());
 }
 
 test "job-control suspend and resume restores inline anchor, full transcript, and file approval without resetting row 1" {

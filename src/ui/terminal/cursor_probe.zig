@@ -91,6 +91,14 @@ pub const Parser = struct {
         self.deadline_ms = 0;
     }
 
+    /// Moves any held candidate bytes into the deferred queue without leaving
+    /// `.waiting`, so a lone Escape key flushes on its idle timeout while the
+    /// parser still accepts a later answer.
+    pub fn flushPendingCandidate(self: *Parser) void {
+        if (self.mode != .waiting) return;
+        self.deferProbeBytes();
+    }
+
     pub fn canBegin(self: *const Parser) bool {
         return self.mode == .idle and
             self.deferred_start == self.deferred_len and
