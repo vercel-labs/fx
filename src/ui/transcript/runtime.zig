@@ -17358,6 +17358,19 @@ pub const TranscriptRuntime = struct {
         return transcript_io.drainOwedBytesUntil(self, metrics, deadline_ms);
     }
 
+    pub fn drainOwedBytesUntilWithClock(
+        self: *TranscriptRuntime,
+        metrics: *Metrics,
+        deadline_ms: i64,
+        now_ms_fn: *const fn () i64,
+    ) bool {
+        return transcript_io.drainOwedBytesUntilWithClock(self, metrics, deadline_ms, now_ms_fn);
+    }
+
+    pub fn totalOwedBytes(self: *const TranscriptRuntime) usize {
+        return transcript_io.totalOwedBytes(self);
+    }
+
     pub fn recordCommittedPrimaryCleanupOffset(self: *TranscriptRuntime) void {
         if (!self.footer_viewport.has_frame) return;
         const anchor_cursor = self.footer_viewport.cursor.row;

@@ -1475,7 +1475,14 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             const replay_deadline_ms = now_ms_fn() + max_exit_transcript_replay_ms;
-            if (!app.shell.drainOwedBytesUntil(&app.metrics, replay_deadline_ms)) return;
+            if (!app.shell.drainOwedBytesUntilWithClock(&app.metrics, replay_deadline_ms, now_ms_fn)) {
+                debug_trace.logf(
+                    "shutdown",
+                    "exit_transcript_flush frames=0 flow_unwritten={} catchup={} owed_bytes={d}",
+                    .{ app.shell.flow_unwritten, app.shell.historyCatchupPending(), app.shell.totalOwedBytes() },
+                );
+                return;
+            }
             if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             if (app.shell.sessionScrollbackHandoffPending()) return;
 
@@ -1504,7 +1511,7 @@ pub fn Runtime(comptime App: type) type {
             var frames: usize = 0;
             while (frames < max_exit_transcript_replay_frames) : (frames += 1) {
                 if (now_ms_fn() >= replay_deadline_ms) break;
-                if (!app.shell.drainOwedBytesUntil(&app.metrics, replay_deadline_ms)) break;
+                if (!app.shell.drainOwedBytesUntilWithClock(&app.metrics, replay_deadline_ms, now_ms_fn)) break;
                 if (app.terminal.alternate_screen_owner != .none) break;
 
                 const before_diag = app.shell.transcriptCommitDiagnostic();
@@ -1524,7 +1531,7 @@ pub fn Runtime(comptime App: type) type {
                 // flush immediately so terminal restore still runs (R2.5).
                 flush_frame(app) catch break;
 
-                if (!app.shell.drainOwedBytesUntil(&app.metrics, replay_deadline_ms)) break;
+                if (!app.shell.drainOwedBytesUntilWithClock(&app.metrics, replay_deadline_ms, now_ms_fn)) break;
                 const after_diag = app.shell.transcriptCommitDiagnostic();
                 if (!app.shell.flow_unwritten and
                     !app.shell.transcript_band_dirty and
@@ -1547,8 +1554,8 @@ pub fn Runtime(comptime App: type) type {
             }
             debug_trace.logf(
                 "shutdown",
-                "exit_transcript_flush frames={d} flow_unwritten={} catchup={}",
-                .{ frames, app.shell.flow_unwritten, app.shell.historyCatchupPending() },
+                "exit_transcript_flush frames={d} flow_unwritten={} catchup={} owed_bytes={d}",
+                .{ frames, app.shell.flow_unwritten, app.shell.historyCatchupPending(), app.shell.totalOwedBytes() },
             );
         }
 
@@ -11494,4 +11501,150 @@ test "flushOwedTranscriptForExit finishes owed history rows after a scheduling s
         const needle = try std.mem.print(&needle_buf, "CTRLD_LINE_{d:0>2}", .{n});
         try std.testing.expect(std.mem.find(u8, exit_wire, needle) != null);
     }
+}
+
+test "flushOwedTranscriptForExit logs dropped owed bytes and exit_transcript_flush on stalled terminal" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "exit-stalled-drop.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal,shutdown");
+
+    const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    const reader: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer reader.close(std.testing.io);
+    const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
+    defer writer.close(std.testing.io);
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = writer,
+            .layout = .{ .rows = 80, .cols = 120, .content_bottom = 76, .divider_top_row = 77, .input_row = 78, .divider_bottom_row = 79, .hint_row = 80 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+    // Commit frame 1 while the pipe has space, then fill the non-blocking pipe
+    // and free one 4 KiB page (so POLLOUT is ready) before painting a >8 KiB
+    // frame that writes partially and queues real owed bytes.
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    var drain_buf: [4096]u8 = undefined;
+    while (std.c.read(reader.handle, &drain_buf, drain_buf.len) > 0) {}
+
+    const filler: [1024]u8 = @splat('x');
+    while (true) {
+        if (std.c.write(writer.handle, &filler, filler.len) <= 0) break;
+    }
+    var partial_room: [4096]u8 = undefined;
+    _ = std.c.read(reader.handle, &partial_room, partial_room.len);
+    var chunk: std.ArrayList(u8) = .empty;
+    defer chunk.deinit(alloc);
+    for (0..120) |_| {
+        try chunk.appendSlice(alloc, "STALLED_EXIT_TAIL_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n");
+    }
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, chunk.items);
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const owed_len = app.shell.totalOwedBytes();
+    try std.testing.expect(owed_len > 0);
+
+    const FastDeadlineClock = struct {
+        var calls: usize = 0;
+        fn now() i64 {
+            calls += 1;
+            // First call sets replay_deadline_ms = 1000 + 1000 = 2000;
+            // second call inside drainOwedBytesUntilWithClock is already past deadline.
+            return if (calls == 1) 1_000 else 2_000;
+        }
+        fn noopFlush(_: *CoordinatorTestApp) !void {}
+    };
+    FastDeadlineClock.calls = 0;
+    app.should_exit = true;
+    Runtime(CoordinatorTestApp).flushOwedTranscriptForExitWithClock(&app, FastDeadlineClock.noopFlush, FastDeadlineClock.now);
+
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+
+    var drop_buf: [64]u8 = undefined;
+    const drop_needle = try std.mem.print(&drop_buf, "owed bytes dropped: deadline owed={d}", .{owed_len});
+    try std.testing.expect(std.mem.find(u8, trace, drop_needle) != null);
+
+    var flush_buf: [128]u8 = undefined;
+    const flush_needle = try std.mem.print(
+        &flush_buf,
+        "exit_transcript_flush frames=0 flow_unwritten={} catchup={} owed_bytes={d}",
+        .{ app.shell.flow_unwritten, app.shell.historyCatchupPending(), owed_len },
+    );
+    try std.testing.expect(std.mem.find(u8, trace, flush_needle) != null);
+}
+
+test "renderFrameAttempt clears assistant_tail_writable when should_exit is set even while stream or pacer is active" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "exit-tail-writable.out", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "partial reply\n");
+
+    // While running with an active stream, assistant_tail_writable stays true.
+    app.main_agent.stream.active = true;
+    app.should_exit = false;
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.notebook.transcript_release.assistant_tail_writable);
+
+    // Once should_exit is set, even with stream.active == true, assistant_tail_writable is cleared.
+    app.should_exit = true;
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(!app.shell.notebook.transcript_release.assistant_tail_writable);
+
+    // Same when stream is inactive but the pacer still holds pending text.
+    app.main_agent.stream.active = false;
+    app.pacer.pending = true;
+    try std.testing.expect(app.pacer.hasPending());
+    app.should_exit = false;
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.notebook.transcript_release.assistant_tail_writable);
+
+    app.should_exit = true;
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(!app.shell.notebook.transcript_release.assistant_tail_writable);
 }
