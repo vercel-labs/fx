@@ -172,9 +172,39 @@ pub const Monitor = struct {
     /// A complete primary device attributes fence was consumed since the last
     /// `takeResponseFence` call.
     saw_response_fence: bool = false,
+    /// True once a DEC mode 2031 color-scheme report (`CSI ? 997 n`) arrived,
+    /// so the macOS Terminal.app appearance watcher is unnecessary.
+    saw_color_scheme_report: bool = false,
+    /// Lazily loaded CoreFoundation observer for `Apple_Terminal` on macOS.
+    appearance_watcher: MacosAppearanceWatcher = .{},
+
+    pub fn deinit(self: *Monitor) void {
+        self.appearance_watcher.deinit();
+    }
 
     pub fn start(self: *Monitor) void {
         self.enabled = true;
+    }
+
+    /// Polls macOS `AppleInterfaceThemeChangedNotification` (for local
+    /// `Apple_Terminal` windows, which ignore DEC mode 2031) and queues an
+    /// `OSC 11` refresh when it fires.
+    pub fn pollSystemAppearance(self: *Monitor) void {
+        if (!self.enabled) return;
+        if (self.saw_color_scheme_report) {
+            self.appearance_watcher.disable();
+            return;
+        }
+        if (!self.appearance_watcher.isActive() and self.query_state != .idle) return;
+        if (self.appearance_watcher.poll()) {
+            debug_trace.logf("theme", "theme_system_appearance_changed", .{});
+            self.noteSystemAppearanceChanged();
+        }
+    }
+
+    fn noteSystemAppearanceChanged(self: *Monitor) void {
+        if (!self.enabled or self.own_background) return;
+        self.theme_dirty = true;
     }
 
     /// Makes the next `takeRearmRequest` due at once, such as after a
@@ -845,6 +875,7 @@ pub const Monitor = struct {
     /// nothing: not an update that waits, not a query in flight, and not the
     /// mode that waits for it (`tests/tla/theme/TerminalColors.tla` NoOwnEcho).
     fn queueRefresh(self: *Monitor, light: bool) void {
+        self.saw_color_scheme_report = true;
         if (self.reportIsOwnEcho()) {
             debug_trace.logf("theme", "theme_report_dropped reason=own_background", .{});
             return;
@@ -987,6 +1018,173 @@ const dark_response = "\x1b[?997;1n";
 const light_response = "\x1b[?997;2n";
 const response_fence = "\x1b[?1;2c";
 const osc11_prefix = "\x1b]11;rgb:";
+
+fn shouldWatchMacosAppearance(
+    term_program: ?[]const u8,
+    tmux: ?[]const u8,
+    ssh_connection: ?[]const u8,
+) bool {
+    const program = term_program orelse return false;
+    return std.mem.eql(u8, program, "Apple_Terminal") and tmux == null and ssh_connection == null;
+}
+
+var macos_appearance_changed = std.atomic.Value(bool).init(false);
+var macos_appearance_token: u8 = 0;
+var macos_appearance_observers: usize = 0;
+
+/// Watches `AppleInterfaceThemeChangedNotification` on macOS using `dlopen`
+/// (matching `native_keychain.zig`, avoiding `linkFramework` so Linux
+/// cross-builds stay self-contained). Never spawned on a thread; drained
+/// non-blockingly from the main event loop.
+const MacosAppearanceWatcher = if (builtin.target.os.tag == .macos and !builtin.is_test) struct {
+    const cf_path = "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation";
+    const notif_name = "AppleInterfaceThemeChangedNotification";
+    const utf8_encoding: u32 = 0x08000100;
+    const deliver_immediately: isize = 4;
+
+    const Callback = *const fn (?*anyopaque, ?*anyopaque, ?*const anyopaque, ?*const anyopaque, ?*const anyopaque) callconv(.c) void;
+    const GetCenterFn = *const fn () callconv(.c) ?*anyopaque;
+    const AddObserverFn = *const fn (*anyopaque, *const anyopaque, Callback, *const anyopaque, ?*const anyopaque, isize) callconv(.c) void;
+    const RemoveObserverFn = *const fn (*anyopaque, *const anyopaque, ?*const anyopaque, ?*const anyopaque) callconv(.c) void;
+    const CreateStringFn = *const fn (?*anyopaque, [*:0]const u8, u32) callconv(.c) ?*const anyopaque;
+    const ReleaseFn = *const fn (*const anyopaque) callconv(.c) void;
+    const RunInModeFn = *const fn (*const anyopaque, f64, u8) callconv(.c) i32;
+
+    const Active = struct {
+        lib: std.DynLib,
+        center: *anyopaque,
+        name: *const anyopaque,
+        default_mode: *const anyopaque,
+        remove_observer: RemoveObserverFn,
+        release: ReleaseFn,
+        run_in_mode: RunInModeFn,
+    };
+
+    state: union(enum) { uninitialized, disabled, active: Active } = .uninitialized,
+
+    fn onNotification(_: ?*anyopaque, _: ?*anyopaque, _: ?*const anyopaque, _: ?*const anyopaque, _: ?*const anyopaque) callconv(.c) void {
+        macos_appearance_changed.store(true, .release);
+    }
+
+    fn isActive(self: *const @This()) bool {
+        return self.state == .active;
+    }
+
+    fn disable(self: *@This()) void {
+        self.deinit();
+        self.state = .disabled;
+    }
+
+    fn deinit(self: *@This()) void {
+        switch (self.state) {
+            .active => |*a| {
+                if (macos_appearance_observers > 0) macos_appearance_observers -= 1;
+                if (macos_appearance_observers == 0) {
+                    a.remove_observer(a.center, &macos_appearance_token, a.name, null);
+                }
+                a.release(a.name);
+                a.lib.close();
+                self.state = .uninitialized;
+            },
+            .uninitialized, .disabled => {},
+        }
+    }
+
+    fn poll(self: *@This()) bool {
+        if (self.state == .uninitialized) self.init();
+        const active = switch (self.state) {
+            .active => |a| a,
+            .uninitialized, .disabled => return false,
+        };
+        _ = active.run_in_mode(active.default_mode, 0.0, 0);
+        return macos_appearance_changed.swap(false, .acq_rel);
+    }
+
+    fn init(self: *@This()) void {
+        if (!shouldWatchMacosAppearance(
+            io_mod.getenv("TERM_PROGRAM"),
+            io_mod.getenv("TMUX"),
+            io_mod.getenv("SSH_CONNECTION"),
+        )) {
+            self.state = .disabled;
+            return;
+        }
+        var lib = std.DynLib.open(cf_path) catch |err| {
+            debug_trace.logf("theme", "theme_appearance_watcher_unavailable step=open err={s}", .{@errorName(err)});
+            self.state = .disabled;
+            return;
+        };
+        const get_center = lib.lookup(GetCenterFn, "CFNotificationCenterGetDistributedCenter") orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        const add_observer = lib.lookup(AddObserverFn, "CFNotificationCenterAddObserver") orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        const remove_observer = lib.lookup(RemoveObserverFn, "CFNotificationCenterRemoveObserver") orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        const create_string = lib.lookup(CreateStringFn, "CFStringCreateWithCString") orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        const release = lib.lookup(ReleaseFn, "CFRelease") orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        const run_in_mode = lib.lookup(RunInModeFn, "CFRunLoopRunInMode") orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        const mode_ptr = lib.lookup(*const *const anyopaque, "kCFRunLoopDefaultMode") orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        const center = get_center() orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        const name = create_string(null, notif_name, utf8_encoding) orelse {
+            lib.close();
+            self.state = .disabled;
+            return;
+        };
+        macos_appearance_changed.store(false, .release);
+        if (macos_appearance_observers == 0) {
+            add_observer(center, &macos_appearance_token, onNotification, name, null, deliver_immediately);
+        }
+        macos_appearance_observers += 1;
+        self.state = .{ .active = .{
+            .lib = lib,
+            .center = center,
+            .name = name,
+            .default_mode = mode_ptr.*,
+            .remove_observer = remove_observer,
+            .release = release,
+            .run_in_mode = run_in_mode,
+        } };
+        debug_trace.logf("theme", "theme_appearance_watcher_started", .{});
+    }
+} else struct {
+    fn isActive(_: *const @This()) bool {
+        return false;
+    }
+    fn disable(_: *@This()) void {}
+    fn deinit(_: *@This()) void {}
+    fn poll(_: *@This()) bool {
+        return false;
+    }
+};
 
 fn forwardByte(byte: u8) FeedResult {
     var forwarded = ForwardBytes{};
@@ -2518,4 +2716,40 @@ test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctr
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=6 reason=escape") != null);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=8 reason=ctrl_c") != null);
     try std.testing.expect(std.mem.find(u8, trace, "decision_fence_csi_candidate_dropped bytes=3 reason=surface_closed") != null);
+}
+
+test "macos appearance watcher gate and refresh request" {
+    try std.testing.expect(shouldWatchMacosAppearance("Apple_Terminal", null, null));
+    try std.testing.expect(!shouldWatchMacosAppearance("ghostty", null, null));
+    try std.testing.expect(!shouldWatchMacosAppearance("rex", null, null));
+    try std.testing.expect(!shouldWatchMacosAppearance(null, null, null));
+    try std.testing.expect(!shouldWatchMacosAppearance("Apple_Terminal", "/tmp/tmux-501/default,1,0", null));
+    try std.testing.expect(!shouldWatchMacosAppearance("Apple_Terminal", null, "1.2.3.4 1234 5.6.7.8 22"));
+
+    var monitor = Monitor{};
+    defer monitor.deinit();
+    monitor.noteSystemAppearanceChanged();
+    try std.testing.expectEqual(@as(?QueryRequest, null), monitor.takeQueryRequest(0));
+
+    monitor.start();
+    monitor.noteOwnBackground(true);
+    monitor.noteSystemAppearanceChanged();
+    try std.testing.expectEqual(@as(?QueryRequest, null), monitor.takeQueryRequest(0));
+
+    monitor.noteOwnBackground(false);
+    // Clear the give-back refresh queued by noteOwnBackground(false).
+    monitor.theme_dirty = false;
+    monitor.noteSystemAppearanceChanged();
+    try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(10).?);
+    for (response_fence) |byte| _ = monitor.feed(byte, 11);
+    try std.testing.expectEqual(QueryRequest.background, monitor.takeQueryRequest(12).?);
+    for ("\x1b]11;rgb:1e1e/1e1e/1e1e\x07" ++ response_fence) |byte| _ = monitor.feed(byte, 13);
+    const update = monitor.takeSettledUpdate().?;
+    try std.testing.expect(!update.light);
+    try std.testing.expectEqual(@as(u8, 0x1e), update.rgb.?.r);
+
+    // Receiving a mode 2031 report records saw_color_scheme_report.
+    try std.testing.expect(!monitor.saw_color_scheme_report);
+    for (light_response) |byte| _ = monitor.feed(byte, 20);
+    try std.testing.expect(monitor.saw_color_scheme_report);
 }

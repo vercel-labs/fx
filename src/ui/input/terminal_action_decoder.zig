@@ -12,6 +12,19 @@ const mouse_report_escape_timeout_ms: i64 = 250;
 /// across multiple reads while still letting a user who pressed Alt+] recover
 /// after a short pause.
 const orphan_control_string_idle_timeout_ms: i64 = 1_500;
+/// How long an unheld bare-Esc `LateMarker(0)` window stays open on composer
+/// surfaces waiting for `[200~`. Set to 6 s (> the 5 s `split=1` stall budget)
+/// so slow links still catch split pastes on the composer without leaving bare
+/// `Esc` intercepting `[` or literal `[200~` indefinitely. `LateMarker(1..4)`
+/// (`ESC [`, `ESC [ 2`, `ESC [ 20`, `ESC [ 200`) is never produced by bare Esc
+/// and does not expire while unheld; active decision/auth surfaces have no
+/// expiry (`no_idle_timeout = true`).
+const late_marker_unheld_timeout_ms: i64 = 6_000;
+/// Hold window for a lone `[` arriving >= 6 s after bare `Esc` closed a
+/// decision/auth card: long enough for a late `split=1` `[200~` paste burst
+/// (arriving in one read / < 30 ms) to enter bracketed paste without submitting,
+/// while keeping a human's lone `[` visible in < 50 ms instead of 1000 ms.
+const closed_decision_late_marker_hold_ms: i64 = 30;
 
 pub fn pasteByteIngress(byte: u8) input_action.TerminalInputIngress {
     return .{ .event = .{ .paste_byte = byte } };
@@ -81,12 +94,14 @@ pub const Decoder = struct {
     /// so a lone Esc, `ESC [`, `ESC [ 2`, `ESC [ 20`, or `ESC [ 200` that
     /// flushes opens a `LateMarker` for the remaining suffix (`[200~`, `200~`,
     /// `00~`, `0~`, or `~`). While unheld (`next == held_from`), it costs no
-    /// timer wakeups and clears immediately on any non-matching byte so plain
-    /// typing is unaffected; once matching suffix bytes are held, a full match
-    /// emits `.paste_start`, while a non-matching byte or `paste_stall_ms`
-    /// (outside decision/auth surfaces) gives the held bytes back as keys. On
-    /// decision/auth surfaces (`no_idle_timeout = true`), held bytes never
-    /// quiet-expire and `Esc`/`Ctrl+C` discards them without leaking digits.
+    /// timer wakeups, clears immediately on any non-matching byte, and on
+    /// non-decision surfaces expires after `late_marker_unheld_timeout_ms`
+    /// (6 s) so bare `Esc` never hides `[` or hijacks literal `[200~` later;
+    /// once matching suffix bytes are held, a full match emits `.paste_start`,
+    /// while a non-matching byte or `paste_stall_ms` (outside decision/auth
+    /// surfaces) gives the held bytes back as keys. On decision/auth surfaces
+    /// (`no_idle_timeout = true`), unheld and held bytes never quiet-expire
+    /// and `Esc`/`Ctrl+C` discards held bytes with a `debug_trace` log.
     const LateMarker = struct {
         const rest = "[200~";
         /// Index in `rest` of the next byte the marker needs, while a window
@@ -100,6 +115,11 @@ pub const Decoder = struct {
         /// When true (decision/auth surface), held suffix bytes never quiet-expire
         /// and `Esc` or `Ctrl+C` discards them instead of replaying raw digits.
         no_idle_timeout: bool = false,
+        /// Set when a decision/auth surface closes while an unheld `LateMarker(0)`
+        /// opened on that surface (e.g. bare `Esc` denied an approval card) so a
+        /// late `split=1` `[200~` burst still enters paste without submitting,
+        /// while a lone `[` flushes after `closed_decision_late_marker_hold_ms`.
+        closed_decision_surface: bool = false,
         /// While held bytes go back as keys: index in `rest` of the next one.
         give_back: ?u8 = null,
         give_back_end: u8 = 0,
@@ -110,7 +130,7 @@ pub const Decoder = struct {
             return .{
                 .next = at,
                 .held_from = at,
-                .until_ms = now_ms + paste_framing.paste_stall_ms,
+                .until_ms = now_ms + late_marker_unheld_timeout_ms,
                 .no_idle_timeout = no_idle_timeout,
             };
         }
@@ -129,6 +149,9 @@ pub const Decoder = struct {
     /// keeping any open `LateMarker` active with normal non-decision timeouts.
     pub fn clearPasteMarkerNoIdleTimeout(self: *Decoder) void {
         self.paste_marker_no_idle_timeout = false;
+        if (self.late_marker.no_idle_timeout and self.late_marker.next != null) {
+            self.late_marker.closed_decision_surface = true;
+        }
         self.late_marker.no_idle_timeout = false;
     }
 
@@ -325,6 +348,8 @@ pub const Decoder = struct {
             }
             if (context.paste_marker_no_idle_timeout) self.paste_marker_no_idle_timeout = true;
             const prior_stage = self.stage;
+            const prior_paste_marker = !escape_parser.isBareEscapeStage(self.stage) and
+                escape_parser.startsPasteStartMarker(self.stage, self.param, self.param2);
             if (self.alt_string_replay.active and escape_parser.isControlStringStage(self.stage)) {
                 if (escape_parser.isControlStringEscapeStage(self.stage)) {
                     if (byte == '\\') {
@@ -410,7 +435,9 @@ pub const Decoder = struct {
             }
 
             if (byte == 0x1b and escape_parser.isBareEscapeStage(self.stage)) {
-                if (escape_parser.isCsiStage(prior_stage)) {
+                if (prior_paste_marker) {
+                    debug_trace.logf("input", "discard pending paste start marker reason=escape", .{});
+                } else if (escape_parser.isCsiStage(prior_stage)) {
                     debug_trace.logf("input", "discard pending control sequence reason=escape", .{});
                 }
                 self.started_ms = context.now_ms;
@@ -864,6 +891,10 @@ pub const Decoder = struct {
         const next = lm.next.?;
         const keep_open = lm.no_idle_timeout or no_idle_timeout;
         if (keep_open) lm.no_idle_timeout = true;
+        if (!lm.holds() and !keep_open and !lm.closed_decision_surface and lm.held_from == 0 and now_ms >= lm.until_ms) {
+            self.late_marker = .{};
+            return false;
+        }
         if (byte == LateMarker.rest[next]) {
             if (next + 1 == LateMarker.rest.len) {
                 debug_trace.logf("input", "paste start marker finished after its start ended", .{});
@@ -871,7 +902,13 @@ pub const Decoder = struct {
                 appendAction(ingress, .paste_start, false, null);
                 return true;
             }
-            if (!lm.holds()) lm.until_ms = now_ms + paste_framing.paste_stall_ms;
+            if (!lm.holds()) {
+                const hold_ms: i64 = if (lm.closed_decision_surface and lm.held_from == 0 and now_ms >= lm.until_ms)
+                    closed_decision_late_marker_hold_ms
+                else
+                    paste_framing.paste_stall_ms;
+                lm.until_ms = now_ms + hold_ms;
+            }
             lm.next = next + 1;
             return true;
         }
@@ -880,6 +917,11 @@ pub const Decoder = struct {
             return false;
         }
         if (keep_open and (byte == 0x1b or byte == 0x03)) {
+            debug_trace.logf(
+                "input",
+                "late paste marker held bytes dropped bytes={d} reason={s}",
+                .{ next - lm.held_from, if (byte == 0x1b) "escape" else "ctrl_c" },
+            );
             self.late_marker = .{};
             ingress.discarded = .before_byte;
             return false;
@@ -2597,4 +2639,210 @@ test "decision surface retains ownership of incomplete CSI sequences across stal
     try std.testing.expect(std.mem.find(u8, trace, "discard pending control sequence reason=escape") != null);
     try std.testing.expect(std.mem.find(u8, trace, "discard pending control sequence reason=ctrl_c") != null);
     try std.testing.expect(std.mem.find(u8, trace, "discard pending control sequence reason=quiet_expiry") != null);
+}
+
+test "unheld LateMarker expires after 6 s on non-decision surfaces so bare Esc does not hide '[' or hijack '[200~hello'" {
+    const timeout_ms: i64 = 30;
+    const unheld_timeout_ms: i64 = late_marker_unheld_timeout_ms;
+    const composer_ctx = struct {
+        fn at(now_ms: i64) input_action.TerminalDecodeContext {
+            return .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+                .paste_marker_no_idle_timeout = false,
+            };
+        }
+    }.at;
+    const decision_ctx = struct {
+        fn at(now_ms: i64) input_action.TerminalDecodeContext {
+            return .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+                .paste_marker_no_idle_timeout = true,
+            };
+        }
+    }.at;
+
+    // 1. Composer: bare Esc -> wait 6 s -> lone '[' decodes immediately (not held 1000 ms).
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, composer_ctx(100));
+        const esc = decoder.flush(130, timeout_ms, false);
+        try std.testing.expectEqual(input_action.Action.escape, esc.event.?.action.action);
+
+        const bracket = decoder.feed('[', composer_ctx(130 + unheld_timeout_ms));
+        try std.testing.expect(bracket.event != null);
+        try std.testing.expectEqual(@as(u8, '['), bracket.event.?.raw.byte);
+        try std.testing.expect(!decoder.hasPending());
+    }
+
+    // 2. Composer: bare Esc -> wait 6 s -> literal "[200~hello" decodes as literal keys, never paste_start.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, composer_ctx(100));
+        _ = decoder.flush(130, timeout_ms, false);
+        var out: [16]u8 = undefined;
+        var out_len: usize = 0;
+        for ("[200~hello") |byte| {
+            const ing = decoder.feed(byte, composer_ctx(130 + unheld_timeout_ms));
+            try std.testing.expect(ing.event != null);
+            try std.testing.expectEqual(@as(u8, byte), ing.event.?.raw.byte);
+            out[out_len] = byte;
+            out_len += 1;
+        }
+        try std.testing.expectEqualStrings("[200~hello", out[0..out_len]);
+    }
+
+    // 3. Composer: bare Esc -> wait 5 s (< 6 s) -> "[200~" STILL opens bracketed paste (split=1 safety).
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, composer_ctx(100));
+        _ = decoder.flush(130, timeout_ms, false);
+        var saw_paste = false;
+        for ("[200~") |byte| {
+            const ing = decoder.feed(byte, composer_ctx(130 + 5_000));
+            if (ing.event) |ev| {
+                if (ev == .action and ev.action.action == .paste_start) saw_paste = true;
+            }
+        }
+        try std.testing.expect(saw_paste);
+    }
+
+    // 4. Decision card closed by bare Esc -> clearPasteMarkerNoIdleTimeout:
+    //    (a) late split=1 "[200~" burst at 30 s still enters paste without submitting;
+    //    (b) lone '[' typed at >= 6 s flushes in 30 ms (not 1000 ms).
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, decision_ctx(100));
+        _ = decoder.flushWithPolicy(130, timeout_ms, false, false, true);
+        decoder.clearPasteMarkerNoIdleTimeout();
+
+        var saw_paste = false;
+        for ("[200~") |byte| {
+            const ing = decoder.feed(byte, composer_ctx(130 + 30_000));
+            if (ing.event) |ev| {
+                if (ev == .action and ev.action.action == .paste_start) saw_paste = true;
+            }
+        }
+        try std.testing.expect(saw_paste);
+    }
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, decision_ctx(100));
+        _ = decoder.flushWithPolicy(130, timeout_ms, false, false, true);
+        decoder.clearPasteMarkerNoIdleTimeout();
+
+        const t_bracket = 130 + unheld_timeout_ms;
+        const bracket = decoder.feed('[', composer_ctx(t_bracket));
+        try std.testing.expect(bracket.event == null);
+        try std.testing.expect(!decoder.flushDueWithPolicy(t_bracket + closed_decision_late_marker_hold_ms - 1, timeout_ms, false));
+        try std.testing.expect(decoder.flushDueWithPolicy(t_bracket + closed_decision_late_marker_hold_ms, timeout_ms, false));
+        const flushed = decoder.flush(t_bracket + closed_decision_late_marker_hold_ms, timeout_ms, false);
+        try std.testing.expectEqual(@as(u8, '['), flushed.event.?.raw.byte);
+    }
+
+    // 5. Composer: LateMarker(1..4) (ESC[, ESC[2, ESC[20, ESC[200) is never produced
+    //    by typing bare Esc and stays open across 7 s / 30 s pauses without submitting.
+    const marker = "\x1b[200~";
+    for (2..marker.len) |split| {
+        var decoder = Decoder{};
+        for (marker[0..split]) |byte| _ = decoder.feed(byte, composer_ctx(100));
+        const flush_t: i64 = if (split == 2) 130 else 100 + paste_framing.paste_stall_ms;
+        _ = decoder.flush(flush_t, timeout_ms, false);
+        var saw_paste = false;
+        for (marker[split..]) |byte| {
+            const ing = decoder.feed(byte, composer_ctx(flush_t + 30_000));
+            if (ing.event) |ev| {
+                if (ev == .action and ev.action.action == .paste_start) saw_paste = true;
+            }
+        }
+        try std.testing.expect(saw_paste);
+    }
+
+    // 6. Active decision surface: unheld LateMarker still has NO expiry even after 60 s.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, decision_ctx(100));
+        _ = decoder.flushWithPolicy(130, timeout_ms, false, false, true);
+        var saw_paste = false;
+        for ("[200~") |byte| {
+            const ing = decoder.feed(byte, decision_ctx(130 + 60_000));
+            if (ing.event) |ev| {
+                if (ev == .action and ev.action.action == .paste_start) saw_paste = true;
+            }
+        }
+        try std.testing.expect(saw_paste);
+    }
+}
+
+test "dropping held LateMarker or partial paste start marker bytes on Esc or Ctrl+C logs debug_trace" {
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../../core/shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "late-marker-drop.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    const decision_ctx = input_action.TerminalDecodeContext{
+        .now_ms = 200,
+        .paste_active = false,
+        .cancel_pending = false,
+        .paste_marker_no_idle_timeout = true,
+    };
+
+    // 1. Held LateMarker bytes ("[" + "2") dropped on Esc.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, decision_ctx);
+        _ = decoder.flushWithPolicy(230, 30, false, false, true);
+        _ = decoder.feed('[', decision_ctx);
+        _ = decoder.feed('2', decision_ctx);
+        _ = decoder.feed(0x1b, decision_ctx);
+    }
+
+    // 2. Held LateMarker bytes ("[" + "2") dropped on Ctrl+C.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, decision_ctx);
+        _ = decoder.flushWithPolicy(230, 30, false, false, true);
+        _ = decoder.feed('[', decision_ctx);
+        _ = decoder.feed('2', decision_ctx);
+        _ = decoder.feed(0x03, decision_ctx);
+    }
+
+    // 3. Pending partial paste start marker ("ESC [ 2") dropped on Ctrl+C.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, decision_ctx);
+        _ = decoder.feed('[', decision_ctx);
+        _ = decoder.feed('2', decision_ctx);
+        _ = decoder.feed(0x03, decision_ctx);
+    }
+
+    // 4. Pending partial paste start marker ("ESC [ 2") dropped on Esc.
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, decision_ctx);
+        _ = decoder.feed('[', decision_ctx);
+        _ = decoder.feed('2', decision_ctx);
+        _ = decoder.feed(0x1b, decision_ctx);
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "late paste marker held bytes dropped bytes=2 reason=escape") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "late paste marker held bytes dropped bytes=2 reason=ctrl_c") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "discard pending paste start marker reason=ctrl_c") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "discard pending paste start marker reason=escape") != null);
 }
