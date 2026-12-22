@@ -335,76 +335,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  behavior:
-    name: Verify ${{ matrix.id }}
-    needs: [seed, candidate]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      max-parallel: 20
-      matrix: ${{ fromJSON(needs.seed.outputs.behavior) }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ inputs.ref }}
-          fetch-depth: 0
-
-      - name: Require native x86_64 host
-        run: test "$(uname -m)" = x86_64
-
-      - name: Setup pinned tools
-        id: setup
-        uses: ./.github/actions/setup-pgso
-        with:
-          zig: "true"
-          bun: "true"
-
-      - name: Install zsh
-        run: |
-          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
-          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
-
-      - name: Install E2E dependencies
-        run: bun install --frozen-lockfile
-        working-directory: tests/e2e
-
-      - name: Download candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/fx-pgso-candidate
-
-      - name: Restore executable mode
-        run: chmod +x "$RUNNER_TEMP/fx-pgso-candidate/candidate/fx" "$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"
-
-      - name: Run assigned behavior scenarios
-        run: |
-          python3 -m scripts.pgso.distributed behavior-shard \
-            --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
-            --output-dir "$RUNNER_TEMP/fx-pgso-behavior-${{ matrix.id }}" \
-            --shard-id "${{ matrix.id }}" \
-            --scenarios "${{ matrix.scenarios }}" \
-            --bun "${{ steps.setup.outputs.bun-bin }}"
-
-      - name: Upload behavior evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: pgso-linux-x86_64-behavior-${{ github.sha }}-${{ matrix.id }}-attempt-${{ github.run_attempt }}
-          overwrite: true
-          path: |
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/manifest.json
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/failure.json
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/logs
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/traces
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/control-check/logs
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/behavior/control-check/traces
-            ${{ runner.temp }}/fx-pgso-behavior-${{ matrix.id }}/driver-logs
-          if-no-files-found: error
-          retention-days: 14
-
   measure:
     name: Measure ${{ matrix.id }}
     needs: [seed, candidate]
@@ -507,6 +437,11 @@ jobs:
         with:
           bun: "true"
 
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
       - name: Install E2E dependencies
         run: bun install --frozen-lockfile
         working-directory: tests/e2e
@@ -548,7 +483,7 @@ jobs:
 
   aggregate:
     name: Aggregate release eligibility
-    needs: [unit-tests, candidate, behavior, differential, measure]
+    needs: [unit-tests, candidate, differential, measure]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -568,12 +503,6 @@ jobs:
           artifact-ids: ${{ needs.candidate.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-candidate
-
-      - name: Download behavior evidence
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: pgso-linux-x86_64-behavior-${{ github.sha }}-*
-          path: ${{ runner.temp }}/fx-pgso-behavior
 
       - name: Download differential evidence
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -606,7 +535,6 @@ jobs:
         run: |
           python3 -m scripts.pgso.distributed aggregate \
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
-            --behavior-dir "$RUNNER_TEMP/fx-pgso-behavior" \
             --differential-dir "$RUNNER_TEMP/fx-pgso-differential" \
             --unit-tests-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
