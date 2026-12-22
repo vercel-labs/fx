@@ -2166,6 +2166,7 @@ pub fn Runtime(comptime App: type) type {
         const ChildRunBase = struct {
             admission: subagent_domain.AdmissionSnapshot,
             system_prompt: []u8,
+            subagent_context: []u8,
             credential: ?credentials.Credential,
         };
 
@@ -2215,19 +2216,27 @@ pub fn Runtime(comptime App: type) type {
             }
             var prompt_arena = std.heap.ArenaAllocator.init(alloc);
             defer prompt_arena.deinit();
-            const system_prompt = try alloc.dupe(u8, try subagent_agent_adapter.childSystemPrompt(
+            const child_prompt = try subagent_agent_adapter.childPrompt(
                 prompt_arena.allocator(),
                 subagent_agent_adapter.childProfile(resolver, child_id),
                 app.promptPolicy(root).system_prompt,
                 try childRole(app, prompt_arena.allocator(), child_id, resolver, turn),
                 overlay,
-            ));
+            );
+            const system_prompt = try alloc.dupe(u8, child_prompt.system_prompt);
             errdefer alloc.free(system_prompt);
+            const subagent_context = try alloc.dupe(u8, child_prompt.subagent_context);
+            errdefer alloc.free(subagent_context);
             const owned_admission = admission.clone(alloc) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 else => error.AdmissionFailed,
             };
-            return .{ .admission = owned_admission, .system_prompt = system_prompt, .credential = credential };
+            return .{
+                .admission = owned_admission,
+                .system_prompt = system_prompt,
+                .subagent_context = subagent_context,
+                .credential = credential,
+            };
         }
 
         /// The instance at the top of child `child_id`'s tree, or the first
@@ -2273,6 +2282,7 @@ pub fn Runtime(comptime App: type) type {
         fn freeChildRunBase(alloc: Allocator, base: *ChildRunBase) void {
             base.admission.deinit(alloc);
             alloc.free(base.system_prompt);
+            alloc.free(base.subagent_context);
             if (base.credential) |*value| value.deinit(alloc);
         }
 
@@ -2314,6 +2324,7 @@ pub fn Runtime(comptime App: type) type {
                 .admission = base.admission,
                 .authority_resolver = resolver,
                 .system_prompt = base.system_prompt,
+                .subagent_context = base.subagent_context,
                 .credential = base.credential,
                 .root_user_intent_context = intent,
                 .root_user_messages = messages,
@@ -2341,6 +2352,7 @@ pub fn Runtime(comptime App: type) type {
                 .admission = base.admission,
                 .authority_resolver = resolver,
                 .system_prompt = base.system_prompt,
+                .subagent_context = base.subagent_context,
                 .credential = base.credential,
             };
         }
@@ -2395,6 +2407,7 @@ pub fn Runtime(comptime App: type) type {
                     if (run.system_prompt.len > 0) run.system_prompt else prompt_policy.system_prompt
                 else
                     prompt_policy.system_prompt,
+                .subagent_context = if (child_run) |run| run.subagent_context else "",
                 .model_prompt_overlay = prompt_policy.modelPromptOverlay(job.model),
                 .skill_catalog = catalog,
                 .skill_bindings = bindings,
@@ -5752,6 +5765,80 @@ test "a turn on a subagent that carries no work id of its parent's run is a root
     other.work_id = try alloc.dupe(u8, "work-0");
     const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), other, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
     try std.testing.expect(config.origin == .root);
+}
+
+test "subagent ChildRun splits and forwards subagent_context for parent and user turns" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+    };
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .provider = .gateway,
+        .rules = .{},
+    });
+    defer admission.deinit(alloc);
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+
+    const root_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, root_job);
+    const root_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), root_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expectEqualStrings("", root_cfg.subagent_context);
+
+    var base = try Runtime(FakeApp).prepareChildRunBase(&app, "worker-1", &resolver, "focus on tests", admission, null, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, base.system_prompt);
+    try std.testing.expect(std.mem.find(u8, base.subagent_context, "<subagent_role>") != null);
+    Runtime(FakeApp).freeChildRunBase(alloc, &base);
+
+    app.main_agent.child_run = try Runtime(FakeApp).prepareOwnTurnRun(&app, "worker-1", &resolver, "focus on tests", admission);
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    const expected_ctx = app.main_agent.child_run.?.subagent_context;
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, app.main_agent.child_run.?.system_prompt);
+    try std.testing.expect(std.mem.find(u8, expected_ctx, "You are the subagent \"worker-1\", started by \"main\".") != null);
+    try std.testing.expect(std.mem.find(u8, expected_ctx, "<subagent_instructions>\nfocus on tests\n</subagent_instructions>") != null);
+
+    app.main_agent.child_run.?.work_id = try alloc.dupe(u8, "work-1");
+    var parent_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, parent_job);
+    parent_job.author = .parent;
+    parent_job.work_id = try alloc.dupe(u8, "work-1");
+    const parent_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), parent_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, parent_cfg.system_prompt);
+    try std.testing.expectEqualStrings(expected_ctx, parent_cfg.subagent_context);
+
+    var user_job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, user_job);
+    user_job.author = .user;
+    const user_cfg = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), user_job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+    try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, user_cfg.system_prompt);
+    try std.testing.expectEqualStrings(expected_ctx, user_cfg.subagent_context);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {

@@ -4651,6 +4651,47 @@ test "empty session_context is skipped without adding a system message or cache 
     }
 }
 
+test "processQueuedPrompt places subagent_context unmarked before SessionStart context" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const hooks_json = try startEventHooksJson(alloc, "SessionStart", "printf '%s' 'session hook note'");
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.static_context_text = "static project context";
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.subagent_context = "<subagent_role>\nworker\n</subagent_role>";
+    var job = fixture.job();
+    job.model = @constCast("anthropic/claude-sonnet-4.6");
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "session-subagent-order";
+
+    try runFakePromptWithLifecycle(&gateway, &deps, config, job, lifecycle);
+    try expectBodyContainsInOrder(&gateway, 0, &.{
+        "static project context",
+        "<subagent_role>",
+        "session hook note",
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[0], .{});
+    defer parsed.deinit();
+    var saw_subagent = false;
+    for (parsed.value.object.get("prompt").?.array.items) |entry| {
+        if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+        if (std.mem.eql(u8, entry.object.get("content").?.string, config.subagent_context)) {
+            try std.testing.expect(entry.object.get("providerOptions") == null);
+            saw_subagent = true;
+        }
+    }
+    try std.testing.expect(saw_subagent);
+}
+
 test "SessionStart reports resume for a session that has history" {
     const alloc = std.testing.allocator;
     var user_fixture = try UserStopFixture.init(alloc);

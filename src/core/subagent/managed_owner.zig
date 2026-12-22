@@ -1178,6 +1178,7 @@ pub const Owner = struct {
         const child = registry.findById(child_id) orelse return error.ChildUnavailable;
         const active = child.active orelse return error.StaleWork;
         if (!std.mem.eql(u8, active.id, work_id)) return error.StaleWork;
+        if (child.phase == phase) return;
         child.phase = phase;
         registry.generation +|= 1;
         try self.state_store.save(self.alloc, registry);
@@ -3621,4 +3622,55 @@ test "a resolution completes while the route closes and reopens" {
     toggler.join();
     resolver.join();
     try std.testing.expect(finished);
+}
+
+test "phaseTransition is a no-op when child is already in the target phase" {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    try registry.appendPersistent(alloc, "child", "reviewer", "", .{
+        .id = @constCast("work-1"),
+        .message = @constCast("check"),
+        .created_at_ms = 1,
+    });
+    try store.save(alloc, registry);
+    const gen_initial = registry.generation;
+
+    var owner = Owner{
+        .alloc = alloc,
+        .children = &parent.children,
+        .state_store = store,
+        .services = undefined,
+        .authority_resolver = undefined,
+        .approvals = undefined,
+    };
+    defer owner.deinit();
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .running);
+    {
+        var after_same = try store.load(alloc);
+        defer after_same.deinit(alloc);
+        try std.testing.expectEqual(gen_initial, after_same.generation);
+        try std.testing.expectEqual(child_state.Phase.running, after_same.findById("child").?.phase);
+    }
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .awaiting_approval);
+    {
+        var after_change = try store.load(alloc);
+        defer after_change.deinit(alloc);
+        try std.testing.expectEqual(gen_initial + 1, after_change.generation);
+        try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_change.findById("child").?.phase);
+    }
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .awaiting_approval);
+    {
+        var after_repeat = try store.load(alloc);
+        defer after_repeat.deinit(alloc);
+        try std.testing.expectEqual(gen_initial + 1, after_repeat.generation);
+        try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_repeat.findById("child").?.phase);
+    }
 }
