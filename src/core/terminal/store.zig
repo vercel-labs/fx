@@ -2602,6 +2602,7 @@ pub const DurableSession = struct {
     state: ?session_child_store.SessionChildCapability,
     record: Record,
     journal: ?session_child_store.ManagedFile,
+    journal_hasher: ?std.crypto.hash.sha2.Sha256 = null,
     registered: bool = false,
 
     pub fn create(profile: *ProfileStore, input: CreateInput) !DurableSession {
@@ -2761,6 +2762,7 @@ pub const DurableSession = struct {
             .state = state.*,
             .record = record,
             .journal = journal,
+            .journal_hasher = .init(.{}),
         };
     }
 
@@ -2789,6 +2791,7 @@ pub const DurableSession = struct {
         }
         if (self.journal) |*journal| journal.deinit();
         self.journal = null;
+        self.journal_hasher = null;
         var proofs = try self.profile.open_capability(
             self.record.owner_session_id,
             true,
@@ -2827,6 +2830,7 @@ pub const DurableSession = struct {
         if (!is_completed(self.record.lifecycle)) return;
         if (self.journal) |*journal| journal.deinit();
         self.journal = null;
+        self.journal_hasher = null;
         if (self.state) |*state| state.deinit();
         self.state = null;
     }
@@ -2944,6 +2948,11 @@ pub const DurableSession = struct {
             error.CapacityExceeded => {
                 self.evict_live_covered_journals() catch
                     return error.CapacityExceeded;
+                retained_after = std.math.add(
+                    u64,
+                    self.record.journal_payload_bytes,
+                    appended_len,
+                ) catch return error.CapacityExceeded;
                 try self.profile.ensure_profile_capacity(
                     appended_len,
                     self.record.session_id,
@@ -3087,6 +3096,7 @@ pub const DurableSession = struct {
         self.profile.alloc.free(previous_files);
         if (self.journal) |*previous| previous.deinit();
         self.journal = journal;
+        self.journal_hasher = .init(.{});
         journal_owned = false;
         self.retry_journal_cleanup() catch |err| debug_trace.logf(
             "terminal_store",
@@ -3108,12 +3118,14 @@ pub const DurableSession = struct {
     ) !void {
         const alloc = self.profile.alloc;
         const previous_files = self.record.journal_files;
+        const previous_file_bytes = previous_files[previous_files.len - 1].payload_bytes;
         var working = try alloc.dupe(JournalFile, previous_files);
         var working_owned = true;
         defer if (working_owned) alloc.free(working);
 
         var replacement: ?session_child_store.ManagedFile = null;
         var replacement_name: ?[]u8 = null;
+        var wrote_in_place = false;
         defer if (replacement_name) |name| alloc.free(name);
         self.write_journal_chunk(
             bytes,
@@ -3123,6 +3135,7 @@ pub const DurableSession = struct {
             &working_owned,
             &replacement,
             &replacement_name,
+            &wrote_in_place,
         ) catch |err| {
             if (replacement) |*file| file.deinit();
             if (err != error.InjectedCrash) {
@@ -3144,6 +3157,15 @@ pub const DurableSession = struct {
                             );
                         };
                     }
+                } else if (wrote_in_place) {
+                    if (self.journal) |*journal| {
+                        // Best-effort trim of uncommitted bytes; dropping the open
+                        // handle forces rotation to a fresh segment on next append (R3.1).
+                        journal.truncate(previous_file_bytes) catch {};
+                        journal.deinit();
+                        self.journal = null;
+                        self.journal_hasher = null;
+                    }
                 }
             }
             return err;
@@ -3159,6 +3181,7 @@ pub const DurableSession = struct {
         working_owned: *bool,
         replacement: *?session_child_store.ManagedFile,
         replacement_name: *?[]u8,
+        wrote_in_place: *bool,
     ) !void {
         const alloc = self.profile.alloc;
         const resumes_reopened_journal = self.journal == null;
@@ -3189,7 +3212,6 @@ pub const DurableSession = struct {
                 .terminal_state,
                 name,
             );
-            try replacement.*.?.sync();
             if (resumes_reopened_journal) {
                 debug_trace.logf(
                     "terminal_store",
@@ -3210,6 +3232,7 @@ pub const DurableSession = struct {
             value
         else
             return error.TerminalStoreFailed;
+        if (replacement.* == null) wrote_in_place.* = true;
         try file.writeAll(bytes);
         try file.sync();
         if (self.profile.options.fail_at == .after_journal_sync) {
@@ -3229,10 +3252,13 @@ pub const DurableSession = struct {
         ) catch return error.CapacityExceeded;
         extent.range.end.offset = next_offset;
         extent.payload_bytes = next_file_bytes;
-        extent.checksum = try self.journal_checksum(
-            extent.file_id,
-            next_file_bytes,
-        );
+        var next_hasher = if (replacement.* != null)
+            std.crypto.hash.sha2.Sha256.init(.{})
+        else
+            self.journal_hasher orelse return error.TerminalStoreFailed;
+        next_hasher.update(bytes);
+        var digest_hasher = next_hasher;
+        digest_hasher.final(&extent.checksum);
 
         const previous_output_cursor = self.record.output_cursor;
         const previous_journal_bytes = self.record.journal_payload_bytes;
@@ -3263,28 +3289,7 @@ pub const DurableSession = struct {
             self.journal = new_file;
             replacement.* = null;
         }
-    }
-
-    fn journal_checksum(
-        self: *DurableSession,
-        file_id: u64,
-        expected_bytes: u64,
-    ) !contracts.CheckpointChecksum {
-        const alloc = self.profile.alloc;
-        const name = try journal_name(alloc, self.record.session_id, file_id);
-        defer alloc.free(name);
-        var file = try (try self.state_capability()).openFileReadOnly(
-            alloc,
-            .terminal_state,
-            name,
-        );
-        defer file.deinit();
-        const max_bytes = std.math.cast(usize, expected_bytes) orelse
-            return error.CapacityExceeded;
-        const contents = try file.readToEnd(alloc, max_bytes + 1);
-        defer alloc.free(contents);
-        if (contents.len != max_bytes) return error.CorruptJournalSegment;
-        return contracts.checkpoint_checksum(contents);
+        self.journal_hasher = next_hasher;
     }
 
     pub fn read(
@@ -5306,6 +5311,7 @@ pub const DurableSession = struct {
         if (retained.len == 0) {
             if (self.journal) |*journal| journal.deinit();
             self.journal = null;
+            self.journal_hasher = null;
         }
         try self.retry_journal_cleanup();
     }
@@ -8022,6 +8028,132 @@ test "live quota evicts only journal segments covered by the pinned checkpoint" 
     try std.testing.expectError(
         error.CapacityExceeded,
         session.check_resize_capacity(.{ .rows = 100, .columns = 100 }),
+    );
+}
+
+test "profile quota eviction of active session's covered journals recomputes retained_after" {
+    const alloc = std.testing.allocator;
+    const reserve = try checkpoint_reserve_bytes(.{ .rows = 24, .columns = 80 });
+    var options = test_options();
+    options.per_session_limit = reserve + 64 * 1024;
+    options.profile_limit = 2 * reserve + 12 * 1024;
+    options.segment_bytes = 1024;
+    var fixture = try TestStoreFixture.init(alloc, options);
+    defer fixture.deinit();
+
+    var session_a = try fixture.create("terminal-profile-quota-a");
+    defer session_a.deinit();
+    var session_b = try fixture.create("terminal-profile-quota-b");
+    defer session_b.deinit();
+
+    const block: [1000]u8 = @splat('x');
+    for (0..10) |index| try session_a.append(&block, @intCast(index + 2));
+    const payload = "checkpoint";
+    try session_a.store_checkpoint(.{
+        .engine_schema_revision = 1,
+        .applied_cursor = session_a.record.output_cursor,
+        .payload_len = payload.len,
+        .checksum = contracts.checkpoint_checksum(payload),
+    }, payload, 20);
+
+    // Fits inside per_session_limit, exceeds profile_limit, so eviction runs in
+    // the `ensure_profile_capacity` fallback path and must keep retained_after aligned.
+    const additional: [5000]u8 = @splat('y');
+    try session_a.append(&additional, 21);
+    try std.testing.expectEqual(@as(u64, 10_000 - 9 * 1024 + 5000), session_a.record.journal_payload_bytes);
+    try std.testing.expect(session_a.record.raw_gap != null);
+}
+
+test "incremental journal checksum matches sha256 and rolls back on in-place save failure" {
+    const alloc = std.testing.allocator;
+    var options = test_options();
+    options.segment_bytes = 8;
+    var fixture = try TestStoreFixture.init(alloc, options);
+    defer fixture.deinit();
+
+    const FailOnce = struct {
+        armed: bool = false,
+
+        fn syncFile(raw: ?*anyopaque, file: std.Io.File) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.armed) {
+                self.armed = false;
+                return error.InjectedRecordSyncFailure;
+            }
+            try file.sync(io_mod.getIo());
+        }
+    };
+    var fail: FailOnce = .{};
+
+    var session = try fixture.create("terminal-inc-sha");
+    defer session.deinit();
+    {
+        var owner_dir = try fixture.profile.sessions_dir.dir.openDir(
+            io_mod.getIo(),
+            "terminal-store-owner",
+            .{ .iterate = true, .follow_symlinks = false },
+        );
+        defer owner_dir.close(io_mod.getIo());
+        const display_path = try session_layout.sessionDirPath(
+            alloc,
+            fixture.profile.display_sessions_path,
+            "terminal-store-owner",
+        );
+        defer alloc.free(display_path);
+        if (session.state) |*old| old.deinit();
+        session.state = null;
+        session.state = try session_child_store.SessionChildCapability.initForTesting(
+            alloc,
+            owner_dir,
+            display_path,
+            .writable,
+            .{ .replace_ops = .{ .ctx = &fail, .sync_file = FailOnce.syncFile } },
+        );
+    }
+
+    try session.append("a", 2);
+    try session.append("b", 3);
+    try std.testing.expectEqual(@as(usize, 1), session.record.journal_files.len);
+    try std.testing.expectEqualSlices(
+        u8,
+        &contracts.checkpoint_checksum("ab"),
+        &session.record.journal_files[0].checksum,
+    );
+
+    // Fail save_record on an in-place append; the segment must be truncated back
+    // to 2 bytes and the open handle dropped so the next append rotates cleanly.
+    fail.armed = true;
+    try std.testing.expectError(error.TerminalStoreFailed, session.append("bad", 4));
+    try std.testing.expect(session.journal == null);
+    try std.testing.expect(session.journal_hasher == null);
+    try std.testing.expectEqual(@as(u64, 2), session.record.journal_payload_bytes);
+    const first_name = try journal_name(alloc, session.record.session_id, 1);
+    defer alloc.free(first_name);
+    var first_file = try (try session.state_capability()).openFileReadOnly(
+        alloc,
+        .terminal_state,
+        first_name,
+    );
+    defer first_file.deinit();
+    try std.testing.expectEqual(@as(u64, 2), (try first_file.stat()).size);
+
+    try session.append("cd", 5);
+    try session.append("efghijkl", 6);
+    try std.testing.expectEqual(@as(usize, 3), session.record.journal_files.len);
+    try std.testing.expectEqualSlices(
+        u8,
+        &contracts.checkpoint_checksum("ab"),
+        &session.record.journal_files[0].checksum,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        &contracts.checkpoint_checksum("cdefghij"),
+        &session.record.journal_files[1].checksum,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        &contracts.checkpoint_checksum("kl"),
+        &session.record.journal_files[2].checksum,
     );
 }
 
