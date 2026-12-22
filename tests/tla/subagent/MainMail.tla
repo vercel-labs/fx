@@ -11,10 +11,13 @@
 (* src/core/agent/worker_runtime.zig). The turn takes its joined mail at   *)
 (* each boundary (`takeSteeringBoundaryIntoInner`); a final boundary that  *)
 (* finds none closes the turn. When the turn finishes, mail left for it    *)
-(* waits for the next turn (`finishProcessing`), and the host starts one   *)
-(* turn for the oldest waiting mail (the loop after `runAskTurn`;          *)
-(* `runReportTurns` in src/acp/prompt.zig). ACP never marks its turns, so  *)
-(* its mail always waits: Joins = FALSE.                                   *)
+(* waits for the next turn (`finishProcessing`). When turns are marked     *)
+(* (`Marks`), starting the next turn (`NextTurn`) absorbs a bounded prefix *)
+(* of eligible trailing mail (`absorbContinuationsLocked` in               *)
+(* src/core/agent/worker_runtime.zig) into that turn. ACP never marks its  *)
+(* turns (`Joins = FALSE`), and drains a bounded batch of waiting reports  *)
+(* together into one unmarked turn (`takeQueuedReportBatch` in             *)
+(* src/acp/server.zig, `runReportTurns` in src/acp/prompt.zig).            *)
 (*                                                                         *)
 (* `wait` (`Runtime.waitForMail` in src/core/subagent/tool_host.zig) wakes *)
 (* on any waiting mail. It says the mail follows only when some of it      *)
@@ -312,7 +315,13 @@ HangUp ==
   /\ hung' = turns
   /\ UNCHANGED <<loop, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
-\* Between turns, the oldest waiting mail starts main's next turn.
+\* Between turns, the oldest waiting mail starts main's next turn. When turns
+\* are marked, a bounded prefix of the waiting mail behind it (same author,
+\* eligible, within `max_absorbed_continuations` and `max_absorbed_bytes`) is
+\* absorbed into that turn (`absorbContinuationsLocked`); when a cap or boundary
+\* stops absorption early, the rest stays at t = 0. When Joins is FALSE (ACP),
+\* the host drains a bounded prefix atomically into one unmarked turn
+\* (`takeQueuedReportBatch` in src/acp/server.zig).
 NextTurn ==
   /\ turn = 0
   /\ turns > 0
@@ -325,8 +334,18 @@ NextTurn ==
   /\ turns' = turns + 1
   /\ open' = TRUE
   /\ marked' = Marks
-  /\ queue' = Tail(queue)
-  /\ Read(<<Head(queue).m>>, turns + 1)
+  /\ IF Marks
+     THEN LET tail == Tail(queue)
+          IN /\ \E n \in 0..Len(tail) :
+                  queue' = [i \in DOMAIN tail |->
+                              IF i <= n THEN [m |-> tail[i].m, t |-> turns + 1] ELSE tail[i]]
+             /\ Read(<<Head(queue).m>>, turns + 1)
+     ELSE IF ~Joins
+     THEN \E k \in 1..Len(queue) :
+            /\ queue' = SubSeq(queue, k + 1, Len(queue))
+            /\ Read(Mails(SubSeq(queue, 1, k)), turns + 1)
+     ELSE /\ queue' = Tail(queue)
+          /\ Read(<<Head(queue).m>>, turns + 1)
   /\ UNCHANGED <<loop, hung, posted, due, aborted, waits, uncommitted, owed, hand>>
 
 \* `wait` wakes on waiting mail and says whether it follows. Its return

@@ -651,6 +651,12 @@ const AcpContext = struct {
     /// lock when it starts. Null for a prompt's own context, which reads the
     /// session's: a prompt and a switch of the provider never overlap.
     route: ?*ModelRoute = null,
+    /// Trailing reports from `server.takeQueuedReportBatch`, borrowed from
+    /// `runReportTurns` for the duration of one `processAgentPrompt` call and
+    /// cleared via `defer` before `batch.deinit`. Yielded once as intact
+    /// `SteeringMessage` items on the first `.model` boundary so each keeps its
+    /// own frame (`agent_frame.reportSender`) while `job.turn_id` stays 0.
+    pending_batch_steering: []const server.QueuedReport = &.{},
 
     /// What this turn reads of the session's model route.
     fn routeView(self: *const AcpContext, session: *const server.ActiveSessionState) RouteView {
@@ -4394,6 +4400,26 @@ fn takeSteeringBoundary(
         server.releaseSteeringInterrupt(ctx.state);
         return .none;
     }
+    if (kind == .model and ctx.pending_batch_steering.len > 0) {
+        const pending = ctx.pending_batch_steering;
+        const messages = try arena.alloc(worker_runtime.SteeringMessage, pending.len);
+        var copied: usize = 0;
+        errdefer {
+            for (messages[0..copied]) |message| arena.free(message.text);
+            arena.free(messages);
+        }
+        for (pending, messages) |entry, *message| {
+            const text = try arena.dupe(u8, entry.prompt.prompt);
+            message.* = .{
+                .text = text,
+                .author = entry.prompt.author,
+                .input_id = entry.prompt.input_id,
+            };
+            copied += 1;
+        }
+        ctx.pending_batch_steering = &.{};
+        return .{ .continue_turn = messages };
+    }
     const close_if_empty = kind == .finalizing;
     if (comptime host_target.is_wasm) {
         server.noteSteeringBoundary(ctx.state);
@@ -4474,6 +4500,71 @@ fn takeSteeringBoundary(
         message.* = .{ .text = text, .input_id = v2_input_id };
     }
     return .{ .continue_turn = messages };
+}
+
+test "takeSteeringBoundary yields pending_batch_steering as intact child frames once" {
+    const agent_frame = @import("../core/shared/agent_frame.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const prompt_alloc = std.heap.c_allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    state.active_session.?.steering.open(alloc);
+
+    const frames = [_][]const u8{
+        agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"one\"}\n",
+        agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c2\",\"work_id\":\"w2\",\"outcome\":\"completed\",\"output\":\"two\"}\n",
+    };
+    for (frames) |frame| {
+        const text = try prompt_alloc.dupe(u8, frame);
+        errdefer prompt_alloc.free(text);
+        try state.worker.postMail(prompt_alloc, .{
+            .prompt = text,
+            .images = &.{},
+            .model = &.{},
+            .api_key = &.{},
+            .permission_mode = .ask,
+            .history = &.{},
+            .grants = &.{},
+            .author = .child,
+            .mail = .report,
+        });
+    }
+
+    var batch = server.takeQueuedReportBatch(&state);
+    defer batch.deinit(prompt_alloc);
+    const entries = batch.slice();
+    try std.testing.expectEqual(@as(usize, 2), entries.len);
+    try std.testing.expect(!state.worker.isProcessing());
+
+    const lead_sender = (try agent_frame.reportSender(alloc, entries[0].prompt.prompt)) orelse return error.TestExpectedReportSender;
+    defer lead_sender.deinit();
+    try std.testing.expectEqualStrings("c1", lead_sender.value.child_id);
+    try std.testing.expectEqualStrings("w1", lead_sender.value.work_id);
+
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    ctx.pending_batch_steering = entries[1..];
+    defer ctx.pending_batch_steering = &.{};
+
+    const first = try takeSteeringBoundary(@ptrCast(&ctx), alloc, 0, .model);
+    const messages = switch (first) {
+        .continue_turn => |items| items,
+        else => return error.TestExpectedContinueTurn,
+    };
+    try std.testing.expectEqual(@as(usize, 1), messages.len);
+    try std.testing.expectEqual(types.MessageAuthor.child, messages[0].author);
+    try std.testing.expectEqual(@as(usize, 0), ctx.pending_batch_steering.len);
+
+    const second_sender = (try agent_frame.reportSender(alloc, messages[0].text)) orelse return error.TestExpectedReportSender;
+    defer second_sender.deinit();
+    try std.testing.expectEqualStrings("c2", second_sender.value.child_id);
+    try std.testing.expectEqualStrings("w2", second_sender.value.work_id);
+
+    if (comptime !host_target.is_wasm) {
+        try std.testing.expect((try takeSteeringBoundary(@ptrCast(&ctx), alloc, 0, .model)) == .none);
+    }
 }
 
 /// The host closes steering when the user cancels the turn, and the
@@ -5858,13 +5949,16 @@ fn runReportTurns(
                 continue;
             },
         }
-        const next = state.worker.takeQueuedPrompt(std.heap.c_allocator) orelse continue;
-        defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, next);
-        var answered = server.takeReportCall(state);
-        defer if (answered) |*call| call.deinit(std.heap.c_allocator);
-        const call_id = if (answered) |call| call.call_id else "";
-        if (answered) |call| if (call.call_id.len > 0) {
-            ctx.sendReportUpdate(call.call_id, next.prompt) catch |err| {
+        var batch = server.takeQueuedReportBatch(state);
+        defer batch.deinit(std.heap.c_allocator);
+        const entries = batch.slice();
+        if (entries.len == 0) continue;
+        const lead = &entries[0];
+        const call_id = if (lead.call) |call| call.call_id else "";
+        for (entries) |entry| {
+            const call = entry.call orelse continue;
+            if (call.call_id.len == 0) continue;
+            ctx.sendReportUpdate(call.call_id, entry.prompt.prompt) catch |err| {
                 debug_trace.logf("acp", "report update not sent call_id={s} err={s}", .{ call.call_id, @errorName(err) });
             };
             // A hook client learns how the work ended, as it learned it began.
@@ -5878,7 +5972,7 @@ fn runReportTurns(
                     .failed, .interrupted, .lost => .failed,
                 },
             } });
-        };
+        }
         if (session.sink.keeps(.turns)) {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -5900,8 +5994,8 @@ fn runReportTurns(
         sign_in.apply(&job);
         job.grants = report_grants;
         job.turn_id = 0;
-        job.prompt = next.prompt;
-        job.author = next.author;
+        job.prompt = lead.prompt.prompt;
+        job.author = lead.prompt.author;
         job.delivery = .continuation;
         job.images = &.{};
         job.authorized_image_catalog = image_catalog;
@@ -5911,7 +6005,11 @@ fn runReportTurns(
         job.unversioned_history_count = session.session_rt.unversionedHistoryEnd();
         // A report's turn is a new turn: it resumes nothing of the first one.
         job.resumed = .{};
-        debug_trace.eventf("mailbox", "acp_next_turn", .{}, "author={s} call_id={s}", .{ @tagName(next.author), call_id });
+        // Keep each batched report frame intact for `agent_frame.reportSender`
+        // by yielding `entries[1..]` at boundary 0; cleared before `batch.deinit`.
+        ctx.pending_batch_steering = entries[1..];
+        defer ctx.pending_batch_steering = &.{};
+        debug_trace.eventf("mailbox", "acp_next_turn", .{}, "author={s} call_id={s} count={d}", .{ @tagName(lead.prompt.author), call_id, entries.len });
         const report_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, deps, null, .{
             .view = state.lifecycle_view,
             .scope = .{

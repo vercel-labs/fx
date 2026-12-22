@@ -328,6 +328,13 @@ pub const PromptDelivery = union(enum) {
     }
 };
 
+/// Maximum trailing `.continuation` prompts absorbed into a starting turn
+/// (`RULES.md` R3.7).
+pub const max_absorbed_continuations: usize = 32;
+/// Maximum combined prompt bytes of trailing `.continuation` prompts absorbed
+/// into a starting turn (`RULES.md` R3.7).
+pub const max_absorbed_bytes: usize = 256 * 1024;
+
 pub const SteeringBoundaryKind = enum {
     model,
     cancelled,
@@ -1313,6 +1320,13 @@ pub const WorkerRuntime = struct {
     handed_off_turn_id: u64 = 0,
     /// When true, queued work will not start.
     turn_start_held: bool = false,
+    /// Active `beginBatch` nesting depth. While non-zero, prompt/work admission
+    /// waits and `enqueuePromptLocked` defers `worker_cond.broadcast` until the
+    /// outermost `endBatch`. Guarded by `worker_mutex`.
+    batch_depth: u32 = 0,
+    /// Set when `enqueuePromptLocked` deferred a wake while `batch_depth > 0`.
+    /// Guarded by `worker_mutex`.
+    batch_woke: bool = false,
     /// Set once by `closeQueueForExit`, or earlier by `closeQueueForExitDecision`: no queued prompt starts or
     /// joins the running turn from then on, so every prompt the exit counted stays unsent. The worker waits
     /// until the exit stops it. Guarded by `worker_mutex`.
@@ -2420,6 +2434,31 @@ pub const WorkerRuntime = struct {
         return prompt;
     }
 
+    /// Takes the oldest queued prompt when it is an eligible `.continuation`
+    /// written by `lead_author` whose prompt fits within `remaining_bytes`.
+    /// Null when empty or when the head does not match. The caller owns the
+    /// returned prompt (`freeQueuedPrompt`).
+    pub fn takeNextContinuationIfMatching(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        lead_author: MessageAuthor,
+        remaining_bytes: usize,
+    ) ?QueuedPrompt {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.queued_prompts.items.len == 0) return null;
+        const head = self.queued_prompts.items[0];
+        if (!head.delivery.isContinuation() or !sameTurnSteeringEligible(head)) return null;
+        if (head.author != lead_author or head.prompt.len > remaining_bytes) return null;
+        const prompt = self.queued_prompts.orderedRemove(0);
+        if (self.queued_prompts.items.len == 0) {
+            types.freeHistoryTurnSlice(alloc, self.queued_history);
+            self.queued_history = &.{};
+        }
+        debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = prompt.turn_id }, "worker={x} mail={s} remaining={d}", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
+        return prompt;
+    }
+
     /// Drops the queued prompts for which `drop` answers true, oldest first,
     /// and keeps the others in their order. `drop` gets each prompt's place in
     /// the queue as it stood on entry. It runs under the queue's lock, so it
@@ -2469,7 +2508,7 @@ pub const WorkerRuntime = struct {
     pub fn takeQueuedPromptForTurn(self: *WorkerRuntime, alloc: std.mem.Allocator, turn_id: u64) ?QueuedPrompt {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
-        if (self.queued_prompts.items.len == 0 or self.worker_processing or self.worker_stop_requested or self.exit_queue_closed) return null;
+        if (self.queued_prompts.items.len == 0 or self.batch_depth > 0 or self.worker_processing or self.worker_stop_requested or self.exit_queue_closed) return null;
         const prompt = self.queued_prompts.orderedRemove(0);
         if (self.queued_prompts.items.len == 0) {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
@@ -2483,7 +2522,8 @@ pub const WorkerRuntime = struct {
         self.beginActiveTurnLocked(turn_id);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
-        debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len });
+        const absorbed = self.absorbContinuationsLocked(turn_id, prompt.author);
+        debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true absorbed={d}", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len, absorbed });
         return prompt;
     }
 
@@ -3055,7 +3095,11 @@ pub const WorkerRuntime = struct {
             "prompt_bytes={d} queue_depth={d} fast_mode={s} effort={s}",
             .{ queued.prompt.len, self.queuedWorkCountLocked(), if (queued.agent_settings.fast_mode) "true" else "false", queued.agent_settings.effort.label() },
         );
-        self.worker_cond.broadcast(io_mod.getIo());
+        if (self.batch_depth > 0) {
+            self.batch_woke = true;
+        } else {
+            self.worker_cond.broadcast(io_mod.getIo());
+        }
     }
 
     pub fn hasPendingPlainSteering(self: *WorkerRuntime) bool {
@@ -3428,6 +3472,31 @@ pub const WorkerRuntime = struct {
         self.turn_start_held = false;
         debug_trace.logf("worker", "turn start hold released", .{});
         self.worker_cond.broadcast(io_mod.getIo());
+    }
+
+    /// Holds prompt/work admission and defers `worker_cond.broadcast` calls in
+    /// `enqueuePromptLocked` until the matching `endBatch`, so a ready batch of
+    /// deliveries wakes the worker once with all of them queued. Calls may nest
+    /// and must be paired with `endBatch`.
+    pub fn beginBatch(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.batch_depth += 1;
+    }
+
+    /// Ends a batch opened by `beginBatch`, broadcasting once when the
+    /// outermost batch closes and any item was enqueued (or queued work waited
+    /// on the batch).
+    pub fn endBatch(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        std.debug.assert(self.batch_depth > 0);
+        self.batch_depth -= 1;
+        if (self.batch_depth == 0) {
+            const should_wake = self.batch_woke or self.queued_prompts.items.len > 0 or self.queued_context_compaction != null;
+            self.batch_woke = false;
+            if (should_wake) self.worker_cond.broadcast(io_mod.getIo());
+        }
     }
 
     /// The longest mail, or a prompt the user typed, that missed a turn waits
@@ -3988,7 +4057,7 @@ pub const WorkerRuntime = struct {
             // Leftover steering is not work: with only that queued, wait on.
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
-            if (!((self.queued_prompts.items.len == 0 or self.turn_start_held or self.switchHeldLocked() or self.exit_queue_closed or
+            if (!((self.queued_prompts.items.len == 0 or self.batch_depth > 0 or self.turn_start_held or self.switchHeldLocked() or self.exit_queue_closed or
                 gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
@@ -4012,7 +4081,7 @@ pub const WorkerRuntime = struct {
             if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
             const gate_ms = self.commitGateRemainingMsLocked();
             if (!(((self.queued_prompts.items.len == 0 and
-                self.queued_context_compaction == null) or self.turn_start_held or
+                self.queued_context_compaction == null) or self.batch_depth > 0 or self.turn_start_held or
                 self.switchHeldLocked() or self.exit_queue_closed or gate_ms != null or self.stopsForRestart()) and
                 !self.worker_stop_requested)) break;
             self.worker_processing = false;
@@ -4068,7 +4137,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
-        if (self.queued_prompts.items.len == 0 or
+        if (self.queued_prompts.items.len == 0 or self.batch_depth > 0 or
             self.turn_start_held or self.switchHeldLocked() or self.exit_queue_closed or
             self.worker_stop_requested or self.commitGateRemainingMsLocked() != null or
             self.stopsForRestart())
@@ -4083,7 +4152,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.hands_back_leftover_feedback) self.handBackLeftoverFeedbackLocked(alloc);
         if ((self.queued_prompts.items.len == 0 and
-            self.queued_context_compaction == null) or self.turn_start_held or
+            self.queued_context_compaction == null) or self.batch_depth > 0 or self.turn_start_held or
             self.switchHeldLocked() or self.exit_queue_closed or self.worker_stop_requested or
             self.commitGateRemainingMsLocked() != null or self.stopsForRestart())
         {
@@ -4119,8 +4188,33 @@ pub const WorkerRuntime = struct {
         return .{ .prompt = prompt };
     }
 
+    /// Marks the contiguous prefix of eligible trailing `.continuation` prompts
+    /// matching `lead_author` as belonging to `turn_id`, stopping at the first
+    /// prompt that needs its own turn, carries a pending stop
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn), or exceeds
+    /// `max_absorbed_continuations` or `max_absorbed_bytes` so none passes it
+    /// (`RULES.md` R3.7). Matching `lead_author` stops at `prompt.author != lead_author`
+    /// because `session_adapter.zig` `takenReportData` omits `author == .child`
+    /// on `.steering` when writing `child_report` markers. Caller holds `worker_mutex`.
+    fn absorbContinuationsLocked(self: *WorkerRuntime, turn_id: u64, lead_author: MessageAuthor) usize {
+        var absorbed: usize = 0;
+        var absorbed_bytes: usize = 0;
+        for (self.queued_prompts.items) |*prompt| {
+            if (absorbed >= max_absorbed_continuations) break;
+            if (!prompt.delivery.isContinuation() or !sameTurnSteeringEligible(prompt.*)) break;
+            if (prompt.author != lead_author) break;
+            if (self.stoppedTurnIndexLocked(prompt.turn_id) != null) break;
+            if (absorbed_bytes +| prompt.prompt.len > max_absorbed_bytes) break;
+            prompt.delivery = .{ .active_turn = turn_id };
+            absorbed += 1;
+            absorbed_bytes +|= prompt.prompt.len;
+        }
+        if (absorbed > 0) debug_trace.eventf("worker", "continuations_absorbed", .{ .turn_id = turn_id }, "count={d} bytes={d}", .{ absorbed, absorbed_bytes });
+        return absorbed;
+    }
+
     fn takeNextPromptLocked(self: *WorkerRuntime, alloc: std.mem.Allocator) !?QueuedPrompt {
-        if (self.worker_stop_requested or self.exit_queue_closed or self.queued_prompts.items.len == 0) return null;
+        if (self.worker_stop_requested or self.exit_queue_closed or self.batch_depth > 0 or self.queued_prompts.items.len == 0) return null;
 
         const queued = self.queued_prompts.items[0];
         const transfer_history = self.queued_prompts.items.len == 1;
@@ -4190,13 +4284,7 @@ pub const WorkerRuntime = struct {
         self.direct_steering_closed = false;
         // A turn takes in the messages waiting right behind it, in order, up
         // to the first prompt that needs a turn of its own, so none passes it.
-        var absorbed: usize = 0;
-        for (self.queued_prompts.items) |*prompt| {
-            if (!prompt.delivery.isContinuation() or !sameTurnSteeringEligible(prompt.*)) break;
-            prompt.delivery = .{ .active_turn = job.turn_id };
-            absorbed += 1;
-        }
-        if (absorbed > 0) debug_trace.eventf("worker", "continuations_absorbed", .{ .turn_id = job.turn_id }, "count={d}", .{absorbed});
+        _ = self.absorbContinuationsLocked(job.turn_id, job.author);
         self.active_context_compaction = false;
         debug_trace.logf(
             "worker",
@@ -17125,4 +17213,228 @@ test "a later turn began after an earlier turn, and after no turn never" {
     // (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
     try std.testing.expect(!worker.laterTurnBegan(0));
     worker.finishProcessing();
+}
+
+test "takeQueuedPromptForTurn absorbs matching continuations up to caps and demotes unconsumed ones on finish" {
+    const alloc = std.testing.allocator;
+    const queueChild = struct {
+        fn post(a: std.mem.Allocator, rt: *WorkerRuntime, text: []const u8) !void {
+            var p = try makePrompt(a, text, "model");
+            errdefer freeQueuedPrompt(a, p);
+            p.author = .child;
+            p.mail = .report;
+            try rt.postMail(a, p);
+        }
+    }.post;
+
+    // 1. Three idle child reports coalesce into one turn and drain in order.
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        try queueChild(alloc, &rt, "r1");
+        try queueChild(alloc, &rt, "r2");
+        try queueChild(alloc, &rt, "r3");
+        const lead = rt.takeQueuedPromptForTurn(alloc, 10) orelse return error.TestExpectedQueuedWork;
+        defer freeQueuedPrompt(alloc, lead);
+        try std.testing.expectEqualStrings("r1", lead.prompt);
+        try std.testing.expectEqual(@as(usize, 2), rt.queuedPromptCount());
+        try std.testing.expectEqual(@as(?u64, 10), rt.queued_prompts.items[0].delivery.activeTurnId());
+        try std.testing.expectEqual(@as(?u64, 10), rt.queued_prompts.items[1].delivery.activeTurnId());
+
+        const drained = try expectContinuedSteering(try rt.takeSteeringBoundary(alloc, 10, .model));
+        defer freeSteeringMessages(alloc, drained);
+        try std.testing.expectEqual(@as(usize, 2), drained.len);
+        try std.testing.expectEqualStrings("r2", drained[0].text);
+        try std.testing.expectEqualStrings("r3", drained[1].text);
+        try std.testing.expectEqual(@as(usize, 0), rt.queuedPromptCount());
+        rt.finishProcessing();
+    }
+
+    // 2. Cancel before boundary-0 drain demotes absorbed reports back to .continuation.
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        try queueChild(alloc, &rt, "r1");
+        try queueChild(alloc, &rt, "r2");
+        try queueChild(alloc, &rt, "r3");
+        const lead = rt.takeQueuedPromptForTurn(alloc, 20) orelse return error.TestExpectedQueuedWork;
+        freeQueuedPrompt(alloc, lead);
+        rt.finishProcessing();
+        try std.testing.expectEqual(@as(usize, 2), rt.queuedPromptCount());
+        try std.testing.expect(rt.queued_prompts.items[0].delivery.isContinuation());
+        try std.testing.expect(rt.queued_prompts.items[1].delivery.isContinuation());
+        try std.testing.expectEqualStrings("r2", rt.queued_prompts.items[0].prompt);
+        try std.testing.expectEqualStrings("r3", rt.queued_prompts.items[1].prompt);
+    }
+
+    // 3. Stops at author mismatch, .ordinary prompt, image, and $skill (no reordering).
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        try queueChild(alloc, &rt, "r1");
+        var user_cont = try makePrompt(alloc, "u1", "model");
+        user_cont.delivery = .continuation;
+        try rt.enqueuePrompt(alloc, user_cont);
+        try queueChild(alloc, &rt, "r2");
+        const lead = rt.takeQueuedPromptForTurn(alloc, 30) orelse return error.TestExpectedQueuedWork;
+        defer freeQueuedPrompt(alloc, lead);
+        try std.testing.expect((try rt.takeSteeringBoundary(alloc, 30, .model)) == .none);
+        try std.testing.expectEqual(@as(usize, 2), rt.queuedPromptCount());
+        try std.testing.expectEqualStrings("u1", rt.queued_prompts.items[0].prompt);
+        rt.finishProcessing();
+    }
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        try queueChild(alloc, &rt, "r1");
+        var ordinary = try makePrompt(alloc, "ord", "model");
+        ordinary.author = .child;
+        try rt.enqueuePrompt(alloc, ordinary);
+        try queueChild(alloc, &rt, "r2");
+        const lead = rt.takeQueuedPromptForTurn(alloc, 31) orelse return error.TestExpectedQueuedWork;
+        defer freeQueuedPrompt(alloc, lead);
+        try std.testing.expect((try rt.takeSteeringBoundary(alloc, 31, .model)) == .none);
+        try std.testing.expectEqual(@as(usize, 2), rt.queuedPromptCount());
+        rt.finishProcessing();
+    }
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        try queueChild(alloc, &rt, "r1");
+        var img = try makeImagePrompt(alloc, "img", "model");
+        img.author = .child;
+        try rt.postMail(alloc, img);
+        try queueChild(alloc, &rt, "r2");
+        const lead = rt.takeQueuedPromptForTurn(alloc, 32) orelse return error.TestExpectedQueuedWork;
+        defer freeQueuedPrompt(alloc, lead);
+        try std.testing.expect((try rt.takeSteeringBoundary(alloc, 32, .model)) == .none);
+        try std.testing.expectEqual(@as(usize, 2), rt.queuedPromptCount());
+        rt.finishProcessing();
+    }
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        try queueChild(alloc, &rt, "r1");
+        var sk = try makePrompt(alloc, "$review", "model");
+        sk.author = .child;
+        sk.skill_bindings = try dupeSkillBindings(alloc, &[_]SkillBinding{.{
+            .name = @constCast("review"),
+            .path = @constCast("/tmp/.agents/skills/review"),
+        }});
+        try rt.postMail(alloc, sk);
+        try queueChild(alloc, &rt, "r2");
+        const lead = rt.takeQueuedPromptForTurn(alloc, 33) orelse return error.TestExpectedQueuedWork;
+        defer freeQueuedPrompt(alloc, lead);
+        try std.testing.expect((try rt.takeSteeringBoundary(alloc, 33, .model)) == .none);
+        try std.testing.expectEqual(@as(usize, 2), rt.queuedPromptCount());
+        rt.finishProcessing();
+    }
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        try queueChild(alloc, &rt, "r1");
+        try queueChild(alloc, &rt, "stopped");
+        const stopped_id = rt.queued_prompts.items[1].turn_id;
+        try std.testing.expectEqual(TurnStop.before_start, rt.stopTurn(stopped_id, .not_kept));
+        try queueChild(alloc, &rt, "r2");
+        const lead = rt.takeQueuedPromptForTurn(alloc, 34) orelse return error.TestExpectedQueuedWork;
+        defer freeQueuedPrompt(alloc, lead);
+        try std.testing.expect((try rt.takeSteeringBoundary(alloc, 34, .model)) == .none);
+        try std.testing.expectEqual(@as(usize, 2), rt.queuedPromptCount());
+        try std.testing.expectEqualStrings("stopped", rt.queued_prompts.items[0].prompt);
+        rt.finishProcessing();
+    }
+
+    // 4. Count cap (max_absorbed_continuations = 32) and byte cap (max_absorbed_bytes = 256 KiB).
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        const total = max_absorbed_continuations + 5;
+        for (0..total) |_| try queueChild(alloc, &rt, "x");
+        const lead = rt.takeQueuedPromptForTurn(alloc, 40) orelse return error.TestExpectedQueuedWork;
+        defer freeQueuedPrompt(alloc, lead);
+        const drained = try expectContinuedSteering(try rt.takeSteeringBoundary(alloc, 40, .model));
+        defer freeSteeringMessages(alloc, drained);
+        try std.testing.expectEqual(max_absorbed_continuations, drained.len);
+        try std.testing.expectEqual(@as(usize, 4), rt.queuedPromptCount());
+        try std.testing.expect(rt.queued_prompts.items[0].delivery.isContinuation());
+        rt.finishProcessing();
+    }
+    {
+        var rt = WorkerRuntime{};
+        defer rt.deinit(alloc);
+        const big_lead = try alloc.alloc(u8, 300 * 1024);
+        defer alloc.free(big_lead);
+        @memset(big_lead, 'a');
+        const chunk = try alloc.alloc(u8, 100 * 1024);
+        defer alloc.free(chunk);
+        @memset(chunk, 'b');
+        try queueChild(alloc, &rt, big_lead);
+        try queueChild(alloc, &rt, chunk);
+        try queueChild(alloc, &rt, chunk);
+        try queueChild(alloc, &rt, chunk);
+        const lead = rt.takeQueuedPromptForTurn(alloc, 41) orelse return error.TestExpectedQueuedWork;
+        defer freeQueuedPrompt(alloc, lead);
+        try std.testing.expectEqual(big_lead.len, lead.prompt.len);
+        const drained = try expectContinuedSteering(try rt.takeSteeringBoundary(alloc, 41, .model));
+        defer freeSteeringMessages(alloc, drained);
+        try std.testing.expectEqual(@as(usize, 2), drained.len);
+        try std.testing.expectEqual(@as(usize, 1), rt.queuedPromptCount());
+        try std.testing.expect(rt.queued_prompts.items[0].delivery.isContinuation());
+        rt.finishProcessing();
+    }
+}
+
+test "beginBatch and endBatch hold admission until the outermost batch ends and takeNextContinuationIfMatching filters cleanly" {
+    const alloc = std.testing.allocator;
+    var rt = WorkerRuntime{};
+    defer rt.deinit(alloc);
+
+    // Empty batch does not mark batch_woke.
+    rt.beginBatch();
+    try std.testing.expect(!rt.batch_woke);
+    rt.endBatch();
+    try std.testing.expect(!rt.batch_woke);
+
+    // Nested batch holds admission and defers wakes until the outermost endBatch.
+    rt.beginBatch();
+    rt.beginBatch();
+    for ([_][]const u8{ "r1", "r2", "r3" }) |text| {
+        var p = try makePrompt(alloc, text, "model");
+        errdefer freeQueuedPrompt(alloc, p);
+        p.author = .child;
+        p.mail = .report;
+        try rt.postMail(alloc, p);
+    }
+    try std.testing.expect(rt.batch_woke);
+    try std.testing.expect((try rt.tryTakeNextPrompt(alloc)) == null);
+    try std.testing.expect((try rt.tryTakeNextWork(alloc)) == null);
+    try std.testing.expect(rt.takeQueuedPromptForTurn(alloc, 1) == null);
+
+    rt.endBatch();
+    try std.testing.expectEqual(@as(u32, 1), rt.batch_depth);
+    try std.testing.expect((try rt.tryTakeNextPrompt(alloc)) == null);
+
+    rt.endBatch();
+    try std.testing.expectEqual(@as(u32, 0), rt.batch_depth);
+    try std.testing.expect(!rt.batch_woke);
+
+    const lead = (try rt.tryTakeNextPrompt(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer freeQueuedPrompt(alloc, lead);
+    try std.testing.expectEqualStrings("r1", lead.prompt);
+    const drained = try expectContinuedSteering(try rt.takeSteeringBoundary(alloc, lead.turn_id, .model));
+    defer freeSteeringMessages(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 2), drained.len);
+    rt.finishProcessing();
+
+    // takeNextContinuationIfMatching checks author and byte budget without reordering.
+    var c1 = try makePrompt(alloc, "hello", "model");
+    c1.author = .child;
+    try rt.postMail(alloc, c1);
+    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .user, 100) == null);
+    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .child, 4) == null);
+    const matched = rt.takeNextContinuationIfMatching(alloc, .child, 5) orelse return error.TestExpectedQueuedWork;
+    defer freeQueuedPrompt(alloc, matched);
+    try std.testing.expectEqualStrings("hello", matched.prompt);
+    try std.testing.expectEqual(@as(usize, 0), rt.queuedPromptCount());
 }
