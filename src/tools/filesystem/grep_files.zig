@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const build_options = @import("build_options");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const grep_search = @import("../../core/workspace/grep_search.zig");
@@ -21,6 +22,10 @@ const Allocator = std.mem.Allocator;
 const output_cap = grep_search.output_cap;
 pub const context_lines_cap: usize = 5;
 const matches_footer_reserve_bytes: usize = 256;
+const trailing_context_omitted_note = "  ... trailing context omitted (output size limit)\n";
+comptime {
+    std.debug.assert(trailing_context_omitted_note.len + 72 <= matches_footer_reserve_bytes);
+}
 
 const OutputMode = enum {
     matches,
@@ -370,6 +375,7 @@ fn formatMatches(
         var body: std.Io.Writer.Allocating = .init(arena);
         defer body.deinit();
         emitted_end = start;
+        var any_trailing_context_omitted = false;
         const page = matches[start..end];
         var group_start: usize = 0;
         while (group_start < page.len) {
@@ -385,6 +391,7 @@ fn formatMatches(
             const written = try writeFileGroup(
                 arena,
                 &body,
+                workspace_root,
                 search_root,
                 page[group_start..group_end],
                 display_path,
@@ -394,7 +401,15 @@ fn formatMatches(
                 emitted_end == start,
             );
             emitted_end += written.emitted;
-            if (written.budget_reached) break;
+            if (written.budget_reached) {
+                any_trailing_context_omitted = written.trailing_context_omitted;
+                debug_trace.logf(
+                    "tool",
+                    "grep_files budget reached emitted={d} trailing_context_omitted={}",
+                    .{ emitted_end - start, any_trailing_context_omitted },
+                );
+                break;
+            }
             group_start = group_end;
         }
 
@@ -405,6 +420,9 @@ fn formatMatches(
             out.writer.print("[grep] {d} matches for {f} (showing {d}-{d} of {d})\n", .{ emitted, text_utils.terminalSafe(pattern), start + 1, emitted_end, matches.len }) catch return error.OutOfMemory;
         }
         out.writer.writeAll(body.written()) catch return error.OutOfMemory;
+        if (any_trailing_context_omitted) {
+            out.writer.writeAll(trailing_context_omitted_note) catch return error.OutOfMemory;
+        }
     }
 
     if (emitted_end < matches.len) {
@@ -440,24 +458,29 @@ const Hunk = struct {
 
 const ContextStatus = enum {
     ok,
-    unreadable_or_binary,
+    outside_workspace,
+    binary,
+    unreadable,
     skipped,
 };
 
 const GroupWriteResult = struct {
     emitted: usize,
     budget_reached: bool,
+    trailing_context_omitted: bool = false,
 };
 
 const StreamResult = struct {
     status: ContextStatus,
     emitted: usize,
     budget_reached: bool,
+    trailing_context_omitted: bool = false,
 };
 
 fn writeFileGroup(
     arena: Allocator,
     out: *std.Io.Writer.Allocating,
+    workspace_root: []const u8,
     search_root: []const u8,
     group: []const grep_search.Match,
     display_path: []const u8,
@@ -478,13 +501,32 @@ fn writeFileGroup(
         return written;
     }
     const header_end = out.written().len;
-    const stream = try streamGroupContext(arena, out, search_root, group, context_lines, max_read_file_line_len, max_bytes, require_one);
+    if (!require_one and max_bytes != null and group.len > 0) {
+        try writeMatchLine(arena, &out.writer, group[0], max_read_file_line_len);
+        const first_match_fits = fitsBudget(out.written().len, max_bytes);
+        out.shrinkRetainingCapacity(if (first_match_fits) header_end else group_saved_len);
+        if (!first_match_fits) {
+            return .{ .emitted = 0, .budget_reached = true, .trailing_context_omitted = false };
+        }
+    }
+    const stream = try streamGroupContext(arena, out, workspace_root, search_root, group, context_lines, max_read_file_line_len, max_bytes, require_one);
     if (stream.status == .ok) {
         if (stream.emitted == 0) out.shrinkRetainingCapacity(group_saved_len);
-        return .{ .emitted = stream.emitted, .budget_reached = stream.budget_reached };
+        return .{
+            .emitted = stream.emitted,
+            .budget_reached = stream.budget_reached,
+            .trailing_context_omitted = stream.trailing_context_omitted,
+        };
     }
+    debug_trace.logf("tool", "grep_files context omitted reason={s}", .{@tagName(stream.status)});
     out.shrinkRetainingCapacity(header_end);
-    const note = if (stream.status == .unreadable_or_binary) "  ... context omitted (binary/unreadable)\n" else "";
+    const note: []const u8 = switch (stream.status) {
+        .ok => unreachable,
+        .outside_workspace => "  ... context omitted (outside workspace)\n",
+        .binary => "  ... context omitted (binary)\n",
+        .unreadable => "  ... context omitted (unreadable)\n",
+        .skipped => "",
+    };
     const fallback_budget = if (max_bytes) |limit| limit -| note.len else null;
     const fallback = try writeMatchLinesBounded(arena, out, group, max_read_file_line_len, fallback_budget, require_one);
     if (fallback.emitted == 0) {
@@ -524,42 +566,47 @@ fn appendBounded(arena: Allocator, list: *std.ArrayList(u8), bytes: []const u8, 
     try list.appendSlice(arena, bytes[0..take]);
 }
 
-fn openContainedContextFile(arena: Allocator, search_root: []const u8, absolute_path: []const u8) error{OutOfMemory}!?std.Io.File {
-    if (search_root.len == 0) return null;
-    // Resolve symlinks and verify containment inside `search_root` before opening,
-    // then open without following a final link and re-verify the opened descriptor
-    // so a symlink swapped in after the match scan cannot escape `search_root`.
+const ContextOpenResult = union(enum) {
+    file: std.Io.File,
+    err: ContextStatus,
+};
+
+fn openContainedContextFile(
+    arena: Allocator,
+    workspace_root: []const u8,
+    search_root: []const u8,
+    absolute_path: []const u8,
+) error{OutOfMemory}!ContextOpenResult {
+    // Both roots are canonical when supplied by `callWithOps`. Guard `.len > 0`
+    // because `pathing.pathInside("", "")` returns `true`.
+    if (workspace_root.len == 0 and search_root.len == 0) return .{ .err = .outside_workspace };
     const resolved = io_mod.realpathAlloc(arena, absolute_path) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return null;
+        return .{ .err = .unreadable };
     };
-    if (!pathing.pathInside(search_root, resolved)) return null;
-    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), resolved, .no_follow) catch return null;
-    errdefer file.close(io_mod.getIo());
-    const builtin = @import("builtin");
-    const opened_path = io_mod.openedFilePathAlloc(arena, file) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.HandlePathUnavailable => if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
-            return file;
-        } else {
-            file.close(io_mod.getIo());
-            return null;
-        },
-        else => {
-            file.close(io_mod.getIo());
-            return null;
-        },
-    };
-    if (!pathing.pathInside(search_root, opened_path)) {
-        file.close(io_mod.getIo());
-        return null;
+    const allowed = (workspace_root.len > 0 and pathing.pathInside(workspace_root, resolved)) or
+        (search_root.len > 0 and pathing.pathInside(search_root, resolved));
+    if (!allowed) return .{ .err = .outside_workspace };
+
+    // Walk every parent directory component and open the final entry without
+    // following symlinks so a post-scan swap cannot escape containment and
+    // hardlinks do not depend on reverse path lookups.
+    const parent_path = std.Io.Dir.path.dirname(resolved) orelse return .{ .err = .unreadable };
+    const base_name = std.Io.Dir.path.basename(resolved);
+    if (base_name.len == 0 or std.mem.eql(u8, base_name, ".") or std.mem.eql(u8, base_name, "..")) {
+        return .{ .err = .unreadable };
     }
-    return file;
+    const io = io_mod.getIo();
+    var parent_dir = io_mod.openDirAbsoluteNoFollow(parent_path, .{}) catch return .{ .err = .unreadable };
+    defer parent_dir.close(io);
+    const file = io_mod.openExistingReadOnlyRegularFile(parent_dir, base_name, .no_follow) catch return .{ .err = .unreadable };
+    return .{ .file = file };
 }
 
 fn streamGroupContext(
     arena: Allocator,
     out: *std.Io.Writer.Allocating,
+    workspace_root: []const u8,
     search_root: []const u8,
     group: []const grep_search.Match,
     context_lines: usize,
@@ -568,8 +615,9 @@ fn streamGroupContext(
     require_one: bool,
 ) error{OutOfMemory}!StreamResult {
     if (!isStrictlyAscending(group)) return .{ .status = .skipped, .emitted = 0, .budget_reached = false };
-    var file = (try openContainedContextFile(arena, search_root, group[0].absolute_path)) orelse {
-        return .{ .status = .unreadable_or_binary, .emitted = 0, .budget_reached = false };
+    var file = switch (try openContainedContextFile(arena, workspace_root, search_root, group[0].absolute_path)) {
+        .file => |opened| opened,
+        .err => |status| return .{ .status = status, .emitted = 0, .budget_reached = false },
     };
     defer file.close(io_mod.getIo());
 
@@ -615,18 +663,18 @@ fn streamGroupContextFromReader(
             error.StreamTooLong => {
                 const buffered = reader.buffered();
                 const piece_len = buffered.len - text_utils.incompleteUtf8Tail(buffered);
-                if (piece_len == 0) return .{ .status = .unreadable_or_binary, .emitted = 0, .budget_reached = false };
+                if (piece_len == 0) return .{ .status = .binary, .emitted = 0, .budget_reached = false };
                 const piece = buffered[0..piece_len];
-                if (!text_utils.isModelSafeText(piece)) return .{ .status = .unreadable_or_binary, .emitted = 0, .budget_reached = false };
+                if (!text_utils.isModelSafeText(piece)) return .{ .status = .binary, .emitted = 0, .budget_reached = false };
                 if (need_text) try appendBounded(arena, &long_line, piece, keep_cap);
                 long_active = true;
                 reader.toss(piece_len);
                 continue;
             },
-            error.ReadFailed => return .{ .status = .unreadable_or_binary, .emitted = 0, .budget_reached = false },
+            error.ReadFailed => return .{ .status = .unreadable, .emitted = 0, .budget_reached = false },
         };
         if (last and line.len == 0 and !long_active and !is_match) break;
-        if (!text_utils.isModelSafeText(line)) return .{ .status = .unreadable_or_binary, .emitted = 0, .budget_reached = false };
+        if (!text_utils.isModelSafeText(line)) return .{ .status = .binary, .emitted = 0, .budget_reached = false };
 
         if (line_number >= hunk.start) {
             if (need_separator) {
@@ -641,9 +689,17 @@ fn streamGroupContextFromReader(
                     committed_matches = match_idx;
                 } else if (!require_one or committed_matches > 0) {
                     out.shrinkRetainingCapacity(committed_len);
-                    return .{ .status = .ok, .emitted = committed_matches, .budget_reached = true };
+                    return .{ .status = .ok, .emitted = committed_matches, .budget_reached = true, .trailing_context_omitted = false };
                 } else {
-                    return .{ .status = .ok, .emitted = 1, .budget_reached = true };
+                    const trailing_omitted = if (context_lines > 0 and !last) blk: {
+                        reader.toss(line.len + 1);
+                        _ = reader.peekByte() catch |err| switch (err) {
+                            error.EndOfStream => break :blk false,
+                            error.ReadFailed => break :blk true,
+                        };
+                        break :blk true;
+                    } else false;
+                    return .{ .status = .ok, .emitted = 1, .budget_reached = true, .trailing_context_omitted = trailing_omitted };
                 }
             } else {
                 if (long_active) {
@@ -655,7 +711,8 @@ fn streamGroupContextFromReader(
                 if (!fitsBudget(out.written().len, max_bytes)) {
                     if (!require_one or committed_matches > 0) {
                         out.shrinkRetainingCapacity(committed_len);
-                        return .{ .status = .ok, .emitted = committed_matches, .budget_reached = true };
+                        const trailing_omitted = committed_matches > 0 and line_number <= group[committed_matches - 1].line_number +| context_lines;
+                        return .{ .status = .ok, .emitted = committed_matches, .budget_reached = true, .trailing_context_omitted = trailing_omitted };
                     }
                 } else if (match_idx > 0 and line_number <= group[match_idx - 1].line_number +| context_lines) {
                     committed_len = out.written().len;
@@ -1181,9 +1238,9 @@ test "context read of a match swapped for a FIFO returns no context without hang
     defer out.deinit();
     const matches = [_]grep_search.Match{.{ .absolute_path = path, .line_number = 2, .line = "needle" }};
     const root = std.Io.Dir.path.dirname(path).?;
-    const stream = try streamGroupContext(arena_state.allocator(), &out, root, &matches, 1, 2000, null, true);
+    const stream = try streamGroupContext(arena_state.allocator(), &out, root, root, &matches, 1, 2000, null, true);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
-    try std.testing.expectEqual(ContextStatus.unreadable_or_binary, stream.status);
+    try std.testing.expectEqual(ContextStatus.unreadable, stream.status);
     try std.testing.expectEqualStrings("", out.written());
 }
 
@@ -1239,11 +1296,11 @@ test "a symlink to a FIFO gives no context lines and does not hang" {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const matches = [_]grep_search.Match{.{ .absolute_path = link, .line_number = 2, .line = "needle" }};
-    const stream = try streamGroupContext(arena_state.allocator(), &out, workspace, &matches, 1, 2000, null, true);
+    const stream = try streamGroupContext(arena_state.allocator(), &out, workspace, workspace, &matches, 1, 2000, null, true);
     if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
 
     try std.testing.expectEqualStrings("[grep] no matches for needle\n", result.body);
-    try std.testing.expectEqual(ContextStatus.unreadable_or_binary, stream.status);
+    try std.testing.expectEqual(ContextStatus.unreadable, stream.status);
     try std.testing.expectEqualStrings("", out.written());
 }
 
@@ -2514,7 +2571,7 @@ test "grep_files falls back cleanly on binary, unreadable, and shrunk context fi
             "mid-nul.txt\n" ++
             "  2: needle 1\n" ++
             "  5: needle 2\n" ++
-            "  ... context omitted (binary/unreadable)\n",
+            "  ... context omitted (binary)\n",
         nul_body,
     );
 
@@ -2525,7 +2582,7 @@ test "grep_files falls back cleanly on binary, unreadable, and shrunk context fi
         "[grep] 1 matches for needle\n" ++
             "bad-utf8.txt\n" ++
             "  2: needle\n" ++
-            "  ... context omitted (binary/unreadable)\n",
+            "  ... context omitted (binary)\n",
         utf8_body,
     );
 
@@ -2536,7 +2593,7 @@ test "grep_files falls back cleanly on binary, unreadable, and shrunk context fi
         "[grep] 1 matches for needle\n" ++
             "gone.txt\n" ++
             "  1: needle\n" ++
-            "  ... context omitted (binary/unreadable)\n",
+            "  ... context omitted (unreadable)\n",
         missing_body,
     );
 
@@ -2589,7 +2646,7 @@ test "grep_files context formatting is OOM-clean under allocation failures" {
             defer alloc.free(body);
             try std.testing.expect(std.mem.find(u8, body, "  1- zzzzzzzzzzzzzzzz...\n") != null);
             try std.testing.expect(std.mem.find(u8, body, "  --\n") != null);
-            try std.testing.expect(std.mem.find(u8, body, "  ... context omitted (binary/unreadable)\n") != null);
+            try std.testing.expect(std.mem.find(u8, body, "  ... context omitted (binary)\n") != null);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{ workspace, &matches });
@@ -2842,7 +2899,7 @@ test "grep_files empty pattern preserves before-context on trailing synthetic em
     );
 }
 
-test "grep_files omits context when a symlink escapes search_root while allowing explicit external roots" {
+test "grep_files omits context when a symlink escapes workspace and search_root while allowing explicit external roots" {
     const builtin = @import("builtin");
     if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -2880,8 +2937,8 @@ test "grep_files omits context when a symlink escapes search_root while allowing
     const link_matches = [_]grep_search.Match{.{ .absolute_path = link_path, .line_number = 2, .line = "match" }};
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    const stream = try streamGroupContext(arena, &out, workspace, &link_matches, 1, 2000, null, true);
-    try std.testing.expectEqual(ContextStatus.unreadable_or_binary, stream.status);
+    const stream = try streamGroupContext(arena, &out, workspace, workspace, &link_matches, 1, 2000, null, true);
+    try std.testing.expectEqual(ContextStatus.outside_workspace, stream.status);
     try std.testing.expectEqualStrings("", out.written());
 
     const body = try formatMatches(alloc, arena, workspace, workspace, "match", .{ .matches = &link_matches }, 10, 0, 1, 100, 2000, 0);
@@ -2890,14 +2947,21 @@ test "grep_files omits context when a symlink escapes search_root while allowing
         "[grep] 1 matches for match\n" ++
             "link.txt\n" ++
             "  2: match\n" ++
-            "  ... context omitted (binary/unreadable)\n",
+            "  ... context omitted (outside workspace)\n",
         body,
     );
 
-    // Symlink pointing outside a subdirectory `search_root` (even inside workspace) is also omitted.
+    // Empty roots fail closed, and a symlink pointing outside `search_root` without `workspace_root` is omitted.
     const up_matches = [_]grep_search.Match{.{ .absolute_path = up_link_path, .line_number = 2, .line = "match" }};
-    const up_stream = try streamGroupContext(arena, &out, sub_root, &up_matches, 1, 2000, null, true);
-    try std.testing.expectEqual(ContextStatus.unreadable_or_binary, up_stream.status);
+    const empty_roots_stream = try streamGroupContext(arena, &out, "", "", &up_matches, 1, 2000, null, true);
+    try std.testing.expectEqual(ContextStatus.outside_workspace, empty_roots_stream.status);
+    const no_ws_stream = try streamGroupContext(arena, &out, "", sub_root, &up_matches, 1, 2000, null, true);
+    try std.testing.expectEqual(ContextStatus.outside_workspace, no_ws_stream.status);
+
+    // When `workspace_root` is supplied, a subdirectory symlink staying inside `workspace` returns context (matching pass 1).
+    const up_stream = try streamGroupContext(arena, &out, workspace, sub_root, &up_matches, 1, 2000, null, true);
+    try std.testing.expectEqual(ContextStatus.ok, up_stream.status);
+    try std.testing.expectEqualStrings("  1- inside-before\n  2: match\n  3- inside-after\n", out.written());
 
     // Explicit external `path` sets `search_root` to the resolved external root, so its context still works.
     var ext_args: std.Io.Writer.Allocating = .init(alloc);
@@ -2911,6 +2975,323 @@ test "grep_files omits context when a symlink escapes search_root while allowing
     try std.testing.expect(std.mem.find(u8, ext_result.body, "  1- secret-before\n") != null);
     try std.testing.expect(std.mem.find(u8, ext_result.body, "  2: secret-needle\n") != null);
     try std.testing.expect(std.mem.find(u8, ext_result.body, "  3- secret-after\n") != null);
+}
+
+test "grep_files context allows workspace-contained subdir and external symlinks while omitting escapes" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+
+    var ws_tmp = std.testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, ws_tmp);
+    defer alloc.free(workspace);
+
+    var ext_tmp = std.testing.tmpDir(.{});
+    defer ext_tmp.cleanup();
+    const ext = try workspaceRoot(alloc, ext_tmp);
+    defer alloc.free(ext);
+
+    var outside_tmp = std.testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+
+    const inside_path = try writeTempFile(alloc, &ws_tmp, "inside.txt", "inside-before\ninside-needle\ninside-after\n");
+    defer alloc.free(inside_path);
+    try ws_tmp.dir.createDirPath(std.testing.io, "sub");
+    try ws_tmp.dir.symLink(std.testing.io, "../inside.txt", "sub/up.txt", .{ .is_directory = false });
+
+    const secret_path = try writeTempFile(alloc, &outside_tmp, "secret.txt", "secret-before\nsecret-needle\nsecret-after\n");
+    defer alloc.free(secret_path);
+    try ext_tmp.dir.symLink(std.testing.io, inside_path, "link.txt", .{ .is_directory = false });
+    try ext_tmp.dir.symLink(std.testing.io, secret_path, "escape.txt", .{ .is_directory = false });
+    const escape_path = try std.Io.Dir.path.join(alloc, &.{ ext, "escape.txt" });
+    defer alloc.free(escape_path);
+
+    var sub_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"inside-needle\",\"path\":\"sub\",\"context_lines\":1}");
+    defer sub_result.deinit(alloc);
+    try std.testing.expectEqual(.success, sub_result.status);
+    try std.testing.expect(std.mem.find(u8, sub_result.body, "  1- inside-before\n  2: inside-needle\n  3- inside-after\n") != null);
+    try std.testing.expect(std.mem.find(u8, sub_result.body, "context omitted") == null);
+
+    var ext_args: std.Io.Writer.Allocating = .init(alloc);
+    defer ext_args.deinit();
+    try ext_args.writer.writeAll("{\"pattern\":\"inside-needle\",\"path\":");
+    try text_utils.writeJsonCompact(ext, &ext_args.writer);
+    try ext_args.writer.writeAll(",\"context_lines\":1}");
+    var ext_result = try dispatchGrepFilesRaw(alloc, workspace, ext_args.written());
+    defer ext_result.deinit(alloc);
+    try std.testing.expectEqual(.success, ext_result.status);
+    try std.testing.expect(std.mem.find(u8, ext_result.body, "  1- inside-before\n  2: inside-needle\n  3- inside-after\n") != null);
+    try std.testing.expect(std.mem.find(u8, ext_result.body, "context omitted") == null);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const escape_matches = [_]grep_search.Match{.{ .absolute_path = escape_path, .line_number = 2, .line = "match" }};
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const escape_stream = try streamGroupContext(arena, &out, workspace, ext, &escape_matches, 1, 2000, null, true);
+    try std.testing.expectEqual(ContextStatus.outside_workspace, escape_stream.status);
+    try std.testing.expectEqualStrings("", out.written());
+
+    const escape_body = try formatMatches(alloc, arena, workspace, ext, "match", .{ .matches = &escape_matches }, 10, 0, 1, 100, 2000, 0);
+    defer alloc.free(escape_body);
+    try std.testing.expect(std.mem.find(u8, escape_body, "  ... context omitted (outside workspace)\n") != null);
+    try std.testing.expect(std.mem.find(u8, escape_body, "secret-before") == null);
+    try std.testing.expect(std.mem.find(u8, escape_body, "secret-after") == null);
+
+    // Single-file explicit external root also keeps its context.
+    var file_args: std.Io.Writer.Allocating = .init(alloc);
+    defer file_args.deinit();
+    try file_args.writer.writeAll("{\"pattern\":\"secret-needle\",\"path\":");
+    try text_utils.writeJsonCompact(secret_path, &file_args.writer);
+    try file_args.writer.writeAll(",\"context_lines\":1}");
+    var file_result = try dispatchGrepFilesRaw(alloc, workspace, file_args.written());
+    defer file_result.deinit(alloc);
+    try std.testing.expectEqual(.success, file_result.status);
+    try std.testing.expect(std.mem.find(u8, file_result.body, "  1- secret-before\n  2: secret-needle\n  3- secret-after\n") != null);
+    try std.testing.expect(std.mem.find(u8, file_result.body, "context omitted") == null);
+}
+
+test "grep_files context remains available for hardlinks across sibling opens" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "ws/sub");
+    const orig_path = try writeTempFile(alloc, &tmp, "outside/orig.txt", "hl-before\nhl-needle\nhl-after\n");
+    defer alloc.free(orig_path);
+    const inside_path = try writeTempFile(alloc, &tmp, "ws/inside.txt", "in-before\nin-needle\nin-after\n");
+    defer alloc.free(inside_path);
+
+    try std.Io.Dir.hardLink(tmp.dir, "outside/orig.txt", tmp.dir, "ws/hard.txt", io_mod.getIo(), .{});
+    try std.Io.Dir.hardLink(tmp.dir, "ws/inside.txt", tmp.dir, "ws/sub/hard_up.txt", io_mod.getIo(), .{});
+
+    var sibling = try tmp.dir.openFile(io_mod.getIo(), "outside/orig.txt", .{});
+    defer sibling.close(io_mod.getIo());
+    var warm = try tmp.dir.openFile(io_mod.getIo(), "outside/orig.txt", .{});
+    warm.close(io_mod.getIo());
+
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+    defer alloc.free(workspace);
+
+    var root_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"hl-needle\",\"path\":\".\",\"context_lines\":1}");
+    defer root_result.deinit(alloc);
+    try std.testing.expectEqual(.success, root_result.status);
+    try std.testing.expect(std.mem.find(u8, root_result.body, "  1- hl-before\n  2: hl-needle\n  3- hl-after\n") != null);
+    try std.testing.expect(std.mem.find(u8, root_result.body, "context omitted") == null);
+
+    var sub_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"in-needle\",\"path\":\"sub\",\"context_lines\":1}");
+    defer sub_result.deinit(alloc);
+    try std.testing.expectEqual(.success, sub_result.status);
+    try std.testing.expect(std.mem.find(u8, sub_result.body, "  1- in-before\n  2: in-needle\n  3- in-after\n") != null);
+    try std.testing.expect(std.mem.find(u8, sub_result.body, "context omitted") == null);
+}
+
+test "grep_files notes budget-dropped trailing context without false positives at EOF" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Final-match after-context overflow (no continuation footer).
+    const final_path = try writeTempFile(alloc, &tmp, "final.txt", "l1\nneedle\nl3-after\n");
+    defer alloc.free(final_path);
+    const final_matches = [_]grep_search.Match{.{ .absolute_path = final_path, .line_number = 2, .line = "needle" }};
+    const final_kept = "final.txt\n  1- l1\n  2: needle\n";
+    const final_header = try maxMatchesHeaderLen(arena, "needle", final_matches.len);
+    const final_cap = final_header + matches_footer_reserve_bytes + final_kept.len + 2;
+    const final_out = try formatMatches(alloc, arena, workspace, workspace, "needle", .{ .matches = &final_matches }, 10, 0, 1, 100, 2000, final_cap);
+    defer alloc.free(final_out);
+    try std.testing.expect(final_out.len <= final_cap);
+    try std.testing.expectEqualStrings(
+        "[grep] 1 matches for needle\n" ++ final_kept ++ trailing_context_omitted_note,
+        final_out,
+    );
+
+    // Intermediate-page after-context overflow places the note before the offset footer.
+    const mid_path = try writeTempFile(alloc, &tmp, "mid.txt", "l1\nneedle 1\nl3-after\nl4\nl5\nneedle 2\nl7\n");
+    defer alloc.free(mid_path);
+    const mid_matches = [_]grep_search.Match{
+        .{ .absolute_path = mid_path, .line_number = 2, .line = "needle 1" },
+        .{ .absolute_path = mid_path, .line_number = 6, .line = "needle 2" },
+    };
+    const mid_kept = "mid.txt\n  1- l1\n  2: needle 1\n";
+    const mid_header = try maxMatchesHeaderLen(arena, "needle", mid_matches.len);
+    const mid_cap = mid_header + matches_footer_reserve_bytes + mid_kept.len + 2;
+    const mid_out = try formatMatches(alloc, arena, workspace, workspace, "needle", .{ .matches = &mid_matches }, 10, 0, 1, 100, 2000, mid_cap);
+    defer alloc.free(mid_out);
+    try std.testing.expect(mid_out.len <= mid_cap);
+    try std.testing.expectEqualStrings(
+        "[grep] 1 matches for needle (showing 1-1 of 2)\n" ++
+            mid_kept ++
+            trailing_context_omitted_note ++
+            "... more matches available; use offset 1 to continue\n",
+        mid_out,
+    );
+
+    // Overflowing the next match's before-context after emitting match 1's full after-context emits no note.
+    const mid_hunk1 = "mid.txt\n  1- l1\n  2: needle 1\n  3- l3-after\n";
+    const before_ctx_cap = mid_header + matches_footer_reserve_bytes + mid_hunk1.len + 2;
+    const before_ctx_out = try formatMatches(alloc, arena, workspace, workspace, "needle", .{ .matches = &mid_matches }, 10, 0, 1, 100, 2000, before_ctx_cap);
+    defer alloc.free(before_ctx_out);
+    try std.testing.expect(std.mem.find(u8, before_ctx_out, trailing_context_omitted_note) == null);
+
+    // `require_one` at EOF emits no note for a trailing newline or bare EOF,
+    // while a real following blank line does emit the note.
+    const eof_nl_path = try writeTempFile(alloc, &tmp, "eof-nl.txt", "needle\n");
+    defer alloc.free(eof_nl_path);
+    const eof_nl_matches = [_]grep_search.Match{.{ .absolute_path = eof_nl_path, .line_number = 1, .line = "needle" }};
+    const eof_nl_out = try formatMatches(alloc, arena, workspace, workspace, "needle", .{ .matches = &eof_nl_matches }, 10, 0, 1, 100, 2000, 32);
+    defer alloc.free(eof_nl_out);
+    try std.testing.expect(std.mem.find(u8, eof_nl_out, trailing_context_omitted_note) == null);
+
+    const eof_bare_path = try writeTempFile(alloc, &tmp, "eof-bare.txt", "needle");
+    defer alloc.free(eof_bare_path);
+    const eof_bare_matches = [_]grep_search.Match{.{ .absolute_path = eof_bare_path, .line_number = 1, .line = "needle" }};
+    const eof_bare_out = try formatMatches(alloc, arena, workspace, workspace, "needle", .{ .matches = &eof_bare_matches }, 10, 0, 1, 100, 2000, 32);
+    defer alloc.free(eof_bare_out);
+    try std.testing.expect(std.mem.find(u8, eof_bare_out, trailing_context_omitted_note) == null);
+
+    const eof_blank_path = try writeTempFile(alloc, &tmp, "eof-blank.txt", "needle\n\n");
+    defer alloc.free(eof_blank_path);
+    const eof_blank_matches = [_]grep_search.Match{.{ .absolute_path = eof_blank_path, .line_number = 1, .line = "needle" }};
+    const eof_blank_out = try formatMatches(alloc, arena, workspace, workspace, "needle", .{ .matches = &eof_blank_matches }, 10, 0, 1, 100, 2000, 32);
+    defer alloc.free(eof_blank_out);
+    try std.testing.expect(std.mem.find(u8, eof_blank_out, trailing_context_omitted_note) != null);
+
+    // Check chunk-size parity for the `require_one` EOF probe, including an exact 8-byte boundary.
+    const boundary_matches = [_]grep_search.Match{.{ .absolute_path = "eof.txt", .line_number = 1, .line = "1234567" }};
+    try checkGrepContextStreamInvariants(alloc, "1234567\n", &boundary_matches, 1, 2000, 1, true);
+    try checkGrepContextStreamInvariants(alloc, "1234567\n\n", &boundary_matches, 1, 2000, 1, true);
+
+    // Binary fallback under budget emits only `(binary)`, not the trailing-context note.
+    const bin_path = try writeTempFile(alloc, &tmp, "bin-eof.txt", "\x00before\nneedle\nafter\n");
+    defer alloc.free(bin_path);
+    const bin_matches = [_]grep_search.Match{.{ .absolute_path = bin_path, .line_number = 2, .line = "needle" }};
+    const bin_out = try formatMatches(alloc, arena, workspace, workspace, "needle", .{ .matches = &bin_matches }, 10, 0, 1, 100, 2000, 32);
+    defer alloc.free(bin_out);
+    try std.testing.expect(std.mem.find(u8, bin_out, "  ... context omitted (binary)\n") != null);
+    try std.testing.expect(std.mem.find(u8, bin_out, trailing_context_omitted_note) == null);
+}
+
+test "grep_files skips opening oversized second file and traces omissions without content" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    var outside_tmp = std.testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    const outside_secret = try writeTempFile(alloc, &outside_tmp, "secret-canary.txt", "top-secret-line\n");
+    defer alloc.free(outside_secret);
+
+    var trace_tmp = std.testing.tmpDir(.{});
+    defer trace_tmp.cleanup();
+    const trace_dir = try workspaceRoot(alloc, trace_tmp);
+    defer alloc.free(trace_dir);
+
+    const a_path = try writeTempFile(alloc, &tmp, "a.txt", "a-before-canary\nneedle-canary-pat\na-after-canary\n");
+    defer alloc.free(a_path);
+    const missing_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "missing-canary-file.txt" });
+    defer alloc.free(missing_path);
+    const b_path = try writeTempFile(alloc, &tmp, "b.txt", "needle-canary-pat\r\n");
+    defer alloc.free(b_path);
+    const bin_path = try writeTempFile(alloc, &tmp, "bin-canary.txt", "\x00before\nneedle-canary-pat\nafter\n");
+    defer alloc.free(bin_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const skip_matches = [_]grep_search.Match{
+        .{ .absolute_path = a_path, .line_number = 2, .line = "needle-canary-pat" },
+        .{ .absolute_path = missing_path, .line_number = 1, .line = "needle-canary-pat-very-long-second-line" },
+    };
+    const a_group = "a.txt\n  1- a-before-canary\n  2: needle-canary-pat\n  3- a-after-canary\n";
+    const missing_header = "missing-canary-file.txt\n";
+    const header_reserve = try maxMatchesHeaderLen(arena, "needle-canary-pat", skip_matches.len);
+    const skip_cap = header_reserve + matches_footer_reserve_bytes + a_group.len + missing_header.len + 4;
+
+    const skip_trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_dir, "skip.log" });
+    defer alloc.free(skip_trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, skip_trace_path, "tool");
+    const skipped_out = try formatMatches(alloc, arena, workspace, workspace, "needle-canary-pat", .{ .matches = &skip_matches }, 10, 0, 1, 100, 2000, skip_cap);
+    defer alloc.free(skipped_out);
+    debug_trace.shutdown();
+
+    try std.testing.expect(skipped_out.len <= skip_cap);
+    try std.testing.expectEqualStrings(
+        "[grep] 1 matches for needle-canary-pat (showing 1-1 of 2)\n" ++
+            a_group ++
+            "... more matches available; use offset 1 to continue\n",
+        skipped_out,
+    );
+    if (comptime build_options.trace_log) {
+        var skip_trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), skip_trace_path, .{});
+        defer skip_trace_file.close(io_mod.getIo());
+        const skip_trace = try io_mod.readFileToEnd(alloc, &skip_trace_file, 64 * 1024);
+        defer alloc.free(skip_trace);
+        try std.testing.expect(std.mem.find(u8, skip_trace, "grep_files context omitted") == null);
+        try std.testing.expect(std.mem.find(u8, skip_trace, "grep_files budget reached emitted=1 trailing_context_omitted=false") != null);
+        try std.testing.expect(std.mem.find(u8, skip_trace, "missing-canary-file") == null);
+        try std.testing.expect(std.mem.find(u8, skip_trace, "needle-canary-pat") == null);
+        try std.testing.expect(std.mem.find(u8, skip_trace, "a-before-canary") == null);
+    }
+
+    // Control: exact formatted width (after stripping trailing `\r`) still fits and emits `b.txt`.
+    const fit_matches = [_]grep_search.Match{
+        .{ .absolute_path = a_path, .line_number = 2, .line = "needle-canary-pat" },
+        .{ .absolute_path = b_path, .line_number = 1, .line = "needle-canary-pat\r" },
+    };
+    const b_group = "b.txt\n  1: needle-canary-pat\n";
+    const fit_cap = header_reserve + matches_footer_reserve_bytes + a_group.len + b_group.len;
+    const fit_out = try formatMatches(alloc, arena, workspace, workspace, "needle-canary-pat", .{ .matches = &fit_matches }, 10, 0, 1, 100, 2000, fit_cap);
+    defer alloc.free(fit_out);
+    try std.testing.expect(fit_out.len <= fit_cap);
+    try std.testing.expectEqualStrings(
+        "[grep] 2 matches for needle-canary-pat\n" ++ a_group ++ b_group,
+        fit_out,
+    );
+
+    // Control: when files are opened and omitted, each reason is traced without paths, patterns, or line text.
+    const omit_matches = [_]grep_search.Match{
+        .{ .absolute_path = missing_path, .line_number = 1, .line = "needle-canary-pat" },
+        .{ .absolute_path = bin_path, .line_number = 2, .line = "needle-canary-pat" },
+        .{ .absolute_path = outside_secret, .line_number = 1, .line = "top-secret-line" },
+    };
+    const omit_trace_path = try std.Io.Dir.path.join(alloc, &.{ trace_dir, "omit.log" });
+    defer alloc.free(omit_trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, omit_trace_path, "tool");
+    const omit_out = try formatMatches(alloc, arena, workspace, workspace, "needle-canary-pat", .{ .matches = &omit_matches }, 10, 0, 1, 100, 2000, 0);
+    defer alloc.free(omit_out);
+    debug_trace.shutdown();
+
+    if (comptime build_options.trace_log) {
+        var omit_trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), omit_trace_path, .{});
+        defer omit_trace_file.close(io_mod.getIo());
+        const omit_trace = try io_mod.readFileToEnd(alloc, &omit_trace_file, 64 * 1024);
+        defer alloc.free(omit_trace);
+        try std.testing.expect(std.mem.find(u8, omit_trace, "grep_files context omitted reason=unreadable") != null);
+        try std.testing.expect(std.mem.find(u8, omit_trace, "grep_files context omitted reason=binary") != null);
+        try std.testing.expect(std.mem.find(u8, omit_trace, "grep_files context omitted reason=outside_workspace") != null);
+        try std.testing.expect(std.mem.find(u8, omit_trace, "missing-canary-file") == null);
+        try std.testing.expect(std.mem.find(u8, omit_trace, "bin-canary") == null);
+        try std.testing.expect(std.mem.find(u8, omit_trace, "secret-canary") == null);
+        try std.testing.expect(std.mem.find(u8, omit_trace, "needle-canary-pat") == null);
+        try std.testing.expect(std.mem.find(u8, omit_trace, "top-secret-line") == null);
+    }
 }
 
 fn ChunkedSliceReader(comptime buf_len: usize) type {
@@ -2968,6 +3349,7 @@ fn checkGrepContextStreamInvariants(
         if (ref.status == .ok) {
             try std.testing.expectEqual(ref.emitted, got.emitted);
             try std.testing.expectEqual(ref.budget_reached, got.budget_reached);
+            try std.testing.expectEqual(ref.trailing_context_omitted, got.trailing_context_omitted);
             try std.testing.expectEqualStrings(ref_out.written(), chunk_out.written());
         }
     }
@@ -2976,6 +3358,11 @@ fn checkGrepContextStreamInvariants(
     const written = ref_out.written();
     try std.testing.expect(ref.emitted <= group.len);
     if (!ref.budget_reached) try std.testing.expectEqual(group.len, ref.emitted);
+    if (ref.trailing_context_omitted) {
+        try std.testing.expect(ref.budget_reached);
+        try std.testing.expect(ref.emitted > 0);
+        try std.testing.expect(context_lines > 0);
+    }
     if (require_one and group.len > 0) try std.testing.expect(ref.emitted >= 1);
     if (max_bytes) |cap| {
         if (!require_one or ref.emitted != 1) try std.testing.expect(written.len <= cap);
