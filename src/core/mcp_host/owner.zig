@@ -1014,12 +1014,34 @@ fn startKey(event: *const ShellEvent) ?core.Key {
     };
 }
 
+/// Whether `event` may wait for a stopping server: it has no client, or the
+/// route table still knows its client. A client whose leave has stepped must
+/// not wait under an id the next connection can be given.
+fn clientStillKnown(state: *const core.State, event: ShellEvent) bool {
+    const client = Owner.clientOf(event) orelse return true;
+    return core.hasClient(state, client);
+}
+
+/// The kind a trace names for `event`: the route table event's own kind for
+/// one that carries it, such as `cancel` or `need`.
+fn eventKindName(event: ShellEvent) []const u8 {
+    return switch (event) {
+        .core => |inner| @tagName(std.meta.activeTag(inner)),
+        else => @tagName(std.meta.activeTag(event)),
+    };
+}
+
 /// Steps one shell event: the route table, the config it may carry, and the
 /// effects. False when it must wait — a server this owner dropped under its
 /// key is still stopping, and running it now could start a second copy of that
 /// name (`runtime.zig` holds the same requests for the same reason).
 fn stepShellEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratch: *std.heap.ArenaAllocator, shell_event: *ShellEvent) bool {
-    if (startKey(shell_event)) |key| if (engine_value.stopping(&key)) return false;
+    // Only a client the route table still knows waits: one whose leave has
+    // stepped would wait under an id the next connection can be given, so its
+    // event steps now and the route table refuses it.
+    if (startKey(shell_event)) |key| if (engine_value.stopping(&key)) {
+        if (clientStillKnown(state, shell_event.*)) return false;
+    };
     const event = shell_event.event();
     // The route table applied this client's leave: its id can be used again
     // once its tasks have ended too.
@@ -1079,24 +1101,45 @@ fn dropHeldOf(owner: *Owner, held: *std.ArrayList(ShellEvent), client: core.Clie
             continue;
         }
         var dropped = held.orderedRemove(index);
-        debug_trace.logf("mcp-owner", "owner event dropped reason=client left while it waited client={d} kind={s}", .{ @backingInt(client), @tagName(std.meta.activeTag(dropped)) });
+        debug_trace.logf("mcp-owner", "owner event dropped reason=client left while it waited client={d} kind={s}", .{ @backingInt(client), eventKindName(dropped) });
         dropped.deinit(owner.gpa);
     }
 }
 
-/// Keeps an event for a later pass, taking it from its caller. A full list
-/// drops it, as the event list itself does, and says so.
+/// Keeps an event for a later pass, taking it from its caller. An event with
+/// no room, a full list or out of memory, takes its client's connection
+/// (`cutClient`), as the event list does at its cap.
 fn holdEvent(owner: *Owner, held: *std.ArrayList(ShellEvent), event: ShellEvent) void {
-    var dropped = event;
     if (held.items.len < max_pending_events) {
-        held.append(owner.gpa, event) catch |err| {
-            dropped.deinit(owner.gpa);
-            debug_trace.logf("mcp-owner", "owner event dropped reason=out of memory waiting={d} err={s}", .{ held.items.len, @errorName(err) });
-        };
+        held.append(owner.gpa, event) catch return cutClient(owner, held, event, "out of memory");
         return;
     }
+    cutClient(owner, held, event, "pending events at their cap");
+}
+
+/// Drops `event`, which has no room to wait, and ends its client's
+/// connection with the client's other waiting events. Dropping the event
+/// alone would break the client's order: a call it cancelled could still
+/// start, and a call it made would never be answered. A cancel waits only
+/// behind an earlier waiting event of its client, which goes too, so no call
+/// starts after its cancel; the client's later events in this pass step or are
+/// refused, and its leave cancels what they start. A cut connection's session
+/// ends its calls as lost and joins again when it next needs a server
+/// (`shared_servers.zig`).
+fn cutClient(owner: *Owner, held: *std.ArrayList(ShellEvent), event: ShellEvent, reason: []const u8) void {
+    var dropped = event;
+    const client = Owner.clientOf(dropped);
+    const kind = eventKindName(dropped);
     dropped.deinit(owner.gpa);
-    debug_trace.logf("mcp-owner", "owner event dropped reason=pending events at their cap waiting={d}", .{held.items.len});
+    debug_trace.logf("mcp-owner", "owner event dropped reason={s} waiting={d} kind={s} client={d}", .{
+        reason,
+        held.items.len,
+        kind,
+        if (client) |id| @backingInt(id) else 0,
+    });
+    const id = client orelse return;
+    dropHeldOf(owner, held, id);
+    if (owner.connectionOf(id)) |conn| owner.disconnect(conn);
 }
 
 fn ownerLoop(owner: *Owner) void {
@@ -2181,6 +2224,70 @@ test "the event list's cap drops the frame and still takes the connection's leav
     conn.running.store(0, .release);
     owner.reapConnections();
     try testing.expect(owner.connections[0] == null);
+}
+
+test "only an event of a client the route table knows waits for a stopping server" {
+    var state: core.State = undefined;
+    state.init();
+    var output: core.Output = undefined;
+    const client: core.ClientId = @fromBackingInt(1);
+    const call: ShellEvent = .{ .core = .{ .hello = client } };
+    // Before its hello, and after its leave, its id could be another connection's.
+    try testing.expect(!clientStillKnown(&state, call));
+    output.reset();
+    core.step(&state, .{ .hello = client }, &output);
+    try testing.expect(clientStillKnown(&state, call));
+    output.reset();
+    core.step(&state, .{ .gone = client }, &output);
+    try testing.expect(!clientStillKnown(&state, call));
+    output.reset();
+    core.step(&state, .{ .hello = client }, &output);
+    output.reset();
+    core.step(&state, .{ .bye = client }, &output);
+    try testing.expect(!clientStillKnown(&state, call));
+}
+
+test "an event with no room to wait takes its client's connection and the client's other waiting events" {
+    const alloc = testing.allocator;
+    var stop = std.atomic.Value(bool).init(false);
+    var owner: Owner = .{ .io = testing.io, .gpa = alloc, .wiping = .init(alloc), .stop = &stop, .client_version = test_client_version };
+    defer owner.deinit();
+    const pair_a = try testSocketPair("held-a");
+    defer pair_a.peer.close(testing.io);
+    const pair_b = try testSocketPair("held-b");
+    defer pair_b.peer.close(testing.io);
+    const a = try alloc.create(Connection);
+    a.* = .{ .owner = &owner, .id = @fromBackingInt(1), .stream = pair_a.server };
+    owner.connections[0] = a;
+    const b = try alloc.create(Connection);
+    b.* = .{ .owner = &owner, .id = @fromBackingInt(2), .stream = pair_b.server };
+    owner.connections[1] = b;
+
+    var held: std.ArrayList(ShellEvent) = .empty;
+    defer {
+        for (held.items) |*event| event.deinit(alloc);
+        held.deinit(alloc);
+    }
+    // A waits behind a stopping server, such as for a call it then cancels; B fills the rest of the room.
+    try held.append(alloc, .{ .core = .{ .hello = a.id } });
+    while (held.items.len < max_pending_events) try held.append(alloc, .{ .core = .{ .hello = b.id } });
+
+    // A's next event, such as that cancel, has no room. Dropping it alone would leave A's earlier event to step
+    // later, and A's session waiting for an answer that never comes: A's connection goes instead, so its session
+    // ends its calls, and A's other waiting events go with it.
+    holdEvent(&owner, &held, .{ .core = .{ .hello = a.id } });
+    try testing.expect(a.gone and a.closed);
+    try testing.expect(!holdsClient(held.items, a.id));
+    try testing.expectEqual(max_pending_events - 1, held.items.len);
+    try testing.expect(!b.gone);
+
+    for ([_]*Connection{ a, b }) |conn| {
+        owner.disconnect(conn);
+        owner.markLeft(conn.id);
+        conn.running.store(0, .release);
+    }
+    owner.reapConnections();
+    try testing.expect(owner.connections[0] == null and owner.connections[1] == null);
 }
 
 test "a connection whose reader cannot start is reaped, not freed under the table" {
