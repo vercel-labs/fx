@@ -10990,7 +10990,16 @@ pub const TranscriptRuntime = struct {
     /// An answer attempt starts. Earlier text has shown, so entries from
     /// `next_entry_id` on belong to this attempt.
     pub fn markAssistantAttemptStart(self: *TranscriptRuntime) void {
+        transcript_store.sealTrailingAssistantTurn(self);
         self.notebook.assistant_attempt_first_entry_id = self.notebook.next_entry_id;
+    }
+
+    pub fn appendAssistantRestartNotice(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        text: []const u8,
+    ) !u32 {
+        return transcript_store.appendAssistantRestartNotice(self, alloc, text);
     }
 
     /// The text just shown is a line fx wrote between steps. Marks the text

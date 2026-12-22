@@ -20663,3 +20663,72 @@ test "reply finish: long reply append skips scrolled-off shadow feeds and keeps 
     }
     try expectGridContains(&h, "Line 1199");
 }
+
+test "restart notice: multiple prose restarts keep separate attempts and never glue replies" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    // Attempt 0: 30 lines of prose that scroll into native history.
+    h.shell.markAssistantAttemptStart();
+    var attempt0: std.ArrayList(u8) = .empty;
+    defer attempt0.deinit(alloc);
+    for (1..31) |i| try attempt0.print(alloc, "A{d:03} line text\n", .{i});
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, attempt0.items);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Restart 1: attempt 0 reached history, so discardAssistantAttempt must refuse.
+    try std.testing.expect(!try h.shell.discardAssistantAttempt(alloc));
+    _ = try h.shell.appendAssistantRestartNotice(alloc, "\n↻ Restarted the answer\n\n");
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Attempt 1: 30 lines of prose ending WITHOUT a trailing newline.
+    h.shell.markAssistantAttemptStart();
+    var attempt1: std.ArrayList(u8) = .empty;
+    defer attempt1.deinit(alloc);
+    for (1..30) |i| try attempt1.print(alloc, "B{d:03} line text\n", .{i});
+    try attempt1.appendSlice(alloc, "B030 line text");
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, attempt1.items);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Restart 2: attempt 1 ALSO reached history, so discardAssistantAttempt must
+    // return false (so the 2nd notice is drawn instead of silently skipping it).
+    try std.testing.expect(!try h.shell.discardAssistantAttempt(alloc));
+    _ = try h.shell.appendAssistantRestartNotice(alloc, "\n\n↻ Restarted the answer\n\n");
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Attempt 2: short 2-line attempt that stays on screen (does not reach history).
+    h.shell.markAssistantAttemptStart();
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "C001 ephemeral\nC002 ephemeral\n");
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Restart 3: attempt 2 did NOT reach history, so discardAssistantAttempt removes
+    // it cleanly without disturbing attempt 0, notice 1, attempt 1, or notice 2.
+    try std.testing.expect(try h.shell.discardAssistantAttempt(alloc));
+
+    // Attempt 3: final replacement reply.
+    h.shell.markAssistantAttemptStart();
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "Q001 final line\nQ002 final line\n");
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    const rendered = try render_engine.transcript_blocks.renderEntriesToBytes(alloc, h.shell.notebook.entries.items, 80, .{});
+    defer alloc.free(rendered);
+
+    // Exactly two restart notices, both with 1/1 blank-row spacing, no glued B030+Q001,
+    // and no leftover C001 ephemeral text.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, "↻ Restarted the answer"));
+    try std.testing.expect(std.mem.find(u8, rendered, "  A030 line text\n\n  ↻ Restarted the answer\n\n  B001 line text\n") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "  B030 line text\n\n  ↻ Restarted the answer\n\n  Q001 final line\n") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "B030 line textQ001") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "C001 ephemeral") == null);
+}

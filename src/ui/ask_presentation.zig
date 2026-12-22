@@ -871,6 +871,15 @@ pub const Runtime = struct {
         self.render() catch |err| return self.failWith(err);
     }
 
+    pub fn pushRestartNotice(self: *Runtime, text: []const u8) !void {
+        self.lock();
+        defer self.unlock();
+        try self.checkPendingError();
+        if (text.len > 0) self.activity_row = .hidden;
+        _ = self.shell.appendAssistantRestartNotice(self.alloc, text) catch |err| return self.failWith(err);
+        self.render() catch |err| return self.failWith(err);
+    }
+
     pub fn pushToolLifecycle(self: *Runtime, event: types.ToolLifecycleEvent) !void {
         self.lock();
         defer self.unlock();

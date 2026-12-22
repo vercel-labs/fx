@@ -87,7 +87,7 @@ pub fn trailingAssistantTurnIndexInterruptible(
         try build_checkpoint.tick(checkpoint);
         index -= 1;
         switch (entries[index]) {
-            .assistant_turn => |turn| return if (turn.inline_hidden) null else index,
+            .assistant_turn => |turn| return if (turn.inline_hidden or turn.sealed) null else index,
             .raw_bytes => |raw| if (raw.class == .command_output) continue else return null,
             .semantic_notice => |notice| if (notice.visibility == .full_only) continue else return null,
             else => return null,
