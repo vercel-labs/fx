@@ -1220,7 +1220,7 @@ const MaterializedEndpoint = struct {
     flow_at_visual_row: bool = false,
 };
 
-const ResizeScrollbackState = enum {
+pub const ResizeScrollbackState = enum {
     unclassified,
     preserved,
     reset_required,
