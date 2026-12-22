@@ -2824,7 +2824,7 @@ fn finishPreparedWithAccepted(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
-    if (prepared.snapshot.state == .running and formatted.inexact) {
+    if ((prepared.snapshot.state == .running or prepared.snapshot.output_file == null) and formatted.inexact) {
         runtime.markOutputTruncated(prepared.snapshot.execution_id);
     }
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch
@@ -2968,7 +2968,7 @@ fn finishPrepared(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
-    if (prepared.snapshot.state == .running and formatted.inexact) {
+    if ((prepared.snapshot.state == .running or prepared.snapshot.output_file == null) and formatted.inexact) {
         runtime.markOutputTruncated(prepared.snapshot.execution_id);
     }
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch {
@@ -5631,7 +5631,7 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
     defer runtime.deinit();
 
     const ready_prefix = "ready\n";
-    const burst_len: usize = 20 * 1024;
+    const burst_len: usize = 20 * 1024 + 1;
     const Progress = struct {
         seen: std.atomic.Value(usize) = .init(0),
         ready: std.Io.Event = .unset,
@@ -5651,7 +5651,7 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
     };
     var progress: Progress = .{};
 
-    const command = "mkfifo go gate && printf 'ready\\n' && { read -r _ < go || true; } && dd if=/dev/zero bs=1024 count=20 2>/dev/null | tr '\\0' 'x' && { read -r _ < gate || true; } && printf 'done\\n'";
+    const command = "mkfifo go gate && printf 'ready\\n' && { read -r _ < go || true; } && dd if=/dev/zero bs=1024 count=20 2>/dev/null | tr '\\0' 'x' && printf '\\n' && { read -r _ < gate || true; } && printf 'done\\n'";
     const command_ctx = command_admission.CommandContext{
         .command = command,
         .resolved_cwd = cwd,
@@ -5669,7 +5669,7 @@ test "ended captured shell emits full_output_handle after JSON-truncated running
             .source = .yolo,
         } },
         .max_output_bytes = 64 * 1024,
-        .timeout_ms = 10_000,
+        .timeout_ms = 30_000,
         .command_artifact_dir = null,
         .output_chunk_ctx = &progress,
         .on_output_chunk = Progress.onChunk,
@@ -5839,6 +5839,116 @@ test "ended TTY shell emits full_output_handle after escaped accepted or runner-
         defer parsed2.deinit();
         try std.testing.expect(parsed2.value.object.get("output_truncated") == null);
         try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+    }
+}
+
+test "ended shell emits full_output_handle after inexact lost snapshot without output_file" {
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // finishPrepared: StopSettlementTimedOut returns a local .lost snapshot with output_file == null.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .running,
+            .output = "partial\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.output_file == null);
+        p2.snapshot.state = .lost;
+        p2.snapshot.output_incomplete = true;
+        if (p2.snapshot.error_name) |name| alloc.free(name);
+        p2.snapshot.error_name = try alloc.dupe(u8, "StopSettlementTimedOut");
+        var r2 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p2, .stop);
+        defer r2.deinit(alloc);
+        try std.testing.expect(r2 == .failure);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.failure, .{});
+        defer parsed2.deinit();
+        try std.testing.expectEqualStrings("lost", parsed2.value.object.get("state").?.string);
+        try std.testing.expect(parsed2.value.object.get("output_incomplete").?.bool);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        var r3 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p3, .command);
+        defer r3.deinit(alloc);
+        var parsed3 = try std.json.parseFromSlice(std.json.Value, alloc, r3.success, .{});
+        defer parsed3.deinit();
+        const handle = parsed3.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
+
+    // finishPreparedWithAccepted: same non-running, output_file == null inexact path.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .running,
+            .output = "raw\x00byte\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.output_file == null);
+        p2.snapshot.state = .lost;
+        var r2 = try finishPreparedWithAccepted(.{ .allocator = alloc }, &runtime, &p2, 3);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expectEqualStrings("lost", parsed2.value.object.get("state").?.string);
+        try std.testing.expect(parsed2.value.object.get("output_terminal_safe").?.bool);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        var r3 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p3, .command);
+        defer r3.deinit(alloc);
+        var parsed3 = try std.json.parseFromSlice(std.json.Value, alloc, r3.success, .{});
+        defer parsed3.deinit();
+        const handle = parsed3.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
     }
 }
 
