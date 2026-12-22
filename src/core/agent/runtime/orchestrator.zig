@@ -17784,9 +17784,12 @@ fn processQueuedPromptLoop(
         if (comptime !builtin.single_threaded and !host_target.is_wasm) {
             const cap_root_mode = snapshotRootPermissionMode(deps);
             const cap_yielded = if (config.yield_flag) |flag| flag.load(.seq_cst) else false;
-            const cap_maybe_auto = deps.live_tool_authority != null or
+            // Skip subagent/live-authority calls and omit validation/availability
+            // hooks during speculative capture so callbacks are neither invoked
+            // twice nor fired for later calls ahead of a cancel boundary.
+            const cap_is_auto = deps.live_tool_authority == null and
                 permissionModeForAction(job.permission_mode, cap_root_mode, null) == .auto;
-            if (prepared_tool_calls.len > 1 and cap_maybe_auto and !cap_yielded and
+            if (prepared_tool_calls.len > 1 and cap_is_auto and !cap_yielded and
                 !try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))
             {
                 var cap_scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -17795,13 +17798,9 @@ fn processQueuedPromptLoop(
                 var seen_action_ids: std.ArrayList(runtime_tool_admission.PermissionActionId) = .empty;
                 for (prepared_tool_calls, 0..) |cap_prepared, cap_index| {
                     if (cap_prepared != .ready) continue;
-                    if (context_deferred_calls[cap_index]) {
-                        if (preparation_batch.preparations[cap_index]) |p| if (p == .candidate) continue;
-                    }
-                    var cap_requires_legacy = true;
                     if (preparation_batch.preparations[cap_index]) |p| switch (p) {
                         .terminal => continue,
-                        .candidate => |c| cap_requires_legacy = !preparedCandidateClassificationComplete(c),
+                        .candidate => if (context_deferred_calls[cap_index]) continue,
                     };
                     var cap_call = toolbox_subjects[cap_index] orelse cap_prepared.call();
                     if (cap_call.argument_integrity != .valid or cap_call.provenance == .provider_executed) continue;
@@ -17809,20 +17808,6 @@ fn processQueuedPromptLoop(
                         (deps.tool_registry.lookup(cap_call.name) == null or
                             deps.tool_registry.lookup(cap_call.name).?.executor_kind != .host);
                     if (cap_is_file_mutation) continue;
-                    if (cap_requires_legacy or tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_dynamic_tool_names, cap_call.name)) {
-                        const val = runtime_tool_admission.toolCallValidationTexts(deps, cap_arena, cap_call) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                            error.Cancelled => break,
-                            else => continue,
-                        };
-                        if (val.result == .failure) continue;
-                        const avail = runtime_tool_admission.toolAvailabilityFailure(deps, cap_arena, cap_call) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                            error.Cancelled => break,
-                            else => continue,
-                        };
-                        if (avail != null) continue;
-                    }
                     if (turn_review_cache.cached(cap_call) != null) continue;
                     const action_id = runtime_tool_admission.permissionActionId(cap_call);
                     var is_dup = false;
@@ -17831,22 +17816,6 @@ fn processQueuedPromptLoop(
                         break;
                     };
                     if (is_dup) continue;
-                    var cap_live_authority: ?runtime_tool_contracts.LiveToolAuthority = null;
-                    if (deps.live_tool_authority != null) {
-                        const res = resolveLiveToolAuthority(deps, cap_arena, authorityCall(cap_call), config.workspace_root, advertised_dynamic_tool_names, if (cap_call.toolbox_lookup) |lookup| lookup.target else null) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                            error.Cancelled => break,
-                            else => continue,
-                        };
-                        const resolved = switch (res) {
-                            .resolved => |v| v,
-                            .tool_failure => continue,
-                        };
-                        if (liveAuthorityRejectsExecution(resolved)) continue;
-                        cap_live_authority = resolved.authority;
-                    }
-                    if (permissionModeForAction(job.permission_mode, cap_root_mode, if (cap_live_authority) |a| a.permission_mode else null) != .auto) continue;
-                    const cap_grants: []const PermissionGrant = if (cap_live_authority) |a| a.grants else local_grants.items;
                     if (deps.resolve_command_placement) |resolve| {
                         cap_call.command_placement = resolve(deps.ctx, cap_arena, cap_call) catch |err| switch (err) {
                             error.OutOfMemory => return err,
@@ -17858,8 +17827,8 @@ fn processQueuedPromptLoop(
                     defer if (captured_packet) |*pkt| pkt.deinit();
                     var cap_review = buildReviewTurnContext(config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, pending_assistant, activeCredentialLease(active_api_key, job), cap_call.id, turn_review_cache.reviewAttemptAvailable());
                     cap_review.hook_permission = hook_permissions[cap_index];
-                    cap_review.preflight = .{ .capture_packet = .{ .backing_alloc = std.heap.c_allocator, .policy_epoch = step_policy_epoch, .live_authority_generation = if (cap_live_authority) |a| a.generation else 0, .out = &captured_packet } };
-                    _ = runtime_tool_admission.requestToolPermissionTraced(deps, cap_arena, cap_call, cap_review, .auto, cap_grants, cap_live_authority, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| switch (err) {
+                    cap_review.preflight = .{ .capture_packet = .{ .backing_alloc = std.heap.c_allocator, .policy_epoch = step_policy_epoch, .out = &captured_packet } };
+                    _ = runtime_tool_admission.requestToolPermissionTraced(deps, cap_arena, cap_call, cap_review, .auto, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         error.Cancelled => break,
                         else => continue,

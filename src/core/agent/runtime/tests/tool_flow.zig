@@ -13780,6 +13780,9 @@ test "parallel pre-step review discards clear on grant drift, keeps unreached ca
         // Observer saw permission_start/end once per call (never during .capture_packet).
         try std.testing.expectEqual(@as(usize, 2), capture.count(.permission_start));
         try std.testing.expectEqual(@as(usize, 2), capture.count(.permission_end));
+        // Validation and availability run once per call, never during .capture_packet.
+        try std.testing.expectEqual(@as(usize, 2), hooks.validated_names.items.len);
+        try std.testing.expectEqual(@as(usize, 2), hooks.availability_checked_names.items.len);
     }
 
     // 2. Unreached caution after steering yield stays uncached and is reviewed again on the next step.

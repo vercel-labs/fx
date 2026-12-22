@@ -27,7 +27,7 @@ const CapturedPacket = permission_auto_classifier.CapturedPacket;
 const CapturedReview = permission_auto_classifier.CapturedReview;
 
 /// Maximum in-flight speculative safety review workers per step.
-pub const max_concurrent_reviews: usize = 8;
+const max_concurrent_reviews: usize = 8;
 /// Poll interval while waiting for a slot so cancel, yield, and cooperative
 /// pulses wake promptly (`cond_wait.waitUntil`).
 const review_wait_poll_ms: i64 = 10;
@@ -36,7 +36,7 @@ const SlotState = enum { empty, queued, running, ready, cancelled, skipped };
 
 /// Predicate checked before and during `waitSlot` to abort waiting immediately
 /// when permission mode or policy epoch changes mid-step.
-pub const WaitGuard = struct {
+const WaitGuard = struct {
     ctx: *const anyopaque,
     still_valid_fn: *const fn (*const anyopaque) bool,
 };

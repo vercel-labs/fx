@@ -1844,7 +1844,7 @@ fn automaticReviewOutcome(
         if (!review_turn.review_attempt_available or file_authorization != null) return .{ .decision = .deny };
         if (builtin_tools_built and try isShellInputCall(input, arena, call)) return .{ .decision = .deny };
         const capture = review_turn.preflight.capture_packet;
-        const req = reviewRequestForCall(input, arena, call, targets, is_dynamic_tool, null) catch |err| return switch (err) {
+        const req = reviewRequestForCall(input, arena, call, targets, is_dynamic_tool, null) catch |err| return switch (@as(anyerror, err)) {
             error.OutOfMemory, error.Cancelled => err,
             else => .{ .decision = .deny },
         };
@@ -2706,7 +2706,7 @@ fn requestPermissionOutcomeResolved(
     const grant_tool_name = try sessionGrantToolNameForCall(input.tool_registry, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
     var targets = permissionTargetsForCall(input, arena, call) catch |err| {
-        if (isCapturingPreflight(input)) return switch (err) {
+        if (isCapturingPreflight(input)) return switch (@as(anyerror, err)) {
             error.OutOfMemory, error.Cancelled => err,
             else => .{ .decision = .deny },
         };
