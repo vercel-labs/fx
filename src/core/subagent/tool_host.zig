@@ -3313,12 +3313,12 @@ pub const Runtime = struct {
         // The open subagents a status that names none reports on, named in
         // its result for its row.
         var open: std.ArrayList([]const u8) = .empty;
-        // Read before the locks below: the owner takes the registry's lock
-        // under its own mutex.
-        const calls = try self.managed.currentCalls(a);
-        const now_ms = io_mod.awakeMilliTimestamp();
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
+        // Read before the state-store lock below: the owner takes the
+        // registry's lock under its own mutex.
+        const calls = try self.managed.currentCalls(a);
+        const now_ms = io_mod.awakeMilliTimestamp();
         const waits = try self.userWaitsLocked(a);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
@@ -18014,6 +18014,7 @@ test "statusOf includes tool call counts while working and after a call ends" {
     try waitForRuns(&fixture, 1);
     defer {
         fixture.release.set(io_mod.getIo());
+        // Cleanup-only wait in defer; assertions above already failed on early return.
         waitUntilQuiet(runtime) catch {};
     }
     const child_id = try reviewerId(runtime, arena);
@@ -18048,6 +18049,7 @@ test "statusOf reports live turn phase, step elapsed, and hides activity while a
         var base: std.Io = undefined;
         var real_ms: std.atomic.Value(i64) = .init(0);
         var awake_ms: std.atomic.Value(i64) = .init(0);
+        var virtual_now: std.atomic.Value(bool) = .init(false);
 
         fn install() @This() {
             base = io_mod.getIo();
@@ -18055,6 +18057,7 @@ test "statusOf reports live turn phase, step elapsed, and hides activity while a
             vtable.now = now;
             real_ms.store(1_700_000_000_000, .seq_cst);
             awake_ms.store(0, .seq_cst);
+            virtual_now.store(false, .seq_cst);
             return .{ .previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &vtable }) };
         }
 
@@ -18063,6 +18066,7 @@ test "statusOf reports live turn phase, step elapsed, and hides activity while a
         }
 
         fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            if (!virtual_now.load(.seq_cst)) return base.vtable.now(userdata, clock);
             return switch (clock) {
                 .awake => .fromNanoseconds(@as(i96, awake_ms.load(.seq_cst)) * std.time.ns_per_ms),
                 .real => .fromNanoseconds(@as(i96, real_ms.load(.seq_cst)) * std.time.ns_per_ms),
@@ -18073,6 +18077,8 @@ test "statusOf reports live turn phase, step elapsed, and hides activity while a
 
     const alloc = std.testing.allocator;
     {
+        var clock = NowClock.install();
+        defer clock.deinit();
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -18087,13 +18093,13 @@ test "statusOf reports live turn phase, step elapsed, and hides activity while a
         _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "work" } }, "call-1", null);
         try waitForRuns(&fixture, 1);
         defer {
+            NowClock.virtual_now.store(false, .seq_cst);
             fixture.release.set(io_mod.getIo());
+            // Cleanup-only wait in defer; assertions above already failed on early return.
             waitUntilQuiet(runtime) catch {};
         }
         const child_id = try reviewerId(runtime, arena);
-
-        var clock = NowClock.install();
-        defer clock.deinit();
+        NowClock.virtual_now.store(true, .seq_cst);
 
         runtime.noteChildPhase(child_id, 1, .working);
         NowClock.real_ms.store(1_700_000_090_000, .seq_cst);

@@ -32,6 +32,11 @@ pub const LiveMetrics = struct {
     /// Clears the counts and the call for the slot's next work.
     pub fn reset(self: *LiveMetrics) void {
         self.input_tokens.store(0, .monotonic);
+        self.clearActivity();
+    }
+
+    /// Clears the current call and turn activity without touching `input_tokens`.
+    pub fn clearActivity(self: *LiveMetrics) void {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
         self.call = .{};
@@ -56,6 +61,7 @@ pub const LiveMetrics = struct {
     pub fn notePhase(self: *LiveMetrics, step_id: u64, phase: types.TurnPhase, now_ms: i64) void {
         self.call_mutex.lockUncancelable(io_mod.getIo());
         defer self.call_mutex.unlock(io_mod.getIo());
+        if (step_id != 0 and step_id < self.activity.last_step_id) return;
         const step_changed = step_id != 0 and step_id != self.activity.last_step_id;
         if (step_changed) {
             self.activity.last_step_id = step_id;
@@ -274,6 +280,43 @@ test "activity tracks steps, phases, tool counts, and clears on reset" {
 
     metrics.reset();
     try std.testing.expect(metrics.currentStatus() == null);
+}
+
+test "clearActivity clears call and activity while keeping input_tokens" {
+    var metrics: LiveMetrics = .{};
+    metrics.input_tokens.store(42, .monotonic);
+    metrics.notePhase(2, .thinking, 1_000);
+    metrics.callStarted("call-1", "read_file", 2_000);
+    try std.testing.expect(metrics.currentStatus() != null);
+
+    metrics.clearActivity();
+    try std.testing.expect(metrics.currentCall() == null);
+    try std.testing.expect(metrics.currentStatus() == null);
+    try std.testing.expectEqual(@as(u64, 42), metrics.snapshot().input_tokens);
+
+    metrics.notePhase(1, .working, 3_000);
+    const next = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 1), next.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), next.step_count);
+}
+
+test "notePhase ignores a regressed nonzero step_id" {
+    var metrics: LiveMetrics = .{};
+    metrics.notePhase(3, .generating, 5_000);
+    metrics.notePhase(2, .thinking, 9_000);
+    const act = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 3), act.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), act.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .generating), act.phase);
+    try std.testing.expectEqual(@as(i64, 5_000), act.step_started_ms);
+    try std.testing.expectEqual(@as(i64, 5_000), act.phase_started_ms);
+
+    metrics.notePhase(0, .thinking, 10_000);
+    const updated = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u64, 3), updated.last_step_id);
+    try std.testing.expectEqual(@as(u32, 1), updated.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .thinking), updated.phase);
+    try std.testing.expectEqual(@as(i64, 10_000), updated.phase_started_ms);
 }
 
 test "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes" {

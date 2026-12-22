@@ -5850,6 +5850,7 @@ pub fn Runtime(comptime App: type) type {
             const host = hostOf(app, child) orelse return;
             switch (lifecycle) {
                 .authoritative_started => |started| {
+                    if (runInFlight(app, agent) == null) return;
                     var arena_state = std.heap.ArenaAllocator.init(app.alloc);
                     defer arena_state.deinit();
                     const arena = arena_state.allocator();
@@ -5876,7 +5877,7 @@ pub fn Runtime(comptime App: type) type {
                     host.noteChildCall(child.id, started.id.call_id, label);
                 },
                 .terminal => |terminal| {
-                    host.noteChildCall(child.id, terminal.id.call_id, null);
+                    if (runInFlight(app, agent) != null) host.noteChildCall(child.id, terminal.id.call_id, null);
                     const memory = terminal.result_memory orelse return;
                     const crossing = memory.quiet_crossing orelse return;
                     host.noteChildQuiet(child.id, child.displayName(), crossing);
@@ -5888,6 +5889,7 @@ pub fn Runtime(comptime App: type) type {
         /// Records a hosted subagent's latest turn phase on its host, for status.
         pub fn noteChildTurnPhase(app: *App, agent: *AppAgent, update: types.TurnPhaseUpdate) void {
             if (agent.role != .subagent) return;
+            if (runInFlight(app, agent) == null) return;
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
             host.noteChildPhase(child.id, update.step_id, update.phase);

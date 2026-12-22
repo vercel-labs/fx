@@ -522,7 +522,7 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         var calls: std.ArrayList(ChildCall) = .empty;
         for (self.slots.items) |slot| {
-            if (slot.completion != .running) continue;
+            if (slot.completion != .running or slot.ended or slot.ending) continue;
             const status = slot.metrics.currentStatus() orelse continue;
             try calls.append(alloc, .{
                 .child_id = try alloc.dupe(u8, slot.child_id),
@@ -541,7 +541,7 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
-            if (slot.completion != .running) return;
+            if (slot.completion != .running or slot.ended or slot.ending) return;
             if (label) |text| slot.metrics.callStarted(call_id, text, now_ms) else slot.metrics.callEnded(call_id);
             return;
         }
@@ -554,7 +554,7 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
-            if (slot.completion != .running) return;
+            if (slot.completion != .running or slot.ended or slot.ending) return;
             slot.metrics.notePhase(step_id, phase, now_ms);
             return;
         }
@@ -1772,6 +1772,57 @@ test "a work's start is in flight from the host's choice until its turn begins o
     try std.testing.expect(!owner.startInFlight());
 }
 
+test "currentCalls, noteCall, and notePhase ignore ended and ending slots" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child") };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    owner.notePhase("child", 1, .thinking, 1_000);
+    owner.noteCall("child", "tc-1", "read_file", 1_500);
+    try std.testing.expectEqual(@as(usize, 1), (try owner.currentCalls(arena)).len);
+
+    slot.ended = true;
+    try std.testing.expectEqual(@as(usize, 0), (try owner.currentCalls(arena)).len);
+    slot.metrics.reset();
+    owner.notePhase("child", 2, .generating, 2_000);
+    owner.noteCall("child", "tc-2", "grep_files", 2_500);
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+
+    slot.ended = false;
+    owner.notePhase("child", 1, .thinking, 3_000);
+    owner.noteCall("child", "tc-3", "read_file", 3_500);
+    try std.testing.expectEqual(@as(usize, 1), (try owner.currentCalls(arena)).len);
+
+    slot.ending = true;
+    try std.testing.expectEqual(@as(usize, 0), (try owner.currentCalls(arena)).len);
+    slot.metrics.reset();
+    owner.notePhase("child", 2, .generating, 4_000);
+    owner.noteCall("child", "tc-4", "grep_files", 4_500);
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+}
+
+test "hostedTurnBegins clears stale call and activity while keeping input_tokens" {
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    slot.metrics.input_tokens.store(77, .monotonic);
+    slot.metrics.notePhase(1, .thinking, 1_000);
+    slot.metrics.callStarted("tc-1", "read_file", 1_500);
+    try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+    try std.testing.expectEqual(@as(u64, 77), slot.metrics.snapshot().input_tokens);
+}
+
 test "a steer into a child whose restart was asked is refused and never queued" {
     const alloc = std.testing.allocator;
     var phase: worker_runtime.RestartPhase = .{};
@@ -1914,6 +1965,7 @@ fn slotMain(slot: *Slot) void {
         };
         const finished = owner.finish(slot.child_id, outcome.work_id, outcome.outcome, outcome.failure, slot.stopped_by_parent, end);
         slot.ended = true;
+        slot.metrics.clearActivity();
         // The end accounts for the work's messages: it ran them, or its report
         // tells main it failed or was cancelled. A work that ended before its
         // worker attached (a failed bind, `Owner.cancel`) still holds the count
@@ -2435,6 +2487,7 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     if (slot.cancel.load(.seq_cst)) return false;
     slot.begun_messages = slot.unstarted;
     slot.unstarted = 0;
+    slot.metrics.clearActivity();
     // The host queues the work's prompt next: a stop until it names that
     // prompt waits for it (`hostedTurnTaken`).
     slot.prompt_turn = .queueing;
