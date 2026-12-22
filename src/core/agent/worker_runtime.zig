@@ -2435,13 +2435,14 @@ pub const WorkerRuntime = struct {
     }
 
     /// Takes the oldest queued prompt when it is an eligible `.continuation`
-    /// written by `lead_author` whose prompt fits within `remaining_bytes`.
-    /// Null when empty or when the head does not match. The caller owns the
-    /// returned prompt (`freeQueuedPrompt`).
+    /// written by `lead_author` with mail kind `lead_mail` whose prompt fits
+    /// within `remaining_bytes`. Null when empty or when the head does not
+    /// match. The caller owns the returned prompt (`freeQueuedPrompt`).
     pub fn takeNextContinuationIfMatching(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
         lead_author: MessageAuthor,
+        lead_mail: agent_frame.MailKind,
         remaining_bytes: usize,
     ) ?QueuedPrompt {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -2449,7 +2450,7 @@ pub const WorkerRuntime = struct {
         if (self.queued_prompts.items.len == 0) return null;
         const head = self.queued_prompts.items[0];
         if (!head.delivery.isContinuation() or !sameTurnSteeringEligible(head)) return null;
-        if (head.author != lead_author or head.prompt.len > remaining_bytes) return null;
+        if (head.author != lead_author or head.mail != lead_mail or head.prompt.len > remaining_bytes) return null;
         const prompt = self.queued_prompts.orderedRemove(0);
         if (self.queued_prompts.items.len == 0) {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
@@ -2522,7 +2523,7 @@ pub const WorkerRuntime = struct {
         self.beginActiveTurnLocked(turn_id);
         self.tool_phase_step_id = null;
         self.clearToolYieldLocked();
-        const absorbed = self.absorbContinuationsLocked(turn_id, prompt.author);
+        const absorbed = self.absorbContinuationsLocked(turn_id, prompt.author, true);
         debug_trace.eventf("worker", "queued_prompt_taken", .{ .turn_id = turn_id }, "worker={x} mail={s} remaining={d} marked=true absorbed={d}", .{ @intFromPtr(self), @tagName(prompt.mail), self.queued_prompts.items.len, absorbed });
         return prompt;
     }
@@ -4190,21 +4191,24 @@ pub const WorkerRuntime = struct {
 
     /// Marks the contiguous prefix of eligible trailing `.continuation` prompts
     /// matching `lead_author` as belonging to `turn_id`, stopping at the first
-    /// prompt that needs its own turn, carries a pending stop
-    /// (`tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn), or exceeds
-    /// `max_absorbed_continuations` or `max_absorbed_bytes` so none passes it
-    /// (`RULES.md` R3.7). Matching `lead_author` stops at `prompt.author != lead_author`
-    /// because `session_adapter.zig` `takenReportData` omits `author == .child`
-    /// on `.steering` when writing `child_report` markers. Caller holds `worker_mutex`.
-    fn absorbContinuationsLocked(self: *WorkerRuntime, turn_id: u64, lead_author: MessageAuthor) usize {
+    /// prompt that needs its own turn or carries a pending stop
+    /// (`tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn) so none
+    /// passes it. When `bounded` is true (mail deliveries and headless turns),
+    /// also stops at `max_absorbed_continuations` or `max_absorbed_bytes`
+    /// (`RULES.md` R3.7); interactive user continuations (`mail == .none`) are
+    /// already bounded by `submission_state.held_prompt_cap` (64). Matching
+    /// `lead_author` stops at `prompt.author != lead_author` because
+    /// `session_adapter.zig` `takenReportData` omits `author == .child` on
+    /// `.steering` when writing `child_report` markers. Caller holds `worker_mutex`.
+    fn absorbContinuationsLocked(self: *WorkerRuntime, turn_id: u64, lead_author: MessageAuthor, bounded: bool) usize {
         var absorbed: usize = 0;
         var absorbed_bytes: usize = 0;
         for (self.queued_prompts.items) |*prompt| {
-            if (absorbed >= max_absorbed_continuations) break;
+            if (bounded and absorbed >= max_absorbed_continuations) break;
             if (!prompt.delivery.isContinuation() or !sameTurnSteeringEligible(prompt.*)) break;
             if (prompt.author != lead_author) break;
             if (self.stoppedTurnIndexLocked(prompt.turn_id) != null) break;
-            if (absorbed_bytes +| prompt.prompt.len > max_absorbed_bytes) break;
+            if (bounded and absorbed_bytes +| prompt.prompt.len > max_absorbed_bytes) break;
             prompt.delivery = .{ .active_turn = turn_id };
             absorbed += 1;
             absorbed_bytes +|= prompt.prompt.len;
@@ -4284,7 +4288,7 @@ pub const WorkerRuntime = struct {
         self.direct_steering_closed = false;
         // A turn takes in the messages waiting right behind it, in order, up
         // to the first prompt that needs a turn of its own, so none passes it.
-        _ = self.absorbContinuationsLocked(job.turn_id, job.author);
+        _ = self.absorbContinuationsLocked(job.turn_id, job.author, job.mail != .none);
         self.active_context_compaction = false;
         debug_trace.logf(
             "worker",
@@ -17427,14 +17431,33 @@ test "beginBatch and endBatch hold admission until the outermost batch ends and 
     try std.testing.expectEqual(@as(usize, 2), drained.len);
     rt.finishProcessing();
 
-    // takeNextContinuationIfMatching checks author and byte budget without reordering.
+    // takeNextContinuationIfMatching checks author, mail kind, and byte budget without reordering.
     var c1 = try makePrompt(alloc, "hello", "model");
     c1.author = .child;
+    c1.mail = .report;
     try rt.postMail(alloc, c1);
-    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .user, 100) == null);
-    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .child, 4) == null);
-    const matched = rt.takeNextContinuationIfMatching(alloc, .child, 5) orelse return error.TestExpectedQueuedWork;
+    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .user, .report, 100) == null);
+    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .child, .message, 100) == null);
+    try std.testing.expect(rt.takeNextContinuationIfMatching(alloc, .child, .report, 4) == null);
+    const matched = rt.takeNextContinuationIfMatching(alloc, .child, .report, 5) orelse return error.TestExpectedQueuedWork;
     defer freeQueuedPrompt(alloc, matched);
     try std.testing.expectEqualStrings("hello", matched.prompt);
     try std.testing.expectEqual(@as(usize, 0), rt.queuedPromptCount());
+
+    // Interactive user continuations (mail == .none) are not capped at max_absorbed_continuations
+    // so a full batch of 64 held prompts behind a pending prompt stays in one turn.
+    const first_user = try makePrompt(alloc, "tall first", "model");
+    try rt.enqueuePrompt(alloc, first_user);
+    for (0..64) |_| {
+        const held_user = try makePrompt(alloc, "row", "model");
+        errdefer freeQueuedPrompt(alloc, held_user);
+        try rt.admitInteractivePrompt(alloc, held_user);
+    }
+    const user_lead = (try rt.tryTakeNextPrompt(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer freeQueuedPrompt(alloc, user_lead);
+    const user_drained = try expectContinuedSteering(try rt.takeSteeringBoundary(alloc, user_lead.turn_id, .model));
+    defer freeSteeringMessages(alloc, user_drained);
+    try std.testing.expectEqual(@as(usize, 64), user_drained.len);
+    try std.testing.expectEqual(@as(usize, 0), rt.queuedPromptCount());
+    rt.finishProcessing();
 }

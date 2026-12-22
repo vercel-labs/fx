@@ -1433,10 +1433,13 @@ pub const QueuedReportBatch = struct {
     }
 };
 
-/// Takes the oldest queued report and up to `worker_runtime.max_absorbed_continuations`
-/// matching trailing `.continuation` reports (within `worker_runtime.max_absorbed_bytes`)
-/// together with their `ReportCall` entries atomically under `state.report_mutex`
-/// (matching `postAcpReport`'s lock order `report_mutex -> worker_mutex`).
+/// Takes the oldest queued entry and, when it is a `.report`, up to
+/// `worker_runtime.max_absorbed_continuations` matching trailing `.continuation`
+/// `.report` entries (within `worker_runtime.max_absorbed_bytes`) together with
+/// their `ReportCall` entries atomically under `state.report_mutex` (matching
+/// `postAcpReport`'s lock order `report_mutex -> worker_mutex`). Queued
+/// `.message` entries never coalesce with `.report` (or other `.message`)
+/// entries so each message keeps its own ACP turn before any later report.
 /// Returns an empty batch when no prompt waits. Infallible: the caller owns
 /// each entry's fields and releases them via `deinit(std.heap.c_allocator)`.
 pub fn takeQueuedReportBatch(state: *ServerState) QueuedReportBatch {
@@ -1447,11 +1450,13 @@ pub fn takeQueuedReportBatch(state: *ServerState) QueuedReportBatch {
     const lead = state.worker.takeQueuedPrompt(prompt_alloc) orelse return batch;
     const lead_call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
     const lead_author = lead.author;
+    const lead_mail = lead.mail;
     batch.items[0] = .{ .prompt = lead, .call = lead_call };
     batch.len = 1;
+    if (lead_mail != .report) return batch;
     var remaining_bytes: usize = worker_runtime.max_absorbed_bytes;
     while (batch.len < batch.items.len) {
-        const next = state.worker.takeNextContinuationIfMatching(prompt_alloc, lead_author, remaining_bytes) orelse break;
+        const next = state.worker.takeNextContinuationIfMatching(prompt_alloc, lead_author, .report, remaining_bytes) orelse break;
         remaining_bytes -= next.prompt.len;
         const next_call: ?ReportCall = if (state.report_calls.items.len > 0) state.report_calls.orderedRemove(0) else null;
         batch.items[batch.len] = .{ .prompt = next, .call = next_call };
@@ -1514,6 +1519,48 @@ test "takeQueuedReportBatch pairs reports with calls atomically and honors the a
     try std.testing.expectEqual(@as(usize, 4), state.worker.queuedPromptCount());
     try std.testing.expectEqual(@as(usize, 4), state.report_calls.items.len);
     try std.testing.expectEqualStrings("burst-33", state.report_calls.items[0].call_id);
+}
+
+test "takeQueuedReportBatch keeps queued child messages separate from reports while coalescing reports" {
+    const prompt_alloc = std.heap.c_allocator;
+    var state: ServerState = undefined;
+    state.worker = .{};
+    state.report_calls = .empty;
+    state.report_mutex = .init;
+    state.turn_settings = .{};
+    defer {
+        state.worker.deinit(prompt_alloc);
+        for (state.report_calls.items) |*call| call.deinit(prompt_alloc);
+        state.report_calls.deinit(prompt_alloc);
+    }
+    var host: subagent_tool_host.Runtime = undefined;
+
+    try postAcpReport(&state, &host, .{ .message = .{ .to = .owner, .agent = "mailer", .child_id = "c1", .text = "note-1" } });
+    try postAcpReport(&state, &host, .{ .report = .{ .agent = "mailer", .child_id = "c1", .work_id = "w1", .call_id = "call-1", .outcome = .completed, .output = "done-1" } });
+    try postAcpReport(&state, &host, .{ .report = .{ .agent = "mailer", .child_id = "c1", .work_id = "w2", .call_id = "call-2", .outcome = .completed, .output = "done-2" } });
+    try postAcpReport(&state, &host, .{ .message = .{ .to = .owner, .agent = "mailer", .child_id = "c1", .text = "note-2" } });
+
+    var first = takeQueuedReportBatch(&state);
+    defer first.deinit(prompt_alloc);
+    try std.testing.expectEqual(@as(usize, 1), first.slice().len);
+    try std.testing.expect(first.slice()[0].prompt.mail == .message);
+    try std.testing.expectEqualStrings("", first.slice()[0].call.?.call_id);
+    try std.testing.expect(first.slice()[0].call.?.outcome == null);
+
+    var second = takeQueuedReportBatch(&state);
+    defer second.deinit(prompt_alloc);
+    try std.testing.expectEqual(@as(usize, 2), second.slice().len);
+    try std.testing.expect(second.slice()[0].prompt.mail == .report);
+    try std.testing.expect(second.slice()[1].prompt.mail == .report);
+    try std.testing.expectEqualStrings("call-1", second.slice()[0].call.?.call_id);
+    try std.testing.expectEqualStrings("call-2", second.slice()[1].call.?.call_id);
+
+    var third = takeQueuedReportBatch(&state);
+    defer third.deinit(prompt_alloc);
+    try std.testing.expectEqual(@as(usize, 1), third.slice().len);
+    try std.testing.expect(third.slice()[0].prompt.mail == .message);
+    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
 }
 
 /// The permission mode session `session_id` runs in now, as its client last
