@@ -237,12 +237,11 @@ pub const Parser = struct {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => unreachable,
             .waiting => blk: {
                 self.abandoned_csi_tail = self.candidate_len > 0 or self.pending_response_len > 0;
-                const late_window_ms = if (self.abandoned_csi_tail) self.idle_timeout_ms else response_idle_timeout_ms;
                 self.deferProbeBytes();
                 self.discarding_count = self.waiting_count;
                 self.waiting_count = 0;
                 self.mode = .discarding_late;
-                self.deadline_ms = addMillis(now_ms, late_window_ms);
+                self.deadline_ms = addMillis(now_ms, self.idle_timeout_ms);
                 break :blk .probe_timed_out;
             },
             .discarding_late => blk: {
@@ -414,7 +413,6 @@ pub const Parser = struct {
 
     fn forwardInvalidCandidate(self: *Parser, protocol: Protocol) FeedResult {
         const bytes = self.candidate[0..self.candidate_len];
-        const prior_held_candidate_len: u8 = self.candidate_len - 1;
         const suffix_start = prefixSuffixStart(bytes, protocol);
         const forward_len = suffix_start orelse bytes.len;
 
@@ -434,11 +432,14 @@ pub const Parser = struct {
             bytes[0..forward_len],
         );
         forwarded.len += @intCast(forward_len);
-        // Every byte that was previously held (pending first-half reply or
-        // earlier candidate bytes) carries replay provenance; a single fresh
-        // non-ESC pass-through byte (`prior_pending_len == 0` and
-        // `prior_held_candidate_len == 0`) does not.
-        forwarded.held_prefix_len = prior_pending_len + @min(prior_held_candidate_len, @as(u8, @intCast(forward_len)));
+        // Bytes released because a following byte DISPROVES the CPR grammar
+        // (such as arrows `ESC [ B`, Home/End/PgDn, Kitty keys, `ESC [ 200 ~`,
+        // or a real user `Esc` followed by the CPR's own `ESC`) are user bytes
+        // and stay trusted (`held_prefix_len = 0`). Only an already-matched
+        // col-1 CPR prefix (`prior_pending_len > 0`) carries replay provenance;
+        // ambiguous stalled prefixes are marked untrusted on timeout
+        // (`deferProbeBytes`) and in `abandoned_csi_tail` (`RULES.md` R4.1).
+        forwarded.held_prefix_len = prior_pending_len;
 
         if (suffix_start) |start| {
             const retained_len = bytes.len - start;
@@ -1067,8 +1068,9 @@ test "native clear probe holds lone Esc and split CPR fragments for full 400 ms 
     try std.testing.expectEqual(Position{ .row = 14, .col = 1 }, pos.?);
     try std.testing.expect(!probe.interceptsInput());
 
-    // 2. A real Esc pressed while a probe is waiting is released as soon as a
-    //    non-`[` byte (including the CPR reply's own leading ESC) arrives.
+    // 2. A real Esc pressed while a probe is waiting is released as trusted
+    //    (held_prefix_len == 0) as soon as the CPR reply's own leading ESC
+    //    arrives, while `ESC \` (late ST) stays marked as held replay.
     try probe.beginOrQueueWithTimeout(.ansi_tagged, 2_000, native_clear_idle_timeout_ms);
     try std.testing.expect(probe.feed(0x1b) == .pending);
     const esc_fwd = switch (probe.feed(0x1b)) {
@@ -1076,7 +1078,7 @@ test "native clear probe holds lone Esc and split CPR fragments for full 400 ms 
         else => return error.TestUnexpectedFeedResult,
     };
     try std.testing.expectEqualStrings("\x1b", esc_fwd.slice());
-    try std.testing.expectEqual(@as(u8, 1), esc_fwd.held_prefix_len);
+    try std.testing.expectEqual(@as(u8, 0), esc_fwd.held_prefix_len);
     var pos2: ?Position = null;
     for ("[14;1R\x1b[14;2R") |byte| {
         switch (probe.feed(byte)) {
@@ -1086,6 +1088,19 @@ test "native clear probe holds lone Esc and split CPR fragments for full 400 ms 
         }
     }
     try std.testing.expectEqual(Position{ .row = 14, .col = 1 }, pos2.?);
+
+    // Real arrow key (`ESC [ B`) while a probe is waiting disproves CPR and
+    // stays trusted (`held_prefix_len == 0`) so navigation never drops on approvals.
+    try probe.beginOrQueueWithTimeout(.ansi_tagged, 2_500, native_clear_idle_timeout_ms);
+    try std.testing.expect(probe.feed(0x1b) == .pending);
+    try std.testing.expect(probe.feed('[') == .pending);
+    const arrow_fwd = switch (probe.feed('B')) {
+        .forward => |fwd| fwd,
+        else => return error.TestUnexpectedFeedResult,
+    };
+    try std.testing.expectEqualStrings("\x1b[B", arrow_fwd.slice());
+    try std.testing.expectEqual(@as(u8, 0), arrow_fwd.held_prefix_len);
+    probe = .{};
 
     // 3. An unanswered probe with a held fragment releases it in original order
     //    at 400 ms and marks any late orphaned CPR tail bytes with replay provenance.

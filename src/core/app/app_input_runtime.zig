@@ -1201,10 +1201,12 @@ pub fn Runtime(comptime App: type) type {
             return switch (action) {
                 // Bracketed-paste framing and no-op ignore stay intact so a
                 // paste whose `ESC[200` prefix passed through a cursor probe is
-                // still framed as a paste. Bare `.escape` only ever cancels in
-                // the safe direction and is required for real Esc during an
-                // outstanding probe (`RULES.md` R4.1).
-                .paste_start, .paste_end, .ignore, .escape => false,
+                // still framed as a paste. Every other untrusted action,
+                // including `.escape`, is dropped with a trace on decision and
+                // auth surfaces so no terminal reply byte (such as a late ST
+                // `ESC \` or timed-out CPR `ESC`) can ever approve, answer, or
+                // cancel a prompt (`RULES.md` R4.1).
+                .paste_start, .paste_end, .ignore => false,
                 else => true,
             };
         }
@@ -1471,11 +1473,12 @@ pub fn Runtime(comptime App: type) type {
             if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms)) return;
             if (terminalInputWaiting(app)) return;
             const screen_agent = agents.screenAgentOf(app);
-            const ingress = app.terminal_input_runtime.flushTerminalAction(
+            const ingress = app.terminal_input_runtime.flushTerminalActionWithOrphanCsi(
                 now,
                 timeout_ms,
                 terminalPasteActive(app),
                 strictControlStringWindowActive(app, screen_agent),
+                orphanControlStringSurfaceActive(app, screen_agent),
             );
             if (ingress.event != null or ingress.replay_byte_after_routing != null) {
                 app.terminal_input_runtime.noteQuietInputFlushed();

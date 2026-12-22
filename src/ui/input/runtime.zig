@@ -868,6 +868,23 @@ pub const Runtime = struct {
         );
     }
 
+    pub fn flushTerminalActionWithOrphanCsi(
+        self: *Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_active: bool,
+        enter_orphan_control_string: bool,
+        enter_orphan_csi: bool,
+    ) input_action.TerminalInputIngress {
+        return self.terminal_action_decoder.flushWithOrphans(
+            now_ms,
+            timeout_ms,
+            paste_active,
+            enter_orphan_control_string,
+            enter_orphan_csi,
+        );
+    }
+
     /// Whether fx has an outstanding terminal query whose reply arrives as a
     /// control string (an active OSC 11 background query or OSC 5522 clipboard
     /// read). When false, unclosed control strings settle at read end with no

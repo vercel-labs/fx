@@ -437,6 +437,15 @@ pub fn isControlSequenceIntroducerStage(stage: u8) bool {
     return baseEscapeStage(stage) == 2;
 }
 
+/// Whether the unfinished sequence is any incomplete CSI (`ESC [` with zero or
+/// more parameter/intermediate bytes and no final byte yet).
+pub fn isIncompleteCsiStage(stage: u8) bool {
+    return switch (baseEscapeStage(stage)) {
+        2, 3, 5, 6, control_sequence_discard_stage, kitty_escape_event_type_stage => true,
+        else => false,
+    };
+}
+
 pub fn startsPasteStartMarker(stage: u8, param: u16, digit_count: u16) bool {
     return switch (baseEscapeStage(stage)) {
         1, 2 => true,

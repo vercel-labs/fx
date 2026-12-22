@@ -49,6 +49,21 @@ pub const Decoder = struct {
     /// `ESC P`, `ESC _`, `ESC ^`, `ESC X`) stalls on a decision/auth surface so
     /// fragmented tails cannot arrive as raw approval/answer keys (R4.1).
     orphan_control_string: OrphanControlString = .{},
+    /// Retains protocol ownership when an incomplete CSI (`ESC [` + optional
+    /// parameter/intermediate bytes) expires on quiet timeout while a decision
+    /// or auth surface is focused (`RULES.md` R4.1). Timing-independent: no
+    /// idle timeout while the decision/auth surface remains focused.
+    orphan_csi: OrphanCsi = .{},
+
+    const OrphanCsi = struct {
+        active: bool = false,
+        /// When entered from bare `ESC [` (stage 2), tracks exact match against
+        /// `LateMarker.rest[1..]` (`"200~"`) so a split bracketed-paste start
+        /// still emits `.paste_start`; null once any byte diverges or when
+        /// entered after parameters already arrived.
+        paste_next: ?u8 = null,
+        dropped_bytes: u32 = 0,
+    };
 
     const OrphanControlString = struct {
         active: bool = false,
@@ -219,6 +234,10 @@ pub const Decoder = struct {
                 self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, untrusted, &ingress);
                 return ingress;
             }
+        }
+
+        if (self.orphan_csi.active) {
+            if (self.consumeOrphanCsiByte(byte, &ingress)) return ingress;
         }
 
         if (self.late_marker.give_back) |at| {
@@ -550,17 +569,85 @@ pub const Decoder = struct {
         return ingress;
     }
 
-    /// Ends orphan control-string discard immediately (for example, when the
-    /// decision/auth surface closes). Returns true if orphan state was active.
+    /// Ends orphan control-string and orphan CSI discard immediately (for
+    /// example, when the decision/auth surface closes). Returns true if either
+    /// orphan state was active.
     pub fn clearOrphanControlString(self: *Decoder, reason: []const u8) bool {
-        if (!self.orphan_control_string.active) return false;
-        debug_trace.logf(
-            "input",
-            "orphan control string ended reason={s} dropped_bytes={d}",
-            .{ reason, self.orphan_control_string.dropped_bytes },
-        );
-        self.orphan_control_string = .{};
-        return true;
+        var cleared = false;
+        if (self.orphan_control_string.active) {
+            debug_trace.logf(
+                "input",
+                "orphan control string ended reason={s} dropped_bytes={d}",
+                .{ reason, self.orphan_control_string.dropped_bytes },
+            );
+            self.orphan_control_string = .{};
+            cleared = true;
+        }
+        if (self.orphan_csi.active) {
+            debug_trace.logf(
+                "input",
+                "orphan csi ended reason={s} dropped_bytes={d}",
+                .{ reason, self.orphan_csi.dropped_bytes },
+            );
+            self.orphan_csi = .{};
+            cleared = true;
+        }
+        return cleared;
+    }
+
+    fn consumeOrphanCsiByte(
+        self: *Decoder,
+        byte: u8,
+        ingress: *input_action.TerminalInputIngress,
+    ) bool {
+        if (byte == 0x1b) {
+            debug_trace.logf(
+                "input",
+                "orphan csi ended bytes={d} reason=escape_interrupt",
+                .{self.orphan_csi.dropped_bytes},
+            );
+            self.orphan_csi = .{};
+            return false;
+        }
+        // CSI parameter bytes (`0x30..0x3F`: `0-9:;<=>?`) and intermediate
+        // bytes (`0x20..0x2F`) belong to the abandoned CSI tail.
+        if ((byte >= 0x30 and byte <= 0x3F) or (byte >= 0x20 and byte <= 0x2F)) {
+            if (self.orphan_csi.paste_next) |next| {
+                if (next < LateMarker.rest.len and byte == LateMarker.rest[next]) {
+                    self.orphan_csi.paste_next = next + 1;
+                } else {
+                    self.orphan_csi.paste_next = null;
+                }
+            }
+            self.orphan_csi.dropped_bytes = self.orphan_csi.dropped_bytes +| 1;
+            debug_trace.logf("input", "orphan csi dropped byte total_bytes={d}", .{self.orphan_csi.dropped_bytes});
+            ingress.discarded = .all;
+            appendAction(ingress, .ignore, false, null, true);
+            return true;
+        }
+        // One CSI final byte (`0x40..0x7E`, e.g. `R`, `c`, `y`, `~`) terminates
+        // the abandoned CSI sequence.
+        if (byte >= 0x40 and byte <= 0x7E) {
+            if (self.orphan_csi.paste_next) |next| {
+                if (next + 1 == LateMarker.rest.len and byte == LateMarker.rest[next]) {
+                    debug_trace.logf("input", "paste start marker finished after orphan csi", .{});
+                    self.orphan_csi = .{};
+                    appendAction(ingress, .paste_start, false, null, false);
+                    return true;
+                }
+            }
+            self.orphan_csi.dropped_bytes = self.orphan_csi.dropped_bytes +| 1;
+            debug_trace.logf("input", "orphan csi ended bytes={d} reason=final_byte", .{self.orphan_csi.dropped_bytes});
+            self.orphan_csi = .{};
+            ingress.discarded = .all;
+            appendAction(ingress, .ignore, false, null, true);
+            return true;
+        }
+        // Any byte outside CSI grammar (such as Enter or Ctrl-C) ends orphan
+        // CSI immediately and decodes normally.
+        debug_trace.logf("input", "orphan csi ended bytes={d} reason=non_csi_byte", .{self.orphan_csi.dropped_bytes});
+        self.orphan_csi = .{};
+        return false;
     }
 
     /// True while orphan control-string discard has dropped at least one byte
@@ -697,6 +784,17 @@ pub const Decoder = struct {
         paste_active: bool,
         enter_orphan: bool,
     ) input_action.TerminalInputIngress {
+        return self.flushWithOrphans(now_ms, timeout_ms, paste_active, enter_orphan, enter_orphan);
+    }
+
+    pub fn flushWithOrphans(
+        self: *Decoder,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_active: bool,
+        enter_orphan_control_string: bool,
+        enter_orphan_csi: bool,
+    ) input_action.TerminalInputIngress {
         var ingress = input_action.TerminalInputIngress{};
         if (!self.flushDue(now_ms, timeout_ms)) return ingress;
 
@@ -720,12 +818,16 @@ pub const Decoder = struct {
         if (escape_parser.isControlSequenceDiscardStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
             self.reset();
+            if (enter_orphan_csi) {
+                self.orphan_csi = .{ .active = true, .paste_next = null };
+                debug_trace.logf("input", "orphan csi entered introducer=false", .{});
+            }
             ingress.discarded = .all;
             return ingress;
         }
 
         if (escape_parser.isControlStringStage(self.stage)) {
-            if (enter_orphan) {
+            if (enter_orphan_control_string) {
                 self.enterOrphanControlString(now_ms, &ingress);
             } else {
                 self.flushControlString(&ingress);
@@ -767,8 +869,17 @@ pub const Decoder = struct {
         if (!escape_parser.isBareEscapeStage(self.stage)) {
             debug_trace.logf("input", "discard pending control sequence reason=quiet_expiry", .{});
             const introducer = escape_parser.isControlSequenceIntroducerStage(self.stage);
+            const incomplete_csi = escape_parser.isIncompleteCsiStage(self.stage);
             self.reset();
-            if (introducer) self.late_marker = LateMarker.open(1, now_ms);
+            if (enter_orphan_csi and incomplete_csi) {
+                self.orphan_csi = .{
+                    .active = true,
+                    .paste_next = if (introducer) 1 else null,
+                };
+                debug_trace.logf("input", "orphan csi entered introducer={}", .{introducer});
+            } else if (introducer) {
+                self.late_marker = LateMarker.open(1, now_ms);
+            }
             ingress.discarded = .all;
             return ingress;
         }
