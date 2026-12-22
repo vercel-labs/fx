@@ -1440,3 +1440,16 @@ test "Activity names share a quarter of the row with their tree connectors" {
         "  └ shell-abcdef…  shell  sleep 300     running  3s",
     });
 }
+
+test "Activities uses natural widths on wide terminals without expanding past the name cap" {
+    const rows = [_]AgentsMenuRow{
+        .{ .name = "integration-test-coordinator-east-and-west", .subagent = true, .title = "Review tests", .state = "needs approval", .duration = "1h12m34s" },
+    };
+    const view: AgentsMenuProjection = .{ .rows = &rows, .tab = .all };
+    const columns = Columns.of(view, 120, indentWidth(120));
+    try std.testing.expectEqual(30, columns.name);
+    try std.testing.expectEqual("Review tests".len, columns.title);
+    try std.testing.expectEqual("needs approval".len, columns.state);
+    try std.testing.expectEqual("1h12m34s".len, columns.duration);
+    try std.testing.expect(columns.durationStart(indentWidth(120)) + columns.duration < 120);
+}

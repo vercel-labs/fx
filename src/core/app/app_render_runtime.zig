@@ -1390,6 +1390,111 @@ pub fn Runtime(comptime App: type) type {
             return columns.speedSelection(columns.speedInUse(app)).?;
         }
 
+        const max_exit_transcript_replay_frames: usize = 64;
+        const max_exit_transcript_replay_ms: i64 = 250;
+
+        /// Writes any transcript rows still owed to the primary screen or
+        /// scrollback before process exit takes owed notices, hands the
+        /// terminal back, and prints the resume hint (UI-7.1, R1.8). Leaves
+        /// `Ctrl+O` through the same `closeFullTranscript` + `flow_unwritten` /
+        /// `historyCatchupPending` replay that interactive close uses, routed
+        /// through the single `flush_frame` coordinator and bounded in frames
+        /// and time so exit stays instant on busy terminals (R2.5).
+        pub fn flushOwedTranscriptForExit(
+            app: *App,
+            flush_frame: *const fn (*App) anyerror!void,
+        ) void {
+            if (comptime !@hasField(App, "terminal")) return;
+            if (!app.shell.has_committed_frame and
+                !app.shell.footer_viewport.has_frame and
+                app.terminal.alternate_screen_owner == .none)
+            {
+                return;
+            }
+            if (app.shell.terminal_dimensions_invalid or
+                app.shell.layout.rows == 0 or
+                app.shell.layout.cols == 0)
+            {
+                return;
+            }
+            if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) return;
+            if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
+            if (app.shell.sessionScrollbackHandoffPending()) return;
+
+            if (app.terminal.fullTranscriptScreenActive() or app.shell.fullTranscriptActive()) {
+                if (!app.shell.fullTranscriptOwesPrimaryRows()) return;
+                // Best effort: if closing the alternate screen fails on exit,
+                // `shutdownInteractiveShellForProcessExit` still restores modes.
+                app_lifecycle.closeFullTranscript(
+                    app.alloc,
+                    &app.terminal,
+                    &app.shell,
+                    &app.metrics,
+                ) catch return;
+            } else if (app.terminal.alternate_screen_owner != .none) {
+                return;
+            } else if (app.shell.terminal_reset_pending or
+                (!app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
+            {
+                return;
+            }
+
+            app.shell.render_requests.input_awaits_frame = false;
+            if (!app.shell.render_requests.hasPending()) {
+                app.shell.render_requests.request(.transcript);
+            }
+            const replay_deadline_ms = io_mod.awakeMilliTimestamp() + max_exit_transcript_replay_ms;
+            var frames: usize = 0;
+            while (frames < max_exit_transcript_replay_frames) : (frames += 1) {
+                if (io_mod.awakeMilliTimestamp() >= replay_deadline_ms) break;
+                if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) break;
+                if (app.terminal.alternate_screen_owner != .none) break;
+
+                const before_diag = app.shell.transcriptCommitDiagnostic();
+                const before_unwritten = app.shell.flow_unwritten;
+                const before_dirty = app.shell.transcript_band_dirty;
+                const before_catchup = app.shell.historyCatchupPending();
+
+                if (!before_unwritten and
+                    !before_dirty and
+                    !before_catchup and
+                    !app.shell.render_requests.hasPending())
+                {
+                    break;
+                }
+
+                // Best effort: a write failure or hangup during exit stops the
+                // flush immediately so terminal restore still runs (R2.5).
+                flush_frame(app) catch break;
+
+                if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) break;
+                const after_diag = app.shell.transcriptCommitDiagnostic();
+                if (!app.shell.flow_unwritten and
+                    !app.shell.transcript_band_dirty and
+                    !app.shell.historyCatchupPending())
+                {
+                    break;
+                }
+
+                const progressed = before_unwritten != app.shell.flow_unwritten or
+                    before_dirty != app.shell.transcript_band_dirty or
+                    before_catchup != app.shell.historyCatchupPending() or
+                    before_diag.state != after_diag.state or
+                    before_diag.history_visual_offset != after_diag.history_visual_offset or
+                    before_diag.visual_offset != after_diag.visual_offset;
+                if (!progressed) break;
+
+                if (!app.shell.render_requests.hasPending()) {
+                    app.shell.render_requests.request(.transcript);
+                }
+            }
+            debug_trace.logf(
+                "shutdown",
+                "exit_transcript_flush frames={d} flow_unwritten={} catchup={}",
+                .{ frames, app.shell.flow_unwritten, app.shell.historyCatchupPending() },
+            );
+        }
+
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
             // A frame kept the terminal's background for a read or a hold
             // that no longer needs it, so the theme's goes out now, also when
@@ -1630,6 +1735,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn transcriptBuildCheckpoint(app: *App) ?build_checkpoint.BuildCheckpoint {
             if (comptime !@hasField(App, "terminal")) return null;
+            if (comptime @hasField(App, "should_exit")) {
+                if (app.should_exit) return null;
+            }
             if (comptime @hasField(App, "shell")) {
                 const render_requests = activeRenderRequests(app);
                 if (!render_requests.permitsInputPendingAbort()) {
@@ -1800,6 +1908,19 @@ pub fn Runtime(comptime App: type) type {
             defer if (pending_card) |*card| card.deinit(app.alloc);
 
             var attempt_invalidations = snapshot.invalidations;
+            if (render_reconciliation.terminal_transition == .restore_normal_screen and
+                !presentation_shell.footer_viewport.has_frame and
+                presentation_shell.layout.rows > 0)
+            {
+                const reanchor_top = @min(@max(presentation_shell.owned_top_row, 1), presentation_shell.layout.rows);
+                // Best effort: the set is bounded, and if full already carries
+                // an invalidation that forces a repaint.
+                attempt_invalidations.append(.{
+                    .reason = .viewport_reanchor,
+                    .top = reanchor_top,
+                    .bottom = presentation_shell.layout.rows,
+                }) catch {};
+            }
             presentation_shell.normalizeFrameInvalidations(&attempt_invalidations);
             var frame_redraw = snapshot.reasons.count() > 0 or !attempt_invalidations.isEmpty();
 
@@ -1906,9 +2027,13 @@ pub fn Runtime(comptime App: type) type {
             defer if (footer_frame_initialized) footer_frame.deinit(app.alloc);
             var solved_layout: ?render_engine.frame_layout.FrameLayout = null;
             var resolved_transcript_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
+            const frame_owned_top: u16 = if (render_reconciliation.alternate_screen_owns_rendering)
+                1
+            else
+                presentation_shell.owned_top_row;
             var scroll_plan = render_engine.frame_scroll_plan.FrameScrollPlan.none(
                 presentation_shell.layout.rows,
-                presentation_shell.owned_top_row,
+                frame_owned_top,
             );
             var planned_scroll_next_start_line: usize = 0;
             {
@@ -1994,7 +2119,7 @@ pub fn Runtime(comptime App: type) type {
                     &fixed_point_ctx,
                     .{
                         .terminal = presentation_shell.layout,
-                        .owned_top = presentation_shell.owned_top_row,
+                        .owned_top = frame_owned_top,
                         .footer = neutral_footer,
                         .transcript = transcript_preview,
                         .activity = frame_activity,
@@ -4413,6 +4538,96 @@ test "pending prompt commits at narrow widths and renders after resize" {
             .divider_bottom_row = 23,
             .hint_row = 24,
         }, true);
+        try physical.resize(80, 24);
+        history.clearRetainingCapacity();
+        app.shell.render_requests.request(.resize);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const wide_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(wide_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, wide_bytes);
+        const restored = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(restored);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, prompt));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, restored, reply));
+    }
+}
+
+test "launch at 1 to 4 rows draws composer, commits prompts, and restores full view on resize" {
+    const ui_terminal = @import("../../ui/terminal/terminal.zig");
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { cols: u16, rows: u16 }{
+        .{ .cols = 80, .rows = 1 },
+        .{ .cols = 80, .rows = 2 },
+        .{ .cols = 80, .rows = 3 },
+        .{ .cols = 80, .rows = 4 },
+        .{ .cols = 1, .rows = 1 },
+        .{ .cols = 2, .rows = 2 },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "short-rows.log", .{ .read = true });
+        defer file.close(std.testing.io);
+        const layout = try ui_terminal.layoutFromSize(case.rows, case.cols, 4);
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = layout,
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        var physical = try vt_emulator.Grid.init(alloc, case.cols, case.rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const first = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(first);
+        try feedRewritePublicationFrame(alloc, &physical, &history, first);
+        const first_view = try rewritePublicationText(alloc, &physical, history.items);
+        defer alloc.free(first_view);
+        // Composer rail is drawn first even at 1 row.
+        try std.testing.expect(std.mem.find(u8, first_view, "┃") != null);
+
+        const prompt = "SHORT_HEIGHT_PROMPT";
+        app.agent().submission.pending = .{ .draft = .{
+            .turn_id = 1,
+            .prompt = try alloc.dupe(u8, prompt),
+            .images = &.{},
+            .skill_display_spans = &.{},
+        } };
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const pending_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(pending_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, pending_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        app.agent().submission.pending.?.phase = .adopted;
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = app.agent().submission.pending.?.draft.prompt }, true, &.{});
+        const reply = "SHORT_HEIGHT_REPLY";
+        _ = try app.shell.appendRawTranscriptEntryClassified(alloc, reply, .unknown_raw);
+        app.shell.render_requests.request(.transcript);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const reply_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(reply_bytes);
+        try feedRewritePublicationFrame(alloc, &physical, &history, reply_bytes);
+        try std.testing.expectEqual(@as(usize, 1), app.pending_frame_commits);
+
+        try @import("../../ui/resize_runtime.zig").applyResizeWithLayout(
+            &app.shell,
+            &app.metrics,
+            try ui_terminal.layoutFromSize(24, 80, 4),
+            true,
+        );
         try physical.resize(80, 24);
         history.clearRetainingCapacity();
         app.shell.render_requests.request(.resize);
@@ -7858,6 +8073,7 @@ const RewritePublicationCase = enum { command_retention, status_retention, statu
 
 const PublicationRetry = struct {
     accepted_bytes: ?usize = null,
+    observed_frame_bytes: ?*usize = null,
     mutate_before_frame: bool = false,
     mutate_before_retry: bool = false,
     resize_cols: ?u16 = null,
@@ -8091,10 +8307,13 @@ fn checkRewritePublicationRetry(case: RewritePublicationCase, retry: Publication
         app.shell.layout.cols = cols;
         app.shell.render_requests.request(.resize);
     }
-    for (0..8) |_| {
+    for (0..8) |attempt| {
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
         const next = try readCoordinatorFrameBytes(alloc, file, &read_offset);
         defer alloc.free(next);
+        if (attempt == 0) if (retry.observed_frame_bytes) |out_len| {
+            out_len.* = next.len;
+        };
         try feedRewritePublicationFrame(alloc, &physical, &exported, next);
         if (app.shell.transcript_commit_state == .stable and
             !app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending and
@@ -8179,8 +8398,11 @@ test "rewrite publication retains finalized rows across mutations before the nex
 }
 
 test "rewrite publication retries accepted prefixes without duplicating finalized rows" {
-    for ([_]usize{ 0, 1, 16, 64, 128, 256 }) |cut| {
-        errdefer std.debug.print("publication cut={d}\n", .{cut});
+    var frame_len: usize = 0;
+    try checkRewritePublicationRetry(.removed_conversation, .{ .observed_frame_bytes = &frame_len });
+    try std.testing.expect(frame_len > 128);
+    for ([_]usize{ 0, 1, 16, 64, 128, frame_len - 1 }) |cut| {
+        errdefer std.debug.print("publication cut={d} frame_len={d}\n", .{ cut, frame_len });
         try checkRewritePublicationRetry(.removed_conversation, .{ .accepted_bytes = cut, .mutate_before_retry = true, .drain = true });
     }
 }

@@ -763,6 +763,27 @@ pub const Runtime = struct {
         return self.terminal_action_decoder.flush(now_ms, timeout_ms, paste_active);
     }
 
+    /// Whether fx has an outstanding terminal query whose reply arrives as a
+    /// control string (an active OSC 11 background query or OSC 5522 clipboard
+    /// read). When false, unclosed control strings settle at read end with no
+    /// hold so Alt+introducer typing has zero added latency.
+    pub fn expectsControlStringReply(self: *const Runtime) bool {
+        return self.terminal_theme_monitor.expectsControlStringReply() or
+            self.terminal_clipboard_reader.pending();
+    }
+
+    pub fn flushPendingControlString(
+        self: *Runtime,
+        question_freeform_selected: bool,
+    ) input_action.TerminalInputIngress {
+        return withTerminalInputEnrichment(self.terminal_action_decoder.flushPendingControlString(), .{
+            .now_ms = 0,
+            .paste_active = false,
+            .cancel_pending = false,
+            .question_freeform_selected = question_freeform_selected,
+        });
+    }
+
     pub fn takeDeferredTerminalInputByte(self: *Runtime) ?u8 {
         if (self.takeDeferredThemeMonitorByte()) |byte| return byte;
         if (self.terminal_cursor_probe.takeDeferredByte()) |byte| {

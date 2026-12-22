@@ -215,7 +215,7 @@ fn turnMarks(stream: StreamState) turn_clock.Marks {
 
 /// Whole seconds the turn clock of `stream` shows at `now_ms`, or null when
 /// no turn is timed (`turn_clock.seconds`).
-pub fn turnSeconds(stream: StreamState, now_ms: i64) ?i64 {
+fn turnSeconds(stream: StreamState, now_ms: i64) ?i64 {
     return turn_clock.seconds(turnMarks(stream), now_ms);
 }
 

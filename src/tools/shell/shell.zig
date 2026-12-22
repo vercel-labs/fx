@@ -1022,6 +1022,7 @@ fn callRun(
         try hostNoteLine(request_arena, note)
     else
         null;
+    noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
     return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
@@ -1282,6 +1283,22 @@ fn noteSteeringYield(
     return updated;
 }
 
+/// Records a non-monitor `run` started in this turn that returned running after
+/// waiting on a nonzero `yield_time_ms` (without steering asking it to yield),
+/// so a cancel of a subagent turn can stop it alongside steering-detached runs.
+fn noteTimeoutYield(
+    ctx: tool_dispatch.DispatchContext,
+    runtime: *managed_execution.Runtime,
+    snapshot: managed_execution.Snapshot,
+    yield_time_ms: u32,
+) void {
+    if (yield_time_ms == 0 or snapshot.state != .running) return;
+    if (ctx.monitor_output != null or steerYieldRequested(ctx)) return;
+    if (ctx.output_chunk_lifecycle_id) |lifecycle_id| {
+        runtime.markTimeoutYielded(snapshot.execution_id, lifecycle_id.turn_id);
+    }
+}
+
 /// A call that asked to return at once (`yield_time_ms` 0) never waited, so
 /// steering did not move its command to the background: its result gets no
 /// steering notice, and a cancel of the turn leaves the command running.
@@ -1334,12 +1351,25 @@ fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
 /// adds another 2 s wait. A stop the busy terminal client refuses runs
 /// again (`max_busy_terminal_attempts`), which can add up to about 3.1 s
 /// for each command; process exit ends those waits at once.
-pub fn stopSteeringDetached(
+fn stopSteeringDetached(
     ctx: tool_dispatch.DispatchContext,
     turn_id: u64,
 ) Allocator.Error!void {
+    return stopDetachedForTurn(ctx, turn_id, false);
+}
+
+/// Stops detached commands from `turn_id` asynchronously without shutting down
+/// `managed_executions`. When `include_timeout_yielded` is true (used for
+/// subagent turns), nonzero-`yield_time_ms` commands started in `turn_id` that
+/// timed out into the background are stopped in the same job alongside
+/// steering-detached commands.
+pub fn stopDetachedForTurn(
+    ctx: tool_dispatch.DispatchContext,
+    turn_id: u64,
+    include_timeout_yielded: bool,
+) Allocator.Error!void {
     const runtime = ctx.managed_executions orelse return;
-    const job = try DetachedStopJob.create(ctx, runtime, turn_id);
+    const job = try DetachedStopJob.create(ctx, runtime, turn_id, include_timeout_yielded);
     if (job.ids.len == 0) {
         job.finish();
         return;
@@ -1411,6 +1441,7 @@ const DetachedStopJob = struct {
         source: tool_dispatch.DispatchContext,
         runtime: *managed_execution.Runtime,
         turn_id: u64,
+        include_timeout_yielded: bool,
     ) Allocator.Error!*DetachedStopJob {
         // Thread-safe, unlike the caller's allocator, which may be an arena
         // that only its own thread may use.
@@ -1456,7 +1487,7 @@ const DetachedStopJob = struct {
             };
             if (job.capability) |*owned| job.ctx.session_child_capability = owned;
         }
-        job.ids = try runtime.takeSteeringDetached(alloc, turn_id);
+        job.ids = try runtime.takeDetached(alloc, turn_id, include_timeout_yielded);
         return job;
     }
 
@@ -2221,6 +2252,7 @@ fn callTtyRun(
     start_marked = false;
     defer prepared.deinit(ctx.allocator);
     _ = owner;
+    noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
     // A tty run is local (admission refuses any other), so no host timeout line applies.
     return attachSnapshotNotice(ctx.allocator, result, reason_line, null) catch |err| {
@@ -5908,6 +5940,56 @@ const SteeringCancelTest = struct {
         return self.runtime.stateFor(started.id);
     }
 };
+
+test "subagent turn cancel stops timeout-yielded commands of that turn and keeps background and earlier ones" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var t: SteeringCancelTest = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+    t.yield_flag.store(false, .seq_cst);
+
+    // Turn 1: one timeout-yielded command (yield_time_ms=20).
+    const earlier = try t.startCommand("sleep 30", 20, 1);
+    defer alloc.free(earlier.id);
+    // Turn 2: one timeout-yielded, one intentionally backgrounded, and an interact poll of turn 1.
+    const timed = try t.startCommand("sleep 30", 20, 2);
+    defer alloc.free(timed.id);
+    const bg = try t.startCommand("sleep 30", 0, 2);
+    defer alloc.free(bg.id);
+    // Steer-yielded interact poll of turn 1's command during turn 2 must not move it into turn 2.
+    t.yield_flag.store(true, .seq_cst);
+    const polled = try t.poll("sleep 30", earlier, 2);
+    defer alloc.free(polled.id);
+    t.yield_flag.store(false, .seq_cst);
+
+    // Main-agent cancel (include_timeout_yielded = false) leaves all running.
+    try stopDetachedForTurn(.{
+        .allocator = alloc,
+        .lifecycle_allocator = alloc,
+        .managed_executions = &t.runtime,
+    }, 2, false);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(timed).?);
+
+    // Subagent cancel of turn 2 (include_timeout_yielded = true) stops only turn 2's timeout-yielded command.
+    try stopDetachedForTurn(.{
+        .allocator = alloc,
+        .lifecycle_allocator = alloc,
+        .managed_executions = &t.runtime,
+    }, 2, true);
+    const deadline = io_mod.awakeMilliTimestamp() + 10_000;
+    while (t.state(timed).? == .running and io_mod.awakeMilliTimestamp() < deadline) {
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(t.state(timed).? != .running);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(bg).?);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(earlier).?);
+
+    // Runtime remains reusable after subagent stop (not permanently shut down).
+    const after = try t.startCommand("sleep 30", 0, 3);
+    defer alloc.free(after.id);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(after).?);
+}
 
 test "shell reports steering yield on run and interact waits, not zero-yield or normal waits" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;

@@ -1111,15 +1111,25 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // before "qqqqqqqqqq". Either way the row ends at its last word.
       await s.sendText("/theme aaaa  bbbb");
       await s.waitForPane((pane) => pane.includes("bbbb;"), 5_000);
+      // At 22 columns, the rendered screen ends the notice row right after
+      // "aaaa" with no styled trailing spaces and no stale cells.
+      const aaaaEscapes = await s.capturePaneEscapes();
+      expect(aaaaEscapes.match(/no theme named aaaa *(?:\x1b\[(?:39|0)m)?$/m)?.[0]).toMatch(/^no theme named aaaa(?:\x1b\[(?:39|0)m)?$/);
       await s.resizeWindow(24, 30);
       await s.sendText("/theme zz  qqqqqqqqqq");
       await s.waitForPane((pane) => pane.includes("qqqqqqqqqq;"), 5_000);
+      const zzEscapes = await s.capturePaneEscapes();
+      expect(zzEscapes.match(/no theme named zz *(?:\x1b\[(?:39|0)m)?$/m)?.[0]).toMatch(/^no theme named zz(?:\x1b\[(?:39|0)m)?$/);
       // The tape is complete once fx has ended.
       await s.sendText("/quit");
       await s.waitForSessionEnd(10_000);
       const drawn = Buffer.concat(stdoutFrames(tapePath).map((frame) => frame.payload)).toString();
-      expect(drawn.match(/no theme named aaaa *\x1b\[0m/)?.[0]).toBe("no theme named aaaa\x1b[0m");
-      expect(drawn.match(/no theme named zz *\x1b\[0m/)?.[0]).toBe("no theme named zz\x1b[0m");
+      // fx drew each notice, and no frame ever wrote a space after its last
+      // word, whatever bytes follow it.
+      expect(drawn).toContain("no theme named aaaa");
+      expect(drawn).toContain("no theme named zz");
+      expect(drawn).not.toMatch(/no theme named aaaa /);
+      expect(drawn).not.toMatch(/no theme named zz /);
     },
     TIMEOUT,
   );

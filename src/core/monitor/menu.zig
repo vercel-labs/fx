@@ -472,7 +472,7 @@ pub fn formatWarning(buf: []u8, row: Row, compact: bool) []const u8 {
 }
 
 /// Builds the short list-row summary for active, stopping, and paused rows.
-pub fn formatSummary(buf: []u8, row: Row) []const u8 {
+fn formatSummary(buf: []u8, row: Row) []const u8 {
     var writer = std.Io.Writer.fixed(buf);
     var has_prefix = false;
     if (row.status == .stopping) {

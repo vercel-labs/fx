@@ -1364,7 +1364,7 @@ describe("ultrafast fake Gateway", () => {
           // Open the Agents list, verify the worker row is not failed, switch into it,
           // check its transcript, and send a follow-up directly on the subagent screen.
           await session.sendText("/agents");
-          await session.waitForPane((pane) => pane.includes("Agents 2") && pane.includes("verify") && pane.includes("worker"), TIMEOUT);
+          await session.waitForPane((pane) => pane.includes("Activities 2") && /[├└] verify {2,}agent {2,}/m.test(pane), TIMEOUT);
           const agentsPane = await session.capturePane();
           expect(agentsPane).not.toContain("failed");
           await session.sendKeys("Down");
