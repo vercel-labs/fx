@@ -3970,6 +3970,186 @@ elif cmd == "inspect":
         for run in state["runs"]:
             self.assertNotIn(resume_fn, run)
 
+    def test_k_root_cone_unmarked_callee_converges_without_oscillation(self) -> None:
+        from scripts.pgso import ir_cold_pre_minsize as mod
+
+        state_file = self.root / "kroots-cycle.json"
+        append_detail = mod.RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES[0] + "appendDetail"
+        other_prefix_fns = [prefix + "keep" for prefix in mod.RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES[1:]]
+
+        # 4-hop chain from appendDetail -> hop1 -> hop2 -> hop3 -> parse_int,
+        # and hop 5 parse_int -> parse_leaf (outside appendDetail's 4-hop cone).
+        # While parse_int is cold, appendDetail warns; once appendDetail unmarks
+        # parse_int, parse_int warns while parse_leaf is still cold. Without
+        # pinning callees unmarked by a k_root cone, parse_int gets re-marked
+        # cold and appendDetail warns again in an infinite ping-pong cycle.
+        opt_body = f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+if any(a.startswith("-profile-file=") and "cold-pre-minsize" in a for a in sys.argv):
+    state = json.loads(state_path.read_text())
+    marked = set(state["runs"][-1])
+    if "parse_int" in marked:
+        sys.stderr.write("warning: mod.bc: function control flow change detected (hash mismatch) {append_detail} Hash = 91\\n")
+    elif "parse_leaf" in marked:
+        sys.stderr.write("warning: mod.bc: function control flow change detected (hash mismatch) parse_int Hash = 92\\n")
+"""
+        profdata_body = """import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 1\\nTotal count: 1000")
+"""
+        all_defined = sorted(
+            [
+                "hot_a",
+                append_detail,
+                "hop1",
+                "hop2",
+                "hop3",
+                "parse_int",
+                "parse_leaf",
+                "cold_keep",
+                *other_prefix_fns,
+            ]
+        )
+        callees = {
+            "hot_a": [],
+            append_detail: ["hop1"],
+            "hop1": ["hop2"],
+            "hop2": ["hop3"],
+            "hop3": ["parse_int"],
+            "parse_int": ["parse_leaf"],
+            "parse_leaf": [],
+            "cold_keep": [],
+            **{fn: [] for fn in other_prefix_fns},
+        }
+        insns = {fn: 250 for fn in all_defined}
+        insns["hot_a"] = 50
+        ir_cold_body = f"""import json, pathlib, sys
+state_path = pathlib.Path({str(state_file)!r})
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    fn_file = pathlib.Path(sys.argv[sys.argv.index("--functions") + 1])
+    marked = [l.strip() for l in fn_file.read_text().splitlines() if l.strip()]
+    prev = json.loads(state_path.read_text()) if state_path.exists() else {{"runs": []}}
+    prev["runs"].append(marked)
+    state_path.write_text(json.dumps(prev))
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": len(marked)}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    base_min = ["hop1", "hop2", "hop3", "parse_int", "parse_leaf", "cold_keep"]
+    payload = {{
+        "hot": ["hot_a"],
+        "optsize": [],
+        "minsize": [] if "after-prep" in bc else base_min,
+        "cold": [] if "after-prep" in bc else base_min,
+        "all_defined": {all_defined!r},
+        "callees": {callees!r},
+        "insns": {insns!r},
+    }}
+    if "--output" in sys.argv:
+        pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
+        print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
+    else:
+        print(json.dumps(payload))
+"""
+        tc = self._make_toolchain(opt_body=opt_body, profdata_body=profdata_body, ir_cold_body=ir_cold_body)
+        apply_profile(tc, self.paths, sha256_file(self.paths.bitcode))
+        summary = json.loads((self.paths.logs / "cold-pre-minsize.json").read_text(encoding="utf-8"))
+        self.assertTrue(summary["applied"], summary)
+        self.assertFalse(summary["fallback"], summary)
+        self.assertLess(summary["attempts"], 10, summary)
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        final_marked = set(state["runs"][-1])
+        self.assertNotIn(append_detail, final_marked)
+        self.assertNotIn("parse_int", final_marked)
+        self.assertNotIn("parse_leaf", final_marked)
+        self.assertIn("cold_keep", final_marked)
+
+    def test_protected_k_root_marked_cold_fails_build_instead_of_falling_back(self) -> None:
+        from unittest import mock
+
+        from scripts.pgso import ir_cold_pre_minsize as mod
+        from scripts.pgso import pipeline as pipe
+        from scripts.pgso.model import PgsoError
+
+        no_merge_file = self.root / "no-merge-functions.txt"
+        no_merge_file.write_text("parseLaunchFlags\n", encoding="utf-8")
+        prefix_fns = [prefix + "keep" for prefix in mod.RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES]
+        opt_body = """import pathlib, sys
+out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+out.write_bytes(b"BC\\xc0\\xde" + out.name.encode())
+"""
+        profdata_body = """import pathlib, sys
+if sys.argv[1] == "merge" and "--text" in sys.argv:
+    out = pathlib.Path(sys.argv[sys.argv.index("-o") + 1])
+    out.write_text(":ir\\n\\nhot_a\\n# Func Hash:\\n1\\n# Num Counters:\\n1\\n# Counter Values:\\n1000\\n\\n")
+elif sys.argv[1] == "merge" and "--binary" in sys.argv:
+    pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"prof-renamed")
+elif sys.argv[1] == "show":
+    print("Total functions: 1\\nTotal count: 1000")
+"""
+        all_defined = sorted(["hot_a", "parseLaunchFlags", "cold_other", *prefix_fns])
+        callees = {fn: [] for fn in all_defined}
+        insns = {fn: 250 for fn in all_defined}
+        insns["hot_a"] = 50
+        ir_cold_body = f"""import json, pathlib, sys
+cmd = next(a for a in sys.argv[1:] if a in ("inspect", "mark-cold", "rename-profile"))
+if cmd == "mark-cold":
+    pathlib.Path(sys.argv[-1]).write_bytes(b"BC\\xc0\\xde" + b"marked")
+    print(json.dumps({{"marked": 1}}))
+elif cmd == "rename-profile":
+    pathlib.Path(sys.argv[-1]).write_text(":ir\\n")
+    print(json.dumps({{"kept": 1, "renamed": 1}}))
+elif cmd == "inspect":
+    bc = sys.argv[-1]
+    base_min = ["cold_other"]
+    payload = {{
+        "hot": ["hot_a"],
+        "optsize": [],
+        "minsize": [] if "after-prep" in bc else base_min,
+        "cold": [] if "after-prep" in bc else base_min,
+        "all_defined": {all_defined!r},
+        "callees": {callees!r},
+        "insns": {insns!r},
+    }}
+    if "--output" in sys.argv:
+        pathlib.Path(sys.argv[sys.argv.index("--output") + 1]).write_text(json.dumps(payload))
+        print(json.dumps({{"defined": len(payload["all_defined"]), "hot": len(payload["hot"])}}))
+    else:
+        print(json.dumps(payload))
+"""
+        tc = self._make_toolchain(opt_body=opt_body, profdata_body=profdata_body, ir_cold_body=ir_cold_body)
+        real_converge = pipe._converge_cold_pre_minsize
+
+        def leaked_converge(toolchain, paths, stage_dir, ctx, attempts_counter):
+            cand_bc, cand_info, cold_mark, attempts_used = real_converge(
+                toolchain, paths, stage_dir, ctx, attempts_counter
+            )
+            cold_mark.add("parseLaunchFlags")
+            return cand_bc, cand_info, cold_mark, attempts_used
+
+        with mock.patch.object(pipe, "_converge_cold_pre_minsize", side_effect=leaked_converge):
+            with self.assertRaises(PgsoError) as caught:
+                apply_profile(
+                    tc,
+                    self.paths,
+                    sha256_file(self.paths.bitcode),
+                    no_merge_functions=no_merge_file,
+                )
+        self.assertIn("protected k_root function(s) cold", str(caught.exception))
+        self.assertIn("parseLaunchFlags", str(caught.exception))
+        self.assertFalse((self.paths.logs / "cold-pre-minsize.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
