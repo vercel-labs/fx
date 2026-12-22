@@ -318,7 +318,7 @@ const Recent = struct { cut: types.ContextHistoryCut, tokens: usize = 0 };
 ///
 /// With a nonzero `open_target`, the last of `history` is a turn in progress
 /// (`keptSteps`): when it does not fit whole, only its newest step stays and
-/// no older turn does.
+/// no older turn does. So does the only raw turn when nothing newer stays.
 fn selectRecentContext(
     history: []const HistoryTurn,
     target: usize,
@@ -336,8 +336,12 @@ fn selectRecentContext(
         const turn = history[index];
         if (turn == .compacted_summary) continue;
         raw_count -= 1;
-        if (open_target > 0 and index + 1 == history.len) {
-            const steps = keptSteps(turn, raw_count, target, open_target, input_capacity, provider);
+        // The turn in progress, or the only raw turn left with nothing newer
+        // kept, keeps its newest step when it cannot stay whole, so a
+        // compaction always has something to compact.
+        const in_progress = open_target > 0 and index + 1 == history.len;
+        if (in_progress or (turns_used == 0 and raw_count == 0)) {
+            const steps = keptSteps(turn, raw_count, target, if (in_progress) open_target else 0, input_capacity, provider);
             if (steps.tokens == 0) return selected;
             selected = steps;
             if (steps.cut.tool_steps > 0 or steps.cut.steering > 0) return selected;
@@ -354,14 +358,14 @@ fn selectRecentContext(
     return selected;
 }
 
-/// What stays of `turn`, the turn in progress and the `raw_index`th raw
-/// turn: all of it when it fits `target` and an older raw turn is left to
-/// compact, else only its newest step. That step holds results the model has
-/// not answered yet, so it stays within `open_target`, the room after
-/// compaction, even past `target`; summarized, its results would reach the
-/// model only as notes. A newest step past that, or as large as
-/// `input_capacity`, keeps nothing (tokens 0). A turn without steps is only
-/// its messages, which stay.
+/// What stays of `turn`, the turn in progress or the only raw turn left, and
+/// the `raw_index`th raw turn: all of it when it fits `target` and an older
+/// raw turn is left to compact, else only its newest step. In a turn in
+/// progress that step holds results the model has not answered yet, so it
+/// stays within `open_target`, the room after compaction, even past
+/// `target`; summarized, its results would reach the model only as notes. A
+/// newest step past that, or as large as `input_capacity`, keeps nothing
+/// (tokens 0). A turn without steps is only its messages, which stay.
 fn keptSteps(
     turn: HistoryTurn,
     raw_index: usize,
@@ -652,10 +656,12 @@ test "retained context budgets provider replay on completed exchanges" {
     // than the kept budget, so all of it is compacted.
     const same_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/model" };
     try testing.expectEqual(types.ContextHistoryCut{ .turns = 1 }, selectRecentContext(&history, 5_990, 0, 119_808, same_model, max_kept_turns).cut);
-    // Another model never receives it, so the turn is small and stays whole.
+    // Another model never receives it, so the steps are small. As the only
+    // turn, its newest step stays and the ones before it are compacted, so
+    // the compaction has something to compact.
     const other_model: model_provider.ProviderSelection = .{ .provider = .gateway, .model = "fixture/other" };
     const kept = selectRecentContext(&history, 5_990, 0, 119_808, other_model, max_kept_turns);
-    try testing.expectEqual(types.ContextHistoryCut{}, kept.cut);
+    try testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 2 }, kept.cut);
     try testing.expect(kept.tokens > 0 and kept.tokens <= 5_990);
 }
 
