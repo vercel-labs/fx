@@ -19,6 +19,7 @@ pub const read_default_bytes: usize = 8 * 1024;
 pub const read_max_bytes: usize = 64 * 1024;
 pub const full_read_chunk_bytes: usize = 64 * 1024;
 pub const stored_text_max_bytes: usize = 8 * 1024 * 1024;
+const max_query_matches: usize = 50;
 
 pub const PreparedResult = struct {
     model_output: []const u8,
@@ -646,16 +647,42 @@ pub fn searchByQueryManaged(
     try out.writer.writeAll("\n");
 
     var matches: usize = 0;
+    var truncated_by_count = false;
+    var truncated_by_bytes = false;
     var line_number: usize = 1;
     var line_iter = std.mem.splitScalar(u8, text, '\n');
     while (line_iter.next()) |line| : (line_number += 1) {
         if (std.mem.find(u8, line, trimmed_query) == null) continue;
-        try fmt_rt.print(&out.writer, "{d}|{s}\n", .{ line_number, line });
+        if (matches >= max_query_matches) {
+            truncated_by_count = true;
+            break;
+        }
+        const framing_len = tool_result_limits.decimalDigitCount(line_number) + 2; // "|" and "\n"
+        if (out.written().len +| framing_len >= read_max_bytes) {
+            truncated_by_bytes = true;
+            break;
+        }
+        const remaining = read_max_bytes - out.written().len - framing_len;
+        const end = text_utils.utf8BackwardBoundary(line, @min(line.len, remaining));
+        if (end == 0 and line.len > 0) {
+            truncated_by_bytes = true;
+            break;
+        }
+        try fmt_rt.print(&out.writer, "{d}|{s}\n", .{ line_number, line[0..end] });
         matches += 1;
-        if (matches >= 50 or out.written().len >= read_max_bytes) break;
+        if (end < line.len) {
+            truncated_by_bytes = true;
+            break;
+        }
     }
 
-    if (matches == 0) try out.writer.writeAll("(no matches)\n");
+    if (matches == 0 and !truncated_by_bytes) {
+        try out.writer.writeAll("(no matches)\n");
+    } else if (truncated_by_count) {
+        try fmt_rt.print(&out.writer, "... (stopped at {d} matches; more matches omitted — narrow query or use start_byte/byte_count)\n", .{max_query_matches});
+    } else if (truncated_by_bytes) {
+        try fmt_rt.print(&out.writer, "... (stopped at {d}-byte limit after {d} matches; more output omitted — narrow query or use start_byte/byte_count)\n", .{ read_max_bytes, matches });
+    }
     try out.writer.writeAll("</tool_result_query>");
     return try out.toOwnedSlice();
 }
@@ -1882,5 +1909,87 @@ test "a head and tail cut preserves 2-, 3-, and 4-byte UTF-8 boundaries" {
             try std.testing.expect(std.unicode.utf8ValidateSlice(prepared.memory.preview.?));
             try std.testing.expect(std.mem.find(u8, prepared.model_output, "T\n</tool_result_preview>") != null);
         }
+    }
+}
+
+test "stored result query discloses match-count and byte-limit caps" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+
+    // (1) Exactly 50 matching lines: no truncation notice.
+    {
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..51) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        const handle = try storeLargeResult(alloc, dir, "call-50", "grep_files", buf.written());
+        defer alloc.free(handle);
+
+        const queried = try searchByQuery(alloc, dir, handle, "hit-");
+        defer alloc.free(queried);
+        try std.testing.expect(std.mem.find(u8, queried, "1|hit-1\n") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "50|hit-50\n") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "stopped at") == null);
+    }
+
+    // (2) 51 matching lines: 50 emitted plus explicit match-count notice.
+    {
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..52) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        const handle = try storeLargeResult(alloc, dir, "call-51", "grep_files", buf.written());
+        defer alloc.free(handle);
+
+        const queried = try searchByQuery(alloc, dir, handle, "hit-");
+        defer alloc.free(queried);
+        try std.testing.expect(std.mem.find(u8, queried, "50|hit-50\n") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "51|hit-51\n") == null);
+        try std.testing.expect(std.mem.find(u8, queried, "stopped at 50 matches; more matches omitted") != null);
+    }
+
+    // (3) 10 matching lines exceeding read_max_bytes: explicit byte-limit notice.
+    {
+        const pad = text_utils.repeat("x", 8 * 1024);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..11) |i| try fmt_rt.print(&buf.writer, "wide-{d}-{s}\n", .{ i, pad });
+        const handle = try storeLargeResult(alloc, dir, "call-wide", "grep_files", buf.written());
+        defer alloc.free(handle);
+
+        const queried = try searchByQuery(alloc, dir, handle, "wide-");
+        defer alloc.free(queried);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
+        try std.testing.expect(std.mem.find(u8, queried, "1|wide-1-") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "stopped at 65536-byte limit after ") != null);
+        try std.testing.expect(std.mem.find(u8, queried, "(no matches)") == null);
+        const notice_idx = std.mem.find(u8, queried, "... (stopped at 65536-byte limit").?;
+        try std.testing.expect(notice_idx <= read_max_bytes);
+    }
+
+    // (4) Single matching line exceeding read_max_bytes is clipped on a UTF-8 boundary,
+    // and zero remaining room before the first match reports byte-limit rather than "(no matches)".
+    {
+        const utf8_line = "needle-" ++ text_utils.repeat("\xc3\xa9", 40 * 1024) ++ "\n";
+        const handle = try storeLargeResult(alloc, dir, "call-single-wide", "grep_files", utf8_line);
+        defer alloc.free(handle);
+
+        const queried = try searchByQuery(alloc, dir, handle, "needle-");
+        defer alloc.free(queried);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
+        const notice_idx = std.mem.find(u8, queried, "... (stopped at 65536-byte limit after 1 matches; more output omitted").?;
+        try std.testing.expect(notice_idx <= read_max_bytes);
+        try std.testing.expect(std.mem.find(u8, queried, "(no matches)") == null);
+
+        const huge_query = try alloc.alloc(u8, read_max_bytes);
+        defer alloc.free(huge_query);
+        @memset(huge_query, 'q');
+        const huge_handle = try storeLargeResult(alloc, dir, "call-huge-query", "grep_files", huge_query);
+        defer alloc.free(huge_handle);
+        const zero_room = try searchByQuery(alloc, dir, huge_handle, huge_query);
+        defer alloc.free(zero_room);
+        try std.testing.expect(std.mem.find(u8, zero_room, "(no matches)") == null);
+        try std.testing.expect(std.mem.find(u8, zero_room, "stopped at 65536-byte limit after 0 matches; more output omitted") != null);
     }
 }
