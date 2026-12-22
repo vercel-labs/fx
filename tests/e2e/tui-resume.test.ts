@@ -2479,7 +2479,7 @@ test.skipIf(!tmuxAvailable())(
 
     const command = "cat <<'EOF'\nlaunch marker line\nEOF\nsleep 300";
     const gateway = startFakeGateway([
-      fakeShellRun("call-run", command, { yield_time_ms: 1_000 }),
+      fakeShellRun("call-run", command, { yield_time_ms: 0 }),
       fakeShellObserve("call-observe", "shell-1"),
       fakeShellStop("call-stop", "shell-1"),
       fakeGatewayFinalText("SESSION_LABEL_DONE"),
@@ -2570,7 +2570,7 @@ test.skipIf(!tmuxAvailable())(
     );
 
     const gateway = startFakeGateway([
-      fakeShellRun("call-run", "sleep 300", { yield_time_ms: 1_000 }),
+      fakeShellRun("call-run", "sleep 300", { yield_time_ms: 0 }),
       fakeGatewayFinalText("STALE_NOTE_PHASE1_DONE"),
     ]);
     let active: TmuxSession | null = null;
@@ -2701,7 +2701,7 @@ test.skipIf(!tmuxAvailable())(
     );
 
     const gateway = startFakeGateway([
-      fakeShellRun("call-run", "sleep 300", { yield_time_ms: 1_000 }),
+      fakeShellRun("call-run", "sleep 300", { yield_time_ms: 0 }),
       fakeGatewayFinalText("LIVE_HANDLE_S1_DONE"),
       fakeGatewayFinalText("LIVE_HANDLE_FOLLOWUP_DONE"),
     ]);
@@ -12865,7 +12865,7 @@ test.skipIf(!tmuxAvailable())(
     chmodSync(installedFx, 0o755);
 
     const gateway = startFakeGateway([
-      fakeShellRun("call_bg_shell", `cat ${shellQuote(releaseFifo)}`, { yield_time_ms: 50 }),
+      fakeShellRun("call_bg_shell", `cat ${shellQuote(releaseFifo)}`, { yield_time_ms: 0 }),
       fakeGatewayFinalText("BG_SHELL_STARTED"),
     ]);
     const release = startUpgradeServer(root, argvLogPath);
