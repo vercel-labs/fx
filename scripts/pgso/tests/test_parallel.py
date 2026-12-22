@@ -1743,6 +1743,201 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertNotIn("Traceback", fail.stderr)
             self.assertIn("Parallel PGSO failed:", fail.stderr)
 
+    def test_cancelled_checkpoint_verification_on_retry_preserves_cached_stage_dirs(self) -> None:
+        from scripts.pgso.runner import PipelineCancelled
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-cancel-") as tmp:
+            root = pathlib.Path(tmp)
+            output_dir = root / "out"
+            logs_dir = output_dir / "logs"
+            logs_dir.mkdir(parents=True)
+            checkpoints = parallel.CheckpointStore(output_dir / "checkpoints.json")
+
+            seed_dir = output_dir / "seed"
+            (seed_dir / "keep.txt").parent.mkdir(parents=True, exist_ok=True)
+            (seed_dir / "keep.txt").write_text("seed-ok", encoding="utf-8")
+            checkpoints.save(
+                "seed",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "release_build": False,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_seed_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_seed(
+                    output_dir=output_dir,
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    llvm_bin=root / "llvm",
+                    hyperfine=root / "hyperfine",
+                    bun=root / "bun",
+                    zig="zig",
+                    base_env={},
+                    release_env={},
+                    release_build=False,
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((seed_dir / "keep.txt").is_file())
+
+            phase_dir = output_dir / "training"
+            shard_dir = phase_dir / "train-1"
+            shard_dir.mkdir(parents=True)
+            (shard_dir / "keep.txt").write_text("shard-ok", encoding="utf-8")
+            checkpoints.save(
+                "training-train-1",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "instrumented_sha256": "1" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_shard_manifest", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_parallel_shards(
+                    phase="training",
+                    plan=[{"id": "train-1", "scenarios": "direct-help"}],
+                    phase_dir=phase_dir,
+                    output_dir=output_dir,
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    configured_workers=1,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    artifact_key="instrumented_sha256",
+                    expected_artifact_sha256="1" * 64,
+                    retry=True,
+                    peak_tracker=parallel.PeakTracker(),
+                    worker_runner=mock.Mock(),
+                    command_for_row=mock.Mock(),
+                )
+            rm.assert_not_called()
+            self.assertTrue((shard_dir / "keep.txt").is_file())
+
+            candidate_dir = output_dir / "candidate"
+            candidate_dir.mkdir(parents=True)
+            (candidate_dir / "keep.txt").write_text("cand-ok", encoding="utf-8")
+            checkpoints.save(
+                "candidate",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "release_build": False,
+                    "instrumented_sha256": "1" * 64,
+                    "training_inputs_sha256": "2" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_training_inputs_digest", return_value="2" * 64),
+                mock.patch.object(parallel, "_verify_candidate_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_candidate(
+                    output_dir=output_dir,
+                    seed_dir=seed_dir,
+                    training_dir=phase_dir,
+                    training_plan=[],
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    inst_sha="1" * 64,
+                    llvm_bin=root / "llvm",
+                    zig="zig",
+                    base_env={},
+                    release_env={},
+                    release_build=False,
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((candidate_dir / "keep.txt").is_file())
+
+            measure_dir = output_dir / "measure" / "measure-1"
+            measure_dir.mkdir(parents=True)
+            (measure_dir / "keep.txt").write_text("measure-ok", encoding="utf-8")
+            checkpoints.save(
+                "measure-measure-1",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "candidate_sha256": "3" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_measure_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_measure(
+                    output_dir=output_dir,
+                    candidate_dir=candidate_dir,
+                    measure_plan=[{"id": "measure-1", "startup": "help", "heavy": ""}],
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    cand_sha="3" * 64,
+                    hyperfine=root / "hyperfine",
+                    base_env={},
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((measure_dir / "keep.txt").is_file())
+
+    def test_cli_entrypoints_report_pipeline_cancelled_without_traceback(self) -> None:
+        from scripts.pgso import __main__ as pgso_main, addon
+        from scripts.pgso.runner import PipelineCancelled
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(parallel, "parse_args", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, parallel.main([]))
+        self.assertIn("Parallel PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(pgso_main, "parse_args", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, pgso_main.main([]))
+        self.assertIn("PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(distributed, "run_plan", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, distributed.main(["plan", "--phase", "training", "--target", "x86_64-linux"]))
+        self.assertIn("Distributed PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(addon, "_run_command", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, addon.main(["build", "--llvm-bin", "/tmp/llvm", "--output-dir", "/tmp/out"]))
+        self.assertIn("pipeline cancelled by SIGTERM", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

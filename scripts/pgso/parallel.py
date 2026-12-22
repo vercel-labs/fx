@@ -48,6 +48,7 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso.runner import (
+    PipelineCancelled,
     cancellation_guard,
     emit_progress,
     entry_text,
@@ -1884,7 +1885,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary_path = run_parallel_qualification(arguments)
             show_result(f"{summary_path}\n")
             return 0
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         show(sys.stderr, f"Parallel PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 

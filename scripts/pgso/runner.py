@@ -253,15 +253,16 @@ class CommandFailed(PgsoError):
     a command that could not start or was cancelled."""
 
 
-class PipelineCancelled(PgsoError):
-    """SIGINT or SIGTERM ended a `cancellation_guard` block. A loop that goes
-    on past one failed item, such as a measure job, stops for this one."""
+class PipelineCancelled(BaseException):
+    """SIGINT or SIGTERM ended a `cancellation_guard` block. Like
+    `KeyboardInterrupt`, it subclasses `BaseException` rather than `Exception`
+    so retry, fallback, and checkpoint-verification handlers never swallow it."""
 
 
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
     """Turns SIGINT and SIGTERM on the main thread into PipelineCancelled, a
-    PgsoError, for the block. The handler tells each command that runs off the main thread
+    BaseException, for the block. The handler tells each command that runs off the main thread
     (`child_process.pass_on`), and puts the script's handlers back before it
     raises, so a signal as the block ends leaves nothing swapped
     (`child_process.Handlers`), and a second signal goes to the script's own

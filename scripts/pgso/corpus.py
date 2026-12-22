@@ -1366,10 +1366,10 @@ def _check_on_control(
             command_runner=command_runner,
             retry_failed_tmux=False,
         )
-    except (PgsoError, OSError) as control_error:
-        # _run_scenarios wraps each scenario's error, whatever its type, a
-        # cancel's too, in a CorpusRunError raised from it.
-        if _caused_by(control_error, PipelineCancelled):
+    except (PgsoError, PipelineCancelled, OSError) as control_error:
+        # _run_scenarios wraps ordinary scenario errors in a CorpusRunError
+        # raised from them, while PipelineCancelled propagates directly.
+        if isinstance(control_error, PipelineCancelled) or _caused_by(control_error, PipelineCancelled):
             return _cancelled(scenario, control_error, started)
         scenario_error = control_error.__cause__ if isinstance(control_error, CorpusRunError) else control_error
         if isinstance(scenario_error, CommandFailed):
@@ -1418,12 +1418,12 @@ def run_behavior_corpus(
                 bun=bun,
                 command_runner=command_runner,
             )
-        except Exception as unexpected:
+        except (Exception, PipelineCancelled) as unexpected:
             # The control run only explains the failure, so an error of its
             # own, such as a bug in its setup or a cancel before its run,
             # must not replace the candidate's error and the shard's failure
             # records with it.
-            if _caused_by(unexpected, PipelineCancelled):
+            if isinstance(unexpected, PipelineCancelled) or _caused_by(unexpected, PipelineCancelled):
                 check = _cancelled(scenario, unexpected, started)
             else:
                 check = _not_run(scenario, unexpected, started)
