@@ -268,8 +268,8 @@ const hook_parse_option_docs = [_]command_specs.OptionDoc{ json_option, hook_mat
 const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_option_docs },
     .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_option_docs },
-    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_option_docs },
-    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_option_docs },
+    .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files in one step (hooks only; use fx mcp approve or /trust for .mcp.json)", .options = &hook_option_docs },
+    .{ .usage = "untrust", .description = "Remove this folder's hook trust so its hooks wait for trust again (hooks only; does not change .mcp.json)", .options = &hook_option_docs },
     .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_option_docs },
     .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_option_docs },
     .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
@@ -524,6 +524,7 @@ const top_level_specs_src = [_]TopLevelSpec{
             "A folder's hooks run only after you trust the folder, and your own hook files only after you approve them.",
             "A change to a hook file stops its hooks until you trust them again.",
             "A folder's trust covers the scripts its hooks run: a changed script runs without asking again.",
+            "When AI_AGENT=fx is set, trust, untrust, enable, disable, and changing experimental.hooks or experimental.sandbox_execution are refused, and test runs only trusted hooks; this is a cooperative seatbelt against accidental agent edits, not a security wall against an unsandboxed shell.",
         },
     },
     .{

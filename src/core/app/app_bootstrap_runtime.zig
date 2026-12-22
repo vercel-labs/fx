@@ -722,7 +722,7 @@ pub fn Runtime(comptime App: type) type {
                     startup.notification_max,
                 );
             }
-            if (comptime experiment_build.included and @hasField(App, "user_hooks") and !host_target.is_wasm) {
+            if (comptime experiment_build.native and @hasField(App, "user_hooks") and !host_target.is_wasm) {
                 app.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
                     .enabled = startup.experimental_hooks,
                     .home = shared_io.homeDir(),

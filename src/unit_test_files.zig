@@ -127,7 +127,6 @@ test {
     _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/app_monitor_actions.zig");
     _ = @import("core/app/app_monitor_runtime.zig");
-    _ = @import("core/app/app_notification_runtime.zig");
     _ = @import("core/app/app_permission_runtime.zig");
     _ = @import("core/app/app_process_runtime.zig");
     _ = @import("core/app/app_profile_runtime.zig");
@@ -289,18 +288,13 @@ test {
     _ = @import("core/github/git_context.zig");
     _ = @import("core/github/github_publish.zig");
     _ = @import("core/github/github_workflows.zig");
-    _ = @import("core/hooks/common.zig");
-    _ = @import("core/hooks/definitions.zig");
-    _ = @import("core/hooks/prompt.zig");
-    _ = @import("core/hooks/runtime.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");
     _ = @import("core/hooks_host/exit_signals.zig");
     _ = @import("core/hooks_host/folder_trust.zig");
-    _ = @import("core/hooks_host/live_groups.zig");
     _ = @import("core/hooks_host/loader.zig");
+    _ = @import("core/hooks_host/native.zig");
     _ = @import("core/hooks_host/process.zig");
     _ = @import("core/hooks_host/runtime.zig");
-    _ = @import("core/hooks_host/test_signal.zig");
     _ = @import("core/hooks_host/trust.zig");
     _ = @import("core/hosts/browser_capabilities.zig");
     _ = @import("core/hosts/host.zig");
@@ -627,6 +621,7 @@ test {
     _ = @import("core/shared/testing_allocator.zig");
     _ = @import("core/shared/testing_close_hold.zig");
     _ = @import("core/shared/testing_event.zig");
+    _ = @import("core/shared/testing_hook_signal.zig");
     _ = @import("core/shared/testing_listener.zig");
     _ = @import("core/shared/testing_pid.zig");
     _ = @import("core/shared/testing_signal_storm.zig");

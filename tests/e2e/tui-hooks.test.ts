@@ -394,6 +394,44 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "/trust yes refuses when .mcp.json changed after /trust reviewed it, and writes neither file",
+  async () => {
+    const fixture = makeFixture();
+    const mcpFile = join(fixture.workspace, ".mcp.json");
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    writeFileSync(mcpFile, JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const { session } = await launch(fixture, []);
+
+    await session.sendText("/trust");
+    await session.waitForText("Run /trust yes to trust this folder.", TIMEOUT);
+    writeFileSync(mcpFile, JSON.stringify({ mcpServers: { docs: { command: "true" }, added: { command: "true" } } }));
+    await session.sendText("/trust yes");
+    await session.waitForText(".mcp.json changed since /trust reviewed it. Nothing was saved. Run /trust to review again.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(existsSync(join(fixture.home, ".fx", "hooks-trust.json"))).toBe(false);
+    expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trust treats an empty .mcp.json object as having no project servers",
+  async () => {
+    const fixture = makeFixture();
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    writeFileSync(join(fixture.workspace, ".mcp.json"), "{}");
+    const { session } = await launch(fixture, []);
+
+    await session.sendText("/trust");
+    await session.waitForText("Nothing in this folder waits for trust.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+    expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a trusted hook stops a shell call",
   async () => {
     const fixture = makeFixture();
@@ -1396,11 +1434,12 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
-// Ctrl+C while a /fast check holds two prompts stops the check, as Esc twice does, and drops no prompt:
-// both go out once, with fast mode off, and each has one accepted line and one delivered line. The prompt history
-// is off, and the session log keeps the prompts all the same: it is not the composer's history.
+// Ctrl+C while a /fast check holds two prompts stops the check, as Esc twice does, and drops neither prompt:
+// both return to the composer in FIFO order without auto-sending, and both accepted-input records are withdrawn.
+// Pressing Enter then sends the restored text once, with fast mode off. The prompt history is off, and the session
+// log keeps the records all the same: it is not the composer's history.
 test.skipIf(!tmuxAvailable())(
-  "Ctrl+C on a /fast hook check that holds two prompts sends both once, each with one record, with the prompt history off",
+  "Ctrl+C on a /fast hook check that holds two prompts restores both in FIFO order and withdraws both records, with the prompt history off",
   async () => {
     const fixture = makeFixture();
     writeFileSync(
@@ -1432,16 +1471,30 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendKeys("C-c");
     await session.waitForText("The setting change was cancelled. Its hooks were stopped.", TIMEOUT);
+    await session.waitForText(
+      "Your prompt was not sent because the pending hook check was cancelled. It has been restored to the composer.",
+      TIMEOUT,
+    );
+    expect(await waitForCondition(() => traced(trace, "pending_prompt_hook_check_restored"), TIMEOUT)).toBe(true);
+    expect(await waitForCondition(() => openAcceptedTexts(fixture.home, id).length === 0, TIMEOUT)).toBe(true);
+    expect(gateway.requestCount()).toBe(1);
+    expect(acceptedLineCounts(fixture.home, id)).toMatchObject({
+      "first cancelled-check prompt": { accepted: 1, delivered: 0, withdrawn: 1 },
+      "second cancelled-check prompt": { accepted: 1, delivered: 0, withdrawn: 1 },
+    });
+    const pane = await session.capturePane();
+    const firstPos = pane.lastIndexOf("first cancelled-check prompt");
+    const secondPos = pane.lastIndexOf("second cancelled-check prompt");
+    expect(firstPos).toBeGreaterThanOrEqual(0);
+    expect(firstPos).toBeLessThan(secondPos);
+
+    await session.sendKeys("Enter");
     await session.waitForReplyAndTurnEnd("held answer", TIMEOUT);
     expect(gateway.requestCount()).toBe(2);
     const body = gateway.requests[1]!.body;
     expect(body.indexOf("first cancelled-check prompt")).toBeGreaterThanOrEqual(0);
     expect(body.indexOf("first cancelled-check prompt")).toBeLessThan(body.indexOf("second cancelled-check prompt"));
     expect(requestSpeed(body)).not.toBe("fast");
-    expect(acceptedLineCounts(fixture.home, id)).toMatchObject({
-      "first cancelled-check prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
-      "second cancelled-check prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
-    });
     expect(existsSync(join(fixture.home, ".fx", "history.jsonl")) ? readFileSync(join(fixture.home, ".fx", "history.jsonl"), "utf8") : "").not.toContain("cancelled-check prompt");
   },
   TEST_TIMEOUT,
@@ -1538,7 +1591,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a prompt held for a /fast hook check that refuses is sent with fast mode still off",
+  "a prompt held for a /fast hook check that refuses is restored to the composer ahead of newer draft text",
   async () => {
     const fixture = makeFixture();
     const gate = join(fixture.workspace, "fast-refuse-gate-open");
@@ -1555,21 +1608,34 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("/fast");
     await session.waitForText("Checking hooks for the setting change", 5_000);
-    await session.sendText("held prompt is sent without fast");
+    await session.sendText("held prompt waits for fast");
     await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    await session.sendLiteralText("newer draft text");
+    await session.waitForText("newer draft text", 3_000);
     expect(gateway.requestCount()).toBe(0);
 
     writeFileSync(gate, "");
     await session.waitForText("A hook refused this setting change: no fast", TIMEOUT);
+    await session.waitForText(
+      "Your prompt was not sent because a hook refused the pending change. It has been restored to the composer.",
+      TIMEOUT,
+    );
+    expect(await waitForCondition(() => traced(trace, "pending_prompt_hook_check_restored"), TIMEOUT)).toBe(true);
+    expect(gateway.requestCount()).toBe(0);
+
+    await session.sendKeys("Enter");
     await session.waitForText("held answer", TIMEOUT);
     expect(gateway.requestCount()).toBe(1);
-    expect(requestSpeed(gateway.requests[0]!.body)).not.toBe("fast");
+    const body = gateway.requests[0]!.body;
+    expect(body.indexOf("held prompt waits for fast")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("held prompt waits for fast")).toBeLessThan(body.indexOf("newer draft text"));
+    expect(requestSpeed(body)).not.toBe("fast");
   },
   TEST_TIMEOUT,
 );
 
 test.skipIf(!tmuxAvailable())(
-  "Esc twice stops a /fast hook check that holds a prompt: the change is cancelled and the prompt is sent with fast mode off",
+  "Esc twice stops a /fast hook check that holds a prompt: the change is cancelled and the prompt is restored to the composer",
   async () => {
     const fixture = makeFixture();
     // The gate file never appears, so only Esc ends the check.
@@ -1584,19 +1650,28 @@ test.skipIf(!tmuxAvailable())(
 
     await session.sendText("/fast");
     await session.waitForText("Checking hooks for the setting change", 5_000);
-    await session.sendText("held prompt is sent after Esc");
+    await session.sendText("held prompt returns after Esc");
     await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
     expect(gateway.requestCount()).toBe(0);
 
     // Stopping active work takes two Esc presses inside the gesture window: the first arms, the second stops (the same
-    // policy as a running turn). The prompt is not dropped: it is sent with the setting as it was.
+    // policy as a running turn). The prompt is not sent automatically; it returns to the composer.
     await session.sendKeys("Escape");
     await session.waitForText("esc again to interrupt", TIMEOUT);
     await session.sendKeys("Escape");
     await session.waitForText("The setting change was cancelled. Its hooks were stopped.", TIMEOUT);
+    await session.waitForText(
+      "Your prompt was not sent because the pending hook check was cancelled. It has been restored to the composer.",
+      TIMEOUT,
+    );
     expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
+    expect(await waitForCondition(() => traced(trace, "pending_prompt_hook_check_restored"), TIMEOUT)).toBe(true);
+    expect(gateway.requestCount()).toBe(0);
+
+    await session.sendKeys("Enter");
     await session.waitForText("held answer", TIMEOUT);
     expect(gateway.requestCount()).toBe(1);
+    expect(gateway.requests[0]!.body).toContain("held prompt returns after Esc");
     expect(requestSpeed(gateway.requests[0]!.body)).not.toBe("fast");
   },
   TEST_TIMEOUT,
@@ -1778,6 +1853,61 @@ test("/trace shows where the previous session close spent its time without debug
     gateway.stop();
   }
 }, TEST_TIMEOUT);
+
+test("/trace records the hooks block with enabled state and hook status counts", async () => {
+  const fixture = makeFixture();
+  writeProjectHooks(fixture, guardHooks(fixture.workspace));
+  const gateway = startFakeGateway([fakeGatewayFinalText("TRACE_HOOKS_OK")], { models: () => catalog });
+  try {
+    const session = await launchExitPty(fixture, gateway);
+    try {
+      expect(await session.waitForOutput(out => out.includes("Run /help"), TIMEOUT)).toBe(true);
+      session.write("hello\r");
+      expect(await session.waitForOutput(out => out.includes("TRACE_HOOKS_OK"), TIMEOUT)).toBe(true);
+      session.write("/trace\r");
+      const report = await waitForNewTraceReport(fixture.root);
+      session.write("/quit\r");
+      expect(await session.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+      expect(session.stderr()).toBe("");
+      expect(report.one("hooks")).toMatchObject({
+        enabled: true,
+        trusted: 0,
+        waiting: 1,
+        changed: 0,
+        disabled: 0,
+        trust_refused: false,
+      });
+    } finally {
+      await session.dispose();
+    }
+  } finally {
+    gateway.stop();
+  }
+}, TEST_TIMEOUT);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI fires Notification hooks when a tool call waits for permission",
+  async () => {
+    const fixture = makeFixture();
+    const notifPayload = join(fixture.workspace, "tui-notif.json");
+    writeProjectHooks(
+      fixture,
+      eventHooks("Notification", "notif-perm", `cat > '${notifPayload}.part' && mv '${notifPayload}.part' '${notifPayload}'`),
+    );
+    await trust(fixture, "notif-perm");
+    const gateway = startFakeGateway([
+      fakeShellRun("tui_notif_shell", "echo hi"),
+      fakeGatewayFinalText("done"),
+    ], { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, { FX_PERMISSION_MODE: "ask" });
+    await session.sendText("Run a shell command.");
+    expect(await waitForCondition(() => existsSync(notifPayload), TIMEOUT, 25)).toBe(true);
+    const notif = JSON.parse(readFileSync(notifPayload, "utf8")) as { hook_event_name: string; notification_type: string };
+    expect(notif.hook_event_name).toBe("Notification");
+    expect(notif.notification_type).toBe("permission_prompt");
+  },
+  TEST_TIMEOUT,
+);
 
 // The trace lines, from the start, that name each exit step.
 function exitTraceLines(tracePath: string): string[] {
@@ -2065,7 +2195,7 @@ function cleanStuckExit(run: StuckExit | undefined): void {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "Ctrl+C twice with a SessionEnd hook, a subagent's command that ignores SIGTERM, and a request that never answers: fx exits within its budget, leaves nothing running, and the session resumes",
+  "Ctrl+C twice skips SessionEnd with a subagent's command that ignores SIGTERM and a request that never answers: fx exits within its budget, leaves nothing running, and the session resumes",
   async () => {
     let run: StuckExit | undefined;
     try {
@@ -2080,9 +2210,8 @@ test.skipIf(!tmuxAvailable())(
       console.log(`[pr7] trace from the second Ctrl+C:\n${exitTraceFromCtrlC(tracePath).join("\n")}`);
       expect(exitMs).toBeLessThan(EXIT_BUDGET_MS + TMUX_MARGIN_MS);
 
-      // SessionEnd ran, and every process of the hook and of the stuck command is gone.
-      expect(pidWritten(run.hookPidFile)).toBe(true);
-      expect(await hookStoppedWithin(run.hookGone, SESSION_END_GONE_MS)).toBe(true);
+      // SessionEnd is skipped on double Ctrl+C, and every process of the stuck command is gone.
+      expect(pidWritten(run.hookPidFile)).toBe(false);
       expect(await hookStoppedWithin(run.stuckGone, SESSION_END_GONE_MS)).toBe(true);
 
       // The shell prints the resume line, and the exact command it names opens the session with its transcript.
@@ -2332,9 +2461,8 @@ test.skipIf(!tmuxAvailable())(
       const pane = await session.waitForText(sttyLine, 5_000);
       expect(pane.match(sttyLine)![1]!.trim().split(" ").sort()).toEqual(["echo", "icanon"]);
 
-      // A hook that started is gone; one that never started left nothing.
-      if (pidWritten(run.hookPidFile)) expect(await hookStoppedWithin(run.hookGone, SESSION_END_GONE_MS)).toBe(true);
-      else console.log("[pr7] the SessionEnd hook never started");
+      // Double Ctrl+C skips SessionEnd, so the hook must never have started.
+      expect(pidWritten(run.hookPidFile)).toBe(false);
     } finally {
       cleanStuckExit(run);
     }

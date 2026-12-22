@@ -6,14 +6,21 @@
 //! cancels and awaits it on shutdown (R3.9).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
+const loop_job = @import("../shared/loop_job.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const testing_hook_signal = if (@import("builtin").is_test)
+    @import("../shared/testing_hook_signal.zig")
+else
+    struct {};
 const testing_listener = @import("../shared/testing_listener.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+
+const file_hooks_included = experiment_build.native and !host_target.is_wasm;
 
 /// The most bytes the footer's working line holds.
 const status_max = 96;
@@ -28,10 +35,9 @@ pub const Output = struct {
     cancelled: bool,
 };
 
-const Job = struct {
-    /// Owns the job, its copies, and its output. Thread-safe: the verbs allocate with it on the job's task.
+const HookJobWork = struct {
+    /// Owns the copies and output. Thread-safe: the verbs allocate with it on the job's task.
     alloc: std.mem.Allocator,
-    cancelable: bool,
     hooks_enabled: bool,
     /// Whether the job starts inside fx's own agent, which may not trust, untrust, enable, or disable. Read on the UI
     /// thread.
@@ -41,25 +47,16 @@ const Job = struct {
     words: []const [:0]const u8,
     out: std.Io.Writer.Allocating,
     err: std.Io.Writer.Allocating,
-    /// Set by Esc. The hooks of `test` poll it, so it is an atomic.
-    cancel: std.atomic.Value(bool) = .init(false),
-    /// Set by the job's task when it returns. The UI thread reads the output only after this is set.
-    done: std.atomic.Value(bool) = .init(false),
-    /// The task that runs the verbs. `finish` and `deinit` await it.
-    future: ?std.Io.Future(void) = null,
 
-    /// Copies everything the job reads, so the caller's buffers may go away. The job owns the copies.
-    fn create(a: std.mem.Allocator, home: ?[]const u8, workspace_root: []const u8, hooks_enabled: bool, agent_is_fx: bool, words: []const [:0]const u8) !*Job {
+    /// Copies everything the job reads, so the caller's buffers may go away. The work owns the copies.
+    fn init(a: std.mem.Allocator, home: ?[]const u8, workspace_root: []const u8, hooks_enabled: bool, agent_is_fx: bool, words: []const [:0]const u8) !HookJobWork {
         const words_copy = try copyWords(a, words);
         errdefer freeWords(a, words_copy);
         const home_copy: ?[]u8 = if (home) |text| try a.dupe(u8, text) else null;
         errdefer if (home_copy) |text| a.free(text);
         const root_copy = try a.dupe(u8, workspace_root);
-        errdefer a.free(root_copy);
-        const job = try a.create(Job);
-        job.* = .{
+        return .{
             .alloc = a,
-            .cancelable = words.len > 0 and std.mem.eql(u8, words[0], cancelable_verb),
             .hooks_enabled = hooks_enabled,
             .agent_is_fx = agent_is_fx,
             .home = home_copy,
@@ -68,12 +65,9 @@ const Job = struct {
             .out = .init(a),
             .err = .init(a),
         };
-        return job;
     }
 
-    /// The job's task: the verbs print into the job, then `done` tells the UI thread it may read them.
-    fn run(self: *Job) void {
-        defer self.done.store(true, .release);
+    pub fn run(self: *HookJobWork, cancel: *const std.atomic.Value(bool)) void {
         _ = hook_verbs.run(.{
             .gpa = self.alloc,
             .out = &self.out.writer,
@@ -82,18 +76,17 @@ const Job = struct {
             .workspace_root = self.workspace_root,
             .hooks_enabled = self.hooks_enabled,
             .agent_is_fx = self.agent_is_fx,
-            .cancel = &self.cancel,
+            .cancel = cancel,
         }, self.words);
     }
 
-    fn destroy(self: *Job) void {
+    pub fn deinit(self: *HookJobWork) void {
         const a = self.alloc;
         self.out.deinit();
         self.err.deinit();
         if (self.home) |text| a.free(text);
         a.free(self.workspace_root);
         freeWords(a, self.words);
-        a.destroy(self);
     }
 };
 
@@ -142,31 +135,52 @@ fn verbNameOf(words: []const [:0]const u8) []const u8 {
     return "";
 }
 
+/// Whether Esc/Ctrl-C can cancel this `/hook` invocation interactively: only `test` runs hooks.
+fn canCancelOf(words: []const [:0]const u8) bool {
+    const parsed = hook_verbs.parseHookArgs(words) catch return false;
+    return parsed.command == .@"test";
+}
+
+/// Whether process exit may cancel this `/hook` invocation: read-only and test verbs cancel; mutating
+/// trust-file verbs (`trust`, `untrust`, `enable`, `disable`) are left to finish within the exit budget.
+fn cancelOnExitOf(words: []const [:0]const u8) bool {
+    const parsed = hook_verbs.parseHookArgs(words) catch return true;
+    return switch (parsed.command) {
+        .trust, .untrust, .enable, .disable => false,
+        .list, .show, .log, .@"test" => true,
+    };
+}
+
 pub const State = struct {
-    /// The running or finished job, or null. Only the UI thread sets it.
-    job: ?*Job = null,
+    /// The running or finished job, backed by `loop_job.Job`. Only the UI thread sets it.
+    job: loop_job.Job(HookJobWork) = .{},
+    /// Whether the active job is `/hook test` (the only verb Esc/Ctrl-C can cancel interactively).
+    active_cancelable: bool = false,
     /// The footer's working line, shown while a job runs. Only the UI thread writes it, so it needs no lock.
     status_buf: [status_max]u8 = undefined,
     status_len: usize = 0,
 
-    /// Starts `/hook` with `words` (the arguments after `hook`) as an `std.Io` task that allocates with `alloc`, which
-    /// must be thread-safe. `words` is copied. Returns error.HookJobBusy while another job runs; the caller shows a
-    /// notice and starts nothing.
+    /// Starts `/hook` with `words` (the arguments after `hook`) as a background `loop_job` task that allocates with
+    /// `alloc`, which must be thread-safe. `words` is copied. Returns `error.HookJobBusy` while another job runs; the
+    /// caller shows a notice and starts nothing.
     pub fn start(self: *State, alloc: std.mem.Allocator, home: ?[]const u8, workspace_root: []const u8, hooks_enabled: bool, words: []const [:0]const u8) !void {
-        if (comptime !experiment_build.included) return;
-        if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
-        if (self.job != null) return error.HookJobBusy;
+        if (comptime !file_hooks_included) return;
+        if (self.job.running()) return error.HookJobBusy;
         // Read here, on the UI thread, so the job carries the answer the process gives: AI_AGENT=fx means fx's own agent.
         const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
-        const job = try Job.create(alloc, home, workspace_root, hooks_enabled, agent_is_fx, words);
-        errdefer job.destroy();
-        job.future = try io_mod.getIo().concurrent(Job.run, .{job});
-        self.job = job;
-        self.setStatus(words, job.cancelable);
+        var work = try HookJobWork.init(alloc, home, workspace_root, hooks_enabled, agent_is_fx, words);
+        errdefer work.deinit();
+        const can_cancel = canCancelOf(words);
+        self.job.beginBackground(alloc, work, .{ .cancel_on_exit = cancelOnExitOf(words) }) catch |err| switch (err) {
+            error.JobBusy => return error.HookJobBusy,
+            else => return err,
+        };
+        self.active_cancelable = can_cancel;
+        self.setStatus(words, can_cancel);
     }
 
     fn setStatus(self: *State, words: []const [:0]const u8, can_cancel: bool) void {
-        const name = verbNameOf(words);
+        const name = if (can_cancel) cancelable_verb else verbNameOf(words);
         const text = if (name.len == 0)
             std.mem.print(&self.status_buf, "Running /hook…", .{}) catch self.status_buf[0..0]
         else if (can_cancel)
@@ -178,66 +192,72 @@ pub const State = struct {
 
     /// Whether a job runs, whatever its verb.
     pub fn running(self: *const State) bool {
-        if (comptime !experiment_build.included) return false;
-        return self.job != null;
+        if (comptime !file_hooks_included) return false;
+        return self.job.running();
     }
 
     /// Whether a running job is one Esc can stop. Only such a job counts as an active operation, so Esc and Ctrl-C keep
     /// their normal meaning during `/hook list` and `/hook trust`. A job that has finished is not, as for `cancel`.
     pub fn cancelable(self: *const State) bool {
-        if (comptime !experiment_build.included) return false;
-        const job = self.job orelse return false;
-        if (job.done.load(.acquire)) return false;
-        return job.cancelable;
+        if (comptime !file_hooks_included) return false;
+        return self.active_cancelable and self.job.cancelable();
     }
 
     /// Esc or Ctrl-C: sets the cancel flag of a running `test`. Returns false, and sets nothing, when no cancelable job
-    /// runs or the job has already finished: its result then keeps its meaning, and the key does what it does otherwise.
+    /// runs, the job has already finished, or cancellation was already requested.
     pub fn cancel(self: *State) bool {
-        if (comptime !experiment_build.included) return false;
-        const job = self.job orelse return false;
-        if (!job.cancelable) return false;
-        if (job.done.load(.acquire)) return false;
-        job.cancel.store(true, .seq_cst);
-        return true;
+        if (comptime !file_hooks_included) return false;
+        if (!self.active_cancelable) return false;
+        return self.job.requestCancel();
     }
 
     /// The working line, or "" when no job runs.
     pub fn statusText(self: *const State) []const u8 {
-        if (comptime !experiment_build.included) return "";
+        if (comptime !file_hooks_included) return "";
         return self.status_buf[0..self.status_len];
     }
 
     /// The finished job's output, or null while it runs. The output is valid until `finish`. `cancelled` is whether Esc
     /// set the flag before the tick took the job.
     pub fn finished(self: *const State) ?Output {
-        if (comptime !experiment_build.included) return null;
-        const job = self.job orelse return null;
-        if (!job.done.load(.acquire)) return null;
+        if (comptime !file_hooks_included) return null;
+        const work = self.job.poll() orelse return null;
         return .{
-            .out = job.out.written(),
-            .err = job.err.written(),
-            .cancelled = job.cancel.load(.seq_cst),
+            .out = work.out.writer.buffered(),
+            .err = work.err.writer.buffered(),
+            .cancelled = self.job.wasCancelled(),
         };
     }
 
     /// Awaits the job, frees it, and clears the working line. Call it after the output has been shown.
     pub fn finish(self: *State) void {
-        if (comptime !experiment_build.included) return;
-        const job = self.job orelse return;
-        if (job.future) |*future| future.await(io_mod.getIo());
-        self.job = null;
+        if (comptime !file_hooks_included) return;
+        if (self.job.take()) |taken| {
+            var work = taken;
+            work.deinit();
+        } else {
+            self.job.deinit();
+        }
+        self.active_cancelable = false;
         self.status_len = 0;
-        job.destroy();
     }
 
-    /// Shutdown: cancels a running job and awaits it. Cancel stops the hooks within one poll, so exit waits on them only briefly.
-    /// `trust` cannot be cancelled and may wait up to its lock deadline.
+    /// Process exit: cancels read-only/test verbs, leaves mutating verbs uncancelled, and waits until `deadline_ms`.
+    pub fn leaveForExit(self: *State, deadline_ms: i64) void {
+        if (comptime !file_hooks_included) return;
+        self.job.leaveForExit(deadline_ms);
+        if (!self.job.running()) {
+            self.active_cancelable = false;
+            self.status_len = 0;
+        }
+    }
+
+    /// Shutdown (when the process outlives the owner): cancels a running job and awaits it.
     pub fn deinit(self: *State) void {
-        if (comptime !experiment_build.included) return;
-        const job = self.job orelse return;
-        job.cancel.store(true, .seq_cst);
-        self.finish();
+        if (comptime !file_hooks_included) return;
+        self.job.deinit();
+        self.active_cancelable = false;
+        self.status_len = 0;
     }
 };
 
@@ -247,8 +267,8 @@ const testing = std.testing;
 
 /// Waits for the job to end, then reads its output. A job that never ends fails the test.
 fn waitFinished(state: *State) !Output {
-    const job = state.job orelse return error.JobDidNotFinish;
-    if (!testing_listener.waitFor(&job.done, 5000)) return error.JobDidNotFinish;
+    const task = state.job.task orelse return error.JobDidNotFinish;
+    if (!testing_listener.waitFor(&task.done, 5000)) return error.JobDidNotFinish;
     return state.finished() orelse error.JobDidNotFinish;
 }
 
@@ -331,7 +351,7 @@ test "a cancelled /hook test prints no result, even for a hook set to block on f
     defer alloc.free(home);
     // The hook writes its pid and sleeps, so only the cancel can end it, and its stop would read as a
     // block-on-failure deny. The cancel waits for that line, so the hook is running when it is stopped.
-    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, home, "hook.pid");
+    var pid_signal = try testing_hook_signal.Signal.create(alloc, home, "hook.pid");
     defer pid_signal.deinit(alloc);
     const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
     defer alloc.free(command);
@@ -447,7 +467,7 @@ test "cancel does nothing to a /hook job that Esc cannot stop" {
     state.finish();
 }
 
-test "/hook untrust after a plain /hook trust takes back the .mcp.json servers too, with no error" {
+test "/hook untrust after a plain /hook trust takes back only hooks and leaves .mcp.json untouched" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -462,7 +482,6 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
         .data = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"g\",\"command\":\"true\"}]}]}}",
     });
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
-    // The settings store finds the profile through HOME, as the app does.
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
     try env.put("HOME", home);
@@ -476,9 +495,33 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
         try state.start(testing.allocator, home, workspace, true, &words);
         const output = try waitFinished(&state);
         try testing.expectEqualStrings("", output.err);
+        try testing.expect(std.mem.find(u8, output.out, ".mcp.json") == null);
         if (std.mem.eql(u8, verb, "untrust")) {
-            try testing.expect(std.mem.find(u8, output.out, "its hooks and the servers in .mcp.json") != null);
+            try testing.expect(std.mem.find(u8, output.out, "Its hooks wait for trust again.") != null);
         }
         state.finish();
     }
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io_mod.getIo(), "home/.fx/settings.json", .{}));
+}
+
+test "cancelOnExitOf cancels read-only and test verbs and spares mutating trust verbs" {
+    try testing.expect(cancelOnExitOf(&.{"list"}));
+    try testing.expect(cancelOnExitOf(&.{ "show", "guard" }));
+    try testing.expect(cancelOnExitOf(&.{"log"}));
+    try testing.expect(cancelOnExitOf(&.{ "test", "PreToolUse", "--match", "trust" }));
+    try testing.expect(!cancelOnExitOf(&.{"trust"}));
+    try testing.expect(!cancelOnExitOf(&.{ "--json", "trust" }));
+    try testing.expect(!cancelOnExitOf(&.{"untrust"}));
+    try testing.expect(!cancelOnExitOf(&.{ "enable", "guard" }));
+    try testing.expect(!cancelOnExitOf(&.{ "disable", "guard" }));
+    try testing.expect(cancelOnExitOf(&.{ "trust", "extra" }));
+}
+
+test "canCancelOf recognizes test even when flags precede the verb" {
+    try testing.expect(canCancelOf(&.{ "test", "PreToolUse" }));
+    try testing.expect(canCancelOf(&.{ "--json", "test", "PreToolUse" }));
+    try testing.expect(canCancelOf(&.{ "--match", "shell", "test", "PreToolUse" }));
+    try testing.expect(!canCancelOf(&.{"list"}));
+    try testing.expect(!canCancelOf(&.{ "--json", "trust" }));
+    try testing.expect(!canCancelOf(&.{"test"}));
 }

@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const user_hooks = @import("../agent/runtime/user_hooks.zig");
 const types = @import("../shared/types.zig");
@@ -13,9 +14,10 @@ const settings_catalog = @import("../config/settings_catalog.zig");
 const setting_change = @import("../config/setting_change.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
-const hooks_view = @import("../hooks/hooks.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+
+const file_hooks_included = experiment_build.native and !host_target.is_wasm;
 
 /// A permission mode change: from `old` to `target`. A reset (`/permissions reset`) goes to ask and
 /// clears the session grants. `typed` is whether a person typed `/permissions`: that command prints a
@@ -143,7 +145,7 @@ pub const Taken = struct {
     result: user_hooks.HookGate.Result,
 
     pub fn deinit(self: *Taken) void {
-        if (comptime !experiment_build.included) {
+        if (comptime !file_hooks_included) {
             self.* = undefined;
             return;
         }
@@ -156,10 +158,13 @@ pub const Taken = struct {
 pub const State = struct {
     gate: user_hooks.HookGate = .{ .alloc = std.heap.c_allocator },
     pending: ?Pending = null,
+    /// Last terminal outcome of a gated check (excludes observe-only `.model_switched`).
+    /// Cleared whenever a new gated check begins.
+    last_outcome: ?user_hooks.HookGate.Outcome = null,
 
-    /// Starts the check for `change` when a trusted hook would run for it. Returns false when none would: the caller
-    /// applies the change now. Returns error.HookGateBusy while another change waits. The change's strings and the
-    /// session id are copied into the pending change; the agent is recorded by address.
+    /// Starts the check for `change` when user hooks are enabled. Returns false when hooks are absent or disabled:
+    /// the caller applies the change now. Returns `error.HookGateBusy` while another change waits. The change's
+    /// strings and the session id are copied into the pending change; the agent is recorded by address.
     pub fn begin(
         self: *State,
         lifecycle: runtime_lifecycle.LifecycleContext,
@@ -167,8 +172,10 @@ pub const State = struct {
         agent_key: usize,
         session_id: ?[]const u8,
     ) !bool {
-        if (comptime !experiment_build.included) return false;
+        if (comptime !file_hooks_included) return false;
         if (self.pending != null) return error.HookGateBusy;
+        const runtime = lifecycle.user_hooks orelse return false;
+        if (!runtime.isEnabled()) return false;
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         errdefer arena.deinit();
         const owned = try change.dupe(arena.allocator());
@@ -197,19 +204,21 @@ pub const State = struct {
             arena.deinit();
             return false;
         }
+        if (change != .model_switched) self.last_outcome = null;
         self.pending = .{ .arena = arena, .change = owned, .agent_key = agent_key, .session_id = copy };
         return true;
     }
 
     /// The finished check, or null while it runs or no change waits. It never waits on a hook.
     pub fn take(self: *State) ?Taken {
-        if (comptime !experiment_build.included) return null;
+        if (comptime !file_hooks_included) return null;
         var result = self.gate.take() orelse return null;
         const pending = self.pending orelse {
             result.deinit();
             return null;
         };
         self.pending = null;
+        if (pending.change != .model_switched) self.last_outcome = result.outcome;
         return .{
             .arena = pending.arena,
             .change = pending.change,
@@ -222,20 +231,33 @@ pub const State = struct {
     /// Esc: asks the check to stop. The hooks stop within one poll, and the next `take` returns
     /// `cancelled`. Returns false when no change waits.
     pub fn cancel(self: *State) bool {
-        if (comptime !experiment_build.included) return false;
+        if (comptime !file_hooks_included) return false;
         if (self.pending == null) return false;
         return self.gate.requestCancel();
     }
 
+    /// Whether the underlying gate task is still active (running or waiting to be taken).
+    pub fn running(self: *const State) bool {
+        if (comptime !file_hooks_included) return false;
+        return self.gate.job.running();
+    }
+
     /// Whether a change waits for its hooks, or for the tick to take their finished decision.
     pub fn isPending(self: *const State) bool {
-        if (comptime !experiment_build.included) return false;
+        if (comptime !file_hooks_included) return false;
         return self.pending != null;
+    }
+
+    /// Whether a gated change (excluding observe-only `.model_switched`) waits for its hooks.
+    pub fn isGatedPending(self: *const State) bool {
+        if (comptime !file_hooks_included) return false;
+        const pending = self.pending orelse return false;
+        return pending.change != .model_switched;
     }
 
     /// The agent, by address, whose submitted pick the waiting change is, or null when the waiting change is no pick.
     pub fn heldPickAgent(self: *const State) ?usize {
-        if (comptime !experiment_build.included) return null;
+        if (comptime !file_hooks_included) return null;
         const pending = self.pending orelse return null;
         return if (pending.change.owner() == .pick) pending.agent_key else null;
     }
@@ -244,7 +266,7 @@ pub const State = struct {
     /// the change keeps no owner: its answer is dropped as one whose agent is gone (R2.1), and an agent that takes the
     /// same address later is never taken for it.
     pub fn forgetAgent(self: *State, agent_key: usize) void {
-        if (comptime !experiment_build.included) return;
+        if (comptime !file_hooks_included) return;
         const pending = if (self.pending) |*pending| pending else return;
         if (pending.agent_key != agent_key) return;
         pending.agent_key = null;
@@ -254,20 +276,20 @@ pub const State = struct {
     /// Whether the waiting change is a pick the person submitted for the agent at `agent_key`. Until its hooks decide,
     /// that agent's request is being answered, not waiting for the person.
     pub fn holdsPickFor(self: *const State, agent_key: usize) bool {
-        if (comptime !experiment_build.included) return false;
+        if (comptime !file_hooks_included) return false;
         return self.heldPickAgent() == agent_key;
     }
 
     /// Whether Esc and Ctrl-C can still stop the waiting change's hooks: they run. A check that has finished is
     /// no longer active work, as for `cancel`, though the change still waits for the tick (`isPending`).
     pub fn cancelable(self: *const State) bool {
-        if (comptime !experiment_build.included) return false;
+        if (comptime !file_hooks_included) return false;
         return self.pending != null and self.gate.cancelable();
     }
 
     /// The footer's working line while a change waits, or "" when none does.
     pub fn statusText(self: *const State) []const u8 {
-        if (comptime !experiment_build.included) return "";
+        if (comptime !file_hooks_included) return "";
         const pending = self.pending orelse return "";
         return switch (pending.change) {
             .permission_mode => "Checking hooks for the permission mode… Esc twice stops it",
@@ -277,10 +299,28 @@ pub const State = struct {
         };
     }
 
+    /// The event file name currently executing in the gate, or null when idle or finished.
+    pub fn inFlightEvent(self: *const State) ?[]const u8 {
+        if (comptime !file_hooks_included) return null;
+        return self.gate.inFlightEvent();
+    }
+
+    /// Process exit: cancels an open check and waits until `deadline_ms` on the awake clock. Clears `pending`
+    /// and returns true when no gate task remains running.
+    pub fn leaveForExit(self: *State, deadline_ms: i64) bool {
+        if (comptime !file_hooks_included) return true;
+        const done = self.gate.leaveForExit(deadline_ms);
+        if (done) {
+            if (self.pending) |*pending| pending.arena.deinit();
+            self.pending = null;
+        }
+        return done;
+    }
+
     /// Shutdown: cancels and joins the check, then frees what waits. The hooks stop within one poll, so
     /// exit does not wait on them.
     pub fn deinit(self: *State) void {
-        if (comptime !experiment_build.included) {
+        if (comptime !file_hooks_included) {
             self.pending = null;
             return;
         }
@@ -302,7 +342,7 @@ pub const Reach = enum {
 
     /// The notice a dropped `change` shows, naming why it was dropped: the one text every finish shows.
     pub fn droppedNotice(self: Reach, comptime change: []const u8) []const u8 {
-        if (comptime !experiment_build.included) return "";
+        if (comptime !file_hooks_included) return "";
         return switch (self) {
             .agent_closed => "The " ++ change ++ " was dropped: its agent closed while its hooks ran.",
             .screen_changed, .session_changed => "The " ++ change ++ " was dropped: the session changed while its hooks ran.",
@@ -313,7 +353,7 @@ pub const Reach = enum {
 /// Whether `current_session` is the session a finished change was made in. A session without an id matches only a
 /// change that had none.
 pub fn sameSession(taken: *const Taken, current_session: ?[]const u8) bool {
-    if (comptime !experiment_build.included) return false;
+    if (comptime !file_hooks_included) return false;
     const was = taken.session_id orelse return current_session == null;
     const now = current_session orelse return false;
     return std.mem.eql(u8, now, was);
@@ -326,7 +366,7 @@ const testing = std.testing;
 /// A lifecycle with the given hooks runtime, for a test. Trust stays on, as it does on every surface.
 fn testLifecycle(workspace: []const u8, runtime: ?*runtime_lifecycle.UserHooksRuntime) runtime_lifecycle.LifecycleContext {
     return .{
-        .view = hooks_view.RuntimeView.empty(),
+        .view = runtime_lifecycle.RuntimeView.empty(),
         .scope = .{ .kind = .interactive, .workspace_root = workspace },
         .outcome_allocator = testing.allocator,
         .user_hooks = runtime,
@@ -346,7 +386,7 @@ fn autoChange() Change {
 
 /// Waits for the check to finish, then takes it. A check that never finishes fails the test.
 fn waitTaken(state: *State) !Taken {
-    const job = state.gate.current orelse return error.CheckDidNotFinish;
+    const job = state.gate.job.task orelse return error.CheckDidNotFinish;
     if (!testing_listener.waitFor(&job.done, 5000)) return error.CheckDidNotFinish;
     return state.take() orelse error.CheckDidNotFinish;
 }
@@ -540,7 +580,7 @@ test "a finished PostModelSwitch check is no longer active work, and a late Esc 
     const change: Change = .{ .model_switched = .{ .from = "acme/thinker", .to = "acme/other" } };
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), change, 1, "s-3"));
     // The check is done, and the tick has not taken it yet.
-    const job = state.gate.current orelse return error.CheckDidNotFinish;
+    const job = state.gate.job.task orelse return error.CheckDidNotFinish;
     if (!testing_listener.waitFor(&job.done, 5000)) return error.CheckDidNotFinish;
     try testing.expect(state.isPending());
     try testing.expect(!state.cancelable());
@@ -653,7 +693,7 @@ test "forgetting an agent after its check finished still leaves the change with 
     var state: State = .{};
     defer state.deinit();
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), pickChange(), 7, null));
-    const job = state.gate.current orelse return error.CheckDidNotStart;
+    const job = state.gate.job.task orelse return error.CheckDidNotStart;
     try testing.expect(testing_listener.waitFor(&job.done, 5000));
     // The hooks allowed it, but the tick has not taken it yet when the agent leaves.
     state.forgetAgent(7);
@@ -668,4 +708,38 @@ test "a dropped change names why: its agent closed, or its session or screen cha
     try testing.expectEqualStrings("The model change was dropped: its agent closed while its hooks ran.", Reach.agent_closed.droppedNotice("model change"));
     try testing.expectEqualStrings("The setting change was dropped: the session changed while its hooks ran.", Reach.session_changed.droppedNotice("setting change"));
     try testing.expectEqualStrings("The permission mode change was dropped: the session changed while its hooks ran.", Reach.screen_changed.droppedNotice("permission mode change"));
+}
+
+test "last_outcome records gated results, ignores observe-only model_switched, and clears on new gated begin" {
+    var hooks = try TestHooks.init(testing.allocator, eventHooks("ConfigChange", "echo blocked >&2; exit 2"));
+    defer hooks.deinit(testing.allocator);
+    try hooks.start(testing.allocator);
+
+    var state: State = .{};
+    defer state.deinit();
+    const lifecycle = testLifecycle(hooks.home, &hooks.runtime.?);
+
+    try testing.expect(try state.begin(lifecycle, autoChange(), 1, null));
+    try testing.expect(state.isGatedPending());
+    try testing.expectEqual(@as(?user_hooks.HookGate.Outcome, null), state.last_outcome);
+    var first = try waitTaken(&state);
+    first.deinit();
+    try testing.expect(!state.isGatedPending());
+    try testing.expectEqual(@as(?user_hooks.HookGate.Outcome, .refused), state.last_outcome);
+
+    // Observe-only model_switched neither clears nor overwrites last_outcome.
+    try testing.expect(try state.begin(lifecycle, .{ .model_switched = .{ .from = "a", .to = "b" } }, 1, null));
+    try testing.expect(state.isPending());
+    try testing.expect(!state.isGatedPending());
+    try testing.expectEqual(@as(?user_hooks.HookGate.Outcome, .refused), state.last_outcome);
+    var observed = try waitTaken(&state);
+    observed.deinit();
+    try testing.expectEqual(@as(?user_hooks.HookGate.Outcome, .refused), state.last_outcome);
+
+    // A new gated begin clears last_outcome until taken.
+    try testing.expect(try state.begin(lifecycle, autoChange(), 1, null));
+    try testing.expectEqual(@as(?user_hooks.HookGate.Outcome, null), state.last_outcome);
+    try testing.expect(state.leaveForExit(io_mod.awakeMilliTimestamp() + 5_000));
+    try testing.expect(!state.isPending());
+    try testing.expect(!state.running());
 }

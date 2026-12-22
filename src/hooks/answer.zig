@@ -47,7 +47,7 @@ pub const Answer = struct {
 pub const OnFailure = enum { proceed, block };
 
 /// How a hook failed.
-pub const FailureKind = enum { spawn_failed, timed_out, cancelled, exit_code, signaled, invalid_output, output_too_large };
+pub const FailureKind = enum { spawn_failed, timed_out, cancelled, exit_code, signaled, invalid_output, output_too_large, read_failed };
 
 /// One hook failure. `exit_code` is set for `exit_code`, and `signal` for `signaled`.
 /// `detail` is borrowed.
@@ -63,6 +63,8 @@ pub const HandlerResult = struct {
     on_failure: OnFailure = .proceed,
     result: Result,
     duration_ms: u64 = 0,
+    /// Set when the hook returned `allow` and `Event.allow_stands` downgraded it to `proceed`.
+    allow_downgraded_tool: ?[]const u8 = null,
 };
 
 /// What a notice tells the user. Message is a hook's system message; failure is a hook

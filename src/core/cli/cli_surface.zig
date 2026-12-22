@@ -17,6 +17,7 @@ const cli_replay = @import("cli_replay.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const cli_flags = @import("cli_flags.zig");
 const completion = @import("completion.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const experiments = @import("../config/experiments.zig");
 const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
@@ -60,6 +61,7 @@ const execution_process_provider = @import("../execution/process_provider.zig");
 const github_publish = @import("../github/github_publish.zig");
 const github_workflows = @import("../github/github_workflows.zig");
 const host = @import("../hosts/host.zig");
+const host_target = @import("../hosts/target.zig");
 const login_flow = @import("../auth/login_flow.zig");
 const pending_revocation = @import("../auth/pending_revocation.zig");
 const oauth = @import("../auth/oauth.zig");
@@ -1031,7 +1033,7 @@ pub fn parse(command_catalog: CommandCatalog, args: []const [:0]const u8) Comman
     switch (command[0]) {
         '-', 'h' => {
             if (command_specs.matchesTopLevel(command_catalog, command, .help)) return .help;
-            if (comptime experiment_build.included) {
+            if (comptime experiment_build.native) {
                 if (command_specs.matchesTopLevel(command_catalog, command, .hook)) return .{ .hook = args[1..] };
             }
             if (command_specs.matchesTopLevel(command_catalog, command, .@"resume") or
@@ -1347,18 +1349,42 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
     return nearest.best;
 }
 
+fn isHelpFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
+}
+
 /// Detects `fx <subcommand> --help` / `-h` and returns the subcommand kind so the
 /// caller can render command-specific help. Top-level `fx --help`/`fx help` are
 /// handled separately and intentionally excluded here.
 fn topLevelHelpRequest(command_catalog: CommandCatalog, args: []const [:0]const u8) ?TopLevelKind {
     if (args.len < 2) return null;
     for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) break;
+        if (isHelpFlag(arg)) break;
     } else return null;
     const kind = command_specs.topLevelKindFromToken(command_catalog, args[0]) orelse return null;
     if (kind == .help) return null;
     // `fx resume` was removed, so its help request gets the removal hint.
     if (kind == .@"resume" and std.mem.eql(u8, args[0], "resume")) return null;
+    if (comptime experiment_build.native) {
+        if (kind == .hook) {
+            if (parsedOptions(.hook)) |docs| {
+                var parser: cli_flags.Parser = .init(docs, args[1..]);
+                while (true) {
+                    const item = parser.next() catch {
+                        if (parser.failure) |failure| switch (failure) {
+                            .unknown => |unknown| {
+                                const raw = parser.args[parser.index - 1];
+                                if (isHelpFlag(unknown.flag) and isHelpFlag(raw)) return kind;
+                            },
+                            else => {},
+                        };
+                        continue;
+                    };
+                    if (item == null) return null;
+                }
+            }
+        }
+    }
     return kind;
 }
 
@@ -2966,7 +2992,7 @@ fn runNonInteractiveWithDeps(
             // The hooks line reads the same files `fx hook list` reads. Its strings live until this command returns.
             var hooks_arena = std.heap.ArenaAllocator.init(alloc);
             defer hooks_arena.deinit();
-            if (comptime experiment_build.included) {
+            if (comptime experiment_build.native) {
                 snapshot.hooks = deps.status_hooks(hooks_arena.allocator(), startup.experimental_hooks, io_mod.homeDir(), startup.workspace_root);
             }
             if (opts.format == .json) {
@@ -3057,7 +3083,7 @@ fn runNonInteractiveWithDeps(
             return runTopLevelMcp(alloc, rest, cfg, deps);
         },
         .hook => |rest| {
-            if (comptime !experiment_build.included) return .handled_failure;
+            if (comptime !experiment_build.native) return .handled_failure;
             return runTopLevelHook(alloc, rest, cfg, deps);
         },
         .mod => |rest| {
@@ -4550,23 +4576,41 @@ fn localMcpView(
 /// `fx status` ignores it: hooks stay off and the verb still runs.
 fn runTopLevelHook(alloc: Allocator, rest: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
     _ = cfg;
+    if (comptime !experiment_build.native) return .handled_failure;
     const agent_is_fx = hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"));
     if (!hook_verbs.needsSettings(rest, agent_is_fx)) {
         return printHookRun(alloc, deps, rest, false, "", agent_is_fx);
     }
-    const workspace_root = try io_mod.realpathAlloc(alloc, ".");
+    const json = argsContainJson(.hook, rest);
+    const workspace_root = io_mod.realpathAlloc(alloc, ".") catch |err| {
+        if (err == error.OutOfMemory or !json) return err;
+        const message = try alloc.print("fx hook: could not resolve workspace: {f}", .{error_words.of(err)});
+        defer alloc.free(message);
+        try writeJsonCommandFailure(alloc, deps, hook_verbs.hookOutputKind(rest), err, message);
+        return .handled_failure;
+    };
     defer alloc.free(workspace_root);
     debug_trace.configureFromEnv(alloc, workspace_root);
     // The same loader and the same `experimental.hooks` value `fx status` reads. Unlike the startup state
     // loader, it has no guard for a rejected profile, so a malformed file is a diagnostic, not a failure.
     var detailed = deps.load_hook_settings(alloc, workspace_root) catch |err| {
-        const line = try alloc.print("fx hook: could not read settings: {f}\n", .{error_words.of(err)});
-        defer alloc.free(line);
-        try writeStderr(deps, line);
+        if (err == error.OutOfMemory) return err;
+        const message = try alloc.print("fx hook: could not read settings: {f}", .{error_words.of(err)});
+        defer alloc.free(message);
+        if (json) {
+            try writeJsonCommandFailure(alloc, deps, hook_verbs.hookOutputKind(rest), err, message);
+        } else {
+            try writeStderrLine(alloc, deps, "{s}\n", message);
+        }
         return .handled_failure;
     };
     defer detailed.deinit(alloc);
     try writeConfigDiagnostics(alloc, deps, detailed.diagnostics);
+    // Mirror `startup_state.load`: `fx hook` reads settings without full startup,
+    // so install `env_allow` process-wide before `fx hook test` spawns a hook.
+    if (comptime experiment_build.included and !host_target.is_wasm) {
+        try env_secrets.setAllowed(detailed.settings.env_allow orelse &.{});
+    }
     return printHookRun(alloc, deps, rest, detailed.settings.experimental_hooks orelse false, workspace_root, agent_is_fx);
 }
 
@@ -4636,6 +4680,48 @@ test "fx hook with a malformed settings file treats hooks as off, names the prob
     try std.testing.expectEqual(RunResult.handled_success, result);
     try std.testing.expect(std.mem.find(u8, capture.stdout.written(), "experimental.hooks is off") != null);
     try std.testing.expect(std.mem.find(u8, capture.stderr.written(), "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n") != null);
+}
+
+test "fx hook installs env_allow from loaded settings for remove_env_secrets" {
+    if (comptime !experiment_build.native or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const settings_path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "settings.json" });
+    defer alloc.free(settings_path);
+    try io_mod.writeFileAtomic(alloc, settings_path, "{\"env_allow\":[\"ALLOWED_TOKEN\"]}");
+
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    experiments.forceForTest(.remove_env_secrets, true);
+    defer experiments.forceForTest(.remove_env_secrets, true);
+    // An empty list allocates nothing, so restoring it cannot fail.
+    defer env_secrets.setAllowed(&.{}) catch {};
+
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    const result = try runIfRequestedWithDeps(
+        alloc,
+        &.{ @constCast("hook"), @constCast("list") },
+        testConfig(),
+        capture.deps(),
+    );
+    try std.testing.expectEqual(RunResult.handled_success, result);
+
+    var child = std.process.Environ.Map.init(alloc);
+    defer child.deinit();
+    try child.put("ALLOWED_TOKEN", "kept");
+    try child.put("NPM_TOKEN", "stripped");
+    _ = env_secrets.removeFrom(&child);
+    try std.testing.expectEqualStrings("kept", child.get("ALLOWED_TOKEN").?);
+    try std.testing.expect(child.get("NPM_TOKEN") == null);
 }
 
 test "a config problem names its file and says what is wrong in words, never a cause's code" {
@@ -5147,6 +5233,35 @@ test "fx hook says in words why it could not read the settings" {
     try std.testing.expectEqualStrings("fx hook: could not read settings: access was denied\n", capture.out.written());
 }
 
+test "fx hook emits one JSON error envelope when loading settings fails under --json" {
+    const alloc = std.testing.allocator;
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    var deps = capture.deps();
+    deps.load_hook_settings = loadHookSettingsDenied;
+    const rest = [_][:0]const u8{ "list", "--json" };
+    const result = try runTopLevelHook(alloc, &rest, undefined, deps);
+    try std.testing.expect(result == .handled_failure);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"hook_list\",\"error\":\"fx hook: could not read settings: access was denied\",\"code\":\"AccessDenied\"}\n",
+        capture.stdout.written(),
+    );
+    try std.testing.expectEqual(@as(usize, 0), capture.stderr.written().len);
+}
+
+test "topLevelHelpRequest skips fx hook option values and post-dash-dash operands" {
+    const catalog = testCommandCatalog();
+    try std.testing.expectEqual(TopLevelKind.hook, topLevelHelpRequest(catalog, &.{ "hook", "--help" }).?);
+    try std.testing.expectEqual(TopLevelKind.hook, topLevelHelpRequest(catalog, &.{ "hook", "-h" }).?);
+    try std.testing.expectEqual(TopLevelKind.hook, topLevelHelpRequest(catalog, &.{ "hook", "test", "PreToolUse", "--help" }).?);
+    try std.testing.expect(topLevelHelpRequest(catalog, &.{ "hook", "test", "PreToolUse", "--match", "--help" }) == null);
+    try std.testing.expect(topLevelHelpRequest(catalog, &.{ "hook", "test", "PreToolUse", "--input", "-h" }) == null);
+    try std.testing.expect(topLevelHelpRequest(catalog, &.{ "hook", "log", "--limit", "--help" }) == null);
+    try std.testing.expect(topLevelHelpRequest(catalog, &.{ "hook", "--", "--help" }) == null);
+    try std.testing.expect(topLevelHelpRequest(catalog, &.{ "hook", "--match", "--help", "--help=1" }) == null);
+    try std.testing.expectEqual(TopLevelKind.hook, topLevelHelpRequest(catalog, &.{ "hook", "--match", "--help", "-h" }).?);
+}
+
 test "a deps writer whose terminal hung up keeps the hang-up for its caller" {
     var buffer: [64]u8 = undefined;
     var writer: DepsWriter = .init(.{ .write_stdout = writeStdoutHungUp }, .stdout, &buffer);
@@ -5345,7 +5460,7 @@ fn parsedOptions(kind: TopLevelKind) ?command_specs.PackedOptionList {
         .usage => builtin_commands.usage_options,
         .upgrade => builtin_commands.upgrade_options,
         .workspace => builtin_commands.workspace_options,
-        .hook => if (comptime experiment_build.included) builtin_commands.hook_parse_options else null,
+        .hook => if (comptime experiment_build.native) builtin_commands.hook_parse_options else null,
         .config => builtin_commands.config_parse_options,
         .session => builtin_commands.session_options,
         .acp => builtin_commands.acp_options,
@@ -6830,6 +6945,22 @@ const workspace_write_message = "preferences apply to every workspace, so set an
 /// `fx theme set`, and names it in each message.
 fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, comptime command: []const u8) !RunResult {
     const message_line = "fx " ++ command ++ ": {s}\n";
+    if (comptime experiment_build.native) {
+        const key = opts.key.?;
+        if (cli_config.requiresPerson(key) and hooks_host.trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) {
+            const message = try alloc.print(
+                "changing {s} needs a person, so it does not run inside fx's own agent.",
+                .{key},
+            );
+            defer alloc.free(message);
+            if (opts.format == .json) {
+                try writeJsonCommandFailureCode(alloc, deps, command, "TrustNeedsPerson", message);
+            } else {
+                try writeStderrLine(alloc, deps, message_line, message);
+            }
+            return .handled_failure;
+        }
+    }
     var problem: cli_config.WriteProblem = .none;
     const planned = cli_config.change(opts, &problem) catch |err| {
         const message = try cli_config.formatWriteProblem(alloc, opts.key.?, opts.value, problem, "fx " ++ command);
@@ -6886,6 +7017,44 @@ fn runConfigWrite(alloc: Allocator, deps: RunDeps, opts: cli_config.Options, com
         try writeStderrLine(alloc, deps, message_line, warning.written());
     }
     return .handled_success;
+}
+
+test "runConfigWrite refuses person-only experimental settings when AI_AGENT=fx" {
+    const alloc = std.testing.allocator;
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("AI_AGENT", "fx");
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var json_capture = CaptureOutput.init(alloc);
+    defer json_capture.deinit();
+    const set_hooks = try runConfigWrite(alloc, json_capture.deps(), .{
+        .action = .set,
+        .key = "experimental.hooks",
+        .value = "true",
+        .format = .json,
+    }, "config");
+    try std.testing.expectEqual(RunResult.handled_failure, set_hooks);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"config\",\"error\":\"changing experimental.hooks needs a person, so it does not run inside fx's own agent.\",\"code\":\"TrustNeedsPerson\"}\n",
+        json_capture.stdout.written(),
+    );
+    try std.testing.expectEqual(@as(usize, 0), json_capture.stderr.written().len);
+
+    var text_capture = CaptureOutput.init(alloc);
+    defer text_capture.deinit();
+    const unset_sandbox = try runConfigWrite(alloc, text_capture.deps(), .{
+        .action = .unset,
+        .key = "experimental.sandbox_execution",
+        .format = .text,
+    }, "config");
+    try std.testing.expectEqual(RunResult.handled_failure, unset_sandbox);
+    try std.testing.expectEqual(@as(usize, 0), text_capture.stdout.written().len);
+    try std.testing.expectEqualStrings(
+        "fx config: changing experimental.sandbox_execution needs a person, so it does not run inside fx's own agent.\n",
+        text_capture.stderr.written(),
+    );
 }
 
 fn writeStderrLine(alloc: Allocator, deps: RunDeps, comptime format: []const u8, value: []const u8) !void {

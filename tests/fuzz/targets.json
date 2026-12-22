@@ -262,6 +262,9 @@
     {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000},
     {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
     {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000},
-    {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000}
+    {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
+    {"name": "hook_input_parse", "module": "fx", "test": "a hook test input JSON object parses into bounded raw-JSON fields or is refused for fuzzed bytes", "iterations": 200000},
+    {"name": "hook_toolbox_rewrite", "module": "fx", "test": "a toolbox hook argument rewrite returns bounded JSON with object arguments or null for fuzzed bytes", "iterations": 200000},
+    {"name": "libfx_hooks_config", "module": "fx", "test": "a libfx hooks config parses into a capture flag, none, or an error without leaking for fuzzed bytes", "iterations": 200000}
   ]
 }

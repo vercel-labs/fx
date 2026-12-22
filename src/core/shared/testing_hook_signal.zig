@@ -2,10 +2,11 @@
 //! instead of polling a file. Test-only: no product code reaches it.
 
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
-const poll_once = @import("../shared/poll_once.zig");
-const signal_storm = @import("../shared/testing_signal_storm.zig");
-const testing_pid = @import("../shared/testing_pid.zig");
+const builtin = @import("builtin");
+const io_mod = @import("io.zig");
+const poll_once = @import("poll_once.zig");
+const signal_storm = @import("testing_signal_storm.zig");
+const testing_pid = @import("testing_pid.zig");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
@@ -19,6 +20,7 @@ const settle_poll_ms = 5;
 /// ProcessNotFound means gone. EPERM is polled again, up to `settle_max_polls`, and
 /// a group that still answers so after that is not gone. Any other answer is not gone.
 pub fn groupGone(group: std.posix.pid_t) bool {
+    if (comptime !builtin.is_test) @compileError("testing_hook_signal is test-only");
     return groupGoneWith(LibcKill, group);
 }
 
@@ -119,6 +121,7 @@ pub const Signal = struct {
     /// Makes the FIFO `dir/name` and opens it for reading and writing. That open keeps a writer
     /// reference, so the reader never sees a hang-up before the hook writes. `deinit` frees it.
     pub fn create(alloc: std.mem.Allocator, dir: []const u8, name: []const u8) !Signal {
+        if (comptime !builtin.is_test) @compileError("testing_hook_signal is test-only");
         const path = try std.Io.Dir.path.joinZ(alloc, &.{ dir, name });
         errdefer alloc.free(path);
         if (mkfifo(path.ptr, 0o600) != 0) return error.MkfifoFailed;
@@ -128,6 +131,7 @@ pub const Signal = struct {
 
     /// Closes the FIFO and deletes it.
     pub fn deinit(self: *Signal, alloc: std.mem.Allocator) void {
+        if (comptime !builtin.is_test) @compileError("testing_hook_signal is test-only");
         const io = io_mod.getIo();
         self.file.close(io);
         // A failed delete leaves the FIFO in the test's tmp dir, which the test removes.
@@ -138,6 +142,7 @@ pub const Signal = struct {
     /// Waits up to `limit_ms` for one line the hook wrote, and returns it without its newline.
     /// Returns error.Timeout when no line arrives in time.
     pub fn waitLine(self: *Signal, buf: []u8, limit_ms: u32) ![]const u8 {
+        if (comptime !builtin.is_test) @compileError("testing_hook_signal is test-only");
         const io = io_mod.getIo();
         const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, limit_ms);
         var filled: usize = 0;

@@ -369,6 +369,11 @@ pub const AgentRuntimeDeps = struct {
     /// Asked once as each of the turn's model requests is about to leave (`WorkerRuntime.admitModelRequest`).
     /// False refuses it, and the turn ends as cancelled: the exit counted the steering it would carry as unsent.
     admit_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) bool = null,
+    /// Called once on a root, non-resumed user prompt after `UserPromptSubmit`
+    /// admits (and optionally rewrites) it, before the first model request.
+    /// `prompt` is the admitted text (rewritten when a hook returned
+    /// `updatedPrompt`), borrowed for the call.
+    on_prompt_admitted: ?*const fn (ctx: *anyopaque, prompt: []const u8) void = null,
     /// Asked each time one of the turn's model requests is about to send its first byte
     /// (`WorkerRuntime.deliverModelRequest`). False refuses it as `admit_model_request` does; true lets it go,
     /// from when it may reach the provider.

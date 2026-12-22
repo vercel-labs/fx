@@ -7,7 +7,11 @@
 # file's top-level tests, does no I/O of its own: it opens no files, starts no
 # processes or threads, reads no clock, draws no random numbers, prints
 # nothing, and keeps no mutable global state. The host it is given,
-# src/hooks/host.zig, does all of that for it.
+# src/hooks/host.zig, does all of that for it. fx's native host implementation
+# in src/core/hooks_host/ sits behind its own front door, hooks_host.zig, and
+# outside its tests must reuse shared/io.zig and shared/process_group.zig
+# instead of calling wait4, createFileAbsolute, or renameAbsolute directly, or
+# re-exporting test helpers.
 # scripts/check_boundaries.py holds the rule and runs the check.
 
 set -euo pipefail

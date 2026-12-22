@@ -63,7 +63,9 @@
 # request runs them only when it touches src/core/subagent/, src/core/session/,
 # src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
-# src/core/app/app_session_runtime.zig, src/core/app/input_submit_runtime.zig,
+# src/core/agent/runtime/user_hooks.zig,
+# src/core/app/app_session_runtime.zig, src/core/app/app_hook_gate_runtime.zig,
+# src/core/app/input_submit_runtime.zig,
 # src/core/app/app_agents_runtime.zig (the view's lent cards and the drop
 # notice of a session change or close), those models, their drivers in
 # tests/tla/drivers/subagent/, tests/tla/drivers/session/write.test.ts,
@@ -299,7 +301,7 @@ while IFS= read -r -d '' path; do
       require_login_per_team "$path: login store or sign-in code changed" ;;
     tests/tla/auth/*)
       require_login_per_team "$path: login per team model changed" ;;
-    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/app/app_session_runtime.zig | src/core/app/input_submit_runtime.zig | src/core/app/app_agents_runtime.zig)
+    src/core/subagent/* | src/core/session/* | src/core/agent/worker_runtime.zig | src/core/agent/runtime/parallel_execution.zig | src/core/agent/runtime/user_hooks.zig | src/core/app/app_session_runtime.zig | src/core/app/app_hook_gate_runtime.zig | src/core/app/input_submit_runtime.zig | src/core/app/app_agents_runtime.zig)
       require_subagent "$path: subagent, session, accepted-input, or submit gate code changed" ;;
     tests/tla/subagent/* | tests/tla/turn_cancel/* | tests/tla/session/check.sh | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-* | tests/tla/submit_gate/*)
       require_subagent "$path: subagent, session-write, live sessions, accepted-input, or submit gate model changed" ;;

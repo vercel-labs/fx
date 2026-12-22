@@ -8,13 +8,15 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const trust = @import("trust.zig");
 const hook_verbs = @import("../cli/hook_verbs.zig");
+const user_hooks = @import("../agent/runtime/user_hooks.zig");
+const libfx_hooks = @import("../../acp/libfx_hooks.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const regex = @import("../regex/regex.zig");
 
 const config = hooks.config;
 const match = hooks.match;
 const protocol = hooks.protocol;
 const event = hooks.event;
-const answer = hooks.answer;
 const limits = hooks.limits;
 const testing = std.testing;
 
@@ -142,17 +144,18 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
     var stderr_buffer: [1024]u8 = undefined;
     const stdout = stdout_buffer[0..@intCast(smith.slice(&stdout_buffer))];
     const stderr = stderr_buffer[0..@intCast(smith.slice(&stderr_buffer))];
-    const names = [_]event.EventName{ .pre_tool_use, .stop, .user_prompt_submit, .post_tool_use };
+    const names = std.enums.values(event.EventName);
     const name = names[smith.value(u8) % names.len];
-    const on_failure: answer.OnFailure = if ((smith.value(u8) & 1) == 0) .proceed else .block;
+    // Consume the former on_failure byte so inline seeds and saved corpus inputs stay aligned.
+    _ = smith.value(u8);
     const code = smith.value(u8);
     // The caller's limit: one level less than the engine's default, the default, or a larger one that the engine must clamp.
-    const depth_limits = [_]usize{ 255, 256, 300 };
+    const depth_limits = [_]usize{ 63, 64, 100 };
     const updated_input_max_depth = depth_limits[smith.value(u8) % depth_limits.len];
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, updated_input_max_depth, .{
+    const result = try protocol.readOutput(arena_state.allocator(), name, updated_input_max_depth, .{
         .code = code,
         .stdout = stdout,
         .stderr = stderr,
@@ -167,7 +170,7 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
         // Plain stdout becomes context only when it is not JSON and the exit was 0, and then it borrows from stdout.
         .answer => |value| if (value.additional_context) |context| {
             const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
-            const looks_json = trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
+            const looks_json = trimmed.len > 0 and trimmed[0] == '{';
             if (code == 0 and !looks_json) try expectWithin(stdout, context);
         },
         // readOutput only reads a process's output, so it never reports a hook that did not start.
@@ -187,11 +190,11 @@ test "a trust file loads into folders, approvals, and disabled hooks, or is refu
     try testing.fuzz({}, fuzzTrustLoad, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
-            "{\"version\":1}",
-            "{\"version\":1,\"trusted\":[],\"folders\":[\"/work/app\"],\"approved\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}],\"disabled\":[]}",
-            "{\"version\":1,\"approved\":[{\"path\":\"/p/hooks.json\",\"workspace\":\"/w\",\"hooks_sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
-            "{\"version\":1,\"folders\":[\"/a\",\"/a\"],\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"hooks_sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
-            "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"agent\"}],\"folders\":[\"\"]}",
+            "{\"version\":2}",
+            "{\"version\":2,\"trusted\":[],\"folders\":[\"/work/app\"],\"approved\":[{\"path\":\"/work/app/.fx/hooks.json\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}],\"disabled\":[]}",
+            "{\"version\":2,\"approved\":[{\"path\":\"/p/hooks.json\",\"workspace\":\"/w\",\"hooks_sha256\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}]}",
+            "{\"version\":2,\"folders\":[\"/a\",\"/a\"],\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"},{\"path\":\"/a\",\"hooks_sha256\":\"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"}]}",
+            "{\"version\":2,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"agent\"}],\"folders\":[\"\"]}",
         }) ++ @import("fuzz_corpus").hook_trust_load.*),
     });
 }
@@ -233,7 +236,6 @@ fn expectWithinTrustInput(store: *const trust.Store, input_len: usize) !void {
     try testing.expect(store.folders.items.len <= trust.max_entries);
     try testing.expect(store.approved.items.len <= trust.max_entries);
     try testing.expect(store.disabled.items.len <= trust.max_entries);
-    try testing.expect(store.legacy.items.len <= trust.max_entries);
     for (store.folders.items, 0..) |folder, index| {
         try testing.expect(folder.len > 0 and folder.len <= input_len);
         for (store.folders.items[index + 1 ..]) |other| try testing.expect(!std.mem.eql(u8, folder, other));
@@ -298,5 +300,202 @@ fn expectOptionalLogText(value: ?[]const u8, object: std.json.ObjectMap, key: []
             try testing.expectEqualStrings(text, value.?);
         },
         else => return error.TestUnexpectedResult,
+    }
+}
+
+test "a hook test input JSON object parses into bounded raw-JSON fields or is refused for fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    const seeds = fuzz_seed.slices(.{
+        "",
+        "{}",
+        "{\"tool_name\":\"shell\",\"tool_input\":{\"command\":\"ls\"}}",
+        "[1,2,3]",
+    });
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzHookInputParse, &seeds);
+    try testing.fuzz({}, fuzzHookInputParse, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").hook_input_parse.*),
+    });
+}
+
+test "every saved input of the hook_input_parse fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hook_input_parse, hook_input_parse_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzHookInputParse` reads. A saved input past it
+/// reads as empty.
+const hook_input_parse_buffer_bytes = 4096;
+
+fn fuzzHookInputParse(_: void, smith: *testing.Smith) !void {
+    var buffer: [hook_input_parse_buffer_bytes]u8 = undefined;
+    const text = buffer[0..@intCast(smith.slice(&buffer))];
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const fields = hook_verbs.parseHookInputForTest(arena, text) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidHookInput => return,
+        error.HookInputTooDeep => {
+            try testing.expect(json_depth.exceedsDepth(text, json_depth.stringify_max_depth));
+            return;
+        },
+        else => return err,
+    };
+
+    try testing.expect(!json_depth.exceedsDepth(text, json_depth.stringify_max_depth));
+    for (fields) |field| {
+        const raw = switch (field.value) {
+            .json => |json| json,
+            else => return error.TestUnexpectedResult,
+        };
+        _ = try std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{});
+    }
+}
+
+test "a toolbox hook argument rewrite returns bounded JSON with object arguments or null for fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    const tails: []const []const fuzz_seed.Read = comptime &.{
+        &.{},
+        &.{.{ .bytes = "{\"command\":\"pwd\"}" }},
+        &.{.{ .bytes = "[1,2]" }},
+    };
+    const seeds = fuzz_seed.slicesThen(.{
+        "",
+        "{\"run\":\"shell\",\"arguments\":{\"command\":\"ls\"}}",
+        "{\"run\":\"shell\",\"arguments\":\"{}\"}",
+    }, tails);
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzHookToolboxRewrite, &seeds);
+    try testing.fuzz({}, fuzzHookToolboxRewrite, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").hook_toolbox_rewrite.*),
+    });
+}
+
+test "every saved input of the hook_toolbox_rewrite fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").hook_toolbox_rewrite, hook_toolbox_rewrite_buffer_bytes);
+}
+
+/// The most bytes per JSON slice that `fuzzHookToolboxRewrite` reads. A saved input past it
+/// reads as empty.
+const hook_toolbox_rewrite_buffer_bytes = 4096;
+
+fn fuzzHookToolboxRewrite(_: void, smith: *testing.Smith) !void {
+    var outer_buffer: [hook_toolbox_rewrite_buffer_bytes]u8 = undefined;
+    var updated_buffer: [hook_toolbox_rewrite_buffer_bytes]u8 = undefined;
+    const outer_json = outer_buffer[0..@intCast(smith.slice(&outer_buffer))];
+    const updated = updated_buffer[0..@intCast(smith.slice(&updated_buffer))];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const rewritten = (try user_hooks.toolboxWithArgumentsForTest(arena, outer_json, updated)) orelse return;
+    try testing.expect(!json_depth.exceeds(rewritten));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, rewritten, .{});
+    try testing.expect(parsed == .object);
+    const args = parsed.object.get("arguments") orelse return error.TestUnexpectedResult;
+    try testing.expect(args == .object);
+}
+
+test "a libfx hooks config parses into a capture flag, none, or an error without leaking for fuzzed bytes" {
+    const fuzz_seed = @import("fuzz_seed");
+    try testing.expectEqual(@as(?libfx_hooks.Config, null), try libfx_hooks.parseConfig(testing.allocator, null));
+    const seeds = fuzz_seed.slices(.{
+        "",
+        "{}",
+        "{\"hooks\":{}}",
+        "{\"hooks\":{\"captureContent\":true}}",
+        "{\"_meta\":{\"fx\":{\"hooks\":{\"captureContent\":false}}}}",
+    });
+    try fuzz_seed.expectSeedsReadWhole({}, fuzzLibfxHooksConfig, &seeds);
+    try testing.fuzz({}, fuzzLibfxHooksConfig, .{
+        .corpus = &(seeds ++ @import("fuzz_corpus").libfx_hooks_config.*),
+    });
+}
+
+test "every saved input of the libfx_hooks_config fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").libfx_hooks_config, libfx_hooks_config_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzLibfxHooksConfig` reads. A saved input past it
+/// reads as empty.
+const libfx_hooks_config_buffer_bytes = 4096;
+
+fn fuzzLibfxHooksConfig(_: void, smith: *testing.Smith) !void {
+    var buffer: [libfx_hooks_config_buffer_bytes]u8 = undefined;
+    const bytes = buffer[0..@intCast(smith.slice(&buffer))];
+    _ = libfx_hooks.parseConfig(testing.allocator, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+}
+
+test "hooks JSON depth limit and scanner match shared json_depth across depths 0 through 100" {
+    const max_parity_depth: usize = 100;
+    try testing.expectEqual(@as(usize, 64), limits.max_json_depth);
+    try testing.expectEqual(@as(usize, json_depth.max_depth), limits.max_json_depth);
+
+    var nested: [max_parity_depth * 2]u8 = undefined;
+    for (0..max_parity_depth + 1) |depth| {
+        @memset(nested[0..depth], '[');
+        @memset(nested[depth .. depth * 2], ']');
+        const text = nested[0 .. depth * 2];
+        for (0..max_parity_depth + 1) |max| {
+            try testing.expectEqual(json_depth.exceedsDepth(text, max), limits.exceedsJsonDepth(text, max));
+        }
+    }
+
+    const cases = [_][]const u8{
+        "",
+        "{}",
+        "[]",
+        "\"[{\"",
+        "{\"a\":\"\\\"[[[\\\"\"}",
+        "\"\\\\\"[[",
+        "\"\\\"[[\"",
+        "\"unterminated [[[[",
+        "]}]}[]",
+        "{}{}{}{}",
+        "{\"a\":[{\"b\":[{\"c\":1}]}]}",
+    };
+    for (cases) |text| {
+        for (0..8) |max| {
+            try testing.expectEqual(json_depth.exceedsDepth(text, max), limits.exceedsJsonDepth(text, max));
+        }
+    }
+}
+
+test "parsed hook fingerprints agree on normalized equivalents and separate distinct definitions" {
+    const alloc = testing.allocator;
+    const parseHash = struct {
+        fn one(a: std.mem.Allocator, raw: []const u8) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
+            var file = try config.parse(a, raw, .{ .layer = .profile, .workspace_root = "/Users/example/workspace" });
+            defer file.deinit(a);
+            try testing.expectEqual(@as(usize, 1), file.hooks.len);
+            return file.hooks[0].hash;
+        }
+    }.one;
+
+    // A command string with args normalizes to the same argv array as command: [...].
+    const split_args = try parseHash(alloc, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo\",\"args\":[\"a\",\"b\"]}]}]}}");
+    const argv_form = try parseHash(alloc, "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":[\"echo\",\"a\",\"b\"]}]}]}}");
+    try testing.expectEqualSlices(u8, &split_args, &argv_form);
+
+    // Distinct boundaries, command forms, matchers, events, timeouts, and failure modes produce distinct hashes.
+    const distinct = [_][]const u8{
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":[\"echo\",\"a\",\"b\"]}]}]}}",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":[\"echo\",\"ab\"]}]}]}}",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":[\"echoa\",\"b\"]}]}]}}",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo a b\"}]}]}}",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"read_file\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo a b\"}]}]}}",
+        "{\"hooks\":{\"PostToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo a b\"}]}]}}",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo a b\",\"timeout\":10}]}]}}",
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo a b\",\"on_failure\":\"block\"}]}]}}",
+    };
+    var hashes: [distinct.len][std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    for (distinct, 0..) |raw, i| hashes[i] = try parseHash(alloc, raw);
+    for (hashes, 0..) |lhs, i| {
+        for (hashes[i + 1 ..]) |rhs| {
+            try testing.expect(!std.mem.eql(u8, &lhs, &rhs));
+        }
     }
 }

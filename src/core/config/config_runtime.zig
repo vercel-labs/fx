@@ -2076,7 +2076,7 @@ pub const WorkspaceDirectoryMutation = settings_store.WorkspaceDirectoryMutation
 pub const CommitOutcome = settings_store.CommitOutcome;
 pub const LegacyCleanup = settings_store.LegacyCleanup;
 
-pub const CommitFailure = struct {
+const CommitFailure = struct {
     err: anyerror,
     cleanup: LegacyCleanup = .{},
     /// The path that failed, when the save got as far as fx's folder.
@@ -2139,7 +2139,7 @@ pub fn attemptProjectMcpMutation(
 }
 
 /// Like attemptProjectMcpMutation, for callers and tests with an explicit home.
-fn attemptProjectMcpMutationInHome(
+pub fn attemptProjectMcpMutationInHome(
     alloc: Allocator,
     home: []const u8,
     workspace_root: []const u8,

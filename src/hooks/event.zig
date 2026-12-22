@@ -1,6 +1,7 @@
 //! Hook events: their names, what each one may change, and the data fx sends with it.
 
 const std = @import("std");
+const limits = @import("limits.zig");
 
 /// Every point where a hook can run.
 pub const EventName = enum {
@@ -27,7 +28,6 @@ pub const EventName = enum {
     config_change,
     pre_model_switch,
     post_model_switch,
-    turn_end,
 
     /// The event's name in hook files and hook input, such as "PreToolUse".
     pub fn fileName(self: EventName) []const u8 {
@@ -55,7 +55,6 @@ pub const EventName = enum {
             .config_change => "ConfigChange",
             .pre_model_switch => "PreModelSwitch",
             .post_model_switch => "PostModelSwitch",
-            .turn_end => "TurnEnd",
         };
     }
 
@@ -102,7 +101,6 @@ pub const EventName = enum {
             .config_change => .{ .deny = true, .match = .source },
             .pre_model_switch => .{ .deny = true },
             .post_model_switch => .{ .context = true },
-            .turn_end => .{},
         };
     }
 };
@@ -228,7 +226,7 @@ pub const Event = struct {
     fields: []const Field = &.{},
     /// The deepest `updatedInput` a PreToolUse answer may give for this call. A call that
     /// another tool carries, such as `toolbox`, wraps the input one level deeper, so its caller passes one less.
-    updated_input_max_depth: usize = 256,
+    updated_input_max_depth: usize = limits.max_json_depth,
 };
 
 test "every user event round-trips through its file name" {
@@ -264,10 +262,16 @@ test "capabilities of key events" {
     try std.testing.expect(!end.allow and !end.ask and !end.deny and !end.rewrite and !end.context);
     try std.testing.expect(!end.continue_turn and !end.stop_turn and !end.replace_output and !end.retry);
     try std.testing.expectEqual(MatchKind.reason, end.match);
+    try std.testing.expectEqual(@as(usize, 23), @typeInfo(EventName).@"enum".field_names.len);
 
-    const turn_end_caps = EventName.turn_end.capabilities();
-    try std.testing.expect(!turn_end_caps.allow and !turn_end_caps.ask and !turn_end_caps.deny);
-    try std.testing.expect(!turn_end_caps.rewrite and !turn_end_caps.context);
-    try std.testing.expect(!turn_end_caps.continue_turn and !turn_end_caps.stop_turn);
-    try std.testing.expect(!turn_end_caps.replace_output and !turn_end_caps.retry);
+    const default_event: Event = .{
+        .name = .pre_tool_use,
+        .scope = .{
+            .surface = .interactive,
+            .cwd = "/Users/example/p",
+            .project_dir = "/Users/example/p",
+            .permission_mode = "auto",
+        },
+    };
+    try std.testing.expectEqual(limits.max_json_depth, default_event.updated_input_max_depth);
 }

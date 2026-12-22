@@ -11966,8 +11966,8 @@ describe("acp: model-independent", () => {
         join(root.workspace, ".fx", "hooks.json"),
         JSON.stringify({
           hooks: {
-            // fx reads output that starts with `{` and ends with `}` as JSON (protocol.zig readOutput); this is
-            // JSON-shaped and not parseable, so it is unreadable output. Output without the closing brace is ignored.
+            // fx reads output that starts with `{` as JSON (protocol.zig readOutput); this is
+            // JSON-shaped and not parseable, so it is unreadable output.
             PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", command: "printf '%s' '{not json}'" }] }],
           },
         }),
@@ -12007,6 +12007,122 @@ describe("acp: model-independent", () => {
       } finally {
         await client?.close();
         gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "[dev-experiment:hooks] session/new on a different workspace rebinds project hooks to the new workspace",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-rebind-");
+      const workspaceB = join(root.root, "workspace-b");
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      mkdirSync(join(workspaceB, ".fx"), { recursive: true });
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      const countA = join(root.root, "ws-a-count");
+      const countB = join(root.root, "ws-b-count");
+      const outA = JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "ACP-WS-A-CTX" } });
+      const outB = JSON.stringify({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "ACP-WS-B-CTX" } });
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `echo a >> '${countA}'; printf '%s' '${outA}'` }] }] } }),
+      );
+      writeFileSync(
+        join(workspaceB, ".fx", "hooks.json"),
+        JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `echo b >> '${countB}'; printf '%s' '${outB}'` }] }] } }),
+      );
+      let gateway: ReturnType<typeof startFakeGateway> | undefined;
+      try {
+        await trustProjectHooks(root);
+        const trustB = await runFx(["hook", "trust"], {
+          cwd: workspaceB,
+          env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+          timeoutMs: TIMEOUT,
+        });
+        expect(trustB.code).toBe(0);
+
+        gateway = startFakeGateway([finalText("reply a"), finalText("reply b")]);
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const sessionA = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(sessionA.error).toBeUndefined();
+        await client.readLine();
+        expect((await runPrompt(client, "Prompt in A.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        const sessionB = (await client.request("session/new", { cwd: workspaceB, mcpServers: [] }, 3)) as any;
+        expect(sessionB.error).toBeUndefined();
+        await client.readLine();
+        expect((await runPrompt(client, "Prompt in B.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[0]!.body).toContain("ACP-WS-A-CTX");
+        expect(gateway.requests[0]!.body).not.toContain("ACP-WS-B-CTX");
+        expect(gateway.requests[1]!.body).toContain("ACP-WS-B-CTX");
+        expect(gateway.requests[1]!.body).not.toContain("ACP-WS-A-CTX");
+        expect(readFileSync(countA, "utf8").trim().split("\n")).toHaveLength(1);
+        expect(readFileSync(countB, "utf8").trim().split("\n")).toHaveLength(1);
+      } finally {
+        await client?.close();
+        gateway?.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "[dev-experiment:hooks] ACP fires Notification on permission prompt and skips SessionEnd on SIGTERM",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-notif-");
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true }, permission_mode: "ask" }));
+      const notifPayload = join(root.root, "acp-notif.json");
+      const endMarker = join(root.root, "acp-end-sigterm");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            Notification: [{ hooks: [{ type: "command", command: `cat > '${notifPayload}.part' && mv '${notifPayload}.part' '${notifPayload}'` }] }],
+            SessionEnd: [{ hooks: [{ type: "command", command: `echo ended > '${endMarker}'` }] }],
+          },
+        }),
+      );
+      let gateway: ReturnType<typeof startFakeGateway> | undefined;
+      try {
+        await trustProjectHooks(root);
+        gateway = startFakeGateway([
+          fakeGatewayToolCall("call_acp_notif", "shell", { command: "echo hi" }),
+          finalText("done"),
+        ]);
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+        client.setPermissionOption("reject_once");
+        expect((await runPrompt(client, "Run shell.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        await waitForPath(notifPayload, 5_000, 20);
+        const notif = JSON.parse(readFileSync(notifPayload, "utf8")) as { hook_event_name: string; notification_type: string };
+        expect(notif.hook_event_name).toBe("Notification");
+        expect(notif.notification_type).toBe("permission_prompt");
+
+        const fxPid = client.processId;
+        process.kill(fxPid, "SIGTERM");
+        await waitForCondition("fx acp to end", () => !processAlive(fxPid), 10_000);
+        expect(existsSync(endMarker)).toBe(false);
+      } finally {
+        await client?.close();
+        gateway?.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
     },

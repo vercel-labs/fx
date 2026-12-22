@@ -178,6 +178,17 @@ fn writableKey(key: []const u8) ?Writable {
     return null;
 }
 
+/// Whether changing `key` requires a person rather than fx's own agent (`AI_AGENT=fx`).
+/// Cooperative seatbelt against accidental agent edits, not a security wall against an unsandboxed shell.
+pub fn requiresPerson(key: []const u8) bool {
+    if (comptime !experiment_build.included) return false;
+    const writable = writableKey(key) orelse return false;
+    return switch (writable) {
+        .@"experimental.hooks", .@"experimental.sandbox_execution" => true,
+        else => false,
+    };
+}
+
 pub const Change = struct {
     patch: settings_store.UserSettingsPatch,
     /// The value as it will be saved, or null for `unset`. Strings borrow from
@@ -2062,4 +2073,13 @@ test "a reserved chord is refused by set with its reason, and unset still clears
     var buffer: [shortcut_rules.max_key_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("ctrl+c", keyTextOf(unset.patch.shortcut.?, &buffer));
     try std.testing.expect(unset.patch.shortcut.?.chord != null);
+}
+
+test "requiresPerson flags experimental.hooks and experimental.sandbox_execution only when experiments are included" {
+    try std.testing.expectEqual(experiment_build.included, requiresPerson("experimental.hooks"));
+    try std.testing.expectEqual(experiment_build.included, requiresPerson("experimental.sandbox_execution"));
+    try std.testing.expect(!requiresPerson("fast_mode"));
+    try std.testing.expect(!requiresPerson("experimental.intercom"));
+    try std.testing.expect(!requiresPerson("experimental.remove_env_secrets"));
+    try std.testing.expect(!requiresPerson("unknown.key"));
 }

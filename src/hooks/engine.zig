@@ -9,34 +9,20 @@ const merge = @import("merge.zig");
 const protocol = @import("protocol.zig");
 const limits = @import("limits.zig");
 
-/// One of fx's own in-process handlers, such as sound. Builtins run before user hooks.
-pub const Builtin = struct {
-    /// Shown in traces and notices, such as "fx.sound".
-    name: []const u8,
-    /// The events it runs for.
-    events: std.EnumSet(event.EventName),
-    ctx: *anyopaque,
-    /// Must not block. Slices in the answer must stay valid until the engine's `run` returns.
-    run: *const fn (ctx: *anyopaque, ev: *const event.Event) answer.Answer,
-};
-
 pub const Engine = struct {
     host: host.Host,
-    builtins: []const Builtin = &.{},
 
-    /// Whether any builtin or any of `hooks` would run for this event, so a caller can skip
+    /// Whether any of `hooks` would run for this event, so a caller can skip
     /// building event data when nothing listens.
     pub fn wants(self: *const Engine, hooks: []const *const config.Hook, name: event.EventName, match_value: ?[]const u8) bool {
-        for (self.builtins) |builtin| {
-            if (builtin.events.contains(name)) return true;
-        }
+        _ = self;
         for (hooks) |hook| {
             if (hookMatches(hook, name, match_value)) return true;
         }
         return false;
     }
 
-    /// `wants` for `ev`: any builtin, or any hook that matches either of its names.
+    /// `wants` for `ev`: any hook that matches either of its names.
     pub fn wantsEvent(self: *const Engine, hooks: []const *const config.Hook, ev: event.Event) bool {
         if (self.wants(hooks, ev.name, ev.match_value)) return true;
         if (ev.alt_match_value) |alt| if (self.wants(hooks, ev.name, alt)) return true;
@@ -56,10 +42,11 @@ pub const Engine = struct {
         return count;
     }
 
-    /// Runs every builtin for `ev.name`, then every hook in `hooks` (in order) that fits the
-    /// event, and merges the results. The caller owns the outcome, allocated with `alloc`.
-    /// No new hook process starts once `cancel` is true, and a run that the cancel stopped before a
-    /// matching hook started is marked `cancelled`.
+    /// Runs every hook in `hooks` (in order) that fits the event, and merges the results.
+    /// The caller owns the outcome, allocated with `alloc`.
+    /// No new hook process starts once `cancel` is true, and a run stopped by cancellation before,
+    /// during, or after a matching hook (including while `hook_gate` runs or via `.cancelled`)
+    /// returns a non-granting outcome marked `cancelled`.
     pub fn run(
         self: *const Engine,
         alloc: std.mem.Allocator,
@@ -73,51 +60,47 @@ pub const Engine = struct {
 
         var results: std.ArrayList(answer.HandlerResult) = .empty;
 
-        for (self.builtins) |builtin| {
-            if (!builtin.events.contains(ev.name)) continue;
-            const started = self.host.now_ms(self.host.ctx);
-            const given = builtin.run(builtin.ctx, &ev);
-            const finished = self.host.now_ms(self.host.ctx);
-            try results.append(arena, .{
-                .hook_id = builtin.name,
-                .result = .{ .answer = given },
-                .duration_ms = finished -| started,
-            });
-        }
-
         var stdin: ?[]u8 = null;
         var env: ?[]const host.EnvVar = null;
-        // A matching hook did not start because of the cancel, so the answers so far are not the run's decision.
+        // A cancel stopped the run before completion, so the outcome is non-granting and marked `cancelled`.
         var stopped_by_cancel = false;
+        const tracing = if (self.host.trace_enabled) |f| f(self.host.ctx) else false;
 
         for (hooks) |hook| {
             const on_name = hookMatches(hook, ev.name, ev.match_value);
             const on_alt = if (ev.alt_match_value) |alt| hookMatches(hook, ev.name, alt) else false;
             const on_older = hookMatchesOlder(hook, ev);
             if (!on_name and !on_alt and !on_older) continue;
-            if (cancel) |flag| {
-                if (flag.load(.acquire)) {
-                    stopped_by_cancel = true;
-                    break;
-                }
+            if (isCancelled(cancel)) {
+                stopped_by_cancel = true;
+                break;
             }
             // Checked here, not once per run, so a hook file that an earlier hook of this run changed counts.
             if (self.host.hook_gate) |gateNow| {
-                switch (try gateNow(self.host.ctx, arena, hook)) {
+                const gate = try gateNow(self.host.ctx, arena, hook);
+                if (isCancelled(cancel)) {
+                    stopped_by_cancel = true;
+                    break;
+                }
+                switch (gate) {
                     .run => {},
                     .waits => {
-                        self.host.trace(self.host.ctx, try arena.print("hook {s} {s} did not run: it waits for trust", .{
-                            hook.id,
-                            ev.name.fileName(),
-                        }));
+                        if (tracing) {
+                            self.host.trace(self.host.ctx, try arena.print("hook {s} {s} did not run: it waits for trust", .{
+                                hook.id,
+                                ev.name.fileName(),
+                            }));
+                        }
                         continue;
                     },
                     .changed => {
                         try results.append(arena, .{ .hook_id = hook.id, .result = .changed });
-                        self.host.trace(self.host.ctx, try arena.print("hook {s} {s} did not run: its hook file changed since the person trusted it", .{
-                            hook.id,
-                            ev.name.fileName(),
-                        }));
+                        if (tracing) {
+                            self.host.trace(self.host.ctx, try arena.print("hook {s} {s} did not run: its hook file changed since the person trusted it", .{
+                                hook.id,
+                                ev.name.fileName(),
+                            }));
+                        }
                         continue;
                     },
                 }
@@ -143,6 +126,8 @@ pub const Engine = struct {
                 .stdout_limit = limits.stdout_bytes,
                 .stderr_limit = limits.stderr_bytes,
                 .cancel = cancel,
+                .hook_id = hook.id,
+                .event_name = ev.name.fileName(),
             });
             const finished = self.host.now_ms(self.host.ctx);
 
@@ -150,7 +135,7 @@ pub const Engine = struct {
                 .exited => |exited| if (exited.stdout_overflow)
                     failure(.output_too_large, null, "")
                 else
-                    try protocol.readOutput(arena, ev.name, hook.on_failure, ev.updated_input_max_depth, .{
+                    try protocol.readOutput(arena, ev.name, ev.updated_input_max_depth, .{
                         .code = exited.code,
                         .stdout = exited.stdout,
                         .stderr = exited.stderr,
@@ -163,23 +148,37 @@ pub const Engine = struct {
                 .spawn_failed => |text| failure(.spawn_failed, null, text),
                 .timed_out => failure(.timed_out, null, ""),
                 .cancelled => failure(.cancelled, null, ""),
+                .read_failed => |kind| failure(.read_failed, null, readFailureDetail(kind)),
             };
             // A hook can always deny or ask; whether its allow stands is the event's rule (`Event.allow_stands`).
             const on_permission = if (ev.alt_match_value != null) on_alt else on_name;
             // A hook that matched only a name an older fx gave the tool runs every action but an allow.
             const older_only = !on_name and !on_alt;
+            const exact = if (ev.match_value) |mv| hook.matcher.spellsExact(mv) else hook.matcher.isExact();
             const allows = if (older_only)
                 false
             else if (ev.allow_stands) |rule|
-                rule(on_name, on_permission, hook.matcher.isExact())
+                rule(on_name, on_permission, exact)
             else
                 true;
             const result = if (allows) given else withoutAllow(given);
+            const allow_downgraded = ev.name.capabilities().allow and isAllow(given) and !allows and !older_only;
+            const allow_downgraded_tool = if (allow_downgraded) (ev.match_value orelse ev.alt_match_value) else null;
             if (older_only and isAllow(given)) {
-                self.host.trace(self.host.ctx, try arena.print("hook {s} {s} matched only a name an older fx gave the tool, so its allow counts as no decision", .{
-                    hook.id,
-                    ev.name.fileName(),
-                }));
+                if (tracing) {
+                    self.host.trace(self.host.ctx, try arena.print("hook {s} {s} matched only a name an older fx gave the tool, so its allow counts as no decision", .{
+                        hook.id,
+                        ev.name.fileName(),
+                    }));
+                }
+            } else if (allow_downgraded) {
+                if (tracing) {
+                    self.host.trace(self.host.ctx, try arena.print("hook {s} {s} allow for {s} downgraded to proceed", .{
+                        hook.id,
+                        ev.name.fileName(),
+                        allow_downgraded_tool orelse "",
+                    }));
+                }
             }
 
             const elapsed = finished -| started;
@@ -188,27 +187,33 @@ pub const Engine = struct {
                 .on_failure = hook.on_failure,
                 .result = result,
                 .duration_ms = elapsed,
+                .allow_downgraded_tool = allow_downgraded_tool,
             });
 
-            self.host.trace(self.host.ctx, switch (result) {
-                .answer => try arena.print("hook {s} {s} answered in {d} ms", .{
-                    hook.id,
-                    ev.name.fileName(),
-                    elapsed,
-                }),
-                .failure => |failed| try arena.print("hook {s} {s} failed ({s}) in {d} ms", .{
-                    hook.id,
-                    ev.name.fileName(),
-                    @tagName(failed.kind),
-                    elapsed,
-                }),
-                // A hook that changed never starts, so it continues above and never reaches this line.
-                .changed => unreachable,
-            });
+            if (tracing) {
+                const stats = endStats(ended);
+                const verdict: []const u8 = switch (result) {
+                    .answer => |ans| if (ans.decision == .proceed and ans.continue_reason != null) "continue" else @tagName(ans.decision),
+                    .failure => |failed| @tagName(failed.kind),
+                    .changed => "changed",
+                };
+                self.host.trace(self.host.ctx, try arena.print(
+                    "end event={s} hook_id={s} exit={d} signal={d} verdict={s} ms={d} stdout_bytes={d} stderr_bytes={d}",
+                    .{ ev.name.fileName(), hook.id, stats.exit, stats.signal, verdict, elapsed, stats.stdout_bytes, stats.stderr_bytes },
+                ));
+            }
+
+            if (ended == .cancelled or isCancelled(cancel)) {
+                stopped_by_cancel = true;
+                break;
+            }
         }
 
         var outcome = try merge.merge(alloc, ev.name, results.items);
-        if (stopped_by_cancel) outcome.cancelled = true;
+        if (stopped_by_cancel) {
+            outcome.cancelled = true;
+            merge.clearGranting(alloc, &outcome);
+        }
         return outcome;
     }
 };
@@ -257,6 +262,43 @@ fn withoutAllow(result: answer.Result) answer.Result {
         else => {},
     }
     return kept;
+}
+
+const EndStats = struct {
+    exit: i32 = -1,
+    signal: u32 = 0,
+    stdout_bytes: usize = 0,
+    stderr_bytes: usize = 0,
+};
+
+fn endStats(ended: host.ProcessResult) EndStats {
+    return switch (ended) {
+        .exited => |exited| .{
+            .exit = exited.code,
+            .signal = 0,
+            .stdout_bytes = exited.stdout.len,
+            .stderr_bytes = exited.stderr.len,
+        },
+        .signaled => |signaled| .{
+            .exit = -1,
+            .signal = signaled.signal,
+            .stdout_bytes = signaled.stdout_bytes,
+            .stderr_bytes = signaled.stderr.len,
+        },
+        .spawn_failed, .timed_out, .cancelled, .read_failed => .{},
+    };
+}
+
+fn isCancelled(cancel: ?*const std.atomic.Value(bool)) bool {
+    return if (cancel) |flag| flag.load(.acquire) else false;
+}
+
+fn readFailureDetail(kind: host.ReadFailureKind) []const u8 {
+    return switch (kind) {
+        .io_error => "I/O error",
+        .concurrency_unavailable => "concurrency unavailable",
+        .out_of_memory => "out of memory",
+    };
 }
 
 fn failure(kind: answer.FailureKind, exit_code: ?u8, detail: []const u8) answer.Result {
@@ -465,7 +507,7 @@ test "a hook matched only by an older name runs on every event and keeps every a
 test "an allow from a hook that matched only an older name is traced as no decision" {
     const allow = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
     const scripts = [_]Script{.{ .last_arg = "by-name", .result = .{ .exit = .{ .code = 0, .stdout = allow } } }};
-    var fake = Fake{ .scripts = &scripts };
+    var fake = Fake{ .scripts = &scripts, .trace_mode = .enabled };
     defer fake.deinit();
     const result = try runOlderNameHook(&fake, "PreToolUse", "mcp_fixture_x_2");
     try std.testing.expectEqual(@as(usize, 1), result.ran);
@@ -760,50 +802,6 @@ test "a signaled hook names the first line of its stderr" {
     try std.testing.expectEqualStrings("term failed: was stopped by signal 15: terminated", outcome.notices[0].text);
 }
 
-test "builtins run before user hooks" {
-    const alloc = std.testing.allocator;
-    const text = "{\"hooks\":{\"Notification\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"user\"],\"id\":\"user-hook\"}]}]}}";
-    const scripts = [_]Script{
-        .{ .last_arg = "user", .result = .{ .exit = .{ .code = 0, .stdout = "{\"systemMessage\":\"user\"}" } } },
-    };
-
-    var file = try config.parse(alloc, text, .{ .layer = .profile });
-    defer file.deinit(alloc);
-    const hooks = try loadHooks(alloc, &file);
-    defer alloc.free(hooks);
-
-    var fake = Fake{ .scripts = &scripts };
-    defer fake.deinit();
-
-    var counter = Counter{};
-    const builtins = [_]Builtin{
-        .{
-            .name = "fx.test",
-            .events = std.EnumSet(event.EventName).initOne(.notification),
-            .ctx = &counter,
-            .run = dingRun,
-        },
-        .{
-            .name = "fx.idle",
-            .events = std.EnumSet(event.EventName).initOne(.stop),
-            .ctx = &counter,
-            .run = countRun,
-        },
-    };
-    const runner = Engine{ .host = fake.asHost(), .builtins = &builtins };
-
-    var outcome = try runner.run(alloc, hooks, .{ .name = .notification, .scope = testScope() }, null);
-    defer outcome.deinit(alloc);
-
-    try std.testing.expectEqual(@as(usize, 2), outcome.notices.len);
-    try std.testing.expectEqual(answer.NoticeKind.message, outcome.notices[0].kind);
-    try std.testing.expectEqualStrings("fx.test", outcome.notices[0].hook_id);
-    try std.testing.expectEqualStrings("ding", outcome.notices[0].text);
-    try std.testing.expectEqualStrings("user-hook", outcome.notices[1].hook_id);
-    try std.testing.expectEqualStrings("user", outcome.notices[1].text);
-    try std.testing.expectEqual(@as(usize, 0), counter.runs);
-}
-
 test "a cancelled run starts no hook" {
     const alloc = std.testing.allocator;
     const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"a\"]}]}]}}";
@@ -818,32 +816,22 @@ test "a cancelled run starts no hook" {
 
     var fake = Fake{ .scripts = &scripts };
     defer fake.deinit();
-
-    var counter = Counter{};
-    const builtins = [_]Builtin{
-        .{
-            .name = "fx.count",
-            .events = std.EnumSet(event.EventName).initOne(.pre_tool_use),
-            .ctx = &counter,
-            .run = countRun,
-        },
-    };
-    const runner = Engine{ .host = fake.asHost(), .builtins = &builtins };
+    const runner = Engine{ .host = fake.asHost() };
 
     var flag = std.atomic.Value(bool).init(true);
     var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, &flag);
     defer outcome.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), fake.calls.items.len);
-    try std.testing.expectEqual(@as(usize, 1), counter.runs);
     try std.testing.expect(outcome.cancelled);
 }
 
-test "a run cancelled between two hooks is marked cancelled, and one cancelled after its last hook is not" {
+test "a run cancelled during a hook stops later hooks and returns a non-granting cancelled outcome" {
     const alloc = std.testing.allocator;
     const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"a\"]},{\"type\":\"command\",\"command\":[\"b\"]}]}]}}";
+    const allow_json = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\",\"updatedInput\":{\"x\":1},\"additionalContext\":\"ctx\"}}";
     const scripts = [_]Script{
-        .{ .last_arg = "a", .result = .{ .exit = .{ .code = 0 } } },
+        .{ .last_arg = "a", .result = .{ .exit = .{ .code = 0, .stdout = allow_json } } },
         .{ .last_arg = "b", .result = .{ .exit = .{ .code = 0 } } },
     };
     var file = try config.parse(alloc, text, .{ .layer = .profile });
@@ -852,7 +840,7 @@ test "a run cancelled between two hooks is marked cancelled, and one cancelled a
     defer alloc.free(hooks);
     const ev: event.Event = .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" };
 
-    // The cancel lands while hook a runs, so hook b never starts.
+    // The cancel lands while hook a runs, so hook b never starts and hook a's grant is cleared.
     var between = std.atomic.Value(bool).init(false);
     var fake = Fake{ .scripts = &scripts, .cancel_after_call = &between };
     defer fake.deinit();
@@ -862,8 +850,12 @@ test "a run cancelled between two hooks is marked cancelled, and one cancelled a
     try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
     try std.testing.expectEqual(@as(usize, 1), outcome.ran);
     try std.testing.expect(outcome.cancelled);
+    try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+    try std.testing.expect(outcome.decided_by == null);
+    try std.testing.expect(outcome.updated_input == null);
+    try std.testing.expect(outcome.additional_context == null);
 
-    // The cancel lands while the last hook runs, and the hook still answers, so every hook gave its answer.
+    // The cancel lands while the last hook runs: the outcome is still marked cancelled and non-granting.
     var last = std.atomic.Value(bool).init(false);
     var last_fake = Fake{ .scripts = &scripts, .cancel_after_call = &last, .cancel_after_calls = 2 };
     defer last_fake.deinit();
@@ -871,14 +863,16 @@ test "a run cancelled between two hooks is marked cancelled, and one cancelled a
     var finished = try last_runner.run(alloc, hooks, ev, &last);
     defer finished.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), last_fake.calls.items.len);
-    try std.testing.expect(!finished.cancelled);
+    try std.testing.expect(finished.cancelled);
+    try std.testing.expectEqual(answer.Decision.proceed, finished.decision);
+    try std.testing.expect(finished.updated_input == null);
 }
 
-test "a run whose cancel lands before a hook that does not match keeps its decision" {
+test "a run cancelled via ended result stops later hooks even without a cancel flag" {
     const alloc = std.testing.allocator;
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":[\"a\"]}]},{\"matcher\":\"read_file\",\"hooks\":[{\"type\":\"command\",\"command\":[\"b\"]}]}]}}";
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"a\"]},{\"type\":\"command\",\"command\":[\"b\"]}]}]}}";
     const scripts = [_]Script{
-        .{ .last_arg = "a", .result = .{ .exit = .{ .code = 0 } } },
+        .{ .last_arg = "a", .result = .cancelled },
         .{ .last_arg = "b", .result = .{ .exit = .{ .code = 0 } } },
     };
     var file = try config.parse(alloc, text, .{ .layer = .profile });
@@ -886,16 +880,15 @@ test "a run whose cancel lands before a hook that does not match keeps its decis
     const hooks = try loadHooks(alloc, &file);
     defer alloc.free(hooks);
 
-    // The cancel lands while hook a runs. Hook b does not match, so no matching hook was left out.
-    var flag = std.atomic.Value(bool).init(false);
-    var fake = Fake{ .scripts = &scripts, .cancel_after_call = &flag };
+    var fake = Fake{ .scripts = &scripts };
     defer fake.deinit();
     const runner = Engine{ .host = fake.asHost() };
-    var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, &flag);
+    var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, null);
     defer outcome.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
     try std.testing.expectEqual(@as(usize, 1), outcome.ran);
-    try std.testing.expect(!outcome.cancelled);
+    try std.testing.expect(outcome.cancelled);
+    try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
 }
 
 test "a matcher on another event kind tests the value" {
@@ -929,12 +922,77 @@ test "a matcher on another event kind tests the value" {
     try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
 }
 
-test "each hook leaves one trace line" {
+test "each hook leaves one structured end trace line only when tracing is enabled" {
     const alloc = std.testing.allocator;
-    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"one\"],\"id\":\"first\"},{\"type\":\"command\",\"command\":[\"two\"],\"id\":\"second\"}]}]}}";
+    const allow_json = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[" ++
+        "{\"type\":\"command\",\"command\":[\"one\"],\"id\":\"first\"}," ++
+        "{\"type\":\"command\",\"command\":[\"two\"],\"id\":\"second\"}," ++
+        "{\"type\":\"command\",\"command\":[\"three\"],\"id\":\"third\"}," ++
+        "{\"type\":\"command\",\"command\":[\"four\"],\"id\":\"fourth\"}" ++
+        "]}]}}";
     const scripts = [_]Script{
-        .{ .last_arg = "one", .result = .{ .exit = .{ .code = 0, .stdout = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}" } } },
+        .{ .last_arg = "one", .result = .{ .exit = .{ .code = 0, .stdout = allow_json } } },
         .{ .last_arg = "two", .result = .{ .exit = .{ .code = 2, .stderr = "no" } } },
+        .{ .last_arg = "three", .result = .{ .signal = .{ .number = 9, .stderr = "kill", .stdout_bytes = 12 } } },
+        .{ .last_arg = "four", .result = .{ .read_failed = .out_of_memory } },
+    };
+
+    var file = try config.parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    const hooks = try loadHooks(alloc, &file);
+    defer alloc.free(hooks);
+
+    for ([_]TraceMode{ .null_fn, .disabled }) |mode| {
+        var quiet = Fake{ .scripts = &scripts, .trace_mode = mode };
+        defer quiet.deinit();
+        const runner = Engine{ .host = quiet.asHost() };
+        var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, null);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), quiet.traces.items.len);
+    }
+
+    var fake = Fake{ .scripts = &scripts, .trace_mode = .enabled };
+    defer fake.deinit();
+    const runner = Engine{ .host = fake.asHost() };
+
+    var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, null);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqualStrings("first", fake.calls.items[0].hook_id);
+    try std.testing.expectEqualStrings("PreToolUse", fake.calls.items[0].event_name);
+    try std.testing.expectEqual(@as(usize, 4), fake.traces.items.len);
+    const want_first = try alloc.print(
+        "end event=PreToolUse hook_id=first exit=0 signal=0 verdict=allow ms=5 stdout_bytes={d} stderr_bytes=0",
+        .{allow_json.len},
+    );
+    defer alloc.free(want_first);
+    try std.testing.expectEqualStrings(want_first, fake.traces.items[0]);
+    try std.testing.expectEqualStrings(
+        "end event=PreToolUse hook_id=second exit=2 signal=0 verdict=deny ms=5 stdout_bytes=0 stderr_bytes=2",
+        fake.traces.items[1],
+    );
+    try std.testing.expectEqualStrings(
+        "end event=PreToolUse hook_id=third exit=-1 signal=9 verdict=signaled ms=5 stdout_bytes=12 stderr_bytes=4",
+        fake.traces.items[2],
+    );
+    try std.testing.expectEqualStrings(
+        "end event=PreToolUse hook_id=fourth exit=-1 signal=0 verdict=read_failed ms=5 stdout_bytes=0 stderr_bytes=0",
+        fake.traces.items[3],
+    );
+}
+
+test "read_failed maps to static messages and blocks when on_failure is block" {
+    const alloc = std.testing.allocator;
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[" ++
+        "{\"type\":\"command\",\"command\":[\"io\"],\"id\":\"io\"}," ++
+        "{\"type\":\"command\",\"command\":[\"conc\"],\"id\":\"conc\"}," ++
+        "{\"type\":\"command\",\"command\":[\"oom\"],\"id\":\"oom\",\"on_failure\":\"block\"}" ++
+        "]}]}}";
+    const scripts = [_]Script{
+        .{ .last_arg = "io", .result = .{ .read_failed = .io_error } },
+        .{ .last_arg = "conc", .result = .{ .read_failed = .concurrency_unavailable } },
+        .{ .last_arg = "oom", .result = .{ .read_failed = .out_of_memory } },
     };
 
     var file = try config.parse(alloc, text, .{ .layer = .profile });
@@ -945,13 +1003,145 @@ test "each hook leaves one trace line" {
     var fake = Fake{ .scripts = &scripts };
     defer fake.deinit();
     const runner = Engine{ .host = fake.asHost() };
-
     var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, null);
     defer outcome.deinit(alloc);
 
-    try std.testing.expectEqual(@as(usize, 2), fake.traces.items.len);
-    try std.testing.expectEqualStrings("hook first PreToolUse answered in 5 ms", fake.traces.items[0]);
-    try std.testing.expectEqualStrings("hook second PreToolUse answered in 5 ms", fake.traces.items[1]);
+    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
+    try std.testing.expectEqualStrings("oom", outcome.decided_by.?);
+    try std.testing.expectEqual(@as(usize, 3), outcome.notices.len);
+    try std.testing.expectEqualStrings("io failed: output could not be read: I/O error", outcome.notices[0].text);
+    try std.testing.expectEqualStrings("conc failed: output could not be read: concurrency unavailable", outcome.notices[1].text);
+    try std.testing.expectEqualStrings("oom failed: output could not be read: out of memory", outcome.notices[2].text);
+}
+
+test "hyphenated MCP alias allows when spelled exact, and downgraded allows emit a dropped notice and trace" {
+    const alloc = std.testing.allocator;
+    const allow = "{\"hookSpecificOutput\":{\"permissionDecision\":\"allow\"}}";
+    const alias = "mcp_my-srv_tool_0123456789abcdef";
+    const perm = "mcp_my-srv_tool";
+    const mcp_rule = struct {
+        fn stands(on_name: bool, on_alt: bool, exact: bool) bool {
+            return on_name and (exact or on_alt);
+        }
+    }.stands;
+
+    for ([_][]const u8{ alias, "Read|" ++ alias }) |matcher| {
+        const scripts = [_]Script{.{ .last_arg = "h", .result = .{ .exit = .{ .code = 0, .stdout = allow } } }};
+        const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"{s}\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"h\"],\"id\":\"exact\"}}]}}]}}}}", .{matcher});
+        defer alloc.free(text);
+        var file = try config.parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        const hooks = try loadHooks(alloc, &file);
+        defer alloc.free(hooks);
+        var fake = Fake{ .scripts = &scripts, .trace_mode = .enabled };
+        defer fake.deinit();
+        const runner = Engine{ .host = fake.asHost() };
+        var outcome = try runner.run(alloc, hooks, .{
+            .name = .pre_tool_use,
+            .scope = testScope(),
+            .match_value = alias,
+            .alt_match_value = perm,
+            .allow_stands = mcp_rule,
+        }, null);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(answer.Decision.allow, outcome.decision);
+        try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
+    }
+
+    // Anchored regex is not exact, so allow is downgraded when the permission name does not match.
+    {
+        const scripts = [_]Script{.{ .last_arg = "h", .result = .{ .exit = .{ .code = 0, .stdout = allow } } }};
+        const text = try alloc.print("{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"^{s}$\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"h\"],\"id\":\"anchored\"}}]}}]}}}}", .{alias});
+        defer alloc.free(text);
+        var file = try config.parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        const hooks = try loadHooks(alloc, &file);
+        defer alloc.free(hooks);
+        var fake = Fake{ .scripts = &scripts, .trace_mode = .enabled };
+        defer fake.deinit();
+        const runner = Engine{ .host = fake.asHost() };
+        var outcome = try runner.run(alloc, hooks, .{
+            .name = .pre_tool_use,
+            .scope = testScope(),
+            .match_value = alias,
+            .alt_match_value = perm,
+            .allow_stands = mcp_rule,
+        }, null);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(answer.Decision.proceed, outcome.decision);
+        try std.testing.expectEqual(@as(usize, 1), outcome.notices.len);
+        try std.testing.expectEqual(answer.NoticeKind.dropped, outcome.notices[0].kind);
+        try std.testing.expectEqualStrings("anchored", outcome.notices[0].hook_id);
+        try std.testing.expect(std.mem.find(u8, outcome.notices[0].text, alias) != null);
+        try std.testing.expectEqual(@as(usize, 2), fake.traces.items.len);
+        try std.testing.expect(std.mem.find(u8, fake.traces.items[0], "downgraded to proceed") != null);
+    }
+
+    // Events that cannot allow do not emit an allow-downgrade notice or trace.
+    {
+        const scripts = [_]Script{.{ .last_arg = "h", .result = .{ .exit = .{ .code = 0, .stdout = "{\"decision\":\"approve\"}" } } }};
+        const text = try alloc.print("{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"^{s}$\",\"hooks\":[{{\"type\":\"command\",\"command\":[\"h\"],\"id\":\"post\"}}]}}]}}}}", .{alias});
+        defer alloc.free(text);
+        var file = try config.parse(alloc, text, .{ .layer = .profile });
+        defer file.deinit(alloc);
+        const hooks = try loadHooks(alloc, &file);
+        defer alloc.free(hooks);
+        var fake = Fake{ .scripts = &scripts, .trace_mode = .enabled };
+        defer fake.deinit();
+        const runner = Engine{ .host = fake.asHost() };
+        var outcome = try runner.run(alloc, hooks, .{
+            .name = .post_tool_use,
+            .scope = testScope(),
+            .match_value = alias,
+            .alt_match_value = perm,
+            .allow_stands = mcp_rule,
+        }, null);
+        defer outcome.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), outcome.notices.len);
+        try std.testing.expectEqual(@as(usize, 1), fake.traces.items.len);
+    }
+}
+
+test "a cancel fired inside hook_gate stops the hook before it runs" {
+    const alloc = std.testing.allocator;
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"a\"],\"id\":\"gated\"}]}]}}";
+    var file = try config.parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    const hooks = try loadHooks(alloc, &file);
+    defer alloc.free(hooks);
+
+    const GateCtx = struct {
+        flag: *std.atomic.Value(bool),
+        runs: usize = 0,
+        fn run(ctx: *anyopaque, _: std.mem.Allocator, _: host.ProcessRequest) std.mem.Allocator.Error!host.ProcessResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.runs += 1;
+            return .{ .exited = .{ .code = 0, .stdout = &.{}, .stderr = &.{} } };
+        }
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+        fn trace(_: *anyopaque, _: []const u8) void {}
+        fn gate(ctx: *anyopaque, _: std.mem.Allocator, _: *const config.Hook) std.mem.Allocator.Error!host.Gate {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.flag.store(true, .release);
+            return .run;
+        }
+    };
+    var flag = std.atomic.Value(bool).init(false);
+    var gate_ctx: GateCtx = .{ .flag = &flag };
+    const runner = Engine{ .host = .{
+        .ctx = &gate_ctx,
+        .run_process = GateCtx.run,
+        .now_ms = GateCtx.now,
+        .trace = GateCtx.trace,
+        .hook_gate = GateCtx.gate,
+    } };
+    var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, &flag);
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome.cancelled);
+    try std.testing.expectEqual(@as(usize, 0), gate_ctx.runs);
+    try std.testing.expectEqual(@as(usize, 0), outcome.ran);
 }
 
 test "an allocation failure leaves nothing behind" {
@@ -965,13 +1155,16 @@ test "an allocation failure leaves nothing behind" {
     try std.testing.checkAllAllocationFailures(no_resize.allocator(), runUnderFailures, .{ text, &scripts });
 }
 
+const TraceMode = enum { null_fn, disabled, enabled };
+
 /// One planned process ending the fake host hands back.
 const Planned = union(enum) {
     exit: struct { code: u8, stdout: []const u8 = "", stderr: []const u8 = "", overflow: bool = false },
-    signal: struct { number: u32, stderr: []const u8 = "" },
+    signal: struct { number: u32, stderr: []const u8 = "", stdout_bytes: usize = 0 },
     spawn_failed: []const u8,
     timed_out,
     cancelled,
+    read_failed: host.ReadFailureKind,
 };
 
 /// One script the fake host answers, keyed by the last argument.
@@ -988,6 +1181,8 @@ const Call = struct {
     timeout_ms: u32,
     stdout_limit: usize,
     stderr_limit: usize,
+    hook_id: []u8,
+    event_name: []u8,
 };
 
 /// A host that answers from a script table, counts its calls, and moves a clock.
@@ -996,6 +1191,7 @@ const Fake = struct {
     calls: std.ArrayList(Call) = .empty,
     clock: u64 = 0,
     traces: std.ArrayList([]u8) = .empty,
+    trace_mode: TraceMode = .null_fn,
     /// Set to true once `cancel_after_calls` processes have run, as a cancel that lands while a hook runs.
     cancel_after_call: ?*std.atomic.Value(bool) = null,
     cancel_after_calls: usize = 1,
@@ -1013,6 +1209,8 @@ const Fake = struct {
                 alloc.free(entry.value);
             }
             if (call.env.len > 0) alloc.free(call.env);
+            alloc.free(call.hook_id);
+            alloc.free(call.event_name);
         }
         self.calls.deinit(alloc);
         for (self.traces.items) |line| alloc.free(line);
@@ -1025,7 +1223,13 @@ const Fake = struct {
             .run_process = runProcess,
             .now_ms = nowMs,
             .trace = trace,
+            .trace_enabled = if (self.trace_mode == .null_fn) null else traceEnabled,
         };
+    }
+
+    fn traceEnabled(ctx: *anyopaque) bool {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        return self.trace_mode == .enabled;
     }
 
     fn runProcess(ctx: *anyopaque, alloc: std.mem.Allocator, request: host.ProcessRequest) std.mem.Allocator.Error!host.ProcessResult {
@@ -1048,10 +1252,12 @@ const Fake = struct {
                 .signal => |planned| .{ .signaled = .{
                     .signal = planned.number,
                     .stderr = try alloc.dupe(u8, planned.stderr),
+                    .stdout_bytes = planned.stdout_bytes,
                 } },
                 .spawn_failed => |text| .{ .spawn_failed = try alloc.dupe(u8, text) },
                 .timed_out => .timed_out,
                 .cancelled => .cancelled,
+                .read_failed => |kind| .{ .read_failed = kind },
             };
         }
         return .{ .spawn_failed = try alloc.dupe(u8, "no script") };
@@ -1113,6 +1319,11 @@ const Fake = struct {
             env_filled += 1;
         }
 
+        const hook_id = try alloc.dupe(u8, request.hook_id);
+        errdefer alloc.free(hook_id);
+        const event_name = try alloc.dupe(u8, request.event_name);
+        errdefer alloc.free(event_name);
+
         try self.calls.append(alloc, .{
             .argv = argv,
             .stdin = stdin,
@@ -1123,6 +1334,8 @@ const Fake = struct {
             .timeout_ms = request.timeout_ms,
             .stdout_limit = request.stdout_limit,
             .stderr_limit = request.stderr_limit,
+            .hook_id = hook_id,
+            .event_name = event_name,
         });
     }
 };
@@ -1147,22 +1360,6 @@ fn loadHooks(alloc: std.mem.Allocator, file: *config.File) std.mem.Allocator.Err
 fn freeStrings(alloc: std.mem.Allocator, items: [][]u8) void {
     for (items) |item| alloc.free(item);
     if (items.len > 0) alloc.free(items);
-}
-
-/// Counts how often a builtin ran.
-const Counter = struct { runs: usize = 0 };
-
-fn dingRun(ctx: *anyopaque, ev: *const event.Event) answer.Answer {
-    _ = ctx;
-    _ = ev;
-    return .{ .system_message = "ding" };
-}
-
-fn countRun(ctx: *anyopaque, ev: *const event.Event) answer.Answer {
-    _ = ev;
-    const counter: *Counter = @ptrCast(@alignCast(ctx));
-    counter.runs += 1;
-    return .{};
 }
 
 /// One run of the engine under an allocator that may fail, for the failure sweep.

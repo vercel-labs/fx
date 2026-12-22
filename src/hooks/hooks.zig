@@ -24,7 +24,6 @@ pub const Answer = answer.Answer;
 pub const Outcome = answer.Outcome;
 pub const Host = host.Host;
 pub const Engine = engine.Engine;
-pub const Builtin = engine.Builtin;
 
 test {
     // Reference every file so tests importing `hooks.zig` reach all of them.

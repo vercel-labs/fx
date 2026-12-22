@@ -8,22 +8,22 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
-const testing_tmpfs = @import("../shared/testing_tmpfs.zig");
-const pathing = @import("../workspace/pathing.zig");
-const FileIdentity = @import("../tooling/file_mutation_contract.zig").FileIdentity;
 
 pub const trust_file_name = "hooks-trust.json";
+/// Current schema version written to `hooks-trust.json`.
+pub const current_version: i64 = 2;
 const max_file_bytes = 1024 * 1024;
+const trace_mask_bytes: usize = 256;
 /// The most entries each list in the trust file may hold.
 pub const max_entries = 4096;
-/// How many random temp names `save` tries before it gives up.
-const temp_attempts = 32;
-/// The mode of the trust file, its temp file, its lock file, and the run log: only the owner
-/// reads or writes them.
-const private_file_mode = 0o600;
+
+/// Outcome of `save`.
+pub const SaveResult = struct { backed_up_v1: bool = false };
 /// The mode bits that let the group or others write a file. A trust file that has any of them
 /// is refused, and a profile hook file that has any of them is ignored, because someone else
 /// could change what runs or what is trusted.
@@ -66,18 +66,15 @@ pub const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHe
 /// One hook the person disabled for one workspace. Both strings are owned.
 pub const Disabled = struct { workspace: []u8, id: []u8 };
 
-/// An entry an older fx wrote when it trusted one hook by a digest. fx no longer decides by it, and keeps it on save
-/// so that the older fx still finds its own data (R3.5). Owns its strings.
-const LegacyEntry = struct { digest: HashHex, label: []u8, identity: ?[]u8, by_agent: bool };
-
 /// Everything the trust file holds. Owns its memory; free it with deinit.
 pub const Store = struct {
+    /// Schema version of the loaded store (`current_version` for new stores).
+    version: i64 = current_version,
     /// Real paths of the folders the person trusted.
     folders: collections.List([]u8) = .empty,
     approved: collections.List(Approval) = .empty,
     /// One entry per workspace and hook id.
     disabled: collections.List(Disabled) = .empty,
-    legacy: collections.List(LegacyEntry) = .empty,
 
     pub fn deinit(self: *Store, alloc: std.mem.Allocator) void {
         for (self.folders.items) |folder| alloc.free(folder);
@@ -89,11 +86,6 @@ pub const Store = struct {
             alloc.free(item.id);
         }
         self.disabled.deinit(alloc);
-        for (self.legacy.items) |entry| {
-            alloc.free(entry.label);
-            if (entry.identity) |text| alloc.free(text);
-        }
-        self.legacy.deinit(alloc);
         self.* = undefined;
     }
 
@@ -211,6 +203,7 @@ fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
 /// only while the hash the person approved is the hash of its hooks now. It reads nothing but its arguments, so every
 /// check (at load, at each turn's refresh, and right before each hook starts) gives the same answer for the same facts.
 pub fn decide(store: *const Store, owner: Owner, folder_trusted: bool, source: Source, hooks_sha256: Hash) FileState {
+    if (store.version != current_version) return .waits_for_trust;
     if (owner == .repo and !folder_trusted) return .waits_for_trust;
     const approved = store.approvalOf(source) orelse return .waits_for_trust;
     const now = hex(hooks_sha256);
@@ -253,23 +246,24 @@ pub fn folderRefusal(folder: []const u8, home: ?[]const u8, profile_root: ?[]con
     return null;
 }
 
-/// `folderRefusal` with the home folder and the profile resolved to real paths, as the workspace root is.
-pub fn resolvedFolderRefusal(alloc: std.mem.Allocator, folder: []const u8) std.mem.Allocator.Error!?FolderRefusal {
-    const home = if (io_mod.homeDir()) |text| try realpathOrSelf(alloc, text) else null;
-    defer if (home) |text| alloc.free(text);
-    const raw_profile = (try profile_paths.activeRoot(alloc, home)) orelse return folderRefusal(folder, home, null);
+/// `folderRefusal` with the explicit home folder and active profile resolved to real paths, without reading the
+/// process environment (safe on worker threads).
+pub fn resolvedFolderRefusalInHome(alloc: std.mem.Allocator, home: ?[]const u8, folder: []const u8) std.mem.Allocator.Error!?FolderRefusal {
+    const resolved_home = if (home) |text| try realpathOrSelf(alloc, text) else null;
+    defer if (resolved_home) |text| alloc.free(text);
+    const raw_profile = (try profile_paths.activeRoot(alloc, resolved_home)) orelse return folderRefusal(folder, resolved_home, null);
     defer alloc.free(raw_profile);
     const profile = io_mod.realpathAlloc(alloc, raw_profile) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A profile folder that does not exist yet resolves through its parent, so a symlinked home still matches.
         else => blk: {
-            const parent = try realpathOrSelf(alloc, profile_paths.rootParent(home orelse ""));
+            const parent = try realpathOrSelf(alloc, profile_paths.rootParent(resolved_home orelse ""));
             defer alloc.free(parent);
             break :blk try std.Io.Dir.path.join(alloc, &.{ parent, profile_paths.rootName() });
         },
     };
     defer alloc.free(profile);
-    return folderRefusal(folder, home, profile);
+    return folderRefusal(folder, resolved_home, profile);
 }
 
 fn realpathOrSelf(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]u8 {
@@ -299,92 +293,132 @@ fn isStrictParent(parent: []const u8, child: []const u8) bool {
 
 pub const LoadError = std.mem.Allocator.Error || error{ TrustFileUnsafe, TrustFileNotRegular, TrustFileInvalid, TrustFileUnreadable };
 
-/// An open regular file, and the stat fx took of it after the open.
-const OpenedRegular = struct { file: std.Io.File, stat: std.Io.File.Stat };
-
-/// Why `openRegular` gave no file: the path is missing, is not a regular file, changed between
-/// its stat and its open, or could not be read.
-const OpenRegularError = error{ FileNotFound, NotRegular, Changed, Unreadable };
-
-/// Opens `file_path` only when it is a regular file, and never waits on a FIFO, device, or
-/// socket: a plain open of a FIFO that no writer has opened waits forever (review 6a, 6c).
-/// fx stats the path and refuses anything that is not a regular file. The shared open
-/// (`io_mod.openExistingReadOnlyRegularFile`) opens with O_NONBLOCK and checks the descriptor's
-/// kind, so a path swapped for a FIFO after the stat opens at once. This adds the identity
-/// check: a file swapped in between is refused, not read. The caller closes the file.
-fn openRegular(file_path: []const u8) OpenRegularError!OpenedRegular {
+fn openGrandparentDir(grandparent: []const u8, create: bool) !?io_mod.VerifiedDir {
     const io = io_mod.getIo();
-    const before = pathing.pathIdentity(file_path) catch |err| switch (err) {
-        error.FileNotFound => return error.FileNotFound,
-        else => return error.Unreadable,
+    if (!std.Io.Dir.path.isAbsolute(grandparent)) return error.DurablePathUnsafe;
+    const raw = std.Io.Dir.openDirAbsolute(io, grandparent, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            if (!create) return null;
+            try std.Io.Dir.cwd().createDirPath(io, grandparent);
+            break :blk try std.Io.Dir.openDirAbsolute(io, grandparent, .{ .iterate = true });
+        },
+        else => return err,
     };
-    if (before.kind != .file) return error.NotRegular;
-
-    // A symlink at the path is followed, as this open has always done.
-    const file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .follow) catch |err| switch (err) {
-        error.FileNotFound => return error.FileNotFound,
-        error.DurablePathUnsafe => return error.NotRegular,
-        else => return error.Unreadable,
-    };
-    errdefer file.close(io);
-    const device = pathing.descriptorDevice(file.handle) catch return error.Unreadable;
-    const stat = file.stat(io) catch return error.Unreadable;
-    if (!sameRegularFile(before, pathing.fileIdentity(device, stat))) return error.Changed;
-    return .{ .file = file, .stat = stat };
+    return .{ .dir = raw };
 }
 
-/// Whether the file fx opened is the regular file it checked: the same inode on the same
-/// device, since each filesystem numbers its own inodes.
-fn sameRegularFile(before: FileIdentity, after: FileIdentity) bool {
-    return before.kind == .file and after.kind == .file and
-        before.inode == after.inode and before.device == after.device;
+/// Opens the parent of `file_path`'s directory following symlinks (so a symlinked `$HOME` works), then opens the
+/// leaf directory without following symlinks. On read (`create == false`), returns null if missing, preserves the
+/// existing directory mode (allowing `0o755`), and rejects group/world-writable directories with `TrustFileUnsafe`
+/// (matching `settings_store.zig`). On write (`create == true`), creates the directory if missing and enforces `0o700`.
+fn openProfileDir(file_path: []const u8, create: bool) !?io_mod.VerifiedDir {
+    if (!std.Io.Dir.path.isAbsolute(file_path) or std.mem.endsWith(u8, file_path, "/")) {
+        return error.DurablePathUnsafe;
+    }
+    const profile_dir = std.Io.Dir.path.dirname(file_path) orelse return error.DurablePathUnsafe;
+    const grandparent = std.Io.Dir.path.dirname(profile_dir) orelse return error.DurablePathUnsafe;
+    const profile_name = std.Io.Dir.path.basename(profile_dir);
+    if (profile_name.len == 0) return error.DurablePathUnsafe;
+
+    var parent = (try openGrandparentDir(grandparent, create)) orelse return null;
+    defer parent.close();
+
+    if (create) {
+        return try io_mod.openOrCreateVerifiedPrivateDirFromDir(parent.dir, profile_name);
+    }
+
+    var dir = (try io_mod.openRealDirIfPresent(&parent, profile_name)) orelse return null;
+    errdefer dir.close();
+    const stat = try dir.dir.stat(io_mod.getIo());
+    if (io_mod.othersCanWrite(stat.permissions)) return error.TrustFileUnsafe;
+    return dir;
 }
 
-/// The refusal for a file that `openRegular` did not open, or null for a missing file, which is an
-/// empty store. A file that changed while fx opened it is unreadable, not group-writable.
-fn openRefusal(file_path: []const u8, err: OpenRegularError) ?LoadError {
-    switch (err) {
-        error.FileNotFound => return null,
-        error.NotRegular => {
-            debug_trace.logf("hooks", "refused to read {s}: it is not a regular file", .{file_path});
+/// Opens (creating if needed) `<profile>/logs` as a verified `0o700` directory.
+pub fn openLogsDir(home: []const u8) !io_mod.VerifiedDir {
+    const grandparent = profile_paths.rootParent(home);
+    var parent = (try openGrandparentDir(grandparent, true)) orelse return error.DurablePathUnsafe;
+    defer parent.close();
+    var profile = try io_mod.openOrCreateVerifiedPrivateDirFromDir(parent.dir, profile_paths.rootName());
+    defer profile.close();
+    return io_mod.openOrCreateVerifiedPrivateDir(&profile, "logs");
+}
+
+fn traceRefused(file_path: []const u8, comptime reason: []const u8) void {
+    if (!debug_trace.isScopeEnabled("hooks")) return;
+    var path_buf: [trace_mask_bytes]u8 = undefined;
+    debug_trace.logf("hooks", "refused to read {s}: " ++ reason, .{
+        text_utils.maskSecretsCutShortInto(trace_mask_bytes, &path_buf, file_path),
+    });
+}
+
+/// Reads the trust file without taking a write lock (concurrent atomic renames yield either the old or new snapshot).
+/// A missing file or missing parent folder is an empty version 2 store. A direct symlink, FIFO, or directory is
+/// refused (`TrustFileNotRegular`). A group- or world-writable profile folder or trust file is refused
+/// (`TrustFileUnsafe`) without mutating its mode.
+pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
+    const io = io_mod.getIo();
+    const started_ms = io_mod.awakeMilliTimestamp();
+    var dir = (openProfileDir(file_path, false) catch |err| switch (err) {
+        error.TrustFileUnsafe => {
+            traceRefused(file_path, "group or others can write its folder");
+            return error.TrustFileUnsafe;
+        },
+        error.DurablePathUnsafe => {
+            traceRefused(file_path, "its folder is not a real directory");
             return error.TrustFileNotRegular;
         },
-        error.Changed => {
-            debug_trace.logf("hooks", "refused to read {s}: it changed while fx opened it", .{file_path});
-            return error.TrustFileUnreadable;
+        else => return error.TrustFileUnreadable,
+    }) orelse return Store{};
+    defer dir.close();
+
+    const leaf = std.Io.Dir.path.basename(file_path);
+    if (leaf.len == 0) return error.TrustFileNotRegular;
+    var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, leaf, .no_follow) catch |err| switch (err) {
+        error.FileNotFound => return Store{},
+        error.DurablePathUnsafe => {
+            traceRefused(file_path, "it is not a regular file");
+            return error.TrustFileNotRegular;
         },
-        error.Unreadable => return error.TrustFileUnreadable,
-    }
-}
-
-/// Reads the trust file. A missing file is an empty store. A file that group or others can
-/// write is refused (TrustFileUnsafe), so another account cannot add trust. A file that
-/// changes while fx opens it, or that cannot be read, is unreadable (TrustFileUnreadable).
-/// A path that is not a regular file, such as a FIFO or a folder, is refused
-/// (TrustFileNotRegular) without a read, so it never blocks fx.
-pub fn load(alloc: std.mem.Allocator, file_path: []const u8) LoadError!Store {
-    const opened = openRegular(file_path) catch |err| {
-        const refusal = openRefusal(file_path, err) orelse return Store{};
-        return refusal;
+        else => return error.TrustFileUnreadable,
     };
-    const io = io_mod.getIo();
-    var file = opened.file;
     defer file.close(io);
-    const stat = opened.stat;
+    const stat = file.stat(io) catch return error.TrustFileUnreadable;
 
-    if (stat.permissions.toMode() & group_or_other_write != 0) {
-        debug_trace.logf("hooks", "refused to read {s}: group or others can write it", .{file_path});
+    if (io_mod.othersCanWrite(stat.permissions)) {
+        traceRefused(file_path, "group or others can write it");
         return error.TrustFileUnsafe;
     }
     if (stat.size > max_file_bytes) return error.TrustFileInvalid;
 
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch return error.TrustFileUnreadable;
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_file_bytes + 1) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return error.TrustFileInvalid,
+        else => return error.TrustFileUnreadable,
+    };
     defer alloc.free(bytes);
-    return parse(alloc, bytes);
+    const store = try parse(alloc, bytes);
+    if (debug_trace.isScopeEnabled("hooks")) {
+        var path_buf: [trace_mask_bytes]u8 = undefined;
+        const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+        debug_trace.logf("hooks", "loaded trust file {s} version={d} folders={d} approved={d} disabled={d} ms={d}", .{
+            text_utils.maskSecretsCutShortInto(trace_mask_bytes, &path_buf, file_path),
+            store.version,
+            store.folders.items.len,
+            store.approved.items.len,
+            store.disabled.items.len,
+            elapsed_ms,
+        });
+    }
+    return store;
 }
 
-/// Reads the bytes of a trust file into a store. Bytes that are not a trust file fx wrote are TrustFileInvalid.
+/// Reads the bytes of a trust file into a store. Bytes that are not a trust file fx wrote are `TrustFileInvalid`.
+/// Version 1 returns an empty `Store{ .version = 1 }` so old bare-NUL approvals and unnamed-hook disabled ids await
+/// re-trust and are dropped on the first upgrade write. Versions above `current_version` return an empty
+/// `Store{ .version = version }` without parsing unknown body fields.
 pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) (std.mem.Allocator.Error || error{TrustFileInvalid})!Store {
+    if (json_depth.exceeds(bytes)) return error.TrustFileInvalid;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.TrustFileInvalid,
@@ -394,26 +428,106 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8) (std.mem.Allocator.Err
     if (parsed.value != .object) return error.TrustFileInvalid;
     const root = parsed.value.object;
     const version = root.get("version") orelse return error.TrustFileInvalid;
-    if (version != .integer or version.integer != 1) return error.TrustFileInvalid;
+    if (version != .integer or version.integer < 1) return error.TrustFileInvalid;
+    if (version.integer != current_version) return Store{ .version = version.integer };
 
     var store = Store{};
     errdefer store.deinit(alloc);
-    // Each list is optional: a file from before folder trust has no `folders` or `approved`, and one from before
-    // disabled hooks has no `disabled`.
-    if (try listOf(root, "trusted")) |items| for (items) |item| try readLegacyEntry(alloc, &store, item);
-    if (try listOf(root, "folders")) |items| for (items) |item| {
-        if (item != .string or item.string.len == 0) return error.TrustFileInvalid;
-        _ = try store.trustFolder(alloc, item.string);
-    };
-    if (try listOf(root, "approved")) |items| for (items) |item| try readApproval(alloc, &store, item);
-    if (try listOf(root, "disabled")) |items| for (items) |item| {
-        if (item != .object) return error.TrustFileInvalid;
-        const workspace = try stringField(item, "workspace");
-        const id = try stringField(item, "id");
-        try store.setDisabled(alloc, workspace, id, true);
-    };
+    if (try listOf(root, "folders")) |items| {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(alloc);
+        for (items) |item| {
+            if (item != .string or item.string.len == 0) return error.TrustFileInvalid;
+            const entry = try seen.getOrPut(alloc, item.string);
+            if (entry.found_existing) continue;
+            const copy = try alloc.dupe(u8, item.string);
+            errdefer alloc.free(copy);
+            try store.folders.append(alloc, copy);
+        }
+    }
+    if (try listOf(root, "approved")) |items| {
+        var seen: std.HashMapUnmanaged(Source, usize, SourceHashContext, std.hash_map.default_max_load_percentage) = .empty;
+        defer seen.deinit(alloc);
+        for (items) |item| {
+            const parsed_approval = try parseApprovalItem(item);
+            const entry = try seen.getOrPut(alloc, parsed_approval.source);
+            if (entry.found_existing) {
+                store.approved.items[entry.value_ptr.*].hooks_sha256 = parsed_approval.hooks_sha256;
+                continue;
+            }
+            const index = store.approved.items.len;
+            const path_copy = try alloc.dupe(u8, parsed_approval.source.path);
+            errdefer alloc.free(path_copy);
+            const workspace_copy = if (parsed_approval.source.workspace) |workspace| try alloc.dupe(u8, workspace) else null;
+            errdefer if (workspace_copy) |copy| alloc.free(copy);
+            try store.approved.append(alloc, .{
+                .path = path_copy,
+                .workspace = workspace_copy,
+                .hooks_sha256 = parsed_approval.hooks_sha256,
+            });
+            entry.value_ptr.* = index;
+        }
+    }
+    if (try listOf(root, "disabled")) |items| {
+        var seen: std.HashMapUnmanaged(DisabledKey, void, DisabledHashContext, std.hash_map.default_max_load_percentage) = .empty;
+        defer seen.deinit(alloc);
+        for (items) |item| {
+            if (item != .object) return error.TrustFileInvalid;
+            const workspace = try stringField(item, "workspace");
+            const id = try stringField(item, "id");
+            const entry = try seen.getOrPut(alloc, .{ .workspace = workspace, .id = id });
+            if (entry.found_existing) continue;
+            const workspace_copy = try alloc.dupe(u8, workspace);
+            errdefer alloc.free(workspace_copy);
+            const id_copy = try alloc.dupe(u8, id);
+            errdefer alloc.free(id_copy);
+            try store.disabled.append(alloc, .{ .workspace = workspace_copy, .id = id_copy });
+        }
+    }
     return store;
 }
+
+fn updateLenPrefixed(hasher: *std.hash.Wyhash, bytes: []const u8) void {
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, bytes.len, .little);
+    hasher.update(&len_buf);
+    hasher.update(bytes);
+}
+
+const SourceHashContext = struct {
+    pub fn hash(_: SourceHashContext, key: Source) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        updateLenPrefixed(&hasher, key.path);
+        if (key.workspace) |workspace| {
+            hasher.update(&.{1});
+            updateLenPrefixed(&hasher, workspace);
+        } else {
+            hasher.update(&.{0});
+        }
+        return hasher.final();
+    }
+
+    pub fn eql(_: SourceHashContext, a: Source, b: Source) bool {
+        return std.mem.eql(u8, a.path, b.path) and optionalEql(a.workspace, b.workspace);
+    }
+};
+
+const DisabledKey = struct { workspace: []const u8, id: []const u8 };
+
+const DisabledHashContext = struct {
+    pub fn hash(_: DisabledHashContext, key: DisabledKey) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        updateLenPrefixed(&hasher, key.workspace);
+        updateLenPrefixed(&hasher, key.id);
+        return hasher.final();
+    }
+
+    pub fn eql(_: DisabledHashContext, a: DisabledKey, b: DisabledKey) bool {
+        return std.mem.eql(u8, a.workspace, b.workspace) and std.mem.eql(u8, a.id, b.id);
+    }
+};
+
+const ParsedApproval = struct { source: Source, hooks_sha256: HashHex };
 
 /// The items of the list at `key`, or null when the file has none. A list of the wrong shape or past the cap is invalid.
 fn listOf(root: std.json.ObjectMap, key: []const u8) error{TrustFileInvalid}!?[]const std.json.Value {
@@ -429,93 +543,73 @@ fn stringField(item: std.json.Value, key: []const u8) error{TrustFileInvalid}![]
     return value.string;
 }
 
-fn hashField(item: std.json.Value, key: []const u8) error{TrustFileInvalid}!HashHex {
+fn hashField(item: std.json.Value, key: []const u8) error{TrustFileInvalid}!Hash {
     const text = try stringField(item, key);
+    if (text.len != hex_length) return error.TrustFileInvalid;
     var bytes: Hash = undefined;
-    if (!parseHex(text, &bytes)) return error.TrustFileInvalid;
-    return hex(bytes);
+    _ = std.fmt.hexToBytes(&bytes, text) catch return error.TrustFileInvalid;
+    return bytes;
 }
 
-fn readLegacyEntry(alloc: std.mem.Allocator, store: *Store, item: std.json.Value) (std.mem.Allocator.Error || error{TrustFileInvalid})!void {
-    if (item != .object) return error.TrustFileInvalid;
-    const digest = try hashField(item, "digest");
-    const label = try stringField(item, "label");
-    var identity: ?[]const u8 = null;
-    if (item.object.get("identity")) |value| {
-        if (value != .string) return error.TrustFileInvalid;
-        identity = value.string;
-    }
-    var by_agent = false;
-    if (item.object.get("by")) |value| {
-        if (value != .string or !std.mem.eql(u8, value.string, "agent")) return error.TrustFileInvalid;
-        by_agent = true;
-    }
-    const label_copy = try alloc.dupe(u8, label);
-    errdefer alloc.free(label_copy);
-    const identity_copy = if (identity) |text| try alloc.dupe(u8, text) else null;
-    errdefer if (identity_copy) |text| alloc.free(text);
-    try store.legacy.append(alloc, .{ .digest = digest, .label = label_copy, .identity = identity_copy, .by_agent = by_agent });
-}
-
-fn readApproval(alloc: std.mem.Allocator, store: *Store, item: std.json.Value) (std.mem.Allocator.Error || error{TrustFileInvalid})!void {
+fn parseApprovalItem(item: std.json.Value) error{TrustFileInvalid}!ParsedApproval {
     if (item != .object) return error.TrustFileInvalid;
     const file_path = try stringField(item, "path");
     if (file_path.len == 0) return error.TrustFileInvalid;
-    const text = try hashField(item, "hooks_sha256");
+    const bytes = try hashField(item, "hooks_sha256");
     var workspace: ?[]const u8 = null;
     if (item.object.get("workspace")) |value| {
         if (value != .string) return error.TrustFileInvalid;
         workspace = value.string;
     }
-    var bytes: Hash = undefined;
-    _ = parseHex(&text, &bytes);
-    _ = try store.approve(alloc, .{ .path = file_path, .workspace = workspace }, bytes);
+    return .{ .source = .{ .path = file_path, .workspace = workspace }, .hooks_sha256 = hex(bytes) };
 }
 
 /// A held write lock on a trust file or a run log, from `lockWriters`. `release` ends it.
 pub const WriteLock = struct {
-    file: std.Io.File,
+    inner: io_mod.TimedAdvisoryLock,
 
     pub fn release(self: WriteLock) void {
-        self.file.close(io_mod.getIo());
+        var lock = self.inner;
+        lock.release();
     }
 };
 
-/// How long `lockWriters` waits between two tries for the lock.
-const lock_retry_ms = 10;
+fn awakeLockNow(_: ?*anyopaque) i64 {
+    return io_mod.awakeMilliTimestamp();
+}
 
-/// Takes the exclusive lock that every writer of `file_path` holds from its read or
-/// check through its rewrite, so two fx processes never lose each other's change or
-/// rotate a log at once. The lock is the sibling `<file_path>.lock`, which is never
-/// renamed. Readers take no lock, because a rename replaces the whole file.
-///
-/// It tries without blocking every `lock_retry_ms`, for up to `wait_ms`. When the lock is
-/// still held then, it returns `error.TrustFileBusy`, so no caller waits on another
-/// process for longer than it chose. A `wait_ms` of 0 makes exactly one try and no sleep:
-/// the first failed try is already at the deadline.
-///
-/// The lock file must be a regular file. A FIFO or another special file fails with
-/// `error.DurablePathUnsafe` at once, because the open never waits on it.
+/// Takes the exclusive lock that every writer of `file_path` holds from its read or check through its rewrite, using
+/// the sibling `<file_path>.lock` (never renamed, never following symlinks, refusing FIFOs and hardlinks).
 pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32) !WriteLock {
-    const io = io_mod.getIo();
-    if (std.Io.Dir.path.dirname(file_path)) |folder| {
-        try std.Io.Dir.cwd().createDirPath(io, folder);
-    }
-    const lock_path = try lockPath(alloc, file_path);
-    defer alloc.free(lock_path);
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, wait_ms);
-    while (true) {
-        var file = try io_mod.openRegularFileForAppendAbsolute(lock_path, .follow);
-        const locked = file.tryLock(io, .exclusive) catch |err| {
-            file.close(io);
-            return err;
-        };
-        if (locked) return .{ .file = file };
-        file.close(io);
-        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TrustFileBusy;
-        // Another process holds this lock, so retry until the deadline.
-        io_mod.sleep(lock_retry_ms * std.time.ns_per_ms);
-    }
+    return lockWritersCancellable(alloc, file_path, wait_ms, null);
+}
+
+/// Cancellable variant of `lockWriters` backed by `io.acquireTimedAdvisoryLock*WithOps` on the awake clock.
+/// Maps `error.LockBusy` to `error.TrustFileBusy` and returns `error.Cancelled` when `cancel` fires.
+fn lockWritersCancellable(
+    alloc: std.mem.Allocator,
+    file_path: []const u8,
+    wait_ms: u64,
+    cancel: ?*const std.atomic.Value(bool),
+) !WriteLock {
+    const leaf = std.Io.Dir.path.basename(file_path);
+    if (leaf.len == 0) return error.DurablePathUnsafe;
+    const lock_name = try fmt_rt.allocPrint(alloc, "{s}.lock", .{leaf});
+    defer alloc.free(lock_name);
+
+    var dir = (try openProfileDir(file_path, true)) orelse return error.DurablePathUnsafe;
+    defer dir.close();
+
+    const clamped_wait_ms: u64 = @min(wait_ms, std.math.maxInt(u32));
+    const ops: io_mod.LockOps = .{ .now_ms = awakeLockNow };
+    const inner = (if (cancel) |flag|
+        io_mod.acquireTimedAdvisoryLockCancellableWithOps(&dir, lock_name, clamped_wait_ms, flag, ops)
+    else
+        io_mod.acquireTimedAdvisoryLockWithOps(&dir, lock_name, clamped_wait_ms, ops)) catch |err| switch (err) {
+        error.LockBusy => return error.TrustFileBusy,
+        else => return err,
+    };
+    return .{ .inner = inner };
 }
 
 /// The file whose lock `lockWriters` takes for the trust file at `file_path`: `<file_path>.lock`. Owned by `alloc`.
@@ -523,62 +617,70 @@ pub fn lockPath(alloc: std.mem.Allocator, file_path: []const u8) ![]u8 {
     return fmt_rt.allocPrint(alloc, "{s}.lock", .{file_path});
 }
 
-/// The temp file `save` writes first: a `<file_path>.tmp.<16 hex digits>` with a random name.
-/// Each name is created exclusively, so a file or link planted at a name is skipped, never
-/// written through. The names are random, so leftovers from interrupted saves never block one.
-const Temp = struct { name: []u8, file: std.Io.File };
+fn backupV1(alloc: std.mem.Allocator, dir: *io_mod.VerifiedDir, leaf: []const u8) !bool {
+    const io = io_mod.getIo();
+    const backup_name = try fmt_rt.allocPrint(alloc, "{s}.v1.bak", .{leaf});
+    defer alloc.free(backup_name);
 
-fn createTemp(alloc: std.mem.Allocator, io: std.Io, file_path: []const u8) !Temp {
-    var attempt: usize = 0;
-    while (attempt < temp_attempts) : (attempt += 1) {
-        var random_bytes: [8]u8 = undefined;
-        io.random(&random_bytes);
-        const suffix = std.fmt.bytesToHex(random_bytes, .lower);
-        const name = try fmt_rt.allocPrint(alloc, "{s}.tmp.{s}", .{ file_path, suffix });
-        if (std.Io.Dir.createFileAbsolute(io, name, .{
-            .exclusive = true,
-            .permissions = std.Io.File.Permissions.fromMode(private_file_mode),
-        })) |file| {
-            return .{ .name = name, .file = file };
-        } else |err| {
-            alloc.free(name);
-            if (err != error.PathAlreadyExists) return err;
-        }
+    const existing_backup: ?std.Io.File.Stat = io_mod.statFile(dir.dir, backup_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => null,
+        error.SymLinkLoop, error.NotDir => return error.DurablePathUnsafe,
+        else => return err,
+    };
+    if (existing_backup) |stat| {
+        if (stat.kind != .file or stat.nlink != 1) return error.DurablePathUnsafe;
+        // Preserve an existing regular single-link backup so repeated saves never clobber the original v1 file.
+        return false;
     }
-    // A Zig error carries no text, so the folder goes to the debug trace; the caller shows the error name.
-    const folder = std.Io.Dir.path.dirname(file_path) orelse file_path;
-    debug_trace.logf("hooks", "could not save the trust file: no free temp name in {s} after {d} tries", .{ folder, temp_attempts });
-    return error.NoFreeTempName;
+
+    var src = io_mod.openExistingReadOnlyRegularFile(dir.dir, leaf, .no_follow) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    defer src.close(io);
+    const src_stat = try src.stat(io);
+    if (src_stat.kind != .file or src_stat.nlink != 1) return error.DurablePathUnsafe;
+    if (src_stat.permissions.toMode() & 0o222 == 0) return error.AccessDenied;
+    if (src_stat.size > max_file_bytes) return error.TrustFileTooLarge;
+
+    const raw = io_mod.readFileToEnd(alloc, &src, max_file_bytes + 1) catch |err| switch (err) {
+        error.StreamTooLong => return error.TrustFileTooLarge,
+        else => return err,
+    };
+    defer alloc.free(raw);
+    try io_mod.durableReplaceVerified(alloc, dir, backup_name, raw);
+    return true;
 }
 
-/// Writes the store to a temp file with mode 0600 in the same folder, syncs it,
-/// and renames it over `file_path`. The caller holds `lockWriters` for `file_path`.
-pub fn save(alloc: std.mem.Allocator, file_path: []const u8, store: *const Store) !void {
-    const io = io_mod.getIo();
-
-    if (std.Io.Dir.path.dirname(file_path)) |folder| {
-        try std.Io.Dir.cwd().createDirPath(io, folder);
+/// Validates version and size limits, backs up an on-disk version 1 file to `<file_path>.v1.bak` when upgrading,
+/// and durably replaces `file_path` with version 2 JSON (mode `0o600`, rejecting symlinks and hardlinks).
+/// The caller holds `lockWriters` for `file_path`.
+pub fn save(alloc: std.mem.Allocator, file_path: []const u8, store: *const Store) !SaveResult {
+    if (store.version > current_version) return error.TrustFileNewerVersion;
+    if (store.folders.items.len > max_entries or
+        store.approved.items.len > max_entries or
+        store.disabled.items.len > max_entries)
+    {
+        return error.TrustFileTooManyEntries;
     }
 
     const text = try render(alloc, store);
     defer alloc.free(text);
+    if (text.len > max_file_bytes) return error.TrustFileTooLarge;
 
-    const temp = try createTemp(alloc, io, file_path);
-    defer alloc.free(temp.name);
+    const leaf = std.Io.Dir.path.basename(file_path);
+    if (leaf.len == 0) return error.DurablePathUnsafe;
 
-    var cleanup = true;
-    // Runs only when the rename did not. A temp file that a failed delete leaves behind is skipped by the next createTemp.
-    defer if (cleanup) std.Io.Dir.deleteFileAbsolute(io, temp.name) catch {};
+    var dir = (try openProfileDir(file_path, true)) orelse return error.DurablePathUnsafe;
+    defer dir.close();
 
-    {
-        var file = temp.file;
-        defer file.close(io);
-        try file.writeStreamingAll(io, text);
-        try file.sync(io);
-    }
+    const backed_up = if (store.version == 1)
+        try backupV1(alloc, &dir, leaf)
+    else
+        false;
 
-    try std.Io.Dir.renameAbsolute(temp.name, file_path, io);
-    cleanup = false;
+    try io_mod.durableReplaceVerified(alloc, &dir, leaf, text);
+    return .{ .backed_up_v1 = backed_up };
 }
 
 /// The store as the JSON text `save` writes. The caller owns the result.
@@ -595,27 +697,7 @@ pub fn render(alloc: std.mem.Allocator, store: *const Store) std.mem.Allocator.E
 fn writeStore(json: *std.json.Stringify, store: *const Store) std.Io.Writer.Error!void {
     try json.beginObject();
     try json.objectField("version");
-    try json.write(@as(i64, 1));
-    // An older fx requires this list, so it is always written, with the entries that fx read.
-    try json.objectField("trusted");
-    try json.beginArray();
-    for (store.legacy.items) |entry| {
-        try json.beginObject();
-        try json.objectField("digest");
-        try json.write(&entry.digest);
-        try json.objectField("label");
-        try json.write(entry.label);
-        if (entry.identity) |identity| {
-            try json.objectField("identity");
-            try json.write(identity);
-        }
-        if (entry.by_agent) {
-            try json.objectField("by");
-            try json.write("agent");
-        }
-        try json.endObject();
-    }
-    try json.endArray();
+    try json.write(current_version);
     try json.objectField("folders");
     try json.beginArray();
     for (store.folders.items) |folder| try json.write(folder);
@@ -649,26 +731,6 @@ fn writeStore(json: *std.json.Stringify, store: *const Store) std.Io.Writer.Erro
     try json.endObject();
 }
 
-fn parseHex(text: []const u8, out: *Hash) bool {
-    if (text.len != hex_length) return false;
-    var index: usize = 0;
-    while (index < Sha256.digest_length) : (index += 1) {
-        const high = hexDigit(text[index * 2]) orelse return false;
-        const low = hexDigit(text[index * 2 + 1]) orelse return false;
-        out[index] = (high << 4) | low;
-    }
-    return true;
-}
-
-fn hexDigit(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
-}
-
 /// Whether `ai_agent`, the value of the AI_AGENT variable, means the caller is
 /// fx's own agent, which may not give or take back trust.
 pub fn refusedForAgent(ai_agent: ?[]const u8) bool {
@@ -687,21 +749,27 @@ fn writeFixture(alloc: std.mem.Allocator, file_path: []const u8, text: []const u
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), file_path, std.Io.File.Permissions.fromMode(0o600), .{});
 }
 
-/// A temp folder and the trust file path inside it, for one test.
+/// A private (0700) temp profile folder and the trust file path inside it, for one test.
 const Fixture = struct {
     tmp: std.testing.TmpDir,
+    profile_dir: []u8,
     file_path: []u8,
 
     fn init(alloc: std.mem.Allocator) !Fixture {
         var tmp = std.testing.tmpDir(.{});
         errdefer tmp.cleanup();
-        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(root);
-        return .{ .tmp = tmp, .file_path = try std.Io.Dir.path.join(alloc, &.{ root, trust_file_name }) };
+        const io = io_mod.getIo();
+        try tmp.dir.createDir(io, "profile", .fromMode(0o700));
+        try tmp.dir.setFilePermissions(io, "profile", .fromMode(0o700), .{});
+        const profile_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "profile");
+        errdefer alloc.free(profile_dir);
+        const file_path = try std.Io.Dir.path.join(alloc, &.{ profile_dir, trust_file_name });
+        return .{ .tmp = tmp, .profile_dir = profile_dir, .file_path = file_path };
     }
 
     fn deinit(self: *Fixture, alloc: std.mem.Allocator) void {
         alloc.free(self.file_path);
+        alloc.free(self.profile_dir);
         self.tmp.cleanup();
     }
 };
@@ -734,7 +802,7 @@ test "a saved store loads back with its mode, its folders, its approvals, and it
     try std.testing.expect(try store.approve(alloc, .{ .path = "/home/p/.fx/hooks.json", .workspace = "/work/app" }, testHash(2)));
     try std.testing.expect(!try store.approve(alloc, .{ .path = "/work/app/.fx/hooks.json" }, testHash(1)));
     try store.setDisabled(alloc, "/work/app", "lint", true);
-    try save(alloc, fixture.file_path, &store);
+    try std.testing.expectEqual(SaveResult{ .backed_up_v1 = false }, try save(alloc, fixture.file_path, &store));
 
     const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), fixture.file_path, .{});
     try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
@@ -749,14 +817,15 @@ test "a saved store loads back with its mode, its folders, its approvals, and it
     try std.testing.expect(loaded.isDisabled("/work/app", "lint"));
 }
 
-test "an old trust file with per-hook entries loads, and a save keeps them for the older fx" {
+test "a v1 trust file loads empty with version 1, backs up to .v1.bak on upgrade, and drops old entries" {
     const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
 
     const digest = hex(testHash(0x55));
     const old = try alloc.print(
-        "{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"old\"}},{{\"digest\":\"{s}\",\"label\":\"agent hook\",\"identity\":\"profile\",\"by\":\"agent\"}}],\"disabled\":[{{\"workspace\":\"/w\",\"id\":\"lint\"}}]}}",
+        "{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"old\"}}],\"folders\":[\"/w\",\"/other\"],\"approved\":[{{\"path\":\"/other/.fx/hooks.json\",\"hooks_sha256\":\"{s}\"}}],\"disabled\":[{{\"workspace\":\"/w\",\"id\":\"lint\"}}]}}",
         .{ digest[0..], digest[0..] },
     );
     defer alloc.free(old);
@@ -764,29 +833,62 @@ test "an old trust file with per-hook entries loads, and a save keeps them for t
 
     var loaded = try load(alloc, fixture.file_path);
     defer loaded.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), loaded.legacy.items.len);
-    try std.testing.expect(loaded.isDisabled("/w", "lint"));
-    // fx decides by folders and approvals only: an old entry trusts nothing.
+    try std.testing.expectEqual(@as(i64, 1), loaded.version);
+    try std.testing.expectEqual(@as(usize, 0), loaded.folders.items.len);
+    try std.testing.expectEqual(@as(usize, 0), loaded.approved.items.len);
+    try std.testing.expectEqual(@as(usize, 0), loaded.disabled.items.len);
     try std.testing.expectEqual(FileState.waits_for_trust, decide(&loaded, .person, true, .{ .path = "/p/hooks.json" }, testHash(0x55)));
 
     _ = try loaded.trustFolder(alloc, "/w");
-    try save(alloc, fixture.file_path, &loaded);
+    _ = try loaded.approve(alloc, .{ .path = "/w/.fx/hooks.json" }, testHash(0x77));
+    // Even with a freshly added approval, a version 1 store never executes hooks via decide.
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&loaded, .repo, true, .{ .path = "/w/.fx/hooks.json" }, testHash(0x77)));
+
+    try std.testing.expectEqual(SaveResult{ .backed_up_v1 = true }, try save(alloc, fixture.file_path, &loaded));
+    const backup_path = try alloc.print("{s}.v1.bak", .{fixture.file_path});
+    defer alloc.free(backup_path);
+    {
+        var bak = try std.Io.Dir.openFileAbsolute(io, backup_path, .{});
+        defer bak.close(io);
+        const bak_bytes = try io_mod.readFileToEnd(alloc, &bak, 4096);
+        defer alloc.free(bak_bytes);
+        try std.testing.expectEqualStrings(old, bak_bytes);
+    }
+    {
+        var file = try std.Io.Dir.openFileAbsolute(io, fixture.file_path, .{});
+        defer file.close(io);
+        const raw = try io_mod.readFileToEnd(alloc, &file, 4096);
+        defer alloc.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "\"version\":2") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "\"trusted\"") == null);
+    }
+
+    // Saving again with the same version 1 Store preserves the original .v1.bak instead of overwriting it.
+    try std.testing.expectEqual(SaveResult{ .backed_up_v1 = false }, try save(alloc, fixture.file_path, &loaded));
+    {
+        var bak = try std.Io.Dir.openFileAbsolute(io, backup_path, .{});
+        defer bak.close(io);
+        const bak_bytes = try io_mod.readFileToEnd(alloc, &bak, 4096);
+        defer alloc.free(bak_bytes);
+        try std.testing.expectEqualStrings(old, bak_bytes);
+    }
+
     var again = try load(alloc, fixture.file_path);
     defer again.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), again.legacy.items.len);
-    try std.testing.expectEqualStrings("old", again.legacy.items[0].label);
-    try std.testing.expectEqual(@as(?[]u8, null), again.legacy.items[0].identity);
-    try std.testing.expect(again.legacy.items[1].by_agent);
+    try std.testing.expectEqual(current_version, again.version);
     try std.testing.expect(again.isFolderTrusted("/w"));
-    try std.testing.expect(again.isDisabled("/w", "lint"));
+    try std.testing.expect(!again.isFolderTrusted("/other"));
+    try std.testing.expect(again.approvalOf(.{ .path = "/w/.fx/hooks.json" }) != null);
+    try std.testing.expectEqual(@as(?HashHex, null), again.approvalOf(.{ .path = "/other/.fx/hooks.json" }));
+    try std.testing.expectEqual(@as(usize, 0), again.disabled.items.len);
 }
 
 test "a saved store reads back the same, so a store survives any number of saves" {
     const alloc = std.testing.allocator;
     const digest = hex(testHash(9));
     const text = try alloc.print(
-        "{{\"version\":1,\"trusted\":[{{\"digest\":\"{s}\",\"label\":\"x\",\"identity\":\"\"}}],\"folders\":[\"/a\",\"/b\"],\"approved\":[{{\"path\":\"/a/.fx/hooks.json\",\"hooks_sha256\":\"{s}\"}},{{\"path\":\"/p\",\"workspace\":\"/a\",\"hooks_sha256\":\"{s}\"}}],\"disabled\":[{{\"workspace\":\"/a\",\"id\":\"x\"}}]}}",
-        .{ digest[0..], digest[0..], digest[0..] },
+        "{{\"version\":2,\"folders\":[\"/a\",\"/b\"],\"approved\":[{{\"path\":\"/a/.fx/hooks.json\",\"hooks_sha256\":\"{s}\"}},{{\"path\":\"/p\",\"workspace\":\"/a\",\"hooks_sha256\":\"{s}\"}}],\"disabled\":[{{\"workspace\":\"/a\",\"id\":\"x\"}}]}}",
+        .{ digest[0..], digest[0..] },
     );
     defer alloc.free(text);
     var first = try parse(alloc, text);
@@ -800,27 +902,55 @@ test "a saved store reads back the same, so a store survives any number of saves
     try std.testing.expectEqualStrings(once, twice);
 }
 
-test "a trust file that is not what fx wrote is refused" {
+test "a trust file that is not what fx wrote is refused, and newer versions load read-only" {
     const alloc = std.testing.allocator;
     const refused = [_][]const u8{
         "{not json}",
         "[]",
-        "{\"trusted\":[]}",
-        "{\"version\":2,\"trusted\":[]}",
-        "{\"version\":1,\"trusted\":[{\"digest\":\"aaaa\",\"label\":\"x\"}]}",
-        "{\"version\":1,\"trusted\":[{\"digest\":\"abababababababababababababababababababababababababababababababab\",\"label\":\"x\",\"by\":\"robot\"}]}",
-        "{\"version\":1,\"folders\":\"/a\"}",
-        "{\"version\":1,\"folders\":[\"\"]}",
-        "{\"version\":1,\"folders\":[1]}",
-        "{\"version\":1,\"approved\":[{\"path\":\"/a\"}]}",
-        "{\"version\":1,\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"zz\"}]}",
-        "{\"version\":1,\"approved\":[{\"path\":\"/a\",\"workspace\":7,\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}]}",
-        "{\"version\":1,\"disabled\":\"lint\"}",
-        "{\"version\":1,\"disabled\":[{\"workspace\":\"/w\"}]}",
+        "{\"folders\":[]}",
+        "{\"version\":0}",
+        "{\"version\":-1}",
+        "{\"version\":1.5}",
+        "{\"version\":\"2\"}",
+        "{\"version\":null}",
+        "{\"version\":2,\"folders\":\"/a\"}",
+        "{\"version\":2,\"folders\":[\"\"]}",
+        "{\"version\":2,\"folders\":[1]}",
+        "{\"version\":2,\"approved\":[{\"path\":\"\"}]}",
+        "{\"version\":2,\"approved\":[{\"path\":\"/a\"}]}",
+        "{\"version\":2,\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"zz\"}]}",
+        "{\"version\":2,\"approved\":[{\"path\":\"/a\",\"hooks_sha256\":\"abab\"}]}",
+        "{\"version\":2,\"approved\":[{\"path\":\"/a\",\"workspace\":7,\"hooks_sha256\":\"abababababababababababababababababababababababababababababababab\"}]}",
+        "{\"version\":2,\"disabled\":\"lint\"}",
+        "{\"version\":2,\"disabled\":[{\"workspace\":\"/w\"}]}",
     };
     for (refused) |text| {
         try std.testing.expectError(error.TrustFileInvalid, parse(alloc, text));
     }
+
+    var deep: [(json_depth.max_depth + 1) * 2]u8 = undefined;
+    @memset(deep[0 .. json_depth.max_depth + 1], '[');
+    @memset(deep[json_depth.max_depth + 1 ..], ']');
+    try std.testing.expectError(error.TrustFileInvalid, parse(alloc, &deep));
+
+    // Version 3 loads empty without parsing unknown fields and refuses saves.
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const v3_raw = "{\"version\":3,\"folders\":123,\"future\":{\"a\":true}}";
+    try writeFixture(alloc, fixture.file_path, v3_raw);
+    var v3 = try load(alloc, fixture.file_path);
+    defer v3.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 3), v3.version);
+    try std.testing.expectEqual(@as(usize, 0), v3.folders.items.len);
+    try std.testing.expectEqual(FileState.waits_for_trust, decide(&v3, .person, true, .{ .path = "/p" }, testHash(1)));
+    try std.testing.expectError(error.TrustFileNewerVersion, save(alloc, fixture.file_path, &v3));
+
+    const io = io_mod.getIo();
+    var kept = try std.Io.Dir.openFileAbsolute(io, fixture.file_path, .{});
+    defer kept.close(io);
+    const kept_bytes = try io_mod.readFileToEnd(alloc, &kept, 256);
+    defer alloc.free(kept_bytes);
+    try std.testing.expectEqualStrings(v3_raw, kept_bytes);
 }
 
 test "a trust file others can write is refused" {
@@ -828,7 +958,7 @@ test "a trust file others can write is refused" {
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
 
-    try writeFixture(alloc, fixture.file_path, "{\"version\":1,\"trusted\":[]}");
+    try writeFixture(alloc, fixture.file_path, "{\"version\":2}");
     try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), fixture.file_path, std.Io.File.Permissions.fromMode(0o664), .{});
     try std.testing.expectError(error.TrustFileUnsafe, load(alloc, fixture.file_path));
 }
@@ -845,42 +975,139 @@ test "a trust file that is a FIFO is refused at once, without waiting for a writ
     try std.testing.expectError(error.TrustFileNotRegular, load(alloc, fixture.file_path));
 }
 
-test "an open that finds the file changed reads as unreadable, not as group-writable" {
-    try std.testing.expectEqual(@as(?LoadError, error.TrustFileUnreadable), openRefusal("/hooks-trust.json", error.Changed));
-    try std.testing.expectEqual(@as(?LoadError, error.TrustFileNotRegular), openRefusal("/hooks-trust.json", error.NotRegular));
-    try std.testing.expectEqual(@as(?LoadError, null), openRefusal("/hooks-trust.json", error.FileNotFound));
-}
-
-test "a file with the same inode on another device is another file" {
-    const opened: FileIdentity = .{ .device = 2049, .inode = 42, .kind = .file };
-    try std.testing.expect(sameRegularFile(opened, opened));
-    try std.testing.expect(!sameRegularFile(opened, .{ .device = 64769, .inode = 42, .kind = .file }));
-    try std.testing.expect(!sameRegularFile(opened, .{ .device = 2049, .inode = 43, .kind = .file }));
-    try std.testing.expect(!sameRegularFile(opened, .{ .device = 2049, .inode = 42, .kind = .named_pipe }));
-}
-
-test "a trust file reached by a symlink to another filesystem loads" {
+test "symlinks, hardlinks, and writable profile dirs are refused without mutating modes or targets" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
-    var shm = try testing_tmpfs.TmpfsDir.make(alloc, io, "fx-trust");
-    defer shm.deinit(alloc, io);
-    const target = try std.Io.Dir.path.join(alloc, &.{ shm.path, trust_file_name });
-    defer alloc.free(target);
+    const root = try io_mod.dirRealpathAlloc(alloc, fixture.tmp.dir, ".");
+    defer alloc.free(root);
 
+    // 1. Symlinked trust file is refused on load and save.
+    const outside = try std.Io.Dir.path.join(alloc, &.{ root, "outside.json" });
+    defer alloc.free(outside);
+    try writeFixture(alloc, outside, "{\"version\":2,\"folders\":[\"/work/app\"]}");
+    try std.Io.Dir.cwd().symLink(io, outside, fixture.file_path, .{ .is_directory = false });
+    try std.testing.expectError(error.TrustFileNotRegular, load(alloc, fixture.file_path));
     var store = Store{};
     defer store.deinit(alloc);
-    try std.testing.expect(try store.trustFolder(alloc, "/work/app"));
-    try save(alloc, target, &store);
-    try std.Io.Dir.cwd().symLink(io, target, fixture.file_path, .{ .is_directory = false });
-    // The link and its file sit on two filesystems, so only a stat that follows the link agrees with the open.
-    const link_folder = try pathing.directoryIdentity(fixture.tmp.dir);
-    if (link_folder.device == (try pathing.pathIdentity(target)).device) return error.SkipZigTest;
+    try std.testing.expectError(error.DurablePathUnsafe, save(alloc, fixture.file_path, &store));
+    try std.Io.Dir.deleteFileAbsolute(io, fixture.file_path);
 
-    var loaded = try load(alloc, fixture.file_path);
-    defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.isFolderTrusted("/work/app"));
+    // 2. Hardlinked v1 trust file is refused on save before creating .v1.bak.
+    const backup_path = try alloc.print("{s}.v1.bak", .{fixture.file_path});
+    defer alloc.free(backup_path);
+    try writeFixture(alloc, fixture.file_path, "{\"version\":1}");
+    const alias_path = try std.Io.Dir.path.join(alloc, &.{ root, "alias.json" });
+    defer alloc.free(alias_path);
+    try std.Io.Dir.cwd().hardLink(fixture.file_path, std.Io.Dir.cwd(), alias_path, io, .{});
+    var v1_store: Store = .{ .version = 1 };
+    defer v1_store.deinit(alloc);
+    try std.testing.expectError(error.DurablePathUnsafe, save(alloc, fixture.file_path, &v1_store));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, backup_path, .{}));
+    try std.Io.Dir.deleteFileAbsolute(io, alias_path);
+
+    // 3. Symlinked .v1.bak is refused on v1 upgrade without modifying hooks-trust.json.
+    try std.Io.Dir.cwd().symLink(io, outside, backup_path, .{ .is_directory = false });
+    try std.testing.expectError(error.DurablePathUnsafe, save(alloc, fixture.file_path, &v1_store));
+    try std.Io.Dir.deleteFileAbsolute(io, backup_path);
+    try std.Io.Dir.deleteFileAbsolute(io, fixture.file_path);
+
+    // 4. 0755 profile dir loads without changing mode; 0775 is refused without changing mode.
+    try std.Io.Dir.cwd().setFilePermissions(io, fixture.profile_dir, .fromMode(0o755), .{});
+    {
+        var loaded = try load(alloc, fixture.file_path);
+        defer loaded.deinit(alloc);
+        const st = try io_mod.statFile(std.Io.Dir.cwd(), fixture.profile_dir, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), st.permissions.toMode() & 0o777);
+    }
+    try std.Io.Dir.cwd().setFilePermissions(io, fixture.profile_dir, .fromMode(0o775), .{});
+    try std.testing.expectError(error.TrustFileUnsafe, load(alloc, fixture.file_path));
+    {
+        const st = try io_mod.statFile(std.Io.Dir.cwd(), fixture.profile_dir, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o775), st.permissions.toMode() & 0o777);
+    }
+    try std.Io.Dir.cwd().setFilePermissions(io, fixture.profile_dir, .fromMode(0o700), .{});
+
+    // 5. Symlinked profile leaf is refused, while a symlinked parent ($HOME) is allowed.
+    const linked_profile = try std.Io.Dir.path.join(alloc, &.{ root, "profile-link" });
+    defer alloc.free(linked_profile);
+    try std.Io.Dir.cwd().symLink(io, fixture.profile_dir, linked_profile, .{ .is_directory = true });
+    const via_profile_link = try std.Io.Dir.path.join(alloc, &.{ linked_profile, trust_file_name });
+    defer alloc.free(via_profile_link);
+    try std.testing.expectError(error.TrustFileNotRegular, load(alloc, via_profile_link));
+
+    const home_link = try std.Io.Dir.path.join(alloc, &.{ root, "home-link" });
+    defer alloc.free(home_link);
+    const real_home = try std.Io.Dir.path.join(alloc, &.{ root, "real-home" });
+    defer alloc.free(real_home);
+    try std.Io.Dir.cwd().createDirPath(io, real_home);
+    try std.Io.Dir.cwd().symLink(io, real_home, home_link, .{ .is_directory = true });
+    const via_home_link = try std.Io.Dir.path.join(alloc, &.{ home_link, ".fx", trust_file_name });
+    defer alloc.free(via_home_link);
+    _ = try save(alloc, via_home_link, &store);
+    var reloaded = try load(alloc, via_home_link);
+    defer reloaded.deinit(alloc);
+    try std.testing.expectEqual(current_version, reloaded.version);
+
+    // 6. Dangling symlink at .lock does not create the target, and relative/root paths fail safely.
+    const missing_lock_target = try std.Io.Dir.path.join(alloc, &.{ root, "must-not-exist" });
+    defer alloc.free(missing_lock_target);
+    const lock_file = try lockPath(alloc, fixture.file_path);
+    defer alloc.free(lock_file);
+    try std.Io.Dir.cwd().symLink(io, missing_lock_target, lock_file, .{ .is_directory = false });
+    try std.testing.expectError(error.DurablePathUnsafe, lockWriters(alloc, fixture.file_path, 0));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, missing_lock_target, .{}));
+    try std.testing.expectError(error.DurablePathUnsafe, openProfileDir("relative/hooks-trust.json", false));
+    try std.testing.expectError(error.DurablePathUnsafe, openProfileDir("/hooks-trust.json", false));
+}
+
+test "save enforces max_entries and max_file_bytes before creating .v1.bak, and lock cancellation plus openLogsDir work" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var fixture = try Fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    const backup_path = try alloc.print("{s}.v1.bak", .{fixture.file_path});
+    defer alloc.free(backup_path);
+    try writeFixture(alloc, fixture.file_path, "{\"version\":1}");
+
+    // Too many entries fails before creating .v1.bak.
+    {
+        var store: Store = .{ .version = 1 };
+        defer store.deinit(alloc);
+        try store.folders.ensureTotalCapacity(alloc, max_entries + 1);
+        for (0..max_entries + 1) |_| {
+            store.folders.appendAssumeCapacity(try alloc.dupe(u8, "/a"));
+        }
+        try std.testing.expectError(error.TrustFileTooManyEntries, save(alloc, fixture.file_path, &store));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, backup_path, .{}));
+    }
+
+    // Encoded size past 1 MiB fails before creating .v1.bak.
+    {
+        var store: Store = .{ .version = 1 };
+        defer store.deinit(alloc);
+        try store.folders.ensureUnusedCapacity(alloc, 1);
+        const big = try alloc.alloc(u8, max_file_bytes + 16);
+        @memset(big, 'x');
+        store.folders.appendAssumeCapacity(big);
+        try std.testing.expectError(error.TrustFileTooLarge, save(alloc, fixture.file_path, &store));
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, backup_path, .{}));
+    }
+
+    // Cancellable lock returns error.Cancelled immediately when cancel is already set.
+    const cancel: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Cancelled, lockWritersCancellable(alloc, fixture.file_path, std.math.maxInt(u64), &cancel));
+
+    // openLogsDir creates missing grandparent, profile, and logs as 0700.
+    const root = try io_mod.dirRealpathAlloc(alloc, fixture.tmp.dir, ".");
+    defer alloc.free(root);
+    const fresh_home = try std.Io.Dir.path.join(alloc, &.{ root, "nested", "home" });
+    defer alloc.free(fresh_home);
+    var logs_dir = try openLogsDir(fresh_home);
+    defer logs_dir.close();
+    const logs_stat = try logs_dir.dir.stat(io);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), logs_stat.permissions.toMode() & 0o777);
 }
 
 test "setDisabled false clears the entry, and recording twice keeps one" {
@@ -1090,7 +1317,7 @@ test "two locked updates in a row keep both changes" {
         var store = try load(alloc, fixture.file_path);
         defer store.deinit(alloc);
         _ = try store.trustFolder(alloc, "/workspace");
-        try save(alloc, fixture.file_path, &store);
+        _ = try save(alloc, fixture.file_path, &store);
     }
     {
         const lock = try lockWriters(alloc, fixture.file_path, 1000);
@@ -1098,34 +1325,13 @@ test "two locked updates in a row keep both changes" {
         var store = try load(alloc, fixture.file_path);
         defer store.deinit(alloc);
         try store.setDisabled(alloc, "/workspace", "guard", true);
-        try save(alloc, fixture.file_path, &store);
+        _ = try save(alloc, fixture.file_path, &store);
     }
 
     var final = try load(alloc, fixture.file_path);
     defer final.deinit(alloc);
     try std.testing.expect(final.isFolderTrusted("/workspace"));
     try std.testing.expect(final.isDisabled("/workspace", "guard"));
-}
-
-test "a temp name that already exists is skipped, never written" {
-    const alloc = std.testing.allocator;
-    const io = std.testing.io;
-    var fixture = try Fixture.init(alloc);
-    defer fixture.deinit(alloc);
-    const planted = try alloc.print("{s}.tmp.0", .{fixture.file_path});
-    defer alloc.free(planted);
-    try writeFixture(alloc, planted, "keep me");
-
-    var temp = try createTemp(alloc, io, fixture.file_path);
-    defer alloc.free(temp.name);
-    defer temp.file.close(io);
-    try std.testing.expect(!std.mem.eql(u8, temp.name, planted));
-
-    var kept = try std.Io.Dir.openFileAbsolute(io, planted, .{});
-    defer kept.close(io);
-    const text = try io_mod.readFileToEnd(alloc, &kept, 64);
-    defer alloc.free(text);
-    try std.testing.expectEqualStrings("keep me", text);
 }
 
 test "a save passes the temp names that interrupted saves left behind" {
@@ -1143,7 +1349,7 @@ test "a save passes the temp names that interrupted saves left behind" {
             defer alloc.free(leftover);
             try writeFixture(alloc, leftover, "left over");
         }
-        try save(alloc, fixture.file_path, &store);
+        _ = try save(alloc, fixture.file_path, &store);
         var loaded = try load(alloc, fixture.file_path);
         defer loaded.deinit(alloc);
         try std.testing.expect(loaded.isFolderTrusted("/work/app"));
@@ -1187,9 +1393,56 @@ test "trust load fails closed when parent or ancestor is a regular file" {
     blocker.close(io);
     const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", trust_file_name });
     defer alloc.free(parent_blocked);
-    try std.testing.expectError(error.TrustFileUnreadable, load(alloc, parent_blocked));
+    try std.testing.expectError(error.TrustFileNotRegular, load(alloc, parent_blocked));
 
     const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", trust_file_name });
     defer alloc.free(ancestor_blocked);
     try std.testing.expectError(error.TrustFileUnreadable, load(alloc, ancestor_blocked));
+}
+
+test "parse deduplicates 500 shared-prefix folders, last-wins approvals in place, and disabled entries quickly" {
+    const alloc = std.testing.allocator;
+    const unique_count: usize = 500;
+    const prefix = "/Users/example/very/long/shared/workspace/prefix/segment/segment/segment/repo-";
+    const h1 = hex(testHash(0x11));
+    const h2 = hex(testHash(0x22));
+    const h3 = hex(testHash(0x33));
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("{\"version\":2,\"folders\":[");
+    for (0..unique_count) |i| {
+        if (i > 0) try w.writeByte(',');
+        try fmt_rt.print(w, "\"{s}{d}\"", .{ prefix, i });
+    }
+    // Repeat the first 10 folders to confirm dedup preserves first-seen order.
+    for (0..10) |i| {
+        try fmt_rt.print(w, ",\"{s}{d}\"", .{ prefix, i });
+    }
+    try fmt_rt.print(
+        w,
+        "],\"approved\":[{{\"path\":\"/a\",\"hooks_sha256\":\"{s}\"}},{{\"path\":\"/a\",\"workspace\":\"/w\",\"hooks_sha256\":\"{s}\"}},{{\"path\":\"/a\",\"hooks_sha256\":\"{s}\"}},{{\"path\":\"/a\",\"workspace\":\"\",\"hooks_sha256\":\"{s}\"}}],\"disabled\":[{{\"workspace\":\"/w\",\"id\":\"h1\"}},{{\"workspace\":\"/w\",\"id\":\"h2\"}},{{\"workspace\":\"/w\",\"id\":\"h1\"}}]}}",
+        .{ h1[0..], h2[0..], h3[0..], h1[0..] },
+    );
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    var store = try parse(alloc, out.written());
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    defer store.deinit(alloc);
+
+    try std.testing.expect(elapsed_ms < 2000);
+    try std.testing.expectEqual(unique_count, store.folders.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, store.folders.items[0], "repo-0"));
+    try std.testing.expect(std.mem.endsWith(u8, store.folders.items[unique_count - 1], "repo-499"));
+
+    try std.testing.expectEqual(@as(usize, 3), store.approved.items.len);
+    try std.testing.expectEqual(@as(?[]u8, null), store.approved.items[0].workspace);
+    try std.testing.expectEqualStrings(h3[0..], &store.approved.items[0].hooks_sha256);
+    try std.testing.expectEqualStrings("/w", store.approved.items[1].workspace.?);
+    try std.testing.expectEqualStrings("", store.approved.items[2].workspace.?);
+
+    try std.testing.expectEqual(@as(usize, 2), store.disabled.items.len);
+    try std.testing.expectEqualStrings("h1", store.disabled.items[0].id);
+    try std.testing.expectEqualStrings("h2", store.disabled.items[1].id);
 }

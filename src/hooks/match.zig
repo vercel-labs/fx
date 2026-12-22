@@ -34,11 +34,20 @@ pub const Matcher = struct {
 
     /// The names the matcher spells out whole: each name of a list, or each
     /// alternative at the top of a regular expression that is a plain name,
-    /// such as `mcp_my-server_tool_2` in `Read|mcp_my-server_tool_2`. A `-`
-    /// makes a matcher a regular expression, so a name with one is spelled
-    /// out there. Empty for `*`.
+    /// such as `my-tool` in `mcp_.*|my-tool`. Empty for `*`.
     pub fn spelledNames(self: *const Matcher) []const []const u8 {
         return self.names;
+    }
+
+    /// Whether this matcher spells `value` out whole: as a member of a name list
+    /// (`isExact`), or as a plain top-level alternative (`spelledNames`). Anchored
+    /// regular expressions such as `^mcp_my-srv_tool$` yield no spelled names and
+    /// return false.
+    pub fn spellsExact(self: *const Matcher, value: []const u8) bool {
+        for (self.spelledNames()) |name| {
+            if (std.mem.eql(u8, name, value)) return true;
+        }
+        return false;
     }
 
     /// Whether `value` matches. Allocates nothing; safe to call from many threads at once.
@@ -68,6 +77,7 @@ pub const Matcher = struct {
 /// Compiles `pattern`. The caller owns the result.
 pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
     if (pattern.len > limits.matcher_bytes) return error.MatcherTooLong;
+    if (std.mem.findScalar(u8, pattern, 0) != null) return error.InvalidMatcher;
     if (pattern.len == 0 or std.mem.eql(u8, pattern, "*")) return .{ .kind = .all };
     if (isNameList(pattern)) return compileNames(alloc, pattern);
     return compileRegex(alloc, pattern);
@@ -77,14 +87,14 @@ pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Match
 fn isNameList(pattern: []const u8) bool {
     for (pattern) |c| {
         switch (c) {
-            'A'...'Z', 'a'...'z', '0'...'9', '_', '|' => {},
+            'A'...'Z', 'a'...'z', '0'...'9', '_', '-', '|' => {},
             else => return false,
         }
     }
     return true;
 }
 
-/// Compiles a pattern of names separated by `|`, skipping empty parts.
+/// Compiles a pattern of names separated by `|`, rejecting empty parts.
 fn compileNames(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matcher {
     var parts: std.ArrayList([]u8) = .empty;
     errdefer {
@@ -94,7 +104,7 @@ fn compileNames(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matc
 
     var it = std.mem.splitScalar(u8, pattern, '|');
     while (it.next()) |part| {
-        if (part.len == 0) continue;
+        if (part.len == 0) return error.InvalidMatcher;
         const copy = try alloc.dupe(u8, part);
         errdefer alloc.free(copy);
         try parts.append(alloc, copy);
@@ -111,7 +121,54 @@ fn compileRegex(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Matc
         error.PatternTooLong => return error.MatcherTooLong,
     };
     errdefer compiled.deinit(alloc);
+    if (hasEmptyAlternation(pattern)) return error.InvalidMatcher;
     return .{ .kind = .regex, .compiled = compiled, .names = try plainAlternatives(alloc, pattern) };
+}
+
+/// Whether a compiled regular expression contains an empty alternation branch
+/// (such as `|a`, `a|`, `a||b`, `(|a)`, `(a|)`, `(?:|a)`, or `(?:a|)`) or an
+/// empty group (such as `()`, `(?:)`, `()|a`, `(?:)|a`, or `a|()`) outside
+/// character classes and escapes.
+fn hasEmptyAlternation(pattern: []const u8) bool {
+    const Prev = enum { start_or_open, pipe, other };
+    var prev: Prev = .start_or_open;
+    var in_class = false;
+    var at: usize = 0;
+    while (at < pattern.len) : (at += 1) {
+        const byte = pattern[at];
+        if (byte == '\\') {
+            at += 1;
+            if (!in_class) prev = .other;
+        } else if (in_class) {
+            if (byte == ']') {
+                in_class = false;
+                prev = .other;
+            }
+        } else switch (byte) {
+            '[' => {
+                in_class = true;
+                // A `]` first in a class, after any `^`, is a literal byte.
+                if (at + 1 < pattern.len and pattern[at + 1] == '^') at += 1;
+                if (at + 1 < pattern.len and pattern[at + 1] == ']') at += 1;
+            },
+            '(' => {
+                if (at + 2 < pattern.len and pattern[at + 1] == '?' and pattern[at + 2] == ':') {
+                    at += 2;
+                }
+                prev = .start_or_open;
+            },
+            ')' => {
+                if (prev != .other) return true;
+                prev = .other;
+            },
+            '|' => {
+                if (prev != .other) return true;
+                prev = .pipe;
+            },
+            else => prev = .other,
+        }
+    }
+    return prev == .pipe;
 }
 
 /// Owned copies of the alternatives at the top of `pattern`, a regular
@@ -225,8 +282,9 @@ test "a name list matches whole names" {
     try expectMatches(alloc, "Edit|Write", "Edit", true);
     try expectMatches(alloc, "Edit|Write", "Write", true);
     try expectMatches(alloc, "Edit|Write", "Read", false);
-    try expectMatches(alloc, "Edit||Write", "Edit", true);
-    try expectMatches(alloc, "Edit||Write", "Write", true);
+    try expectInvalid(alloc, "Edit||Write");
+    try expectInvalid(alloc, "Edit|");
+    try expectInvalid(alloc, "|Write");
     try expectInvalid(alloc, "|");
     try expectInvalid(alloc, "||");
 }
@@ -247,7 +305,7 @@ test "a matcher spells out the names of a list, and the plain names at the top o
     const alloc = std.testing.allocator;
     try expectSpelled(alloc, "*", &.{});
     try expectSpelled(alloc, "Edit|Write", &.{ "Edit", "Write" });
-    // A `-` makes the matcher a regular expression; its plain alternatives are still names.
+    // Hyphenated names stay in a plain name list; mixed with regex syntax, plain alternatives are still spelled out.
     try expectSpelled(alloc, "mcp_my-fixture_get_item_2", &.{"mcp_my-fixture_get_item_2"});
     try expectSpelled(alloc, "Read|mcp_my-fixture_get_item_2", &.{ "Read", "mcp_my-fixture_get_item_2" });
     try expectSpelled(alloc, "mcp_.*|my-tool", &.{"my-tool"});
@@ -258,8 +316,31 @@ test "a matcher spells out the names of a list, and the plain names at the top o
     try expectSpelled(alloc, "[^]|]a|my-tool", &.{"my-tool"});
     try expectSpelled(alloc, "a\\|my-tool", &.{});
     try expectSpelled(alloc, "^my-tool$|my-tool.x", &.{});
-    // `-` keeps a hook matcher a regular expression, which searches anywhere in a value.
-    try expectMatches(alloc, "my-tool", "xmy-toolx", true);
+    // `-` belongs to a plain name list, so it matches only whole names.
+    try expectMatches(alloc, "my-tool", "xmy-toolx", false);
+}
+
+test "hyphenated names compile as exact name lists and do not substring-match" {
+    const alloc = std.testing.allocator;
+    var page = try compile(alloc, "mcp_my-files_read_page");
+    defer page.deinit(alloc);
+    try std.testing.expect(page.isExact());
+    try std.testing.expect(page.matches("mcp_my-files_read_page"));
+    try std.testing.expect(!page.matches("mcp_my-files_read_page_99b1cfd160d690f1"));
+    try std.testing.expect(!page.matches("mcp_my-files_read-page"));
+    try std.testing.expect(!page.matches("xmcp_my-files_read_pagex"));
+
+    try expectMatches(alloc, "mcp_my-files_read", "mcp_my-files_read", true);
+    try expectMatches(alloc, "mcp_my-files_read", "mcp_my-files_read_page", false);
+    try expectMatches(alloc, "my-tool|other-tool", "other-tool", true);
+    try expectMatches(alloc, "my-tool|other-tool", "xmy-toolx", false);
+    try expectInvalid(alloc, "my-tool|");
+    try expectInvalid(alloc, "my-tool||other-tool");
+
+    var re = try compile(alloc, "mcp_my-files_.*");
+    defer re.deinit(alloc);
+    try std.testing.expect(!re.isExact());
+    try std.testing.expect(re.matches("mcp_my-files_read_page"));
 }
 
 test "a regex can match a prefix" {
@@ -423,4 +504,64 @@ test "a name list stays whole-name in hooks while the shared regex engine search
     try std.testing.expect(re.matches("xax"));
     try std.testing.expect(re.matches("ab"));
     try std.testing.expect(!re.matches("xyz"));
+}
+
+test "NUL bytes and empty regex alternation branches are rejected" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "\x00",
+        "Edit\x00Write",
+        "my-tool\x00",
+        "a\x00|b",
+        "my-tool|",
+        "|my-tool",
+        "Edit||my-tool",
+        "(a|)",
+        "(|a)",
+        "(?:|a)",
+        "(?:a|)",
+        "(a||b)",
+        "(|)",
+        "((a|)|b)",
+        "()",
+        "(?:)",
+        "()|a",
+        "(?:)|a",
+        "a|()",
+        "a|(?:)|b",
+        "((()))|a",
+        "a\\\\|",
+    }) |pattern| {
+        try expectInvalid(alloc, pattern);
+    }
+
+    // Escaped pipes and pipes inside character classes remain valid.
+    try expectMatches(alloc, "a\\|", "a|", true);
+    try expectMatches(alloc, "\\|a", "|a", true);
+    try expectMatches(alloc, "[|]", "|", true);
+    try expectMatches(alloc, "[a|]", "|", true);
+    try expectMatches(alloc, "[\\]|]|a", "]", true);
+    try expectMatches(alloc, "[\\]|]|a", "a", true);
+    try expectMatches(alloc, "(?:a|b)", "b", true);
+}
+
+test "spellsExact accepts name lists and byte-equal plain alternatives, not anchored regexes" {
+    const alloc = std.testing.allocator;
+    const Case = struct { pattern: []const u8, value: []const u8, want: bool };
+    for ([_]Case{
+        .{ .pattern = "", .value = "Edit", .want = false },
+        .{ .pattern = "*", .value = "Edit", .want = false },
+        .{ .pattern = "Edit|Write", .value = "Edit", .want = true },
+        .{ .pattern = "mcp_my-srv_tool_0123456789abcdef", .value = "mcp_my-srv_tool_0123456789abcdef", .want = true },
+        .{ .pattern = "mcp_my-srv_tool_0123456789abcdef", .value = "xmcp_my-srv_tool_0123456789abcdefx", .want = false },
+        .{ .pattern = "Read|mcp_my-srv_tool", .value = "mcp_my-srv_tool", .want = true },
+        .{ .pattern = "mcp_.*|my-tool", .value = "my-tool", .want = true },
+        .{ .pattern = "mcp_.*|my-tool", .value = "mcp_other", .want = false },
+        .{ .pattern = "^mcp_my-srv_tool$", .value = "mcp_my-srv_tool", .want = false },
+        .{ .pattern = "(my-tool)", .value = "my-tool", .want = false },
+    }) |case| {
+        var matcher = try compile(alloc, case.pattern);
+        defer matcher.deinit(alloc);
+        try std.testing.expectEqual(case.want, matcher.spellsExact(case.value));
+    }
 }

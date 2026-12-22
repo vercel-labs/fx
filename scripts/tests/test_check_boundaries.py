@@ -91,6 +91,8 @@ NAMED_FILES = (
     "benchmarks/approval_review.zig",
     # The std-only regex front door that src/hooks/match.zig imports.
     "src/core/regex/regex.zig",
+    # The native hooks host front door checked alongside src/hooks.
+    "src/core/hooks_host/hooks_host.zig",
     # The files an own-imports rule allows besides its own, each of which
     # must be in the tree.
     *dict.fromkeys(path for rules in check_boundaries.RULES.values() for rule in rules if isinstance(rule, check_boundaries.OwnImports) for path in rule.paths),
@@ -692,6 +694,37 @@ class OwnImportsTests(unittest.TestCase):
         result = repo.check("hooks")
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn(b'src/core/regex/regex.zig:3:     std.debug.print("x", .{});', result.stderr)
+
+    def test_hooks_host_front_door_and_shared_helper_scan(self) -> None:
+        repo = Repo(self)
+        repo.write({
+            "src/core/hooks_host/hooks_host.zig": 'pub const process = @import("process.zig");\n',
+            "src/core/hooks_host/process.zig": 'const std = @import("std");\ntest "t" { _ = std.Io.Dir.createFileAbsolute; }\n',
+            "src/core/app/caller.zig": 'const hooks_host = @import("../hooks_host/hooks_host.zig");\n',
+        })
+        result = repo.check("hooks")
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        # Outside code may not bypass hooks_host.zig.
+        repo.write({"src/core/app/caller.zig": 'const process = @import("../hooks_host/process.zig");\n'})
+        result = repo.check("hooks")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn(b'src/core/app/caller.zig:1:@import("../hooks_host/process.zig")', result.stderr)
+
+        # Banned direct OS helpers and re-exported test helpers fail outside tests.
+        repo.write({"src/core/app/caller.zig": 'const hooks_host = @import("../hooks_host/hooks_host.zig");\n'})
+        for snippet in (
+            'const std = @import("std");\nfn f() void { _ = std.c.wait4; }\n',
+            'const std = @import("std");\nfn f() void { _ = std.posix.system.wait4; }\n',
+            'const std = @import("std");\nfn f() void { _ = std.Io.Dir.createFileAbsolute; }\n',
+            'const std = @import("std");\nfn f() void { _ = std.Io.Dir.renameAbsolute; }\n',
+            'pub const test_signal = @import("../shared/testing_hook_signal.zig");\n',
+        ):
+            with self.subTest(snippet=snippet):
+                repo.write({"src/core/hooks_host/process.zig": snippet})
+                result = repo.check("hooks")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(b"hooks_host must reuse shared/io.zig and shared/process_group.zig", result.stderr)
 
 
 class NoReachTests(unittest.TestCase):

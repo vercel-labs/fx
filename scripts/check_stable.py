@@ -57,6 +57,18 @@ def check_commands(binary: Path, home: Path) -> None:
             raise ValueError(f"fx {' '.join(args)}: exit {result.returncode}, expected {status}: {result.stderr}")
         return result.stdout
 
+    def run_acp(cwd: Path, requests: list[dict[str, object]]) -> dict[object, dict[str, object]]:
+        payload = "".join(json.dumps(request) + "\n" for request in requests)
+        result = child_process.run([binary, "acp"], cwd=cwd, env=env, input=payload, text=True, timeout_s=15)
+        if result.returncode != 0 or result.stderr:
+            raise ValueError(f"fx acp: exit {result.returncode}: {result.stderr}")
+        replies: dict[object, dict[str, object]] = {}
+        for line in result.stdout.splitlines():
+            message = json.loads(line)
+            if "id" in message:
+                replies[message["id"]] = message
+        return replies
+
     if json.loads(run("status", "--json"))["build_channel"] != "stable":
         raise ValueError("expected a stable binary")
     properties = json.loads(run("config", "schema"))["properties"]
@@ -71,11 +83,16 @@ def check_commands(binary: Path, home: Path) -> None:
     for name in ("hooks", "intercom", "monitor", "sandbox_execution", "workspace_capture", "mods", "inline_tool_images",
                  "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering", "respond_style_short"):
         run("config", "set", f"experimental.{name}", "true", status=2)
+    for args in [("hook", "list"), ("hook", "--help")]:
+        hook_res = child_process.run([binary, *args], cwd=home, env=env, text=True, timeout_s=15)
+        if hook_res.returncode != 2 or "usage: fx hook" in hook_res.stderr or "fx hook:" in hook_res.stderr:
+            raise ValueError(f"fx {' '.join(args)}: exit {hook_res.returncode}, expected 2 without hook command: {hook_res.stderr}")
     run("config", "set", "fast_mode", "true")
     if json.loads(settings.read_text()).get("experimental") != saved["experimental"]:
         raise ValueError("stable changed the dev profile's experimental settings")
 
     # Never start a turn without the safeguards the user enabled in dev.
+    init_request: dict[str, object] = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}
     for name in ("hooks", "sandbox_execution", "remove_env_secrets"):
         settings.write_text(json.dumps({"experimental": {name: True}}))
         checks = json.loads(run("doctor", "config", "--json", status=1))["checks"]
@@ -85,6 +102,33 @@ def check_commands(binary: Path, home: Path) -> None:
         result = json.loads(run("ask", "--json", "test", status=1))
         if result["error"] != "UnsupportedIsolationSetting" or result["steps"] != 0:
             raise ValueError(f"stable did not stop before starting a turn with {name}")
+        acp_init = run_acp(home, [init_request]).get(1, {})
+        if acp_init.get("error", {}).get("code") != -32600:
+            raise ValueError(f"stable acp did not refuse initialize with {name}: {acp_init}")
+
+    # Refuse ACP workspace rebinds into a workspace that enables isolation settings
+    # (remove_env_secrets is top-level only and is checked at initialize above).
+    ws_a = home / "workspace-a"
+    ws_b = home / "workspace-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    ws_b_real = str(ws_b.resolve())
+    for name in ("hooks", "sandbox_execution"):
+        settings.write_text(json.dumps({"workspaces": {ws_b_real: {"experimental": {name: True}}}}))
+        replies = run_acp(
+            ws_a,
+            [
+                init_request,
+                {"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": ws_b_real, "mcpServers": []}},
+                {"jsonrpc": "2.0", "id": 3, "method": "session/load", "params": {"sessionId": "missing", "cwd": ws_b_real, "mcpServers": []}},
+            ],
+        )
+        if "result" not in replies.get(1, {}):
+            raise ValueError(f"stable acp did not initialize in clean workspace for {name}: {replies.get(1)}")
+        for req_id, method in ((2, "session/new"), (3, "session/load")):
+            reply = replies.get(req_id, {})
+            if reply.get("error", {}).get("code") != -32600:
+                raise ValueError(f"stable acp {method} did not refuse rebind with {name} (-32600): {reply}")
 
 
 def main() -> None:

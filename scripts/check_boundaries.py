@@ -718,6 +718,18 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "The regex front door that hooks import does no I/O of its own: no files, processes, threads, clocks, random numbers, printing, or mutable globals outside its tests:",
             globals=True,
         ),
+        FrontDoor("src/core/hooks_host", "hooks_host.zig", "Only src/core/hooks_host/hooks_host.zig may be imported from outside hooks_host:"),
+        Scan(
+            "src/core/hooks_host",
+            (
+                r"std\.(?:posix\.system|c)\.wait4",
+                r"createFileAbsolute",
+                r"renameAbsolute",
+                r"pub\s+const\s+(?:test_signal|testing_hook_signal)\b",
+            ),
+            "hooks_host must reuse shared/io.zig and shared/process_group.zig and keep test helpers private:",
+            outside_tests=True,
+        ),
     ),
     "indexer": (
         FrontDoor("src/core/indexer", "indexer.zig", "Only src/core/indexer/indexer.zig may be imported from outside the indexer:"),

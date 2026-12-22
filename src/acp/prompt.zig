@@ -134,6 +134,15 @@ const ToolExecutionResult = agent_runtime.ToolExecutionResult;
 pub const TerminalOutcome = union(enum) {
     stop_reason: acp_types.StopReason,
     rpc_error: jsonrpc.RpcError,
+    /// An RPC error whose `message` slice is owned by the prompt caller's allocator.
+    owned_rpc_error: jsonrpc.RpcError,
+
+    pub fn deinit(self: TerminalOutcome, alloc: Allocator) void {
+        switch (self) {
+            .owned_rpc_error => |rpc_error| alloc.free(rpc_error.message),
+            .stop_reason, .rpc_error => {},
+        }
+    }
 };
 
 fn promptInputFailure(err: anyerror) anyerror!TerminalOutcome {
@@ -650,6 +659,14 @@ const AcpContext = struct {
     /// lock when it starts. Null for a prompt's own context, which reads the
     /// session's: a prompt and a switch of the provider never overlap.
     route: ?*ModelRoute = null,
+    /// Whether this prompt continues a recovered turn (skipping fresh title generation).
+    title_recovery: bool = false,
+    /// Whether `maybeStartAcpTitleTask` started a title task after `UserPromptSubmit` admitted the prompt.
+    title_task_started: bool = false,
+    /// Whether `onPromptAdmitted` ran for this turn.
+    prompt_admitted: bool = false,
+    /// True for a fresh root user prompt so a blocked or cancelled `UserPromptSubmit` suppresses `session_info_update`.
+    gate_session_info_on_admission: bool = false,
 
     /// What this turn reads of the session's model route.
     fn routeView(self: *const AcpContext, session: *const server.ActiveSessionState) RouteView {
@@ -2484,6 +2501,26 @@ fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_str
     sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
 }
 
+fn compactBlockedOutcome(alloc: Allocator, notice: []const u8, stopped_by_changed_hook: bool) TerminalOutcome {
+    if (stopped_by_changed_hook and notice.len > 0) {
+        if (alloc.dupe(u8, notice)) |owned_message| {
+            return .{ .owned_rpc_error = .{
+                .code = ErrorCode.invalid_request,
+                .message = owned_message,
+            } };
+        } else |_| {
+            // Fall back to the static message when duplicating the notice runs out of memory.
+        }
+    }
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_request,
+        .message = if (stopped_by_changed_hook)
+            "Compaction stopped because a hook file changed since you trusted this folder."
+        else
+            "Compaction blocked by hook.",
+    } };
+}
+
 fn handleManualCompact(
     state: *server.ServerState,
     alloc: Allocator,
@@ -2576,7 +2613,7 @@ fn handleManualCompact(
     };
     defer summary_model.deinit();
 
-    if (comptime experiment_build.included and !host_target.is_wasm) {
+    if (comptime experiment_build.native and !host_target.is_wasm) {
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
     var user_hooks = runtime_user_hooks.TurnHooks.init(.{
@@ -2597,10 +2634,7 @@ fn handleManualCompact(
         deps.pushHookNotice(.warning, notice) catch |err| {
             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
         };
-        return .{ .rpc_error = .{
-            .code = ErrorCode.invalid_request,
-            .message = "Compaction blocked by hook.",
-        } };
+        return compactBlockedOutcome(alloc, notice, pre_compact.stopped_by_changed_hook);
     }
 
     const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
@@ -2850,15 +2884,16 @@ const PromptExitScope = struct {
     sign_in: ?*TurnSignIn = null,
     first_grants: ?[]types.PermissionGrant = null,
     dynamic_tool_arena: ?*std.heap.ArenaAllocator = null,
-    complete_title_task: bool = false,
     /// The prompter this turn lent its session's commands' `fx mcp call`.
     mcp_call_turn: ?*BridgeTurnAsker = null,
 
     noinline fn release(self: *const PromptExitScope) void {
         // First: a question of the turn uses the turn's context and observer.
         if (self.mcp_call_turn) |asker| asker.end();
-        if (self.complete_title_task and self.session.title_task != null) {
-            completeAcpTitleTask(self.state, self.session);
+        if (self.ctx) |ctx| {
+            if (ctx.title_task_started and self.session.title_task != null) {
+                completeAcpTitleTask(self.state, self.session);
+            }
         }
         if (self.dynamic_tool_arena) |arena| arena.deinit();
         if (self.first_grants) |grants| types.freePermissionGrantSlice(self.alloc, grants);
@@ -3297,8 +3332,8 @@ pub fn handlePromptWithInputId(
             .rules = try types.dupePermissionRuleSet(toolbox_arena, permissions.mcpRules(ctx.permissionMode(), session.permission_rules)),
         };
     };
-    maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
-    scope.complete_title_task = true;
+    ctx.title_recovery = recovery_checkpoint != null;
+    ctx.gate_session_info_on_admission = recovery_checkpoint == null and recovery_resume == null and prompt_author == .user;
     scope.unused_v2_input_id = null;
     const first_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &deps, null, .{
         .view = state.lifecycle_view,
@@ -3387,8 +3422,10 @@ fn endPrompt(
         return outcome;
     }
     prompt_input.retainImageSnapshots();
-    completeAcpTitleTask(state, session);
-    try sessions.sendActiveSessionInfoUpdate(state, alloc);
+    if (ctx.title_task_started) completeAcpTitleTask(state, session);
+    if (!ctx.gate_session_info_on_admission or ctx.prompt_admitted) {
+        try sessions.sendActiveSessionInfoUpdate(state, alloc);
+    }
     try sessions.sendActiveSessionUsageUpdate(state, alloc);
 
     // A steer's interrupt the turn finished before reaching is not a cancel.
@@ -4291,8 +4328,10 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .context_registry = ctx.state.cfg.context_registry,
         .context_enabled = ctx.state.context_enabled,
         .finalize_turn = finalizeTurn,
+        .on_prompt_admitted = onPromptAdmitted,
         .take_steering_boundary = takeSteeringBoundary,
         .turn_handed_off = turnHandedOff,
+        .turn_ends_by_explicit_cancel = turnEndsByExplicitCancel,
         // The web core's host keeps its steering queue, so the core asks it
         // while a reply streams whether a steer should cut it short.
         .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
@@ -4365,6 +4404,46 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     };
     if (ctx.state.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
     return deps;
+}
+
+/// Starts background title generation once `UserPromptSubmit` admits `prompt`,
+/// using the admitted (possibly rewritten) prompt text.
+fn onPromptAdmitted(raw_ctx: *anyopaque, prompt: []const u8) void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.prompt_admitted = true;
+    const session = if (ctx.state.active_session) |*active| active else return;
+    const had_task = session.title_task != null;
+    maybeStartAcpTitleTask(ctx.state, session, prompt, ctx.title_recovery, ctx.observer);
+    if (!had_task and session.title_task != null) {
+        ctx.title_task_started = true;
+    }
+}
+
+/// Whether the active turn ended because the client explicitly cancelled it
+/// (`session/cancel` or `$/cancel_request`), never EOF, `session/close`, or a steer.
+fn turnEndsByExplicitCancel(raw_ctx: *anyopaque, _: u64) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const session = if (ctx.state.active_session) |*active| active else return false;
+    return session.explicit_cancel.load(.acquire);
+}
+
+test "ACP prompt admission and explicit cancel callbacks track context and session state" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    const deps = agentRuntimeDeps(&ctx);
+
+    try std.testing.expect(!ctx.prompt_admitted);
+    try std.testing.expect(!ctx.title_task_started);
+    deps.on_prompt_admitted.?(deps.ctx, "admitted prompt");
+    try std.testing.expect(ctx.prompt_admitted);
+    // Unit tests do not spawn a network title task, so title_task_started stays false.
+    try std.testing.expect(!ctx.title_task_started);
+
+    try std.testing.expect(!deps.turn_ends_by_explicit_cancel.?(deps.ctx, 1));
+    if (state.active_session) |*session| session.explicit_cancel.store(true, .release);
+    try std.testing.expect(deps.turn_ends_by_explicit_cancel.?(deps.ctx, 1));
 }
 
 /// The permission mode at this tool step, so a mode the client chose during
@@ -5181,6 +5260,17 @@ fn askAcpPermission(
         "session/request_permission",
         params.writer.buffered(),
     );
+    if (comptime experiment_build.native and !host_target.is_wasm) {
+        if (ctx.state.active_session) |*session| {
+            var lifecycle = server.connectionLifecycle(ctx.state, session, alloc);
+            lifecycle.permission_mode = permissions.permissionModeLabel(ctx.permissionMode());
+            runtime_user_hooks.notification(
+                lifecycle,
+                "permission_prompt",
+                "fx needs your permission to continue",
+            );
+        }
+    }
     if (question_started) {
         question_started = false;
         bridge.?.lease.questionShown();
@@ -7521,7 +7611,7 @@ test "ACP ends a turn stopped at the crash-loop guard with the notice and its co
             try std.testing.expect(rpc_error.data.?.model == null);
             try std.testing.expect(rpc_error.data.?.capability == null);
         },
-        .stop_reason => return error.UnexpectedStopReason,
+        .stop_reason, .owned_rpc_error => return error.UnexpectedStopReason,
     }
 }
 
@@ -7532,7 +7622,7 @@ test "ACP ends a turn whose compaction could not confirm its save by telling the
             try std.testing.expectEqual(ErrorCode.internal_error, rpc_error.code);
             try std.testing.expectEqualStrings("Compaction could not confirm saved context. Reopen the session before retrying.", rpc_error.message);
         },
-        .stop_reason => return error.UnexpectedStopReason,
+        .stop_reason, .owned_rpc_error => return error.UnexpectedStopReason,
     }
 }
 
@@ -7551,10 +7641,30 @@ test "ACP maps selected-model image capability failures to one stable error" {
                     rpc_error.message,
                 );
             },
-            .stop_reason => return error.UnexpectedStopReason,
+            .stop_reason, .owned_rpc_error => return error.UnexpectedStopReason,
         }
     }
     try std.testing.expectError(error.OutOfMemory, promptExecutionFailure(error.OutOfMemory));
+}
+
+test "compactBlockedOutcome copies changed-hook notice into owned RPC error and falls back cleanly" {
+    const alloc = std.testing.allocator;
+    const detail = "Compaction stopped: hook pre-c changed since you trusted this folder.";
+    const changed = compactBlockedOutcome(alloc, detail, true);
+    defer changed.deinit(alloc);
+    try std.testing.expectEqual(ErrorCode.invalid_request, changed.owned_rpc_error.code);
+    try std.testing.expectEqualStrings(detail, changed.owned_rpc_error.message);
+
+    const blocked = compactBlockedOutcome(alloc, "A hook blocked this compaction: nope", false);
+    defer blocked.deinit(alloc);
+    try std.testing.expectEqual(ErrorCode.invalid_request, blocked.rpc_error.code);
+    try std.testing.expectEqualStrings("Compaction blocked by hook.", blocked.rpc_error.message);
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    const oom = compactBlockedOutcome(failing.allocator(), detail, true);
+    defer oom.deinit(failing.allocator());
+    try std.testing.expectEqual(ErrorCode.invalid_request, oom.rpc_error.code);
+    try std.testing.expectEqualStrings("Compaction stopped because a hook file changed since you trusted this folder.", oom.rpc_error.message);
 }
 
 test "provider terminal status maps only terminal outcomes" {

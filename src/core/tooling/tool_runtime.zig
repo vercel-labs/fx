@@ -30,7 +30,7 @@ const token_pass_team = @import("../gateway/token_pass_team.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
-const hooks = @import("../hooks/hooks.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -315,8 +315,8 @@ pub const Context = struct {
     /// How a host that is not the terminal puts questions to the user, such
     /// as an ACP client's form. Null when the host has no way.
     question_asker: ?tool_dispatch.QuestionAsker = null,
-    lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
-    lifecycle_scope: hooks.Scope = .{
+    lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
+    lifecycle_scope: runtime_lifecycle.Scope = .{
         .kind = .interactive,
         .workspace_root = "",
     },

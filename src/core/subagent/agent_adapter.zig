@@ -24,7 +24,6 @@ const permissions = @import("../permissions/permissions.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const hooks = @import("../hooks/hooks.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -72,7 +71,7 @@ pub const Config = struct {
     context_registry: context_contract.Registry,
     context_enabled: bool,
     project_context: []const u8 = "",
-    lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
+    lifecycle_view: runtime_lifecycle.RuntimeView = runtime_lifecycle.RuntimeView.empty(),
     /// The parent's capture target while `experimental.workspace_capture` is
     /// on; the child's own session receives its captures (D98).
     workspace_capture: ?turn_capture.Target = null,

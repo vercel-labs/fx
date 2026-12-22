@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_areas = @import("../cli/doctor_areas.zig");
 const agents = @import("../agents/agents.zig");
@@ -397,6 +398,9 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         defer report.deinit(app.alloc);
         releaseTerminalNamed(App, app);
         if (hung_up) {
+            if (comptime experiment_build.native and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                if (app.user_hooks) |*rt| rt.markInterruptedExit();
+            }
             app_needs_deinit = false;
             if (comptime cooperative) {
                 app.deinit();

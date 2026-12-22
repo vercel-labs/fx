@@ -189,7 +189,18 @@ pub const supervisor_stop_signal = std.posix.SIG.USR1;
 pub const Owner = u32;
 
 /// Owners fit the list's entries, which keep 28 bits for them.
-pub const owner_limit: Owner = 1 << 28;
+const owner_limit: Owner = 1 << 28;
+
+/// The counter `newOwner` takes from. It starts at 1, so no runtime gets 0.
+var owner_counter: std.atomic.Value(u32) = .init(1);
+
+/// Gives a runtime an owner that no other runtime in this process has. Never 0.
+pub fn newOwner() Owner {
+    while (true) {
+        const owner = owner_counter.fetchAdd(1, .monotonic) % owner_limit;
+        if (owner != 0) return owner;
+    }
+}
 
 /// What a start asks of the door besides `std.process.spawn`'s options.
 pub const How = struct {
@@ -369,6 +380,43 @@ pub fn reapIfExited(child: *std.process.Child, slot: Slot) error{WaitFailed}!?st
     if (builtin.is_test) if (test_before_reap) |hook| hook(pid);
     const reaped = child_wait.reapExited(child) catch return error.WaitFailed;
     return reaped orelse error.WaitFailed;
+}
+
+/// Like `reapIfExited`, for a child that leads a process group of its own
+/// (`pgid = 0`): once the child exits, kills whatever remains in its group
+/// while the kernel still holds its pid and the child stays listed, then ends
+/// its listing and reaps it. A child already collected by the kernel under an
+/// inherited ignored SIGCHLD is never signalled by group: it loses its listing
+/// and its id, and fails with `error.WaitFailed`.
+pub fn reapIfExitedKillingGroup(child: *std.process.Child, slot: Slot) error{WaitFailed}!?std.process.Child.Term {
+    if (comptime !can_start) {
+        release(slot);
+        return error.WaitFailed;
+    }
+    const pid = child.id orelse {
+        release(slot);
+        return error.WaitFailed;
+    };
+    if (process_tree.childIsRunning(pid)) return null;
+    if (!process_tree.exitedChildIsUncollected(pid)) {
+        release(slot);
+        child.id = null;
+        return error.WaitFailed;
+    }
+    std.debug.assert(stopOf(slot.value) == .group);
+    killGroup(pid);
+    release(slot);
+    if (builtin.is_test) if (test_before_reap) |hook| hook(pid);
+    // `slot` is already released, so clear `child.id` on failure before returning
+    // `error.WaitFailed` so callers never follow up with `killAndReap`.
+    const reaped = child_wait.reapExited(child) catch {
+        child.id = null;
+        return error.WaitFailed;
+    };
+    return reaped orelse {
+        child.id = null;
+        return error.WaitFailed;
+    };
 }
 
 /// How often `waitWithDeadline` looks at the child.
@@ -906,6 +954,12 @@ fn actionOf(handler: ?std.posix.Sigaction.handler_fn) std.posix.Sigaction {
     return .{ .handler = .{ .handler = handler }, .mask = std.posix.sigemptyset(), .flags = 0 };
 }
 
+/// Whether fx's end has begun, either from a stop pass or an ending signal
+/// taken by the forwarder.
+pub fn isStopping() bool {
+    return stopBegun();
+}
+
 fn stopBegun() bool {
     return door.load(.seq_cst) & door_stopping != 0 or pending.load(.seq_cst) != 0;
 }
@@ -979,6 +1033,33 @@ fn endBySignal(sig: std.posix.SIG) noreturn {
     std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
 }
 
+/// Async-signal-safe termination: marks the door as stopping, kills every
+/// listed child that a signal stops, restores `sig` to its default action,
+/// unblocks `sig` on the calling thread, re-raises it, and falls back to
+/// `_exit(128 + sig)`. Preserves `errno` around those calls. Allocates
+/// nothing, takes no lock, and writes no trace.
+pub fn stopAndEndBySignal(sig: std.posix.SIG) noreturn {
+    const saved_errno: if (builtin.link_libc) c_int else void = if (comptime builtin.link_libc) std.c._errno().* else {};
+    _ = door.fetchOr(door_stopping, .seq_cst);
+    killLive();
+    const default = actionOf(std.posix.SIG.DFL);
+    std.posix.sigaction(sig, &default, null);
+    var unblock = std.posix.sigemptyset();
+    std.posix.sigaddset(&unblock, sig);
+    if (comptime builtin.link_libc) {
+        var previous: std.c.sigset_t = undefined;
+        _ = std.c.pthread_sigmask(std.c.SIG.UNBLOCK, &unblock, &previous);
+        // Restore before raise because defer does not run on a noreturn exit.
+        std.c._errno().* = saved_errno;
+    } else {
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
+    }
+    _ = std.c.raise(sig);
+    // Reached only when the signal could not end fx: end with the status it
+    // gives.
+    std.c._exit(128 + @as(c_int, @intCast(@backingInt(sig))));
+}
+
 fn stopAllAtExit() callconv(.c) void {
     stopAll();
 }
@@ -1020,7 +1101,8 @@ fn forget(io: std.Io, child: *std.process.Child) void {
     child.id = null;
 }
 
-fn closePipes(io: std.Io, child: *std.process.Child) void {
+/// Closes any open stdio pipes on `child` and clears their handles to null.
+pub fn closePipes(io: std.Io, child: *std.process.Child) void {
     if (child.stdin) |file| file.close(io);
     if (child.stdout) |file| file.close(io);
     if (child.stderr) |file| file.close(io);
@@ -2159,4 +2241,144 @@ test "every child the door starts gets the close signals at their default, and f
         // `handler` is an untagged C union, so compare the handler pointer.
         try std.testing.expect(now.handler.handler == std.posix.SIG.IGN);
     }
+}
+
+const test_wait_timeout_ms: i64 = 10_000;
+const test_grandchild_eof_timeout_ms: i32 = 10_000;
+
+test "isStopping reflects whether fx's end has begun" {
+    try std.testing.expect(!isStopping());
+    defer resetStopForTest();
+    stopAll();
+    try std.testing.expect(isStopping());
+}
+
+test "killAll ends the group of a sleeping hook, which then reports a signal" {
+    if (comptime !can_start) return error.SkipZigTest;
+    const io = std.testing.io;
+    const owner = newOwner();
+    try std.testing.expect(owner != 0);
+    var spawned = try spawn(io, sleeperOptions(0), .{ .owner = owner });
+    defer release(spawned.slot);
+    killTurnChildren();
+    try expectEndedBy(io, &spawned.child, .KILL);
+}
+
+test "killOwned ends only the groups of its owner" {
+    if (comptime !can_start) return error.SkipZigTest;
+    const io = std.testing.io;
+    const owner_a = newOwner();
+    const owner_b = newOwner();
+    try std.testing.expect(owner_a != 0 and owner_b != 0 and owner_a != owner_b);
+    var a = try spawn(io, sleeperOptions(0), .{ .owner = owner_a });
+    defer release(a.slot);
+    var b = try spawn(io, sleeperOptions(0), .{ .owner = owner_b });
+    defer release(b.slot);
+
+    killOwned(owner_a);
+    try expectEndedBy(io, &a.child, .KILL);
+    // kill(2) sends SIGKILL before it returns, so had killOwned reached b, b would end by SIGKILL, not by
+    // the SIGTERM sent now. The exit signal proves it without a wait on the clock.
+    _ = std.c.kill(-b.child.id.?, std.c.SIG.TERM);
+    try expectEndedBy(io, &b.child, .TERM);
+}
+
+test "reapIfExitedKillingGroup kills a stdio-redirected grandchild when the leader exits 0" {
+    if (comptime !can_start) return error.SkipZigTest;
+    const io = std.testing.io;
+    // The child and its grandchild inherit the pipe's write end, so the pipe
+    // reaches EOF only once the grandchild dies, even with stdio redirected to /dev/null.
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    var write_open = true;
+    defer if (write_open) {
+        _ = std.c.close(fds[1]);
+    };
+
+    const spawned = try spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "sleep 20 >/dev/null 2>&1 </dev/null & echo $!" },
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .pgid = 0,
+    }, .{ .owner = newOwner() });
+    var child = spawned.child;
+    const pid = child.id.?;
+    var group_ended = false;
+    var member: std.posix.pid_t = 0;
+    defer {
+        killAndReap(&child, spawned.slot, "test reapIfExitedKillingGroup");
+        closePipes(io, &child);
+        // Cleanup on failure only: while the witness pipe stays open, the grandchild still runs.
+        if (!group_ended and member > 0) std.posix.kill(member, .KILL) catch {};
+    }
+
+    var line: [32]u8 = undefined;
+    var line_len: usize = 0;
+    const out_fd = child.stdout.?.handle;
+    while (line_len < line.len) {
+        const n = try std.posix.read(out_fd, line[line_len..]);
+        if (n == 0) break;
+        line_len += n;
+    }
+    member = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line[0..line_len], " \r\n"), 10);
+    closePipes(io, &child);
+    try std.testing.expect(child.stdout == null);
+
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_wait_timeout_ms;
+    const term = while (true) {
+        if (try reapIfExitedKillingGroup(&child, spawned.slot)) |t| break t;
+        if (io_mod.awakeMilliTimestamp() > deadline_ms) return error.ChildNeverExited;
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    };
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+    try std.testing.expect(child.id == null);
+    try std.testing.expect(!isListed(pid));
+
+    _ = std.c.close(fds[1]);
+    write_open = false;
+    const poll_once = @import("poll_once.zig");
+    var poll_fds = [_]std.posix.pollfd{.{ .fd = fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    group_ended = while (true) switch (try poll_once.pollOnce(&poll_fds, test_grandchild_eof_timeout_ms)) {
+        .ready => break true,
+        .timed_out => break false,
+        .interrupted => {},
+    };
+    try std.testing.expect(group_ended);
+    var byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(fds[0], &byte));
+}
+
+test "reapIfExitedKillingGroup returns WaitFailed without signaling the group under ignored SIGCHLD" {
+    if (comptime !can_start) return error.SkipZigTest;
+    const io = std.testing.io;
+    group_kills.store(0, .seq_cst);
+    test_group_kill = countGroupKill;
+    defer test_group_kill = null;
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+
+    const spawned = try spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    }, .{ .owner = newOwner() });
+    var child = spawned.child;
+    const pid = child.id.?;
+    defer release(spawned.slot);
+
+    const deadline_ms = io_mod.awakeMilliTimestamp() + test_wait_timeout_ms;
+    while (process_tree.childIsRunning(pid)) {
+        if (io_mod.awakeMilliTimestamp() > deadline_ms) return error.ChildNeverExited;
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expectError(error.WaitFailed, reapIfExitedKillingGroup(&child, spawned.slot));
+    try std.testing.expect(child.id == null);
+    try std.testing.expect(!isListed(pid));
+    try std.testing.expectEqual(@as(usize, 0), group_kills.load(.seq_cst));
 }

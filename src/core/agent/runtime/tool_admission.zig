@@ -113,6 +113,25 @@ pub const TurnReviewCache = struct {
         }
     }
 
+    /// Removes any cached hold for `call` and frees its owned rationale.
+    /// Callers holding a `PermissionOutcome` returned by `cached` must finish
+    /// reading its borrowed `rationale` before calling `remove`.
+    pub fn remove(self: *TurnReviewCache, alloc: Allocator, call: ToolCall) void {
+        const exact_id = permissionActionId(call);
+        var i: usize = 0;
+        while (i < self.holds.items.len) {
+            if (std.mem.eql(u8, &self.holds.items[i].exact_id, &exact_id)) {
+                const entry = self.holds.swapRemove(i);
+                switch (entry.detail) {
+                    .caution => |caution| alloc.free(caution.rationale),
+                    .evidence_incomplete => {},
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Whether the turn may still send an action to the reviewer.
     pub fn reviewAttemptAvailable(self: *const TurnReviewCache) bool {
         return self.unavailable_reviews < max_turn_unavailable_reviews;
@@ -1261,6 +1280,7 @@ fn permissionOutcomeSource(
 ) []const u8 {
     if (outcome.tool_failure != null) return "tool_failure";
     if (outcome.decision.isDenied()) return "denied";
+    if (outcome.approval_source == .hook) return "hook";
     if (outcome.execution_authority) |authority| {
         switch (authority) {
             .ordinary => {},
@@ -1903,4 +1923,58 @@ test "a safety review's wait shows as a warning and its resend as a live line th
     try std.testing.expectEqual(types.RouteRecoveryStatusTone.live, shown[1].tone());
     try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", shown[1].text.slice());
     try std.testing.expectEqual(@as(usize, 2), shown[1].attempt);
+}
+
+test "turn review cache remove evicts matching holds and frees rationale" {
+    const alloc = std.testing.allocator;
+    var cache: TurnReviewCache = .{};
+    defer cache.deinit(alloc);
+    const caution_call = ToolCall{
+        .id = "c1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"rm -rf tmp\"}",
+    };
+    const same_call = ToolCall{
+        .id = "c1-retry",
+        .name = "shell",
+        .arguments_json = caution_call.arguments_json,
+    };
+    const other_call = ToolCall{
+        .id = "c2",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"ls\"}",
+    };
+    try cache.remember(alloc, caution_call, .{
+        .decision = .deny,
+        .denial_reason = .review_caution,
+        .auto_review_result = .{
+            .risk = .high,
+            .decision = .caution,
+            .rationale = "Owned rationale string.",
+        },
+    });
+    try cache.remember(alloc, other_call, .{
+        .decision = .deny,
+        .denial_reason = .review_evidence_incomplete,
+    });
+    cache.remove(alloc, same_call);
+    try std.testing.expect(cache.cached(caution_call) == null);
+    try std.testing.expect(cache.cached(other_call) != null);
+    cache.remove(alloc, other_call);
+    try std.testing.expect(cache.cached(other_call) == null);
+}
+
+test "permissionOutcomeSource labels hook approvals as hook" {
+    try std.testing.expectEqualStrings("hook", permissionOutcomeSource(.{
+        .decision = .once,
+        .approval_source = .hook,
+    }, .ask, 0));
+    try std.testing.expectEqualStrings("denied", permissionOutcomeSource(.{
+        .decision = .deny,
+        .approval_source = .hook,
+    }, .ask, 0));
+    try std.testing.expectEqualStrings("interactive_or_rule", permissionOutcomeSource(.{
+        .decision = .once,
+        .approval_source = .human,
+    }, .ask, 0));
 }

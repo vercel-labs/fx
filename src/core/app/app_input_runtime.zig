@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const experiment_build = @import("../config/experiment_build.zig");
+const host_target = @import("../hosts/target.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_c_byte: u8 = 3;
@@ -3066,6 +3068,9 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.gestures = transition.next;
             if (transition.result == .activated) {
                 debug_trace.logf("shutdown", "ctrl_c_exit_activated", .{});
+                if (comptime experiment_build.native and !host_target.is_wasm and @hasField(App, "user_hooks")) {
+                    if (app.user_hooks) |*rt| rt.markInterruptedExit();
+                }
                 app_agents_runtime.Runtime(App).decideExit(app, agent);
                 return;
             }

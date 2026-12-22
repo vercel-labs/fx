@@ -420,6 +420,10 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
     defer if (client_system_prompt) |text| alloc.free(text);
     var workspace = workspace_binding.prepare(state, alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedIsolationSetting => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = workspace_binding.prepareErrorMessage(err),
+        }),
         else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = workspace_binding.prepareErrorMessage(err),
@@ -890,6 +894,10 @@ fn handleRestoreSession(
     var gone_cwd: ?[]const u8 = null;
     var workspace = workspace_binding.prepare(state, alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.UnsupportedIsolationSetting => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = workspace_binding.prepareErrorMessage(err),
+        }),
         error.CwdMissing => missing: {
             gone_cwd = requestCwd(parsed.value) orelse return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_params,
@@ -898,6 +906,10 @@ fn handleRestoreSession(
             debug_trace.logf("acp", "event=restore_cwd_missing bytes={d}", .{gone_cwd.?.len});
             break :missing workspace_binding.prepareLaunchFolder(state, alloc) catch |launch_err| switch (launch_err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.UnsupportedIsolationSetting => return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_request,
+                    .message = workspace_binding.prepareErrorMessage(launch_err),
+                }),
                 else => return state.writer.writeError(alloc, msg.id, .{
                     .code = ErrorCode.invalid_params,
                     .message = workspace_binding.prepareErrorMessage(launch_err),
