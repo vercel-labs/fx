@@ -251,6 +251,7 @@ pub const Context = struct {
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     command_replay_unavailable: bool = false,
+    has_trailing_ready_call: bool = false,
     tracker: ?*change_tracker.ChangeTracker = null,
     mcp_ctx: ?*anyopaque = null,
     mcp_has_tool: ?tool_mcp_runtime.HasToolFn = null,
@@ -555,6 +556,7 @@ pub fn executeToolCallAuthorized(
     execution_ctx.command_timeout_started_ms = request.command_timeout_started_ms;
     execution_ctx.command_replay_capture = request.command_replay_capture;
     execution_ctx.command_replay_unavailable = request.command_replay_unavailable;
+    execution_ctx.has_trailing_ready_call = request.has_trailing_ready_call;
 
     const started_at_ms = io_mod.milliTimestamp();
     // The trace lists the call while it runs; its tool record comes when it
@@ -1474,11 +1476,7 @@ fn missingToolTexts(arena: Allocator, tool: []const u8, mcp_tool: ?types.McpTool
     return .{ .model = model.model, .display = display };
 }
 
-/// What a subagent hears for an MCP tool its view of the session's servers no
-/// longer holds: the cause, not that the tool is missing.
-fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
-    return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), tool_mcp_runtime.servers_changed_reason });
-}
+const staleViewRefusalTexts = tool_mcp_runtime.staleViewRefusalTexts;
 
 /// Whether this run's MCP view is one the session's servers have changed
 /// under since it was given.
@@ -2095,6 +2093,7 @@ const DispatchMetadata = struct {
     command_result_json: ?[]const u8 = null,
     display_output: ?[]u8 = null,
     status_detail: ?[]u8 = null,
+    yielded_for_steering: bool = false,
 
     fn attach(self: *DispatchMetadata, ctx: *tool_dispatch.DispatchContext) void {
         ctx.model_content_kind_sink = &self.model_content_kind;
@@ -2105,6 +2104,7 @@ const DispatchMetadata = struct {
         ctx.command_result_json_sink = &self.command_result_json;
         ctx.display_output_sink = &self.display_output;
         ctx.status_detail_sink = &self.status_detail;
+        ctx.yielded_for_steering_sink = &self.yielded_for_steering;
     }
 };
 
@@ -2128,6 +2128,7 @@ fn toolExecutionResultFromDispatch(
             .subagent_completion = metadata.subagent_completion,
             .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
+            .yielded_for_steering = metadata.yielded_for_steering,
         },
         .failure => .{
             .status = .failure,
@@ -2140,6 +2141,9 @@ fn toolExecutionResultFromDispatch(
             .subagent_completion = metadata.subagent_completion,
             .tool_result_memory = memory,
             .command_result_json = metadata.command_result_json,
+            // `finishPrepared` can still return `.failure` (e.g. `output_incomplete`)
+            // with `steering_notice` attached after delivery handoff succeeded.
+            .yielded_for_steering = metadata.yielded_for_steering,
         },
     };
 }
@@ -2594,6 +2598,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .lifecycle_allocator = ctx.session_allocator,
         .cancel_flag = runtimeCancelFlag(ctx),
         .tool_yield_flag = &ctx.worker.tool_yield_requested,
+        .has_trailing_ready_call = ctx.has_trailing_ready_call,
         .output_chunk_lifecycle_id = ctx.output_chunk_lifecycle_id,
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
@@ -2632,15 +2637,18 @@ fn terminal_lease_cleanup_dispatch_context(
 }
 
 /// Stops the shell commands that steering moved to the background during
-/// turn `turn_id`, after the user cancelled that turn. The stop ignores the
-/// turn's cancel flag, which is set by then. It returns once the stops
-/// start; they keep their own copy of what they need from the context.
+/// turn `turn_id`, after that turn was explicitly cancelled. For `.subagent`
+/// turns, also stops nonzero-`yield_time_ms` commands started in `turn_id`
+/// that timed out into the background. The stop ignores the turn's cancel
+/// flag, which is set by then. It returns once the stops start; they keep
+/// their own copy of what they need from the context.
 pub fn stop_steering_detached_commands(ctx: Context, turn_id: u64) !void {
     var arena_state = std.heap.ArenaAllocator.init(ctx.session_allocator);
     defer arena_state.deinit();
-    return shell_impl.stopSteeringDetached(
+    return shell_impl.stopDetachedForTurn(
         terminal_lease_cleanup_dispatch_context(ctx, arena_state.allocator()),
         turn_id,
+        ctx.lifecycle_scope.kind == .subagent,
     );
 }
 
@@ -3644,11 +3652,14 @@ const SubagentApprovalCheck = struct {
         // The check answers another agent's call, not one of main's, so its
         // card gets an id of its own: main's session must not reuse a card of
         // its own with the child's id, and ACP names the agent on the card
-        // from this prefix (`subagentCardAgent`).
+        // from this prefix (`subagentCardAgent`). A toolbox open or search
+        // keeps what it stands for, so main's rules for the tool it replaced
+        // decide it, as they decide main's own.
         const check_call = types.ToolCall{
             .id = try arena.print("subagent:{s}:{s}", .{ self.agent, call.id }),
             .name = call.name,
             .arguments_json = call.arguments_json,
+            .toolbox_lookup = call.toolbox_lookup,
         };
         // No selected MCP view is passed: a dynamic tool is checked as an
         // advertised name of main's, and one it does not advertise is refused
@@ -6909,7 +6920,7 @@ test "executeToolCall searches large files in normal runtime" {
 
     // A 260 KiB file, its second line one long run, is searched in full.
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
-    try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - oversized/huge.txt:1: needle hidden\n", result.model_output);
+    try std.testing.expectEqualStrings("[grep] 1 matches for needle\noversized/huge.txt\n  1: needle hidden\n", result.model_output);
 
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
@@ -6990,7 +7001,7 @@ test "executeToolCall preserves explicit ignored directory grep roots" {
     });
 
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, result.status);
-    try expectContains(result.model_output, "node_modules/pkg/index.js:1: needle module");
+    try expectContains(result.model_output, "node_modules/pkg/index.js\n  1: needle module\n");
 }
 
 test "effective command timeout uses the earlier remaining budget" {
@@ -7227,6 +7238,18 @@ test "a main call with no saved session still has a session key, so its declines
     const main_call = typedDispatchContext(rt.context(), arena).remote_setup;
     try std.testing.expect(main_call.allowed);
     try std.testing.expect(main_call.session_key != null);
+}
+
+test "typedDispatchContext forwards has_trailing_ready_call" {
+    var rt = TestRuntime{};
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expect(!typedDispatchContext(rt.context(), arena).has_trailing_ready_call);
+    var ctx = rt.context();
+    ctx.has_trailing_ready_call = true;
+    try std.testing.expect(typedDispatchContext(ctx, arena).has_trailing_ready_call);
 }
 
 test "typedDispatchContext copies the remote setup values: the flag, the session key and the active turn" {
@@ -10496,6 +10519,37 @@ test "the approve check refuses a name main cannot resolve" {
     );
     try std.testing.expect(refused != null);
     try expectContains(refused.?, "your parent's permissions cannot check this action");
+}
+
+test "the approve check decides a subagent's toolbox open by the tool it replaced" {
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("skill"), .pattern = @constCast("workflow"), .action = .deny },
+        .{ .permission = @constCast("capability_search"), .pattern = @constCast("*"), .action = .ask },
+    };
+    var rt = TestRuntime{ .interactive = false, .permission_rules = .{ .rules = &rules } };
+    defer rt.deinit(std.testing.allocator);
+    var check = SubagentApprovalCheck{ .runtime = rt.context(), .agent = "worker" };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    const Case = struct { arguments: []const u8, lookup: types.ToolboxLookup, refused: bool };
+    const cases = [_]Case{
+        // Main's deny and ask rules for the replaced tools hold for a
+        // subagent's open or search, as they do for main's own.
+        .{ .arguments = "{\"open\":\"workflow\"}", .lookup = .{ .permission = "skill", .target = "workflow" }, .refused = true },
+        .{ .arguments = "{\"search\":\"read\"}", .lookup = .{ .permission = "capability_search", .target = "*" }, .refused = true },
+        // With no rule for it, an open goes on without a person.
+        .{ .arguments = "{\"open\":\"other\"}", .lookup = .{ .permission = "skill", .target = "other" }, .refused = false },
+    };
+    for (cases) |case| {
+        const answer = try SubagentApprovalCheck.check(&check, arena.allocator(), .{
+            .id = "call-1",
+            .name = "toolbox",
+            .arguments_json = case.arguments,
+            .toolbox_lookup = case.lookup,
+        });
+        try std.testing.expectEqual(case.refused, answer != null);
+    }
 }
 
 test "2019_T3: checkNestedCall with allow_always on shell interact and stop stores terminal grant" {

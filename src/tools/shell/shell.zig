@@ -901,7 +901,13 @@ pub fn call(
     const owned = erased.as(OwnedInput);
     const input = owned.value;
     return switch (input.action) {
-        .run => callRun(ctx, runInputFor(ctx, input), owned.runner),
+        .run => blk: {
+            const run_input = runInputFor(ctx, input);
+            if (!input.tty and input.yield_time_ms > 0 and input.yield_time_ms < managed_contract.min_captured_run_yield_time_ms) {
+                debug_trace.logf("shell", "shell run yield floored requested_ms={d} effective_ms={d} trailing={}", .{ input.yield_time_ms, run_input.yield_time_ms, ctx.has_trailing_ready_call });
+            }
+            break :blk callRun(ctx, run_input, owned.runner);
+        },
         .interact => callInteract(ctx, input),
         .stop => callStop(ctx, input),
     };
@@ -1012,6 +1018,7 @@ fn callRun(
         try hostNoteLine(request_arena, note)
     else
         null;
+    noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
     return attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
@@ -1225,12 +1232,18 @@ fn steerYieldRequested(ctx: tool_dispatch.DispatchContext) bool {
     return flag.load(.seq_cst);
 }
 
+const SteeringYield = struct {
+    body: []u8,
+    yielded: bool,
+};
+
 /// Adds `steering_notice` to a JSON result of a command that returned
 /// running for steering. Frees `body` only when it returns the new one.
-fn attachSteeringNotice(alloc: Allocator, body: []u8) Allocator.Error![]u8 {
-    const updated = (try withJsonStringField(alloc, body, "steering_notice", steering_notice)) orelse return body;
+fn attachSteeringNotice(alloc: Allocator, body: []u8) Allocator.Error!SteeringYield {
+    const updated = (try withJsonStringField(alloc, body, "steering_notice", steering_notice)) orelse
+        return .{ .body = body, .yielded = false };
     alloc.free(body);
-    return updated;
+    return .{ .body = updated, .yielded = true };
 }
 
 /// `attachSteeringNotice` for a result of `prepared` when its command still
@@ -1248,8 +1261,10 @@ fn noteSteeringYield(
     prepared: *managed_execution.PreparedSnapshot,
     body: []u8,
     started_here: bool,
-) Allocator.Error![]u8 {
-    if (prepared.snapshot.state != .running or !steerYieldRequested(ctx)) return body;
+) Allocator.Error!SteeringYield {
+    if (prepared.snapshot.state != .running or !steerYieldRequested(ctx)) {
+        return .{ .body = body, .yielded = false };
+    }
     const updated = attachSteeringNotice(ctx.allocator, body) catch |err| {
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
@@ -1257,11 +1272,27 @@ fn noteSteeringYield(
         ) catch {};
         return err;
     };
-    if (!started_here) return updated;
+    if (!started_here or !updated.yielded) return updated;
     if (ctx.output_chunk_lifecycle_id) |lifecycle_id| {
         runtime.markSteeringDetached(prepared.snapshot.execution_id, lifecycle_id.turn_id);
     }
     return updated;
+}
+
+/// Records a non-monitor `run` started in this turn that returned running after
+/// waiting on a nonzero `yield_time_ms` (without steering asking it to yield),
+/// so a cancel of a subagent turn can stop it alongside steering-detached runs.
+fn noteTimeoutYield(
+    ctx: tool_dispatch.DispatchContext,
+    runtime: *managed_execution.Runtime,
+    snapshot: managed_execution.Snapshot,
+    yield_time_ms: u32,
+) void {
+    if (yield_time_ms == 0 or snapshot.state != .running) return;
+    if (ctx.monitor_output != null or steerYieldRequested(ctx)) return;
+    if (ctx.output_chunk_lifecycle_id) |lifecycle_id| {
+        runtime.markTimeoutYielded(snapshot.execution_id, lifecycle_id.turn_id);
+    }
 }
 
 /// A call that asked to return at once (`yield_time_ms` 0) never waited, so
@@ -1285,9 +1316,16 @@ fn runYieldTimeFor(role: terminal_contracts.TransportRole, requested_ms: u32) u3
     };
 }
 
+/// Applies the solo captured non-TTY `run` yield floor (`yield_time_ms > 0`)
+/// and transport ceiling. Leaves `yield_time_ms == 0`, TTY runs, and calls
+/// followed by another ready call in the same batch at their requested wait.
 fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
     var result = input;
-    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, input.yield_time_ms);
+    const requested_ms = if (!input.tty and input.yield_time_ms > 0 and !ctx.has_trailing_ready_call)
+        @max(input.yield_time_ms, managed_contract.min_captured_run_yield_time_ms)
+    else
+        input.yield_time_ms;
+    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, requested_ms);
     return result;
 }
 
@@ -1316,12 +1354,25 @@ fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
 /// adds another 2 s wait. A stop the busy terminal client refuses runs
 /// again (`max_busy_terminal_attempts`), which can add up to about 3.1 s
 /// for each command; process exit ends those waits at once.
-pub fn stopSteeringDetached(
+fn stopSteeringDetached(
     ctx: tool_dispatch.DispatchContext,
     turn_id: u64,
 ) Allocator.Error!void {
+    return stopDetachedForTurn(ctx, turn_id, false);
+}
+
+/// Stops detached commands from `turn_id` asynchronously without shutting down
+/// `managed_executions`. When `include_timeout_yielded` is true (used for
+/// subagent turns), nonzero-`yield_time_ms` commands started in `turn_id` that
+/// timed out into the background are stopped in the same job alongside
+/// steering-detached commands.
+pub fn stopDetachedForTurn(
+    ctx: tool_dispatch.DispatchContext,
+    turn_id: u64,
+    include_timeout_yielded: bool,
+) Allocator.Error!void {
     const runtime = ctx.managed_executions orelse return;
-    const job = try DetachedStopJob.create(ctx, runtime, turn_id);
+    const job = try DetachedStopJob.create(ctx, runtime, turn_id, include_timeout_yielded);
     if (job.ids.len == 0) {
         job.finish();
         return;
@@ -1393,6 +1444,7 @@ const DetachedStopJob = struct {
         source: tool_dispatch.DispatchContext,
         runtime: *managed_execution.Runtime,
         turn_id: u64,
+        include_timeout_yielded: bool,
     ) Allocator.Error!*DetachedStopJob {
         // Thread-safe, unlike the caller's allocator, which may be an arena
         // that only its own thread may use.
@@ -1438,7 +1490,7 @@ const DetachedStopJob = struct {
             };
             if (job.capability) |*owned| job.ctx.session_child_capability = owned;
         }
-        job.ids = try runtime.takeSteeringDetached(alloc, turn_id);
+        job.ids = try runtime.takeDetached(alloc, turn_id, include_timeout_yielded);
         return job;
     }
 
@@ -2202,6 +2254,7 @@ fn callTtyRun(
     start_marked = false;
     defer prepared.deinit(ctx.allocator);
     _ = owner;
+    noteTimeoutYield(ctx, runtime, prepared.snapshot, input.yield_time_ms);
     const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
     // A tty run is local (admission refuses any other), so no host timeout line applies.
     return attachSnapshotNotice(ctx.allocator, result, reason_line, null) catch |err| {
@@ -2760,7 +2813,8 @@ fn finishPreparedWithAccepted(
         return runtimeFailure(ctx, err);
     };
     errdefer ctx.allocator.free(body);
-    body = try noteSteeringYield(ctx, runtime, prepared, body, false);
+    const steering_yield = try noteSteeringYield(ctx, runtime, prepared, body, false);
+    body = steering_yield.body;
     publishSnapshotMetadata(ctx, prepared.snapshot) catch |err| {
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
@@ -2771,6 +2825,7 @@ fn finishPreparedWithAccepted(
     };
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch
         return runtimeFailure(ctx, error.ResultCommitFailed);
+    if (steering_yield.yielded) tool_dispatch.reportYieldedForSteering(ctx);
     return .{ .success = body };
 }
 
@@ -2889,8 +2944,13 @@ fn finishPrepared(
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result is unavailable") };
     };
     errdefer ctx.allocator.free(body);
+    var yielded_for_steering = false;
     switch (action) {
-        .run, .command => body = try noteSteeringYield(ctx, runtime, prepared, body, action == .run),
+        .run, .command => {
+            const steering_yield = try noteSteeringYield(ctx, runtime, prepared, body, action == .run);
+            body = steering_yield.body;
+            yielded_for_steering = steering_yield.yielded;
+        },
         .stop => {},
     }
     // A run's host note goes with its reason line in `callRun`, so only the other actions attach it here.
@@ -2906,6 +2966,7 @@ fn finishPrepared(
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch {
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result commit failed") };
     };
+    if (yielded_for_steering) tool_dispatch.reportYieldedForSteering(ctx);
     const failed = switch (action) {
         .run, .command => snapshotFailed(prepared.snapshot),
         .stop => stop_result_failed(prepared.snapshot.state),
@@ -4699,8 +4760,9 @@ test "a command returned for steering tells the model it still runs" {
     const alloc = std.testing.allocator;
     const body = try alloc.dupe(u8, "{\"state\":\"running\",\"session_id\":\"shell-1\"}");
     const updated = try attachSteeringNotice(alloc, body);
-    defer alloc.free(updated);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated, .{});
+    defer alloc.free(updated.body);
+    try std.testing.expect(updated.yielded);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated.body, .{});
     defer parsed.deinit();
     try std.testing.expectEqualStrings("shell-1", parsed.value.object.get("session_id").?.string);
     try std.testing.expectEqualStrings(steering_notice, parsed.value.object.get("steering_notice").?.string);
@@ -4781,6 +4843,54 @@ test "a run keeps the 30 s wait on fx acp and the longer wait elsewhere" {
     try std.testing.expectEqual(@as(u32, 0), runYieldTimeFor(.acp, 0));
     try std.testing.expectEqual(@as(u32, 120_000), runYieldTimeFor(.headless, 120_000));
     try std.testing.expectEqual(@as(u32, 300_000), runYieldTimeFor(.interactive, 300_000));
+}
+
+test "runInputFor applies the 10 s floor only to solo waiting captured runs" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        role: terminal_contracts.TransportRole = .interactive,
+        tty: bool = false,
+        has_trailing_ready_call: bool = false,
+        requested_ms: u32,
+        expected_ms: u32,
+    }{
+        .{ .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .role = .headless, .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .requested_ms = 0, .expected_ms = 0 },
+        .{ .requested_ms = 10_000, .expected_ms = 10_000 },
+        .{ .requested_ms = 15_000, .expected_ms = 15_000 },
+        .{ .tty = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .has_trailing_ready_call = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .role = .acp, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .role = .acp, .has_trailing_ready_call = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .role = .acp, .requested_ms = 1_000, .expected_ms = 10_000 },
+        .{ .role = .acp, .requested_ms = 0, .expected_ms = 0 },
+        .{ .role = .acp, .tty = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .role = .acp, .has_trailing_ready_call = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+    };
+    for (cases) |case| {
+        var flag = std.atomic.Value(bool).init(false);
+        const ctx: tool_dispatch.DispatchContext = .{
+            .allocator = alloc,
+            .terminal_transport_role = case.role,
+            .has_trailing_ready_call = case.has_trailing_ready_call,
+            .tool_yield_flag = &flag,
+        };
+        const out = runInputFor(ctx, .{
+            .action = .run,
+            .command = "true",
+            .tty = case.tty,
+            .yield_time_ms = case.requested_ms,
+            .timeout_ms = 2_000,
+        });
+        try std.testing.expectEqual(case.expected_ms, out.yield_time_ms);
+        try std.testing.expectEqual(@as(?u64, 2_000), out.timeout_ms);
+        if (case.requested_ms == 0) {
+            try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == null);
+        } else {
+            try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == &flag);
+        }
+    }
 }
 
 test "shell decoder rejects removed handoff and legacy actions" {
@@ -5760,8 +5870,9 @@ const SteeringCancelTest = struct {
     environment_arena: std.heap.ArenaAllocator,
     environment: command_environment.Environment,
     yield_flag: std.atomic.Value(bool),
+    has_trailing_ready_call: bool = false,
 
-    const Started = struct { id: []u8, notice: bool };
+    const Started = struct { id: []u8, notice: bool, yielded: bool };
 
     const registry = tool_dispatch.Registry{ .tools = &.{tool_dispatch.Tool{
         .name = "shell",
@@ -5820,6 +5931,7 @@ const SteeringCancelTest = struct {
             }),
             .source = .yolo,
         } };
+        var yielded = false;
         const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
             .allocator = self.alloc,
             .workspace_root = "/tmp",
@@ -5828,6 +5940,8 @@ const SteeringCancelTest = struct {
             .execution_authority = .{ .run_command = authority },
             .max_command_output_bytes = 4096,
             .tool_yield_flag = &self.yield_flag,
+            .has_trailing_ready_call = self.has_trailing_ready_call,
+            .yielded_for_steering_sink = &yielded,
             .output_chunk_lifecycle_id = .{ .turn_id = turn_id, .call_id = "steered-call" },
         }, registry, .{ .id = "steered-call", .name = "shell", .arguments_json = arguments });
         defer result.deinit(self.alloc);
@@ -5837,6 +5951,7 @@ const SteeringCancelTest = struct {
         return .{
             .id = try self.alloc.dupe(u8, parsed.value.object.get("session_id").?.string),
             .notice = parsed.value.object.get("steering_notice") != null,
+            .yielded = yielded,
         };
     }
 
@@ -5877,6 +5992,93 @@ const SteeringCancelTest = struct {
         return self.runtime.stateFor(started.id);
     }
 };
+
+test "subagent turn cancel stops timeout-yielded commands of that turn and keeps background and earlier ones" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var t: SteeringCancelTest = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+    // Bypass the 10 s solo-run floor so the 20 ms timed yields finish promptly.
+    t.yield_flag.store(false, .seq_cst);
+    t.has_trailing_ready_call = true;
+
+    // Turn 1: one timeout-yielded command (yield_time_ms=20).
+    const earlier = try t.startCommand("sleep 30", 20, 1);
+    defer alloc.free(earlier.id);
+    // Turn 2: one timeout-yielded, one intentionally backgrounded, and an interact poll of turn 1.
+    const timed = try t.startCommand("sleep 30", 20, 2);
+    defer alloc.free(timed.id);
+    const bg = try t.startCommand("sleep 30", 0, 2);
+    defer alloc.free(bg.id);
+    // Steer-yielded interact poll of turn 1's command during turn 2 must not move it into turn 2.
+    t.yield_flag.store(true, .seq_cst);
+    const polled = try t.poll("sleep 30", earlier, 2);
+    defer alloc.free(polled.id);
+    t.yield_flag.store(false, .seq_cst);
+
+    // Main-agent cancel (include_timeout_yielded = false) leaves all running.
+    try stopDetachedForTurn(.{
+        .allocator = alloc,
+        .lifecycle_allocator = alloc,
+        .managed_executions = &t.runtime,
+    }, 2, false);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(timed).?);
+
+    // Subagent cancel of turn 2 (include_timeout_yielded = true) stops only turn 2's timeout-yielded command.
+    try stopDetachedForTurn(.{
+        .allocator = alloc,
+        .lifecycle_allocator = alloc,
+        .managed_executions = &t.runtime,
+    }, 2, true);
+    const deadline = io_mod.awakeMilliTimestamp() + 10_000;
+    while (t.state(timed).? == .running and io_mod.awakeMilliTimestamp() < deadline) {
+        std.Thread.yield() catch {};
+    }
+    try std.testing.expect(t.state(timed).? != .running);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(bg).?);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(earlier).?);
+
+    // Runtime remains reusable after subagent stop (not permanently shut down).
+    const after = try t.startCommand("sleep 30", 0, 3);
+    defer alloc.free(after.id);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(after).?);
+}
+
+test "shell reports steering yield on run and interact waits, not zero-yield or normal waits" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var t: SteeringCancelTest = undefined;
+    try t.init(alloc);
+    defer t.deinit();
+
+    // 1. run with yield_time_ms > 0 while steering waits reports yielded = true.
+    const steered_run = try t.startCommand("sleep 30", 30_000, 1);
+    defer alloc.free(steered_run.id);
+    try std.testing.expect(steered_run.notice);
+    try std.testing.expect(steered_run.yielded);
+
+    // 2. run with yield_time_ms == 0 never waited, so yielded = false even while steering waits.
+    const bg_run = try t.startCommand("sleep 30", 0, 1);
+    defer alloc.free(bg_run.id);
+    try std.testing.expect(!bg_run.notice);
+    try std.testing.expect(!bg_run.yielded);
+
+    // 3. interact poll while steering waits also reports yielded = true.
+    const steered_poll = try t.poll("sleep 30", bg_run, 1);
+    defer alloc.free(steered_poll.id);
+    try std.testing.expect(steered_poll.notice);
+    try std.testing.expect(steered_poll.yielded);
+
+    // 4. Normal yield_time_ms timeout without steering reports yielded = false.
+    // Bypass the 10 s solo-run floor so the 20 ms timed yield finishes promptly.
+    t.yield_flag.store(false, .seq_cst);
+    t.has_trailing_ready_call = true;
+    const normal_run = try t.startCommand("sleep 30", 20, 1);
+    defer alloc.free(normal_run.id);
+    try std.testing.expect(!normal_run.notice);
+    try std.testing.expect(!normal_run.yielded);
+}
 
 test "a turn cancel stops the command steering detached and keeps a background one" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;

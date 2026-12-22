@@ -50,6 +50,8 @@ pub const CheckStatus = enum {
 
 pub const Area = doctor_areas.Area;
 pub const Selection = doctor_areas.Selection;
+pub const default_deadline_ms = doctor_areas.default_deadline_ms;
+pub const deadlineSeconds = doctor_areas.deadlineSeconds;
 
 /// The name each check line shows, which also places it in its area.
 const CheckName = enum {

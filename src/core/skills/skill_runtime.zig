@@ -156,6 +156,28 @@ pub fn isDiagnosticSummary(text: []const u8) bool {
     return std.mem.startsWith(u8, text, diagnostic_prefix);
 }
 
+/// Whether `diagnostics` includes an unreadable skill root or an unreadable
+/// skill entry that should be shown inline as a warning instead of only in
+/// the full transcript (R2.3).
+pub fn hasUnreadableDiagnostic(diagnostics: []const SkillDiagnostic) bool {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.scope == .root or diagnostic.cause == .unreadable) return true;
+    }
+    return false;
+}
+
+fn unreadableReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.AccessDenied => "permission denied",
+        error.NotDir => "not a directory",
+        error.SymLinkLoop => "symlink loop",
+        error.PathOutsideReadAuthority => "symlink outside authorized folder",
+        error.FileNotFound => "broken symlink",
+        error.NameTooLong => "path too long",
+        else => @errorName(err),
+    };
+}
+
 pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnostics: []const SkillDiagnostic) !void {
     if (diagnostics.len == 0) return;
     try writer.writeAll(diagnostic_prefix);
@@ -166,7 +188,11 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
             .root => {
                 try writer.writeAll("inventory incomplete because root \"");
                 try writeBoundedDiagnosticPath(alloc, writer, diagnostic.path);
-                try writer.writeAll("\" could not be read, so an unknown number of skills may be missing; fix access to the root and reload skills");
+                if (diagnostic.reason) |reason| {
+                    try writer.print("\" could not be read ({s}), so an unknown number of skills may be missing; fix access to the root and reload skills", .{reason});
+                } else {
+                    try writer.writeAll("\" could not be read, so an unknown number of skills may be missing; fix access to the root and reload skills");
+                }
             },
             .candidate => {
                 try writer.writeAll("candidate \"");
@@ -179,7 +205,11 @@ pub fn writeDiagnosticSummary(alloc: Allocator, writer: *std.Io.Writer, diagnost
                     ),
                     .linked_candidate_unavailable => try writer.writeAll("its linked skill directory could not be resolved to an authorized readable directory; repair or remove the link, or authorize its external location, then reload skills"),
                     .link_not_followed => try writer.writeAll("it is a link, and fx follows no links in this folder; move the skill folder here, or link it from ~/.agents/skills instead, then reload skills"),
-                    .unreadable => try writer.writeAll("SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills"),
+                    .unreadable => if (diagnostic.reason) |reason| {
+                        try writer.print("it could not be read ({s}); fix the file type or access, then reload skills", .{reason});
+                    } else {
+                        try writer.writeAll("SKILL.md is unreadable or not a regular file; fix the file type or access, then reload skills");
+                    },
                     .oversized => try writer.print(
                         "its frontmatter exceeds the supported {d}-byte metadata header; shorten the name/description header, then reload skills",
                         .{skill_contract.max_frontmatter_bytes},
@@ -413,7 +443,7 @@ pub fn deinitModPins(alloc: Allocator, pins: *?ModPinsSet) void {
     pins.* = null;
 }
 
-fn loadModRoots(alloc: Allocator, pins: *const ?ModPinsSet) !ModSkillRoots {
+fn loadModRoots(alloc: Allocator, pins: *const ?ModPinsSet) Allocator.Error!ModSkillRoots {
     if (comptime !mods_included) return .{};
     if (pins.*) |*set| return try set.roots(alloc, .skills);
     return .{};
@@ -641,7 +671,7 @@ fn collectRootFingerprints(
     root_policy: skill_contract.RootPolicy,
     mod_roots: []const ModSkillRoot,
     mod_stamp: ?u64,
-) ![]RootFingerprint {
+) Allocator.Error![]RootFingerprint {
     var roots: std.ArrayList(SkillRoot) = .empty;
     defer {
         freeSkillRoots(alloc, roots.items);
@@ -671,19 +701,22 @@ fn collectRootFingerprints(
             root.path,
             .{ .follow_symlinks = false },
         ) catch |err| {
-            if (err == error.FileNotFound or err == error.NotDir) {
-                fingerprints[filled] = .{ .path = path, .exists = false };
-                continue;
-            }
-            return err;
+            fingerprints[filled] = .{
+                .path = path,
+                .state = if (err == error.FileNotFound) .missing else .unreadable,
+            };
+            continue;
         };
         const candidate_digest = if (stat.kind == .directory)
-            try candidateDirectoryDigest(alloc, root)
+            (try candidateDirectoryDigest(alloc, root)) orelse {
+                fingerprints[filled] = .{ .path = path, .state = .unreadable };
+                continue;
+            }
         else
             @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0));
         fingerprints[filled] = .{
             .path = path,
-            .exists = true,
+            .state = .present,
             .inode = stat.inode,
             .mtime = stat.mtime,
             .candidate_digest = candidate_digest,
@@ -692,7 +725,7 @@ fn collectRootFingerprints(
     if (comptime mods_included) {
         fingerprints[filled] = .{
             .path = try alloc.dupe(u8, "mod pins"),
-            .exists = mod_stamp != null,
+            .state = if (mod_stamp != null) .present else .missing,
             .stamp = mod_stamp orelse 0,
         };
     }
@@ -702,10 +735,16 @@ fn collectRootFingerprints(
 fn candidateDirectoryDigest(
     alloc: Allocator,
     root: SkillRoot,
-) ![std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    var dir = try openSkillRoot(alloc, root, .{ .iterate = true });
+) Allocator.Error!?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
+    var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
     defer dir.close(io_mod.getIo());
-    var entries = try collectSkillEntries(alloc, &dir);
+    var entries = collectSkillEntries(alloc, &dir) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
     defer freeSkillEntries(alloc, &entries);
 
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -971,18 +1010,18 @@ fn appendSkillsFromDir(
     diagnostics: ?*std.ArrayList(SkillDiagnostic),
     canonical_skill_paths: *CanonicalSkillPaths,
     root: SkillRoot,
-) !void {
+) Allocator.Error!void {
     var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
         if ((err == error.FileNotFound or err == error.NotDir) and rootPathIsMissing(root.path)) return;
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable);
+        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable, unreadableReason(err));
         return;
     };
     defer dir.close(io_mod.getIo());
 
     var entries = collectSkillEntries(alloc, &dir) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable);
+        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable, unreadableReason(err));
         return;
     };
     defer freeSkillEntries(alloc, &entries);
@@ -1028,7 +1067,7 @@ fn rootPathIsMissing(path: []const u8) bool {
 const PrimarySkillFileOpenResult = union(enum) {
     opened: std.Io.File,
     missing,
-    rejected,
+    rejected: ?[]const u8,
 };
 
 const PrimarySkillFileOpenHook = struct {
@@ -1057,52 +1096,52 @@ fn openPrimarySkillFileWithOptions(
 ) error{OutOfMemory}!PrimarySkillFileOpenResult {
     const path_stat = candidate_dir.statFile(io_mod.getIo(), "SKILL.md", .{ .follow_symlinks = false }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return if (err == error.FileNotFound) .missing else .rejected;
+        return if (err == error.FileNotFound) .missing else .{ .rejected = unreadableReason(err) };
     };
 
     switch (path_stat.kind) {
         .file => {
             const file = io_mod.openExistingReadOnlyRegularFile(candidate_dir.*, "SKILL.md", .no_follow) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return if (err == error.FileNotFound) .missing else .rejected;
+                return if (err == error.FileNotFound) .missing else .{ .rejected = unreadableReason(err) };
             };
             return .{ .opened = file };
         },
         .sym_link => {
-            const authority = read_authority orelse return .rejected;
+            const authority = read_authority orelse return .{ .rejected = null };
 
             const preflight_path = io_mod.dirRealpathAlloc(alloc, candidate_dir.*, "SKILL.md") catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return .rejected;
+                return .{ .rejected = null };
             };
             defer alloc.free(preflight_path);
-            if (!try canonicalPathHasReadAuthority(alloc, authority, preflight_path)) return .rejected;
+            if (!try canonicalPathHasReadAuthority(alloc, authority, preflight_path)) return .{ .rejected = null };
             const preflight_stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), preflight_path, .{ .follow_symlinks = false }) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return .rejected;
+                return .{ .rejected = null };
             };
-            if (preflight_stat.kind != .file) return .rejected;
+            if (preflight_stat.kind != .file) return .{ .rejected = null };
             if (options.after_preflight) |hook| hook.run(hook.ctx);
 
             var file = io_mod.openExistingReadOnlyRegularFile(candidate_dir.*, "SKILL.md", .follow) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                return .rejected;
+                return .{ .rejected = null };
             };
             errdefer file.close(io_mod.getIo());
             if (options.after_open) |hook| hook.run(hook.ctx);
             const opened_path = io_mod.openedFilePathAlloc(alloc, file) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 file.close(io_mod.getIo());
-                return .rejected;
+                return .{ .rejected = null };
             };
             defer alloc.free(opened_path);
             if (!try canonicalPathHasReadAuthority(alloc, authority, opened_path)) {
                 file.close(io_mod.getIo());
-                return .rejected;
+                return .{ .rejected = null };
             }
             return .{ .opened = file };
         },
-        else => return .rejected,
+        else => return .{ .rejected = null },
     }
 }
 
@@ -1115,24 +1154,24 @@ fn appendSkillCandidate(
     root_dir: *std.Io.Dir,
     entry_name: []const u8,
     linked: bool,
-) !void {
+) Allocator.Error!void {
     const candidate_path = try std.Io.Dir.path.join(alloc, &.{ root.path, entry_name });
     defer alloc.free(candidate_path);
 
     var candidate_dir = if (linked) linked_candidate: {
         const read_authority = root.read_authority orelse {
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .link_not_followed);
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .link_not_followed, null);
             return;
         };
         break :linked_candidate openContainedDir(alloc, candidate_path, read_authority, .{}) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .linked_candidate_unavailable);
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .linked_candidate_unavailable, null);
             return;
         };
     } else root_dir.openDir(io_mod.getIo(), entry_name, .{ .follow_symlinks = false }) catch |err| {
         if (err == error.FileNotFound) return;
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable);
+        if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable, unreadableReason(err));
         return;
     };
     defer candidate_dir.close(io_mod.getIo());
@@ -1140,8 +1179,8 @@ fn appendSkillCandidate(
     var file = switch (try openPrimarySkillFile(alloc, &candidate_dir, root.read_authority)) {
         .opened => |opened| opened,
         .missing => return,
-        .rejected => {
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable);
+        .rejected => |reason| {
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable, reason);
             return;
         },
     };
@@ -1156,6 +1195,7 @@ fn appendSkillCandidate(
                 root.source,
                 .candidate,
                 .unreadable,
+                unreadableReason(err),
             );
         }
         return;
@@ -1168,16 +1208,16 @@ fn appendSkillCandidate(
         .valid => |value| value,
         .invalid => |cause| {
             if (diagnostics) |items| {
-                try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .{ .invalid_metadata = cause });
+                try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .{ .invalid_metadata = cause }, null);
             }
             return;
         },
         .unreadable => {
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable);
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .unreadable, null);
             return;
         },
         .oversized => {
-            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .oversized);
+            if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, candidate_path, root.source, .candidate, .oversized, null);
             return;
         },
     };
@@ -1323,13 +1363,15 @@ fn appendSkillDiagnostic(
     source: SkillSource,
     scope: SkillDiagnosticScope,
     cause: SkillDiagnosticCause,
-) !void {
+    reason: ?[]const u8,
+) Allocator.Error!void {
     const owned_path = try alloc.dupe(u8, path);
     diagnostics.append(alloc, .{
         .path = owned_path,
         .source = source,
         .scope = scope,
         .cause = cause,
+        .reason = reason,
     }) catch |err| {
         alloc.free(owned_path);
         return err;
@@ -1812,9 +1854,15 @@ pub const SkillMenu = struct {
 /// The fingerprint slot for the mod pins. libfx and stable builds have no mods, so they have none.
 const mod_fingerprint_slots: usize = if (!mods_included) 0 else 1;
 
+const RootState = enum {
+    missing,
+    present,
+    unreadable,
+};
+
 const RootFingerprint = struct {
     path: []u8,
-    exists: bool,
+    state: RootState,
     inode: std.Io.File.INode = 0,
     mtime: std.Io.Timestamp = .zero,
     candidate_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 =
@@ -2422,7 +2470,9 @@ const CatalogRefreshTask = struct {
     /// Builds the catalog this refresh produces. The task pins the enabled mods
     /// itself. The pins move into the catalog it produces; otherwise `run`
     /// releases them, while the base catalog still pins the same versions.
-    fn refresh(self: *CatalogRefreshTask) !void {
+    /// Returns only `Allocator.Error`: broken optional roots are skipped with
+    /// diagnostics rather than failing the refresh.
+    fn refresh(self: *CatalogRefreshTask) Allocator.Error!void {
         if (self.cancel_requested.load(.acquire)) return;
         self.pins = try loadModPinsBeside(self.alloc, self.skills_dir);
         var mod_roots = try loadModRoots(self.alloc, &self.pins);
@@ -2456,7 +2506,7 @@ const CatalogRefreshTask = struct {
         }
     }
 
-    fn discover(self: *CatalogRefreshTask, mod_roots: []const ModSkillRoot, stamp: ?u64) !void {
+    fn discover(self: *CatalogRefreshTask, mod_roots: []const ModSkillRoot, stamp: ?u64) Allocator.Error!void {
         var discovery = try loadVisibleSkillsWithMods(
             self.alloc,
             self.workspace_root,
@@ -2540,7 +2590,8 @@ fn catalogMatches(runtime: *const Runtime, catalog: LoadedCatalog) bool {
         if (!std.mem.eql(u8, active.path, refreshed.path) or
             active.source != refreshed.source or
             active.scope != refreshed.scope or
-            !std.meta.eql(active.cause, refreshed.cause))
+            !std.meta.eql(active.cause, refreshed.cause) or
+            !optionalStringEqual(active.reason, refreshed.reason))
         {
             return false;
         }
@@ -2566,7 +2617,7 @@ fn rootFingerprintsEqual(
     if (left.len != right.len) return false;
     for (left, right) |a, b| {
         if (!std.mem.eql(u8, a.path, b.path) or
-            a.exists != b.exists or
+            a.state != b.state or
             a.stamp != b.stamp or
             a.inode != b.inode or
             !std.meta.eql(a.mtime, b.mtime) or
@@ -2980,6 +3031,11 @@ pub const Runtime = struct {
     /// Whether a refresh runs, or waits to start.
     pub fn refreshActive(self: *const Runtime) bool {
         return self.refresh_task != null or self.refresh_pending != null;
+    }
+
+    /// Whether a refresh action (such as startup notice or `/skills`) is queued.
+    pub fn hasPendingRefreshAction(self: *const Runtime) bool {
+        return self.pending_refresh_action != null;
     }
 
     pub fn queueRefreshAction(
@@ -8428,4 +8484,201 @@ test "a skill runtime's deinit cancels a store cleanup that waits on another fx'
     // Without the cancel, the cleanup waits up to `mods.default_lock_deadline_ms` (2 s) for each locked mod, and
     // fx's whole exit has 2 s.
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1000);
+}
+
+fn dirMode000Enforced(path: []const u8) bool {
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), path, .{ .iterate = true }) catch |err| {
+        return err == error.AccessDenied;
+    };
+    dir.close(io_mod.getIo());
+    return false;
+}
+
+test "skill catalog refresh skips an unreadable root, loads other roots, and stays current" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/managed-skill/SKILL.md",
+        "---\nname: managed-skill\ndescription: from managed root\n---\nbody\n",
+    );
+    try writeTempFile(
+        &tmp,
+        "home/workspace/.agents/skills/project-skill/SKILL.md",
+        "---\nname: project-skill\ndescription: from project root\n---\nbody\n",
+    );
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+
+    var managed_dir = try tmp.dir.openDir(io, "home/.fx/skills", .{ .iterate = true });
+    defer managed_dir.close(io);
+    try managed_dir.setPermissions(io, .fromMode(0o000));
+    defer managed_dir.setPermissions(io, .fromMode(0o700)) catch {};
+    if (!dirMode000Enforced(managed)) return error.SkipZigTest;
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    // Startup refresh: unreadable managed root is skipped, project skill still loads, and refresh succeeds.
+    const gen1 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen1));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("project-skill", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), runtime.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticScope.root, runtime.diagnostics[0].scope);
+    try std.testing.expectEqual(SkillDiagnosticCause.unreadable, runtime.diagnostics[0].cause);
+    try std.testing.expectEqualStrings(managed, runtime.diagnostics[0].path);
+    try std.testing.expectEqualStrings("permission denied", runtime.diagnostics[0].reason.?);
+    try std.testing.expect(hasUnreadableDiagnostic(runtime.diagnostics));
+
+    var summary: std.Io.Writer.Allocating = .init(alloc);
+    defer summary.deinit();
+    try writeDiagnosticSummary(alloc, &summary.writer, runtime.diagnostics);
+    try std.testing.expect(std.mem.find(u8, summary.written(), managed) != null);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "permission denied") != null);
+
+    // Submit refresh while root remains unreadable: stays current and unchanged (never fails).
+    const gen2 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.unchanged, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen2));
+
+    // Restoring permissions reloads the previously unreadable root and clears the diagnostic.
+    try managed_dir.setPermissions(io, .fromMode(0o700));
+    const gen3 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen3));
+    try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 0), runtime.diagnostics.len);
+
+    // Making the root unreadable mid-session clears that root's skills without failing the refresh.
+    try managed_dir.setPermissions(io, .fromMode(0o000));
+    const gen4 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen4));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("project-skill", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), runtime.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticScope.root, runtime.diagnostics[0].scope);
+}
+
+test "skill catalog refresh skips a root whose parent directory is unreadable" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/managed-skill/SKILL.md",
+        "---\nname: managed-skill\ndescription: from managed root\n---\nbody\n",
+    );
+    try writeTempFile(
+        &tmp,
+        "home/workspace/.agents/skills/project-skill/SKILL.md",
+        "---\nname: project-skill\ndescription: from project root\n---\nbody\n",
+    );
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    const project_skills = try std.Io.Dir.path.join(alloc, &.{ workspace, ".agents", "skills" });
+    defer alloc.free(project_skills);
+
+    var agents_dir = try tmp.dir.openDir(io, "home/workspace/.agents", .{ .iterate = true });
+    defer agents_dir.close(io);
+    try agents_dir.setPermissions(io, .fromMode(0o000));
+    defer agents_dir.setPermissions(io, .fromMode(0o700)) catch {};
+    if (!dirMode000Enforced(project_skills)) return error.SkipZigTest;
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    const gen = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("managed-skill", runtime.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), runtime.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticScope.root, runtime.diagnostics[0].scope);
+    try std.testing.expectEqualStrings(project_skills, runtime.diagnostics[0].path);
+}
+
+test "skill catalog refresh skips broken roots (file, ENOTDIR ancestor, broken symlink, unreadable skill dir) and deleted root" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/good-skill/SKILL.md",
+        "---\nname: good-skill\ndescription: readable\n---\nbody\n",
+    );
+    try writeTempFile(
+        &tmp,
+        "home/.fx/skills/locked-skill/SKILL.md",
+        "---\nname: locked-skill\ndescription: unreadable dir\n---\nbody\n",
+    );
+    // File where workspace .fx/skills directory is expected, and file at .agents (ENOTDIR for .agents/skills).
+    try writeTempFile(&tmp, "home/workspace/.fx/skills", "not a directory\n");
+    try writeTempFile(&tmp, "home/workspace/.agents", "not a directory\n");
+    // Broken symlink at ~/.agents/skills.
+    try tmp.dir.createDirPath(io, "home/.agents");
+    try createTempSymlinkOrSkip(&tmp, "does-not-exist", "home/.agents/skills");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+    const locked = try std.Io.Dir.path.join(alloc, &.{ managed, "locked-skill" });
+    defer alloc.free(locked);
+
+    var locked_dir = try tmp.dir.openDir(io, "home/.fx/skills/locked-skill", .{ .iterate = true });
+    defer locked_dir.close(io);
+    try locked_dir.setPermissions(io, .fromMode(0o000));
+    defer locked_dir.setPermissions(io, .fromMode(0o700)) catch {};
+    if (!dirMode000Enforced(locked)) return error.SkipZigTest;
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    const gen1 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen1));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("good-skill", runtime.items[0].name);
+    // 3 broken roots (.fx/skills file, .agents file ENOTDIR, ~/.agents/skills broken symlink) + 1 locked candidate.
+    try std.testing.expectEqual(@as(usize, 4), runtime.diagnostics.len);
+    var summary: std.Io.Writer.Allocating = .init(alloc);
+    defer summary.deinit();
+    try writeDiagnosticSummary(alloc, &summary.writer, runtime.diagnostics);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "not a directory") != null);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "broken symlink") != null);
+    try std.testing.expect(std.mem.find(u8, summary.written(), "permission denied") != null);
+
+    // Deleting the managed root during the session removes its skills without failing refresh.
+    try locked_dir.setPermissions(io, .fromMode(0o700));
+    try tmp.dir.deleteTree(io, "home/.fx/skills");
+    const gen2 = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen2));
+    try std.testing.expectEqual(@as(usize, 0), runtime.items.len);
+    try std.testing.expectEqual(@as(usize, 3), runtime.diagnostics.len);
 }

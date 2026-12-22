@@ -1231,7 +1231,7 @@ pub fn Runtime(comptime App: type) type {
             // event routes. A replayed byte arrives as its own ingress without
             // a chord, so a byte such as 6 never reads as Ctrl+F here.
             if (ingress.chord) |chord| {
-                if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return null;
+                if (!ingressCancelPending(ingress) and try routeBoundChord(app, agents.screenAgentOf(app), chord)) return ingress.replay_byte_after_routing;
                 // A named key that fx ignores, such as an unbound Alt chord or
                 // a bound one that does not run while a turn runs, is still a
                 // key the person pressed, so it ends every armed double press.
@@ -1313,6 +1313,25 @@ pub fn Runtime(comptime App: type) type {
             const ingress = app.terminal_input_runtime.flushTerminalAction(now, timeout_ms, terminalPasteActive(app));
             try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
             try settleLatePasteAtDeliveryEnd(app);
+        }
+
+        /// When no terminal query that answers with a control string is in
+        /// flight, settle any unclosed control-string candidate at the end of
+        /// a read delivery so `Alt+]`/`Alt+P`/`Alt+_`/`Alt+^`/`Alt+X` and
+        /// following typing incur zero added latency while complete replies in
+        /// the same read stay discarded.
+        pub fn settlePendingControlStringAtDeliveryEnd(
+            app: *App,
+            input_limits: paste_framing.InputLimits,
+            max_prompt_history: usize,
+        ) !void {
+            if (terminalPasteActive(app)) return;
+            if (app.terminal_input_runtime.expectsControlStringReply()) return;
+            const ingress = app.terminal_input_runtime.flushPendingControlString(
+                agents.screenAgentOf(app).question_prompt.isFreeformSelected(),
+            );
+            if (ingress.event == null and ingress.replay_byte_after_routing == null) return;
+            try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
         }
 
         /// The input loop's tick for a sequence its timeout may end, as the
@@ -6163,6 +6182,8 @@ const RoutingFakeApp = struct {
     upgrade_apply_count: usize = 0,
     upgrade_denied_count: usize = 0,
     suspend_count: usize = 0,
+    suspend_hook: ?*const fn (*RoutingFakeApp) anyerror!void = null,
+    suspend_hook_ctx: ?*anyopaque = null,
     mcp: struct {
         host_menu_active: bool = false,
 
@@ -6308,6 +6329,7 @@ const RoutingFakeApp = struct {
 
     fn suspendToJobControl(self: *RoutingFakeApp) !void {
         self.suspend_count += 1;
+        if (self.suspend_hook) |hook| try hook(self);
     }
 
     pub fn modelCompletions(self: *RoutingFakeApp, query: []const u8, out: *[32][]const u8) usize {
@@ -19627,6 +19649,164 @@ test "app_input_runtime bytes after an owed reply that follows a paste's end are
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
 }
 
+test "app_input_runtime Ctrl+Z resume with >4 KiB bracketed paste split around cursor reply preserves paste and submits nothing" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const event_loop = @import("../../ui/event_loop.zig");
+    const alloc = std.testing.allocator;
+
+    const SplitMode = enum { paste_before_reply, reply_before_paste, reply_mid_paste };
+    const chunk_a: [512]u8 = @splat('A');
+    const chunk_b: [3600]u8 = @splat('B');
+    const chunk_c: [512]u8 = @splat('C');
+    const prefix_body = chunk_a ++ "\r" ++ chunk_b;
+    const suffix_body = "\rEVIL_SUBMIT_LINE_1\rEVIL_SUBMIT_LINE_2\r" ++ chunk_c;
+    const full_expected = chunk_a ++ "\n" ++ chunk_b ++ "\nEVIL_SUBMIT_LINE_1\nEVIL_SUBMIT_LINE_2\n" ++ chunk_c;
+    const reply = "\x1b[19;1R\x1b[19;2R";
+
+    const ResumeHarness = struct {
+        app: *RoutingFakeApp,
+        terminal: *shell_runtime.TerminalState,
+        write_fd: std.posix.fd_t,
+        mode: SplitMode,
+        write_closed: bool = false,
+
+        fn onSuspend(app: *RoutingFakeApp) !void {
+            const self: *@This() = @ptrCast(@alignCast(app.suspend_hook_ctx.?));
+            const launch = &app.terminal_input_runtime.terminal_launch_cursor;
+            launch.prepareRequery();
+            launch.noteAsked(io_mod.milliTimestamp());
+
+            // Feed the >4 KiB bracketed paste + cursor reply into the pipe as
+            // the terminal sends them right after `fg` enables raw mode.
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(app.alloc);
+            switch (self.mode) {
+                .paste_before_reply => {
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                    try wire.appendSlice(app.alloc, reply);
+                },
+                .reply_before_paste => {
+                    try wire.appendSlice(app.alloc, reply);
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                },
+                .reply_mid_paste => {
+                    try wire.appendSlice(app.alloc, "\x1b[200~");
+                    try wire.appendSlice(app.alloc, prefix_body[0..512]);
+                    try wire.appendSlice(app.alloc, reply);
+                    try wire.appendSlice(app.alloc, prefix_body[512..]);
+                    try wire.appendSlice(app.alloc, suffix_body);
+                    try wire.appendSlice(app.alloc, "\x1b[201~");
+                },
+            }
+            var written: usize = 0;
+            while (written < wire.items.len) {
+                const n = std.c.write(self.write_fd, wire.items.ptr + written, wire.items.len - written);
+                try std.testing.expect(n > 0);
+                written += @intCast(n);
+            }
+
+            // Runs the exact synchronous cursor wait used by `resumeStartRow`.
+            self.terminal.awaitLaunchCursorAnswer(launch);
+            // The >4 KiB paste must have filled the 4 KiB hold while leaving its
+            // suffix (with CRs) queued in the pipe.
+            try std.testing.expect(launch.heldBytes().len >= 4000);
+            try std.testing.expect(launch.continues_in_terminal);
+        }
+
+        fn collect(_: *anyopaque) !void {}
+        fn nextCollected(ctx: *anyopaque) ?u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.app.terminal_input_runtime.takeDeferredTerminalInputByte();
+        }
+        fn collectedEnded(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.app.terminal_input_runtime.takeLaunchDeliveryEnd();
+        }
+        const test_paste_limit: usize = 8192;
+
+        fn handleByte(ctx: *anyopaque, byte: u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try Runtime(RoutingFakeApp).handleByte(self.app, byte, test_paste_limit, 100);
+        }
+        fn settle(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try Runtime(RoutingFakeApp).settleTerminalPasteDeliveryEpochWithLimits(
+                self.app,
+                agents.screenAgentOf(self.app),
+                paste_framing.InputLimits.single(test_paste_limit),
+            );
+            self.app.terminal_input_runtime.noteDeliverySettled();
+        }
+        fn commit(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.write_closed) {
+                const pending = self.terminal.pollInput(0) catch return;
+                if (!pending.readable and self.app.terminal_input_runtime.terminal_launch_cursor.heldBytes().len == 0) {
+                    _ = std.c.close(self.write_fd);
+                    self.write_closed = true;
+                }
+            }
+        }
+    };
+
+    for ([_]bool{ false, true }) |use_pump| {
+        for ([_]SplitMode{ .paste_before_reply, .reply_before_paste, .reply_mid_paste }) |mode| {
+            const pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+            defer _ = std.c.close(pipe[0]);
+
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            var terminal = shell_runtime.TerminalState{ .stdin_fd = pipe[0] };
+            var harness = ResumeHarness{
+                .app = &app,
+                .terminal = &terminal,
+                .write_fd = pipe[1],
+                .mode = mode,
+            };
+            defer if (!harness.write_closed) {
+                _ = std.c.close(pipe[1]);
+            };
+            app.suspend_hook = ResumeHarness.onSuspend;
+            app.suspend_hook_ctx = &harness;
+
+            // Initial read delivers Ctrl+Z (`0x1a`) alone.
+            try std.testing.expectEqual(@as(isize, 1), std.c.write(pipe[1], "\x1a", 1));
+
+            var should_exit = false;
+            const callbacks = event_loop.EventLoopCallbacks{
+                .ctx = &harness,
+                .collect_facts = ResumeHarness.collect,
+                .next_collected_byte = ResumeHarness.nextCollected,
+                .handle_byte = ResumeHarness.handleByte,
+                .settle_delivery_epoch = ResumeHarness.settle,
+                .commit_frame = ResumeHarness.commit,
+                .collected_delivery_ended = ResumeHarness.collectedEnded,
+            };
+            if (use_pump) {
+                var rounds: usize = 0;
+                while (rounds < 8) : (rounds += 1) {
+                    const cause = try event_loop.pump_ready_input(&terminal, &should_exit, callbacks);
+                    if (cause != null) break;
+                }
+            } else {
+                _ = try event_loop.run(&terminal, &should_exit, 8, callbacks);
+            }
+
+            try std.testing.expectEqual(@as(usize, 1), app.suspend_count);
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
+            try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+            try std.testing.expectEqualStrings(full_expected, app.input_runtime.entities.pasted_blocks.items[0].text);
+        }
+    }
+}
+
 test "app_input_runtime approval amendment accepts bracketed paste" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -21238,6 +21418,130 @@ test "app_input_runtime full transcript page wheel and alternate-scroll keys scr
 
     try std.testing.expect(app.terminal.fullTranscriptScreenActive());
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+}
+
+test "app_input_runtime full transcript handles home end q and lock-bit keys" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var sink = try tmp.dir.createFile(std.testing.io, "full-transcript-keys.log", .{ .read = true });
+    defer sink.close(io_mod.getIo());
+
+    // Home and End across legacy, SS3, tilde, Kitty lock-bit, and keypad encodings.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        activateFullTranscriptForRoutingTest(&app);
+
+        const home_encodings = [_][]const u8{
+            "\x1b[H",
+            "\x1bOH",
+            "\x1b[1~",
+            "\x1b[7~",
+            "\x1b[1;65H",
+            "\x1b[1;129H",
+            "\x1b[1;129~",
+            "\x1b[7;65~",
+            "\x1b[57423;129u",
+        };
+        for (home_encodings) |seq| {
+            app.shell.full_transcript.scroll_rows = 50;
+            app.shell.full_transcript.follow_tail = true;
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 0), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        }
+
+        const end_encodings = [_][]const u8{
+            "\x1b[F",
+            "\x1bOF",
+            "\x1b[4~",
+            "\x1b[8~",
+            "\x1b[1;65F",
+            "\x1b[1;129F",
+            "\x1b[4;129~",
+            "\x1b[8;65~",
+            "\x1b[57424;129u",
+        };
+        for (end_encodings) |seq| {
+            app.shell.full_transcript.scroll_rows = 0;
+            app.shell.full_transcript.follow_tail = false;
+            app.shell.render_requests.clearReason(.modal);
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(std.math.maxInt(u32), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(app.shell.full_transcript.follow_tail);
+            try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        }
+
+        // PgUp / PgDn with Num Lock, Caps Lock, and both lock bits.
+        for ([_][]const u8{ "\x1b[5;65~", "\x1b[5;129~", "\x1b[5;193~" }) |seq| {
+            app.shell.full_transcript.scroll_rows = 40;
+            app.shell.full_transcript.follow_tail = true;
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 18), app.shell.full_transcript.scroll_rows);
+            try std.testing.expect(!app.shell.full_transcript.follow_tail);
+        }
+        for ([_][]const u8{ "\x1b[6;65~", "\x1b[6;129~", "\x1b[6;193~" }) |seq| {
+            app.shell.full_transcript.scroll_rows = 10;
+            app.shell.full_transcript.follow_tail = false;
+            try feedRoutingBytes(&app, seq);
+            try std.testing.expectEqual(@as(u32, 32), app.shell.full_transcript.scroll_rows);
+        }
+
+        // Up / Down with lock bits.
+        app.shell.full_transcript.scroll_rows = 20;
+        try feedRoutingBytes(&app, "\x1b[1;129A");
+        try std.testing.expectEqual(@as(u32, 17), app.shell.full_transcript.scroll_rows);
+        try feedRoutingBytes(&app, "\x1b[1;65B");
+        try std.testing.expectEqual(@as(u32, 20), app.shell.full_transcript.scroll_rows);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
+    }
+
+    // q and Q (Caps Lock) close Ctrl+O without leaking into the composer, and type normally when closed.
+    for ([_]u8{ 'q', 'Q' }) |close_byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        try feedRoutingBytes(&app, "hi");
+        activateFullTranscriptForRoutingTest(&app);
+
+        try Runtime(RoutingFakeApp).handleByte(&app, close_byte, RoutingFakeApp.input_byte_limit, 100);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+        try std.testing.expectEqualStrings("hi", app.input_runtime.edit_state.input.items);
+
+        // Once closed, the same key types into the composer normally.
+        try Runtime(RoutingFakeApp).handleByte(&app, close_byte, RoutingFakeApp.input_byte_limit, 100);
+        const expected: [3]u8 = .{ 'h', 'i', close_byte };
+        try std.testing.expectEqualStrings(&expected, app.input_runtime.edit_state.input.items);
+    }
+
+    // Esc and Ctrl+O with Kitty lock bits close Ctrl+O cleanly.
+    for ([_][]const u8{ "\x1b[27;65u", "\x1b[27;129u", "\x1b[111;69u", "\x1b[111;133u" }) |seq| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.shell.stdout_file = sink;
+        activateFullTranscriptForRoutingTest(&app);
+        try feedRoutingBytes(&app, seq);
+        try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
+        try std.testing.expect(!app.shell.fullTranscriptActive());
+    }
+
+    // Composer Delete with Num Lock and Caps Lock bits deletes forward at cursor.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "ABCD\x1b[D\x1b[D\x1b[3;129~X");
+        try std.testing.expectEqualStrings("ABXD", app.input_runtime.edit_state.input.items);
+
+        app.input_runtime.edit_state.input.clearRetainingCapacity();
+        app.input_runtime.edit_state.cursor = 0;
+        try feedRoutingBytes(&app, "ABCD\x1b[D\x1b[D\x1b[3;65~X");
+        try std.testing.expectEqualStrings("ABXD", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "app_input_runtime ctrl-o opens full detail and closes it from each encoding" {
