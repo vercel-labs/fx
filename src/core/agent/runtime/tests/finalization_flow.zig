@@ -11,6 +11,7 @@ const builtin_tools = @import("../../../../builtins/tools.zig");
 const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 
 const test_support = @import("support.zig");
+const runtime_assistant_stream = @import("../assistant_stream.zig");
 const runtime_finalization = @import("../finalization.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const runtime_telemetry = @import("../telemetry.zig");
@@ -3341,8 +3342,11 @@ test "a continued stop reply keeps literal Done. and sanitized text, and an unco
 
     // Non-whitespace text that display sanitization strips to empty stays intact alongside its text-bearing replay.
     {
-        const sanitized_empty = "I'm fx\n   ";
-        const replay_json = "[{\"type\":\"text\",\"offset\":0,\"length\":10},{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"opaque\"}}}]";
+        const sanitized_empty = "` `";
+        const normalized = try runtime_assistant_stream.normalizeAssistantTextForDisplay(alloc, sanitized_empty);
+        defer alloc.free(normalized);
+        try std.testing.expectEqual(@as(usize, 0), normalized.len);
+        const replay_json = "[{\"type\":\"text\",\"offset\":0,\"length\":3},{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"opaque\"}}}]";
         var gateway = FakeGateway.init(alloc, &.{
             .{ .content = sanitized_empty, .finish_reason = .stop, .provider_state_json = replay_json },
             .{ .content = "After steer" },
@@ -3355,7 +3359,7 @@ test "a continued stop reply keeps literal Done. and sanitized text, and an unco
         var fixture = PromptFixture{};
         try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-        try expectBodyContainsInOrder(&gateway, 1, &.{ "I'm fx\\n   ", "opaque", "user_steering", "FOLLOW_UP" });
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "` `", "opaque", "user_steering", "FOLLOW_UP" });
         try expectBodyNotContains(&gateway, 1, "Done.");
     }
 

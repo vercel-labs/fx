@@ -16975,7 +16975,8 @@ fn processQueuedPromptLoop(
             // history"; `src/core/agent/runtime/tests/finalization_flow.zig`
             // "an empty stop reply continued by steering omits Done. and
             // preserves replay"). Uses `has_content` to stay aligned with
-            // `history_replay`, which drops text parts iff `!has_content`.
+            // `history_replay`, which drops text parts when `!has_content` (and
+            // when `history_text` differs from `completion.content`).
             const continued_text = if (has_content) history_text else "";
             if (try settleSteeringAfterReply(deps, arena, &within_turn_suffix, finalization, turn_id, config.cancel_flag, continued_text, history_replay, agent_steps.allowsStep(config.agent_step_limit, step + 1))) {
                 try endReply(deps);
