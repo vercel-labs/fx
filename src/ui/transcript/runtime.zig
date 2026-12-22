@@ -7124,6 +7124,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "layout",
     "viewport_top_row",
     "owned_top_row",
+    "provisional_launch",
+    "suppress_input_pending_abort",
     "pending_scroll_compact",
     "min_visible_viewport_rows",
     "reflow_clear_guard_rows",
@@ -7322,6 +7324,15 @@ pub const TranscriptRuntime = struct {
     /// belong to pre-fx terminal content and must not be touched by
     /// resize/layout repair.
     owned_top_row: u16 = 1,
+    /// Non-null while startup draws provisionally relative to the physical
+    /// cursor without emitting `CUP`, so pre-fx shell rows are never
+    /// overwritten; cleared once CPR settles the true physical row or the band
+    /// fills the screen (`owned_top_row == 1`).
+    provisional_launch: ?render_engine.terminal_diff.ProvisionalRelativeState = null,
+    /// Scoped flag set only during `commitStartupResumeReplayAnchor` so the
+    /// startup resume first frame is not aborted by unread launch query replies
+    /// sitting in stdin before the event loop starts (R2.1, R2.2).
+    suppress_input_pending_abort: bool = false,
     /// Set when a resize leaves no drawable rows below `owned_top_row`.
     /// The next successful repaint uses natural terminal scroll to
     /// compact older visible rows into scrollback before drawing the
@@ -9254,6 +9265,11 @@ pub const TranscriptRuntime = struct {
     /// images apart, so it is owed them again.
     pub fn screenChanged(self: *TranscriptRuntime) void {
         self.forgetScreenPaintCut(.alternate_screen_owner_change);
+        if (comptime @import("builtin").target.os.tag != .wasi) {
+            if (self.provisional_launch) |*state| {
+                state.force_full_repaint = true;
+            }
+        }
         if (comptime experiment_build.included) self.inline_images.screenChanged();
     }
 
@@ -11813,6 +11829,176 @@ pub const TranscriptRuntime = struct {
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
     }
 
+    /// Starts a provisional launch viewport at virtual row 1 so frames render
+    /// relative to the physical shell cursor without overwriting shell lines
+    /// until the late launch cursor reply settles the true physical row (or
+    /// the band fills the full screen).
+    pub fn initProvisionalLaunchViewport(self: *TranscriptRuntime, metrics: *Metrics, min_body_rows: u16) !void {
+        try self.initViewportWithReservedRows(metrics, 1, min_body_rows);
+        if (comptime @import("builtin").target.os.tag != .wasi) {
+            self.provisional_launch = .{};
+        }
+    }
+
+    pub fn provisionalLaunchState(self: *TranscriptRuntime) ?*?render_engine.terminal_diff.ProvisionalRelativeState {
+        if (comptime @import("builtin").target.os.tag == .wasi) return null;
+        if (self.fullTranscriptActive()) return null;
+        return &self.provisional_launch;
+    }
+
+    /// Adopts a late launch cursor row that arrived while an alternate screen
+    /// owned the terminal, once the primary screen is active again (R1.8).
+    pub fn adoptPendingLaunchCursor(self: *TranscriptRuntime) void {
+        if (comptime @import("builtin").target.os.tag == .wasi) return;
+        const state = self.provisional_launch orelse return;
+        const pending_row = state.pending_start_row orelse return;
+        var unused_metrics: Metrics = .{};
+        _ = self.settleProvisionalLaunchWithRow(&unused_metrics, pending_row);
+    }
+
+    /// Settles a provisional relative launch onto its true physical
+    /// `owned_top_row` once a late launch cursor reply reports
+    /// `requested_start_row`. If an alternate screen owns the terminal, defers
+    /// adoption until the primary screen returns so `provisional_launch`,
+    /// `shadow_vt`, and `footer_viewport` stay consistent. Shifts `shadow_vt`,
+    /// `footer_viewport.geometry`, and `cursor_row` down to match the physical
+    /// rows already painted on screen so the handoff to absolute diffing (or an
+    /// immediate exit before the next frame) causes zero flicker and never
+    /// erases shell lines or conversation.
+    pub fn settleProvisionalLaunchWithRow(self: *TranscriptRuntime, metrics: *Metrics, requested_start_row: u16) bool {
+        if (comptime @import("builtin").target.os.tag == .wasi) return false;
+        _ = metrics;
+        const state = &(self.provisional_launch orelse return false);
+        if (self.terminal_reset_pending) {
+            self.provisional_launch = null;
+            return false;
+        }
+        if (self.layout.rows == 0 or self.layout.content_bottom == 0) return false;
+
+        var raw_row = requested_start_row;
+        if (raw_row < 1) raw_row = 1;
+        if (raw_row > self.layout.rows) raw_row = self.layout.rows;
+
+        const on_alternate_screen = self.fullTranscriptActive() or
+            (self.shadow_vt != null and self.shadow_vt.?.saved_normal_screen != null);
+        if (on_alternate_screen) {
+            state.pending_start_row = raw_row;
+            debug_trace.logf(
+                "render",
+                "launch_cursor_deferred raw_row={d} full_transcript={} layout={d}x{d}",
+                .{ raw_row, self.fullTranscriptActive(), self.layout.cols, self.layout.rows },
+            );
+            return false;
+        }
+
+        const settled = state.*;
+        self.provisional_launch = null;
+
+        if (!self.has_committed_frame or settled.band_rows == 0) {
+            const reserve_rows = @min(self.min_visible_viewport_rows, self.layout.content_bottom);
+            const max_start_row = if (reserve_rows > 0)
+                self.layout.content_bottom - reserve_rows + 1
+            else
+                self.layout.rows;
+            const target_row = @min(raw_row, max_start_row);
+            self.cursor_row = target_row;
+            self.cursor_col = 1;
+            self.viewport_top_row = target_row;
+            self.owned_top_row = target_row;
+            self.pending_scroll_compact = false;
+            self.invalidateTranscriptAnchor("launch_cursor_before_first_frame");
+            self.markTranscriptDirty();
+            self.recordFrameInvalidation(.{
+                .reason = .viewport_reanchor,
+                .top = target_row,
+                .bottom = self.layout.rows,
+            }) catch |err| {
+                debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={s}", .{ target_row, self.layout.rows, @errorName(err) });
+            };
+            return true;
+        }
+
+        const max_band = @max(@as(u16, 1), settled.max_band_rows);
+        const max_top: u16 = if (max_band >= self.layout.rows) 1 else self.layout.rows - max_band + 1;
+        const exact_top: u16 = @min(raw_row, max_top);
+        const shift: u16 = exact_top - 1;
+        debug_trace.logf(
+            "render",
+            "launch_cursor_settled raw_row={d} max_band={d} exact_top={d} layout={d}x{d}",
+            .{ raw_row, max_band, exact_top, self.layout.cols, self.layout.rows },
+        );
+        if (shift == 0) return true;
+
+        const max_row = self.layout.rows;
+        if (self.shadow_vt) |shadow| {
+            shadow.shiftRowsDown(shift);
+            shadow.cursor_row = @min(shadow.rows, exact_top +| settled.cursor_rel_row);
+        }
+        self.cursor_row = @max(exact_top, @min(max_row, self.cursor_row +| shift));
+        self.cursor_col = 1;
+        self.viewport_top_row = exact_top;
+        self.owned_top_row = exact_top;
+        self.pending_scroll_compact = false;
+        self.committed_frame_layout = .{};
+        if (self.footer_viewport.has_frame) {
+            self.footer_viewport.shiftRowsDown(shift, max_row);
+        }
+        if (self.transcript_commit_state == .stable and
+            self.transcript_commit_state.stable.visual_offset > self.transcript_commit_state.stable.history_visual_offset)
+        {
+            const anchor = &self.transcript_commit_state.stable;
+            anchor.selection.top_row = @min(max_row, anchor.selection.top_row +| shift);
+            anchor.selection.bottom_row = @min(max_row, anchor.selection.bottom_row +| shift);
+            anchor.cursor_row = @min(max_row, anchor.cursor_row +| shift);
+            anchor.occupied_last_row = @min(max_row, anchor.occupied_last_row +| shift);
+            anchor.history_catchup_pending = true;
+            self.publication_projection_invalid = true;
+        } else {
+            self.resetTranscriptAnchor("launch_cursor_settled");
+        }
+        self.markTranscriptDirty();
+        self.recordFrameInvalidation(.{
+            .reason = .viewport_reanchor,
+            .top = exact_top,
+            .bottom = self.layout.rows,
+        }) catch |err| {
+            debug_trace.logf("frame_plan", "launch_reanchor_invalidation_drop top={d} bottom={d} err={s}", .{ exact_top, self.layout.rows, @errorName(err) });
+        };
+        self.render_requests.request(.transcript);
+        self.render_requests.request(.footer);
+        return true;
+    }
+
+    /// Repaints the currently owned viewport inline in updated styles without
+    /// clearing pre-fx terminal scrollback.
+    pub fn repaintInlineInActiveStyles(self: *TranscriptRuntime) void {
+        self.markTranscriptContentDirty();
+        if (!self.has_committed_frame or self.fullTranscriptActive() or self.terminal_reset_pending) return;
+        const top = if (self.owned_top_row == 0 or self.owned_top_row > self.layout.rows) 1 else self.owned_top_row;
+        if (self.transcript_commit_state == .stable and
+            self.transcript_commit_state.stable.visual_offset > self.transcript_commit_state.stable.history_visual_offset)
+        {
+            // Resumed history rows are still owed to terminal scrollback even
+            // when `publication_entries` is empty: repaint the live viewport
+            // without dropping `history_visual_offset` (F10f / FlowLedger LiveShown).
+            self.transcript_commit_state.stable.history_catchup_pending = true;
+            self.publication_projection_invalid = true;
+            self.markTranscriptDirty();
+        } else {
+            self.invalidateTranscriptAnchor("launch_theme_inline_repaint");
+        }
+        self.footer_viewport.invalidateAfterExternalClear();
+        self.recordFrameInvalidation(.{
+            .reason = .viewport_reanchor,
+            .top = top,
+            .bottom = self.layout.rows,
+        }) catch |err| {
+            debug_trace.logf("frame_plan", "launch_theme_invalidation_drop top={d} bottom={d} err={s}", .{ top, self.layout.rows, @errorName(err) });
+        };
+        self.render_requests.request(.transcript);
+        self.render_requests.request(.footer);
+    }
+
     /// Starts the viewport at `start_row` as a committed view of no rows, so
     /// the next frame writes the flow from there top down, as each frame of
     /// a growing transcript appends it. A viewport that starts with no
@@ -11862,6 +12048,7 @@ pub const TranscriptRuntime = struct {
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, requested_start_row },
         );
         self.forgetScreenPaintCut(.terminal_reset);
+        self.provisional_launch = null;
         self.terminal_reset_pending = false;
         self.pending_resize_observation = null;
         self.render_requests.acknowledgeSettledResizeCommit();
@@ -11918,6 +12105,7 @@ pub const TranscriptRuntime = struct {
     /// The viewport a reset paints from, at the current layout.
     fn anchorViewportForReset(self: *TranscriptRuntime, metrics: *Metrics) !void {
         const min_body_rows = self.min_visible_viewport_rows;
+        self.provisional_launch = null;
         self.reflow_clear_guard_rows = 0;
         self.resize_history_row_delta = null;
         self.viewport_clear_pending = false;

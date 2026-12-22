@@ -223,6 +223,7 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "notification_max", .reason = "a terminal preference" },
     .{ .field = "experimental_hooks", .reason = "a host service: the user hooks runtime" },
     .{ .field = "theme_monitor_enabled", .reason = "a terminal preference" },
+    .{ .field = "theme_background_probe_asked", .reason = "a terminal launch probe flag" },
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
     .{ .field = "theme_source", .reason = "a terminal preference" },
