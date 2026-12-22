@@ -622,6 +622,10 @@ pub const Runtime = struct {
     /// Session-scoped toggle for kitty paste events (DEC mode 5522). Turned
     /// off if the terminal denies clipboard access (`EPERM`) for a paste event.
     paste_events_enabled: bool = true,
+    /// Temporary suppression of DEC mode 5522 while any decision or auth
+    /// surface is visible so pastes arrive as bracketed paste rather than
+    /// unsolicited OSC 5522 control strings (R4.1, R1.8).
+    paste_events_suppressed_for_decision: bool = false,
     /// Set once the terminal has sent a paste-event listing, which proves it
     /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
     /// for an image only after this is set.
@@ -650,6 +654,13 @@ pub const Runtime = struct {
     /// turned paste events off after a denial.
     pub fn pasteEventsProven(self: *const Runtime) bool {
         return self.paste_events_seen and self.paste_events_enabled;
+    }
+
+    /// True when DEC mode 5522 should currently be active on the terminal:
+    /// enabled for the session and not suppressed for a visible decision/auth
+    /// surface (R1.8).
+    pub fn pasteEventsActiveOnTerminal(self: *const Runtime) bool {
+        return self.paste_events_enabled and !self.paste_events_suppressed_for_decision;
     }
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
@@ -798,8 +809,12 @@ pub const Runtime = struct {
             self.terminal_clipboard_reader.pending();
     }
 
-    pub fn enterOrphanOsc(self: *Runtime, now_ms: i64) void {
-        self.terminal_action_decoder.enterOrphanOsc(now_ms);
+    pub fn enterOrphanForIntroducer(self: *Runtime, allow_bel: bool, now_ms: i64) void {
+        self.terminal_action_decoder.enterOrphanForIntroducer(allow_bel, now_ms);
+    }
+
+    pub fn enterOrphanIfInControlString(self: *Runtime, now_ms: i64) void {
+        self.terminal_action_decoder.enterOrphanIfInControlString(now_ms);
     }
 
     pub fn flushPendingControlString(

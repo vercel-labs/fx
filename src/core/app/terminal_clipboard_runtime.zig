@@ -406,6 +406,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn disablePasteEventsAfterDenial(app: *App) !void {
             app.terminal_input_runtime.paste_events_enabled = false;
+            app.terminal_input_runtime.paste_events_suppressed_for_decision = false;
             var disable_failed = false;
             app.terminal.disablePasteEvents() catch |err| {
                 disable_failed = true;

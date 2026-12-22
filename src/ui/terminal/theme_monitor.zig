@@ -89,6 +89,8 @@ const BackgroundRead = enum {
     waiting,
 };
 
+const AbandonedControlString = enum { osc, st };
+
 pub const Monitor = struct {
     enabled: bool = false,
     candidate: [max_candidate_bytes]u8 = undefined,
@@ -112,10 +114,12 @@ pub const Monitor = struct {
     /// `poll` dropped the start of a clipboard reply that stalled; the
     /// clipboard reader must drop its rest (`takeDroppedClipboardStart`).
     dropped_clipboard_start: ?clipboard_protocol.DroppedStart = null,
-    /// Set when `poll` drops a stalled OSC 11 prefix (`\x1b]11;rgb:`) on idle
-    /// timeout so a focused decision/auth surface can enter orphan OSC discard
-    /// and prevent late RGB hex digits from acting as decision keys (R4.1).
-    dropped_osc11_start: bool = false,
+    /// Set whenever the monitor abandons an unterminated control-string
+    /// candidate (`osc11_idle_timeout`, `escape_inside_reply`, or
+    /// `dropBrokenClipboardStart`) so a focused decision/auth surface can
+    /// transition the decoder into orphan discard after any interrupting
+    /// complete sequence finishes (R1.8, R4.1).
+    abandoned_control_string: ?AbandonedControlString = null,
     /// A clipboard request is open, so more reply starts are held
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
@@ -451,6 +455,7 @@ pub const Monitor = struct {
                     "theme osc11 candidate dropped bytes={d} reason=escape_inside_reply",
                     .{candidate.len - 2},
                 );
+                self.noteAbandonedControlString(candidate[0 .. candidate.len - 2]);
                 self.candidate[0] = 0x1b;
                 self.candidate_len = 1;
                 self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
@@ -500,7 +505,7 @@ pub const Monitor = struct {
                     "theme osc11 candidate dropped bytes={d} reason=osc11_idle_timeout",
                     .{self.candidate_len},
                 );
-                self.dropped_osc11_start = true;
+                self.noteAbandonedControlString(candidate);
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
             } else if (self.candidate_holds_clipboard) {
@@ -572,10 +577,44 @@ pub const Monitor = struct {
         return dropped;
     }
 
-    pub fn takeDroppedOsc11Start(self: *Monitor) bool {
-        const dropped = self.dropped_osc11_start;
-        self.dropped_osc11_start = false;
-        return dropped;
+    /// Returns any abandoned unterminated control-string candidate once no
+    /// interrupting candidate or deferred bytes remain in flight in the monitor.
+    pub fn takeAbandonedControlString(self: *Monitor) ?AbandonedControlString {
+        if (self.hasPendingInput()) return null;
+        const kind = self.abandoned_control_string;
+        self.abandoned_control_string = null;
+        return kind;
+    }
+
+    fn noteAbandonedControlString(self: *Monitor, candidate: []const u8) void {
+        if (candidate.len < 2 or candidate[0] != 0x1b) return;
+        switch (candidate[1]) {
+            ']' => self.abandoned_control_string = .osc,
+            'P', '_', '^', 'X' => self.abandoned_control_string = .st,
+            else => {},
+        }
+    }
+
+    /// If the monitor currently buffers a non-certain control-string introducer
+    /// (`ESC ]`, `ESC ] 5`, `ESC _`, etc.) when a decision/auth surface becomes
+    /// visible, transfers ownership out of the monitor so the decoder can enter
+    /// orphan control-string discard immediately (`true` = OSC / allows BEL,
+    /// `false` = ST-only). Leaves lone `ESC`, `ESC [`, OSC 11, and certain
+    /// clipboard starts (`ESC ] 55...`) untouched.
+    pub fn takeInFlightControlStringIntroducer(self: *Monitor) ?bool {
+        if (!self.enabled or self.candidate_len < 2 or self.candidate[0] != 0x1b) return null;
+        const candidate = self.candidate[0..self.candidate_len];
+        if (std.mem.startsWith(u8, candidate, osc11_prefix)) return null;
+        if (clipboard_replies and clipboard_protocol.replyStartIsCertain(candidate)) return null;
+        const is_osc = switch (candidate[1]) {
+            ']' => true,
+            'P', '_', '^', 'X' => false,
+            else => return null,
+        };
+        self.candidate_len = 0;
+        self.candidate_deadline_ms = 0;
+        self.candidate_holds_clipboard = false;
+        return is_osc;
     }
 
     pub fn takeSettledUpdate(self: *Monitor) ?ThemeUpdate {
@@ -710,6 +749,7 @@ pub const Monitor = struct {
             "theme clipboard reply start dropped bytes={d} reason=broken_reply",
             .{self.candidate_len - 1},
         );
+        self.noteAbandonedControlString(self.candidate[0 .. self.candidate_len - 1]);
         self.candidate_len = 0;
         self.candidate_deadline_ms = 0;
         return self.feed(byte, now_ms);

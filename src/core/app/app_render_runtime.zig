@@ -2418,7 +2418,7 @@ pub fn Runtime(comptime App: type) type {
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
-                app.terminal_input_runtime.paste_events_enabled
+                app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
                 true;
             const screen_theme = if (comptime @hasField(App, "theme_preview"))

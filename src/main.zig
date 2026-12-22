@@ -4667,6 +4667,10 @@ const App = struct {
             try RenderAppRuntime.applyThemeUpdate(self, update.light, update.rgb);
         }
         if (RenderAppRuntime.themeWritesHeld(self)) return;
+        // Defer terminal queries that elicit control-string replies (OSC 11)
+        // while a decision or auth surface is visible; `theme_dirty` coalesces
+        // updates and sends once when the surface closes (R1.8, R4.1).
+        if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
             // What a switch held during a paste or the probe, sent before the
             // read it left here, so the read's guess waits for the report.
@@ -4705,7 +4709,7 @@ const App = struct {
 
     fn collectBracketedPasteFacts(self: *App) void {
         if (!self.terminal_input_runtime.bracketed_paste_rearm.take(io_mod.milliTimestamp())) return;
-        self.terminal.enableBracketedPaste(self.terminal_input_runtime.paste_events_enabled) catch |err| {
+        self.terminal.enableBracketedPaste(self.terminal_input_runtime.pasteEventsActiveOnTerminal()) catch |err| {
             debug_trace.logf("input", "bracketed_paste_rearm_failed err={s}", .{@errorName(err)});
         };
     }
@@ -4962,6 +4966,7 @@ const App = struct {
         // Last: a picker that ended with no key, such as one whose agent
         // closed (`settleModelChoiceTarget`), gave its draft back above.
         self.syncSkillListToGivenBackDraft();
+        InputAppRuntime.syncDecisionPasteEvents(self);
     }
 
     /// Gives a subagent's question lent to main's prompt back to it, before
@@ -5340,6 +5345,7 @@ const App = struct {
         }
         _ = try InputAppRuntime.flushDeferredSessionInput(self, input_limits, max_prompt_history);
         if (self.should_exit) return;
+        InputAppRuntime.syncDecisionPasteEvents(self);
         if (!InputAppRuntime.holdFrameForFileListing(self, self.screenAgent(), app_permission_runtime.monotonicMillis())) try self.flushRequestedFrame();
         if (comptime !host_target.is_wasm) {
             try SessionAppRuntime.settlePendingLiveSessionTransition(self, self.screenAgent());
@@ -5468,6 +5474,9 @@ const App = struct {
             },
             .forward => |forwarded| {
                 const batch = forwarded.slice();
+                if (batch.len > 0 and batch[0] != 0x1b) {
+                    InputAppRuntime.adoptAbandonedControlString(self, now_ms);
+                }
                 for (batch, 0..) |forwarded_byte, index| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
                     if (self.should_exit) {
@@ -5477,6 +5486,7 @@ const App = struct {
                 }
             },
         }
+        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
     }
 
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
@@ -5512,7 +5522,10 @@ const App = struct {
                 self.alloc,
                 byte,
                 io_mod.milliTimestamp(),
-            )) return;
+            )) {
+                InputAppRuntime.adoptAbandonedControlString(self, io_mod.milliTimestamp());
+                return;
+            }
         }
 
         switch (ui_input.terminalInputOwner(

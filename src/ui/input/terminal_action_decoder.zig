@@ -483,19 +483,27 @@ pub const Decoder = struct {
         return ingress;
     }
 
-    /// Enters orphan OSC discard directly after an upstream monitor (such as
-    /// `theme_monitor`'s `osc11_idle_timeout`) dropped a stalled OSC prefix so
-    /// its late tail cannot become decision input (R4.1).
-    pub fn enterOrphanOsc(self: *Decoder, now_ms: i64) void {
+    /// Enters orphan control-string discard directly after an upstream monitor
+    /// dropped or handed off a stalled control-string introducer so its late
+    /// tail cannot become decision input (R4.1).
+    pub fn enterOrphanForIntroducer(self: *Decoder, allow_bel: bool, now_ms: i64) void {
         self.reset();
         self.orphan_control_string = .{
             .active = true,
-            .allow_bel = true,
+            .allow_bel = allow_bel,
             .saw_escape = false,
             .dropped_bytes = 0,
             .last_byte_ms = now_ms,
         };
-        debug_trace.logf("input", "orphan control string entered osc=true buffered_bytes=0", .{});
+        debug_trace.logf("input", "orphan control string entered osc={} buffered_bytes=0", .{allow_bel});
+    }
+
+    /// If the decoder is currently mid control string when a decision/auth
+    /// surface becomes visible, transitions immediately into orphan discard.
+    pub fn enterOrphanIfInControlString(self: *Decoder, now_ms: i64) void {
+        if (!escape_parser.isControlStringStage(self.stage)) return;
+        var ignored = input_action.TerminalInputIngress{};
+        self.enterOrphanControlString(now_ms, &ignored);
     }
 
     fn enterOrphanControlString(

@@ -11,6 +11,7 @@ pub const interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[
 const interactive_mode_enable_without_paste_events_sequence = "\x1b[>4;2m\x1b[>1u\x1b[?2004h\x1b[?7l";
 const tmux_interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[?2004h\x1b[?7l";
 const bracketed_paste_enable_sequence = "\x1b[?2004h";
+pub const paste_events_enable_sequence = "\x1b[?5522h";
 pub const paste_events_disable_sequence = "\x1b[?5522l";
 const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";

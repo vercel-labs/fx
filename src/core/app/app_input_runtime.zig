@@ -1278,14 +1278,78 @@ pub fn Runtime(comptime App: type) type {
         /// Applies the theme monitor's reply deadlines. Like an escape
         /// sequence, a reply whose rest waits unread was only read late, so a
         /// due deadline waits while terminal bytes wait.
+        pub fn decisionOrAuthSurfaceVisible(app: *App) bool {
+            return orphanControlStringSurfaceActive(app, agents.screenAgentOf(app));
+        }
+
+        /// Transitions the decoder into orphan control-string discard whenever
+        /// `theme_monitor` or `clipboard_protocol.Reader` abandoned an
+        /// unterminated control-string candidate (idle timeout,
+        /// `escape_inside_reply`, `broken_reply`, or `escape_inside_packet`)
+        /// while a decision or auth surface is visible (R1.8, R4.1).
+        pub fn adoptAbandonedControlString(app: *App, now: i64) void {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+            const monitor_abandoned = monitor.takeAbandonedControlString();
+            const clipboard_abandoned = reader.takeAbandonedOsc();
+            if (monitor_abandoned == null and !clipboard_abandoned) return;
+            if (!decisionOrAuthSurfaceVisible(app)) return;
+            const allow_bel = if (monitor_abandoned) |kind| kind == .osc else true;
+            app.terminal_input_runtime.enterOrphanForIntroducer(allow_bel, now);
+        }
+
         pub fn pollThemeMonitor(app: *App, now: i64) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             if (monitor.due(now) and terminalInputWaiting(app)) return;
             monitor.poll(now);
-            if (monitor.takeDroppedOsc11Start() and
-                orphanControlStringSurfaceActive(app, agents.screenAgentOf(app)))
-            {
-                app.terminal_input_runtime.enterOrphanOsc(now);
+            adoptAbandonedControlString(app, now);
+        }
+
+        /// Keeps kitty paste events (DEC mode 5522) disabled while any decision
+        /// or auth surface is visible, and re-enables them only when none is
+        /// visible and session paste events remain enabled outside tmux (R1.8,
+        /// R4.1). Also transitions any already-in-flight control-string
+        /// introducer into orphan discard at the moment a decision surface opens.
+        pub fn syncDecisionPasteEvents(app: *App) void {
+            syncDecisionPasteEventsWithTmux(app, io_mod.getenv("TMUX"));
+        }
+
+        fn syncDecisionPasteEventsWithTmux(app: *App, tmux: ?[]const u8) void {
+            const agent = agents.screenAgentOf(app);
+            const decision_visible = orphanControlStringSurfaceActive(app, agent);
+            const rt = &app.terminal_input_runtime;
+
+            if (decision_visible) {
+                const now_ms = io_mod.milliTimestamp();
+                if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
+                    rt.enterOrphanForIntroducer(is_osc, now_ms);
+                } else {
+                    rt.enterOrphanIfInControlString(now_ms);
+                }
+            }
+
+            if (comptime builtin.target.os.tag == .wasi) return;
+            if (comptime !(@hasField(App, "terminal") and @hasDecl(@FieldType(App, "terminal"), "disablePasteEvents"))) return;
+            if (tmux != null) return;
+            if (!rt.paste_events_enabled) {
+                rt.paste_events_suppressed_for_decision = false;
+                return;
+            }
+
+            if (decision_visible and !rt.paste_events_suppressed_for_decision) {
+                app.terminal.disablePasteEvents() catch |err| {
+                    debug_trace.logf("clipboard", "decision_paste_events_disable_failed err={s}", .{@errorName(err)});
+                    return;
+                };
+                rt.paste_events_suppressed_for_decision = true;
+                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
+            } else if (!decision_visible and rt.paste_events_suppressed_for_decision) {
+                app.terminal.enablePasteEvents() catch |err| {
+                    debug_trace.logf("clipboard", "decision_paste_events_enable_failed err={s}", .{@errorName(err)});
+                    return;
+                };
+                rt.paste_events_suppressed_for_decision = false;
+                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=false", .{});
             }
         }
 
@@ -30364,6 +30428,194 @@ test "fragmented OSC 5522 control-string replay cannot approve command or file a
         for ("\x1b]11;rgb:") |byte| _ = monitor.feed(byte, now - 100);
         Runtime(RoutingFakeApp).pollThemeMonitor(&app, now);
         try feedRoutingBytes(&app, "2345/5678/9abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+}
+
+test "DEC mode 5522 paste events disable on decision and auth surfaces, nest without duplicates, respect tmux and permanent disable, and capture in-flight introducers" {
+    const alloc = std.testing.allocator;
+    const opts = [_]types.QuestionOption{
+        .{ .label = "Alpha", .description = null },
+        .{ .label = "Beta", .description = null },
+    };
+    const q_entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Pick?", .options = &opts },
+    };
+
+    // 1. Each surface kind (command approval, file approval, question, wait card, auth picker)
+    //    writes \x1b[?5522l once on show, nothing on repeat syncs, and \x1b[?5522h once on hide.
+    const SurfaceKind = enum { command_approval, file_approval, question, wait_card, auth_picker };
+    for ([_]SurfaceKind{ .command_approval, .file_approval, .question, .wait_card, .auth_picker }) |kind| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        var buf: [128]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&buf);
+        app.terminal.test_write_sink = &sink;
+
+        // Idle composer: nothing written.
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqualStrings("", sink.buffered());
+        try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+
+        switch (kind) {
+            .command_approval => try installRoutingCommandApproval(&app),
+            .file_approval => try installReadyRoutingFileApproval(&app),
+            .question => try app.agent().question_prompt.syncFrom(alloc, &q_entries),
+            .wait_card => app.agent().wait_card_prompt.active = true,
+            .auth_picker => app.auth.openApiKeyPicker(alloc),
+        }
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null); // no duplicate!
+        try std.testing.expectEqualStrings("\x1b[?5522l", sink.buffered());
+        try std.testing.expect(!app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+
+        switch (kind) {
+            .command_approval, .file_approval => app.agent().approval_prompt.clear(alloc),
+            .question => app.agent().question_prompt.resetAfterSubmission(alloc),
+            .wait_card => app.agent().wait_card_prompt.active = false,
+            .auth_picker => app.auth.closePicker(alloc),
+        }
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null); // no duplicate!
+        try std.testing.expectEqualStrings("\x1b[?5522l\x1b[?5522h", sink.buffered());
+        try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+    }
+
+    // 2. Nesting: approval -> question -> approval -> none writes exactly one ?5522l and one ?5522h.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        var buf: [128]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&buf);
+        app.terminal.test_write_sink = &sink;
+
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try app.agent().question_prompt.syncFrom(alloc, &q_entries);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.agent().question_prompt.resetAfterSubmission(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqualStrings("\x1b[?5522l", sink.buffered());
+        try std.testing.expect(!app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+
+        app.agent().approval_prompt.clear(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqualStrings("\x1b[?5522l\x1b[?5522h", sink.buffered());
+        try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+    }
+
+    // 3. No writes under tmux or when session paste events are permanently disabled.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        var buf: [128]u8 = undefined;
+        var sink: std.Io.Writer = .fixed(&buf);
+        app.terminal.test_write_sink = &sink;
+
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, "/tmp/tmux,1,0");
+        app.agent().approval_prompt.clear(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, "/tmp/tmux,1,0");
+        try std.testing.expectEqualStrings("", sink.buffered());
+
+        app.terminal_input_runtime.paste_events_enabled = false;
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.agent().approval_prompt.clear(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqualStrings("", sink.buffered());
+    }
+
+    // 4. In-flight control-string introducer held in theme_monitor OR decoder at the moment
+    //    an approval appears transitions into orphan discard so the late tail cannot approve.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expect(monitor.hasPendingInput());
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expect(!monitor.hasPendingInput());
+
+        try feedRoutingBytes(&app, "5522;type=read:pw=abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "\x1bP");
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+
+        try feedRoutingBytes(&app, "5522;type=read:pw=abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+
+    // 5. F-T7224g-01: every abandoned control-string drop reason in theme_monitor
+    //    and clipboard_protocol.Reader enters orphan discard on a decision surface:
+    //    (a) escape_inside_reply (`\x1b]11;rgb:` interrupted by DA1 `\x1b[?1;2c`)
+    //    (b) dropBrokenClipboardStart (`\x1b]55` broken by `'2'`)
+    //    (c) escape_inside_packet (clipboard packet aborted by `\x1b` + non-`\`)
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]11;rgb:\x1b[?1;2c") |byte| {
+            _ = monitor.feed(byte, now);
+            Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+        }
+        try std.testing.expect(!monitor.hasPendingInput());
+        try feedRoutingBytes(&app, "2345/5678/9abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]55") |byte| _ = monitor.feed(byte, now);
+        switch (monitor.feed('2', now)) {
+            .forward => |forwarded| {
+                if (forwarded.slice().len > 0 and forwarded.slice()[0] != 0x1b) {
+                    Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+                }
+                try feedRoutingBytes(&app, forwarded.slice());
+            },
+            else => {},
+        }
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+        try feedRoutingBytes(&app, ";type=read\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+        const now = io_mod.milliTimestamp();
+        reader.beginPacket(alloc, now);
+        for ("type=read\x1bx") |byte| _ = reader.feedOwnedByte(alloc, byte, now);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+        try feedRoutingBytes(&app, "2;pw=abc\x1b\\");
         try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
         try std.testing.expect(app.agent().approval_prompt.isActive());
     }
