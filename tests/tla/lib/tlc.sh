@@ -74,7 +74,6 @@ tlc_verdicts() {
         # there, and concurrent runs sharing one folder can lose them.
         if "$tlc_java" -XX:+UseParallelGC -Xss4m "-Djava.io.tmpdir=$tlc_work/$config.tmp" -cp "$tlc_jar" tlc2.TLC \
             -workers "${TLC_WORKERS:-auto}" -cleanup -metadir "$tlc_work/$config.states" \
-            -teSpecOutDir "$tlc_work/$config.tmp" \
             $flags -config "$config.cfg" "$spec.tla" >"$log" 2>&1; then
             code=0
         else
