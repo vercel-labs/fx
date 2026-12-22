@@ -12069,50 +12069,111 @@ pub const TranscriptRuntime = struct {
         self.has_committed_frame = true;
     }
 
+    fn hasOpenAssistantLine(self: *const TranscriptRuntime) bool {
+        if (!self.notebook.transcript_release.assistant_tail_writable) return false;
+        const entries = self.notebook.entries.items;
+        if (entries.len == 0) return false;
+        return switch (entries[entries.len - 1]) {
+            .assistant_turn => |assistant| assistant.segments.text.items.len > 0 and
+                assistant.segments.text.items[assistant.segments.text.items.len - 1] != '\n',
+            else => false,
+        };
+    }
+
+    fn committedFlowPrefixForSuspend(
+        self: *const TranscriptRuntime,
+        anchor: CommittedTranscriptAnchor,
+    ) []const u8 {
+        const lines = anchor.retention_identity.lines;
+        const first_running = self.firstRunningToolEntryId();
+        var committed_lines: usize = 0;
+        while (committed_lines < lines.len) : (committed_lines += 1) {
+            if (lines[committed_lines] != .entry) continue;
+            const entry = lines[committed_lines].entry;
+            if (entry.entry_id == transcript_store.tail_entry_id) break;
+            if (first_running) |running_id| {
+                if (entry.entry_id >= running_id) break;
+            }
+            if (anchor.sealed_header_id) |header_id| {
+                if (entry.projection_part == .group_header and entry.entry_id == header_id) break;
+            }
+        }
+        var prefix = if (committed_lines < lines.len) blk: {
+            while (committed_lines > 0 and
+                (lines[committed_lines - 1] == .block_separator or
+                    lines[committed_lines - 1] == .boundary_blank))
+            {
+                committed_lines -= 1;
+            }
+            break :blk flowPrefixLines(anchor.flow, committed_lines);
+        } else anchor.flow;
+        if (self.notebook.replaceable_last_line and self.notebook.replaceable_start < prefix.len) {
+            prefix = prefix[0..self.notebook.replaceable_start];
+        }
+        if (committed_lines == lines.len and self.hasOpenAssistantLine() and
+            prefix.len > 0 and prefix[prefix.len - 1] != '\n')
+        {
+            prefix = if (std.mem.findScalarLast(u8, prefix, '\n')) |nl|
+                prefix[0 .. nl + 1]
+            else
+                prefix[0..0];
+        }
+        return prefix;
+    }
+
     /// Records the scrollback and committed on-screen prefix already written to
     /// the terminal before a job-control suspend (`Ctrl+Z`) so `fg` resumes from
     /// that point without duplicating rows already on the terminal (`RULES.md` R1.8).
-    /// Returns which primary-screen rows are uncommitted (provisional tail or
-    /// out-of-order mid-drain preview) and should be erased before `SIGTSTP`,
-    /// leaving every final committed row readable while suspended.
+    /// Returns which primary-screen rows are uncommitted (provisional tail,
+    /// running/pending-approval tool rows, or out-of-order mid-drain preview)
+    /// and should be erased before `SIGTSTP`, leaving every final committed row
+    /// readable while suspended.
     pub fn captureResumeCommittedHistory(self: *TranscriptRuntime) SuspendPrimaryCleanup {
         if (self.owedOutputHandle() != null) return .keep_committed;
         if (self.resume_committed_history != null) return .keep_committed;
         switch (self.transcript_commit_state) {
             .stable => |anchor| {
                 const cols = self.committed_frame_layout.terminal_cols;
-                if (anchor.history_visual_offset == 0 or cols == 0) return .keep_committed;
+                if (anchor.total_visual_rows == 0 or cols == 0) return .keep_committed;
                 // Mid-paced-drain with an un-drained gap behind the live tail:
                 // the visible screen holds an out-of-order tail preview ahead of
                 // `history_visual_offset`. Erase that preview so the shell does
                 // not push it into scrollback out of order.
                 if (anchor.history_catchup_pending and anchor.history_visual_offset < anchor.visual_offset) {
                     const h = anchor.history_visual_offset;
-                    const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(anchor.flow, cols, h);
-                    self.resume_committed_history = .{
-                        .visual_offset = h,
-                        .source_cols = cols,
-                        .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(anchor.flow[0..prefix_end]),
-                    };
+                    if (h > 0) {
+                        const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(anchor.flow, cols, h);
+                        self.resume_committed_history = .{
+                            .visual_offset = h,
+                            .source_cols = cols,
+                            .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(anchor.flow[0..prefix_end]),
+                        };
+                    }
                     return .{ .erase_from_row = @max(self.owned_top_row, 1) };
                 }
-                // Contiguous committed rows on screen (`H == V`): keep every
+                // Contiguous rows on screen (`H == V`, whether `H == 0` in a
+                // short session or `H > 0` after scrolling): keep every
                 // committed/final row readable on screen during suspend and
-                // include them in the resume floor; erase only provisional live
-                // tail rows (if any) plus the footer/composer.
-                var prefix = flowPrefixBeforeTail(anchor.flow, anchor.retention_identity.lines);
-                if (self.notebook.replaceable_last_line and self.notebook.replaceable_start < prefix.len) {
-                    prefix = prefix[0..self.notebook.replaceable_start];
-                }
-                const committed_rows = @min(
+                // include it in the resume floor; erase only provisional rows
+                // (live streaming tail, running/pending-approval tools,
+                // replaceable tail) plus the footer/composer.
+                var prefix = self.committedFlowPrefixForSuspend(anchor);
+                var committed_rows = @min(
                     anchor.total_visual_rows,
-                    @max(anchor.history_visual_offset, transcript_painter.visualRowsInBytes(prefix, cols)),
+                    transcript_painter.visualRowsInBytes(prefix, cols),
                 );
-                self.resume_committed_history = .{
-                    .visual_offset = committed_rows,
-                    .source_cols = cols,
-                    .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(prefix),
-                };
+                if (committed_rows < anchor.history_visual_offset) {
+                    committed_rows = @min(anchor.total_visual_rows, anchor.history_visual_offset);
+                    const prefix_end = transcript_painter.flowOffsetForVisualOffsetInBytes(anchor.flow, cols, committed_rows);
+                    prefix = anchor.flow[0..prefix_end];
+                }
+                if (committed_rows > 0) {
+                    self.resume_committed_history = .{
+                        .visual_offset = committed_rows,
+                        .source_cols = cols,
+                        .visible_non_space_bytes = transcript_painter.countVisibleNonSpaceBytes(prefix),
+                    };
+                }
                 if (committed_rows >= anchor.total_visual_rows) return .keep_committed;
                 const kept_screen_rows: u16 = @intCast(@min(committed_rows -| anchor.visual_offset, self.layout.rows));
                 const top = @max(self.owned_top_row, 1);
