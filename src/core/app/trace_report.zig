@@ -271,8 +271,9 @@
 //!   begun this session. Then a `net_step` per kept one, at most 32, oldest
 //!   first: `kind` (`lookup`, a DNS lookup; `connect`, one TCP connect;
 //!   `open`, a request's whole connection open, with any proxy tunnel and
-//!   TLS), `target` (the host name, or for a `connect` the IP address and
-//!   port), `started_at`, `duration_ms` (measured on the `.awake` clock, unlike
+//!   TLS), `target` (the host name with key-bearing hosts replaced by
+//!   `[redacted]`, or for a `connect` the IP address and port), `started_at`,
+//!   `duration_ms` (measured on the `.awake` clock, unlike
 //!   `network_call.duration_ms`, which is wall-clock time paired with
 //!   `awake_ms`), and `result` (`ok`, an error name,
 //!   or `running` for a step that had not ended when the trace was taken,
@@ -2605,10 +2606,10 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .awake_ms = optU64(if (call.awake_ms) |ms| @as(u64, ms) else null),
         .request_bytes = nzU64(call.request_bytes),
         .response_bytes = call.response_bytes,
-        .host = optText(call.host()),
+        .host = optText(redactedHost(call.host())),
         .dns_error = optText(call.dnsError()),
         .so_error = optText(call.soError()),
-        .x_vercel_id = optText(call.xVercelId()),
+        .x_vercel_id = optMasked(call.xVercelId()),
         .delivery = maybeText(if (call.delivery) |delivery| @tagName(delivery) else null),
         .backoff_step = optU64(if (call.backoff_step) |step| @as(u64, step) else null),
         .offline_step = optU64(if (call.offline_step) |step| @as(u64, step) else null),
@@ -2743,13 +2744,18 @@ noinline fn writeNetwork(r: *Records, chat: u64, restored_history: bool) !void {
     }
 }
 
+fn redactedHost(value: []const u8) []const u8 {
+    return if (text_utils.hostHoldsKey(value)) "[redacted]" else value;
+}
+
 fn writeNetSteps(r: *Records) !void {
     if (comptime !diagnostics.net_steps_kept) return;
     const buf = try r.arena.alloc(diagnostics.NetStep, diagnostics.net_step_capacity);
     for (buf[0..diagnostics.snapshotNetSteps(buf)]) |*step| {
+        const target = step.target();
         try r.writeRecord("net_step", .{
             .kind = @tagName(step.kind),
-            .target = step.target(),
+            .target = if (step.kind == .connect) target else redactedHost(target),
             .started_at = timeMs(step.started_at_ms),
             .duration_ms = step.duration_ms,
             .result = step.result.name(),
@@ -8151,6 +8157,21 @@ test "trace network writes each connection open step, a running one too" {
     const third = try trace.nth("net_step", 2);
     try std.testing.expectEqualStrings("open", try testString(third, "kind"));
     try std.testing.expectEqualStrings("running", try testString(third, "result"));
+
+    const secret_lookup = net_steps.begin(io, .lookup, "api.vck_FakeKey0123456789abcdef.example.com");
+    net_steps.finish(io, secret_lookup, error.UnknownHostName);
+    var raw_call: diagnostics.NetworkCall = .{ .started_at_ms = 5_000, .duration_ms = 12, .status = 200 };
+    const raw_host = "api.vck_FakeKey0123456789abcdef.example.com";
+    @memcpy(raw_call.host_buf[0..raw_host.len], raw_host);
+    raw_call.host_len = raw_host.len;
+    diagnostics.recordNetworkCall(raw_call);
+    const masked_w = try TestWriter.create();
+    defer masked_w.destroy();
+    try writeNetwork(&masked_w.records, 0, false);
+    var masked_trace = try masked_w.trace();
+    defer masked_trace.deinit();
+    try std.testing.expectEqualStrings("[redacted]", try testString(try masked_trace.nth("net_step", 3), "target"));
+    try std.testing.expectEqualStrings("[redacted]", try testString(try masked_trace.one("network_call"), "host"));
 
     diagnostics.resetSession();
     const after = try TestWriter.create();

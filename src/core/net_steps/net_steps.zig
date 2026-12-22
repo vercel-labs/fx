@@ -11,12 +11,16 @@
 //! `wrap` times every DNS lookup std runs through the process `std.Io`;
 //! `net_connect.zig` times fx's TCP connect, and the gateway client's open
 //! job times each open. The newest `capacity` steps are kept, process-wide
-//! and lock-protected. `diagnostics.resetSession` clears them. Imports only
-//! the standard library.
+//! and lock-protected. `diagnostics.resetSession` clears them. Host targets
+//! that hold a recognizable API key are replaced with `[redacted]` before
+//! storage (`text_utils.hostHoldsKey`, R4.8). Imports only `std`, `builtin`,
+//! and `core/shared/text_utils.zig`.
 const std = @import("std");
 const builtin = @import("builtin");
+const text_utils = @import("../shared/text_utils.zig");
 
 const net = std.Io.net;
+const redacted_host = "[redacted]";
 
 /// The platforms where `net_connect.wrap` replaces std's connect. Elsewhere,
 /// such as the wasm builds, nothing is kept.
@@ -29,7 +33,7 @@ pub const supported = switch (builtin.target.os.tag) {
 pub const capacity = 32;
 
 /// Room for a host name, and for an IP address with its port.
-pub const max_target_len = net.HostName.max_len;
+const max_target_len = net.HostName.max_len;
 
 pub const Kind = enum { lookup, connect, open };
 
@@ -89,8 +93,9 @@ const Ring = struct {
         self.next_id +%= 1;
         const slot = &self.slots[self.head];
         slot.* = .{ .id = id, .started_awake_ms = started_awake_ms, .step = .{ .kind = kind, .started_at_ms = started_at_ms } };
-        const len = @min(target.len, max_target_len);
-        @memcpy(slot.step.target_bytes[0..len], target[0..len]);
+        const safe_target = if (kind != .connect and text_utils.hostHoldsKey(target)) redacted_host else target;
+        const len = @min(safe_target.len, max_target_len);
+        @memcpy(slot.step.target_bytes[0..len], safe_target[0..len]);
         slot.step.target_len = @intCast(len);
         self.head = (self.head + 1) % capacity;
         if (self.stored < capacity) self.stored += 1;
@@ -309,4 +314,19 @@ test "net steps time a DNS lookup but not an IP address" {
     try std.testing.expect(asksDns("localhost"));
     try std.testing.expect(!asksDns("127.0.0.1"));
     try std.testing.expect(!asksDns("100::"));
+}
+
+test "net steps redact key-bearing hostnames before storage while keeping addresses" {
+    var steps: Ring = .{};
+    _ = steps.begin(.lookup, "api.vck_FakeKey0123456789abcdef.example.com", 1, 1);
+    _ = steps.begin(.open, "AKIAIOSFODNN7EXAMPLE.example.com:443", 2, 2);
+    _ = steps.begin(.connect, "192.0.2.1:443", 3, 3);
+    _ = steps.begin(.lookup, "gateway.example", 4, 4);
+
+    var out: [4]Step = undefined;
+    try std.testing.expectEqual(@as(usize, 4), steps.snapshot(5, &out));
+    try std.testing.expectEqualStrings("[redacted]", out[0].target());
+    try std.testing.expectEqualStrings("[redacted]", out[1].target());
+    try std.testing.expectEqualStrings("192.0.2.1:443", out[2].target());
+    try std.testing.expectEqualStrings("gateway.example", out[3].target());
 }

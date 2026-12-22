@@ -226,7 +226,9 @@ pub const NetworkCall = struct {
     /// Keeps only the hostname portion of `value`, stripping any scheme,
     /// userinfo credentials, path, query, fragment, or port (R4.8).
     pub fn setHost(self: *NetworkCall, value: []const u8) void {
-        self.host_len = @intCast(keepPrefix(&self.host_buf, hostnameOnly(value)));
+        const clean = hostnameOnly(value);
+        const safe = if (text_utils.hostHoldsKey(clean)) "[redacted]" else clean;
+        self.host_len = @intCast(keepPrefix(&self.host_buf, safe));
     }
 
     pub fn dnsError(self: *const NetworkCall) []const u8 {
@@ -1296,6 +1298,12 @@ test "setHost strips schemes, credentials, paths, ports, and control bytes" {
     const long_host: [max_host_len + 10]u8 = @splat('h');
     call.setHost(&long_host);
     try std.testing.expectEqual(max_host_len, call.host().len);
+    call.setHost("https://api.vck_FakeKey0123456789abcdef.example.com:8443/v1");
+    try std.testing.expectEqualStrings("[redacted]", call.host());
+    call.setHost("AKIAIOSFODNN7EXAMPLE.example.com");
+    try std.testing.expectEqualStrings("[redacted]", call.host());
+    call.setHost("sk-docs.example.com");
+    try std.testing.expectEqualStrings("sk-docs.example.com", call.host());
 }
 
 test "setXVercelId strips ASCII control bytes and stays bounded" {
