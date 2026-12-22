@@ -1323,7 +1323,11 @@ pub fn Runtime(comptime App: type) type {
             const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
             const monitor_abandoned = monitor.takeAbandonedControlString();
             const clipboard_abandoned = reader.takeAbandonedOsc();
-            if (monitor_abandoned == null and !clipboard_abandoned) return;
+            const unterminated_osc11 = if (decisionOrAuthSurfaceVisible(app))
+                monitor.takeUnterminatedOsc11()
+            else
+                false;
+            if (monitor_abandoned == null and !clipboard_abandoned and !unterminated_osc11) return;
             if (!decisionOrAuthSurfaceVisible(app)) return;
             const allow_bel = if (monitor_abandoned) |kind| kind == .osc else true;
             app.terminal_input_runtime.enterOrphanForIntroducer(allow_bel, now);
@@ -1354,6 +1358,8 @@ pub fn Runtime(comptime App: type) type {
                     const now_ms = io_mod.milliTimestamp();
                     if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
                         rt.enterOrphanForIntroducer(is_osc, now_ms);
+                    } else if (rt.terminal_theme_monitor.takeUnterminatedOsc11()) {
+                        rt.enterOrphanForIntroducer(true, now_ms);
                     } else {
                         rt.enterOrphanIfInControlString(now_ms);
                     }
@@ -30886,5 +30892,41 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         try feedRoutingBytes(&app, "\x1b[B");
         try std.testing.expectEqual(@as(usize, 1), app.agent().approval_prompt.decision.choice_index);
         try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // 9. F-7271b-01: dribbled OSC 11 (both 1-byte/900 ms where lone ESC flushed
+    //    before approval opened, AND `ESC ]` disproved by user prompt typing before
+    //    approval opened) must NEVER auto-approve on the reply's `'1'` byte, and
+    //    an arrow key recovers cleanly.
+    for ([_]bool{ false, true }) |with_prefix| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        monitor.noteLaunchBackgroundQuerySent(null, now);
+        if (with_prefix) {
+            for ("\x1b]") |b| try std.testing.expect(monitor.feed(b, now + 90) == .pending);
+            const fwd = monitor.feed('e', now + 150).forward;
+            try std.testing.expect(fwd.from_reply_hold);
+        } else {
+            try std.testing.expect(monitor.feed(0x1b, now) == .pending);
+            monitor.poll(now + 100);
+            _ = monitor.takeDeferredByte();
+            _ = monitor.consumeDeferredInputDispatch();
+        }
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+
+        // Dribbled reply bytes (`]`, `1`, `1`, `;`, `r`, `g`, `b`, `:`) must never approve.
+        try feedRoutingBytes(&app, "]11;rgb:0000/");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+
+        // Arrow key ends orphan cleanly so explicit Deny works.
+        try feedRoutingBytes(&app, "\x1b[B\x1b[B\r");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
     }
 }

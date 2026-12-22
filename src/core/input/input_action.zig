@@ -147,6 +147,11 @@ pub const TerminalDecodeContext = struct {
     /// orphan-control-string discard instead of flushing as an Alt key and
     /// exposing stalled protocol tails as raw input (R4.1).
     orphan_control_string: bool = false,
+    /// True when this byte was released from an expected-reply prefix hold in
+    /// `theme_monitor`. Survives the decoder's internal buffers so any `.raw`
+    /// byte emitted from it carries `from_control_string_replay = true` and
+    /// never acts as decision or auth input (R1.8, R4.1).
+    from_reply_hold: bool = false,
 };
 
 /// One terminal byte produces at most one event. When a decoded action must be

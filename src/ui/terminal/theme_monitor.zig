@@ -132,8 +132,20 @@ pub const Monitor = struct {
     /// the decision fence's expected-reply hold window and hard cap.
     decision_fence_anchor_ms: ?i64 = null,
     decision_fence_cap_ms: ?i64 = null,
-    /// True while the currently buffered candidate (`candidate_len >= 2`) is
-    /// held because it matches an expected reply shape of an outstanding query.
+    /// Target `da1_sent` position for the most recent unanswered OSC 11 + DA1
+    /// query (`null` once OSC 11 answered or its paired DA1 arrived). While
+    /// non-null and within `expected_osc11_cap_ms`, late `ESC ]` replies still
+    /// belong to this monitor even after `query_state` settles its theme fallback
+    /// (R1.8, R4.1).
+    osc11_pending_da1_target: ?u64 = null,
+    /// Set to `osc11_pending_da1_target` whenever an `ESC` or `ESC ]...` start
+    /// was flushed, disproved, timed out, or capped while that OSC 11 query was
+    /// still unanswered. Decision/auth surfaces consume it once to enter orphan
+    /// control-string discard so dribbled reply bytes cannot auto-approve (R4.1).
+    unterminated_osc11_until_da1: ?u64 = null,
+    /// True while the currently buffered candidate (`candidate_len >= 1`) was
+    /// held during an active expected-reply window so any release (timeout, cap,
+    /// disproving byte, overflow) carries the replay mark (R1.8, R4.1).
     candidate_held_for_expected_reply: bool = false,
     query_state: QueryState = .idle,
     theme_dirty: bool = false,
@@ -308,6 +320,8 @@ pub const Monitor = struct {
         self.expected_osc11_cap_ms = @max(self.expected_osc11_cap_ms, cap_ms);
         self.expected_da1_deadline_ms = @max(self.expected_da1_deadline_ms, deadline_ms);
         self.expected_da1_cap_ms = @max(self.expected_da1_cap_ms, cap_ms);
+        // Caller calls `noteDa1Sent()` once the write succeeds; record target = da1_sent + 1.
+        self.osc11_pending_da1_target = self.da1_sent + 1;
         self.query_state = .{ .awaiting_background = .{
             .started_ms = now_ms,
             .deadline_ms = deadline_ms,
@@ -328,6 +342,7 @@ pub const Monitor = struct {
         self.expected_osc11_cap_ms = @max(self.expected_osc11_cap_ms, cap_ms);
         self.expected_da1_deadline_ms = @max(self.expected_da1_deadline_ms, deadline_ms);
         self.expected_da1_cap_ms = @max(self.expected_da1_cap_ms, cap_ms);
+        self.osc11_pending_da1_target = self.da1_sent;
         self.unanswered_light = unanswered;
         self.query_state = .{ .awaiting_background = .{
             .started_ms = now_ms,
@@ -563,8 +578,9 @@ pub const Monitor = struct {
         if (candidate.len < 2 or candidate[0] != 0x1b) return null;
 
         // 1. OSC 11 background reply (`\x1b]11;rgb:...`) while a background
-        //    query (launch or runtime) is outstanding or an already-started
-        //    expected OSC 11 reply continues arriving within the hard cap.
+        //    query (launch or runtime) is outstanding OR its reply is late
+        //    (query timed out but paired DA1 has not arrived and we are still
+        //    within `expected_osc11_cap_ms`).
         if (std.mem.startsWith(u8, osc11_prefix, candidate) or
             std.mem.startsWith(u8, candidate, osc11_prefix))
         {
@@ -574,20 +590,21 @@ pub const Monitor = struct {
                 .awaiting_background => |query| if (!query.background_answered) query.deadline_ms else null,
                 else => null,
             };
+            const late_osc11_expected = if (self.osc11_pending_da1_target) |target|
+                self.da1_received < target and cap_ms > 0 and now_ms < cap_ms
+            else
+                false;
             const window_deadline: i64 = @max(
                 query_deadline orelse 0,
                 if (now_ms < self.expected_osc11_deadline_ms) self.expected_osc11_deadline_ms else 0,
             );
-            if (within_cap and (window_deadline > now_ms or (was_expected_reply_hold and candidate.len >= 3))) {
-                if (candidate.len >= 3) {
-                    const next = io_mod.addMillis(now_ms, background_response_timeout_ms);
-                    const bounded = if (cap_ms > 0) @min(cap_ms, next) else next;
+            if (within_cap and (window_deadline > now_ms or late_osc11_expected or (was_expected_reply_hold and candidate.len >= 3))) {
+                const next = io_mod.addMillis(now_ms, background_response_timeout_ms);
+                const bounded = if (cap_ms > 0) @min(cap_ms, next) else next;
+                if (candidate.len >= 3 or late_osc11_expected) {
                     self.noteReplyStreamProgress(now_ms);
                     return @max(window_deadline, bounded);
                 }
-                // Extending from `now_ms` only after earlier reply-stream progress
-                // (e.g. CPR ahead of launch OSC 11) keeps quiet timeouts bounded at
-                // `query.deadline_ms` when no progress occurred yet.
                 if (self.expected_osc11_deadline_ms > (query_deadline orelse 0)) {
                     self.noteReplyStreamProgress(now_ms);
                     return self.expected_osc11_deadline_ms;
@@ -667,11 +684,16 @@ pub const Monitor = struct {
         }
         if (self.candidate_len == 1 and byte == 0x1b) {
             self.decision_fence_decrpm_confirmed = false;
+            const from_hold = self.candidate_held_for_expected_reply;
             self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
-            return forwardByte(byte);
+            self.candidate_held_for_expected_reply = self.hasActiveExpectedQuery(now_ms);
+            var forwarded = forwardByte(byte);
+            forwarded.forward.from_reply_hold = from_hold;
+            return forwarded;
         }
         if (self.candidate_len == self.candidate.len) {
             self.decision_fence_decrpm_confirmed = false;
+            self.noteAbandonedExpectedOsc11(self.candidate[0..self.candidate_len]);
             return self.forwardCandidateWith(byte);
         }
 
@@ -689,7 +711,8 @@ pub const Monitor = struct {
             null
         else
             self.expectedReplyHoldDeadlineMs(candidate, was_expected_reply_hold, now_ms);
-        self.candidate_held_for_expected_reply = expected_reply_deadline != null;
+        self.candidate_held_for_expected_reply = expected_reply_deadline != null or
+            (self.candidate_len == 1 and byte == 0x1b and self.hasActiveExpectedQuery(now_ms));
         self.candidate_deadline_ms = if (self.candidate_holds_clipboard)
             io_mod.addMillis(now_ms, clipboard_protocol.packet_idle_timeout_ms)
         else if (expected_reply_deadline) |deadline_ms|
@@ -789,6 +812,12 @@ pub const Monitor = struct {
                         self.expected_osc11_cap_ms = 0;
                     }
                 }
+                if (self.osc11_pending_da1_target) |target| {
+                    if (self.da1_received >= target) {
+                        self.osc11_pending_da1_target = null;
+                        self.unterminated_osc11_until_da1 = null;
+                    }
+                }
                 if (self.decision_fence_target) |target| {
                     if (!self.da1_ledger_unknown and self.da1_received >= target and decrpm_ok) {
                         self.decision_fence_target = null;
@@ -837,6 +866,8 @@ pub const Monitor = struct {
                 self.candidate_held_for_expected_reply = false;
                 self.expected_osc11_deadline_ms = 0;
                 self.expected_osc11_cap_ms = 0;
+                self.osc11_pending_da1_target = null;
+                self.unterminated_osc11_until_da1 = null;
                 if (self.da1_received < self.da1_sent) {
                     // The paired DA1 fence follows this OSC 11 reply in wire order.
                     const next = io_mod.addMillis(now_ms, background_response_timeout_ms);
@@ -879,6 +910,9 @@ pub const Monitor = struct {
             }
         }
         self.decision_fence_decrpm_confirmed = false;
+        if (was_expected_reply_hold and candidate.len >= 2 and candidate[0] == 0x1b and candidate[1] == ']') {
+            self.noteAbandonedExpectedOsc11(candidate[0 .. candidate.len - 1]);
+        }
         if (was_expected_reply_hold and
             candidate.len == 3 and
             candidate[0] == 0x1b and
@@ -915,6 +949,7 @@ pub const Monitor = struct {
                     .{self.candidate_len},
                 );
                 self.noteAbandonedControlString(candidate);
+                self.noteAbandonedExpectedOsc11(candidate);
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
                 self.candidate_held_for_expected_reply = false;
@@ -973,6 +1008,7 @@ pub const Monitor = struct {
                 self.expected_osc11_cap_ms = @max(self.expected_osc11_cap_ms, cap_ms);
                 self.expected_da1_deadline_ms = @max(self.expected_da1_deadline_ms, deadline_ms);
                 self.expected_da1_cap_ms = @max(self.expected_da1_cap_ms, cap_ms);
+                self.osc11_pending_da1_target = self.da1_sent + 1;
                 self.query_state = .{ .awaiting_background = .{
                     .started_ms = now_ms,
                     .deadline_ms = deadline_ms,
@@ -1005,6 +1041,45 @@ pub const Monitor = struct {
         const kind = self.abandoned_control_string;
         self.abandoned_control_string = null;
         return kind;
+    }
+
+    fn hasActiveExpectedQuery(self: *const Monitor, now_ms: i64) bool {
+        if (self.decision_fence_target != null) return true;
+        switch (self.query_state) {
+            .awaiting_background, .awaiting_response_fence, .awaiting_report => return true,
+            .idle, .background_ready => {},
+        }
+        if (self.osc11_pending_da1_target) |target| {
+            if (self.da1_received < target and self.expected_osc11_cap_ms > 0 and now_ms < self.expected_osc11_cap_ms) {
+                return true;
+            }
+        }
+        if (self.da1_received < self.da1_sent and now_ms < self.expected_da1_deadline_ms) {
+            return true;
+        }
+        return false;
+    }
+
+    fn noteAbandonedExpectedOsc11(self: *Monitor, candidate: []const u8) void {
+        const target = self.osc11_pending_da1_target orelse return;
+        if (self.da1_received >= target) return;
+        if (candidate.len == 0 or candidate[0] != 0x1b) return;
+        if (candidate.len == 1 or candidate[1] == ']') {
+            self.unterminated_osc11_until_da1 = target;
+            if (candidate.len >= 2 and candidate[1] == ']') {
+                self.abandoned_control_string = .osc;
+            }
+        }
+    }
+
+    /// Consumes the pending unterminated-OSC-11 indicator once when a decision
+    /// or auth surface opens (or becomes active) while a previously abandoned
+    /// `ESC` or `ESC ]` start from an unanswered OSC 11 query still has late
+    /// reply bytes in flight ahead of its paired DA1 fence (R4.1).
+    pub fn takeUnterminatedOsc11(self: *Monitor) bool {
+        const target = self.unterminated_osc11_until_da1 orelse return false;
+        self.unterminated_osc11_until_da1 = null;
+        return self.da1_received < target;
     }
 
     fn noteAbandonedControlString(self: *Monitor, candidate: []const u8) void {
@@ -1199,7 +1274,11 @@ pub const Monitor = struct {
     fn deferCandidate(self: *Monitor) void {
         if (self.candidate_len == 0) return;
         std.debug.assert(self.deferred_start == self.deferred_len);
-        @memcpy(self.deferred[0..self.candidate_len], self.candidate[0..self.candidate_len]);
+        const candidate = self.candidate[0..self.candidate_len];
+        if (self.candidate_held_for_expected_reply) {
+            self.noteAbandonedExpectedOsc11(candidate);
+        }
+        @memcpy(self.deferred[0..self.candidate_len], candidate);
         self.deferred_start = 0;
         self.deferred_len = self.candidate_len;
         self.deferred_from_reply_hold = self.candidate_held_for_expected_reply;
@@ -2729,7 +2808,7 @@ test "theme monitor holds split expected replies across 150ms and 250ms gaps unt
         monitor.poll(response_idle_timeout_ms + 200);
         try std.testing.expect(monitor.takeDeferredByte() == null);
         try std.testing.expect(monitor.hasPendingInput());
-        monitor.poll(background_response_timeout_ms);
+        monitor.poll(10 + background_response_timeout_ms);
         var out: [2]u8 = undefined;
         for (&out) |*b| {
             b.* = monitor.takeDeferredByte().?;
@@ -2821,5 +2900,43 @@ test "theme monitor holds split expected replies across 150ms and 250ms gaps unt
             try std.testing.expect(monitor.consumeDeferredInputDispatch());
         }
         try std.testing.expectEqualStrings("\x1b]", &out);
+    }
+
+    // 7. F-7271b-01: late `ESC ]` arriving AFTER query_state timed out at 1 s
+    //    (still within the 15 s cap while paired DA1 has not arrived) stays owned
+    //    by theme_monitor across 900 ms dribble gaps; and abandoned OSC 11 starts
+    //    mark replay + `takeUnterminatedOsc11()`.
+    {
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(null, 0);
+        monitor.poll(background_response_timeout_ms); // query_state settles to .idle at 1 s
+
+        // Late `ESC ]` arrives at t=1500 ms (past 1 s query timeout, within 15 s cap),
+        // followed by 1 byte every 900 ms.
+        var now_ms: i64 = 1_500;
+        for ("\x1b]") |b| try std.testing.expect(monitor.feed(b, now_ms) == .pending);
+        for ("11;rgb:0000") |b| {
+            now_ms += 900;
+            monitor.poll(now_ms);
+            try std.testing.expect(monitor.takeDeferredByte() == null);
+            try std.testing.expect(monitor.feed(b, now_ms) == .pending);
+        }
+        // Hit the 15 s hard cap: drops candidate cleanly, sets abandoned + unterminated OSC 11.
+        monitor.poll(max_expected_reply_hold_ms);
+        try std.testing.expect(monitor.takeDeferredByte() == null);
+        try std.testing.expect(monitor.takeAbandonedControlString() == .osc);
+        try std.testing.expect(monitor.takeUnterminatedOsc11());
+    }
+    {
+        // Disproving byte on held `ESC ]` sets `from_reply_hold` AND `takeUnterminatedOsc11()`.
+        var monitor = Monitor{};
+        monitor.start();
+        monitor.noteLaunchBackgroundQuerySent(null, 0);
+        for ("\x1b]") |b| try std.testing.expect(monitor.feed(b, 90) == .pending);
+        const forwarded = monitor.feed('e', 150).forward;
+        try std.testing.expect(forwarded.from_reply_hold);
+        try std.testing.expectEqualStrings("\x1b]e", forwarded.slice());
+        try std.testing.expect(monitor.takeUnterminatedOsc11());
     }
 }

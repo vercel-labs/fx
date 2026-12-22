@@ -36,6 +36,11 @@ pub const Decoder = struct {
     /// Set when flushing a double bare Escape (`\x1b\x1b`) so the replayed
     /// second `0x1b` emits `.escape` immediately without waiting another timeout.
     pending_double_escape: bool = false,
+    /// Latched when any byte buffered inside `Decoder` (`stage`, `late_marker`,
+    /// `alt_string_replay`, `x10_escape`, or `replay_byte_after_routing`) came
+    /// from an expected-reply hold release so emitted `.raw` bytes always carry
+    /// `from_control_string_replay = true` across internal buffers (R1.8, R4.1).
+    pending_from_reply_hold: bool = false,
     /// Retains protocol ownership when a control-string introducer (`ESC ]`,
     /// `ESC P`, `ESC _`, `ESC ^`, `ESC X`) stalls on a decision/auth surface so
     /// fragmented tails cannot arrive as raw approval/answer keys (R4.1).
@@ -149,7 +154,46 @@ pub const Decoder = struct {
         return self.feedWith(byte, context, false);
     }
 
+    fn finalizeReplyHoldProvenance(
+        self: *Decoder,
+        ingress: *input_action.TerminalInputIngress,
+        replay: bool,
+    ) void {
+        if (replay) {
+            if (ingress.event) |*event| switch (event.*) {
+                .raw => |*raw| raw.from_control_string_replay = true,
+                .action, .paste_byte => {},
+            };
+        }
+        const still_buffered = self.stage != 0 or
+            self.late_marker.holds() or
+            self.late_marker.give_back != null or
+            self.late_marker.then != null or
+            self.alt_string_replay.give_back != null or
+            self.alt_string_replay.then != null or
+            self.x10_escape != .none or
+            ingress.replay_byte_after_routing != null;
+        if (!still_buffered) {
+            self.pending_from_reply_hold = false;
+        } else if (replay) {
+            self.pending_from_reply_hold = true;
+        }
+    }
+
     fn feedWith(
+        self: *Decoder,
+        byte: u8,
+        context: input_action.TerminalDecodeContext,
+        names_chord: bool,
+    ) input_action.TerminalInputIngress {
+        const replay = context.from_reply_hold or self.pending_from_reply_hold;
+        if (context.from_reply_hold) self.pending_from_reply_hold = true;
+        var ingress = self.feedWithInner(byte, context, names_chord);
+        self.finalizeReplyHoldProvenance(&ingress, replay);
+        return ingress;
+    }
+
+    fn feedWithInner(
         self: *Decoder,
         byte: u8,
         context: input_action.TerminalDecodeContext,
@@ -491,6 +535,7 @@ pub const Decoder = struct {
             return ingress;
         }
         self.flushControlString(&ingress);
+        self.finalizeReplyHoldProvenance(&ingress, self.pending_from_reply_hold);
         return ingress;
     }
 
@@ -653,6 +698,7 @@ pub const Decoder = struct {
             lm.then = null;
             lm.next = null;
             self.giveBackHeld(&ingress);
+            self.finalizeReplyHoldProvenance(&ingress, self.pending_from_reply_hold);
             return ingress;
         }
 
@@ -2090,4 +2136,37 @@ test "orphan control string follows VT500 model: ST/BEL/CAN/SUB/ESC/idle, no 4 K
         const bare_esc = decoder.flushWithOrphan(350, 30, false, true);
         try std.testing.expectEqual(input_action.Action.escape, bare_esc.event.?.action.action);
     }
+}
+
+test "from_reply_hold provenance survives internal decoder buffers into raw replay marks" {
+    var decoder = Decoder{};
+    const reply_ctx = struct {
+        fn make(now_ms: i64, from_reply_hold: bool) input_action.TerminalDecodeContext {
+            return .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+                .from_reply_hold = from_reply_hold,
+            };
+        }
+    }.make;
+
+    // 1. Direct raw byte released from reply hold carries `from_control_string_replay = true`.
+    const direct = decoder.feed('1', reply_ctx(10, true));
+    try std.testing.expect(direct.event.?.raw.from_control_string_replay);
+
+    // 2. Buffered lone ESC from reply hold -> timeout opens LateMarker -> held `[`
+    //    flushed later (even with `from_reply_hold = false` on flush) keeps replay mark.
+    try std.testing.expect(decoder.feed(0x1b, reply_ctx(100, true)).event == null);
+    const esc = decoder.flushWithOrphan(140, 30, false, false);
+    try std.testing.expectEqual(input_action.Action.escape, esc.event.?.action.action);
+    try std.testing.expect(decoder.feed('[', reply_ctx(145, true)).event == null);
+    const late = decoder.flushWithOrphan(145 + paste_framing.paste_stall_ms + 1, 30, false, false);
+    try std.testing.expectEqual(@as(u8, '['), late.event.?.raw.byte);
+    try std.testing.expect(late.event.?.raw.from_control_string_replay);
+
+    // 3. Subsequent normal user keystroke has `from_control_string_replay = false`.
+    const normal = decoder.feed('2', reply_ctx(2_000, false));
+    try std.testing.expectEqual(@as(u8, '2'), normal.event.?.raw.byte);
+    try std.testing.expect(!normal.event.?.raw.from_control_string_replay);
 }

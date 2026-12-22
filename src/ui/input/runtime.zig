@@ -801,14 +801,9 @@ pub const Runtime = struct {
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        var ingress = self.terminal_action_decoder.feed(byte, context);
-        if (self.reply_hold_replay_active) {
-            if (ingress.event) |*event| switch (event.*) {
-                .raw => |*raw| raw.from_control_string_replay = true,
-                .action, .paste_byte => {},
-            };
-        }
-        return withTerminalInputEnrichment(ingress, context);
+        var ctx = context;
+        if (self.reply_hold_replay_active) ctx.from_reply_hold = true;
+        return withTerminalInputEnrichment(self.terminal_action_decoder.feed(byte, ctx), ctx);
     }
 
     /// Decodes a byte that core replays after routing a `remapped_byte`. It takes
@@ -820,7 +815,9 @@ pub const Runtime = struct {
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
+        var ctx = context;
+        if (self.reply_hold_replay_active) ctx.from_reply_hold = true;
+        return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, ctx), ctx);
     }
 
     pub fn nextTerminalActionWakeMs(self: *const Runtime, now_ms: i64, timeout_ms: i64) ?i32 {
