@@ -1041,29 +1041,65 @@ fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
 /// may start inside a marker or a UTF-8 sequence, and it holds no secret
 /// byte. It allocates nothing, takes no lock, and logs nothing.
 fn maskSecretsTailInto(out: []u8, text: []const u8, from: usize) []const u8 {
-    return maskSecretsTailIntoScan(out, text, from).masked;
+    return maskSecretsTailIntoScan(out, text, from, null).masked;
 }
 
 /// What `maskSecretsTailIntoScan` wrote, how many masked bytes it streamed
-/// before trimming to the ring, and whether any `SecretSpan` matched (including
-/// one skipped before `from`).
-const TailScan = struct { masked: []const u8, total: usize, saw_span: bool = false };
+/// before trimming to the ring, whether any `SecretSpan` matched (including
+/// one skipped before `from`), and the recorded unmasked gaps covering the
+/// kept tail.
+const TailScan = struct { masked: []const u8, total: usize, saw_span: bool = false, gaps: []const MaskedGap = &.{} };
 
-fn maskSecretsTailIntoScan(out: []u8, text: []const u8, from: usize) TailScan {
+/// Fixed-capacity ring of `MaskedGap` entries (`.masked` stores the stream
+/// offset before `TailKeeper` trims to its window) for `maskSecretsTailIntoScan`.
+const TailGapRing = struct {
+    buf: []MaskedGap,
+    head: usize = 0,
+    len: usize = 0,
+
+    fn push(self: *TailGapRing, gap: MaskedGap) void {
+        if (self.buf.len == 0) return;
+        if (self.len < self.buf.len) {
+            self.buf[(self.head + self.len) % self.buf.len] = gap;
+            self.len += 1;
+        } else {
+            self.buf[self.head] = gap;
+            self.head = (self.head + 1) % self.buf.len;
+        }
+    }
+
+    fn finish(self: *TailGapRing) []const MaskedGap {
+        if (self.len < self.buf.len or self.head == 0) return self.buf[0..self.len];
+        std.mem.rotate(MaskedGap, self.buf, self.head);
+        self.head = 0;
+        return self.buf;
+    }
+};
+
+fn maskSecretsTailIntoScan(out: []u8, text: []const u8, from: usize, gap_buf: ?[]MaskedGap) TailScan {
     var tail: TailKeeper = .{ .out = out };
+    var ring: TailGapRing = .{ .buf = gap_buf orelse &.{} };
     var spans: SecretSpans = .{ .text = text };
     var written: usize = 0;
     var saw_span = false;
     while (spans.next()) |span| {
         saw_span = true;
         if (span.prefix_end >= from) {
-            tail.write(text[@max(written, from)..span.prefix_end]);
+            const gap_start = @max(written, from);
+            if (span.prefix_end > gap_start) {
+                ring.push(.{ .masked = tail.total, .text = gap_start });
+                tail.write(text[gap_start..span.prefix_end]);
+            }
             tail.write(redaction_marker);
         }
         written = span.prefix_end + span.value_len;
     }
-    tail.write(text[@min(@max(written, from), text.len)..]);
-    return .{ .masked = tail.finish(), .total = tail.total, .saw_span = saw_span };
+    const tail_start = @min(@max(written, from), text.len);
+    if (tail_start < text.len) {
+        ring.push(.{ .masked = tail.total, .text = tail_start });
+        tail.write(text[tail_start..]);
+    }
+    return .{ .masked = tail.finish(), .total = tail.total, .saw_span = saw_span, .gaps = ring.finish() };
 }
 
 /// Keeps the last `out.len` bytes written to it, in a ring.
@@ -1087,24 +1123,47 @@ const TailKeeper = struct {
 };
 
 /// What `maskSecretsIntoScan` wrote, how far its span search read in `text`,
-/// whether what it wrote is all of what `maskSecrets` returns, and whether it
-/// emitted at least one `redaction_marker`.
-const IntoScan = struct { masked: []const u8, searched_to: usize, whole: bool = false, redacted: bool = false };
+/// whether what it wrote is all of what `maskSecrets` returns, whether it
+/// emitted at least one `redaction_marker`, and the unmasked gaps recorded.
+const IntoScan = struct { masked: []const u8, searched_to: usize, whole: bool = false, redacted: bool = false, gaps_len: usize = 0 };
 
 /// `maskSecretsInto`, which also reports how far the span search read. A test
 /// uses `searched_to` to pin the bound: the search never reads past the room
 /// left in `out` for a new secret.
 fn maskSecretsIntoScan(out: []u8, text: []const u8) IntoScan {
+    return maskSecretsIntoScanWithGaps(out, text, null);
+}
+
+fn maskSecretsIntoScanWithGaps(out: []u8, text: []const u8, gap_buf: ?[]MaskedGap) IntoScan {
     var spans: SecretSpans = .{ .text = text };
     var used: usize = 0;
     var written: usize = 0;
     var redacted = false;
+    var gaps_len: usize = 0;
     while (out.len > used) {
         const limit = written + (out.len - used);
         const span = spans.nextBefore(limit) orelse {
+            if (written < text.len) {
+                if (gap_buf) |buf| {
+                    std.debug.assert(gaps_len < buf.len);
+                    if (gaps_len < buf.len) {
+                        buf[gaps_len] = .{ .masked = used, .text = written };
+                        gaps_len += 1;
+                    }
+                }
+            }
             const whole = copyPrefixInto(out, &used, text[written..]);
-            return .{ .masked = out[0..used], .searched_to = spans.at, .whole = whole, .redacted = redacted };
+            return .{ .masked = out[0..used], .searched_to = spans.at, .whole = whole, .redacted = redacted, .gaps_len = gaps_len };
         };
+        if (span.prefix_end > written) {
+            if (gap_buf) |buf| {
+                std.debug.assert(gaps_len < buf.len);
+                if (gaps_len < buf.len) {
+                    buf[gaps_len] = .{ .masked = used, .text = written };
+                    gaps_len += 1;
+                }
+            }
+        }
         if (!copyPrefixInto(out, &used, text[written..span.prefix_end])) break;
         if (out.len - used < redaction_marker.len) break;
         @memcpy(out[used..][0..redaction_marker.len], redaction_marker);
@@ -1112,7 +1171,7 @@ fn maskSecretsIntoScan(out: []u8, text: []const u8) IntoScan {
         redacted = true;
         written = span.prefix_end + span.value_len;
     }
-    return .{ .masked = out[0..used], .searched_to = spans.at, .redacted = redacted };
+    return .{ .masked = out[0..used], .searched_to = spans.at, .redacted = redacted, .gaps_len = gaps_len };
 }
 
 /// Copies as much of `bytes` as fits in `out` after `used`, and returns whether
@@ -1542,20 +1601,20 @@ pub fn maskSecretsAndPieces(arena: std.mem.Allocator, text: []const u8, values: 
         }
     }
     const masked = marks orelse return maskCutShortMarkers(arena, text);
-    const track_gaps = hasCutMarker(text);
-    var out: std.ArrayList(u8) = .empty;
-    var gaps: std.ArrayList(MaskedGap) = .empty;
+    var writer: CutShortWriter = .{ .orig = text };
     var index: usize = 0;
     while (index < text.len) {
         const is_masked = masked[index];
         var end = index + 1;
         while (end < text.len and masked[end] == is_masked) end += 1;
-        if (!is_masked and track_gaps) try gaps.append(arena, .{ .masked = out.items.len, .text = index });
-        try out.appendSlice(arena, if (is_masked) redaction_marker else text[index..end]);
+        if (is_masked) {
+            try writer.appendRedaction(arena);
+        } else {
+            try writer.appendUnmasked(arena, index, end);
+        }
         index = end;
     }
-    if (!track_gaps) return out.items;
-    return maskCutShortMarkersWith(arena, out.items, text, .{ .gaps = .{ .items = gaps.items } });
+    return writer.out.items;
 }
 
 /// Marks in `marks`, which covers `text`, each secret span that masking finds
@@ -2314,9 +2373,7 @@ pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Alloc
     var spans: SecretSpans = .{ .text = text };
     var next_span = spans.next();
     var t: usize = 0;
-    const track_gaps = hasCutMarker(text);
-    var out: std.ArrayList(u8) = .empty;
-    var gaps: std.ArrayList(MaskedGap) = .empty;
+    var writer: CutShortWriter = .{ .orig = text };
     var written: usize = 0;
     while (true) {
         const span_range: ?MaskRange = if (next_span) |span| .{ .start = span.prefix_end, .end = span.prefix_end + span.value_len } else null;
@@ -2341,17 +2398,14 @@ pub fn maskToolSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Alloc
         if (range.start < written) range.start = written;
         if (range.end <= range.start) continue;
         const start = range.start;
-        if (track_gaps and start > written) try gaps.append(arena, .{ .masked = out.items.len, .text = written });
-        try out.appendSlice(arena, text[written..start]);
-        try out.appendSlice(arena, redaction_marker);
-        if (range.closes_quote and !(range.end < text.len and text[range.end] == '\'')) try out.append(arena, '\'');
+        try writer.appendUnmasked(arena, written, start);
+        try writer.appendRedaction(arena);
+        if (range.closes_quote and !(range.end < text.len and text[range.end] == '\'')) try writer.out.append(arena, '\'');
         written = @max(range.end, start);
     }
-    if (out.items.len == 0) return if (track_gaps) maskCutShortMarkers(arena, text) else text;
-    if (track_gaps and written < text.len) try gaps.append(arena, .{ .masked = out.items.len, .text = written });
-    try out.appendSlice(arena, text[written..]);
-    if (!track_gaps) return out.items;
-    return maskCutShortMarkersWith(arena, out.items, text, .{ .gaps = .{ .items = gaps.items } });
+    if (writer.out.items.len == 0) return maskCutShortMarkers(arena, text);
+    try writer.appendUnmasked(arena, written, text.len);
+    return writer.out.items;
 }
 
 /// Writes `[redacted]` to `out` for `text[from..to]`, and after it one `'`
@@ -3062,17 +3116,37 @@ fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values
 }
 
 fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) std.mem.Allocator.Error![]const u8 {
-    const masked = try maskSecretsWith(arena, text, values);
-    if (!hasCutMarker(text)) return masked;
-    if (masked.ptr == text.ptr) return maskCutShortMarkers(arena, masked);
-    return maskCutShortMarkersWith(arena, masked, text, .{ .secret = .{ .cursor = .{ .spans = .{ .text = text } } } });
+    var spans: SecretSpans = .{ .text = text };
+    var writer: CutShortWriter = .{ .orig = text };
+    var written: usize = 0;
+    var modified = false;
+    while (spans.next()) |span| {
+        modified = true;
+        if (values) |collected| try collected.putSpan(arena, text, span);
+        try writer.appendUnmasked(arena, written, span.prefix_end);
+        try writer.appendRedaction(arena);
+        debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
+        written = span.prefix_end + span.value_len;
+    }
+    if (!modified) return maskCutShortMarkers(arena, text);
+    try writer.appendUnmasked(arena, written, text.len);
+    return writer.out.items;
 }
 
-/// Whether `text` contains a cut marker (`...` or `…`). Masking inserts only
-/// `redaction_marker` and (in `maskToolSecrets`) `'`, so no marker can appear
-/// in masked output unless one was already present in `text`.
-fn hasCutMarker(text: []const u8) bool {
-    return std.mem.find(u8, text, "...") != null or std.mem.find(u8, text, "\u{2026}") != null;
+/// Next cut marker (`...` or UTF-8 `…`, `E2 80 A6`) in `text[from..]`, or null.
+fn findCutMarkerPos(text: []const u8, from: usize) ?usize {
+    var pos = from;
+    while (pos + cut_marker_bytes <= text.len) {
+        const hit = std.mem.findAnyPos(u8, text, pos, &.{ '.', 0xe2 }) orelse return null;
+        if (hit + cut_marker_bytes > text.len) return null;
+        if (text[hit] == '.') {
+            if (text[hit + 1] == '.' and text[hit + 2] == '.') return hit;
+        } else {
+            if (text[hit + 1] == 0x80 and text[hit + 2] == 0xa6) return hit;
+        }
+        pos = hit + 1;
+    }
+    return null;
 }
 
 /// The cut-marker pass of `maskSecretsCutShort`, over text that `maskSecrets`
@@ -3080,11 +3154,7 @@ fn hasCutMarker(text: []const u8) bool {
 /// it. Returns `masked` when nothing is masked; otherwise the result is
 /// allocated in `arena`.
 fn maskCutShortMarkers(arena: std.mem.Allocator, masked: []const u8) std.mem.Allocator.Error![]const u8 {
-    return maskCutShortMarkersWith(arena, masked, null, .{ .offset = 0 });
-}
-
-fn maskCutShortMarkersWith(arena: std.mem.Allocator, masked: []const u8, orig: ?[]const u8, orig_map: OrigMap) std.mem.Allocator.Error![]const u8 {
-    var spans: CutShortSpans = .{ .text = masked, .orig = orig, .orig_map = orig_map };
+    var spans: CutShortSpans = .{ .text = masked };
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
     var changed = false;
@@ -3107,58 +3177,46 @@ const cut_marker_bytes = 3;
 const cut_short_reach_bytes = max_cut_short_secret_len + cut_marker_bytes;
 
 /// Starting byte offsets of one non-empty unmasked slice from the original
-/// text inside a masked buffer built by `maskSecretsAndPieces` or
-/// `maskToolSecrets`.
+/// text inside a masked buffer (or masked stream for `TailGapRing`).
 const MaskedGap = struct { masked: usize, text: usize };
 
-/// Replays `SecretSpans` monotonically to map positions in a masked stream
-/// back to `spans.text` without allocating on an arena (so callers with a
-/// small stack `FixedBufferAllocator` or signal stack stay bounded). Mirrors
-/// `writeMaskedSecrets`, `maskSecretsIntoScan` (`from = 0`,
-/// `search_cap = masked_buf.len`), and `maskSecretsTailIntoScan`
-/// (`search_cap = std.math.maxInt(usize)`).
-const SecretGapCursor = struct {
-    spans: SecretSpans,
-    pending: ?struct { prefix_end: usize, value_len: usize } = null,
-    masked_pos: usize = 0,
-    written: usize = 0,
-    from: usize = 0,
-    search_cap: usize = std.math.maxInt(usize),
+/// Streams unmasked slices from `orig` and `[redacted]` markers into `out`,
+/// masking cut-short secrets inline as each cut marker (`...` / `…`) arrives.
+/// Every cut marker lies inside one unmasked slice, and neither `]` nor `'` is
+/// in `inSecretRun`, so a cut-short token run stays inside the current slice
+/// where `orig` offsets map in O(1) without a gap array, a second output
+/// buffer, or replaying `SecretSpans`.
+const CutShortWriter = struct {
+    orig: []const u8,
+    out: std.ArrayList(u8) = .empty,
+    last_marker_end: usize = 0,
 
-    fn origIndex(self: *SecretGapCursor, stream_pos: usize) ?usize {
-        while (true) {
-            if (self.pending == null) {
-                if (self.masked_pos >= self.search_cap) break;
-                const limit = if (self.search_cap == std.math.maxInt(usize))
-                    self.spans.text.len
-                else
-                    self.written +| (self.search_cap - self.masked_pos);
-                const next = self.spans.nextBefore(limit) orelse break;
-                self.pending = .{ .prefix_end = next.prefix_end, .value_len = next.value_len };
+    fn appendUnmasked(self: *CutShortWriter, arena: std.mem.Allocator, orig_start: usize, orig_end: usize) std.mem.Allocator.Error!void {
+        if (orig_start >= orig_end) return;
+        const slice = self.orig[orig_start..orig_end];
+        var copied: usize = 0;
+        while (findCutMarkerPos(slice, copied)) |rel| {
+            const seg_orig_start = orig_start + copied;
+            const seg_masked_start = self.out.items.len;
+            try self.out.appendSlice(arena, slice[copied..rel]);
+            const marker = self.out.items.len;
+            const floor = @max(self.last_marker_end, marker -| max_cut_short_secret_len);
+            var orig_map: OrigMap = .{ .gap = .{ .masked = seg_masked_start, .text = seg_orig_start } };
+            if (cutShortSecretStart(self.out.items, self.orig, &orig_map, floor, marker)) |start| {
+                self.out.shrinkRetainingCapacity(start);
+                try self.out.appendSlice(arena, redaction_marker);
             }
-            const span = self.pending.?;
-            if (span.prefix_end < self.from) {
-                self.written = span.prefix_end + span.value_len;
-                self.pending = null;
-                continue;
-            }
-            const gap_start = @max(self.written, self.from);
-            const gap_len = span.prefix_end -| gap_start;
-            if (stream_pos < self.masked_pos +| gap_len) {
-                if (stream_pos < self.masked_pos) return null;
-                const pos = gap_start +| (stream_pos - self.masked_pos);
-                return if (pos <= self.spans.text.len) pos else null;
-            }
-            self.masked_pos +|= gap_len;
-            if (self.search_cap != std.math.maxInt(usize) and self.search_cap -| self.masked_pos < redaction_marker.len) return null;
-            self.masked_pos +|= redaction_marker.len;
-            self.written = span.prefix_end + span.value_len;
-            self.pending = null;
+            var marker_end = rel + cut_marker_bytes;
+            while (marker_end < slice.len and slice[marker_end] == '.') marker_end += 1;
+            try self.out.appendSlice(arena, slice[rel..marker_end]);
+            self.last_marker_end = self.out.items.len;
+            copied = marker_end;
         }
-        const tail_start = @min(@max(self.written, self.from), self.spans.text.len);
-        if (stream_pos < self.masked_pos) return null;
-        const pos = tail_start +| (stream_pos - self.masked_pos);
-        return if (pos <= self.spans.text.len) pos else null;
+        try self.out.appendSlice(arena, slice[copied..]);
+    }
+
+    fn appendRedaction(self: *CutShortWriter, arena: std.mem.Allocator) std.mem.Allocator.Error!void {
+        try self.out.appendSlice(arena, redaction_marker);
     }
 };
 
@@ -3168,19 +3226,23 @@ const SecretGapCursor = struct {
 /// an earlier pass and never treats a half-trimmed UTF-8 sequence as C1 CSI.
 const OrigMap = union(enum) {
     offset: usize,
-    gaps: struct { items: []const MaskedGap, at: usize = 0 },
-    secret: struct { cursor: SecretGapCursor, stream_offset: usize = 0 },
+    gap: MaskedGap,
+    gaps: struct { items: []const MaskedGap, at: usize = 0, stream_offset: usize = 0 },
 
     fn origIndex(self: *OrigMap, masked_pos: usize) ?usize {
         switch (self.*) {
             .offset => |base| return base +| masked_pos,
-            .gaps => |*g| {
-                if (g.items.len == 0 or g.items[g.at].masked > masked_pos) return null;
-                while (g.at + 1 < g.items.len and g.items[g.at + 1].masked <= masked_pos) : (g.at += 1) {}
-                const gap = g.items[g.at];
-                return gap.text +| (masked_pos - gap.masked);
+            .gap => |g| {
+                if (masked_pos < g.masked) return null;
+                return g.text +| (masked_pos - g.masked);
             },
-            .secret => |*s| return s.cursor.origIndex(s.stream_offset +| masked_pos),
+            .gaps => |*g| {
+                const stream_pos = g.stream_offset +| masked_pos;
+                if (g.items.len == 0 or g.items[g.at].masked > stream_pos) return null;
+                while (g.at + 1 < g.items.len and g.items[g.at + 1].masked <= stream_pos) : (g.at += 1) {}
+                const gap = g.items[g.at];
+                return gap.text +| (stream_pos - gap.masked);
+            },
         }
     }
 };
@@ -3193,11 +3255,14 @@ const OrigMap = union(enum) {
 /// `cut_short_reach_bytes` bytes more, and of a start that it did not mask
 /// whole it writes only the bytes that it read that far past.
 pub fn maskSecretsCutShortInto(comptime len: usize, out: *[len]u8, text: []const u8) []const u8 {
-    var masked_buf: [len + cut_short_reach_bytes]u8 = undefined;
-    const scan = maskSecretsIntoScan(&masked_buf, text);
+    const masked_buf_len = len + cut_short_reach_bytes;
+    const max_gaps = masked_buf_len / (redaction_marker.len + 1) + 3;
+    var masked_buf: [masked_buf_len]u8 = undefined;
+    var gaps_buf: [max_gaps]MaskedGap = undefined;
+    const scan = maskSecretsIntoScanWithGaps(&masked_buf, text, &gaps_buf);
     const readable_end = if (scan.whole) scan.masked.len else scan.masked.len -| cut_short_reach_bytes;
     var spans: CutShortSpans = if (scan.redacted)
-        .{ .text = scan.masked, .orig = text, .orig_map = .{ .secret = .{ .cursor = .{ .spans = .{ .text = text }, .search_cap = masked_buf.len } } } }
+        .{ .text = scan.masked, .orig = text, .orig_map = .{ .gaps = .{ .items = gaps_buf[0..scan.gaps_len] } } }
     else
         .{ .text = scan.masked };
     var used: usize = 0;
@@ -3223,14 +3288,17 @@ pub fn maskSecretsCutShortInto(comptime len: usize, out: *[len]u8, text: []const
 /// marker that ends one within `cut_short_reach_bytes` bytes of that start
 /// keeps only its `[redacted]`.
 pub fn maskSecretsCutShortTailInto(comptime len: usize, out: *[len]u8, text: []const u8, from: usize) []const u8 {
-    var masked_buf: [len + cut_short_reach_bytes]u8 = undefined;
-    const scan = maskSecretsTailIntoScan(&masked_buf, text, from);
+    const masked_buf_len = len + cut_short_reach_bytes;
+    const max_gaps = masked_buf_len / (redaction_marker.len + 1) + 3;
+    var masked_buf: [masked_buf_len]u8 = undefined;
+    var gaps_buf: [max_gaps]MaskedGap = undefined;
+    const scan = maskSecretsTailIntoScan(&masked_buf, text, from, &gaps_buf);
     const masked = scan.masked;
     const drop = scan.total -| masked.len;
     const readable_start: usize = if (masked.len < masked_buf.len) 0 else cut_short_reach_bytes;
     var tail: TailKeeper = .{ .out = out };
     var spans: CutShortSpans = if (scan.saw_span)
-        .{ .text = masked, .orig = text, .orig_map = .{ .secret = .{ .cursor = .{ .spans = .{ .text = text }, .from = from }, .stream_offset = drop } } }
+        .{ .text = masked, .orig = text, .orig_map = .{ .gaps = .{ .items = scan.gaps, .stream_offset = drop } } }
     else blk: {
         const offset = @min(from, text.len) +| drop;
         break :blk if (offset > 0) .{ .text = masked, .orig = text, .orig_map = .{ .offset = offset } } else .{ .text = masked };
@@ -3257,27 +3325,22 @@ const CutShortSpans = struct {
 
     fn next(self: *CutShortSpans) ?struct { start: usize, end: usize } {
         const text = self.text;
-        while (self.at < text.len) {
-            const marker = self.at;
-            if (!std.mem.startsWith(u8, text[marker..], "...") and !std.mem.startsWith(u8, text[marker..], "\u{2026}")) {
-                self.at += 1;
-                continue;
-            }
+        while (findCutMarkerPos(text, self.at)) |marker| {
             const floor = @max(self.last_marker_end, marker -| max_cut_short_secret_len);
-            const found = cutShortSecretStart(self, floor, marker);
+            const found = cutShortSecretStart(text, self.orig, &self.orig_map, floor, marker);
             self.at = marker + cut_marker_bytes;
             while (self.at < text.len and text[self.at] == '.') self.at += 1;
             self.last_marker_end = self.at;
             if (found) |start| return .{ .start = start, .end = marker };
         }
+        self.at = text.len;
         return null;
     }
 };
 
 /// Where a secret that a cut marker at `end` cut short starts, or null. It
 /// looks no further back than `floor`.
-fn cutShortSecretStart(spans: *CutShortSpans, floor: usize, end: usize) ?usize {
-    const text = spans.text;
+fn cutShortSecretStart(text: []const u8, orig: ?[]const u8, orig_map: *OrigMap, floor: usize, end: usize) ?usize {
     var word_start = end;
     while (word_start > floor and !std.ascii.isWhitespace(text[word_start - 1])) word_start -= 1;
     if (std.mem.findLast(u8, text[word_start..end], "://")) |relative| {
@@ -3290,9 +3353,10 @@ fn cutShortSecretStart(spans: *CutShortSpans, floor: usize, end: usize) ?usize {
     if (run_start == end) return null;
     const bearer = "Bearer ";
     if (run_start >= floor + bearer.len and std.mem.eql(u8, text[run_start - bearer.len .. run_start], bearer)) return run_start;
-    // `]` ends `redaction_marker` and is excluded from `inSecretRun`, so
-    // `text[run_start..end]` stays verbatim inside one unmasked gap of `orig`.
-    comptime std.debug.assert(!inSecretRun(redaction_marker[redaction_marker.len - 1]));
+    // `]` ends `redaction_marker` and `'` closes a masked quote; neither is in
+    // `inSecretRun`, so `text[run_start..end]` stays verbatim inside one
+    // unmasked gap of `orig`.
+    comptime std.debug.assert(!inSecretRun(redaction_marker[redaction_marker.len - 1]) and !inSecretRun('\''));
     var orig_base_resolved = false;
     var orig_base: ?usize = null;
     var earliest: ?usize = null;
@@ -3302,14 +3366,14 @@ fn cutShortSecretStart(spans: *CutShortSpans, floor: usize, end: usize) ?usize {
             const at = search + relative;
             const is_start = if (at == run_start or !isTokenChar(text[at - 1]))
                 true
-            else if (spans.orig) |orig| blk: {
+            else if (orig) |orig_text| blk: {
                 if (!orig_base_resolved) {
                     orig_base_resolved = true;
-                    orig_base = spans.orig_map.origIndex(run_start);
+                    orig_base = orig_map.origIndex(run_start);
                 }
                 const base = orig_base orelse break :blk startsToken(text, at);
                 const orig_at = base +| (at - run_start);
-                break :blk if (orig_at <= orig.len) startsToken(orig, orig_at) else startsToken(text, at);
+                break :blk if (orig_at <= orig_text.len) startsToken(orig_text, orig_at) else startsToken(text, at);
             } else startsToken(text, at);
             if (is_start) {
                 if (earliest == null or at < earliest.?) earliest = at;
