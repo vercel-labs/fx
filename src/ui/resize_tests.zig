@@ -20182,6 +20182,58 @@ test "closing Ctrl+O after resize debounce settles and from launch row 1 restore
     }
 }
 
+test "reply finish: long reply append skips scrolled-off shadow feeds and keeps turn-end screen proof O(screen)" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "initial line\n", .unknown_raw);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..1200) |i| {
+        try reply.print(alloc, "Line {d:04}: the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, reply.items);
+
+    const append_offset = try h.file.length(io_mod.getIo());
+    const append_fed_before = vt_emulator.test_fed_bytes;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    const append_fed = vt_emulator.test_fed_bytes - append_fed_before;
+    try h.flush();
+    const append_bytes = try readEmittedSince(&h, append_offset);
+    defer alloc.free(append_bytes);
+
+    // Only prepareResumeDocumentAppend feeds the full append once; post_movement
+    // and fed_shadow skip the scrolled-off rows via DocumentSkip.
+    if (append_fed >= 2 * append_bytes.len) {
+        std.debug.print("append frame fed {d} bytes for a {d}-byte frame\n", .{ append_fed, append_bytes.len });
+        return error.TestUnexpectedResult;
+    }
+
+    // Turn-end frame appends only the 1-line summary; screenProofWire and
+    // projection resume must start at the viewport-top FlowBoundary instead of
+    // feeding the ~90 KiB reply again.
+    _ = try h.shell.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 500 });
+    const summary_fed_before = vt_emulator.test_fed_bytes;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    const summary_fed = vt_emulator.test_fed_bytes - summary_fed_before;
+    try h.flush();
+    if (summary_fed >= 16 * 1024) {
+        std.debug.print("turn-end summary frame fed {d} bytes for a {d}-byte reply\n", .{ summary_fed, append_bytes.len });
+        return error.TestUnexpectedResult;
+    }
+    try expectGridContains(&h, "Line 1199");
+}
+
 test "closing Ctrl+O after job-control resume while streaming writes every line in order to scrollback and view" {
     const app_lifecycle = @import("../core/app/app_lifecycle.zig");
     const alloc = std.testing.allocator;
