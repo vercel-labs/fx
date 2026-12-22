@@ -3431,16 +3431,16 @@ fn startPromptWithInputId(
     if (accepts_steering) {
         session.steering.open(state.alloc);
     }
-    errdefer if (accepts_steering) {
-        session.steering.close(state.alloc, "spawn_failed");
-    };
     if (comptime host_target.is_wasm) {
         unused_v2_input_id = null;
         promptWorkerMain(active);
         jsonrpc.freeMessage(active.alloc, &active.msg);
         active.alloc.destroy(active);
     } else {
-        active.thread = try std.Thread.spawn(.{}, promptWorkerMain, .{active});
+        active.thread = std.Thread.spawn(.{}, promptWorkerMain, .{active}) catch |err| {
+            if (accepts_steering) session.steering.close(state.alloc, "spawn_failed");
+            return err;
+        };
         unused_v2_input_id = null;
         state.active_prompt = active;
     }

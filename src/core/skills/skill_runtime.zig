@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -2178,7 +2179,7 @@ const CatalogRefreshTask = struct {
     alloc: Allocator,
     future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    done_event: std.Io.Event = .unset,
+    done_event: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
     cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workspace_root: []u8,
     home: []u8,
@@ -2340,7 +2341,7 @@ const CatalogRefreshTask = struct {
         });
         var next = self.chained orelse {
             self.done.store(true, .release);
-            self.done_event.set(io);
+            if (comptime builtin.is_test) self.done_event.set(io);
             return false;
         };
         self.chained = null;
@@ -2348,7 +2349,7 @@ const CatalogRefreshTask = struct {
             traceRefreshDrop(.cancelled, next.generation, null);
             next.deinit(self.alloc);
             self.done.store(true, .release);
-            self.done_event.set(io);
+            if (comptime builtin.is_test) self.done_event.set(io);
             return false;
         }
         traceRefreshDrop(.rebound, self.generation, next.generation);

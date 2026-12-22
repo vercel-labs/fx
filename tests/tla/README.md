@@ -1,6 +1,6 @@
 # TLA+ models
 
-TLA+ specifications for fx, checked with TLC, together with the scripts and Bun drivers that check them. `.github/workflows/pr.yml` runs each configured TLA+ group in `scripts/ci_checks/tla.json` (and the SDK models in `scripts/ci_checks/sdk.json`) on `main` and on pull requests where `scripts/select_checks.py` selects it by covered files, measured coverage, or label (such as `ci:tla-mcp-call` or `ci:tla-configured-provider`). `.github/workflows/nightly.yml` also runs scheduled and manual `-f suite=tla` checks, including every `LoginPerTeam` config and the unpartitioned MCP `SignIn` model. Run the other models by hand when you change the behavior they describe.
+TLA+ specifications for fx, checked with TLC, together with the scripts and Bun drivers that check them. `.github/workflows/pr.yml` runs each configured TLA+ group in `scripts/ci_checks/tla.json` (including the `session`, `subagent`, `submit_gate`, and `turn_cancel` models, among others) and the SDK models in `scripts/ci_checks/sdk.json` on `main` and on pull requests where `scripts/select_checks.py` selects it by covered files, measured coverage, or label (such as `ci:tla-mcp-call` or `ci:tla-configured-provider`). `.github/workflows/nightly.yml` also runs scheduled and manual `-f suite=tla` checks, including every `LoginPerTeam` config and the unpartitioned MCP `SignIn` model. Run the other models by hand when you change the behavior they describe.
 
 | Folder | What it models | Checker |
 |---|---|---|

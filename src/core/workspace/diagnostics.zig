@@ -5,6 +5,7 @@
 //! make the user-initiated trace report useful without requiring tracing.
 
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 const subagent_turn_metrics = @import("subagent_turn_metrics.zig");
@@ -70,19 +71,27 @@ pub const InFlightCall = inflight_metrics.Call;
 pub const InFlightTicket = inflight_metrics.Ticket;
 pub const in_flight_capacity = inflight_metrics.capacity;
 
+/// Whether `/trace` diagnostic rings are compiled in. The headless libfx kernel
+/// (`fx-core.wasm` and `libfx.node`) never builds `/trace`, so recording there
+/// only writes to static ring buffers nothing reads (RULES.md R6.2).
+const enabled = builtin.is_test or !build_options.libfx_kernel;
+
 /// Starts listing a model request or tool call in `/trace` while it runs.
 /// Null when the table is full; end it with `endInFlight` either way.
 pub fn beginInFlight(call: inflight_metrics.Begin) ?InFlightTicket {
+    if (comptime !enabled) return null;
     return inflight_metrics.begin(call);
 }
 
 /// Notes that a request in flight streamed something; `output` says it was
 /// the reply's own output.
 pub fn inFlightProgress(ticket: ?InFlightTicket, at_ms: i64, output: bool) void {
+    if (comptime !enabled) return;
     inflight_metrics.progress(ticket, at_ms, output);
 }
 
 pub fn endInFlight(ticket: ?InFlightTicket) void {
+    if (comptime !enabled) return;
     inflight_metrics.end(ticket);
 }
 
@@ -99,6 +108,7 @@ pub fn inFlightUntrackedCount() u64 {
 /// Records a reply cut off at its output limit, and what fx did next, so
 /// `/trace` lists it as a problem without FX_TRACE.
 pub fn recordOutputLimitStop(stop: OutputLimitRecord) void {
+    if (comptime !enabled) return;
     output_limit_metrics.record(stop);
 }
 
@@ -110,6 +120,7 @@ pub fn snapshotOutputLimitStops(out: []OutputLimitStop) usize {
 /// Records a stop key the person pressed in the composer and what it
 /// stopped, so `/trace` can name the key that stopped a turn.
 pub fn recordKeyStop(stop: KeyStop) void {
+    if (comptime !enabled) return;
     stop_key_metrics.record(stop);
 }
 
@@ -136,6 +147,7 @@ pub fn compactionFailureCount() u64 {
 }
 
 pub fn recordRenderEvent(kind: render_metrics.Kind, comptime fmt: []const u8, args: anytype) void {
+    if (comptime !enabled) return;
     render_metrics.record(kind, fmt, args);
 }
 
@@ -144,11 +156,13 @@ pub fn snapshotRenderEvents(out: []RenderEvent) usize {
 }
 
 pub fn recordNetworkCall(call: NetworkCall) void {
+    if (comptime !enabled) return;
     network_metrics.record(call);
 }
 
 /// See `network_metrics.markReplacedBySteering`.
 pub fn markNetworkCallReplacedBySteering(turn_id: u64, step_id: u64, subagent_id: u64) void {
+    if (comptime !enabled) return;
     network_metrics.markReplacedBySteering(turn_id, step_id, subagent_id);
 }
 
@@ -191,6 +205,7 @@ pub fn snapshotNetworkTurnRollups(out: []NetworkTurnRollup) usize {
 /// Records an auto-mode safety review, or a hold reused from one, so
 /// `/trace` can say what the reviewer decided without FX_TRACE.
 pub fn recordAutoReview(review: AutoReviewRecord) void {
+    if (comptime !enabled) return;
     auto_review_metrics.record(review);
 }
 
@@ -210,12 +225,14 @@ pub fn autoReviewCounts() AutoReviewCounts {
 }
 
 pub fn recordToolCall(call: ToolCallMetric) void {
+    if (comptime !enabled) return;
     tool_call_metrics.record(call);
 }
 
 /// Records a model-catalog load, capability lookup, or image gate outcome so
 /// the /trace report can explain capability rejections without FX_TRACE.
 pub fn recordModelCatalogEvent(failed: bool, kind: model_catalog_metrics.Kind, comptime fmt: []const u8, args: anytype) void {
+    if (comptime !enabled) return;
     model_catalog_metrics.record(kind, failed, fmt, args);
 }
 
@@ -259,6 +276,7 @@ pub fn signInFailureCount() u64 {
 }
 
 pub fn recordToolCallResult(input: ToolCallRecord) void {
+    if (comptime !enabled) return;
     tool_call_metrics.recordResult(input);
 }
 
@@ -279,11 +297,13 @@ pub fn toolCallLifetimeStats() ToolCallLifetimeStats {
 /// Records a subagent turn as it starts, so `/trace` can say which subagent
 /// a `subagent_id` belongs to.
 pub fn recordSubagentTurnStart(start: SubagentTurnStart) void {
+    if (comptime !enabled) return;
     subagent_turn_metrics.recordStart(start);
 }
 
 /// Records how subagent turn `subagent_id` ended.
 pub fn recordSubagentTurnEnd(subagent_id: u64, outcome: []const u8) void {
+    if (comptime !enabled) return;
     subagent_turn_metrics.recordEnd(subagent_id, outcome, io_mod.milliTimestamp());
 }
 
@@ -316,6 +336,7 @@ fn takeChatNumber() u64 {
 /// own work. Process-wide records, such as sign-ins and the model catalog,
 /// belong to no chat.
 pub fn openChat() u64 {
+    if (comptime !enabled) return 0;
     const chat = takeChatNumber();
     network_metrics.openChat(chat);
     tool_call_metrics.openChat(chat);
@@ -328,6 +349,7 @@ pub fn openChat() u64 {
 /// Closes `chat`: its totals go, and its records stay until newer ones
 /// replace them. Another chat's records and totals are left as they are.
 pub fn closeChat(chat: u64) void {
+    if (comptime !enabled) return;
     network_metrics.closeChat(chat);
     tool_call_metrics.closeChat(chat);
     subagent_turn_metrics.closeChat(chat);
@@ -361,6 +383,7 @@ pub fn chatCompactionFailureCount(chat: u64) ?u64 {
 }
 
 pub fn resetSession() void {
+    if (comptime !enabled) return;
     network_metrics.reset();
     tool_call_metrics.reset();
     subagent_turn_metrics.reset();
