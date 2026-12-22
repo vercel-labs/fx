@@ -10470,7 +10470,7 @@ const FileRevalidationPrompter = struct {
     }
 
     fn prompter(self: *@This()) permission_prompter.Prompter {
-        return .{ .context = @ptrCast(self), .request_fn = request };
+        return .{ .context = @ptrCast(self), .request_fn = request, .person_answers = true };
     }
 };
 
@@ -12066,7 +12066,7 @@ test "2090_O1: orchestrator auto mode workspace reveal-once does not execute cha
                     .integrations = &.{},
                     .rules = .{ .rules = self.rules },
                     .grants = &.{},
-                    .permission_mode = .auto,
+                    .permission_mode = if (self.calls >= 2) .auto else .ask,
                 },
                 .decision = .ask,
             };
@@ -12077,12 +12077,13 @@ test "2090_O1: orchestrator auto mode workspace reveal-once does not execute cha
 
     var fixture = PromptFixture{ .workspace_root = workspace };
     var job = fixture.job();
-    job.permission_mode = .auto;
+    job.permission_mode = .ask;
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
     try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
-    try std.testing.expect(classifier.calls >= 1);
+    try std.testing.expectEqual(@as(usize, 0), classifier.calls);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_names.items.len);
 }
 
 test "live-authority revalidated reveal-once passes exact target read grant only and never widens or persists across later calls" {
@@ -12298,7 +12299,7 @@ test "orchestrator second recheck after unchanged recheck and disk change reache
                     .integrations = &.{},
                     .rules = .{ .rules = self.rules },
                     .grants = &.{},
-                    .permission_mode = .auto,
+                    .permission_mode = if (self.calls >= 2) .auto else .ask,
                 },
                 .decision = .ask,
             };
@@ -12309,12 +12310,13 @@ test "orchestrator second recheck after unchanged recheck and disk change reache
 
     var fixture = PromptFixture{ .workspace_root = workspace };
     var job = fixture.job();
-    job.permission_mode = .auto;
+    job.permission_mode = .ask;
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
     try std.testing.expectEqual(@as(usize, 1), prompter.prompts);
-    try std.testing.expect(classifier.calls >= 1);
+    try std.testing.expectEqual(@as(usize, 0), classifier.calls);
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.rejected_names.items.len);
 }
 
 test "reveal-once on ext_a retargeted to ext_b in auto never passes edit ext_a/** grant to executor" {

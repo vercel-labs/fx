@@ -422,6 +422,7 @@ describe("verified line range edits", () => {
               read: { [secretTarget]: "deny" },
               edit: {
                 [`${root.workspace}/**`]: "allow",
+                [root.external]: "allow",
                 [secretTarget]: "allow",
                 [deniedTarget]: "deny",
               },

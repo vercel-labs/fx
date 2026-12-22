@@ -801,8 +801,14 @@ fn preflightPreparedFileMutation(
         policy_targets_owned = false;
         return .{ .allowed = authorization };
     }
-    // A hook's answer still prepares the change before fx reports that no prompter is present.
-    if (!request.can_prompt and edit_prompt_required and equality_prompt_required and !request.hook_asks and !request.hook_allows) {
+    // Stop before reading whenever no person in ask mode can answer (including all auto sessions and ask-only hooks),
+    // so matching or diffing cannot leak protected contents. Hook approvals and permission-state keying still prepare.
+    if ((!request.can_prompt or !request.person_can_answer or request.permission_mode == .auto) and
+        edit_prompt_required and
+        equality_prompt_required and
+        !request.hook_allows and
+        !request.prepare_permission_identity)
+    {
         input_owned = false;
         policy_targets_owned = false;
         return .{ .permission_required = authorization };
@@ -923,6 +929,9 @@ fn fileMutationEqualityDisclosureRequiresPrompt(
     request: FileMutationPreflightRequest,
     target_path: []const u8,
 ) !bool {
+    if (request.session_permission_state) |state| {
+        if (savedStructuredToolDeniesTarget(state.*, "read_file", target_path)) return true;
+    }
     return switch (try permissions.ruleDecisionFor(
         arena,
         request.permission_rules,
@@ -964,13 +973,24 @@ fn fileMutationTargetsContainConfiguredAsk(
     return false;
 }
 
-fn fileMutationAuthorizationMayUseAutoReview(
+/// Proof that a file mutation is prepared and eligible for automatic safety review.
+const ReviewableFileMutation = struct {
     authorization: file_mutation_contract.FileExecutionAuthorization,
-) bool {
-    if (authorization.prepared == null) return false;
-    const intent = authorization.approval_intent orelse return false;
-    return intent == .mutation and
-        !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets);
+    prepared: file_mutation_contract.PreparedFileMutation,
+};
+
+fn reviewableFileMutation(
+    authorization: file_mutation_contract.FileExecutionAuthorization,
+) ?ReviewableFileMutation {
+    const prepared = authorization.prepared orelse return null;
+    const intent = authorization.approval_intent orelse return null;
+    if (intent != .mutation or
+        authorization.read_disclosure_required or
+        fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
+    {
+        return null;
+    }
+    return .{ .authorization = authorization, .prepared = prepared };
 }
 
 /// Out of memory is returned: a check lost to it would let a guidance file skip the review.
@@ -1112,12 +1132,11 @@ fn reviewRequestForCall(
     call: ToolCall,
     targets: []const permissions.PermissionCallTarget,
     is_dynamic_tool: bool,
-    file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    reviewable_file: ?ReviewableFileMutation,
 ) !permission_auto_classifier.ReviewRequest {
     const action: permission_auto_classifier.Action =
-        if (file_authorization) |authorization| blk: {
-            const prepared = authorization.prepared orelse
-                return error.FileMutationNotPrepared;
+        if (reviewable_file) |reviewable| blk: {
+            const prepared = reviewable.prepared;
             break :blk .{ .file_mutation = .{
                 .tool_name = call.name,
                 .display_path = prepared.display_path,
@@ -1643,7 +1662,7 @@ fn automaticReviewOutcome(
     call: ToolCall,
     targets: []const permissions.PermissionCallTarget,
     is_dynamic_tool: bool,
-    file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    reviewable_file: ?ReviewableFileMutation,
 ) !command_admission.PermissionOutcome {
     if (!input.auto_classifier.enabled()) {
         return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
@@ -1665,7 +1684,7 @@ fn automaticReviewOutcome(
         call,
         targets,
         is_dynamic_tool,
-        file_authorization,
+        reviewable_file,
     ) catch |err| {
         // Input cannot reach a session that has ended, so nothing would run
         // and there is nothing to review. Only fx's own shell input tool ends that way.
@@ -1676,8 +1695,8 @@ fn automaticReviewOutcome(
     request.attempt_log = &attempt_log;
     const review = try runAutomaticReview(input, arena, call, request);
     if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |blocked| return blocked;
-    var outcome = if (file_authorization) |authorization|
-        try exactOnceFileMutationOutcome(arena, call.name, authorization)
+    var outcome = if (reviewable_file) |reviewable|
+        try exactOnceFileMutationOutcome(arena, call.name, reviewable.authorization)
     else
         try permissionOutcomeForDecision(
             input,
@@ -2003,9 +2022,8 @@ fn resolveFileMutationPreflightAdmission(
             {
                 break :blk .{ .resolved = try exactOnceFileMutationOutcome(arena, call.name, authorization) };
             }
-            if (permission_mode == .auto and
-                fileMutationAuthorizationMayUseAutoReview(authorization))
-            {
+            const reviewable = if (permission_mode == .auto) reviewableFileMutation(authorization) else null;
+            if (reviewable != null) {
                 const targets = try fileMutationPermissionTargets(
                     arena,
                     authorization.policy_targets,
@@ -2016,7 +2034,7 @@ fn resolveFileMutationPreflightAdmission(
                     call,
                     targets,
                     false,
-                    authorization,
+                    reviewable,
                 );
                 if (reviewed.decision != .permission_required) {
                     if (unavailableReviewAsks(input, reviewed)) break :blk .{ .prompt = .{
@@ -13916,8 +13934,8 @@ test "automatic trusted-root overwrite preserves configured read disclosure revi
         &.{},
     );
 
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
-    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
 }
 
 test "command grant identity wraps the placement outermost" {
@@ -14830,7 +14848,7 @@ test "no-op write under a read ask rule keeps once approval across one recheck" 
     var recording = RecordingPrompter{ .decision = .once };
     var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
     input.workspace_root = workspace;
-    input.permission_prompter = recording.prompter();
+    input.permission_prompter = recording.personPrompter();
     var rules = [_]types.PermissionRule{.{
         .permission = @constCast("read_file"),
         .pattern = @constCast("*"),
@@ -14915,7 +14933,7 @@ const SequencePrompter = struct {
     }
 
     fn prompter(self: *@This()) permission_prompter.Prompter {
-        return .{ .context = @ptrCast(self), .request_fn = request };
+        return .{ .context = @ptrCast(self), .request_fn = request, .person_answers = true };
     }
 };
 
@@ -15793,7 +15811,7 @@ test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or pr
         .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}",
     };
 
-    const initial = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(@as(usize, 0), fake_classifier.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
@@ -15818,8 +15836,9 @@ test "2090_U1: workspace reveal-once in auto mode fails closed and reviews or pr
         initial.execution_authority.?,
         initial.human_approval,
     );
-    try std.testing.expect(fake_classifier.calls >= 1 or seq.calls >= 2);
-    try std.testing.expect(recheck.decision != .once);
+    try std.testing.expectEqual(@as(usize, 0), fake_classifier.calls);
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, recheck.decision);
 }
 
 test "2090_U5: read_file deny rule is not bypassed on always no-op recheck" {
@@ -15898,7 +15917,7 @@ test "second non-reprompting reveal-once recheck after disk change keeps disclos
         .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"same\\n\"}",
     };
 
-    const initial = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    const initial = try requestPermissionOutcome(input, arena, call, .ask, &.{});
     try std.testing.expectEqual(@as(usize, 1), seq.calls);
     try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
 
@@ -15920,7 +15939,7 @@ test "second non-reprompting reveal-once recheck after disk change keeps disclos
         first_recheck.execution_authority.?.file_mutation.approval_intent,
     );
 
-    // Disk changes before second recheck: must reach auto-review (or prompt) and never run silently.
+    // Disk changes before second recheck: auto halts before auto-review and never runs silently.
     {
         var f = try tmp.dir.createFile(std.testing.io, "workspace/secret.txt", .{ .truncate = true });
         defer f.close(std.testing.io);
@@ -15935,8 +15954,9 @@ test "second non-reprompting reveal-once recheck after disk change keeps disclos
         first_recheck.execution_authority.?,
         first_recheck.human_approval,
     );
-    try std.testing.expect(fake_classifier.calls >= 1 or seq.calls >= 2);
-    try std.testing.expect(second_recheck.decision != .once);
+    try std.testing.expectEqual(@as(usize, 0), fake_classifier.calls);
+    try std.testing.expectEqual(@as(usize, 1), seq.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, second_recheck.decision);
 
     // Also verify .ask mode: a second recheck after disk change reprompts instead of reusing once.
     {
@@ -17909,4 +17929,275 @@ test "revalidation reprompts when control-file ancestor inode or prepared kind c
         shell_init.human_approval,
     );
     try std.testing.expectEqual(@as(usize, 2), shell_prompter.calls);
+}
+
+fn testSavedReadDenyState(alloc: Allocator, key: session_permission_state.RuleKey) !session_permission_state.State {
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = key,
+        .display_identity = "read_file secret.txt",
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    return applied.takeApplied().?;
+}
+
+fn testExpectPreReadHalt(
+    arena: Allocator,
+    input: Input,
+    mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+    call: ToolCall,
+) !void {
+    const preflight = try preflightFileMutation(arena, call, fileMutationPreflightRequest(input, mode, local_grants));
+    switch (preflight) {
+        .permission_required => |auth| try std.testing.expect(auth.prepared == null),
+        else => return error.TestExpectedPermissionRequired,
+    }
+    const outcome = try requestPermissionOutcome(input, arena, call, mode, local_grants);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+    try std.testing.expect(outcome.execution_authority == null);
+    try std.testing.expect(outcome.tool_failure == null);
+}
+
+test "denied-read file mutation halts headless, interactive auto, and headless-parent ask pre-read" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "dup\nsecret=42\ndup\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+
+    const probes = [_]ToolCall{
+        .{ .id = "p0", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"miss\",\"new_string\":\"x\"}" },
+        .{ .id = "p1", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"secret=42\",\"new_string\":\"x\"}" },
+        .{ .id = "p2", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"dup\",\"new_string\":\"x\"}" },
+        .{ .id = "ws", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"dup\\nsecret=42\\ndup\\n\"}" },
+        .{ .id = "wd", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"other\\n\"}" },
+    };
+    const setups = [_]struct { mode: PermissionMode, prompter: ?permission_prompter.Prompter }{
+        .{ .mode = .auto, .prompter = null },
+        .{ .mode = .auto, .prompter = prompter.personPrompter() },
+        .{ .mode = .ask, .prompter = prompter.parentPrompter() },
+    };
+    for ([_]types.PermissionAction{ .deny, .ask }) |action| {
+        var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = action }};
+        input.permission_rules = .{ .rules = &rules };
+        for (setups) |setup| {
+            input.permission_prompter = setup.prompter;
+            for (probes) |call| try testExpectPreReadHalt(arena, input, setup.mode, &.{}, call);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+
+    // `/permissions remember` still prepares its file identity when read is denied.
+    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_rules };
+    const state_action = try preparePermissionStateAction(input, arena, probes[1]);
+    try std.testing.expect(state_action.key.canonical.len > 0);
+}
+
+test "denied-read file mutation honors saved read_file deny precedence and unreadable fail-closed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "before\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "secret.txt" });
+    defer alloc.free(secret_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+
+    const key = try structuredToolStateKey(arena, "read_file", "{\"path\":\"./secret.txt\",\"start_line\":1}", &.{
+        .{ .role = "target", .path = secret_path },
+    });
+    var saved_deny = try testSavedReadDenyState(alloc, key);
+    defer saved_deny.deinit(alloc);
+    input.session_permission_state = &saved_deny;
+
+    const edit_call: ToolCall = .{ .id = "se", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}" };
+    const write_call: ToolCall = .{ .id = "sw", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"before\\n\"}" };
+    var allow_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_rules };
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, edit_call);
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, write_call);
+
+    var ask_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .ask }};
+    input.permission_rules = .{ .rules = &ask_rules };
+    const read_grants = [_]PermissionGrant{.{ .shell_epoch = 0, .tool_name = @constCast("read_file"), .target_path = @constCast(secret_path) }};
+    try testExpectPreReadHalt(arena, input, .auto, &read_grants, edit_call);
+
+    var unreadable = try testSavedReadDenyState(alloc, try session_permission_state.RuleKey.init(.structured_tool, "corrupt"));
+    defer unreadable.deinit(alloc);
+    input.session_permission_state = &unreadable;
+    input.permission_rules = .{};
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, edit_call);
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, write_call);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+test "denied-read file mutation stops hook_asks pre-read and keeps hook_allows exempt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "before\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var prompter = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+    var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &rules };
+
+    const call: ToolCall = .{ .id = "hk", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"miss\",\"new_string\":\"after\"}" };
+    input.permission_review_turn.?.hook_permission = .ask;
+    try testExpectPreReadHalt(arena, input, .ask, &.{}, call);
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
+    input.permission_prompter = prompter.personPrompter();
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
+    var allow_edit_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        rules[0],
+    };
+    input.permission_rules = .{ .rules = &allow_edit_rules };
+    try testExpectPreReadHalt(arena, input, .auto, &.{}, call);
+    input.permission_rules = .{ .rules = &rules };
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+
+    input.permission_prompter = null;
+    input.permission_review_turn.?.hook_permission = .allow;
+    const ok_call: ToolCall = .{ .id = "ha", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}" };
+    const allowed = try requestPermissionOutcome(input, arena, ok_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expect(allowed.execution_authority.?.file_mutation.prepared != null);
+    try std.testing.expectEqual(file_mutation_contract.EditFailureDetail.plain, allowed.execution_authority.?.file_mutation.edit_failure_detail);
+}
+
+test "denied-read file mutation blocks auto-review when read_disclosure_required is set" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/note.txt", .data = "before\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const auth = switch (try preflightFileMutation(arena, .{
+        .id = "rv",
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"note.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}",
+    }, .{
+        .tool_registry = test_admission_registry,
+        .workspace_root = workspace,
+        .permission_rules = .{},
+        .permission_mode = .ask,
+        .can_prompt = true,
+        .person_can_answer = true,
+    })) {
+        .prompt => |value| value,
+        else => return error.TestExpectedPrompt,
+    };
+    try std.testing.expect(reviewableFileMutation(auth) != null);
+    var guarded = auth;
+    guarded.read_disclosure_required = true;
+    try std.testing.expect(reviewableFileMutation(guarded) == null);
+    var unprepared = auth;
+    unprepared.prepared = null;
+    try std.testing.expect(reviewableFileMutation(unprepared) == null);
+    var disclosure = auth;
+    disclosure.approval_intent = .equality_disclosure;
+    try std.testing.expect(reviewableFileMutation(disclosure) == null);
+}
+
+test "denied-read file mutation preserves edit allow, yolo, read grant, absent, missing, and unruled guards" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "workspace");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "workspace/secret.txt", .data = "secret_key = stored-value\n" });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const secret_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "secret.txt" });
+    defer alloc.free(secret_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify));
+    input.workspace_root = workspace;
+
+    const miss_call: ToolCall = .{ .id = "gm", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"secret_key = guess\",\"new_string\":\"x\"}" };
+    const hit_call: ToolCall = .{ .id = "gh", .name = "edit_file", .arguments_json = "{\"path\":\"secret.txt\",\"old_string\":\"secret_key = stored-value\",\"new_string\":\"after\"}" };
+    var allow_edit_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("edit"), .pattern = @constCast("**"), .action = .allow },
+        .{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny },
+    };
+    input.permission_rules = .{ .rules = &allow_edit_rules };
+    const plain = (try requestPermissionOutcome(input, arena, miss_call, .auto, &.{})).tool_failure.?;
+    try std.testing.expect(std.mem.find(u8, plain, "stored-value") == null);
+    const allowed_hit = try requestPermissionOutcome(input, arena, hit_call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed_hit.decision);
+    try std.testing.expectEqual(file_mutation_contract.EditFailureDetail.plain, allowed_hit.execution_authority.?.file_mutation.edit_failure_detail);
+
+    const key = try structuredToolStateKey(arena, "read_file", "{\"path\":\"secret.txt\"}", &.{.{ .role = "target", .path = secret_path }});
+    var saved_deny = try testSavedReadDenyState(alloc, key);
+    defer saved_deny.deinit(alloc);
+    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_rules };
+    input.session_permission_state = &saved_deny;
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, hit_call, .yolo, &.{})).decision);
+    input.session_permission_state = null;
+
+    var ask_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .ask }};
+    input.permission_rules = .{ .rules = &ask_rules };
+    const read_grants = [_]PermissionGrant{.{ .shell_epoch = 0, .tool_name = @constCast("read_file"), .target_path = @constCast(secret_path) }};
+    const write_diff: ToolCall = .{ .id = "gw", .name = "write_file", .arguments_json = "{\"path\":\"secret.txt\",\"content\":\"after\\n\"}" };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, write_diff, .auto, &read_grants)).decision);
+
+    input.permission_rules = .{ .rules = &deny_rules };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, .{ .id = "ga", .name = "write_file", .arguments_json = "{\"path\":\"new.txt\",\"content\":\"hi\\n\"}" }, .auto, &.{})).decision);
+    const missing = (try requestPermissionOutcome(input, arena, .{ .id = "gx", .name = "edit_file", .arguments_json = "{\"path\":\"missing.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}" }, .auto, &.{})).tool_failure.?;
+    try std.testing.expectEqualStrings("file mutation target resolution failed: file_not_found", missing);
+
+    input.permission_rules = .{};
+    const quoted = (try requestPermissionOutcome(input, arena, miss_call, .auto, &.{})).tool_failure.?;
+    try std.testing.expect(std.mem.find(u8, quoted, "stored-value") != null);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
