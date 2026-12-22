@@ -2449,7 +2449,7 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         const child_opt = findTraceChild(input.registry, row.id);
         try r.writeFields(.{
             .open = boolVal(true),
-            .name = optText(row.name),
+            .name = optMasked(row.name),
             .session_id = row.id,
             .profile = row.profile,
             .state = row.state,
@@ -2477,7 +2477,7 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
         try r.begin("subagent");
         try r.writeFields(.{
             .open = boolVal(false),
-            .name = optText(input.turns[index].name()),
+            .name = optMasked(input.turns[index].name()),
             .session_id = session_id,
         });
         try endSubagentRecord(r, input, session_id);
@@ -2526,7 +2526,7 @@ fn endSubagentRecord(r: *Records, input: SubagentsInput, session_id: []const u8)
         shown += 1;
         try r.writeRecord("subagent_turn", .{
             .session_id = session_id,
-            .name = optText(turn.name()),
+            .name = optMasked(turn.name()),
             .source = sourceId(turn.subagent_id),
             .outcome = turn.outcome(),
             .model = optText(turn.model()),

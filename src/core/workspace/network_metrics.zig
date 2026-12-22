@@ -251,10 +251,10 @@ pub const NetworkCall = struct {
         return self.x_vercel_id_buf[0..self.x_vercel_id_len];
     }
 
-    /// Strips ASCII control bytes (`< 0x20` or `0x7f`) so a header value
-    /// cannot inject control characters into `/trace`, and checks the full
-    /// sanitized value for embedded secrets *before* truncating to
-    /// `max_x_vercel_id_len` so keys spanning byte 64 cannot leak (R4.8).
+    /// Validates an `x-vercel-id` header against the strict printable-ASCII
+    /// allowlist (`[A-Za-z0-9:._-]`) and checks the full value for embedded
+    /// secrets *before* truncating to `max_x_vercel_id_len`, failing closed to
+    /// `[redacted]` (`text_utils.sanitizeHeaderForTrace`, R4.8).
     pub fn setXVercelId(self: *NetworkCall, value: []const u8) void {
         self.x_vercel_id_len = @intCast(text_utils.sanitizeHeaderForTrace(&self.x_vercel_id_buf, value).len);
     }
@@ -1298,16 +1298,31 @@ test "setHost strips schemes, credentials, paths, ports, and control bytes" {
     try std.testing.expectEqualStrings("sk-docs.example.com", call.host());
 }
 
-test "setXVercelId strips ASCII control bytes and stays bounded" {
+test "setXVercelId allows only clean ASCII IDs, fails closed on unsafe bytes or secrets, and stays bounded" {
     var call: NetworkCall = .{};
     call.setXVercelId("\x00sfo1::\x1b[31mabc\r\n-123\x7f");
-    try std.testing.expectEqualStrings("sfo1::[31mabc-123", call.xVercelId());
-    var long: [max_x_vercel_id_len + 1]u8 = undefined;
-    @memset(long[0 .. max_x_vercel_id_len - 1], 'v');
-    long[max_x_vercel_id_len - 1] = 0xc3;
-    long[max_x_vercel_id_len] = 0xa9;
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::\x1b[31mvck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::foo\tv\x01ck_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::vcp_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::vcr_SecretToken0123456789abcdef");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("Basic dXNlcjpwYXNzMTIzNDU2Nzg5MA==");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("Bearer short");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::caf\xc3\xa9");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::\u{009b}2J");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    call.setXVercelId("cle1::\u{200b}vck_AAAAAAAAAAAAAAAA");
+    try std.testing.expectEqualStrings("[redacted]", call.xVercelId());
+    var long: [max_x_vercel_id_len + 10]u8 = @splat('v');
     call.setXVercelId(&long);
-    try std.testing.expectEqual(max_x_vercel_id_len - 1, call.xVercelId().len);
+    try std.testing.expectEqual(max_x_vercel_id_len, call.xVercelId().len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(call.xVercelId()));
     // Keys spanning byte 64, after hyphen/underscore, or split by control bytes redact.
     call.setXVercelId("cle1::" ++ text_utils.repeat("a", 38) ++ "::AKIAIOSFODNN7EXAMPLE");

@@ -441,14 +441,17 @@ pub const HttpPool = struct {
                             .plain => return true,
                             .tls => {
                                 // TLS 1.3 servers can send post-handshake
-                                // NewSessionTicket records on an idle socket;
-                                // evict TLS only on EOF or socket error.
+                                // NewSessionTicket records (0x17) on an idle
+                                // socket, and TLS 1.2 may send handshake/CCS
+                                // records (0x16/0x14). Evict on EOF, error,
+                                // plaintext alerts (0x15), or non-TLS bytes
+                                // such as trailing plaintext garbage.
                                 var byte: [1]u8 = undefined;
                                 const peek_flags: u32 = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
                                 while (true) {
                                     const peek_rc = std.posix.system.recvfrom(fd, &byte, 1, peek_flags, null, null);
                                     return switch (std.posix.errno(peek_rc)) {
-                                        .SUCCESS => peek_rc == 0,
+                                        .SUCCESS => peek_rc == 0 or (byte[0] != 0x17 and byte[0] != 0x16 and byte[0] != 0x14),
                                         .INTR => continue,
                                         .AGAIN => false,
                                         else => true,
@@ -1153,6 +1156,15 @@ test "socketReadableOrClosed evicts plain readable bytes but preserves TLS bytes
     var read_buf: [16]u8 = undefined;
     var reader = client_stream.reader(zio, &read_buf);
     try std.testing.expectEqual(@as(u8, 0x17), try reader.interface.takeByte());
+
+    // Plaintext TLS alert (0x15) and non-TLS garbage ('G') must evict even on .tls.
+    for ([_]u8{ 0x15, 'G' }) |bad| {
+        try writer.interface.writeByte(bad);
+        try writer.interface.flush();
+        _ = try poll_once.pollOnce(&fds, 1_000);
+        try std.testing.expect(HttpPool.socketReadableOrClosed(.tls, fd, 0));
+        try std.testing.expectEqual(bad, try reader.interface.takeByte());
+    }
 
     server_stream.close(zio);
     server_open = false;

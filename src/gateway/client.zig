@@ -2515,6 +2515,12 @@ fn raceOpens(
             dns_error.* = race.last_dns_error;
             return race.last_error orelse error.ConnectionSetupTimedOut;
         }
+        // Proxy 407 requires different credentials; do not keep launching later
+        // race attempts while an earlier attempt is still stalled.
+        if (race.last_error) |err| if (err == error.ProxyAuthenticationRequired) {
+            race.stopAll(uri, options, @errorName(err));
+            return err;
+        };
         if (openRaceNextStartMs(race.launched)) |start_ms| {
             const elapsed_now = if (started.clock == deadline.clock)
                 now
