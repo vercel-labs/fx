@@ -1972,44 +1972,51 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
-    "[dev-experiment:intercom] fx config saves experimental.intercom as a boolean for on, off, true, and false, keeps other settings, and refuses other words without a write",
+    "[dev-experiment:walkie_talkie] fx config saves experimental.walkie_talkie as a boolean for on, off, true, and false, keeps other settings, refuses other words without a write, and rejects retired experimental.intercom",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-intercom-config-")));
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-walkie-config-")));
       try {
         const home = join(root, "home");
         const cwd = join(root, "workspace");
         mkdirSync(join(home, ".fx"), { recursive: true });
         mkdirSync(cwd);
         const settingsPath = join(home, ".fx", "settings.json");
-        const before = '{"theme":"light","experimental":{"monitor":true}}\n';
+        const before = '{"theme":"light","experimental":{"monitor":true,"intercom":true}}\n';
         writeFileSync(settingsPath, before, { mode: 0o600 });
         const env = { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
         const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
 
+        const retiredSet = await runFx(["config", "set", "experimental.intercom", "true"], { cwd, env });
+        expect(retiredSet.code).toBe(2);
+        const retiredGet = await runFx(["config", "get", "experimental.intercom"], { cwd, env });
+        expect(retiredGet.code).toBe(2);
+        const doc = await runFx(["doctor", "config", "--json"], { cwd, env });
+        expect([doc.code, doc.stderr]).toEqual([0, ""]);
+
         for (const [word, saved] of [["on", true], ["off", false], ["true", true], ["false", false]] as const) {
-          const set = await runFx(["config", "set", "experimental.intercom", word], { cwd, env });
-          expect([set.code, set.stdout, set.stderr]).toEqual([0, `experimental.intercom set to ${saved} in ~/.fx/settings.json.\n`, ""]);
-          expect(settings()).toEqual({ theme: "light", experimental: { monitor: true, intercom: saved } });
-          const get = await runFx(["config", "get", "experimental.intercom"], { cwd, env });
+          const set = await runFx(["config", "set", "experimental.walkie_talkie", word], { cwd, env });
+          expect([set.code, set.stdout, set.stderr]).toEqual([0, `experimental.walkie_talkie set to ${saved} in ~/.fx/settings.json.\n`, ""]);
+          expect(settings()).toEqual({ theme: "light", experimental: { monitor: true, intercom: true, walkie_talkie: saved } });
+          const get = await runFx(["config", "get", "experimental.walkie_talkie"], { cwd, env });
           expect([get.code, get.stdout, get.stderr]).toEqual([0, `${saved}\n`, ""]);
         }
 
         const saved = readFileSync(settingsPath, "utf8");
         for (const word of ["yes", "1", "TRUE", "enabled"]) {
-          const bad = await runFx(["config", "set", "experimental.intercom", word], { cwd, env });
+          const bad = await runFx(["config", "set", "experimental.walkie_talkie", word], { cwd, env });
           expect([bad.code, bad.stdout, bad.stderr]).toEqual([
             2,
             "",
-            `fx config: invalid value for experimental.intercom: ${word} (use true or false)\n`,
+            `fx config: invalid value for experimental.walkie_talkie: ${word} (use true or false)\n`,
           ]);
           expect(readFileSync(settingsPath, "utf8")).toBe(saved);
         }
 
-        const unset = await runFx(["config", "unset", "experimental.intercom"], { cwd, env });
-        expect([unset.code, unset.stdout]).toEqual([0, "experimental.intercom removed from ~/.fx/settings.json.\n"]);
-        expect(settings()).toEqual({ theme: "light", experimental: { monitor: true } });
-        const unsetGet = await runFx(["config", "get", "experimental.intercom"], { cwd, env });
-        expect([unsetGet.code, unsetGet.stdout, unsetGet.stderr]).toEqual([0, "false\n", ""]);
+        const unset = await runFx(["config", "unset", "experimental.walkie_talkie"], { cwd, env });
+        expect([unset.code, unset.stdout]).toEqual([0, "experimental.walkie_talkie removed from ~/.fx/settings.json.\n"]);
+        expect(settings()).toEqual({ theme: "light", experimental: { monitor: true, intercom: true } });
+        const unsetGet = await runFx(["config", "get", "experimental.walkie_talkie"], { cwd, env });
+        expect(unsetGet.code).toBe(1);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

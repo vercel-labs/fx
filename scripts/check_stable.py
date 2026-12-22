@@ -29,7 +29,7 @@ MARKERS = (
     b"__fx_runner__",
     b"provider_usage",
     b"gatewayCost",
-    b"Intercom, still being built",
+    b"walkie_talkie",
     b"/trust yes",
     b"live steering on ",
     b"respond_style_short",
@@ -43,7 +43,7 @@ def check_commands(binary: Path, home: Path) -> None:
     profile = home / ".fx"
     profile.mkdir(mode=0o700)
     settings = profile / "settings.json"
-    saved = {"experimental": {"monitor": True, "hooks": True}, "update_channel": "dev"}
+    saved = {"experimental": {"monitor": True, "hooks": True, "walkie_talkie": True}, "update_channel": "dev"}
     settings.write_text(json.dumps(saved))
     env = dict(
         HOME=str(home), FX_HOME=str(profile), FX_AUTO_UPGRADE="0", FX_SOUND="0",
@@ -68,7 +68,8 @@ def check_commands(binary: Path, home: Path) -> None:
         if any(word in text for word in ("experimental.", "hook <command>")):
             raise ValueError(f"fx {' '.join(args)} exposes experiments")
     for name in ("hooks", "intercom", "monitor", "sandbox_execution", "workspace_capture", "inline_tool_images",
-                 "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering", "respond_style_short"):
+                 "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering", "respond_style_short",
+                 "walkie_talkie"):
         run("config", "set", f"experimental.{name}", "true", status=2)
     run("config", "set", "fast_mode", "true")
     if json.loads(settings.read_text()).get("experimental") != saved["experimental"]:
