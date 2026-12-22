@@ -4100,6 +4100,10 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_command: ?CancelledCommandPresentation = null,
     /// Set only when `tool_call` is that wait.
     cancelled_wait: ?CancelledWaitPresentation = null,
+    /// Remaining calls of the cancelled step that never ran because the user
+    /// cancelled the turn. Presentation-only: replay shows their cancelled rows
+    /// beside `tool_call` so resume matches live; model history never sends them.
+    cancelled_pending_calls: []ToolCall = &.{},
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
     /// Steering stopped the request, not the task. An in-flight compaction
@@ -4487,6 +4491,7 @@ pub fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
                 freeCancelledCommandPresentation(alloc, presentation);
             }
             if (entry.cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
+            freeToolCallSlice(alloc, entry.cancelled_pending_calls);
         },
     }
 }
@@ -4607,6 +4612,9 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 null;
             errdefer if (cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
 
+            const cancelled_pending_calls = try dupeToolCallSlice(alloc, entry.cancelled_pending_calls);
+            errdefer freeToolCallSlice(alloc, cancelled_pending_calls);
+
             const execution = try dupeExecutionMemory(alloc, entry.execution);
             errdefer freeExecutionMemory(alloc, execution);
             const saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
@@ -4619,6 +4627,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .execution = execution,
                 .cancelled_command = cancelled_command,
                 .cancelled_wait = cancelled_wait,
+                .cancelled_pending_calls = cancelled_pending_calls,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
                 .steering_handoff = entry.steering_handoff,

@@ -471,11 +471,21 @@ pub const DraftSaver = struct {
         return self.writeWaits() and now_ms - self.changed_ms >= quiet_ms;
     }
 
+    /// Notes that the current text could not be read for a save, so the loop
+    /// waits for the next change instead of trying again on every tick.
+    pub fn noteReadFailed(self: *DraftSaver) void {
+        self.failed_hash = self.seen_hash;
+    }
+
     /// Starts writing `text` and `pastes`, the box's draft at its last note,
     /// with the unsent inputs it holds, on a task. All slices are copied. A
     /// write that cannot start waits for the next change.
     pub fn startSave(self: *DraftSaver, text: []const u8, pastes: []const entity_spans.ByteRange, inputs: []const u64, max_bytes: usize, now_ms: i64) void {
-        if (!self.writeWaits() or hashOf(text, pastes, inputs) != self.seen_hash) return;
+        if (!self.writeWaits()) return;
+        if (hashOf(text, pastes, inputs) != self.seen_hash) {
+            self.forgetNote();
+            return;
+        }
         const place = self.place orelse return;
         self.startTask(.{ .save = .{ .place = place, .text = text, .pastes = pastes, .inputs = inputs, .locked = self.lock != null } }, max_bytes, now_ms) catch |err| {
             debug_trace.logf("draft", "event=save_not_started bytes={d} inputs={d} err={s}", .{ text.len, inputs.len, @errorName(err) });
@@ -859,6 +869,29 @@ test "a write that cannot start waits for the next change instead of trying on e
     try testing.expect(!saver.saveDue(9_000));
     saver.note(2, "draft 2", &.{}, &.{}, 9_000);
     try testing.expectEqual(@as(?i32, quiet_ms), saver.wakeMs(9_000));
+}
+
+test "a draft whose read fails waits for the next change, and a stale save hash re-notes" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+    try saver.rebind(1, .{ .folder = folder, .kind = .saved_session }, test_max_bytes, 0);
+    settle(&saver);
+    saver.note(1, "draft", &.{}, &.{}, 1_000);
+    try testing.expectEqual(@as(?i32, 0), saver.wakeMs(1_000 + quiet_ms));
+    saver.noteReadFailed();
+    try testing.expectEqual(@as(?i32, null), saver.wakeMs(1_000 + quiet_ms));
+    try testing.expect(!saver.saveDue(1_000 + quiet_ms));
+
+    saver.note(2, "draft 2", &.{}, &.{}, 2_000);
+    try testing.expect(!saver.needsNote(2));
+    saver.startSave("other text", &.{}, &.{}, test_max_bytes, 2_000 + quiet_ms);
+    try testing.expect(!saver.busy());
+    try testing.expect(saver.needsNote(2));
 }
 
 test "a kept draft is neither removed nor overwritten before the box takes it" {

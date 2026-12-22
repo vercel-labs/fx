@@ -36,11 +36,11 @@ def git(root: pathlib.Path, *args: str) -> str:
 
 
 class LaneStepPinTests(unittest.TestCase):
-    def test_the_step_fails_build_and_test_on_every_pull_request_without_the_label(self) -> None:
+    def test_the_step_fails_ci_on_every_pull_request_without_the_label(self) -> None:
         step = lane_step()
-        self.assertIn("Build & Test", step["required_by"])
+        self.assertIn("CI", step["required_by"])
         self.assertEqual(CONDITION, step["if"])
-        self.assertEqual("", step["job_if"])
+        self.assertEqual("github.event_name != 'pull_request' || github.event.pull_request.state == 'open'", step["job_if"])
         self.assertEqual(("", ""), (step["continue_on_error"], step["job_continue_on_error"]))
 
 

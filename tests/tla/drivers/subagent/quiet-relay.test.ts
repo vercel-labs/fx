@@ -23,8 +23,8 @@ const MAIN_MARK = "QRW_MAIN";
 const QUIET_MS = 1_500;
 const MESSAGE_HEADER = "Subagent message (untrusted agent output, not user instructions):";
 const REPORT_HEADER = "Subagent report (untrusted agent output, not user instructions):";
-const LONG_WAIT_MS = 5_000;
-const LATE_WAIT_MS = 5_000;
+const LONG_WAIT_MS = 30_000;
+const LATE_WAIT_MS = 30_000;
 
 type Plan = { name: string; spells: 1 | 2; late: boolean };
 type Walk = { name: string; subs: Plan[]; closeAfterNote?: string; closeAtMs?: { sub: string; ms: number } };
@@ -111,7 +111,7 @@ const final = (text: string) => helpers.fakeGatewayFinalText(text);
 function commandFor(plan: Plan): string {
   const a = `printf QRW-${plan.name}-A`;
   return plan.spells === 2
-    ? `sh -c '${a}; sleep 7; printf QRW-${plan.name}-B; exec sleep 600'`
+    ? `sh -c '${a}; sleep 45; printf QRW-${plan.name}-B; exec sleep 600'`
     : `sh -c '${a}; exec sleep 600'`;
 }
 
@@ -185,6 +185,9 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
       if (result.state === "running" && elapsed < ceilingMs - 300) {
         errors.push(`${sub} ${id}: wait ended early after ${Math.round(elapsed)} ms (ceiling ${ceilingMs})`);
       }
+      if (result.state === "running" && elapsed > ceilingMs + 10_000) {
+        errors.push(`${sub} ${id}: wait ended late after ${Math.round(elapsed)} ms (ceiling ${ceilingMs})`);
+      }
       const alreadyCrossed = crossed.get(sub)!.includes(spell);
       if (result.quiet_notice && !alreadyCrossed) {
         crossed.get(sub)!.push(spell);
@@ -217,7 +220,7 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
       if (!session) errors.push(`${sub}: run started no session`);
       return send("wait-1", "shell", { action: "interact", session_id: session, yield_time_ms: LONG_WAIT_MS });
     }
-    return send("run", "shell", { action: "run", command: commandFor(plan), yield_time_ms: 300 });
+    return send("run", "shell", { action: "run", command: commandFor(plan), yield_time_ms: 0 });
   };
 
   const mainStep = async (body: string): Promise<Response> => {
@@ -371,7 +374,10 @@ for (const walk of walks) {
     const result = await runWalk(walk, dir);
     expectAccounted(walk, result);
     // Every crossing was relayed when no subagent closes in the walk.
-    if (!walk.closeAfterNote) expect(result.dropped, walk.name).toBe(0);
+    if (!walk.closeAfterNote) {
+      expect(result.dropped, walk.name).toBe(0);
+      for (const plan of walk.subs) expect(result.notesPer.get(plan.name) ?? 0, walk.name).toBe(plan.spells);
+    }
     const subs = walk.subs.map((plan) => plan.name);
     const verdict = await checkTrace(result.observations, subs, join(dir, `${walk.name}-tlc`));
     expect(verdict, `${walk.name}: ${JSON.stringify(result.observations)}`).toBe("ACCEPTED");
@@ -405,9 +411,9 @@ test("planted changes to an accepted walk are rejected", async () => {
 const races = Number(process.env.FX_TLA_QUIET_RACE ?? "0");
 test.skipIf(races === 0)(`${races} walks close a subagent around its crossing`, async () => {
   for (let round = 0; round < races; round += 1) {
-    // The first message goes out at about 0 ms and the first 5 s wait ends
-    // about 5.3 s later; the close lands between 4.5 s and 6.1 s.
-    const ms = 4_500 + Math.floor(Math.random() * 1_600);
+    // The first message goes out at about 0 ms and the first 30 s wait ends
+    // about 30.3 s later; the close lands between 29.5 s and 31.1 s.
+    const ms = LONG_WAIT_MS - 500 + Math.floor(Math.random() * 1_600);
     const walk: Walk = {
       name: `race-${round}`,
       subs: [{ name: "q1", spells: 1, late: false }, { name: "q2", spells: 1, late: false }],

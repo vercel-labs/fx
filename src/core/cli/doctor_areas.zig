@@ -6,6 +6,16 @@ const std = @import("std");
 /// The most saved sessions one `fx doctor sessions` checks, newest first.
 pub const sessions_checked_max: usize = 64;
 
+/// The shared deadline for `fx doctor`'s network, server, and session checks,
+/// except `--deep`, which has no limit (RULES.md R1.8, R2.3).
+pub const default_deadline_ms: i64 = 5_000;
+pub const default_deadline_s: i64 = @divExact(default_deadline_ms, std.time.ms_per_s);
+
+/// Whole seconds shown for a `ms` deadline, rounded up to at least 1 s.
+pub fn deadlineSeconds(ms: i64) i64 {
+    return @max(1, @divCeil(ms, std.time.ms_per_s));
+}
+
 /// What an area's checks reach beyond the files on this machine, so a person
 /// or a model can tell which areas may wait on something outside fx.
 pub const Reach = enum {
