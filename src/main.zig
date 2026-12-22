@@ -4421,7 +4421,7 @@ const App = struct {
         };
     }
 
-    fn nativeClearProbeEligible(self: *const App, agent: *const agents.Agent, byte: u8) bool {
+    fn nativeClearProbeEligible(self: *App, agent: *const agents.Agent, byte: u8) bool {
         if (byte < 32 or byte == 127) return false;
         if (io_mod.getenv("TMUX") != null) return false;
         // An alternate-screen surface (full transcript, approval review,
@@ -4431,6 +4431,8 @@ const App = struct {
         if (self.terminal.alternate_screen_owner != .none) return false;
         // Provisional relative frames use virtual row coordinates until CPR settles.
         if (self.shell.provisional_launch != null) return false;
+        // Never issue cursor probes while a decision or auth surface owns input (R1.8, R4.1).
+        if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return false;
         if (!self.terminal_input_runtime.native_clear_probe.canQueue() or
             self.input_runtime.paste.active() or
             // A stalled paste's late rest is dropped, so it types nothing.
@@ -8354,6 +8356,100 @@ test "split runtime CPR across reads with 150 ms gaps stays held and keeps SSH c
         try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.disabled());
         try std.testing.expectEqualStrings("a/", app.input_runtime.edit_state.input.items);
     }
+}
+
+test "pre-frame clear probe writes before frame-attached mode 5522 transitions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+
+    // Queue a pending frame-attached `?5522h` enable (e.g. closing a decision surface).
+    app.terminal_input_runtime.paste_events_enabled = true;
+    app.terminal_input_runtime.paste_events_suppressed_for_decision = true;
+    app.terminal_input_runtime.decision_paste_events_desired_suppressed = false;
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+
+    // Typing 'a' writes the pre-frame ESC[6n probe, then the frame attaches `?5522h`.
+    try app.handleAfterLaunchCursorByte('a');
+    app.shell.render_requests.request(.footer);
+    try flushFrameForTest(&app);
+
+    var buf: [64 * 1024]u8 = undefined;
+    const written = buf[0..try written_file.readPositionalAll(io, &buf, 0)];
+    const probe_at = std.mem.find(u8, written, "\x1b[6n") orelse return error.TestExpectedClearProbe;
+    const mode5522_at = std.mem.find(u8, written, "\x1b[?5522h") orelse return error.TestExpectedMode5522Enable;
+    try std.testing.expect(probe_at < mode5522_at);
+}
+
+test "approval surface visible with split CPR reply consumes CPR without approving, sticking hint, or touching DA1 ledger" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+
+    // 1. Typing 'a' starts an in-flight clear probe before the approval surface appears.
+    try app.handleAfterLaunchCursorByte('a');
+    try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+    // 2. An approval prompt becomes visible and commits its DECRQM+DA1 decision fence.
+    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
+    monitor.beginDecisionFence();
+    try std.testing.expectEqual(@as(u64, 1), monitor.da1_sent);
+    try std.testing.expectEqual(@as(u64, 0), monitor.da1_received);
+    try std.testing.expectEqual(@as(?u64, 1), monitor.decision_fence_target);
+
+    // 3. A split CPR reply arrives across reads with a 150 ms gap through the full
+    //    theme_monitor -> launch_cursor -> cursor_probe -> decoder pipeline.
+    for ("\x1b[14;") |byte| try app.handleThemeMonitorByte(byte);
+    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+    const chunk_start_ms = probe.deadline_ms - cursor_probe.native_clear_idle_timeout_ms;
+    try std.testing.expectEqual(cursor_probe.PollResult.none, probe.poll(chunk_start_ms + 150));
+    for ("1R\x1b[14;2R") |byte| try app.handleThemeMonitorByte(byte);
+
+    // CPR was consumed cleanly: approval still active, no stuck orphan hint, DA1 ledger untouched.
+    try std.testing.expect(!app.terminal_input_runtime.native_clear_probe.active());
+    try std.testing.expect(app.main_agent.approval_prompt.isActive());
+    try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+    try std.testing.expectEqual(@as(u64, 0), monitor.da1_received);
+    try std.testing.expectEqual(@as(?u64, 1), monitor.decision_fence_target);
+
+    // 4. The real DECRPM + DA1 fence reply still clears the decision fence cleanly.
+    for ("\x1b[?5522;2$y\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+    try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+    try std.testing.expectEqual(@as(?u64, null), monitor.decision_fence_target);
 }
 
 test "active native turn cancels before resize-deferred session handoff" {
