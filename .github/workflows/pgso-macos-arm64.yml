@@ -50,13 +50,13 @@ env:
 
 jobs:
   unit-tests:
-    name: Unit tests on transformed code (${{ matrix.shard }}/3)
+    name: Unit tests on transformed code (${{ matrix.shard }}/7)
     runs-on: macos-15
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -72,13 +72,15 @@ jobs:
         with:
           llvm: "true"
 
+      # Keep PGSO_BUILD_WORKERS at 1 on macos-15 unit-tests: two concurrent Zig
+      # unit-test builds exceed macos-15's 7 GB runner RAM limit.
       - name: Run the unit tests on transformed code
         run: |
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           python3 -m scripts.pgso unit-tests \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --output-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
-            --shard "${{ matrix.shard }}/3" \
+            --shard "${{ matrix.shard }}/7" \
             --target aarch64-macos
 
       - name: Upload unit test logs
@@ -517,6 +519,7 @@ jobs:
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
             --differential-dir "$RUNNER_TEMP/fx-pgso-differential" \
             --unit-tests-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
+            --unit-test-shards 7 \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
             --heavy-dir "$RUNNER_TEMP/fx-pgso-heavy" \
             --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"

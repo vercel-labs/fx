@@ -296,24 +296,29 @@ class WorkflowContractTests(unittest.TestCase):
                 for artifact in names:
                     self.assertTrue(artifact.startswith(prefix), artifact)
 
-    def test_linux_unit_tests_are_sharded_three_ways_and_gated_by_aggregate(self) -> None:
+    def test_linux_unit_tests_are_sharded_seven_ways_with_parallel_driver_tests(self) -> None:
         for name, prefix in (
             ("pgso-linux-arm64.yml", "pgso-linux-arm64-"),
             ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-"),
         ):
             workflow = (self.workflows / name).read_text()
+            driver_job = _job(workflow, "driver-tests")
             unit_job = _job(workflow, "unit-tests")
             aggregate = _job(workflow, "aggregate")
             with self.subTest(workflow=name):
-                self.assertIn("shard: [1, 2, 3]\n", unit_job)
+                self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", driver_job)
+                self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", driver_job)
+                self.assertNotIn("unittest discover", unit_job)
+                self.assertIn("shard: [1, 2, 3, 4, 5, 6, 7]\n", unit_job)
                 self.assertIn("fail-fast: false\n", unit_job)
+                self.assertIn('PGSO_BUILD_WORKERS: "2"\n', unit_job)
                 self.assertIn("python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\n", unit_job)
-                self.assertIn('--shard "${{ matrix.shard }}/3"', unit_job)
+                self.assertIn('--shard "${{ matrix.shard }}/7"', unit_job)
                 self.assertIn(
                     f"name: {prefix}unit-tests-${{{{ github.sha }}}}-shard-${{{{ matrix.shard }}}}-attempt-${{{{ github.run_attempt }}}}",
                     unit_job,
                 )
-                self.assertIn("needs: [unit-tests, candidate, differential, measure]", aggregate)
+                self.assertIn("needs: [driver-tests, unit-tests, candidate, differential, measure]", aggregate)
 
     def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):

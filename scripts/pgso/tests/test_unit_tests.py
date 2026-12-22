@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -816,6 +817,129 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         unit_tests._stage_control_product_exe(paths)
         self.assertTrue(control_fx.is_file())
         self.assertEqual(ir_fx.read_bytes(), control_fx.read_bytes())
+
+    def test_transformed_unit_tests_runs_control_and_bitcode_in_parallel_when_workers_two(self) -> None:
+        import threading
+        from unittest import mock
+
+        toolchain = types.SimpleNamespace(
+            target=linux.ARM64.TARGET,
+            zig=self.root / "zig",
+            zig_version="0.17.1",
+            llvm_version="22.1.8",
+        )
+        barrier = threading.Barrier(2, timeout=5)
+
+        def fake_control(_tc: object, _spec: object, paths: PipelinePaths) -> pathlib.Path:
+            barrier.wait()
+            paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+            paths.control_binary.write_bytes(b"ctrl")
+            return paths.control_binary
+
+        def fake_bitcode(_tc: object, _spec: object, paths: PipelinePaths) -> str:
+            barrier.wait()
+            paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+            paths.bitcode.write_bytes(b"BC\xc0\xde")
+            return "0" * 64
+
+        with (
+            mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}),
+            mock.patch.object(unit_tests, "build_control", side_effect=fake_control),
+            mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_bitcode),
+            mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}}),
+            mock.patch.object(
+                unit_tests,
+                "run_differential_tests",
+                return_value={"passed": 5, "skipped": 0, "failed": 0, "retried": False, "differential_status": "passed", "mismatches": 0},
+            ),
+        ):
+            summary = unit_tests.transformed_unit_tests(toolchain, self.root, self.root / "parallel-unit")
+        self.assertEqual(5, summary["tests"]["passed"])
+
+    def test_outline_in_parts_respects_build_workers_and_preserves_link_order(self) -> None:
+        import threading
+        from unittest import mock
+
+        source = self.root / "in.bc"
+        source.write_bytes(b"BC\xc0\xdein")
+        output = self.root / "out.bc"
+        toolchain = types.SimpleNamespace(
+            llvm_split=self.root / "llvm-split",
+            llvm_link=self.root / "llvm-link",
+        )
+        barrier = threading.Barrier(2, timeout=5)
+        linked_parts: list[pathlib.Path] = []
+        active = 0
+        peak = 0
+        lock = threading.Lock()
+
+        def fake_run_checked(argv: tuple[str, ...], **_kwargs: object) -> object:
+            cmd = pathlib.Path(argv[0]).name
+            if cmd == "llvm-split":
+                prefix = pathlib.Path(argv[argv.index("-o") + 1])
+                for index in range(unit_tests.OUTLINE_PARTS):
+                    prefix.with_name(f"{prefix.name}{index}").write_bytes(f"BC\xc0\xdepart{index}".encode())
+            elif cmd == "llvm-link":
+                out_path = pathlib.Path(argv[argv.index("-o") + 1])
+                linked_parts.extend(pathlib.Path(item) for item in argv[1 : argv.index("-o")])
+                out_path.write_bytes(b"BC\xc0\xdelinked")
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        def fake_outline(_tc: object, _paths: PipelinePaths, part: pathlib.Path, out_part: pathlib.Path, _name: str) -> None:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if part.name.endswith((".0", ".1")):
+                    barrier.wait()
+                out_part.write_bytes(part.read_bytes())
+            finally:
+                with lock:
+                    active -= 1
+
+        with (
+            mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": "2"}),
+            mock.patch.object(unit_tests, "_rewrite_outliner_input", return_value=source),
+            mock.patch.object(unit_tests, "run_checked", side_effect=fake_run_checked),
+            mock.patch.object(unit_tests, "_outline_and_check", side_effect=fake_outline),
+        ):
+            unit_tests.outline_in_parts(toolchain, self.paths, source, output, "unit-tests")
+
+        self.assertEqual(2, peak)
+        self.assertEqual(
+            [f"fx-test.outlined.{index}.bc" for index in range(unit_tests.OUTLINE_PARTS)],
+            [part.name for part in linked_parts],
+        )
+
+    def test_real_repo_six_and_seven_shard_unions_match_every_named_test_exactly_once(self) -> None:
+        from scripts import unit_test_shards
+
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        names = unit_test_shards.test_names(repo_root / "src")
+        files = {namespace: len(found) for namespace, found in names.items()}
+        run_seconds = unit_test_shards.read_weights(repo_root / "scripts" / unit_test_shards.WEIGHTS.name)
+        all_full_names = {
+            unit_test_shards.test_name_prefix(namespace) + description
+            for namespace, found in names.items()
+            for description in found
+        }
+        self.assertGreater(len(all_full_names), 20_000)
+        for shard_count in (6, 7):
+            with self.subTest(shard_count=shard_count):
+                self.assertEqual([], unit_test_shards.problems(files, shard_count, names, run_seconds))
+                filter_sets = [
+                    tuple(unit_test_shards.filters(files, index, shard_count, run_seconds))
+                    for index in range(shard_count)
+                ]
+                seen: set[str] = set()
+                for filters in filter_sets:
+                    self.assertTrue(filters)
+                    matched = {full for full in all_full_names if any(flt in full for flt in filters)}
+                    self.assertTrue(matched)
+                    self.assertEqual(set(), seen & matched)
+                    seen |= matched
+                self.assertEqual(all_full_names, seen)
 
 
 if __name__ == "__main__":

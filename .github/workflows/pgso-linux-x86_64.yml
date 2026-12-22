@@ -52,14 +52,10 @@ env:
 jobs:
   # The driver tests and the unit tests on transformed code don't feed the
   # candidate, so they run beside it, and aggregate waits for them.
-  unit-tests:
-    name: Unit tests on transformed code (${{ matrix.shard }}/3)
+  driver-tests:
+    name: Test the PGSO driver
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -76,10 +72,32 @@ jobs:
           llvm: "true"
 
       - name: Test the PGSO driver
-        if: matrix.shard == 1
         env:
           FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
         run: python3 -m unittest discover -s scripts/pgso/tests -v
+
+  unit-tests:
+    name: Unit tests on transformed code (${{ matrix.shard }}/7)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - name: Require native x86_64 host
+        run: test "$(uname -m)" = x86_64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
 
       # As in pr.yml: the zsh user profile tests need zsh, and Ubuntu's global
       # zshrc runs compinit, which fails without a terminal.
@@ -89,12 +107,14 @@ jobs:
           echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
 
       - name: Run the unit tests on transformed code
+        env:
+          PGSO_BUILD_WORKERS: "2"
         run: |
           python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
           python3 -m scripts.pgso unit-tests \
             --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
             --output-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
-            --shard "${{ matrix.shard }}/3" \
+            --shard "${{ matrix.shard }}/7" \
             --target x86_64-linux
 
       - name: Upload unit test logs
@@ -483,7 +503,7 @@ jobs:
 
   aggregate:
     name: Aggregate release eligibility
-    needs: [unit-tests, candidate, differential, measure]
+    needs: [driver-tests, unit-tests, candidate, differential, measure]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:
@@ -537,6 +557,7 @@ jobs:
             --candidate-dir "$RUNNER_TEMP/fx-pgso-candidate" \
             --differential-dir "$RUNNER_TEMP/fx-pgso-differential" \
             --unit-tests-dir "$RUNNER_TEMP/fx-pgso-unit-tests" \
+            --unit-test-shards 7 \
             --startup-dir "$RUNNER_TEMP/fx-pgso-startup" \
             --heavy-dir "$RUNNER_TEMP/fx-pgso-heavy" \
             --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"
