@@ -2622,6 +2622,7 @@ pub fn Runtime(comptime App: type) type {
                     &footer_frame,
                     if (footer_measurement) |*measurement| measurement else null,
                 );
+                presentation_shell.recordCommittedPrimaryCleanupOffset();
                 presentation_shell.shimmer_active = frame_ctx.activity_result.painted;
                 presentation_shell.shimmer_is_overlay = frame_ctx.activity_result.overlay;
                 presentation_shell.loading_marker_active = footer_frame.composed.loading_marker_visible;

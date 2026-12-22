@@ -1109,6 +1109,16 @@ fn shutdownInteractiveShellWithOptions(
     uninstall_close_handlers: bool,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
+    if (terminal.tty_writer != null) {
+        if (terminal.queryLayout(4)) |live| {
+            const committed = shell.committed_frame_layout;
+            const ref_rows = if (committed.terminal_rows != 0) committed.terminal_rows else shell.layout.rows;
+            const ref_cols = if (committed.terminal_cols != 0) committed.terminal_cols else shell.layout.cols;
+            if (live.rows != ref_rows or live.cols != ref_cols) {
+                shell.terminal_reset_pending = true;
+            }
+        } else |_| {}
+    }
     restoreTerminalModesOnLeave(
         shell,
         metrics,
@@ -2134,8 +2144,19 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     if (!primaryScreenCleanupAnchorValid(shell)) {
         // The primary screen was resized or queued for a reset that never
         // committed (for example exiting or suspending from a resized full
-        // transcript or approval screen). Erase from the terminal's own
-        // restored primary cursor row instead of row 1 or a stale footer row.
+        // transcript or approval screen, or a signal arriving mid-resize).
+        // `restoreTerminalModesOnLeave` preserved the terminal's restored
+        // primary cursor across DECOM reset (`\x1b7\x1b[?6l\x1b8`), so move
+        // up by the committed transient-row offset above that cursor
+        // (`• Generating`, `• Working`, `• Running`, tool-activity row, or
+        // footer top) before `\r\x1b[J` so stale activity rows are erased
+        // without touching completed conversation lines above (UI-7.1, R1.8).
+        const up_rows = unanchoredCleanupRowsAboveCursor(shell);
+        if (up_rows > 0) {
+            var move_buf: [24]u8 = undefined;
+            const move = std.mem.print(&move_buf, "\x1b[{d}A", .{up_rows}) catch "";
+            if (move.len > 0) _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+        }
         // Best effort: the terminal can close while fx returns it to the shell.
         _ = writeLifecycleTerminalBytes(shell, metrics, "\r\x1b[J\x1b[?25h") catch {};
         return;
@@ -2195,7 +2216,7 @@ pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
     }
 }
 
-fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
+fn rawShutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
     var row = if (shell.footer_viewport.has_frame)
         shell.footer_viewport.geometry.top
     else
@@ -2217,8 +2238,23 @@ fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
         }
     }
 
+    return @max(@as(u16, 1), row);
+}
+
+/// Number of rows from the last committed primary frame's cursor row up to its
+/// earliest transient row (`activity_row`, `tool_activity_row`, or footer top),
+/// computed strictly in the committed frame's coordinate space (never clamped
+/// to a newly resized `shell.layout.rows`).
+fn unanchoredCleanupRowsAboveCursor(shell: *const TranscriptRuntime) u16 {
+    if (shell.footer_viewport.has_frame and shell.footer_viewport.cursor.row > 0) {
+        return shell.footer_viewport.cursor.row -| rawShutdownCleanupRow(shell);
+    }
+    return shell.last_primary_cursor_to_cleanup_rows;
+}
+
+fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
     const floor = @max(@as(u16, 1), shell.owned_top_row);
-    const clamped = @max(floor, row);
+    const clamped = @max(floor, rawShutdownCleanupRow(shell));
     if (shell.layout.rows == 0) return clamped;
     return @min(clamped, shell.layout.rows);
 }
@@ -2286,6 +2322,25 @@ test "shutdownCleanupRow erases stale activity rows while preserving streamed co
         try std.testing.expect(std.mem.find(u8, seq, "\x1b7\x1b[?6l\x1b8") != null);
     }
     try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b7\x1b[?6l\x1b8") != null);
+
+    // 5. After a shrink resize (80x24 -> 54x12) with an active spinner row above
+    //    the committed cursor, unanchored cleanup moves up by the committed
+    //    offset (2 rows), NOT clamped to the new 12-row height and NOT 0 rows.
+    shell.committed_frame_layout.terminal_rows = 24;
+    shell.committed_frame_layout.terminal_cols = 80;
+    shell.layout.rows = 12;
+    shell.layout.cols = 54;
+    shell.footer_viewport.geometry.activity_row = 20;
+    shell.footer_viewport.geometry.top = 22;
+    shell.footer_viewport.setCursor(22, 3);
+    shell.recordCommittedPrimaryCleanupOffset();
+    try std.testing.expect(!primaryScreenCleanupAnchorValid(&shell));
+    try std.testing.expectEqual(@as(u16, 2), unanchoredCleanupRowsAboveCursor(&shell));
+    // Even after a resize invalidates `footer_viewport.has_frame` (e.g. while on alt screen),
+    // the recorded primary cleanup offset survives so stale `• Working` rows still erase.
+    shell.footer_viewport.has_frame = false;
+    shell.committed_frame_layout = .{};
+    try std.testing.expectEqual(@as(u16, 2), unanchoredCleanupRowsAboveCursor(&shell));
 }
 
 test "lifecycle terminal writer updates bytes metrics and shadow" {
