@@ -154,6 +154,9 @@ const FrameCommitInput = struct {
     /// when it is not the active theme, as while the `/theme` list previews
     /// one. Null takes the active theme's (`themeForeground`).
     screen_colors: ?ScreenColors = null,
+    /// Active provisional cursor-relative launch band, when the terminal's
+    /// launch cursor row is not yet known (`flushProvisionalRelativeFrame`).
+    provisional_launch: ?*?ProvisionalRelativeState = null,
 
     fn foreground(self: FrameCommitInput) ?u24 {
         return if (self.screen_colors) |colors| colors.foreground else themeForeground();
@@ -550,7 +553,342 @@ pub fn failNextShadowFeedForTest() void {
     if (builtin.is_test) shadow_test_fault = .normal_clone_feed;
 }
 
+/// Cursor-relative band tracking while fx draws provisionally before the
+/// terminal's launch cursor reply arrives (or before the band fills the full
+/// screen and proves `owned_top_row == 1`).
+pub const ProvisionalRelativeState = struct {
+    /// Rows currently painted in our relative band on the physical terminal
+    /// (0 before Frame 1, 1..layout.rows once painted).
+    band_rows: u16 = 0,
+    /// Maximum `band_rows` painted while provisional, which determines how
+    /// many shell rows scrolled if the shell cursor was near the bottom.
+    max_band_rows: u16 = 0,
+    /// 0-based row inside our relative band where the physical cursor rests.
+    cursor_rel_row: u16 = 0,
+    /// Set after any alternate-screen transition (`screenChanged`) so the next
+    /// primary-screen frame repaints the entire provisional band relative to
+    /// the restored cursor instead of diffing against pre-alt-screen state.
+    force_full_repaint: bool = false,
+    /// Launch cursor row received while an alternate screen owned the terminal;
+    /// adopted as soon as the primary screen returns (`adoptPendingLaunchCursor`).
+    pending_start_row: ?u16 = null,
+};
+
+fn writeVerticalRelative(
+    writer: *std.Io.Writer,
+    from_rel_row: u16,
+    to_rel_row: u16,
+) std.Io.Writer.Error!void {
+    if (from_rel_row > to_rel_row) {
+        try writer.print("\x1b[{d}A", .{from_rel_row - to_rel_row});
+    } else if (to_rel_row > from_rel_row) {
+        try writer.print("\x1b[{d}B", .{to_rel_row - from_rel_row});
+    }
+}
+
+/// Flushes a frame relative to the physical cursor without emitting any
+/// absolute row address (`CUP`), so pre-fx shell rows above the cursor are
+/// never overwritten regardless of where the shell left the cursor. Once the
+/// frame fills all `target.rows` or scrolls naturally, `owned_top_row == 1` is
+/// proved and `state_slot.*` clears to `null` for standard absolute diffing.
+fn flushProvisionalRelativeFrame(
+    input: FrameCommitInput,
+    state_slot: *?ProvisionalRelativeState,
+) !FrameCommitResult {
+    const state = &(state_slot.* orelse unreachable);
+
+    try input.surface.plan.validate();
+    try input.surface.validate();
+
+    const alloc = input.surface.alloc;
+    var target = try input.surface.copyToTargetGrid(alloc);
+    defer target.deinit();
+    try input.scroll_plan.validate(target.rows);
+    try input.repaint_window.validate(input.surface.plan);
+
+    const terminal_scroll_rows = input.scroll_plan.terminal_scroll_rows;
+    var occupied_bottom: u16 = @max(@as(u16, 1), target.cursor_row);
+    var scan_row: u16 = target.rows;
+    while (scan_row > occupied_bottom) : (scan_row -= 1) {
+        if (target.rowHasContent(scan_row)) {
+            occupied_bottom = scan_row;
+            break;
+        }
+    }
+    const new_band_rows: u16 = @min(target.rows, occupied_bottom);
+    const old_band_rows = state.band_rows;
+    const graduates_full_screen = terminal_scroll_rows > 0 or new_band_rows >= target.rows;
+    const transition_seq = input.terminal_transition.sequence();
+    const force_full_band = transition_seq.len > 0 or state.force_full_repaint;
+    const foreground = input.foreground();
+    const background = input.background();
+    const colors_changed = foreground != input.previous.default_foreground or
+        background != input.previous.default_background;
+
+    // When the provisional band already painted at the same height and no
+    // screen transition, rows, cursor state, or theme defaults changed, emit nothing.
+    if (old_band_rows > 0 and !force_full_band and !graduates_full_screen and old_band_rows == new_band_rows and
+        !colors_changed and cursorMatches(input.previous.*, target))
+    {
+        var any_row_changed = false;
+        var check_row: u16 = 1;
+        while (check_row <= new_band_rows) : (check_row += 1) {
+            if (rowChanged(input.previous.*, target, check_row)) {
+                any_row_changed = true;
+                break;
+            }
+        }
+        if (!any_row_changed) {
+            return committed_result(0, 0, false, input.scroll_plan.commit(0), false, &target);
+        }
+    }
+
+    var wire_frame: std.Io.Writer.Allocating = .init(alloc);
+    defer wire_frame.deinit();
+
+    if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026h");
+    try wire_frame.writer.writeAll("\x1b[?25l");
+    // Leave any alternate screen (e.g. file approval) first so the terminal
+    // restores the primary screen and primary cursor at `band_top + state.cursor_rel_row`.
+    if (transition_seq.len > 0) try wire_frame.writer.writeAll(transition_seq);
+
+    const primary_autowrap = if (input.prepared_movement) |m| m.post_movement.autowrap else input.previous.autowrap;
+    var current_rel_row: u16 = if (old_band_rows > 0) state.cursor_rel_row else 0;
+    if (terminal_scroll_rows > 0) {
+        const movement = input.prepared_movement orelse return error.InvalidFrameScrollPlan;
+        if (input.document_append.bytes.len > 0) {
+            const start_col = try input.document_append.validatedStartCol(target.cols, target.rows);
+            const start_rel: u16 = input.document_append.start_row -| 1;
+            if (old_band_rows > 0) {
+                try writeVerticalRelative(&wire_frame.writer, state.cursor_rel_row, start_rel);
+            }
+            try wire_frame.writer.print("\x1b[{d}G\x1b[J", .{start_col});
+
+            const autowrap_was_enabled = primary_autowrap;
+            if (!autowrap_was_enabled) try wire_frame.writer.writeAll("\x1b[?7h");
+            if (input.document_append.start_pending_wrap) {
+                try movement.post_movement.writePendingWrapRestore(input.document_append.start_row, &wire_frame.writer);
+            }
+            const skip_len = if (input.document_append.skip) |skip| skip.len else 0;
+            const doc_start = wire_frame.written().len;
+            _ = try frame_surface.writePresented(&wire_frame.writer, input.presentation, input.document_append.bytes, skip_len);
+            const doc_end = wire_frame.written().len;
+            if (!autowrap_was_enabled) try wire_frame.writer.writeAll("\x1b[?7l");
+
+            // Find the virtual row after `document_append` (before alignment scrolls).
+            // Re-slice from `wire_frame.written()` after the `\x1b[?7l` write
+            // above, which may have reallocated the writer's backing buffer.
+            var after_append_row: u16 = target.rows;
+            if (movement.scroll_rows.materialized_scroll_rows == 0) {
+                var probe = try cloneAuthoritativeShadow(alloc, &movement.post_movement, target.cols, target.rows);
+                defer probe.deinit();
+                probe.cursor_row = input.document_append.start_row;
+                probe.cursor_col = start_col;
+                probe.autowrap = true;
+                try probe.feed(wire_frame.written()[doc_start..doc_end]);
+                after_append_row = probe.cursor_row;
+            }
+            const reach_bottom: u16 = target.rows -| after_append_row;
+            const total_extra: u32 = @as(u32, reach_bottom) + movement.scroll_rows.alignment_scroll_rows;
+            var i: u32 = 0;
+            while (i < total_extra) : (i += 1) {
+                try wire_frame.writer.writeAll("\r\n");
+            }
+        } else {
+            if (old_band_rows > 0) {
+                try writeVerticalRelative(&wire_frame.writer, state.cursor_rel_row, old_band_rows - 1);
+            }
+            const reach_bottom: u16 = target.rows -| @max(@as(u16, 1), old_band_rows);
+            const total_extra: u32 = @as(u32, reach_bottom) + terminal_scroll_rows;
+            var i: u32 = 0;
+            while (i < total_extra) : (i += 1) {
+                try wire_frame.writer.writeAll("\r\n");
+            }
+        }
+        // Physical rows 1..target.rows are now owned by fx (`owned_top_row == 1`).
+        var row: u16 = 1;
+        while (row <= target.rows) : (row += 1) {
+            try wire_frame.writer.print("\x1b[{d};1H", .{row});
+            try target.writeRowRelative(row, &wire_frame.writer);
+        }
+    } else if (old_band_rows == 0 or force_full_band) {
+        if (old_band_rows > 0) {
+            try writeVerticalRelative(&wire_frame.writer, state.cursor_rel_row, 0);
+        }
+        try wire_frame.writer.writeByte('\r');
+        const paint_rows = @max(new_band_rows, old_band_rows);
+        var row: u16 = 1;
+        while (row <= paint_rows) : (row += 1) {
+            if (row <= new_band_rows) {
+                try target.writeRowRelative(row, &wire_frame.writer);
+            } else {
+                try wire_frame.writer.writeAll("\r\x1b[0m\x1b[K");
+            }
+            if (row < paint_rows) try wire_frame.writer.writeAll("\r\n");
+        }
+        current_rel_row = paint_rows -| 1;
+    } else {
+        // Diff against `input.previous` so typing and shimmer animation ticks
+        // only repaint changed rows instead of rewriting the whole band.
+        const shared_rows = @min(old_band_rows, new_band_rows);
+        var row: u16 = 1;
+        while (row <= shared_rows) : (row += 1) {
+            if (!rowChanged(input.previous.*, target, row)) continue;
+            try writeVerticalRelative(&wire_frame.writer, current_rel_row, row - 1);
+            current_rel_row = row - 1;
+            try target.writeRowRelative(row, &wire_frame.writer);
+        }
+        if (new_band_rows > old_band_rows) {
+            // Append new rows below the old band with `\r\n` so rows near the
+            // bottom of the terminal scroll shell output into scrollback.
+            try writeVerticalRelative(&wire_frame.writer, current_rel_row, old_band_rows - 1);
+            current_rel_row = old_band_rows - 1;
+            row = old_band_rows + 1;
+            while (row <= new_band_rows) : (row += 1) {
+                try wire_frame.writer.writeAll("\r\n");
+                try target.writeRowRelative(row, &wire_frame.writer);
+                current_rel_row = row - 1;
+            }
+        } else if (old_band_rows > new_band_rows) {
+            row = new_band_rows + 1;
+            while (row <= old_band_rows) : (row += 1) {
+                try writeVerticalRelative(&wire_frame.writer, current_rel_row, row - 1);
+                current_rel_row = row - 1;
+                try wire_frame.writer.writeAll("\r\x1b[0m\x1b[K");
+            }
+        }
+    }
+
+    try writeThemeForeground(&wire_frame.writer, foreground, input.previous.default_foreground);
+    try writeThemeBackground(&wire_frame.writer, background, input.previous.default_background);
+
+    const target_rel_row: u16 = target.cursor_row -| 1;
+    const target_col: u16 = @max(@as(u16, 1), target.cursor_col);
+    if (graduates_full_screen) {
+        try writeCursorPosition(&wire_frame.writer, target);
+    } else {
+        try writeVerticalRelative(&wire_frame.writer, current_rel_row, target_rel_row);
+        try wire_frame.writer.print("\x1b[{d}G", .{target_col});
+    }
+    if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
+    if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
+
+    const wire_frame_bytes = wire_frame.written();
+    try build_checkpoint.poll(input.checkpoint);
+    const sink_result = input.sink.write_frame(input.sink.ctx, input.metrics, wire_frame_bytes);
+    const frame_owed_tail = switch (sink_result) {
+        .complete => false,
+        .partial => |partial| owed_tail: {
+            const sink_accepted = try acceptedBytesForSinkResult(wire_frame_bytes, sink_result);
+            if (partial.err == error.WouldBlock) {
+                if (input.sink.owe_frame_bytes) |owe_frame| {
+                    if (sink_accepted == 0) {
+                        debug_trace.logf(
+                            "frame_commit",
+                            "wire_frame bytes={d} accepted_bytes=0 applied_scroll_rows=0 cleanup={s} err=WouldBlock reset=none",
+                            .{ wire_frame_bytes.len, @tagName(CleanupState.none) },
+                        );
+                        return retry_result(
+                            .terminal_partial_write,
+                            input.surface.plan,
+                            input.scroll_plan.commit(0),
+                            input.repaint_window,
+                            .partial_write,
+                            @as(usize, new_band_rows) * target.cols,
+                            true,
+                            0,
+                            false,
+                            null,
+                        );
+                    }
+                    if (sink_accepted == wire_frame_bytes.len) break :owed_tail false;
+                    if (owe_frame(input.sink.ctx, alloc, wire_frame_bytes[sink_accepted..])) {
+                        if (input.sink.hold_screen) |hold| hold(input.sink.ctx, input.previous, target.cols, target.rows, wire_frame_bytes, sink_accepted);
+                        debug_trace.logf(
+                            "frame_commit",
+                            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} err=WouldBlock owed_bytes={d} reset=none",
+                            .{
+                                wire_frame_bytes.len,
+                                sink_accepted,
+                                terminal_scroll_rows,
+                                @tagName(CleanupState.none),
+                                wire_frame_bytes.len - sink_accepted,
+                            },
+                        );
+                        break :owed_tail true;
+                    }
+                    debug_trace.logf(
+                        "frame_commit",
+                        "owed frame tail refused bytes={d} accepted_bytes={d}: falling back to cut recovery",
+                        .{ wire_frame_bytes.len, sink_accepted },
+                    );
+                }
+            }
+            debug_trace.logf(
+                "frame_commit",
+                "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows=0 cleanup={s} err={s} reset=none",
+                .{ wire_frame_bytes.len, sink_accepted, @tagName(CleanupState.none), @errorName(partial.err) },
+            );
+            return retry_result(
+                .terminal_partial_write,
+                input.surface.plan,
+                input.scroll_plan.commit(0),
+                input.repaint_window,
+                .partial_write,
+                @as(usize, new_band_rows) * target.cols,
+                true,
+                0,
+                false,
+                null,
+            );
+        },
+    };
+
+    var next_shadow = try cloneAuthoritativeShadow(alloc, &target, target.cols, target.rows);
+    errdefer next_shadow.deinit();
+    next_shadow.default_foreground = foreground;
+    next_shadow.default_background = background;
+    next_shadow.autowrap = primary_autowrap;
+    input.previous.deinit();
+    input.previous.* = next_shadow;
+
+    if (graduates_full_screen) {
+        state_slot.* = null;
+    } else {
+        state.band_rows = new_band_rows;
+        state.max_band_rows = @max(state.max_band_rows, new_band_rows);
+        state.cursor_rel_row = target_rel_row;
+        state.force_full_repaint = false;
+    }
+
+    if (!frame_owed_tail) {
+        debug_trace.logf(
+            "frame_commit",
+            "wire_frame bytes={d} accepted_bytes={d} applied_scroll_rows={d} cleanup={s} reset=none",
+            .{ wire_frame_bytes.len, wire_frame_bytes.len, terminal_scroll_rows, @tagName(CleanupState.none) },
+        );
+    }
+
+    const reported_bytes = if (frame_owed_tail) switch (sink_result) {
+        .partial => |partial| partial.accepted_bytes,
+        .complete => wire_frame_bytes.len,
+    } else wire_frame_bytes.len;
+    return committed_result(
+        reported_bytes,
+        @as(usize, new_band_rows) * target.cols,
+        true,
+        input.scroll_plan.commit(terminal_scroll_rows),
+        false,
+        &target,
+    );
+}
+
 pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
+    if (comptime builtin.target.os.tag != .wasi) {
+        if (input.provisional_launch) |state_slot| {
+            if (state_slot.* != null) return flushProvisionalRelativeFrame(input, state_slot);
+        }
+    }
     const validate = loop_trace.span(.validate);
     try input.surface.plan.validate();
     try input.surface.validate();
@@ -7294,5 +7632,234 @@ test "scroll diff: screen_recolor combined with scroll recolors every shifted vi
     for (1..5) |r| {
         const cell = physical.cellAt(@intCast(r), 1).?;
         try std.testing.expectEqual(vt_emulator.Color{ .indexed = 75 }, cell.style.fg);
+    }
+}
+
+test "provisional scroll rendering survives writer reallocation across autowrap reset" {
+    const alloc = @import("../../core/shared/testing_allocator.zig").no_resize;
+
+    // Sweep payload sizes across `std.Io.Writer.Allocating` capacity boundaries
+    // so the `\x1b[?7l` write reallocates and frees the old buffer before
+    // `probe.feed` computes the post-append row.
+    var pad_len: usize = 1;
+    while (pad_len <= 160) : (pad_len += 1) {
+        var shadow = try vt_emulator.Grid.init(alloc, 40, 10);
+        defer shadow.deinit();
+        shadow.autowrap = false;
+        try shadow.feed("\x1b[1;1Hwelcome\x1b[2;1H");
+
+        var target = try vt_emulator.Grid.init(alloc, 40, 10);
+        defer target.deinit();
+        try target.feed("\x1b[1;1Hscrolled\x1b[9;1Hfooter\x1b[9;3H");
+
+        // Build an append with 2 newlines starting at row 2 (reaches row 4 < 10,
+        // so `materialized_scroll_rows == 0` and alignment scrolling runs `probe.feed`).
+        var append_buf: std.ArrayList(u8) = .empty;
+        defer append_buf.deinit(alloc);
+        var i: usize = 0;
+        while (i < pad_len) : (i += 1) {
+            try append_buf.append(alloc, 'x');
+            if ((i + 1) % 35 == 0) try append_buf.appendSlice(alloc, "\r\n");
+        }
+        try append_buf.appendSlice(alloc, "\r\nline-b\r\n");
+
+        const plan = cutTestPlan(40, 10, true);
+        const scroll_plan = frame_scroll_plan.merge(10, 1, 0, 2);
+        const append: frame_scroll_plan.FrameDocumentAppend = .{
+            .bytes = append_buf.items,
+            .start_row = 2,
+            .start_col = 1,
+        };
+        var movement = try prepareTerminalMovementForFrame(
+            alloc,
+            &shadow,
+            append,
+            scroll_plan.terminal_scroll_rows,
+            scroll_plan.preserved_release_rows,
+            40,
+            10,
+            0,
+            .none,
+            .none,
+            .styled,
+        );
+        defer movement.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 0), movement.scroll_rows.materialized_scroll_rows);
+
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, target);
+        defer surface.deinit();
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        var metrics = Metrics{};
+        var provisional: ?ProvisionalRelativeState = .{
+            .band_rows = 4,
+            .max_band_rows = 4,
+            .cursor_rel_row = 1,
+        };
+
+        // Replay emitted bytes against a physical VT that had 3 shell lines above fx.
+        var physical = try vt_emulator.Grid.init(alloc, 40, 10);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        try physical.feed("S1\r\nS2\r\nS3\r\nwelcome\r\n\r\n");
+        physical.cursor_row = 5;
+        physical.cursor_col = 1;
+
+        const result = try flushFrame(.{
+            .previous = &shadow,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = scroll_plan,
+            .document_append = append,
+            .prepared_movement = &movement,
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+            .provisional_launch = &provisional,
+        });
+        try std.testing.expect(result.is_committed());
+        try std.testing.expect(provisional == null);
+
+        var stats = vt_emulator.FeedStats{};
+        try physical.feedWithStats(sink.bytes.items, &stats);
+        // 3 shell rows + 2 virtual scroll rows = 5 physical scroll rows;
+        // a UAF reading 0xaa poisoned bytes corrupts `after_append_row` and scroll count.
+        try std.testing.expectEqual(@as(u16, 5), stats.scroll_rows);
+    }
+}
+
+test "provisional relative frame diffs unchanged rows on animation ticks" {
+    const alloc = std.testing.allocator;
+    var shadow = try vt_emulator.Grid.init(alloc, 80, 14);
+    defer shadow.deinit();
+    const plan = cutTestPlan(80, 14, true);
+    const paint = struct {
+        fn build(a: std.mem.Allocator, p: paint_plan.PaintPlan, prev: vt_emulator.Grid, thinking: []const u8) !frame_surface.FrameSurface {
+            var surface = try frame_surface.FrameSurface.initFromShadow(a, p, prev);
+            errdefer surface.deinit();
+            _ = try surface.writeAnsiBand(1, 1, "fx welcome line", .transcript, .same_owner);
+            _ = try surface.writeAnsiBand(3, 1, "┃ Create big.ts", .transcript, .same_owner);
+            _ = try surface.writeAnsiBand(5, 1, thinking, .transcript, .same_owner);
+            _ = try surface.writeAnsiBand(8, 1, "────────", .transcript, .same_owner);
+            _ = try surface.writeAnsiBand(9, 1, "┃ ", .transcript, .same_owner);
+            _ = try surface.writeAnsiBand(10, 1, "auto · model", .transcript, .same_owner);
+            surface.cursor_target = .{ .row = 9, .col = 3, .visible = true };
+            return surface;
+        }
+    };
+
+    var surface1 = try paint.build(alloc, plan, shadow, "• Thinking...");
+    defer surface1.deinit();
+    var sink1 = TestSink{};
+    defer sink1.deinit(alloc);
+    var metrics = Metrics{};
+    var provisional: ?ProvisionalRelativeState = .{};
+
+    // Frame 1 paints the full 10-row provisional band.
+    const r1 = try flushFrame(.{
+        .previous = &shadow,
+        .surface = &surface1,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(14, 1),
+        .sink = sink1.frameSink(),
+        .metrics = &metrics,
+        .provisional_launch = &provisional,
+    });
+    try std.testing.expect(r1.is_committed());
+
+    // Frame 2 (no-op) writes zero bytes.
+    var surface2 = try paint.build(alloc, plan, shadow, "• Thinking...");
+    defer surface2.deinit();
+    var sink2 = TestSink{};
+    defer sink2.deinit(alloc);
+    const r2 = try flushFrame(.{
+        .previous = &shadow,
+        .surface = &surface2,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(14, 1),
+        .sink = sink2.frameSink(),
+        .metrics = &metrics,
+        .provisional_launch = &provisional,
+    });
+    try std.testing.expect(r2.is_committed());
+    try std.testing.expectEqual(@as(usize, 0), sink2.bytes.items.len);
+
+    // Frame 3 changes only row 5 (shimmer tick): unchanged rows are not rewritten.
+    var surface3 = try paint.build(alloc, plan, shadow, "• Thinking..");
+    defer surface3.deinit();
+    var sink3 = TestSink{};
+    defer sink3.deinit(alloc);
+    const r3 = try flushFrame(.{
+        .previous = &shadow,
+        .surface = &surface3,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(14, 1),
+        .sink = sink3.frameSink(),
+        .metrics = &metrics,
+        .provisional_launch = &provisional,
+    });
+    try std.testing.expect(r3.is_committed());
+    try std.testing.expect(std.mem.find(u8, sink3.bytes.items, "Thinking..") != null);
+    try std.testing.expect(std.mem.find(u8, sink3.bytes.items, "fx welcome line") == null);
+    try std.testing.expect(std.mem.find(u8, sink3.bytes.items, "auto · model") == null);
+    try std.testing.expect(sink3.bytes.items.len < sink1.bytes.items.len / 2);
+}
+
+test "provisional relative frame traces WouldBlock and owed tail on busy terminal" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    const cases = [_]struct { take: usize, owes: bool, want: []const u8 }{
+        .{ .take = 5, .owes = true, .want = "err=WouldBlock owed_bytes=" },
+        .{ .take = 0, .owes = true, .want = "accepted_bytes=0 applied_scroll_rows=0 cleanup=none err=WouldBlock" },
+        .{ .take = 5, .owes = false, .want = "err=WouldBlock" },
+    };
+    for (cases, 0..) |case, idx| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "prov-wouldblock-{d}.log", .{idx});
+        const trace_file = try std.Io.Dir.path.join(alloc, &.{ tmp_path, name });
+        defer alloc.free(trace_file);
+        try debug_trace.configureForTestWithScopes(alloc, trace_file, "frame_commit");
+
+        var shadow = try vt_emulator.Grid.init(alloc, 80, 14);
+        defer shadow.deinit();
+        const plan = cutTestPlan(80, 14, true);
+        var surface = try frame_surface.FrameSurface.initFromShadow(alloc, plan, shadow);
+        defer surface.deinit();
+        _ = try surface.writeAnsiBand(1, 1, "fx welcome line", .transcript, .same_owner);
+        surface.cursor_target = .{ .row = 3, .col = 1, .visible = true };
+
+        var sink: OwingSink = .{ .take = case.take, .owes = case.owes };
+        var metrics: Metrics = .{};
+        var provisional: ?ProvisionalRelativeState = .{};
+        const result = try flushFrame(.{
+            .previous = &shadow,
+            .surface = &surface,
+            .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(plan, .{ .include_transcript = true }),
+            .synchronized_update = true,
+            .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(14, 1),
+            .sink = sink.frameSink(),
+            .metrics = &metrics,
+            .provisional_launch = &provisional,
+        });
+        if (case.take > 0 and case.owes) {
+            try std.testing.expect(result.is_committed());
+            try std.testing.expectEqual(case.take, result.bytes_written);
+        } else {
+            try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, result.shadow_state);
+        }
+
+        debug_trace.resetForTest();
+        const trace_bytes = try tmp.dir.readFileAlloc(io_mod.getIo(), name, alloc, .limited(64 * 1024));
+        defer alloc.free(trace_bytes);
+        try std.testing.expect(std.mem.find(u8, trace_bytes, case.want) != null);
     }
 }

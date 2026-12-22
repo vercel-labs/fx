@@ -139,6 +139,16 @@ pub fn buildAndFlushFrame(
     _ = traceRetainedTranscriptChanges(&surface, &movement, &options);
 
     try surface.validate();
+    const provisional_slot: ?*?terminal_diff.ProvisionalRelativeState = if (comptime @hasDecl(@TypeOf(shell.*), "provisionalLaunchState"))
+        shell.provisionalLaunchState()
+    else
+        null;
+    const active_provisional = if (provisional_slot != null and
+        provisional_slot.?.* != null and
+        !plan.reset_terminal)
+        provisional_slot
+    else
+        null;
     const result = try terminal_diff.flushFrame(.{
         .previous = shadow,
         .checkpoint = options.checkpoint,
@@ -156,6 +166,7 @@ pub fn buildAndFlushFrame(
         .sink = shell.frameSink(),
         .metrics = metrics,
         .screen_colors = if (options.screen_theme) |screen| screen.colors else null,
+        .provisional_launch = active_provisional,
     });
 
     logFrameCommitResult(plan, result);

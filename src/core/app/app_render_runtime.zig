@@ -177,6 +177,12 @@ const SurfaceFrameShell = struct {
     ) !void {
         try self.invalidation_owner.recordFrameInvalidation(range);
     }
+
+    pub fn provisionalLaunchState(
+        self: *SurfaceFrameShell,
+    ) ?*?render_engine.terminal_diff.ProvisionalRelativeState {
+        return self.output.provisionalLaunchState();
+    }
 };
 
 const RenderReconciliation = union(enum) {
@@ -594,10 +600,19 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn applyThemeUpdate(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !void {
+            try applyThemeUpdateWithOrigin(app, light, rgb, false);
+        }
+
+        pub fn applyThemeUpdateWithOrigin(
+            app: *App,
+            light: bool,
+            rgb: ?ui_render.TerminalRgb,
+            from_launch_probe: bool,
+        ) !void {
             const needs_update = ui_render.themeNeedsUpdate(light, rgb);
             ui_render.noteTerminalMode(light);
             if (!needs_update) return;
-            _ = try redrawInTheme(app, light, rgb);
+            _ = try redrawInThemeFromWithOrigin(app, light, rgb, shared_theme.currentSource(), false, from_launch_probe);
         }
 
         /// Applies a `theme` setting value now, as `/theme` does: `light` or
@@ -775,21 +790,26 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Resolves the configured theme for a `light` or dark terminal and
-        /// redraws the transcript in it. Returns whether a named theme took
-        /// effect; false means fx's own theme for that mode is showing.
-        pub fn redrawInTheme(app: *App, light: bool, rgb: ?ui_render.TerminalRgb) !bool {
-            return redrawInThemeFrom(app, light, rgb, shared_theme.currentSource(), false);
+        /// redraws the transcript in it after a switch from `prior_source`,
+        /// which a failed redraw puts back with the prior theme. A `switching`
+        /// redraw, as `/theme` and the `theme` setting make, finds the theme's
+        /// source again, so a file added, fixed, or removed since the last
+        /// switch applies, and a switch away from a named theme lets its mod
+        /// pin go. The new source replaces the app's only once the redraw
+        /// holds, so a failed switch keeps the prior theme's files and mod pin.
+        /// The terminal's light and dark flips keep the source.
+        fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source, switching: bool) !bool {
+            return redrawInThemeFromWithOrigin(app, light, rgb, prior_source, switching, false);
         }
 
-        /// `redrawInTheme` after a switch from `prior_source`, which a failed
-        /// redraw puts back with the prior theme. A `switching` redraw, as
-        /// `/theme` and the `theme` setting make, finds the theme's source
-        /// again, so a file added, fixed, or removed since the last switch
-        /// applies, and a switch away from a named theme lets its mod pin go.
-        /// The new source replaces the app's only once the redraw holds, so a
-        /// failed switch keeps the prior theme's files and mod pin. The
-        /// terminal's light and dark flips keep the source.
-        fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source, switching: bool) !bool {
+        fn redrawInThemeFromWithOrigin(
+            app: *App,
+            light: bool,
+            rgb: ?ui_render.TerminalRgb,
+            prior_source: shared_theme.Source,
+            switching: bool,
+            from_launch_probe: bool,
+        ) !bool {
             const has_source = comptime @hasField(App, "theme_source");
             var picked: if (has_source) @FieldType(App, "theme_source") else void = if (has_source) .{} else {};
             var picked_taken = false;
@@ -866,6 +886,19 @@ pub fn Runtime(comptime App: type) type {
             // Each hidden agent keeps its own transcript and paced text.
             if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
                 @import("app_agents_runtime.zig").Runtime(App).retintHiddenScreens(app, prior_theme, target);
+            }
+            if (from_launch_probe and !switching and comptime @hasDecl(@TypeOf(app.shell), "repaintInlineInActiveStyles")) {
+                // A late launch background probe reply must never emit
+                // `ESC[2J ESC[3J` and wipe pre-fx shell scrollback: repaint
+                // the visible viewport inline in the new styles instead.
+                app.shell.redrawEntriesInActiveStyles(app.alloc) catch |err| {
+                    debug_trace.logf("theme", "styles_redraw_failed err={s} kept=old_rows reason=launch_theme_probe", .{@errorName(err)});
+                };
+                if (comptime @hasField(App, "child_agents") and @hasField(App, "main_screen")) {
+                    @import("app_agents_runtime.zig").Runtime(App).redrawHiddenTranscripts(app);
+                }
+                app.shell.repaintInlineInActiveStyles();
+                return resolved_target != null;
             }
             try redrawTranscriptsInNewStyles(app, "transcript_redrawn_in_new_theme");
             return resolved_target != null;
@@ -1495,6 +1528,23 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
+            // Apply any launch background probe reply that arrived during the
+            // first pass's input read before painting frame 1.
+            if (comptime @hasField(@TypeOf(app.shell), "has_committed_frame")) {
+                if (!app.shell.has_committed_frame) {
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        if (!ui_render.themeInputLocked()) {
+                            if (app.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate()) |update| {
+                                debug_trace.logf("theme", "theme_update_settled light={s} rgb={s}", .{
+                                    if (update.light) "true" else "false",
+                                    if (update.rgb == null) "fallback" else "terminal",
+                                });
+                                try applyThemeUpdateWithOrigin(app, update.light, update.rgb, update.from_launch_probe);
+                            }
+                        }
+                    }
+                }
+            }
             // A frame kept the terminal's background for a read or a hold
             // that no longer needs it, so the theme's goes out now, also when
             // the read's answer changes nothing.
@@ -1738,6 +1788,9 @@ pub fn Runtime(comptime App: type) type {
                 if (app.should_exit) return null;
             }
             if (comptime @hasField(App, "shell")) {
+                if (comptime @hasField(@TypeOf(app.shell), "suppress_input_pending_abort")) {
+                    if (app.shell.suppress_input_pending_abort) return null;
+                }
                 const render_requests = activeRenderRequests(app);
                 if (!render_requests.permitsInputPendingAbort()) {
                     debug_trace.logf(
@@ -3878,6 +3931,73 @@ const RetintRecordingShell = struct {
     pub fn markTranscriptContentDirty(_: *RetintRecordingShell) void {}
     pub fn requestTerminalReset(_: *RetintRecordingShell, _: anytype) !void {}
 };
+
+test "late launch theme reply after scrollback repaints inline without requesting a terminal reset" {
+    const saved = shared_theme.current();
+    const saved_source = shared_theme.currentSource();
+    const saved_bg = ui_render.activeTerminalBackground();
+    const saved_light = ui_render.is_light;
+    defer {
+        shared_theme.restoreSource(saved_source);
+        ui_render.applyTheme(saved, saved_bg);
+        ui_render.is_light = saved_light;
+    }
+
+    const alloc = std.testing.allocator;
+    shared_theme.setSource(null, .none);
+    ui_render.initTheme(false, null);
+
+    var shell = transcript_runtime.TranscriptRuntime{
+        .layout = .{
+            .rows = 24,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 21,
+            .input_row = 22,
+            .divider_bottom_row = 23,
+            .hint_row = 24,
+        },
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{ .top_row = 1, .bottom_row = 20, .start_line = 10, .partial_skip_rows = 0, .line_count = 20 },
+        .visual_offset = 10,
+        .history_visual_offset = 10,
+        .total_visual_rows = 30,
+        .flow = &.{},
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .layout_id = 1,
+        .normal_buffer_recovery_pending = false,
+        .history_catchup_pending = false,
+    } };
+    shell.detached_commit_alloc = alloc;
+
+    const LaunchThemeApp = struct {
+        alloc: std.mem.Allocator,
+        shell: transcript_runtime.TranscriptRuntime,
+        metrics: types.Metrics = .{},
+        pacer: struct {
+            pub fn retintForTheme(_: *@This(), _: std.mem.Allocator, _: shared_theme.Theme, _: shared_theme.Theme) !void {}
+        } = .{},
+    };
+    var app = LaunchThemeApp{ .alloc = alloc, .shell = shell };
+    // Avoid double-deinit of the moved struct; `app.shell` now owns it.
+    shell = .{};
+    defer app.shell.deinit(alloc);
+
+    try Runtime(LaunchThemeApp).applyThemeUpdateWithOrigin(
+        &app,
+        true,
+        .{ .r = 0xff, .g = 0xff, .b = 0xff },
+        true,
+    );
+    try std.testing.expect(ui_render.is_light);
+    try std.testing.expect(!app.shell.terminal_reset_pending);
+}
 
 /// Answers the background read a switch out of a pinned theme wrote:
 /// `replies` (the background reply, a report, or none) with the fence, then
@@ -8435,6 +8555,34 @@ test "rewrite publication replaces a still mutable status after the drop" {
 test "rewrite publication does not delay explicit clear or resume" {
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .clear });
     try checkRewritePublicationRetry(.removed_conversation, .{ .reset = .session_resume });
+}
+
+test "core.app_render_runtime flushStartupResumeAnchorFrame commits first frame even when launch replies sit in stdin" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "resume-anchor.log", .{ .read = true });
+    defer file.close(std.testing.io);
+    var app = try initCoordinatorProjectionTestApp(alloc, file);
+    defer app.deinit();
+    app.terminal_client.source_running = false;
+    try app.shell.initViewport(&app.metrics, 1);
+
+    var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &app.shell, 0, 1);
+    defer projection.deinit();
+    _ = try projection.appendRawClassified("RESUMED_LINE_1\nRESUMED_LINE_2", .unknown_raw);
+    try projection.finalize();
+    projection.install(&app.shell);
+
+    // Simulate unread terminal bytes waiting in stdin/decoder during App.init.
+    app.terminal_input_runtime.terminal_action_decoder.stage = 2;
+    app.shell.render_requests.request(.first_frame);
+    app.shell.suppress_input_pending_abort = true;
+    defer app.shell.suppress_input_pending_abort = false;
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    try std.testing.expect(app.shell.has_committed_frame);
+    try std.testing.expect(!app.shell.flow_unwritten);
+    try std.testing.expect((try file.length(std.testing.io)) > 0);
 }
 
 test "core.app_render_runtime a resumed history keeps the rows above fx's start row and writes every owed row through the coordinator" {

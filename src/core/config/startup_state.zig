@@ -159,6 +159,9 @@ pub const StartupState = struct {
     notification_max: bool = false,
     experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
+    /// Interactive startup wrote `theme_background_query_with_fence` without
+    /// blocking so `terminal_theme_monitor` owns its asynchronous reply.
+    theme_background_probe_asked: bool = false,
     theme: ?[]const u8 = null,
     /// Where the settings set `theme`: `user_global`, `user_workspace`, or
     /// `compiled_default` when none does.
