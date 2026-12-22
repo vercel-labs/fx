@@ -304,6 +304,9 @@ jobs:
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
 
+      - name: Check terminal UI design system
+        run: python3 -m scripts.check_ui_design
+
       - name: Check that every unit test is in exactly one shard
         run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
 
