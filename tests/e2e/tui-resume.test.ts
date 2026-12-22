@@ -20869,6 +20869,123 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+/// Saves a first launch's catalog copy that lists only `savedModel`, then
+/// starts a second launch whose own fetch lists `newModel` too but is held
+/// until the test releases it, and returns once that launch shows the copy.
+async function launchOverHeldFetch(
+  fixture: ReturnType<typeof resumeFixture>,
+  gatewayResponse: (body: string) => Response | Promise<Response>,
+  savedModel: string,
+  newModel: string,
+) {
+  let listNew = false;
+  let holdModels = false;
+  let modelsAsked = false;
+  let releaseModels: () => void = () => {};
+  const levels = [{ type: "effort", values: ["low", "medium", "high"] }];
+  const gateway = startDynamicFakeGateway(gatewayResponse, {
+    models: async () => {
+      if (holdModels) {
+        modelsAsked = true;
+        await new Promise<void>((resolve) => (releaseModels = resolve));
+      }
+      const saved = { id: savedModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels };
+      return listNew ? [saved, { id: newModel, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: levels }] : [saved];
+    },
+  });
+  const copies = join(fixture.home, ".fx", "model-catalog");
+  const first = await launchFx(fixture, gateway, "", "first", { FX_MODEL: savedModel });
+  try {
+    await waitForCondition(() => existsSync(copies) && readdirSync(copies).some((name) => name.endsWith(".json")), "the first launch's catalog copy");
+  } finally {
+    await endFx(first.session, "SIGKILL");
+  }
+
+  listNew = true;
+  holdModels = true;
+  const tracePath = join(fixture.root, "second-trace.log");
+  const second = await launchFx(fixture, gateway, "", "second", {
+    FX_MODEL: savedModel,
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "catalog,gateway",
+  });
+  const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+  await waitForCondition(
+    () => modelsAsked && trace().includes("model catalog copy adopted entries=1"),
+    "the second launch showing the saved copy while its own fetch is held",
+  );
+  return { gateway, second, trace, releaseModels: () => releaseModels() };
+}
+
+// The saved copy cannot name the levels of a model released after it, so a
+// typed `/model <id> <effort>` keeps its level until this launch's own list
+// can say (`src/core/app/model_cache_runtime.zig` `catalogAnswersFor`).
+test.skipIf(!tmuxAvailable())(
+  "a typed /model with a level for a model newer than the saved catalog applies while the launch's fetch is out",
+  async () => {
+    const fixture = resumeFixture("fx-model-newer-than-copy-");
+    const newModel = "test/new-release";
+    let run: Awaited<ReturnType<typeof launchOverHeldFetch>> | null = null;
+    try {
+      run = await launchOverHeldFetch(fixture, () => fakeGatewayFinalText("Local title"), "test/cap-model", newModel);
+      const active = run.second.session;
+      await active.sendText(`/model ${newModel} high`);
+      const pane = await active.waitForText(`Switched to ${newModel} (effort: high`, TIMEOUT);
+      expect(pane).not.toContain("Reasoning effort is unavailable");
+      expect(readFileSync(run.second.stderrPath, "utf8")).toBe("");
+    } finally {
+      run?.releaseModels();
+      await run?.second.session.kill();
+      run?.gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// Nor can the saved copy refuse a subagent's model it does not list: while
+// this launch's fetch cannot say, the model goes through unchecked
+// (`src/core/app/app_callbacks.zig` `resolveSubagentModelOverride`).
+test.skipIf(!tmuxAvailable())(
+  "a subagent's model newer than the saved catalog is not refused while the launch's fetch is out",
+  async () => {
+    const fixture = resumeFixture("fx-subagent-newer-than-copy-");
+    const savedModel = "test/cap-model";
+    const newModel = "test/new-release";
+    const parentBodies: string[] = [];
+    const route = (body: string) => {
+      if (!body.includes("Delegate the reply.")) return fakeGatewayFinalText("CHILD_DONE_5008");
+      parentBodies.push(body);
+      if (parentBodies.length === 1) {
+        return fakeGatewayToolCall("delegate_5008", "subagent", {
+          request: { action: "message", agent: "helper", model: newModel, message: "CHILD_TASK_5008" },
+        });
+      }
+      return fakeGatewayFinalText("PARENT_DONE_5008");
+    };
+    let run: Awaited<ReturnType<typeof launchOverHeldFetch>> | null = null;
+    try {
+      run = await launchOverHeldFetch(fixture, route, savedModel, newModel);
+      const active = run.second.session;
+      await active.sendText("Delegate the reply.");
+      // The parent's next request carries the subagent tool's result.
+      await waitForCondition(() => parentBodies.length > 1, "the subagent tool's result");
+      expect(parentBodies[1]!.match(/unknown model override[^"\\]*/)?.[0] ?? "").toBe("");
+      const gateway = run.gateway;
+      const childRequests = () => gateway.requests.filter((request) => request.headers.get("ai-language-model-id") === newModel);
+      await waitForCondition(() => childRequests().length > 0, "the child's request on the newer model");
+      expect(childRequests()[0]!.body).toContain("CHILD_TASK_5008");
+      expect(readFileSync(run.second.stderrPath, "utf8")).toBe("");
+    } finally {
+      run?.releaseModels();
+      await run?.second.session.kill();
+      run?.gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
 // A prompt typed during a manual /compact waits for it, then starts its own
 // turn, which is where a launch --effort meets the model's levels.
 test.skipIf(!tmuxAvailable())(

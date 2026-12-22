@@ -2951,15 +2951,18 @@ describe("glob_files and grep_files with the @ snapshot", () => {
         expect({ label, ...result }).toEqual({ label, outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
       }
 
-      // A save the file system refuses leaves no snapshot to reuse.
+      // A save that fails leaves no snapshot to reuse. A folder at the
+      // snapshot's name fails it; a read-only file-index folder would not,
+      // since fx makes its own folders private again before it writes
+      // (`src/core/shared/io.zig` `openOrCreateVerifiedPrivateProfileLeaf`).
       rmSync(saved);
-      chmodSync(fileIndexDir(current), 0o500);
+      mkdirSync(saved, { mode: 0o700 });
       try {
         await launchFileIndex(current);
         await waitForFileText(current.tracePath, "file index cache not saved");
         await closeFileIndex();
       } finally {
-        chmodSync(fileIndexDir(current), 0o700);
+        rmSync(saved, { recursive: true, force: true });
       }
       expect(savedSnapshot(current)).toBeNull();
       const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);

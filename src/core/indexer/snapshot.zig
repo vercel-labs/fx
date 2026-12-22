@@ -60,9 +60,15 @@ pub fn load(alloc: Allocator, path: []const u8, roots: []const []const u8) Alloc
     return .{ .arena = arena_state, .trees = trees };
 }
 
+/// The payload of the snapshot at `path`, `<fx folder>/<folder>/<file>`. It
+/// follows no symlink at the fx folder or below, and never waits on a FIFO or
+/// other special file.
 fn readAdmitted(arena: Allocator, path: []const u8) ![]const u8 {
     const io = io_mod.getIo();
-    var file = try std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false, .allow_directory = false });
+    const dir_path = std.Io.Dir.path.dirname(path) orelse return error.InvalidSnapshotPath;
+    var folder = (try io_mod.openVerifiedPrivateProfileLeafIfPresent(dir_path)) orelse return error.FileNotFound;
+    defer folder.close();
+    var file = try io_mod.openExistingReadOnlyRegularFile(folder.dir, std.Io.Dir.path.basename(path), .no_follow);
     defer file.close(io);
     const stat = try file.stat(io);
     if (stat.kind != .file or stat.nlink != 1 or (stat.permissions.toMode() & 0o077) != 0 or stat.size > max_bytes) return error.InvalidSnapshot;
@@ -82,15 +88,19 @@ fn readAdmitted(arena: Allocator, path: []const u8) ![]const u8 {
     return payload;
 }
 
-/// Saves `trees` to the absolute `path`, replacing it atomically. When every
-/// tree is empty the file is deleted instead, so stale entries are never
-/// painted.
+/// Saves `trees` to the absolute `path`, `<fx folder>/<folder>/<file>`,
+/// replacing it atomically. The fx folder and its snapshot folder are made
+/// private, and neither is followed through a symlink. When every tree is
+/// empty the file is deleted instead, so stale entries are never painted.
 pub fn save(alloc: Allocator, path: []const u8, trees: []const Tree) !void {
-    const io = io_mod.getIo();
+    const dir_path = std.Io.Dir.path.dirname(path) orelse return error.InvalidSnapshotPath;
+    const name = std.Io.Dir.path.basename(path);
     var empty = true;
     for (trees) |tree| empty = empty and tree.entries.len == 0;
     if (empty) {
-        std.Io.Dir.deleteFileAbsolute(io, path) catch |err| switch (err) {
+        var folder = (try io_mod.openVerifiedPrivateProfileLeafIfPresent(dir_path)) orelse return;
+        defer folder.close();
+        folder.dir.deleteFile(io_mod.getIo(), name) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
         };
@@ -109,15 +119,9 @@ pub fn save(alloc: Allocator, path: []const u8, trees: []const Tree) !void {
     try out.writer.writeAll(&digest);
     try out.writer.writeAll(payload.written());
 
-    const dir_path = std.Io.Dir.path.dirname(path) orelse return error.InvalidSnapshotPath;
-    try io_mod.makeDirRecursive(dir_path);
-    // `.iterate` matters on Linux: without it the descriptor is O_PATH and
-    // the directory fsync inside durableReplaceVerified fails with EBADF.
-    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .follow_symlinks = false, .iterate = true });
-    defer dir.close(io);
-    var verified: io_mod.VerifiedDir = .{ .dir = dir };
-    try io_mod.durableReplaceVerified(alloc, &verified, std.Io.Dir.path.basename(path), out.written());
-    try dir.setPermissions(io, .fromMode(0o700));
+    var folder = try io_mod.openOrCreateVerifiedPrivateProfileLeaf(dir_path);
+    defer folder.close();
+    try io_mod.durableReplaceVerified(alloc, &folder, name, out.written());
 }
 
 fn writeInt(writer: *std.Io.Writer, comptime T: type, value: T) !void {
@@ -395,4 +399,80 @@ test "snapshot decoding rejects every truncation and malformed fields" {
     const kind_at = std.mem.find(u8, bad_kind, "a.txt").? - 5;
     bad_kind[kind_at] = 9;
     try std.testing.expectError(error.InvalidSnapshot, decode(arena, bad_kind, &.{"/w"}));
+}
+
+/// A temp folder that stands for a home, with the fx folder `fx` in it and a
+/// snapshot at `<home>/fx/file-index/scope.idx`.
+const TestHome = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    path: []u8,
+
+    const roots = [_][]const u8{"/w"};
+
+    fn init(alloc: Allocator) !TestHome {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(home);
+        const path = try std.Io.Dir.path.join(alloc, &.{ home, "fx", "file-index", "scope.idx" });
+        return .{ .tmp = tmp, .home = home, .path = path };
+    }
+
+    fn trees() [1]Tree {
+        return .{testTree("/w", &.{.{ .path = "a.txt", .kind = .file }})};
+    }
+
+    fn mode(self: *TestHome, sub_path: []const u8) !u32 {
+        const stat = try self.tmp.dir.statFile(io_mod.getIo(), sub_path, .{ .follow_symlinks = false });
+        return stat.permissions.toMode() & 0o777;
+    }
+
+    fn deinit(self: *TestHome, alloc: Allocator) void {
+        alloc.free(self.path);
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+};
+
+test "saving a snapshot makes a fresh fx folder private" {
+    const alloc = std.testing.allocator;
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
+    try save(alloc, home.path, &TestHome.trees());
+    try std.testing.expectEqual(@as(u32, 0o700), try home.mode("fx"));
+    try std.testing.expectEqual(@as(u32, 0o700), try home.mode("fx/file-index"));
+}
+
+test "a snapshot is never loaded, saved, or deleted through a symlinked snapshot folder or fx folder" {
+    const alloc = std.testing.allocator;
+    var home = try TestHome.init(alloc);
+    defer home.deinit(alloc);
+    // A valid snapshot in a private folder elsewhere.
+    try save(alloc, home.path, &TestHome.trees());
+    const io = io_mod.getIo();
+    try home.tmp.dir.rename("fx", home.tmp.dir, "elsewhere", io);
+    try home.tmp.dir.createDir(io, "fx", .fromMode(0o700));
+
+    home.tmp.dir.symLink(io, "../elsewhere/file-index", "fx/file-index", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied, error.PermissionDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    try std.testing.expect((try load(alloc, home.path, &TestHome.roots)) == null);
+    try std.testing.expectError(error.DurablePathUnsafe, save(alloc, home.path, &TestHome.trees()));
+    try std.testing.expectError(error.DurablePathUnsafe, save(alloc, home.path, &.{testTree("/w", &.{})}));
+
+    try home.tmp.dir.deleteFile(io, "fx/file-index");
+    try home.tmp.dir.deleteDir(io, "fx");
+    try home.tmp.dir.symLink(io, "elsewhere", "fx", .{ .is_directory = true });
+    try std.testing.expect((try load(alloc, home.path, &TestHome.roots)) == null);
+    try std.testing.expectError(error.DurablePathUnsafe, save(alloc, home.path, &TestHome.trees()));
+    try std.testing.expectError(error.DurablePathUnsafe, save(alloc, home.path, &.{testTree("/w", &.{})}));
+
+    // The snapshot elsewhere is as it was.
+    const elsewhere = try std.Io.Dir.path.join(alloc, &.{ home.home, "elsewhere", "file-index", "scope.idx" });
+    defer alloc.free(elsewhere);
+    var loaded = (try load(alloc, elsewhere, &TestHome.roots)).?;
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("a.txt", loaded.trees[0].entries[0].path);
 }

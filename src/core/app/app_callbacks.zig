@@ -1151,8 +1151,10 @@ pub fn Bindings(comptime App: type) type {
                 // as a failed catalog does.
                 _ = app.resolveModelCapabilitiesForRequest(agent, raw_model) catch return .no_catalog;
             }
-            if (comptime @hasDecl(App, "snapshotCachedModelIds")) {
-                var ids = (try app.snapshotCachedModelIds(alloc)) orelse return .no_catalog;
+            if (comptime @hasDecl(App, "snapshotModelIdsAnswering")) {
+                // The last launch's saved copy never refuses a model it does
+                // not list: only this launch's fetched list does.
+                var ids = (try app.snapshotModelIdsAnswering(alloc, raw_model)) orelse return .no_catalog;
                 defer {
                     for (ids.items) |id| alloc.free(id);
                     ids.deinit(alloc);
