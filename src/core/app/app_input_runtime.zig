@@ -1134,6 +1134,7 @@ pub fn Runtime(comptime App: type) type {
                 .paste_active = false,
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
                 .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
+                .orphan_control_string = orphanControlStringSurfaceActive(app, agent),
             };
         }
 
@@ -1314,7 +1315,13 @@ pub fn Runtime(comptime App: type) type {
             const timeout_ms = terminalActionTimeoutMs(app, escape_timeout_ms);
             if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms)) return;
             if (terminalInputWaiting(app)) return;
-            const ingress = app.terminal_input_runtime.flushTerminalAction(now, timeout_ms, terminalPasteActive(app));
+            const screen_agent = agents.screenAgentOf(app);
+            const ingress = app.terminal_input_runtime.flushTerminalAction(
+                now,
+                timeout_ms,
+                terminalPasteActive(app),
+                orphanControlStringSurfaceActive(app, screen_agent),
+            );
             if (ingress.event != null or ingress.replay_byte_after_routing != null) {
                 app.terminal_input_runtime.noteQuietInputFlushed();
             }
@@ -1326,7 +1333,9 @@ pub fn Runtime(comptime App: type) type {
         /// flight, settle any unclosed control-string candidate at the end of
         /// a read delivery so `Alt+]`/`Alt+P`/`Alt+_`/`Alt+^`/`Alt+X` and
         /// following typing incur zero added latency while complete replies in
-        /// the same read stay discarded.
+        /// the same read stay discarded. When a decision/auth surface is
+        /// focused, enters orphan-control-string discard instead of flushing as
+        /// an Alt key so stalled protocol tails never become decision input.
         pub fn settlePendingControlStringAtDeliveryEnd(
             app: *App,
             input_limits: paste_framing.InputLimits,
@@ -1334,8 +1343,11 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (terminalPasteActive(app)) return;
             if (app.terminal_input_runtime.expectsControlStringReply()) return;
+            const screen_agent = agents.screenAgentOf(app);
             const ingress = app.terminal_input_runtime.flushPendingControlString(
-                agents.screenAgentOf(app).question_prompt.isFreeformSelected(),
+                io_mod.milliTimestamp(),
+                screen_agent.question_prompt.isFreeformSelected(),
+                orphanControlStringSurfaceActive(app, screen_agent),
             );
             if (ingress.event == null and ingress.replay_byte_after_routing == null) return;
             try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
@@ -2431,6 +2443,23 @@ pub fn Runtime(comptime App: type) type {
                 try app.applyReadyUpgradeShortcut(agent);
             }
             return true;
+        }
+
+        /// Whether a decision or auth surface (approval, question, wait card,
+        /// or auth/team picker, including their amend/freeform fields) owns
+        /// input, so an unclosed control-string introducer enters orphan
+        /// discard instead of flushing as an Alt key (R4.1).
+        fn orphanControlStringSurfaceActive(app: *App, agent: *AppAgent) bool {
+            if (agentsMenuActive(app)) return false;
+            if (comptime runtime_profile.allows(App, .native_auth)) {
+                if (authPickerShows(app, agent)) return true;
+            }
+            if (agent.question_prompt.isActive()) return true;
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
+                if (agent.wait_card_prompt.isActive()) return true;
+            }
+            if (approvalOwnsCurrentSurface(app, agent)) return true;
+            return false;
         }
 
         /// Whether any decision, approval, question, or confirmation surface
@@ -30198,5 +30227,52 @@ test "fragmented OSC 5522 control-string replay cannot approve command or file a
         try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
         try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
         try std.testing.expect(app.agent().question_prompt.isActive());
+    }
+
+    // 4. Slow-split OSC 5522 (`ESC ]`, settled after timeout, then header + ST in later reads)
+    //    is absorbed by orphan control-string state on command approval, file approval, amend
+    //    field, and question prompt; composer keeps normal typing behavior.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "5522;");
+        try feedRoutingBytes(&app, "type=read:pw=abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+
+        // Real '2' keypress after ST still approves.
+        try feedRoutingBytes(&app, "2");
+        try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        // Enter amend field via Tab; slow-split OSC 5522 must not insert into amend text or submit.
+        try feedRoutingBytes(&app, "\t");
+        try std.testing.expect(app.agent().approval_prompt.isAmending());
+
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "5522;type=read:pw=abc\r\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.amendment.yes_draft.items);
+        try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.amendment.no_draft.items);
+    }
+    {
+        // Composer keeps current behavior: Alt+] + text inserts text without orphan discard.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "hello");
+        try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
     }
 }

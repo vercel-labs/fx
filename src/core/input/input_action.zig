@@ -142,6 +142,11 @@ pub const TerminalDecodeContext = struct {
     paste_active: bool,
     cancel_pending: bool,
     question_freeform_selected: bool = false,
+    /// When true (decision or auth surface focused), an unclosed control-string
+    /// introducer (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`, `ESC X`) transitions to
+    /// orphan-control-string discard instead of flushing as an Alt key and
+    /// exposing stalled protocol tails as raw input (R4.1).
+    orphan_control_string: bool = false,
 };
 
 /// One terminal byte produces at most one event. When a decoded action must be

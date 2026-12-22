@@ -779,8 +779,14 @@ pub const Runtime = struct {
         now_ms: i64,
         timeout_ms: i64,
         paste_active: bool,
+        enter_orphan_control_string: bool,
     ) input_action.TerminalInputIngress {
-        return self.terminal_action_decoder.flush(now_ms, timeout_ms, paste_active);
+        return self.terminal_action_decoder.flushWithOrphan(
+            now_ms,
+            timeout_ms,
+            paste_active,
+            enter_orphan_control_string,
+        );
     }
 
     /// Whether fx has an outstanding terminal query whose reply arrives as a
@@ -794,14 +800,20 @@ pub const Runtime = struct {
 
     pub fn flushPendingControlString(
         self: *Runtime,
+        now_ms: i64,
         question_freeform_selected: bool,
+        enter_orphan_control_string: bool,
     ) input_action.TerminalInputIngress {
-        return withTerminalInputEnrichment(self.terminal_action_decoder.flushPendingControlString(), .{
-            .now_ms = 0,
-            .paste_active = false,
-            .cancel_pending = false,
-            .question_freeform_selected = question_freeform_selected,
-        });
+        return withTerminalInputEnrichment(
+            self.terminal_action_decoder.flushPendingControlString(now_ms, enter_orphan_control_string),
+            .{
+                .now_ms = now_ms,
+                .paste_active = false,
+                .cancel_pending = false,
+                .question_freeform_selected = question_freeform_selected,
+                .orphan_control_string = enter_orphan_control_string,
+            },
+        );
     }
 
     pub fn takeDeferredTerminalInputByte(self: *Runtime) ?u8 {
