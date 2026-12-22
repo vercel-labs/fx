@@ -1309,9 +1309,7 @@ pub fn Runtime(comptime App: type) type {
                                 }
                             }
                             if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) {
-                                if (cprFenceActive(app, screen_agent)) {
-                                    app.terminal_input_runtime.cpr_fence_hint_active = true;
-                                }
+                                app.terminal_input_runtime.cpr_fence_hint_active = true;
                                 debug_trace.logf(
                                     "input",
                                     "dropped replayed control-string action surface=decision_prompt action={s}",
@@ -2213,9 +2211,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (decisionSurfaceActiveForReplayGuard(app, agent)) {
-                    if (cprFenceActive(app, agent)) {
-                        app.terminal_input_runtime.cpr_fence_hint_active = true;
-                    }
+                    app.terminal_input_runtime.cpr_fence_hint_active = true;
                     debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
                     return;
                 }

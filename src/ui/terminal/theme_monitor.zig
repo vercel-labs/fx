@@ -27,6 +27,7 @@ const report_timeout_ms: i64 = 200;
 /// The WebAssembly hosts never ask the terminal for the clipboard, so their
 /// monitor does not look for its replies.
 const clipboard_replies = builtin.target.os.tag != .wasi;
+const da1_probe_snapshot_capacity: u8 = 32;
 
 const max_candidate_bytes = 64;
 
@@ -149,6 +150,17 @@ pub const Monitor = struct {
     /// True once a CPR drain fence was armed for the active decision surface
     /// (so an uncertain DA1 write fails closed only when a probe actually ran).
     cpr_fence_armed: bool = false,
+    /// FIFO ring buffer of `cursor_probe.probes_started` snapshots recorded
+    /// when each in-flight DA1 (`CSI c`) was written. Receiving DA1 `k`
+    /// advances `fenced_cursor_probes` strictly to `snapshot_k`, never to the
+    /// live `probes_started`, so an older startup/theme DA1 reply can never
+    /// mark a later cursor probe as drained (`RULES.md` R1.8, R4.1).
+    da1_probe_snapshots: [da1_probe_snapshot_capacity]u64 = @splat(0),
+    da1_probe_snapshot_head: u8 = 0,
+    da1_probe_snapshot_len: u8 = 0,
+    /// Highest `cursor_probe.probes_started` snapshot proven drained by a DA1
+    /// reply whose query was written after those probes.
+    fenced_cursor_probes: u64 = 0,
     /// True when the immediately preceding reply before the fence DA1 was a
     /// DECRPM for mode 5522 reporting reset (`Ps=2`) or unrecognized (`Ps=0`),
     /// tagging our fence reply against stale external DA1 replies (R4.1).
@@ -420,9 +432,29 @@ pub const Monitor = struct {
     }
 
     /// Records that a write containing a DA1 (`CSI c`) query succeeded in this
-    /// process. Never forgotten on query timeout (R1.8, R4.1).
+    /// process. Never forgotten on query timeout (R1.8, R4.1). Uses snapshot 0
+    /// so non-probe-aware DA1 sends conservatively never claim to drain probes.
     pub fn noteDa1Sent(self: *Monitor) void {
+        self.recordDa1SentWithProbeSnapshot(0);
+    }
+
+    /// Records a DA1 (`CSI c`) send together with the exact `probes_started`
+    /// watermark written before this DA1 on the wire (`RULES.md` R4.1).
+    pub fn noteDa1SentWithProbes(self: *Monitor, probes_started: u64) void {
+        self.recordDa1SentWithProbeSnapshot(probes_started);
+    }
+
+    fn recordDa1SentWithProbeSnapshot(self: *Monitor, probes_started: u64) void {
         self.da1_sent += 1;
+        if (self.da1_ledger_unknown) return;
+        if (self.da1_probe_snapshot_len < da1_probe_snapshot_capacity) {
+            const slot: usize = (@as(usize, self.da1_probe_snapshot_head) + @as(usize, self.da1_probe_snapshot_len)) % da1_probe_snapshot_capacity;
+            self.da1_probe_snapshots[slot] = probes_started;
+            self.da1_probe_snapshot_len += 1;
+        } else {
+            self.da1_ledger_unknown = true;
+            debug_trace.logf("theme", "da1_ledger_unknown reason=snapshot_overflow", .{});
+        }
     }
 
     /// Records that a write containing a DA1 query failed or was partial/cut,
@@ -437,7 +469,11 @@ pub const Monitor = struct {
     /// queries (including timed-out theme queries, startup DA1, or prior
     /// decision surfaces) cannot prematurely clear this fence (R1.8, R4.1).
     pub fn beginDecisionFence(self: *Monitor) void {
-        self.da1_sent += 1;
+        self.beginDecisionFenceWithProbes(0);
+    }
+
+    pub fn beginDecisionFenceWithProbes(self: *Monitor, probes_started: u64) void {
+        self.recordDa1SentWithProbeSnapshot(probes_started);
         self.decision_fence_target = self.da1_sent;
         self.decision_fence_decrpm_confirmed = false;
         debug_trace.logf(
@@ -448,9 +484,8 @@ pub const Monitor = struct {
     }
 
     /// Arms the CPR drain fence at the DA1 query just recorded by
-    /// `beginDecisionFence`. Callers invoke this only when at least one cursor
-    /// probe ran since the last completed fence so hosts with no probes never
-    /// hold a CPR fence (`RULES.md` R4.1).
+    /// `beginDecisionFenceWithProbes`. Callers invoke this only when at least
+    /// one cursor probe remains unfenced (`RULES.md` R4.1).
     pub fn armCprFenceAtCurrentDa1(self: *Monitor) void {
         self.cpr_fence_target = self.da1_sent;
         self.cpr_fence_armed = true;
@@ -464,8 +499,8 @@ pub const Monitor = struct {
     /// Marks that a decision/auth surface committed a standalone DA1 (`CSI c`)
     /// CPR drain fence (used under tmux or when DEC mode 5522 is not enabled
     /// and a cursor probe was issued prior to the decision surface, R4.1).
-    pub fn beginCprOnlyDecisionFence(self: *Monitor) void {
-        self.da1_sent += 1;
+    pub fn beginCprOnlyDecisionFenceWithProbes(self: *Monitor, probes_started: u64) void {
+        self.recordDa1SentWithProbeSnapshot(probes_started);
         self.cpr_fence_target = self.da1_sent;
         self.cpr_fence_armed = true;
         debug_trace.logf(
@@ -473,6 +508,15 @@ pub const Monitor = struct {
             "cpr_fence_started target={d} received={d} unknown={}",
             .{ self.da1_sent, self.da1_received, self.da1_ledger_unknown },
         );
+    }
+
+    /// Whether any cursor probe started so far has not yet been proven drained
+    /// by a DA1 query written *after* it. Returns false when zero probes ever
+    /// ran; fails closed when the DA1 ledger is unknown and probes ran (R4.1).
+    pub fn hasUnfencedCursorProbes(self: *const Monitor, probes_started: u64) bool {
+        if (probes_started == 0) return false;
+        if (self.da1_ledger_unknown) return true;
+        return probes_started > self.fenced_cursor_probes;
     }
 
     /// Clears the active decision-surface fence targets when the surface closes.
@@ -600,6 +644,14 @@ pub const Monitor = struct {
                 self.finishResponseFence();
                 if (self.da1_received < self.da1_sent) {
                     self.da1_received += 1;
+                    if (self.da1_probe_snapshot_len > 0) {
+                        const snapshot = self.da1_probe_snapshots[self.da1_probe_snapshot_head];
+                        self.da1_probe_snapshot_head = @intCast((@as(usize, self.da1_probe_snapshot_head) + 1) % da1_probe_snapshot_capacity);
+                        self.da1_probe_snapshot_len -= 1;
+                        if (!self.da1_ledger_unknown) {
+                            self.fenced_cursor_probes = @max(self.fenced_cursor_probes, snapshot);
+                        }
+                    }
                 }
                 if (self.decision_fence_target) |target| {
                     if (!self.da1_ledger_unknown and self.da1_received >= target and decrpm_ok) {

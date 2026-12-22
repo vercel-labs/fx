@@ -698,7 +698,7 @@ pub fn Runtime(comptime App: type) type {
                 .write_query => {
                     debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
                     if (app.terminal.requestThemeBackground()) |_| {
-                        monitor.noteDa1Sent();
+                        monitor.noteDa1SentWithProbes(app.terminal_input_runtime.terminal_cursor_probe.probes_started);
                     } else |err| {
                         debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
                         monitor.noteDa1WriteUncertain();
@@ -2767,11 +2767,16 @@ pub fn Runtime(comptime App: type) type {
 
             var wrapped_bytes: std.ArrayList(u8) = .empty;
             defer wrapped_bytes.deinit(app.alloc);
-            const attaches_fence = paste_events_transition == .disable or paste_events_transition == .fence_only;
+            const ui_terminal = @import("../../ui/terminal/terminal.zig");
+            const fence_prefix_len: usize = switch (paste_events_transition) {
+                .disable => ui_terminal.paste_events_disable_with_fence_sequence.len,
+                .fence_only => ui_terminal.theme_response_fence_query.len,
+                .none, .enable => 0,
+            };
+            const attaches_fence = fence_prefix_len > 0;
             const screen_bytes: []const u8 = if (attaches_fence or
                 (orphan_hint.len > 0 and app.shell.layout.rows > 0))
             blk: {
-                const ui_terminal = @import("../../ui/terminal/terminal.zig");
                 if (paste_events_transition == .disable) {
                     wrapped_bytes.appendSlice(app.alloc, ui_terminal.paste_events_disable_with_fence_sequence) catch |err|
                         return failApprovalScreen(app, agent, request.id, err);
@@ -2808,9 +2813,18 @@ pub fn Runtime(comptime App: type) type {
                 return failApprovalScreen(app, agent, request.id, err);
             };
             if (painted == .cut) {
-                if (attaches_fence) {
+                // Wire-accurate DA1 accounting on WouldBlock (`RULES.md` R4.1):
+                // - If the entire fence prefix crossed the PTY before the cut
+                //   (`last_screen_write_accepted_bytes >= fence_prefix_len`),
+                //   commit it now so the ledger stays exact and later resumed
+                //   or resized paints do not send a duplicate DA1.
+                // - If fewer than `fence_prefix_len` bytes crossed (including
+                //   0 bytes on a full PTY, or a split before the final `'c'`),
+                //   no DA1 reached the terminal: keep the transition pending so
+                //   the next complete paint re-sends it cleanly.
+                if (attaches_fence and app.shell.last_screen_write_accepted_bytes >= fence_prefix_len) {
                     if (comptime @hasField(App, "terminal_input_runtime")) {
-                        app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                        app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
                     }
                 }
                 return .{

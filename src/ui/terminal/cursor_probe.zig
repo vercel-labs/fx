@@ -301,7 +301,7 @@ pub const Parser = struct {
             }
             return forwardByte(byte);
         }
-        if (self.candidate_len == 0) {
+        if (self.candidate_len == 0 and self.pending_response_len == 0) {
             if (self.utf8_continuations_remaining > 0) {
                 if (byte >= 0x80 and byte <= 0xBF) {
                     self.utf8_continuations_remaining -= 1;
@@ -506,7 +506,9 @@ pub const Parser = struct {
                 bytes[start..],
             );
             self.candidate_len = @intCast(retained_len);
+            self.utf8_continuations_remaining = 0;
         } else {
+            self.utf8_continuations_remaining = if (bytes.len > 0) utf8ExpectedContinuations(bytes[bytes.len - 1]) else 0;
             self.candidate_len = 0;
         }
 
@@ -1158,6 +1160,23 @@ test "native clear probe holds lone Esc and split CPR fragments for full 400 ms 
     };
     try std.testing.expectEqualStrings("\x1b[B", arrow_fwd.slice());
     try std.testing.expectEqual(@as(u8, 0), arrow_fwd.held_prefix_len);
+    // Pending col-1 CPR followed by a UTF-8 lead byte (`\xc4\x9b` = `ě`) must
+    // preserve exact wire order (`\x1b[3;1R` before `\xc4`, then `\x9b` passes
+    // through as a UTF-8 continuation rather than C1 CSI).
+    try probe.beginOrQueueWithTimeout(.ansi_tagged, 2_700, native_clear_idle_timeout_ms);
+    for ("\x1b[3;1R") |b| try std.testing.expect(probe.feed(b) == .pending);
+    const utf8_lead_fwd = switch (probe.feed(0xc4)) {
+        .forward => |fwd| fwd,
+        else => return error.TestUnexpectedFeedResult,
+    };
+    try std.testing.expectEqualStrings("\x1b[3;1R\xc4", utf8_lead_fwd.slice());
+    try std.testing.expectEqual(@as(u8, 6), utf8_lead_fwd.held_prefix_len);
+    const utf8_cont_fwd = switch (probe.feed(0x9b)) {
+        .forward => |fwd| fwd,
+        else => return error.TestUnexpectedFeedResult,
+    };
+    try std.testing.expectEqualStrings("\x9b", utf8_cont_fwd.slice());
+    try std.testing.expectEqual(@as(u8, 0), utf8_cont_fwd.held_prefix_len);
     probe = .{};
 
     // 3. An unanswered probe with a held fragment releases it in original order

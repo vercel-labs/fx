@@ -640,9 +640,6 @@ pub const Runtime = struct {
     /// True while the footer shows the orphan control-string recovery hint on a
     /// decision or auth surface so bytes are never dropped silently (R3.8).
     orphan_discard_hint_shown: bool = false,
-    /// Snapshot of `terminal_cursor_probe.probes_started` covered by the last
-    /// completed decision CPR drain fence (`RULES.md` R4.1).
-    fenced_cursor_probes_started: u64 = 0,
     /// True once the currently visible decision/auth surface has committed its
     /// frame-attached DA1 fence (either via `.disable` or `.fence_only`).
     decision_cpr_fence_committed: bool = false,
@@ -694,12 +691,11 @@ pub const Runtime = struct {
     }
 
     pub fn cursorProbePendingSinceFence(self: *const Runtime) bool {
-        return self.terminal_cursor_probe.probes_started > self.fenced_cursor_probes_started;
+        return self.terminal_theme_monitor.hasUnfencedCursorProbes(self.terminal_cursor_probe.probes_started);
     }
 
     pub fn syncAfterResponseFence(self: *Runtime) void {
         if (!self.terminal_theme_monitor.cprFencePending()) {
-            self.fenced_cursor_probes_started = self.terminal_cursor_probe.probes_started;
             self.cpr_fence_hint_active = false;
         }
     }
@@ -743,15 +739,17 @@ pub const Runtime = struct {
             .disable => {
                 self.paste_events_suppressed_for_decision = true;
                 self.decision_cpr_fence_committed = true;
-                self.terminal_theme_monitor.beginDecisionFence();
-                if (self.cursorProbePendingSinceFence()) {
+                const probes = self.terminal_cursor_probe.probes_started;
+                const needs_cpr_fence = self.cursorProbePendingSinceFence();
+                self.terminal_theme_monitor.beginDecisionFenceWithProbes(probes);
+                if (needs_cpr_fence) {
                     self.terminal_theme_monitor.armCprFenceAtCurrentDa1();
                 }
                 debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
             },
             .fence_only => {
                 self.decision_cpr_fence_committed = true;
-                self.terminal_theme_monitor.beginCprOnlyDecisionFence();
+                self.terminal_theme_monitor.beginCprOnlyDecisionFenceWithProbes(self.terminal_cursor_probe.probes_started);
             },
             .enable => {
                 self.paste_events_suppressed_for_decision = false;

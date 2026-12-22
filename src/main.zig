@@ -4647,7 +4647,9 @@ const App = struct {
                 .background => self.terminal.requestThemeBackground(),
             };
             if (query_result) |_| {
-                self.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+                self.terminal_input_runtime.terminal_theme_monitor.noteDa1SentWithProbes(
+                    self.terminal_input_runtime.terminal_cursor_probe.probes_started,
+                );
             } else |err| {
                 self.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 self.terminal_input_runtime.terminal_theme_monitor.failQuery(now_ms);
@@ -9758,6 +9760,169 @@ test "dropped digit before Enter never confirms default allow and non-probe dire
         const trace = try trace_log.read(alloc);
         defer alloc.free(trace);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "decision=deny"));
+    }
+}
+
+test "older theme DA1 reply never marks a later cursor probe drained or suppresses the decision CPR fence" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval };
+    for ([_]Surface{ .command_approval, .file_approval }) |surface| {
+        var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+        defer trace_log.deinit(alloc);
+
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        app.terminal_input_runtime.paste_events_enabled = true;
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+        // 1. Older theme/startup DA1 is sent BEFORE any native-clear probe.
+        app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+
+        // 2. Native-clear probe is sent AFTER that older DA1 (`probes_started == 1`).
+        try app.handleThemeMonitorByte('a');
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+        // 3. The older theme DA1 reply arrives while the native-clear probe is
+        //    still outstanding. It MUST NOT mark probe #1 as drained.
+        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+
+        // 4. Approval opens and commits its frame-attached `.disable` fence.
+        switch (surface) {
+            .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                .label = "shell.run echo vuln322",
+            })),
+            .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                .label = "edit note.txt",
+                .origin = .{ .subagent = "worker" },
+                .file = .{
+                    .kind = .edit,
+                    .intent = .mutation,
+                    .preview = .{
+                        .path = "note.txt",
+                        .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                        .additions = 1,
+                        .deletions = 0,
+                        .truncated = false,
+                    },
+                    .scope = .workspace_files,
+                },
+            })),
+        }
+        InputAppRuntime.syncDecisionPasteEvents(&app);
+        app.shell.render_requests.request(.modal);
+        try flushFrameForTest(&app);
+
+        // The decision surface's CPR fence MUST be armed because probe #1 was
+        // sent AFTER the theme DA1.
+        try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.cprFencePending());
+
+        // 5. CPR fragments after lone ESC across BOTH 400 ms probe windows
+        //    (850 ms total), then delivers `[14;1R`: must NEVER approve.
+        try app.handleThemeMonitorByte(0x1b);
+        var clock = io_mod.milliTimestamp() + 450;
+        InputAppRuntime.pollThemeMonitor(&app, clock);
+        while (app.terminal_input_runtime.takeDeferredThemeMonitorByte()) |tm_byte| {
+            std.debug.assert(app.terminal_input_runtime.consumeDeferredTerminalInputDispatch() != null);
+            try app.handleAfterThemeMonitorByte(tm_byte);
+        }
+        const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+        if (probe.poll(clock) == .probe_timed_out) {
+            app.terminal_input_runtime.native_clear_probe.disable(true);
+            while (probe.takeDeferredByte()) |deferred| {
+                std.debug.assert(probe.consumeDeferredInputDispatch());
+                try app.handleCursorDeferredInputByte(deferred);
+            }
+        }
+        clock += 450;
+        if (probe.poll(clock) == .late_window_expired) {
+            app.terminal_input_runtime.native_clear_probe.finishLateResponse();
+        }
+        try InputAppRuntime.routeQuietTerminalAction(&app, clock, input_escape_timeout_ms, input_limits, max_prompt_history);
+
+        for ("[14;1R") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(app.main_agent.approval_prompt.isActive());
+        const trace = try trace_log.read(alloc);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+
+        // 6. Once the approval's OWN DA1 reply arrives, the fence clears and
+        //    explicit digit `3` selects Deny cleanly.
+        for ("\x1b[?62;22c") |byte| try app.handleThemeMonitorByte(byte);
+        try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.cprFencePending());
+        try std.testing.expect(!app.terminal_input_runtime.cursorProbePendingSinceFence());
+        try app.handleThemeMonitorByte('3');
+        try std.testing.expectEqual(@as(usize, 2), app.main_agent.approval_prompt.decision.choice_index);
+    }
+
+    // 7. Unknown DA1 ledger fails closed for any probes > 0, and dropped input
+    //    blocks affirmative `.number` ('1'/'2') as well as Enter until an arrow
+    //    key or DA1 clear resets the hint.
+    {
+        var mon = @import("ui/terminal/theme_monitor.zig").Monitor{};
+        mon.start();
+        mon.noteDa1SentWithProbes(0);
+        mon.noteDa1WriteUncertain();
+        for ("\x1b[?62;22c") |b| _ = mon.feed(b, 100);
+        try std.testing.expect(!mon.hasUnfencedCursorProbes(0));
+        try std.testing.expect(mon.hasUnfencedCursorProbes(1));
+    }
+    {
+        var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+        defer trace_log.deinit(alloc);
+
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+            .label = "shell.run echo guard",
+        }));
+        app.shell.render_requests.request(.modal);
+        try flushFrameForTest(&app);
+
+        // Drop an untrusted replay byte on the decision surface -> sets hint.
+        try app.handleTerminalInputByteWithReplay('1', true);
+        try std.testing.expect(app.terminal_input_runtime.orphanDiscardHintActive());
+        // Even a subsequent trusted `.number` `'1'` or `'2'` is blocked while
+        // the dropped-input hint is active (until a trusted arrow clears it).
+        try app.handleTerminalInputByte('1');
+        try app.handleTerminalInputByte('2');
+        try std.testing.expect(app.main_agent.approval_prompt.isActive());
+        const trace = try trace_log.read(alloc);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+        try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "reason=dropped_input_before_enter"));
     }
 }
 

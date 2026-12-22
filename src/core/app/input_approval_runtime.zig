@@ -67,14 +67,14 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 },
                 .decision => |decision| {
                     // Safety invariant (`RULES.md` R4.1): if an earlier byte or
-                    // navigation key on this decision surface was dropped by the
-                    // active CPR fence or orphan guard (for example, `'3'` in
-                    // `3\r` or a mangled arrow before `\r`), never let a bare
-                    // `Enter` confirm an affirmative default choice (`.once` or
-                    // `.always`) until a trusted arrow key or DA1 fence clear
-                    // resets the hint.
+                    // action on this decision surface was dropped by the replay
+                    // guard, CPR fence, or orphan discard (for example, `'3'` in
+                    // `3\r`, a mangled arrow, or a timed-out CPR `ESC`), never
+                    // allow an affirmative decision (`.once`/`.always`, via
+                    // `Enter` OR `.number` digit) until a trusted arrow key or
+                    // DA1 fence clear resets the hint.
                     if (comptime @hasField(App, "terminal_input_runtime")) {
-                        if (action == .submit and decision != .deny and
+                        if (decision != .deny and
                             app.terminal_input_runtime.orphanDiscardHintActive())
                         {
                             agent.approval_prompt.decision.choice_index = shown_choice;

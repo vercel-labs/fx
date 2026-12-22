@@ -672,6 +672,9 @@ test "the launch reads keep every byte that is not a reply, in order, and end th
             "\x1b[200~" ++ text_utils.repeat("p", 600) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22cworld",
             "\x1b[200~" ++ text_utils.repeat("p", 6000) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c",
             "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x00\x01\x1b[200~" ++ text_utils.repeat("p", 6000) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R",
+            // Pending col-1 CPR followed immediately by a UTF-8 lead byte (`0xc5`):
+            // must preserve wire order (`\x1b[3;1R` before `0xc5`).
+            "\n\x00\x00\x00\x1b[3;1R\xc5)\x82\xd6",
         }) ++ @import("fuzz_corpus").launch_terminal_input.*),
     });
 }
