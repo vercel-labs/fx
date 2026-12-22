@@ -177,6 +177,7 @@ const permission_auto_classifier = @import("core/permissions/auto_classifier.zig
 const agent_runtime = @import("core/agent/agent_runtime.zig");
 const assistant_presentation = @import("core/agent/assistant_presentation.zig");
 const auto_upgrade = @import("core/upgrade/auto_upgrade.zig");
+const upgrade_helpers = @import("core/upgrade/upgrade_helpers.zig");
 const update_target = @import("core/upgrade/update_target.zig");
 
 const compiled_update_channel = update_target.Channel.parse(build_options.update_channel) orelse
@@ -2223,6 +2224,21 @@ const App = struct {
         return !worker.hasPendingEvents() and worker.interactiveAdmissionSnapshot() == .open;
     }
 
+    fn historyCatchupReadyForPoll(self: *App) bool {
+        if (!self.shell.render_requests.hasPending()) return false;
+        if (self.shell.fullTranscriptActive() or self.shell.full_transcript_open_request != null) return false;
+        if (self.shell.render_requests.attempt_active or self.input_runtime.picker.draft.file_completion.active) return false;
+        if (self.terminal_input_runtime.native_clear_probe.active() or self.shell.sessionScrollbackHandoffPending()) return false;
+        if (self.shell.terminal_dimensions_invalid or self.shell.layout.rows == 0 or self.shell.layout.cols == 0) return false;
+        if (shell_runtime.resizeBlocksFrameCommit(&self.shell) or resize_interlock.resizePending()) return false;
+        if (self.shell.owedOutputHandle() != null or self.shell.hasOwedBytes()) return false;
+        return switch (self.shell.transcript_commit_state) {
+            .stable => |anchor| anchor.history_catchup_pending,
+            .recovering => |receipt| receipt.history_catchup_pending,
+            .invalid => false,
+        };
+    }
+
     fn loopTimeoutFacts(self: *App) loop_timeout.Facts {
         const render_pending = self.shell.render_requests.hasPending();
         const first_frame_pending = self.shell.render_requests.hasReason(.first_frame);
@@ -2238,7 +2254,8 @@ const App = struct {
                 (render_pending and quiet_input_frame_due) or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
                 self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
-                (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
+                (render_pending and !listing_pending and self.replyFrameReadyForPoll()) or
+                (!listing_pending and self.historyCatchupReadyForPoll()),
             .first_frame_pending = first_frame_pending,
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
             .skills_refresh_active = self.skills.refreshActive(),
@@ -5734,6 +5751,17 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     // Before any mode runs, since terminal helpers write under fx's folder too.
     try useFxHomeFromEnv(raw_env);
 
+    if (upgrade_helpers.isCheckModeRaw(raw_args)) {
+        io_mod.setRawEnviron(raw_env);
+        const process_args = argsFromRaw(raw_args);
+        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+        io_mod.setIo(threaded.io());
+        debug_trace.configureFromEnv(processAllocator(), ".");
+        const code = upgrade_helpers.runCheckMode(raw_args);
+        threaded.deinit();
+        exitFast(code);
+    }
+
     if (mcp_owner.isModeRaw(raw_args)) {
         io_mod.setRawEnviron(raw_env);
         const process_args = argsFromRaw(raw_args);
@@ -6569,6 +6597,49 @@ test "a ready frame checks input without waiting, but a blocked frame still slee
     try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
     requests.observeResizeSignal(1_000, 50);
     try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+}
+
+test "long reply burst: loopPollTimeoutMs does not sleep between pending history catch-up slices" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    defer fixture.app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
+    const app = &fixture.app;
+    const requests = &app.shell.render_requests;
+
+    app.shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{
+            .top_row = 1,
+            .bottom_row = 20,
+            .start_line = 20,
+            .partial_skip_rows = 0,
+            .line_count = 40,
+        },
+        .visual_offset = 20,
+        .history_visual_offset = 0,
+        .history_catchup_pending = true,
+        .total_visual_rows = 40,
+        .layout_id = 1,
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .normal_buffer_recovery_pending = false,
+        .flow = &.{},
+    } };
+    // Without a pending render request, the loop must not spin.
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(app, 8));
+
+    // With a pending catch-up frame, poll timeout must be 0 ms (check input without sleeping).
+    requests.request(.transcript);
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
+
+    // If the terminal would block on owed bytes, fall back to active wait.
+    app.shell.terminal_owed.would_block = true;
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+    app.shell.terminal_owed.would_block = false;
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
 }
 
 test "a ready frame skips the wait for the first chunk but batches the rest of a live stream" {
