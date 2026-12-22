@@ -4,11 +4,13 @@ must run, so a selector that misses one fails here first."""
 
 from __future__ import annotations
 
+import json
 import pathlib
+import re
 import tempfile
 import unittest
 
-from scripts import select_checks
+from scripts import select_checks, zig_text
 
 OWN = {
     "e2e:resume.test.ts": {"tests/e2e/resume.test.ts", "tests/e2e/tmux-helpers.ts"},
@@ -451,6 +453,154 @@ class CliAllTests(unittest.TestCase):
         self.assertGreater(len(plan["checks"]), 0)
         self.assertGreater(len(plan["shards"]), 0)
         self.assertIn("e2e", plan["groups"])
+
+
+def _strip_zig_comments_and_strings(text: str) -> str:
+    """Return Zig source with line comments, string literals, and multiline
+    string lines replaced by empty quotes so code-marker scans ignore prose."""
+    lines: list[str] = []
+    for line in zig_text.lines(text):
+        if line.lstrip().startswith("\\\\"):
+            lines.append("")
+            continue
+        out: list[str] = []
+        i = 0
+        while i < len(line):
+            ch = line[i]
+            if line.startswith("//", i):
+                break
+            if ch in "\"'":
+                end = i + 1
+                while end < len(line) and line[end] != ch:
+                    end += 2 if line[end] == "\\" else 1
+                out.append(ch + ch)
+                i = end + 1
+                continue
+            out.append(ch)
+            i += 1
+        lines.append("".join(out))
+    return "\n".join(lines)
+
+
+class MacosCoverageSelfCheckTests(unittest.TestCase):
+    """Self-checking guard for `scripts/ci_checks/platform.json`: every `src/`
+    file with Darwin-specific or macOS-divergent POSIX markers must appear in
+    `macos` or `macos-sdk-native` covers/own unless explicitly allowlisted."""
+
+    CODE_MARKERS: dict[str, re.Pattern[str]] = {
+        "os_tag": re.compile(
+            r"\b(?:isDarwin|isBSD|isApple)\b"
+            r"|os\.tag\s*[!=]=\s*\.(?:macos|linux|ios)\b"
+            r"|switch\s*\([^)]*os\.tag\)"
+        ),
+        "socket_flags_unsupported": re.compile(r"\bsocket_flags_unsupported\b"),
+        "ofmt_macho": re.compile(r"\bofmt\s*[!=]=\s*\.macho\b|\b_dyld_get_image_header\b|\bstd\.macho\b"),
+        "darwin_c_calls": re.compile(
+            r"\bstd\.c\.darwin\b|\bproc_pidinfo\b|\bposix_spawn\b|\bF_FULLFSYNC\b|\bclonefile\b|\bfcopyfile\b"
+        ),
+        "aarch64_asm": re.compile(r"cpu\.arch\s*==\s*\.aarch64\b"),
+        "termios": re.compile(r"\btermios\b|\btcsetattr\b|\btcgetattr\b"),
+        "sigaction": re.compile(r"\bsigaction\b|\bsigprocmask\b"),
+        "kill_pgid": re.compile(r"\b(?:posix|c)\.kill\s*\(\s*-|\bkillpg\b"),
+        "waitpid_wait4": re.compile(r"\bwaitpid\b|\bwait4\b"),
+        "flock": re.compile(r"\bflock\b"),
+        "mmap": re.compile(r"\bstd\.(?:posix|c)\.mmap\b"),
+        "poll": re.compile(r"\bstd\.(?:posix|c)\.poll\b"),
+    }
+    TEXT_MARKERS: dict[str, re.Pattern[str]] = {
+        "case_insensitive_fs": re.compile(
+            r"case[- ]insensitive.{0,40}(?:disk|fs|filesystem|file system|apfs|hfs)",
+            re.IGNORECASE,
+        ),
+    }
+
+    # Explicit false positives: each file matches a marker above without
+    # carrying macOS-divergent production behavior. Kept exact so stale entries
+    # fail and new files cannot slip past macOS coverage silently.
+    ALLOWLIST: dict[str, str] = {
+        "src/acp/server.zig": "Test-only std.posix.poll on a local wakeup pipe.",
+        "src/core/app/app_callbacks.zig": "Linux-only glibc mallinfo2 test (skipped on macOS).",
+        "src/core/app/app_render_runtime.zig": "Test-only std.posix.poll on a local wakeup pipe.",
+        "src/core/app/app_upgrade_runtime.zig": "Test-only std.posix.poll on a local wakeup pipe.",
+        "src/core/permissions/control_file_targets.zig": "Pure path/case-folding table for APFS/HFS+ (deterministic on Linux and macOS).",
+        "src/core/permissions/permissions.zig": "Pure path/case-folding policy referencing APFS/HFS+ (deterministic on Linux and macOS).",
+        "src/core/session/session_adapter.zig": "Test-only SIGXFSZ ignore around RLIMIT_FSIZE; storage/flock/fsync live in covered session_manager/storage.zig and session_layout.zig.",
+        "src/core/shared/name_fold.zig": "Pure Unicode/APFS case-folding table (deterministic on Linux and macOS).",
+        "src/core/subagent/tool_host.zig": "Test-only std.posix.poll on a local wakeup pipe.",
+        "src/core/workspace/turn_capture.zig": "Only switches os.tag against .wasi/.freestanding (macOS and Linux share else).",
+        "src/coverage_runtime.zig": "Linux-only LLVM coverage runtime (skipped on macOS).",
+        "src/main.zig": "Only switches os.tag against .windows/.wasi/.freestanding (macOS and Linux share else).",
+        "src/tsan_mremap.zig": "Linux-only ThreadSanitizer mremap helper (covered by tsan).",
+    }
+
+    def scan_src_markers(self) -> dict[str, list[str]]:
+        src_root = select_checks.REPO_ROOT / "src"
+        hits: dict[str, list[str]] = {}
+        for path in sorted(src_root.rglob("*.zig")):
+            rel = path.relative_to(select_checks.REPO_ROOT).as_posix()
+            text = zig_text.read(path)
+            code = _strip_zig_comments_and_strings(text)
+            matched = [name for name, pat in self.CODE_MARKERS.items() if pat.search(code)]
+            matched.extend(name for name, pat in self.TEXT_MARKERS.items() if pat.search(text))
+            if matched:
+                hits[rel] = matched
+        return hits
+
+    def test_every_src_file_with_darwin_or_posix_markers_is_covered_or_allowlisted(self) -> None:
+        groups = {
+            group.name: group
+            for group in select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        }
+        covered_prefixes = (
+            groups["macos"].covers
+            + groups["macos"].own
+            + groups["macos-sdk-native"].covers
+            + groups["macos-sdk-native"].own
+        )
+        hits = self.scan_src_markers()
+
+        uncovered = {
+            path: markers
+            for path, markers in hits.items()
+            if not select_checks.starts_with(path, covered_prefixes) and path not in self.ALLOWLIST
+        }
+        self.assertEqual(
+            uncovered,
+            {},
+            "src/ files with Darwin/POSIX markers missing from macos covers/own "
+            f"(add to scripts/ci_checks/platform.json or document in ALLOWLIST): {uncovered}",
+        )
+
+        # Keep the allowlist exact: every entry must still match a marker and
+        # not duplicate an already-covered file.
+        stale = sorted(path for path in self.ALLOWLIST if path not in hits)
+        self.assertEqual(stale, [], f"stale entries in ALLOWLIST no longer match markers: {stale}")
+        redundant = sorted(path for path in self.ALLOWLIST if select_checks.starts_with(path, covered_prefixes))
+        self.assertEqual(redundant, [], f"entries in ALLOWLIST are already covered: {redundant}")
+
+    def test_every_macos_platform_e2e_file_is_in_macos_own(self) -> None:
+        groups = {
+            group.name: group
+            for group in select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        }
+        own = set(groups["macos"].own)
+        platform_tests = json.loads(
+            (select_checks.REPO_ROOT / "tests" / "e2e" / "macos-platform-tests.json").read_text(encoding="utf-8")
+        )
+        missing = sorted(f"tests/e2e/{name}" for name in platform_tests if f"tests/e2e/{name}" not in own)
+        self.assertEqual(missing, [], f"macos-platform-tests.json entries missing from macos.own: {missing}")
+
+    def test_macos_sdk_native_own_covers_package_cjs_and_spawned_tests(self) -> None:
+        groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        tracked = select_checks.git("ls-files").splitlines()
+        own = select_checks.group_own_files(select_checks.REPO_ROOT, groups, tracked)["macos-sdk-native"]
+        self.assertIn("sdk/package.json", own)
+        self.assertIn("sdk/node.cjs", own)
+        self.assertIn("sdk/node.js", own)
+        spawned_tests = [p for p in tracked if p.startswith("sdk/tests/test-") and p.endswith(".mjs")]
+        self.assertGreater(len(spawned_tests), 20)
+        for path in spawned_tests:
+            self.assertIn(path, own)
 
 
 if __name__ == "__main__":
