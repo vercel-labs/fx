@@ -25,6 +25,7 @@ const footer_viewport_runtime = @import("../footer/viewport.zig");
 const footer_row_text = @import("../footer/row_text.zig");
 const render_request = @import("../render_request.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
+const history_fill_test_controls = @import("history_fill_test_controls.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const render_engine = @import("../render_engine.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
@@ -7175,6 +7176,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "saved_calls_root",
     "painting",
     "history_slice_bytes",
+    "history_fill_hold",
     "inline_burst_defer_bytes",
     "footer_viewport",
     "extra_input_rows",
@@ -7522,6 +7524,7 @@ pub const TranscriptRuntime = struct {
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
     /// history takes many slices.
     history_slice_bytes: ?usize = null,
+    history_fill_hold: history_fill_test_controls.Hold = .{},
     inline_burst_defer_bytes: usize = default_inline_burst_defer_bytes,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
@@ -11842,6 +11845,7 @@ pub const TranscriptRuntime = struct {
         if (self.history_slice_bytes == null) {
             self.history_slice_bytes = historySliceBytesFromValue(io_mod.getenv(history_slice_bytes_env));
         }
+        self.history_fill_hold.armFromEnv();
         // A viewport that starts on this terminal has written none of the flow.
         self.flow_unwritten = true;
         return transcript_viewport_runtime.initViewportWithReservedRows(self, metrics, requested_start_row, min_body_rows);
@@ -13478,6 +13482,9 @@ pub const TranscriptRuntime = struct {
             !anchor.normal_buffer_recovery_pending and
             self.full_transcript_open_request != null and
             !self.fullTranscriptActive();
+        const fill_paused_for_test = history_behind_viewport and
+            !anchor.normal_buffer_recovery_pending and
+            self.history_fill_hold.isHeld();
         // A frame that shows input fx just read writes none of them either,
         // so a key never waits behind a slice; the next frame goes on with
         // the fill (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
@@ -13496,7 +13503,7 @@ pub const TranscriptRuntime = struct {
             self.inlineAppendExceedsBurstBudget(prepared, anchor.history_visual_offset, target_offset);
         const tail_commit_replay = anchor.sealed_header_id != null or anchorHasProvisionalBlockTail(anchor);
         const empty_view_replay = self.anchorHasEmptyView(anchor);
-        const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input or fill_yields_to_live_update)
+        const owed_slice_end: u32 = if (fill_paused_for_open or fill_paused_for_test or fill_yields_to_input or fill_yields_to_live_update)
             anchor.history_visual_offset
         else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay or empty_view_replay)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
@@ -16334,7 +16341,8 @@ pub const TranscriptRuntime = struct {
         const history_settle_reason: ?[]const u8 = settle: {
             if (self.fullTranscriptActive()) break :settle null;
             const catchup_unpaused = target.history_catchup_pending and
-                self.full_transcript_open_request == null;
+                self.full_transcript_open_request == null and
+                !self.history_fill_hold.isHeld();
             if (catchup_unpaused) {
                 // Rows are still owed above the live view: the next frame
                 // writes the next slice. Only a frame that moved history,
@@ -18028,6 +18036,26 @@ pub const TranscriptRuntime = struct {
         if (self.historyCatchupPending() and !self.fullTranscriptOpenOrOpening()) {
             self.render_requests.request(.transcript);
         }
+    }
+
+    /// Whether a test-only `FX_TEST_HISTORY_FILL_RELEASE` gate currently holds
+    /// resumed-history catch-up slices.
+    pub fn historyFillHeld(self: *const TranscriptRuntime) bool {
+        return self.history_fill_hold.isHeld();
+    }
+
+    /// Polls `FX_TEST_HISTORY_FILL_RELEASE` and requests a transcript frame
+    /// once the hold releases so owed history slices resume immediately.
+    pub fn pollHistoryFillHold(self: *TranscriptRuntime) void {
+        if (!self.history_fill_hold.pollReleased()) return;
+        if (self.historyCatchupPending() and !self.fullTranscriptOpenOrOpening()) {
+            self.render_requests.request(.transcript);
+        }
+    }
+
+    /// Permanently releases any active history-fill test hold (for example on exit).
+    pub fn releaseHistoryFillHold(self: *TranscriptRuntime) void {
+        self.history_fill_hold.release();
     }
 
     pub fn takeReadyFullTranscriptOpen(self: *TranscriptRuntime) bool {

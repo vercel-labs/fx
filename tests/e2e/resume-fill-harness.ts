@@ -166,6 +166,10 @@ export type Scenario = {
   /// Lowers the per-frame history budget via `FX_TEST_HISTORY_SLICE_BYTES`
   /// for tests that assert mid-fill state before sending a prompt.
   sliceBytes?: number;
+  /// Holds resumed-history catch-up slices via `FX_TEST_HISTORY_FILL_RELEASE`
+  /// until the prompt is submitted (default for `send !== "launch"`) or
+  /// `steps.releaseFill()` is called.
+  holdFill?: boolean;
   /// The key `duringFill` types. The run reports what the frames after fx
   /// read it wrote (`key_frame`).
   typedKey?: string;
@@ -391,6 +395,8 @@ export type FillSteps = {
   /// reports it: tmux answers fx's background query from the pane's style,
   /// after the theme notification.
   switchTheme: () => void;
+  /// Releases `FX_TEST_HISTORY_FILL_RELEASE` when `holdFill` is active.
+  releaseFill: () => void;
 };
 
 let socketCounter = 0;
@@ -684,6 +690,13 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
   const tracePath = join(root, "resume.trace");
   const tapePath = join(root, "resume.fxtape");
   const stderrPath = join(root, "resume.stderr");
+  const useFillHold = scenario.holdFill ?? scenario.send !== "launch";
+  const fillReleasePath = useFillHold ? join(root, "history-fill.release") : undefined;
+  const releaseFill = () => {
+    if (fillReleasePath !== undefined && !existsSync(fillReleasePath)) {
+      writeFileSync(fillReleasePath, "go\n");
+    }
+  };
   writeFileSync(tracePath, "");
   let terminal: TmuxSession | undefined;
   let passed = false;
@@ -703,6 +716,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       FX_RECORD: tapePath,
       ...(scenario.typedKey !== undefined ? { FX_RECORD_INPUT: "1" } : {}),
       ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
+      ...(fillReleasePath !== undefined ? { FX_TEST_HISTORY_FILL_RELEASE: fillReleasePath } : {}),
     };
     const args = scenario.send === "picker"
       ? " -r"
@@ -730,7 +744,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     });
     const trace = () => readFileSync(tracePath, "utf8");
     if (scenario.send === "picker") {
-      await terminal.waitForText("enter resume", TIMEOUT);
+      await terminal.waitForText("Seed one turn.", TIMEOUT);
       await terminal.sendKeys("Enter");
       // The picker's own frames commit at offset 0; wait for the session's.
       await waitFor(() => /transcript_transition_commit state=stable start=\d+ visual_offset=[1-9]/.test(trace()), "the opened session's first frame", TIMEOUT);
@@ -740,6 +754,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // The prompt must land while the history is still owed.
       if (historyWritten(trace())) throw new Error("The history was written before the prompt could land in it.");
       await terminal.sendText(prompt);
+      if (!scenario.holdFill) releaseFill();
     }
     const session = terminal;
     let light = false;
@@ -753,7 +768,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         tmux(["load-buffer", "-b", buffer, "-"], Buffer.from(light ? "\x1b[?997;2n" : "\x1b[?997;1n"));
         tmux(["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
       },
+      releaseFill,
     });
+    releaseFill();
     let heldRedraw: { resets_cut: number; frames_while_owed: number; progress_reports: number; held_seconds: number; cpu_seconds: number } | undefined;
     if (scenario.heldRedraw) {
       requireTerminalScope(traceScopes);
@@ -1046,6 +1063,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       progress,
     };
   } finally {
+    releaseFill();
     if (!passed) {
       if (terminal) writeFileSync(join(root, "failure.pane.txt"), await terminal.capturePane());
       console.error(`resume fill evidence kept: ${root}; steps=${steps} held=${held}`);

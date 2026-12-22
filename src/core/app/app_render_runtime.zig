@@ -1488,6 +1488,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
 
+            app.shell.releaseHistoryFillHold();
             app.shell.render_requests.input_awaits_frame = false;
             if (!app.shell.render_requests.hasPending()) {
                 app.shell.render_requests.request(.transcript);

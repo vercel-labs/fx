@@ -507,17 +507,21 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
   }, TIMEOUT * 6);
 
   test("a key typed while the history is owed: the frame that shows it writes no history row, and the fill goes on", async () => {
-    // A small budget keeps the fill going for many frames, so the key comes
-    // while rows are owed (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
+    // Hold the fill until the composer is visible, then release before typing
+    // so `fill_yields_to_input` (not the test hold) keeps the key's frame free
+    // of history rows while slices are actively running
+    // (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
     const key = "Q";
     const result = await resumeWithLiveTurn({
       lines: 3000,
       send: "launch",
       sliceBytes: 4096,
+      holdFill: true,
       typedKey: key,
-      duringFill: async (terminal, trace) => {
+      duringFill: async (terminal, trace, steps) => {
         await terminal.waitForComposer(TIMEOUT);
         if (historyWritten(trace())) throw new Error("The history was written before the key could land in it.");
+        steps.releaseFill();
         await terminal.sendLiteral(key);
         await terminal.waitForPane((pane) => composerContains(pane, key), TIMEOUT);
         await terminal.sendKeys("BSpace");
