@@ -3786,6 +3786,62 @@ fn readTeamPickerKeyFromFdWithDecoder(fd: std.posix.fd_t, decoder: *TeamPickerKe
     }
 }
 
+const paste_mode_on = "\x1b[?2004h";
+const paste_mode_off = "\x1b[?2004l";
+
+/// Restores bracketed paste mode and the original terminal attributes when
+/// SIGTERM, SIGHUP, or an outside SIGINT terminates the process while
+/// `TeamPickerRawMode` is active, leaving ignored signals ignored
+/// (`signal_disposition.zig`).
+const picker_close_signals = if (supports_cli_interrupt) struct {
+    const signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+    var saved_termios: std.posix.termios = undefined;
+    var active: std.atomic.Value(bool) = .init(false);
+    var old: [signals.len]?std.posix.Sigaction = @splat(null);
+
+    fn install(original: std.posix.termios) void {
+        saved_termios = original;
+        active.store(true, .release);
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = handle },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        for (signals, &old) |sig, *slot| {
+            slot.* = signal_disposition.installUnlessIgnored(sig, &action);
+        }
+    }
+
+    fn uninstall() void {
+        for (signals, &old) |sig, *slot| {
+            const previous = slot.* orelse continue;
+            std.posix.sigaction(sig, &previous, null);
+            slot.* = null;
+        }
+        active.store(false, .release);
+    }
+
+    /// Async-signal-safe: atomic swap, write(2), tcsetattr(3), sigaction(2),
+    /// and raise(3).
+    fn handle(sig: std.posix.SIG) callconv(.c) void {
+        if (active.swap(false, .acq_rel)) {
+            // Signal context cannot recover from a failed write or tcsetattr.
+            _ = std.c.write(std.posix.STDOUT_FILENO, paste_mode_off.ptr, paste_mode_off.len);
+            _ = std.c.tcsetattr(std.posix.STDIN_FILENO, .NOW, &saved_termios);
+        }
+        const default_action: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(sig, &default_action, null);
+        _ = std.c.raise(sig);
+    }
+} else struct {
+    fn install(_: std.posix.termios) void {}
+    fn uninstall() void {}
+};
+
 const TeamPickerRawMode = struct {
     original: std.posix.termios = undefined,
     active: bool = false,
@@ -3821,9 +3877,11 @@ const TeamPickerRawMode = struct {
             raw.cc[vtime_idx] = 0;
         }
 
+        picker_close_signals.install(self.original);
+        errdefer picker_close_signals.uninstall();
         try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, raw);
         // Best-effort bracketed-paste enable: if stdout hangs up, the next frame write surfaces the error.
-        writeStdout("\x1b[?2004h") catch {};
+        writeStdout(paste_mode_on) catch {};
         self.active = true;
         return self;
     }
@@ -3831,8 +3889,9 @@ const TeamPickerRawMode = struct {
     fn disable(self: *TeamPickerRawMode) void {
         if (!self.active) return;
         // Best-effort cleanup on exit: terminal may already be gone during hangup/cancel.
-        writeStdout("\x1b[?2004l") catch {};
+        writeStdout(paste_mode_off) catch {};
         io_mod.setTerminalMode(std.posix.STDIN_FILENO, self.original) catch {};
+        picker_close_signals.uninstall();
         self.active = false;
     }
 };
@@ -3984,6 +4043,75 @@ test "a teams page gives teams with valid names and a positive cursor, or an err
 
 test "every saved input of the teams_page fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").teams_page, teams_page_buffer_bytes);
+}
+
+const login_picker_keys_buffer_bytes = 512;
+
+fn fuzzTeamPickerKeyDecoder(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [login_picker_keys_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+
+    // 1. Arbitrary byte stream + escape-timeout firing stays bounded and valid.
+    var raw_dec: TeamPickerKeyDecoder = .{};
+    for (input, 0..) |b, idx| {
+        if (raw_dec.feed(b)) |key| {
+            switch (key) {
+                .number => |n| try std.testing.expect(n >= 1 and n <= 9),
+                else => {},
+            }
+        }
+        try std.testing.expect(raw_dec.csi_len <= raw_dec.csi_buf.len);
+        try std.testing.expect(raw_dec.paste_end_match <= TeamPickerKeyDecoder.paste_end.len);
+        if (raw_dec.needsEscapeTimeout() and (idx & 3) == 0) {
+            try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), raw_dec.flushEscapeTimeout());
+            try std.testing.expectEqual(@as(usize, 0), raw_dec.csi_len);
+        }
+    }
+    if (raw_dec.needsEscapeTimeout()) {
+        try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), raw_dec.flushEscapeTimeout());
+    }
+
+    // 2. Bracketed-paste isolation: no fuzzed bytes inside `\x1b[200~ ... \x1b[201~`
+    // (scrubbing embedded end-marker bytes and Ctrl+C/D) can ever emit a selection or
+    // navigation key, and partial paste start markers never arm the 25 ms Esc timeout.
+    var paste_dec: TeamPickerKeyDecoder = .{};
+    const paste_start = "\x1b[200~";
+    for (paste_start, 0..) |b, idx| {
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(b));
+        if (idx >= 1) try std.testing.expect(!paste_dec.needsEscapeTimeout());
+    }
+    for (input) |raw_b| {
+        // Keep payload inside the paste by scrubbing `~` (cannot form `\x1b[201~`)
+        // and Ctrl+C/D (which intentionally cancel out of an open paste).
+        const b: u8 = if (raw_b == '~' or raw_b == 0x03 or raw_b == 0x04) '1' else raw_b;
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(b));
+        try std.testing.expect(!paste_dec.needsEscapeTimeout());
+    }
+    for (TeamPickerKeyDecoder.paste_end, 0..) |b, idx| {
+        const expected: ?TeamPickerKey = if (idx + 1 == TeamPickerKeyDecoder.paste_end.len) .ignored else null;
+        try std.testing.expectEqual(expected, paste_dec.feed(b));
+    }
+    // After the paste ends cleanly, navigation keys work immediately.
+    try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(0x1b));
+    try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed('['));
+    try std.testing.expectEqual(@as(?TeamPickerKey, .down), paste_dec.feed('B'));
+}
+
+test "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzTeamPickerKeyDecoder, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x1b[200~1\r\x1b[201~",
+            "\x1b[200~123\n\x1b[A\x1b[201~\x1b[B",
+            "\x1b[200",
+            "\x1b[",
+            "\x1b[?2004h\x1b[1;5A\x1bOA\x03",
+        }) ++ @import("fuzz_corpus").login_picker_keys.*),
+    });
+}
+
+test "every saved input of the login_picker_keys fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").login_picker_keys, login_picker_keys_buffer_bytes);
 }
 
 fn check_parse_teams_allocation_failures(alloc: Allocator) !void {
