@@ -1440,7 +1440,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         const max_exit_transcript_replay_frames: usize = 64;
-        const max_exit_transcript_replay_ms: i64 = 250;
+        const max_exit_transcript_replay_ms: i64 = 1_000;
 
         /// Writes any transcript rows still owed to the primary screen or
         /// scrollback before process exit takes owed notices, hands the
@@ -1452,6 +1452,14 @@ pub fn Runtime(comptime App: type) type {
         pub fn flushOwedTranscriptForExit(
             app: *App,
             flush_frame: *const fn (*App) anyerror!void,
+        ) void {
+            flushOwedTranscriptForExitWithClock(app, flush_frame, io_mod.awakeMilliTimestamp);
+        }
+
+        fn flushOwedTranscriptForExitWithClock(
+            app: *App,
+            flush_frame: *const fn (*App) anyerror!void,
+            now_ms_fn: *const fn () i64,
         ) void {
             if (comptime !@hasField(App, "terminal")) return;
             if (!app.shell.has_committed_frame and
@@ -1466,7 +1474,8 @@ pub fn Runtime(comptime App: type) type {
             {
                 return;
             }
-            if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) return;
+            const replay_deadline_ms = now_ms_fn() + max_exit_transcript_replay_ms;
+            if (!app.shell.drainOwedBytesUntil(&app.metrics, replay_deadline_ms)) return;
             if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             if (app.shell.sessionScrollbackHandoffPending()) return;
 
@@ -1492,11 +1501,10 @@ pub fn Runtime(comptime App: type) type {
             if (!app.shell.render_requests.hasPending()) {
                 app.shell.render_requests.request(.transcript);
             }
-            const replay_deadline_ms = io_mod.awakeMilliTimestamp() + max_exit_transcript_replay_ms;
             var frames: usize = 0;
             while (frames < max_exit_transcript_replay_frames) : (frames += 1) {
-                if (io_mod.awakeMilliTimestamp() >= replay_deadline_ms) break;
-                if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) break;
+                if (now_ms_fn() >= replay_deadline_ms) break;
+                if (!app.shell.drainOwedBytesUntil(&app.metrics, replay_deadline_ms)) break;
                 if (app.terminal.alternate_screen_owner != .none) break;
 
                 const before_diag = app.shell.transcriptCommitDiagnostic();
@@ -1516,7 +1524,7 @@ pub fn Runtime(comptime App: type) type {
                 // flush immediately so terminal restore still runs (R2.5).
                 flush_frame(app) catch break;
 
-                if (app.shell.owedOutputHandle() != null or app.shell.hasOwedBytes()) break;
+                if (!app.shell.drainOwedBytesUntil(&app.metrics, replay_deadline_ms)) break;
                 const after_diag = app.shell.transcriptCommitDiagnostic();
                 if (!app.shell.flow_unwritten and
                     !app.shell.transcript_band_dirty and
@@ -1922,10 +1930,12 @@ pub fn Runtime(comptime App: type) type {
             defer app.shell.frame_checkpoint = null;
             // Frame-fresh producer fact for the finality floor: the trailing
             // assistant entry stays non-final while the stream is open or
-            // the pacer still holds undelivered output.
+            // the pacer still holds undelivered output, unless process exit
+            // is flushing the final transcript rows.
+            const exiting = if (comptime @hasField(App, "should_exit")) app.should_exit else false;
             set_transcript_assistant_tail_writable(
                 &app.shell,
-                agent.stream.active or app.pacer.hasPending(),
+                !exiting and (agent.stream.active or app.pacer.hasPending()),
             );
             // A terminal reset clears the screen and replays the transcript,
             // so the entries the transcript window kept only because a row of
@@ -6809,6 +6819,7 @@ const CoordinatorTestApp = struct {
     file_completion_calls: usize = 0,
     capability_reads: usize = 0,
     pending_frame_commits: usize = 0,
+    should_exit: bool = false,
 
     pub fn notePendingFrameCommitted(self: *CoordinatorTestApp, _: anytype) void {
         self.pending_frame_commits += 1;
@@ -11404,4 +11415,81 @@ test "the waiting row runs on a switch's clock only while no prompt waits, so th
     app.main_agent.stream.active = false;
     app.auth.started_ms = null;
     try std.testing.expectEqual(@as(?turn_clock.Marks, null), R.waitingRowClock(&app, &app.main_agent));
+}
+
+test "flushOwedTranscriptForExit finishes owed history rows after a scheduling stall between frame 0 and frame 1" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "exit-ctrlo-stall.out", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "┃ stream then ctrl-d from ctrl-o\n", .unknown_raw);
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, "CTRLD_LINE_01\n");
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+
+    // Enter Ctrl+O, then simulate job-control suspend/resume reanchor.
+    try app_lifecycle.openFullTranscript(alloc, &app.terminal, &app.shell, &app.metrics);
+    try app.shell.reanchorAfterJobControlResume(&app.metrics, 20);
+    app.terminal.alternate_screen_owner = .full_transcript;
+
+    // Stream lines 2..40 while Ctrl+O stays open.
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    for (2..41) |n| {
+        var line_buf: [32]u8 = undefined;
+        try body.appendSlice(alloc, try std.mem.print(&line_buf, "CTRLD_LINE_{d:0>2}\n", .{n}));
+    }
+    _ = try app.shell.streamAssistantChunk(alloc, &app.metrics, body.items);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  0s (↑4 ↓40)\n", .turn_summary);
+    const before_exit_wire_len = try file.length(std.testing.io);
+
+    const StallClock = struct {
+        var now_ms: i64 = 1_000;
+        var flushed: usize = 0;
+
+        fn now() i64 {
+            return now_ms;
+        }
+
+        fn flush(target: *CoordinatorTestApp) !void {
+            try Runtime(CoordinatorTestApp).flushRequestedFrame(target, target.agent());
+            flushed += 1;
+            // Simulate a 300 ms OS/VM scheduling pause during Frame 0.
+            if (flushed == 1) now_ms += 300;
+        }
+    };
+    StallClock.now_ms = 1_000;
+    StallClock.flushed = 0;
+    app.should_exit = true;
+    Runtime(CoordinatorTestApp).flushOwedTranscriptForExitWithClock(&app, StallClock.flush, StallClock.now);
+
+    try std.testing.expect(!app.shell.flow_unwritten);
+    try std.testing.expect(!app.shell.historyCatchupPending());
+    const all_wire = try readApprovalTestWire(alloc, file);
+    defer alloc.free(all_wire);
+    const exit_wire = all_wire[before_exit_wire_len..];
+    for (1..41) |n| {
+        var needle_buf: [32]u8 = undefined;
+        const needle = try std.mem.print(&needle_buf, "CTRLD_LINE_{d:0>2}", .{n});
+        try std.testing.expect(std.mem.find(u8, exit_wire, needle) != null);
+    }
 }

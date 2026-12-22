@@ -17310,6 +17310,12 @@ pub const TranscriptRuntime = struct {
         try transcript_io.drainOwedBytes(self, metrics);
     }
 
+    /// Waits for `POLLOUT` and drains owed bytes until `deadline_ms`
+    /// (`transcript_io.drainOwedBytesUntil`).
+    pub fn drainOwedBytesUntil(self: *TranscriptRuntime, metrics: *Metrics, deadline_ms: i64) bool {
+        return transcript_io.drainOwedBytesUntil(self, metrics, deadline_ms);
+    }
+
     pub fn hasOwedBytes(self: *const TranscriptRuntime) bool {
         return transcript_io.hasOwedBytes(self);
     }

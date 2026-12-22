@@ -525,6 +525,43 @@ pub fn drainOwedBytes(shell: anytype, metrics: *Metrics) !void {
     }
 }
 
+/// Drains any bytes owed to the terminal (or clears a transient `would_block`
+/// state) by polling for `POLLOUT` until `deadline_ms` on `awakeMilliTimestamp`.
+/// Returns `true` once the terminal can accept the next frame, or `false` if
+/// the terminal hung up, failed, or stayed full past `deadline_ms` (R2.5).
+pub fn drainOwedBytesUntil(shell: anytype, metrics: *Metrics, deadline_ms: i64) bool {
+    while (hasOwedBytes(shell) or owedOutputHandle(shell) != null) {
+        const remaining_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (remaining_ms <= 0) return false;
+        if (comptime builtin.target.os.tag == .wasi) {
+            drainOwedBytes(shell, metrics) catch return false;
+            return !hasOwedBytes(shell) and owedOutputHandle(shell) == null;
+        }
+        if (owedOutputHandle(shell)) |fd| {
+            var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+            const wait_ms: i32 = @intCast(@min(remaining_ms, std.math.maxInt(i32)));
+            const outcome = poll_once.pollOnce(&fds, wait_ms) catch return false;
+            switch (outcome) {
+                .timed_out => return false,
+                .interrupted => continue,
+                .ready => {
+                    if (fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL) != 0) return false;
+                    if (fds[0].revents & std.posix.POLL.OUT == 0) continue;
+                },
+            }
+            if (comptime @hasField(@TypeOf(shell.*), "terminal_owed")) {
+                shell.terminal_owed.setWouldBlock(false);
+            }
+        }
+        if (hasOwedBytes(shell)) {
+            drainOwedBytes(shell, metrics) catch return false;
+        }
+        // Avoid spinning when a test stub owes bytes without a pollable fd.
+        if (hasOwedBytes(shell) and owedOutputHandle(shell) == null) return false;
+    }
+    return true;
+}
+
 /// Whether a frame may go out now: the one rule the TUI and fx ask both
 /// follow before they plan a frame. What fx owes goes out first, if the
 /// terminal takes bytes (`drainOwedBytes`). While a frame's tail is still
@@ -1604,4 +1641,53 @@ test "a held screen with no owed frame tail is not kept" {
     owed.holdScreen(try terminal_diff.heldScreen(alloc, &before, 10, 3, "abc", 1));
     try std.testing.expect(owed.dropAll("test"));
     try std.testing.expect(owed.heldScreen() == null);
+}
+
+test "drainOwedBytesUntil waits for POLLOUT, drains owed bytes, and stops at deadline when full" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const fds = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    const reader: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = true } };
+    defer reader.close(std.testing.io);
+    const writer: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = true } };
+    defer writer.close(std.testing.io);
+
+    const PipeShell = struct {
+        stdout_file: std.Io.File,
+        terminal_owed: OwedBytes = .{},
+    };
+    var shell: PipeShell = .{ .stdout_file = writer };
+    defer shell.terminal_owed.deinit();
+    var metrics: Metrics = .{};
+
+    // Fill the non-blocking pipe until writes return WouldBlock.
+    const filler: [1024]u8 = @splat('x');
+    while (true) {
+        switch (writeFrameBytes(&shell, &metrics, &filler)) {
+            .complete => {},
+            .partial => break,
+        }
+    }
+    try std.testing.expect(shell.terminal_owed.oweFrameTail(alloc, "TAIL_BYTES"));
+    try std.testing.expect(hasOwedBytes(&shell));
+    try std.testing.expect(owedOutputHandle(&shell) != null);
+
+    // While the pipe stays full with no reader, drainOwedBytesUntil stops at the deadline.
+    try std.testing.expect(!drainOwedBytesUntil(&shell, &metrics, io_mod.awakeMilliTimestamp() + 5));
+    try std.testing.expect(hasOwedBytes(&shell));
+
+    // Once the reader frees buffer space, drainOwedBytesUntil drains the owed tail and returns true.
+    var drain_buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(reader.handle, &drain_buf, drain_buf.len);
+        if (n <= 0) break;
+    }
+    try std.testing.expect(drainOwedBytesUntil(&shell, &metrics, io_mod.awakeMilliTimestamp() + 1_000));
+    try std.testing.expect(!hasOwedBytes(&shell));
+    try std.testing.expect(owedOutputHandle(&shell) == null);
+
+    var tail_buf: [32]u8 = undefined;
+    const tail_n = std.c.read(reader.handle, &tail_buf, tail_buf.len);
+    try std.testing.expectEqual(@as(isize, "TAIL_BYTES".len), tail_n);
+    try std.testing.expectEqualStrings("TAIL_BYTES", tail_buf[0..@intCast(tail_n)]);
 }
