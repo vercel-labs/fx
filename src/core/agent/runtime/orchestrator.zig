@@ -20113,7 +20113,8 @@ fn processQueuedPromptLoop(
                 if (terminal_reply != null) try endReply(deps);
                 continue :agent_steps_loop;
             }
-            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            const post_batch_partial: ?[]const u8 = if (step_batch.step_total_count > 0) terminal_history else partial_assistant;
+            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, post_batch_partial, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
         }
