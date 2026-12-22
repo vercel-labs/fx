@@ -136,7 +136,7 @@ class PlantedBugTests(unittest.TestCase):
 
     def test_a_dropped_event_is_caught(self) -> None:
         broken = replace_once(workflow(), "\n  merge_group:\n", "\n")
-        self.assert_caught(broken, "runs on ['pull_request', 'push', 'workflow_call']")
+        self.assert_caught(broken, "runs on ['pull_request', 'push']")
 
     def test_continue_on_error_on_a_step_is_caught(self) -> None:
         broken = add_step_line(workflow(), "Check CLI shape", "        continue-on-error: true\n")

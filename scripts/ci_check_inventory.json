@@ -2,8 +2,7 @@
   "events": [
     "merge_group",
     "pull_request",
-    "push",
-    "workflow_call"
+    "push"
   ],
   "steps": [
     {
@@ -32,7 +31,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "if [ \"$EVENT_NAME\" = \"push\" ]; then\n  python3 -m scripts.select_checks --all > \"$RUNNER_TEMP/plan.json\"\nelse\n  base=\"$BASE_SHA\"\n  head=\"$HEAD_SHA\"\n  if [ \"$EVENT_NAME\" = \"merge_group\" ]; then\n    base=\"$(scripts/ci-diff-base.sh)\"\n    head=\"HEAD\"\n  fi\n  python3 -m scripts.select_checks \"$base\" \"$head\" --map \"$RUNNER_TEMP/map/coverage-map.json\" --labels \"$PR_LABELS\" > \"$RUNNER_TEMP/plan.json\"\nfi\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_OUTPUT\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nshards = plan[\"shards\"]\njobs = [{\"index\": i, \"label\": f\"{i + 1}/{len(shards)}\", \"units\": \" \".join(units)} for i, units in enumerate(shards)]\nprint(\"e2e=\" + json.dumps(jobs))\nprint(f\"e2e_count={len(jobs)}\")\nprint(\"groups=\" + json.dumps(sorted(plan[\"groups\"])))\nEOF\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_STEP_SUMMARY\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nprint(f\"## Plan\\n\\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}.\\n\")\nif plan[\"groups\"]:\n    for name, reasons in sorted(plan[\"groups\"].items()):\n        print(f\"- group `{name}`: {'; '.join(reasons)}\")\n    print()\nif not plan[\"all\"]:\n    for check in plan[\"checks\"]:\n        print(f\"- `{check}`: {'; '.join(plan['reasons'][check])}\")\nEOF"
+      "run": "if [ \"$EVENT_NAME\" = \"push\" ]; then\n  python3 -m scripts.select_checks --all > \"$RUNNER_TEMP/plan.json\"\nelse\n  base=\"$BASE_SHA\"\n  head=\"$HEAD_SHA\"\n  labels=\"$PR_LABELS\"\n  if [ \"$EVENT_NAME\" = \"pull_request\" ] && [ -n \"$PR_NUMBER\" ]; then\n    # Read labels live so a manual re-run sees labels added or removed\n    # after the original event payload was recorded.\n    raw_labels=\"$(gh api --paginate \"repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels\" --jq '.[].name')\"\n    labels=\"$(printf '%s\\n' \"$raw_labels\" | sed '/^$/d' | paste -sd, -)\"\n  elif [ \"$EVENT_NAME\" = \"merge_group\" ]; then\n    base=\"$(scripts/ci-diff-base.sh)\"\n    head=\"HEAD\"\n  fi\n  python3 -m scripts.select_checks \"$base\" \"$head\" --map \"$RUNNER_TEMP/map/coverage-map.json\" --labels \"$labels\" > \"$RUNNER_TEMP/plan.json\"\nfi\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_OUTPUT\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nshards = plan[\"shards\"]\njobs = [{\"index\": i, \"label\": f\"{i + 1}/{len(shards)}\", \"units\": \" \".join(units)} for i, units in enumerate(shards)]\nprint(\"e2e=\" + json.dumps(jobs))\nprint(f\"e2e_count={len(jobs)}\")\nprint(\"groups=\" + json.dumps(sorted(plan[\"groups\"])))\nEOF\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_STEP_SUMMARY\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nprint(f\"## Plan\\n\\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}.\\n\")\nif plan[\"groups\"]:\n    for name, reasons in sorted(plan[\"groups\"].items()):\n        print(f\"- group `{name}`: {'; '.join(reasons)}\")\n    print()\nif not plan[\"all\"]:\n    for check in plan[\"checks\"]:\n        print(f\"- `{check}`: {'; '.join(plan['reasons'][check])}\")\nEOF"
     },
     {
       "job": "shellcheck",
@@ -598,7 +597,7 @@
       "job": "static",
       "step": "Check the architecture lane",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
-      "if": "github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')",
+      "if": "github.event_name == 'pull_request'",
       "job_continue_on_error": "",
       "continue_on_error": "",
       "working_directory": "",
@@ -606,7 +605,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "git fetch --quiet --no-tags --depth=2 origin \"$GITHUB_SHA\"\nbase=\"$(git rev-parse --verify 'HEAD^1^{commit}')\"\nhead=\"$(git rev-parse --verify 'HEAD^{commit}')\"\nlane=\"$RUNNER_TEMP/architecture-lane-base\"\ngit worktree add --quiet --detach --no-checkout \"$lane\" \"$base\"\ngit -C \"$lane\" checkout --quiet \"$base\" -- scripts\n\"$lane/scripts/check-architecture-lane.sh\" --base \"$base\" --head \"$head\""
+      "run": "if [ -n \"${PR_NUMBER:-}\" ]; then\n  labels=\"$(gh api --paginate \"repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels\" --jq '.[].name')\"\n  if grep -qxF architecture <<< \"$labels\"; then\n    echo \"Skipping architecture lane check: pull request has the architecture label.\"\n    exit 0\n  fi\nfi\ngit fetch --quiet --no-tags --depth=2 origin \"$GITHUB_SHA\"\nbase=\"$(git rev-parse --verify 'HEAD^1^{commit}')\"\nhead=\"$(git rev-parse --verify 'HEAD^{commit}')\"\nlane=\"$RUNNER_TEMP/architecture-lane-base\"\ngit worktree add --quiet --detach --no-checkout \"$lane\" \"$base\"\ngit -C \"$lane\" checkout --quiet \"$base\" -- scripts\n\"$lane/scripts/check-architecture-lane.sh\" --base \"$base\" --head \"$head\""
     },
     {
       "job": "static",
@@ -3526,7 +3525,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "base=\"$(scripts/ci-diff-base.sh)\"\nrunner=\"$RUNNER_TEMP/arch-v2-base\"\nmkdir \"$runner\"\ngit archive --format=tar \"$base\" ci/arch-v2 scripts | tar -x -C \"$runner\"\nif [ \"$(git rev-parse \"$base:ci/arch-v2/run.py\")\" = 4e9d1a5f842ccf02caf3e1e677e9d72253dcb163 ]; then\n  echo \"::notice::the base commit's runner has no --tree; running this pull request's runner once\"\n  runner=\"$GITHUB_WORKSPACE\"\nfi\npython3 \"$runner/ci/arch-v2/run.py\" ci \\\n  --tree \"$GITHUB_WORKSPACE\" \\\n  --base \"$base\" \\\n  --head \"$HEAD_SHA\" \\\n  --event \"$GITHUB_EVENT_PATH\" \\\n  --repo \"$GITHUB_REPOSITORY\""
+      "run": "base=\"$(scripts/ci-diff-base.sh)\"\nrunner=\"$RUNNER_TEMP/arch-v2-base\"\nmkdir \"$runner\"\ngit archive --format=tar \"$base\" ci/arch-v2 scripts | tar -x -C \"$runner\"\nif [ \"$(git rev-parse \"$base:ci/arch-v2/run.py\")\" = 4e9d1a5f842ccf02caf3e1e677e9d72253dcb163 ]; then\n  echo \"::notice::the base commit's runner has no --tree; running this pull request's runner once\"\n  runner=\"$GITHUB_WORKSPACE\"\nfi\nevent_path=\"$GITHUB_EVENT_PATH\"\nif [ -n \"${PR_NUMBER:-}\" ]; then\n  # Refresh pull_request body and labels from the live PR so a manual\n  # re-run picks up edited PR text and added or removed labels.\n  live_pr=\"$RUNNER_TEMP/arch-v2-live-pr.json\"\n  gh api \"repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER\" > \"$live_pr\"\n  event_path=\"$RUNNER_TEMP/arch-v2-event.json\"\n  python3 - \"$GITHUB_EVENT_PATH\" \"$live_pr\" \"$event_path\" <<'EOF'\nimport json, pathlib, sys\nevent = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding=\"utf-8\"))\nlive = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding=\"utf-8\"))\npull = dict(event.get(\"pull_request\") or {})\npull[\"body\"] = live.get(\"body\")\npull[\"labels\"] = live.get(\"labels\", [])\nevent[\"pull_request\"] = pull\npathlib.Path(sys.argv[3]).write_text(json.dumps(event), encoding=\"utf-8\")\nEOF\nfi\npython3 \"$runner/ci/arch-v2/run.py\" ci \\\n  --tree \"$GITHUB_WORKSPACE\" \\\n  --base \"$base\" \\\n  --head \"$HEAD_SHA\" \\\n  --event \"$event_path\" \\\n  --repo \"$GITHUB_REPOSITORY\""
     },
     {
       "job": "macos-compile",

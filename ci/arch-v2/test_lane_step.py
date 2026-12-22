@@ -20,7 +20,7 @@ from scripts import ci_check_inventory
 HERE = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 STEP = "Check the architecture lane"
-CONDITION = "github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'architecture')"
+CONDITION = "github.event_name == 'pull_request'"
 ALWAYS_PASSES = "import sys\nsys.exit(0)\n"
 
 
