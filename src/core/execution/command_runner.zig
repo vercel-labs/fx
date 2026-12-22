@@ -1650,6 +1650,12 @@ const OutputCollector = struct {
             return;
         }
 
+        if (self.totalBytes() > self.cfg.max_command_output_bytes and !self.hasArtifactDestination()) {
+            self.stdout.clearRetainingCapacity();
+            self.stderr.clearRetainingCapacity();
+            return;
+        }
+
         switch (stream) {
             .stdout => try self.stdout.appendSlice(self.alloc, bytes),
             .stderr => try self.stderr.appendSlice(self.alloc, bytes),
@@ -1685,6 +1691,26 @@ const OutputCollector = struct {
             };
         }
 
+        if (self.totalBytes() > self.cfg.max_command_output_bytes) {
+            const stdout_preview = try self.stdout_preview.snapshot(self.alloc);
+            errdefer {
+                self.alloc.free(stdout_preview.head);
+                self.alloc.free(stdout_preview.tail);
+            }
+            const stderr_preview = try self.stderr_preview.snapshot(self.alloc);
+            return .{
+                .status = status,
+                .output_incomplete = output_incomplete,
+                .stdout = "",
+                .stderr = "",
+                .stdout_bytes = self.stdout_bytes,
+                .stderr_bytes = self.stderr_bytes,
+                .truncated = true,
+                .stdout_preview = stdout_preview,
+                .stderr_preview = stderr_preview,
+            };
+        }
+
         return .{
             .status = status,
             .output_incomplete = output_incomplete,
@@ -1697,6 +1723,10 @@ const OutputCollector = struct {
 
     fn totalBytes(self: OutputCollector) usize {
         return self.stdout_bytes + self.stderr_bytes;
+    }
+
+    fn hasArtifactDestination(self: OutputCollector) bool {
+        return self.cfg.command_artifact_capability != null or self.cfg.command_artifact_dir != null;
     }
 
     fn startArtifact(self: *OutputCollector) !void {
@@ -1735,7 +1765,7 @@ fn finishCollectedProcess(
             if (!preserve_cancelled_status and output.totalBytes() == 0) {
                 return error.Cancelled;
             }
-            if (output.totalBytes() != 0 and output.artifact == null) {
+            if (output.totalBytes() != 0 and output.artifact == null and output.hasArtifactDestination()) {
                 output.startArtifact() catch |err| {
                     debug_trace.logf("core", "cancelled command artifact promotion failed err={s}", .{@errorName(err)});
                     return error.Cancelled;
@@ -2262,9 +2292,15 @@ fn createCommandArtifact(
         }
     }
 
-    const fallback_dir = try fallbackCommandArtifactDir(alloc);
+    const temp_root = io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp";
+    const fallback_dir = try fallbackCommandArtifactDirIn(alloc, temp_root);
     defer alloc.free(fallback_dir);
-    return createCommandArtifactInDir(alloc, fallback_dir);
+    return createCommandArtifactInPrivateChild(alloc, temp_root, std.Io.Dir.path.basename(fallback_dir), true) catch |err| {
+        if (err == error.OutOfMemory or std.mem.eql(u8, temp_root, "/tmp")) return err;
+        const tmp_dir = try fallbackCommandArtifactDirIn(alloc, "/tmp");
+        defer alloc.free(tmp_dir);
+        return createCommandArtifactInPrivateChild(alloc, "/tmp", std.Io.Dir.path.basename(tmp_dir), true);
+    };
 }
 
 fn createManagedCommandArtifact(
@@ -2345,28 +2381,75 @@ fn createManagedCommandArtifact(
 }
 
 fn createCommandArtifactInDir(alloc: Allocator, dir: []const u8) !CommandArtifact {
-    try config_runtime.makeAbsolutePath(dir);
+    if (!std.Io.Dir.path.isAbsolute(dir)) return error.InvalidPath;
+    const trimmed = std.mem.trimEnd(u8, dir, &.{std.Io.Dir.path.sep});
+    const parent_path = std.Io.Dir.path.dirname(trimmed) orelse return error.InvalidPath;
+    const leaf = std.Io.Dir.path.basename(trimmed);
+    if (leaf.len == 0) return error.InvalidPath;
+    try config_runtime.makeAbsolutePath(parent_path);
+    return createCommandArtifactInPrivateChild(alloc, parent_path, leaf, false);
+}
 
+fn createCommandArtifactInPrivateChild(
+    alloc: Allocator,
+    parent_path: []const u8,
+    leaf: []const u8,
+    remove_empty_dir_on_err: bool,
+) !CommandArtifact {
+    const zio = io_mod.getIo();
+    var parent = try std.Io.Dir.openDirAbsolute(zio, parent_path, .{ .iterate = true });
+    defer parent.close(zio);
+    errdefer if (remove_empty_dir_on_err) {
+        // Best-effort removal of the newly created nonce dir after closing `verified` (R3.1).
+        parent.deleteDir(zio, leaf) catch {};
+    };
+    var verified = try io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, leaf);
+    defer verified.close();
+
+    const dir = try std.Io.Dir.path.join(alloc, &.{ parent_path, leaf });
+    defer alloc.free(dir);
     const stem = try alloc.print(
         "{s}{d}-{d}",
         .{ command_artifact_file_prefix, io_mod.milliTimestamp(), io_mod.nanoTimestamp() },
     );
     defer alloc.free(stem);
 
-    const output_file = try artifactPath(alloc, dir, stem, command_artifact_log_suffix);
+    const output_name = try artifactName(alloc, stem, command_artifact_log_suffix);
+    defer alloc.free(output_name);
+    const stdout_name = try artifactName(alloc, stem, command_artifact_stdout_suffix);
+    defer alloc.free(stdout_name);
+    const stderr_name = try artifactName(alloc, stem, command_artifact_stderr_suffix);
+    defer alloc.free(stderr_name);
+
+    const output_file = try std.Io.Dir.path.join(alloc, &.{ dir, output_name });
     errdefer alloc.free(output_file);
-    const stdout_file = try artifactPath(alloc, dir, stem, command_artifact_stdout_suffix);
+    const stdout_file = try std.Io.Dir.path.join(alloc, &.{ dir, stdout_name });
     errdefer alloc.free(stdout_file);
-    const stderr_file = try artifactPath(alloc, dir, stem, command_artifact_stderr_suffix);
+    const stderr_file = try std.Io.Dir.path.join(alloc, &.{ dir, stderr_name });
     errdefer alloc.free(stderr_file);
 
-    const zio = io_mod.getIo();
-    var output = try std.Io.Dir.createFileAbsolute(zio, output_file, .{ .truncate = true });
-    errdefer output.close(zio);
-    var stdout = try std.Io.Dir.createFileAbsolute(zio, stdout_file, .{ .truncate = true });
-    errdefer stdout.close(zio);
-    var stderr = try std.Io.Dir.createFileAbsolute(zio, stderr_file, .{ .truncate = true });
-    errdefer stderr.close(zio);
+    var output = try verified.dir.createFile(zio, output_name, .{
+        .exclusive = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
+    errdefer {
+        output.close(zio);
+        // Best-effort cleanup of sibling files if a later creation fails.
+        verified.dir.deleteFile(zio, output_name) catch {};
+    }
+    var stdout = try verified.dir.createFile(zio, stdout_name, .{
+        .exclusive = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
+    errdefer {
+        stdout.close(zio);
+        // Best-effort cleanup of sibling files if a later creation fails.
+        verified.dir.deleteFile(zio, stdout_name) catch {};
+    }
+    const stderr = try verified.dir.createFile(zio, stderr_name, .{
+        .exclusive = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
 
     return .{
         .output_file = output_file,
@@ -2386,21 +2469,17 @@ fn artifactName(
     return fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
 }
 
-fn artifactPath(alloc: Allocator, dir: []const u8, stem: []const u8, suffix: []const u8) ![]u8 {
-    const name = try fmt_rt.allocPrint(alloc, "{s}{s}", .{ stem, suffix });
-    defer alloc.free(name);
-    return std.Io.Dir.path.join(alloc, &.{ dir, name });
-}
-
 fn fallbackCommandArtifactDir(alloc: Allocator) ![]u8 {
-    const temp_root = io_mod.getenv("TMPDIR") orelse "/tmp";
-    const pid_text = try fmt_rt.allocPrint(alloc, "{d}", .{currentProcessId()});
-    defer alloc.free(pid_text);
-    return std.Io.Dir.path.join(alloc, &.{ temp_root, command_artifact_fallback_dir_name, pid_text });
+    return fallbackCommandArtifactDirIn(alloc, io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp");
 }
 
-fn currentProcessId() u64 {
-    return @intCast(std.c.getpid());
+fn fallbackCommandArtifactDirIn(alloc: Allocator, temp_root: []const u8) ![]u8 {
+    var nonce: [16]u8 = undefined;
+    io_mod.getIo().random(&nonce);
+    const nonce_hex = std.fmt.bytesToHex(nonce, .lower);
+    const leaf = try fmt_rt.allocPrint(alloc, "{s}-{s}", .{ command_artifact_fallback_dir_name, &nonce_hex });
+    defer alloc.free(leaf);
+    return std.Io.Dir.path.join(alloc, &.{ temp_root, leaf });
 }
 
 fn elapsedMs(started_ms: i64, finished_ms: i64) u64 {
@@ -3321,16 +3400,20 @@ fn formatCollectedOutput(alloc: Allocator, command: []const u8, cwd: []const u8,
 }
 
 fn formatCollectedOutputValue(alloc: Allocator, command: []const u8, cwd: []const u8, result: CollectedProcess) !command_contract.RunCommandResult {
-    if (result.output_file == null) return formatOutputWithStatus(
-        alloc,
-        command,
-        cwd,
-        result.status,
-        result.stdout,
-        result.stderr,
-        result.duration_ms,
-        result.output_incomplete,
-    );
+    if (result.output_file == null and !result.truncated) {
+        var formatted = try formatOutputWithStatus(
+            alloc,
+            command,
+            cwd,
+            result.status,
+            result.stdout,
+            result.stderr,
+            result.duration_ms,
+            result.output_incomplete,
+        );
+        formatted.cancelled = result.cancelled;
+        return formatted;
+    }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -5501,6 +5584,121 @@ test "large stderr writes command artifact and returns bounded preview" {
     const artifact = try readAbsoluteFile(alloc, stderr_path, 128);
     defer alloc.free(artifact);
     try std.testing.expectEqualStrings(output_text, artifact);
+}
+
+test "overflow and cancellation without artifact destination create no files and keep preview and cancelled status" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "tmpdir");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const tmpdir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "tmpdir");
+    defer alloc.free(tmpdir_path);
+
+    const previous_env = io_mod.environMap();
+    defer if (previous_env) |prev| io_mod.setEnvironMap(prev) else io_mod.resetEnvironForTest();
+    var env = try io_mod.cloneEnvironMap(alloc);
+    defer env.deinit();
+    try env.put("TMPDIR", tmpdir_path);
+    io_mod.setEnvironMap(&env);
+
+    // Overflow emits bounded preview and creates zero files.
+    const overflow = try executeCommand(.{
+        .max_command_output_bytes = 16,
+    }, alloc, "printf 'HEAD-1234567890-TAIL'", workspace);
+    defer alloc.free(overflow.output);
+    try std.testing.expect(std.mem.find(u8, overflow.output, "truncated=true\n") != null);
+    try std.testing.expect(std.mem.find(u8, overflow.output, "<stdout>\nHEAD\n[... 12 bytes truncated ...]\nTAIL\n</stdout>\n") != null);
+    try std.testing.expect(metadataField(overflow.output, "output_file=") == null);
+    try std.testing.expect(overflow.command_result.?.truncated);
+    try std.testing.expect(overflow.command_result.?.output_file == null);
+
+    // Below-cap cancellation preserves `cancelled = true` and creates zero files.
+    var cancel = std.atomic.Value(bool).init(false);
+    var trigger = CancelAfterOutput{ .flag = &cancel, .needle = "CANCEL-NO-FILE" };
+    const cancelled = try executeCommand(.{
+        .max_command_output_bytes = 4096,
+        .cancel_flag = &cancel,
+        .output_chunk_ctx = @ptrCast(&trigger),
+        .on_output_chunk = CancelAfterOutput.onChunk,
+    }, alloc, "trap 'exit 0' TERM; printf 'CANCEL-NO-FILE\\n'; while :; do :; done", workspace);
+    defer alloc.free(cancelled.output);
+    try std.testing.expect(trigger.seen);
+    try std.testing.expect(cancelled.cancelled);
+    try std.testing.expect(cancelled.command_result.?.output_file == null);
+
+    var tmpdir = try tmp.dir.openDir(io_mod.getIo(), "tmpdir", .{ .iterate = true });
+    defer tmpdir.close(io_mod.getIo());
+    var it = tmpdir.iterate();
+    try std.testing.expect((try it.next(io_mod.getIo())) == null);
+}
+
+test "fallback command artifact dir uses absolute TMPDIR, random nonce, and private permissions" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const previous_env = io_mod.environMap();
+    defer if (previous_env) |prev| io_mod.setEnvironMap(prev) else io_mod.resetEnvironForTest();
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+
+    for ([_][]const u8{ "", "relative/tmp" }) |bad| {
+        try env.put("TMPDIR", bad);
+        const dir = try fallbackCommandArtifactDir(alloc);
+        defer alloc.free(dir);
+        try std.testing.expect(std.mem.startsWith(u8, dir, "/tmp/fx-command-output-"));
+        try std.testing.expectEqual("/tmp/fx-command-output-".len + 32, dir.len);
+    }
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Pre-existing shared `fx-command-output` dir (0755) must not be used.
+    try tmp.dir.createDir(io_mod.getIo(), command_artifact_fallback_dir_name, .fromMode(0o755));
+    const abs_tmp = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(abs_tmp);
+    try env.put("TMPDIR", abs_tmp);
+
+    const first_dir = try fallbackCommandArtifactDir(alloc);
+    defer alloc.free(first_dir);
+    const second_dir = try fallbackCommandArtifactDir(alloc);
+    defer alloc.free(second_dir);
+    try std.testing.expect(std.mem.startsWith(u8, first_dir, abs_tmp));
+    try std.testing.expect(!std.mem.eql(u8, first_dir, second_dir));
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A regular file as preferred_dir forces the fallback path.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "blocker", .data = "x" });
+    const blocker = try std.Io.Dir.path.join(arena, &.{ abs_tmp, "blocker" });
+    var artifact = try createCommandArtifact(arena, null, blocker);
+    defer artifact.close();
+
+    const artifact_parent = std.Io.Dir.path.dirname(artifact.output_file).?;
+    try std.testing.expect(std.mem.startsWith(u8, artifact_parent, abs_tmp));
+    try std.testing.expect(std.mem.startsWith(u8, std.Io.Dir.path.basename(artifact_parent), "fx-command-output-"));
+    var opened_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), artifact_parent, .{});
+    defer opened_dir.close(io_mod.getIo());
+    const dir_stat = try opened_dir.stat(io_mod.getIo());
+    try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(dir_stat.permissions.toMode() & 0o777)));
+    const file_stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), artifact.output_file, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(file_stat.permissions.toMode() & 0o777)));
+
+    // Missing TMPDIR falls back to /tmp without failing.
+    const missing_tmp = try std.Io.Dir.path.join(arena, &.{ abs_tmp, "does-not-exist" });
+    try env.put("TMPDIR", missing_tmp);
+    var tmp_artifact = try createCommandArtifact(arena, null, blocker);
+    const tmp_parent = std.Io.Dir.path.dirname(tmp_artifact.output_file).?;
+    defer {
+        tmp_artifact.close();
+        // Clean up the test fallback directory created inside /tmp.
+        std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_parent) catch {};
+    }
+    try std.testing.expect(std.mem.startsWith(u8, tmp_parent, "/tmp/fx-command-output-"));
 }
 
 const FailFirstCommandArtifactSync = struct {
