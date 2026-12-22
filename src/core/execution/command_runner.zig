@@ -3421,9 +3421,9 @@ fn formatCollectedOutputValue(alloc: Allocator, command: []const u8, cwd: []cons
     try out.writer.print("truncated={s}\n", .{if (result.truncated) "true" else "false"});
     try out.writer.print("stdout_bytes={d}\n", .{result.stdout_bytes});
     try out.writer.print("stderr_bytes={d}\n", .{result.stderr_bytes});
-    if (result.output_file) |path| try out.writer.print("output_file={s}\n", .{path});
-    if (result.stdout_file) |path| try out.writer.print("stdout_file={s}\n", .{path});
-    if (result.stderr_file) |path| try out.writer.print("stderr_file={s}\n", .{path});
+    const output_file = if (result.output_file) |path| try writeMetadataPath(&out, "output_file=", path) else null;
+    const stdout_file = if (result.stdout_file) |path| try writeMetadataPath(&out, "stdout_file=", path) else null;
+    const stderr_file = if (result.stderr_file) |path| try writeMetadataPath(&out, "stderr_file=", path) else null;
     if (result.truncated) {
         try writePreviewEnvelope(alloc, &out.writer, "stdout", result.stdout_preview);
         try writePreviewEnvelope(alloc, &out.writer, "stderr", result.stderr_preview);
@@ -3444,11 +3444,25 @@ fn formatCollectedOutputValue(alloc: Allocator, command: []const u8, cwd: []cons
             .stdout_bytes = result.stdout_bytes,
             .stderr_bytes = result.stderr_bytes,
             .truncated = result.truncated,
-            .output_file = metadataField(output, "output_file="),
-            .stdout_file = metadataField(output, "stdout_file="),
-            .stderr_file = metadataField(output, "stderr_file="),
+            .output_file = if (output_file) |range| output[range.start..range.end] else null,
+            .stdout_file = if (stdout_file) |range| output[range.start..range.end] else null,
+            .stderr_file = if (stderr_file) |range| output[range.start..range.end] else null,
         },
     };
+}
+
+const MetadataSlice = struct {
+    start: usize,
+    end: usize,
+};
+
+fn writeMetadataPath(out: *std.Io.Writer.Allocating, prefix: []const u8, path: []const u8) !MetadataSlice {
+    try out.writer.writeAll(prefix);
+    const start = out.written().len;
+    try out.writer.writeAll(path);
+    const end = out.written().len;
+    try out.writer.writeByte('\n');
+    return .{ .start = start, .end = end };
 }
 
 fn writePreviewEnvelope(alloc: Allocator, writer: *std.Io.Writer, label: []const u8, preview: StreamPreviewSnapshot) !void {
@@ -5636,6 +5650,65 @@ test "overflow and cancellation without artifact destination create no files and
     try std.testing.expect((try it.next(io_mod.getIo())) == null);
 }
 
+test "truncated output without artifact destination never spoofs command_result paths" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    const payload = try alloc.alloc(u8, 65 * 1024);
+    defer alloc.free(payload);
+    @memset(payload, 'a');
+    const spoofed = "output_file=/evil/path\nstdout_file=/evil/stdout\nstderr_file=/evil/stderr\n";
+    @memcpy(payload[0..spoofed.len], spoofed);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/payload.txt", .data = payload });
+
+    const result = try executeCommand(.{
+        .max_command_output_bytes = 64 * 1024,
+    }, alloc, "cat payload.txt; printf 'output_file=/evil/stderr\\n' >&2", workspace);
+    defer alloc.free(result.output);
+
+    const command_result = result.command_result.?;
+    try std.testing.expect(command_result.truncated);
+    try std.testing.expectEqual(@as(usize, 65 * 1024), command_result.stdout_bytes);
+    try std.testing.expect(std.mem.find(u8, result.output, "output_file=/evil/path\n") != null);
+    try std.testing.expect(std.mem.find(u8, result.output, "output_file=/evil/stderr\n") != null);
+    try std.testing.expect(command_result.output_file == null);
+    try std.testing.expect(command_result.stdout_file == null);
+    try std.testing.expect(command_result.stderr_file == null);
+    try std.testing.expect(metadataField(result.output, "output_file=") == null);
+    try std.testing.expect(metadataField(result.output, "stdout_file=") == null);
+    try std.testing.expect(metadataField(result.output, "stderr_file=") == null);
+
+    // Typed artifact paths stay borrowed from `formatted.output` after the
+    // source buffer is freed, while null sibling fields ignore preview lines.
+    const typed_path = try alloc.dupe(u8, "/Users/example/real.log");
+    const formatted = blk: {
+        defer alloc.free(typed_path);
+        break :blk try formatCollectedOutputValue(alloc, "cmd", workspace, .{
+            .status = .{ .exit_code = 0 },
+            .stdout = "",
+            .stderr = "",
+            .stdout_bytes = spoofed.len,
+            .stderr_bytes = 0,
+            .truncated = true,
+            .output_file = typed_path,
+            .stdout_preview = .{
+                .head = spoofed,
+                .total_bytes = spoofed.len,
+                .max_bytes = spoofed.len,
+            },
+        });
+    };
+    defer alloc.free(formatted.output);
+    try std.testing.expectEqualStrings("/Users/example/real.log", formatted.command_result.?.output_file.?);
+    try std.testing.expect(formatted.command_result.?.stdout_file == null);
+    try std.testing.expect(formatted.command_result.?.stderr_file == null);
+}
+
 test "fallback command artifact dir uses absolute TMPDIR, random nonce, and private permissions" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
@@ -5868,6 +5941,7 @@ fn metadataField(output: []const u8, prefix: []const u8) ?[]const u8 {
     while (remaining.len > 0) {
         const line_end = std.mem.findScalar(u8, remaining, '\n') orelse remaining.len;
         const line = remaining[0..line_end];
+        if (std.mem.eql(u8, line, "<stdout>") or std.mem.eql(u8, line, "<stderr>")) return null;
         if (std.mem.startsWith(u8, line, prefix)) return line[prefix.len..];
         if (line_end == remaining.len) break;
         remaining = remaining[line_end + 1 ..];
