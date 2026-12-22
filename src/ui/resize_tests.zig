@@ -2884,15 +2884,25 @@ test "live TUI tail shows partial words, ten bold words, live rewrap, and preser
         try applyProvisionalTail(&h, &processor);
         try h.renderTranscriptFrame();
         try h.flush();
+        // On a live unfinished line (`LastLine.live`), orphan avoidance stays
+        // off so `"gamma"` stays on row 1 instead of bouncing down to join
+        // `"delta"` while more words may still stream (UI-3.6; see
+        // "a live provisional tail does not bounce an already-placed word").
         const wrapped_first = try findRowContaining(&h, "alpha beta");
-        try expectRowTrimmedEquals(&h, wrapped_first, "  alpha beta");
-        try expectRowTrimmedEquals(&h, wrapped_first + 1, "  gamma delta");
+        try expectRowTrimmedEquals(&h, wrapped_first, "  alpha beta gamma");
+        try expectRowTrimmedEquals(&h, wrapped_first + 1, "  delta");
+        var first_buf: std.ArrayList(u8) = .empty;
+        defer first_buf.deinit(h.alloc);
+        try h.vt.rowText(wrapped_first, &first_buf);
+        const gamma_at = std.mem.find(u8, first_buf.items, "gamma") orelse return error.TestMissingPlainWord;
+        const gamma_cell = h.vt.cellAt(wrapped_first, @intCast(gamma_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(gamma_cell.codepoint == 'g' and gamma_cell.style.eql(.{}));
         var second_buf: std.ArrayList(u8) = .empty;
         defer second_buf.deinit(h.alloc);
         try h.vt.rowText(wrapped_first + 1, &second_buf);
-        const gamma_at = std.mem.find(u8, second_buf.items, "gamma") orelse return error.TestMissingPlainWord;
-        const gamma_cell = h.vt.cellAt(wrapped_first + 1, @intCast(gamma_at + 1)) orelse return error.TestMissingCell;
-        try std.testing.expect(gamma_cell.codepoint == 'g' and gamma_cell.style.eql(.{}));
+        const delta_at = std.mem.find(u8, second_buf.items, "delta") orelse return error.TestMissingPlainWord;
+        const delta_cell = h.vt.cellAt(wrapped_first + 1, @intCast(delta_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(delta_cell.codepoint == 'd' and delta_cell.style.eql(.{}));
     }
 
     // Open wrap mode (fx ask) still holds the last two words of an open line.
