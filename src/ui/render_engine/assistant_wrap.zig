@@ -216,7 +216,10 @@ const RowStarts = struct {
 
 /// How many steps the wrap's loop has taken in tests, so a test can pin how
 /// much work a wrap does without reading a clock (`RULES.md` R7.3).
-threadlocal var test_wrap_steps: usize = 0;
+pub threadlocal var test_wrap_steps: usize = 0;
+/// How many output bytes the clean-checkpoint non-newline check has scanned in
+/// tests, so a test can verify each emitted byte is examined at most once.
+pub threadlocal var test_checkpoint_scan_bytes: usize = 0;
 /// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
 threadlocal var test_line_start_steps: usize = 0;
 /// How many tab spans `RowTabs.add` has started in tests.
@@ -254,8 +257,13 @@ fn wrapAssistantTextWithBaseGutter(
     last_line: LastLine,
     row_limit: ?usize,
 ) ![]u8 {
-    return wrapAssistantTextFromRow(alloc, text, requested_cols, base_gutter, too_wide, literal, checkpoint, finalized_prefix_bytes, source_map, last_line, row_limit, false);
+    return wrapAssistantTextFromRow(alloc, text, requested_cols, base_gutter, too_wide, literal, checkpoint, finalized_prefix_bytes, source_map, last_line, row_limit, false, null, false);
 }
+
+const WrapCheckpoint = struct {
+    source_end: usize = 0,
+    output_end: usize = 0,
+};
 
 /// `wrapAssistantTextWithBaseGutter`, where `first_row_has_word` says that
 /// the first row goes on from a row of the same line with a word on it, as
@@ -274,6 +282,8 @@ fn wrapAssistantTextFromRow(
     last_line: LastLine,
     row_limit: ?usize,
     first_row_has_word: bool,
+    clean_checkpoint: ?*WrapCheckpoint,
+    had_non_newline_before: bool,
 ) ![]u8 {
     const cols = @min(requested_cols, max_wrap_cols);
     const literal_command = literal != .prose;
@@ -328,6 +338,8 @@ fn wrapAssistantTextFromRow(
     defer row_tabs.deinit(alloc);
     var has_word_on_row = first_row_has_word;
     var row_has_content = false;
+    var has_non_newline_output = had_non_newline_before;
+    var non_newline_checked: usize = 0;
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
     var drop_blank: BlankDrop = .{};
@@ -423,7 +435,23 @@ fn wrapAssistantTextFromRow(
             try out.append(alloc, ch);
             col = base_gutter + 1;
             i += 1;
-            if (ch == '\n') try row_starts.add(alloc, i);
+            if (ch == '\n') {
+                try row_starts.add(alloc, i);
+                if (clean_checkpoint) |cp| {
+                    if (!has_non_newline_output) {
+                        const checked = @min(non_newline_checked, out.items.len);
+                        if (out.items.len > checked) {
+                            const unchecked = out.items[checked..];
+                            if (builtin.is_test) test_checkpoint_scan_bytes += unchecked.len;
+                            has_non_newline_output = std.mem.findNone(u8, unchecked, "\n") != null;
+                            non_newline_checked = out.items.len;
+                        }
+                    }
+                    if (!sgr.isActive() and hyperlink == null and has_non_newline_output) {
+                        cp.* = .{ .source_end = i, .output_end = out.items.len };
+                    }
+                }
+            }
             if (finalized_prefix_bytes) |bytes| {
                 if (i == finalized_source_end) bytes.* = out.items.len;
             }
@@ -879,6 +907,168 @@ pub fn wrapTranscriptAssistantTextWithFinalityInterruptible(
     };
 }
 
+/// Incremental wrap cache for a single growing committed `.assistant_turn`
+/// entry. Reuses the wrapped output across appends at clean line boundaries
+/// (default SGR, no active hyperlink, non-empty prior content) and returns an
+/// exact copy when the turn finishes unchanged (e.g. when `turn_summary` is
+/// appended). Every reuse is verified by a content hash.
+pub const AssistantWrapCache = struct {
+    entry_id: u32 = 0,
+    cols: u16 = 0,
+    input_len: usize = 0,
+    input_hash: u64 = 0,
+    finalized_prefix_bytes: usize = 0,
+    checkpoint_source_end: usize = 0,
+    checkpoint_source_hash: u64 = 0,
+    checkpoint_output_end: usize = 0,
+    wrapped_bytes: []u8 = &.{},
+    alloc: ?Allocator = null,
+    last_wrap_reused: bool = false,
+
+    pub fn deinit(self: *AssistantWrapCache) void {
+        self.clear();
+    }
+
+    pub fn clear(self: *AssistantWrapCache) void {
+        if (self.alloc) |alloc| {
+            if (self.wrapped_bytes.len > 0) alloc.free(self.wrapped_bytes);
+        }
+        self.* = .{};
+    }
+
+    pub fn wrapInterruptible(
+        self: *AssistantWrapCache,
+        alloc: Allocator,
+        entry_id: u32,
+        text: []const u8,
+        cols: u16,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !TranscriptAssistantWrap {
+        self.last_wrap_reused = false;
+        if (text.len == 0 or cols == 0) {
+            return wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, text, cols, checkpoint, .closed);
+        }
+        // Exact hit: entry did not change since last preparation (e.g. turn end).
+        if (self.alloc != null and self.entry_id == entry_id and self.cols == cols and
+            self.input_len == text.len and std.hash.Wyhash.hash(0, text) == self.input_hash)
+        {
+            const duped = try alloc.dupe(u8, self.wrapped_bytes);
+            self.last_wrap_reused = true;
+            return .{
+                .bytes = duped,
+                .finalized_prefix_bytes = self.finalized_prefix_bytes,
+            };
+        }
+        // Incremental append hit: only wrap the suffix after the last clean line boundary.
+        if (self.alloc != null and self.entry_id == entry_id and self.cols == cols and
+            self.checkpoint_source_end > 0 and self.checkpoint_source_end <= text.len and
+            self.checkpoint_output_end <= self.wrapped_bytes.len and
+            std.hash.Wyhash.hash(0, text[0..self.checkpoint_source_end]) == self.checkpoint_source_hash)
+        {
+            const suffix_text = text[self.checkpoint_source_end..];
+            var suffix_finalized: usize = 0;
+            var suffix_cp: WrapCheckpoint = .{};
+            const suffix_bytes = try wrapAssistantTextFromRow(
+                alloc,
+                suffix_text,
+                cols,
+                gutterWidth(cols),
+                .question_mark,
+                .prose,
+                checkpoint,
+                &suffix_finalized,
+                null,
+                .closed,
+                null,
+                false,
+                &suffix_cp,
+                true,
+            );
+            defer alloc.free(suffix_bytes);
+
+            const prefix = self.wrapped_bytes[0..self.checkpoint_output_end];
+            const combined = try alloc.alloc(u8, prefix.len + suffix_bytes.len);
+            errdefer alloc.free(combined);
+            @memcpy(combined[0..prefix.len], prefix);
+            @memcpy(combined[prefix.len..], suffix_bytes);
+
+            const finalized = if (suffix_finalized > 0) prefix.len + suffix_finalized else prefix.len;
+            const next_cp: WrapCheckpoint = if (suffix_cp.source_end > 0) .{
+                .source_end = self.checkpoint_source_end + suffix_cp.source_end,
+                .output_end = prefix.len + suffix_cp.output_end,
+            } else .{
+                .source_end = self.checkpoint_source_end,
+                .output_end = self.checkpoint_output_end,
+            };
+            try self.store(alloc, entry_id, cols, text, combined, finalized, next_cp);
+            self.last_wrap_reused = true;
+            return .{
+                .bytes = combined,
+                .finalized_prefix_bytes = finalized,
+            };
+        }
+
+        // Cache miss: wrap whole entry and record clean line boundary for next append.
+        var finalized_prefix_bytes: usize = 0;
+        var cp: WrapCheckpoint = .{};
+        const bytes = try wrapAssistantTextFromRow(
+            alloc,
+            text,
+            cols,
+            gutterWidth(cols),
+            .question_mark,
+            .prose,
+            checkpoint,
+            &finalized_prefix_bytes,
+            null,
+            .closed,
+            null,
+            false,
+            &cp,
+            false,
+        );
+        errdefer alloc.free(bytes);
+        try self.store(alloc, entry_id, cols, text, bytes, finalized_prefix_bytes, cp);
+        return .{
+            .bytes = bytes,
+            .finalized_prefix_bytes = finalized_prefix_bytes,
+        };
+    }
+
+    fn store(
+        self: *AssistantWrapCache,
+        alloc: Allocator,
+        entry_id: u32,
+        cols: u16,
+        text: []const u8,
+        wrapped: []const u8,
+        finalized_prefix_bytes: usize,
+        cp: WrapCheckpoint,
+    ) !void {
+        const owned = try alloc.dupe(u8, wrapped);
+        const input_hash = std.hash.Wyhash.hash(0, text);
+        const cp_hash = if (cp.source_end == text.len)
+            input_hash
+        else if (cp.source_end > 0)
+            std.hash.Wyhash.hash(0, text[0..cp.source_end])
+        else
+            0;
+        self.clear();
+        self.* = .{
+            .entry_id = entry_id,
+            .cols = cols,
+            .input_len = text.len,
+            .input_hash = input_hash,
+            .finalized_prefix_bytes = finalized_prefix_bytes,
+            .checkpoint_source_end = cp.source_end,
+            .checkpoint_source_hash = cp_hash,
+            .checkpoint_output_end = cp.output_end,
+            .wrapped_bytes = owned,
+            .alloc = alloc,
+        };
+    }
+};
+
 const RetentionSourceMap = struct {
     pub const Point = struct { source: usize, rendered: usize };
     rows: std.ArrayList(usize) = .empty,
@@ -1035,6 +1225,8 @@ pub fn wrapLiteralToolOutputFromRowInterruptible(
         .closed,
         null,
         first_row_has_word,
+        null,
+        false,
     );
 }
 

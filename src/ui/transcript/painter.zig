@@ -2810,6 +2810,8 @@ fn oracleFullFeed(bytes: []const u8, cols: u16, raw_offset: usize) !OracleFeed {
     // ones whether the feed was made before or not.
     var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer scratch.deinit();
+    const counted = vt_emulator.test_fed_bytes;
+    defer vt_emulator.test_fed_bytes = counted;
     const full = try prepareControlBoundary(scratch.allocator(), bytes, cols, raw_offset);
     const arena = oracle_feed_arena.allocator();
     const feed: OracleFeed = .{
@@ -3367,16 +3369,40 @@ test "document append preparation preserves presentation boundaries" {
 
 pub const PreparedResumeDocumentAppend = struct {
     bytes: []u8 = &.{},
+    document_len: usize = 0,
     start_pending_wrap: bool = false,
     endpoint_resume_bytes: []u8 = &.{},
     endpoint_pending_wrap: bool = false,
     endpoint_cursor_col: u16 = 1,
+    checkpoint_resume_bytes: []u8 = &.{},
+    checkpoint_pending_wrap: bool = false,
+    checkpoint_cursor_col: u16 = 1,
+    checkpoint_captured: bool = false,
+    skip: ?render_engine.frame_scroll_plan.DocumentSkip = null,
+
+    pub fn document(self: PreparedResumeDocumentAppend) []const u8 {
+        return self.bytes[0..self.document_len];
+    }
 
     pub fn deinit(self: *PreparedResumeDocumentAppend, alloc: Allocator) void {
         if (self.bytes.len > 0) alloc.free(self.bytes);
         if (self.endpoint_resume_bytes.len > 0) alloc.free(self.endpoint_resume_bytes);
+        if (self.checkpoint_resume_bytes.len > 0) alloc.free(self.checkpoint_resume_bytes);
         self.* = undefined;
     }
+};
+
+const ResumeDocumentAppendOptions = struct {
+    /// Optional raw byte offset inside `(raw_start, raw_end)` where the caller
+    /// wants the presentation boundary snapshotted (e.g. the new viewport top)
+    /// so the next frame's screen proof starts there without re-feeding.
+    checkpoint_offset: ?usize = null,
+    /// Optional raw byte offset inside `(raw_start, raw_end)` ending the
+    /// scrolled-off prefix that `DocumentSkip` may omit from downstream VT grids.
+    skip_end_raw: ?usize = null,
+    /// Terminal height required to guarantee the rows after `skip_end_raw`
+    /// scroll every skipped row off the screen.
+    screen_rows: ?u16 = null,
 };
 
 pub fn prepareResumeDocumentAppend(
@@ -3388,6 +3414,39 @@ pub fn prepareResumeDocumentAppend(
     close_endpoint: bool,
     start: PresentationBoundary,
     materialize_bytes: bool,
+) !PreparedResumeDocumentAppend {
+    return prepareResumeDocumentAppendWithOptions(
+        alloc,
+        bytes,
+        cols,
+        raw_start,
+        raw_end,
+        close_endpoint,
+        start,
+        materialize_bytes,
+        .{},
+    );
+}
+
+fn canStartAppendSkip(state: vt_emulator.Grid) bool {
+    return state.appliesNextByteAtOnce() and
+        state.cursor_col == 1 and
+        !state.pending_wrap and
+        state.autowrap and
+        state.current_style.eql(.{}) and
+        state.active_hyperlink_params.len == 0;
+}
+
+pub fn prepareResumeDocumentAppendWithOptions(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_start: usize,
+    raw_end: usize,
+    close_endpoint: bool,
+    start: PresentationBoundary,
+    materialize_bytes: bool,
+    options: ResumeDocumentAppendOptions,
 ) !PreparedResumeDocumentAppend {
     if (raw_start > raw_end or raw_end > bytes.len) {
         return error.InvalidTranscriptTransition;
@@ -3401,9 +3460,120 @@ pub fn prepareResumeDocumentAppend(
         start.pending_wrap,
     );
 
-    const raw_bytes = bytes[raw_start..raw_end];
-    try state.feed(raw_bytes);
+    const checkpoint_target: ?usize = if (options.checkpoint_offset) |offset|
+        if (offset > raw_start and offset < raw_end) offset else null
+    else
+        null;
+    const skip_end_target: ?usize = if (materialize_bytes and options.screen_rows != null)
+        if (options.skip_end_raw) |offset|
+            if (offset > raw_start and offset < raw_end) offset else null
+        else
+            null
+    else
+        null;
+
+    var checkpoint_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer checkpoint_writer.deinit();
+    var checkpoint_cursor_col: u16 = 1;
+    var checkpoint_pending_wrap = false;
+    var checkpoint_captured = false;
+
+    const Feeder = struct {
+        state: *vt_emulator.Grid,
+        bytes: []const u8,
+        cursor: usize,
+        checkpoint_target: ?usize,
+        checkpoint_writer: *std.Io.Writer.Allocating,
+        checkpoint_cursor_col: *u16,
+        checkpoint_pending_wrap: *bool,
+        checkpoint_captured: *bool,
+
+        fn feedTo(self: *@This(), target: usize, advances: ?*u32) !void {
+            if (target <= self.cursor) return;
+            if (self.checkpoint_target) |cp| {
+                if (!self.checkpoint_captured.* and cp > self.cursor and cp <= target) {
+                    try self.feedChunk(self.bytes[self.cursor..cp], advances);
+                    if (self.state.atControlSequenceBoundary()) {
+                        try self.state.writePresentationResume(&self.checkpoint_writer.writer);
+                        self.checkpoint_cursor_col.* = self.state.cursor_col;
+                        self.checkpoint_pending_wrap.* = self.state.pending_wrap;
+                        self.checkpoint_captured.* = true;
+                    }
+                    self.cursor = cp;
+                }
+            }
+            if (self.cursor < target) {
+                try self.feedChunk(self.bytes[self.cursor..target], advances);
+                self.cursor = target;
+            }
+        }
+
+        fn feedChunk(self: *@This(), chunk: []const u8, advances: ?*u32) !void {
+            if (advances) |count| {
+                try feedCountingAdvances(self.state, chunk, count);
+            } else {
+                try self.state.feed(chunk);
+            }
+        }
+    };
+
+    var feeder = Feeder{
+        .state = &state,
+        .bytes = bytes,
+        .cursor = raw_start,
+        .checkpoint_target = checkpoint_target,
+        .checkpoint_writer = &checkpoint_writer,
+        .checkpoint_cursor_col = &checkpoint_cursor_col,
+        .checkpoint_pending_wrap = &checkpoint_pending_wrap,
+        .checkpoint_captured = &checkpoint_captured,
+    };
+
+    var skip_start_raw: ?usize = null;
+    var skip_end_raw: usize = 0;
+    var skip_rows: u32 = 0;
+    var after_rows: u32 = 0;
+    var skip_valid = false;
+    var skip_resume_writer: std.Io.Writer.Allocating = .init(alloc);
+    defer skip_resume_writer.deinit();
+
+    if (skip_end_target) |skip_end| {
+        if (canStartAppendSkip(state)) {
+            skip_start_raw = raw_start;
+        } else {
+            var search = raw_start;
+            var attempts: usize = 0;
+            while (search < skip_end and attempts < 8) : (attempts += 1) {
+                const rel_nl = std.mem.findScalar(u8, bytes[search..skip_end], '\n') orelse break;
+                const next_line = search + rel_nl + 1;
+                try feeder.feedTo(next_line, null);
+                if (canStartAppendSkip(state)) {
+                    skip_start_raw = next_line;
+                    break;
+                }
+                search = next_line;
+            }
+        }
+        if (skip_start_raw) |skip_start| {
+            if (skip_start < skip_end and std.mem.find(u8, bytes[skip_start..skip_end], "\x1b]8;") == null) {
+                try feeder.feedTo(skip_end, &skip_rows);
+                if (skip_rows > 0 and skip_rows <= std.math.maxInt(u16) and
+                    state.appliesNextByteAtOnce() and state.autowrap and
+                    state.cursor_col == 1 and !state.pending_wrap and
+                    state.active_hyperlink_params.len == 0)
+                {
+                    try state.writePresentationResume(&skip_resume_writer.writer);
+                    skip_end_raw = skip_end;
+                    skip_valid = true;
+                }
+            }
+        }
+    }
+
+    try feeder.feedTo(raw_end, if (skip_valid) &after_rows else null);
     if (!state.atControlSequenceBoundary()) return error.InvalidTranscriptTransition;
+    if (skip_valid and after_rows < options.screen_rows.?) skip_valid = false;
+
+    const raw_bytes = bytes[raw_start..raw_end];
 
     var resume_writer: std.Io.Writer.Allocating = .init(alloc);
     defer resume_writer.deinit();
@@ -3416,10 +3586,16 @@ pub fn prepareResumeDocumentAppend(
         .start_pending_wrap = start.pending_wrap,
         .endpoint_pending_wrap = state.pending_wrap,
         .endpoint_cursor_col = state.cursor_col,
+        .checkpoint_pending_wrap = checkpoint_pending_wrap,
+        .checkpoint_cursor_col = checkpoint_cursor_col,
+        .checkpoint_captured = checkpoint_captured,
     };
     errdefer result.deinit(alloc);
     if (resume_writer.written().len > 0) {
         result.endpoint_resume_bytes = try resume_writer.toOwnedSlice();
+    }
+    if (checkpoint_captured and checkpoint_writer.written().len > 0) {
+        result.checkpoint_resume_bytes = try checkpoint_writer.toOwnedSlice();
     }
     const steady_bytes = steady_writer.written();
     const parts = [_][]const u8{ start.resume_bytes, raw_bytes, steady_bytes };
@@ -3437,15 +3613,22 @@ pub fn prepareResumeDocumentAppend(
         (start.resume_bytes.len > 0 or steady_bytes.len > 0 or
             std.mem.findScalar(u8, raw_bytes, '\n') != null))
     {
-        result.bytes = try alloc.alloc(
-            u8,
-            start.resume_bytes.len + raw_bytes.len + steady_bytes.len +
-                extra_carriage_returns,
-        );
+        const doc_len = start.resume_bytes.len + raw_bytes.len + steady_bytes.len + extra_carriage_returns;
+        const skip_resume = if (skip_valid) skip_resume_writer.written() else &.{};
+        result.bytes = try alloc.alloc(u8, doc_len + skip_resume.len);
+        result.document_len = doc_len;
         var offset: usize = 0;
         previous_was_carriage_return = false;
-        for (parts) |part| {
-            for (part) |byte| {
+        const rel_skip_start = if (skip_valid) skip_start_raw.? - raw_start else 0;
+        const rel_skip_end = if (skip_valid) skip_end_raw - raw_start else 0;
+        var mat_skip_start: usize = 0;
+        var mat_skip_end: usize = 0;
+        for (parts, 0..) |part, part_index| {
+            for (part, 0..) |byte, byte_index| {
+                if (skip_valid and part_index == 1) {
+                    if (byte_index == rel_skip_start) mat_skip_start = offset;
+                    if (byte_index == rel_skip_end) mat_skip_end = offset;
+                }
                 if (byte == '\n' and !previous_was_carriage_return) {
                     result.bytes[offset] = '\r';
                     offset += 1;
@@ -3454,6 +3637,21 @@ pub fn prepareResumeDocumentAppend(
                 offset += 1;
                 previous_was_carriage_return = byte == '\r';
             }
+            if (skip_valid and part_index == 1 and rel_skip_end == part.len) {
+                mat_skip_end = offset;
+            }
+        }
+        std.debug.assert(offset == doc_len);
+        if (skip_valid) {
+            if (skip_resume.len > 0) @memcpy(result.bytes[doc_len..], skip_resume);
+            result.skip = .{
+                .start = mat_skip_start,
+                .len = mat_skip_end,
+                .rows = @intCast(skip_rows),
+                .rows_after = after_rows,
+                .cols = cols,
+                .resume_bytes = result.bytes[doc_len..],
+            };
         }
     }
     return result;
