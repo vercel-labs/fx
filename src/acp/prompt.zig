@@ -1403,6 +1403,7 @@ const AcpContext = struct {
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
+                .available_fn = availableModelCapabilities,
             },
             .model_override_resolver = .{
                 .context = @ptrCast(self),
@@ -4750,7 +4751,10 @@ fn availableModelCapabilities(
 ) model_capabilities.Capabilities {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = if (ctx.state.active_session) |*active| active else return .{};
-    return ctx.capabilityResolver().available(
+    const resolver = ctx.capabilityResolver();
+    resolver.lockAdoption();
+    defer resolver.unlockAdoption();
+    return resolver.available(
         model,
         ctx.state.cfg.provider_set.select(ctx.routeView(session).provider).fallbackModelCapabilities(model),
     );

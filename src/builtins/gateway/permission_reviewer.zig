@@ -40,6 +40,8 @@ const GatewayConfig = struct {
     cancel_flag: ?*std.atomic.Value(bool) = null,
     /// The session's routing; the review sends what a side request sends.
     routing: model_capabilities.GatewayRouting = .{},
+    /// Optional reasoning effort resolved for the selected reviewer model.
+    reasoning: ?types.ReasoningEffort = null,
     stream_ctx: *anyopaque = @ptrCast(&default_stream_ctx),
     stream_fn: StreamFn = streamGatewayReviewer,
 };
@@ -86,9 +88,21 @@ fn reviewGatewayWithStream(
         .chat_url = input.endpoint,
         .cancel_flag = input.cancel_flag,
         .routing = input.gateway_routing,
+        .reasoning = reviewerReasoning(input.available_capabilities, selected),
         .stream_ctx = stream_ctx,
         .stream_fn = stream_fn,
     }, alloc, request, selected);
+}
+
+/// Turns reasoning off when the selected AI Gateway reviewer model lists
+/// `none`; otherwise omits the field so the provider keeps its default.
+fn reviewerReasoning(
+    lookup: ?permission_auto_classifier.AvailableLookup,
+    model: []const u8,
+) ?types.ReasoningEffort {
+    const available = lookup orelse return null;
+    const lowest = model_capabilities.lowestReasoningEffort(available.lookup(model)) orelse return null;
+    return if (lowest.eql(.literal("none"))) lowest else null;
 }
 
 fn selectedReviewerModel(override: []const u8, session_model: []const u8, team: *const token_pass.Team) []const u8 {
@@ -152,6 +166,7 @@ fn buildGatewayReview(
         follow_up,
         target_call_id,
         config.routing.apply(.{
+            .reasoning = config.reasoning,
             .explicit_prefix_caching = true,
             .cache_markers = vercel_model_policy.cacheMarkers(model),
             .single_system_message = vercel_model_policy.singleSystemMessage(model),
@@ -335,6 +350,7 @@ const FakeStream = struct {
     saw_required_tool_payload: bool = true,
     saw_read_tool: bool = false,
     first_offers_decision: bool = false,
+    reasoning_seen: enum { absent, none, other } = .absent,
     deadlines: [2]?std.Io.Clock.Timestamp = .{ null, null },
 
     fn execute(
@@ -357,6 +373,9 @@ const FakeStream = struct {
         self.saw_required_tool_payload = self.saw_required_tool_payload and
             std.mem.find(u8, payload, "permission_decision") != null;
         self.saw_read_tool = self.saw_read_tool or std.mem.find(u8, payload, "\"name\":\"read_prior_result\"") != null;
+        if (std.mem.find(u8, payload, "\"reasoning\":") != null) {
+            self.reasoning_seen = if (std.mem.find(u8, payload, "\"reasoning\":\"none\"") != null) .none else .other;
+        }
         if (self.calls == 0) self.first_offers_decision = std.mem.find(u8, payload, "\"name\":\"permission_decision\"") != null;
         const outcome = self.outcomes[@min(self.calls, self.outcomes.len - 1)];
         self.calls += 1;
@@ -844,4 +863,83 @@ test "a refused review without a body keeps no reason" {
     const attempt = log.last().?;
     try std.testing.expectEqual(@as(u16, 400), attempt.http_status);
     try std.testing.expectEqualStrings("", attempt.gateway_reason.text());
+}
+
+test "gateway reviewer sends reasoning none only when the selected model lists none" {
+    const alloc = std.testing.allocator;
+    const e = types.ReasoningEffort.literal;
+    const Lookup = struct {
+        queried: ?[]const u8 = null,
+
+        fn available(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.queried = model;
+            if (std.mem.eql(u8, model, reviewer_model)) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("high"), e("low"), e("none") }) };
+            }
+            if (std.mem.eql(u8, model, "openai/gpt-5")) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("none"), e("low") }) };
+            }
+            if (std.mem.eql(u8, model, "zai/glm-5.3")) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) };
+            }
+            if (std.mem.eql(u8, model, "openai/minimal-only")) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("minimal"), e("low") }) };
+            }
+            if (std.mem.eql(u8, model, "deepseek/deepseek-v4.1-flash")) {
+                return .{ .reasoning_efforts = .fromSlice(&.{ e("low"), e("high") }) };
+            }
+            return .{};
+        }
+    };
+
+    const cases = [_]struct {
+        override: []const u8,
+        with_lookup: bool,
+        expected_model: []const u8,
+        expect_none: bool,
+    }{
+        .{ .override = "", .with_lookup = true, .expected_model = reviewer_model, .expect_none = true },
+        .{ .override = "zai/glm-5.3", .with_lookup = true, .expected_model = "zai/glm-5.3", .expect_none = false },
+        .{ .override = "openai/minimal-only", .with_lookup = true, .expected_model = "openai/minimal-only", .expect_none = false },
+        .{ .override = "", .with_lookup = false, .expected_model = reviewer_model, .expect_none = false },
+    };
+    for (cases) |case| {
+        var lookup_state: Lookup = .{};
+        const lookup: ?permission_auto_classifier.AvailableLookup = if (case.with_lookup)
+            .{ .context = @ptrCast(&lookup_state), .available_fn = Lookup.available }
+        else
+            null;
+        var fake = FakeStream{ .outcomes = &.{.valid}, .expected_model = case.expected_model };
+        var outcome = try reviewGatewayWithStream(alloc, .{
+            .credential = "tok_test_123",
+            .credential_source = .ai_gateway_api_key,
+            .endpoint = "https://example.test/chat",
+            .reviewer_model = case.override,
+            .available_capabilities = lookup,
+        }, testRequest(), @ptrCast(&fake), FakeStream.execute);
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .valid);
+        try std.testing.expect(fake.saw_expected_model_only);
+        if (case.with_lookup) {
+            try std.testing.expectEqualStrings(case.expected_model, lookup_state.queried.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), lookup_state.queried);
+        }
+        const expected_seen: @TypeOf(fake.reasoning_seen) = if (case.expect_none) .none else .absent;
+        try std.testing.expectEqual(expected_seen, fake.reasoning_seen);
+    }
+
+    // Token Pass switches selected model from default `reviewer_model` (lists
+    // `none`) to `deepseek/deepseek-v4.1-flash` (does not): resolve on the
+    // selected model, never the pre-switch default.
+    var team: token_pass.Team = .{ .has_pass = true };
+    for ([_][]const u8{ "zai/glm-5.3", "deepseek/deepseek-v4.1-flash" }) |id| try std.testing.expect(team.models.add(id));
+    const selected = selectedReviewerModel("", "zai/glm-5.3", &team);
+    var tp_lookup: Lookup = .{};
+    try std.testing.expectEqual(
+        @as(?types.ReasoningEffort, null),
+        reviewerReasoning(.{ .context = @ptrCast(&tp_lookup), .available_fn = Lookup.available }, selected),
+    );
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", tp_lookup.queried.?);
 }

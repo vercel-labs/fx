@@ -232,6 +232,9 @@ pub const Resolver = struct {
         arena: std.mem.Allocator,
         model: []const u8,
     ) ResolveError!Capabilities,
+    /// Non-blocking read of already-loaded capabilities for `model`.
+    /// Null when the host provides only `resolve_fn`.
+    available_fn: ?*const fn (ctx: *anyopaque, model: []const u8) Capabilities = null,
 
     pub fn resolve(self: Resolver, arena: std.mem.Allocator, model: []const u8) ResolveError!Capabilities {
         return self.resolve_fn(self.ctx, arena, model);

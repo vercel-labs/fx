@@ -1502,6 +1502,7 @@ const AskContext = struct {
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
+                .available_fn = availableModelCapabilities,
             },
             .model_override_resolver = .{
                 .context = @ptrCast(self),
@@ -1576,6 +1577,10 @@ const AskContext = struct {
             .endpoint = self.cfg.gateway_chat_url,
             .reviewer_model = self.turn_settings.review_model,
             .gateway_routing = .on(self.provider, self.turn_settings.provider_order, self.turn_settings.provider_strict),
+            .available_capabilities = .{
+                .context = @ptrCast(self),
+                .available_fn = availableModelCapabilities,
+            },
             .cancel_flag = self.cancelFlag(),
         });
     }
@@ -3634,6 +3639,8 @@ fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.Reaso
 
 fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.capability_resolver.lockAdoption();
+    defer ctx.capability_resolver.unlockAdoption();
     return ctx.capability_resolver.available(
         model,
         ctx.cfg.provider_set.select(ctx.provider).fallbackModelCapabilities(model),

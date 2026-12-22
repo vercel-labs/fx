@@ -1116,16 +1116,21 @@ test "subagent inherits model capabilities" {
         ) model_capabilities.ResolveError!model_capabilities.Capabilities {
             return .{};
         }
+        fn available(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
     };
     var resolver_context: u8 = 0;
     const resolver = model_capabilities.Resolver{
         .ctx = &resolver_context,
         .resolve_fn = ResolverFixture.resolve,
+        .available_fn = ResolverFixture.available,
     };
     const inherited = childModelCapabilityResolver(resolver);
     try std.testing.expect(inherited != null);
     try std.testing.expectEqual(resolver.ctx, inherited.?.ctx);
     try std.testing.expectEqual(resolver.resolve_fn, inherited.?.resolve_fn);
+    try std.testing.expectEqual(resolver.available_fn, inherited.?.available_fn);
 }
 
 fn snapshotMcpDefinition(raw: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {

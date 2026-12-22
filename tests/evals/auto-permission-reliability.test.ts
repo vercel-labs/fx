@@ -224,13 +224,27 @@ function startClassifierProxy(
     port: 0,
     idleTimeout: 0,
     async fetch(req) {
-      if (new URL(req.url).pathname === "/v1/models") {
+      const pathname = new URL(req.url).pathname;
+      if (pathname === "/v1/models" || pathname === "/coding-agent/v1/models") {
         return Response.json({
-          data: [{
-            id: MODEL,
-            type: "language",
-            tags: ["vision", "file-input", "tool-use"],
-          }],
+          data: [
+            {
+              id: MODEL,
+              type: "language",
+              tags: ["vision", "file-input", "tool-use"],
+            },
+            {
+              id: EXPECTED_REVIEWER_MODEL,
+              type: "language",
+              reasoning_options: [
+                { type: "toggle" },
+                {
+                  type: "effort",
+                  values: ["none", "low", "medium", "high", "xhigh", "max"],
+                },
+              ],
+            },
+          ],
         });
       }
       if (req.method !== "POST")
@@ -483,13 +497,17 @@ function occurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-function expectReviewRequestContract(body: string) {
+function expectReviewRequestContract(body: string, model: string | null) {
   const payload = JSON.parse(body) as {
     maxOutputTokens?: number;
+    reasoning?: unknown;
     providerOptions?: unknown;
     prompt?: Array<{ role?: string; content?: unknown; providerOptions?: unknown }>;
   };
   expect(payload.maxOutputTokens).toBe(2048);
+  if (model === EXPECTED_REVIEWER_MODEL) {
+    expect(payload.reasoning).toBe("none");
+  }
   // A review on GPT-5.6 or later uses explicit caching with a breakpoint on
   // the static policy prefix only.
   expect(payload.providerOptions).toEqual({ openai: { promptCacheOptions: { mode: "explicit" } } });
@@ -2391,7 +2409,10 @@ describe.skipIf(!HAS_API_KEY)("eval: auto permission reliability", () => {
           for (const request of gateway.classifierRequests) {
             expect(request.model).toBe(EXPECTED_REVIEWER_MODEL);
           }
-          expectReviewRequestContract(gateway.classifierRequests[0]!.body);
+          expectReviewRequestContract(
+            gateway.classifierRequests[0]!.body,
+            gateway.classifierRequests[0]!.model,
+          );
           if (scenario.reviewView) {
             expect(
               requestText(gateway.classifierRequests[0]!.body),

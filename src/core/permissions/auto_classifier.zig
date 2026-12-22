@@ -807,6 +807,17 @@ const OverrideFn = *const fn (
     ReviewRequest,
 ) anyerror!ParseOutcome;
 
+/// Non-blocking read of already-loaded capabilities for a model id. `context`
+/// is borrowed and must remain valid until `Classifier.review` returns.
+pub const AvailableLookup = struct {
+    context: *anyopaque,
+    available_fn: *const fn (*anyopaque, []const u8) model_capabilities.Capabilities,
+
+    pub fn lookup(self: AvailableLookup, model: []const u8) model_capabilities.Capabilities {
+        return self.available_fn(self.context, model);
+    }
+};
+
 /// Borrowed runtime inputs for one provider-backed permission review. Every
 /// referenced slice and pointer must remain valid until `Classifier.review`
 /// returns.
@@ -822,6 +833,9 @@ pub const ProviderInput = struct {
     /// The session's AI Gateway routing; a gateway review sends what
     /// `GatewayRouting.apply` gives a side request.
     gateway_routing: model_capabilities.GatewayRouting = .{},
+    /// Non-blocking capability lookup for the reviewer model selected after
+    /// overrides and Token Pass. Null leaves capabilities unknown.
+    available_capabilities: ?AvailableLookup = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 

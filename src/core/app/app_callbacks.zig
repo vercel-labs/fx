@@ -742,6 +742,7 @@ pub fn Bindings(comptime App: type) type {
             return .{
                 .ctx = @ptrCast(agent),
                 .resolve_fn = agentResolveModelCapabilities,
+                .available_fn = agentAvailableModelCapabilities,
             };
         }
 

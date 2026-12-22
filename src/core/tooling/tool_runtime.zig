@@ -433,6 +433,10 @@ pub const Context = struct {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
         const reviewer = self.permission_reviewer_provider orelse
             return permission_auto_classifier.Classifier.disabled();
+        const available: ?permission_auto_classifier.AvailableLookup = if (self.model_capability_resolver) |resolver|
+            if (resolver.available_fn) |available_fn| .{ .context = resolver.ctx, .available_fn = available_fn } else null
+        else
+            null;
         return permission_auto_classifier.Classifier.withProvider(self.provider, reviewer, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
@@ -441,6 +445,7 @@ pub const Context = struct {
             .endpoint = self.gateway_chat_url,
             .reviewer_model = self.agent_settings.review_model,
             .gateway_routing = self.gatewayRouting(),
+            .available_capabilities = available,
             .cancel_flag = self.cancel_flag,
         });
     }
@@ -4455,6 +4460,35 @@ test "a safety review never gets a sign-in its provider does not take" {
     // Codex's reviewer takes it.
     ctx.provider = .codex;
     try std.testing.expect(ctx.admissionInput().auto_classifier.provider.?.review_fn == unexpectedTestReview);
+}
+
+test "admissionInput forwards non-blocking available_fn to the safety reviewer" {
+    const Fixture = struct {
+        fn resolve(_: *anyopaque, _: Allocator, _: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
+            return .{};
+        }
+        fn available(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{ .reasoning_efforts = .fromSlice(&.{ types.ReasoningEffort.literal("high"), types.ReasoningEffort.literal("none") }) };
+        }
+    };
+    var rt = TestRuntime{};
+    defer rt.deinit(std.testing.allocator);
+    var ctx = rt.context();
+    ctx.provider = .gateway;
+    ctx.credential_source = .ai_gateway_api_key;
+    ctx.permission_reviewer_provider = .{ .review_fn = unexpectedTestReview };
+
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider_input.available_capabilities == null);
+
+    var dummy: u8 = 0;
+    ctx.model_capability_resolver = .{ .ctx = &dummy, .resolve_fn = Fixture.resolve };
+    try std.testing.expect(ctx.admissionInput().auto_classifier.provider_input.available_capabilities == null);
+
+    ctx.model_capability_resolver = .{ .ctx = &dummy, .resolve_fn = Fixture.resolve, .available_fn = Fixture.available };
+    const lookup = ctx.admissionInput().auto_classifier.provider_input.available_capabilities.?;
+    try std.testing.expectEqual(@as(*anyopaque, &dummy), lookup.context);
+    try std.testing.expect(lookup.available_fn == Fixture.available);
+    try std.testing.expect(model_capabilities.lowestReasoningEffort(lookup.lookup("m")).?.eql(.literal("none")));
 }
 
 fn expectContains(haystack: []const u8, needle: []const u8) !void {
