@@ -2706,9 +2706,19 @@ fn appendDocumentMovement(
         try post_movement.writePendingWrapRestore(document_append.start_row, &bytes.writer);
     }
     const document_start = bytes.written().len;
-    // The skip's end splits the written document where it splits the raw one.
-    const skip_len = if (document_append.skip) |skip| skip.len else 0;
-    const wire_skip_len = try frame_surface.writePresented(&bytes.writer, presentation, document_append.bytes, skip_len);
+    // The skip's bounds split the written document where they split the raw one.
+    var wire_skip_start: usize = 0;
+    var wire_skip_end: usize = 0;
+    if (document_append.skip) |skip| {
+        if (skip.start > 0 and skip.start < skip.len and skip.len <= document_append.bytes.len) {
+            wire_skip_start = try frame_surface.writePresented(&bytes.writer, presentation, document_append.bytes[0..skip.start], skip.start);
+            wire_skip_end = wire_skip_start + try frame_surface.writePresented(&bytes.writer, presentation, document_append.bytes[skip.start..], skip.len - skip.start);
+        } else {
+            wire_skip_end = try frame_surface.writePresented(&bytes.writer, presentation, document_append.bytes, skip.len);
+        }
+    } else {
+        wire_skip_end = try frame_surface.writePresented(&bytes.writer, presentation, document_append.bytes, 0);
+    }
     const document_end = bytes.written().len;
     if (!autowrap_was_enabled) try bytes.writer.writeAll("\x1b[?7l");
 
@@ -2716,7 +2726,7 @@ fn appendDocumentMovement(
     // leave, presented as the document is.
     var presented_resume: std.Io.Writer.Allocating = .init(bytes.allocator);
     defer presented_resume.deinit();
-    var wire_skip = documentWireSkip(document_append, document_start, wire_skip_len, document_end, start_col, target_cols, target_rows);
+    var wire_skip = documentWireSkip(document_append, document_start, wire_skip_start, wire_skip_end, document_end, start_col, target_cols, target_rows);
     if (wire_skip) |*gap| {
         const resume_len = gap.resume_bytes.len;
         _ = try frame_surface.writePresented(&presented_resume.writer, presentation, gap.resume_bytes, resume_len);
@@ -2733,27 +2743,32 @@ fn appendDocumentMovement(
     };
 }
 
-/// The wire bytes of a reset replay's `DocumentSkip`, when the document is
-/// fed where the skip holds: at column 1, at the skip's width, on a screen
-/// that the rows after it fill.
+/// The wire bytes of a document's `DocumentSkip`, when the document is fed
+/// where the skip holds: at the skip's width, on a screen that the rows after
+/// it fill, and at column 1 when the skip starts at byte 0 (`canSkipDocumentRows`
+/// verifies the grid state right before `gap.start` when `skip.start > 0`).
 fn documentWireSkip(
     document_append: frame_scroll_plan.FrameDocumentAppend,
     document_start: usize,
-    wire_skip_len: usize,
+    wire_skip_start: usize,
+    wire_skip_end: usize,
     document_end: usize,
     start_col: u16,
     target_cols: u16,
     target_rows: u16,
 ) ?WireSkip {
     const skip = document_append.skip orelse return null;
-    if (!document_append.reset_replay or document_append.start_pending_wrap or start_col != 1 or
-        skip.cols != target_cols or skip.rows_after < target_rows or skip.len > document_append.bytes.len)
+    if (skip.cols != target_cols or skip.rows_after < target_rows or
+        skip.start >= skip.len or skip.len > document_append.bytes.len)
     {
         return null;
     }
+    if (skip.start == 0 and (document_append.start_pending_wrap or start_col != 1)) {
+        return null;
+    }
     return .{
-        .start = document_start,
-        .end = document_start + wire_skip_len,
+        .start = document_start + wire_skip_start,
+        .end = document_start + wire_skip_end,
         .document_end = document_end,
         .rows = skip.rows,
         .resume_bytes = skip.resume_bytes,
