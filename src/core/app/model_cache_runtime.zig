@@ -3824,7 +3824,9 @@ test "reaping a finished fetch after pollLoadTransition already consumed complet
     gate.allow_done = true;
     gate.cond.broadcast(io);
     gate.mutex.unlock(io);
-    while (!fetch.done.load(.acquire)) std.Thread.yield() catch {};
+    // Yielding is only a scheduling hint while waiting for `defer fetch.done.store(true, .release)`;
+    // if the OS cannot yield (`SystemCannotYield`), fall back to a CPU spin hint.
+    while (!fetch.done.load(.acquire)) std.Thread.yield() catch std.atomic.spinLoopHint();
     try std.testing.expect(!(try runtime.pollLoadTransition("")));
     try std.testing.expect(runtime.fetch == null);
 }
