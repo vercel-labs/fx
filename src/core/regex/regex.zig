@@ -253,18 +253,32 @@ fn addState(
     }
 }
 
+/// Options for `compileWithOptions`.
+pub const CompileOptions = struct {
+    /// Folds ASCII letter case in literals and character classes. Multi-byte
+    /// UTF-8 sequences keep their exact bytes, as ASCII case-insensitive
+    /// literal search does.
+    case_insensitive: bool = false,
+};
+
 /// Compiles `pattern`. The caller owns the result and frees it with `deinit`.
 pub fn compile(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Regex {
-    if (pattern.len > max_pattern_bytes) return error.PatternTooLong;
-    return compileProgram(alloc, pattern);
+    return compileWithOptions(alloc, pattern, .{});
 }
 
-fn compileProgram(alloc: std.mem.Allocator, pattern: []const u8) CompileError!Regex {
+/// Compiles `pattern` with `options`. The caller owns the result and frees it
+/// with `deinit`.
+pub fn compileWithOptions(alloc: std.mem.Allocator, pattern: []const u8, options: CompileOptions) CompileError!Regex {
+    if (pattern.len > max_pattern_bytes) return error.PatternTooLong;
+    return compileProgram(alloc, pattern, options);
+}
+
+fn compileProgram(alloc: std.mem.Allocator, pattern: []const u8, options: CompileOptions) CompileError!Regex {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var parser: Parser(true) = .{ .alloc = arena, .pattern = pattern, .classes = .empty };
+    var parser: Parser(true) = .{ .alloc = arena, .pattern = pattern, .classes = .empty, .case_insensitive = options.case_insensitive };
     const tree = try parser.parseAlt();
     if (parser.index != pattern.len) return error.InvalidPattern;
 
@@ -310,6 +324,7 @@ fn Parser(comptime build_tree: bool) type {
         index: usize = 0,
         depth: usize = 0,
         classes: ClassesField,
+        case_insensitive: bool = false,
         problem: ?Problem = null,
 
         fn peek(self: *const Self) ?u8 {
@@ -329,6 +344,25 @@ fn Parser(comptime build_tree: bool) type {
             const created = try self.alloc.create(Node);
             created.* = value;
             return created;
+        }
+
+        fn literalNode(self: *Self, byte: u8) CompileError!Out {
+            if (!build_tree) return {};
+            if (self.case_insensitive and (std.ascii.isUpper(byte) or std.ascii.isLower(byte))) {
+                var set = ClassSet.empty;
+                set.set(byte);
+                set.set(swappedCase(byte));
+                return self.classNode(set);
+            }
+            return self.node(.{ .literal = byte });
+        }
+
+        fn foldSet(self: *Self, set: *ClassSet) void {
+            if (!self.case_insensitive) return;
+            for (0..256) |value| {
+                const byte: u8 = @intCast(value);
+                if ((std.ascii.isUpper(byte) or std.ascii.isLower(byte)) and set.isSet(byte)) set.set(swappedCase(byte));
+            }
         }
 
         fn parseAlt(self: *Self) CompileError!Out {
@@ -421,7 +455,7 @@ fn Parser(comptime build_tree: bool) type {
                     const seq_len = utf8SequenceLen(self.pattern[start..]);
                     self.index += seq_len;
                     if (!build_tree) return {};
-                    if (seq_len == 1) return self.node(.{ .literal = c });
+                    if (seq_len == 1) return self.literalNode(c);
                     return self.node(.{ .bytes = self.pattern[start .. start + seq_len] });
                 },
             }
@@ -457,7 +491,7 @@ fn Parser(comptime build_tree: bool) type {
 
         fn parseEscape(self: *Self) CompileError!Out {
             return switch (try self.readEscape(false)) {
-                .byte => |b| self.node(.{ .literal = b }),
+                .byte => |b| try self.literalNode(b),
                 .set => |set| self.classNode(set),
             };
         }
@@ -533,6 +567,7 @@ fn Parser(comptime build_tree: bool) type {
             }
             if (!closed) return self.fail(.unclosed_class, start, 1);
             if (!build_tree) return {};
+            self.foldSet(&set);
             if (negated) set.toggleAll();
             return self.classNode(set);
         }
@@ -670,6 +705,10 @@ fn utf8SequenceLen(slice: []const u8) usize {
     return seq_len;
 }
 
+fn swappedCase(byte: u8) u8 {
+    return if (std.ascii.isUpper(byte)) std.ascii.toLower(byte) else std.ascii.toUpper(byte);
+}
+
 fn addRange(set: *ClassSet, low: u8, high: u8) void {
     var index: usize = low;
     const last: usize = high;
@@ -757,6 +796,25 @@ test "empty pattern and literal text match anywhere" {
     try expectMatches(alloc, "a|b", "xbx", true);
     try expectMatches(alloc, "a|b", "xyz", false);
     try expectMatches(alloc, "a|b", "", false);
+}
+
+test "compileWithOptions case_insensitive folds ASCII literals and classes" {
+    const alloc = std.testing.allocator;
+    var folded = try compileWithOptions(alloc, "Alpha|BETA[0-9]", .{ .case_insensitive = true });
+    defer folded.deinit(alloc);
+    try std.testing.expect(folded.matches("xxaLPHAyy"));
+    try std.testing.expect(folded.matches("beta7"));
+    try std.testing.expect(!folded.matches("betaX"));
+
+    var negated = try compileWithOptions(alloc, "^[^a]$", .{ .case_insensitive = true });
+    defer negated.deinit(alloc);
+    try std.testing.expect(negated.matches("B"));
+    try std.testing.expect(!negated.matches("A"));
+    try std.testing.expect(!negated.matches("a"));
+
+    var plain = try compile(alloc, "Alpha");
+    defer plain.deinit(alloc);
+    try std.testing.expect(!plain.matches("alpha"));
 }
 
 test "alternation and grouping" {

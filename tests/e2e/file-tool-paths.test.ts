@@ -2055,7 +2055,7 @@ describe("filesystem path handling", () => {
         expect(outputs.slice(0, 5)).toEqual([
           'read_file has no field "file"; requires string field "path"; its fields are path, start_line, line_count, for_edit',
           'glob_files has no field "glob"; requires string field "pattern"; its fields are pattern, path, mode',
-          'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset',
+          'grep_files has no fields "query", "glob"; requires string field "pattern"; its fields are pattern, path, include, case_insensitive, regex, mode, context_lines, head_limit, offset',
           'web_fetch fields "link", "format" are not allowed; field "url" is required',
           'web_search fields "q", "site" are not supported; field "query" is required',
         ]);

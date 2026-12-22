@@ -3,6 +3,7 @@ const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const build_options = @import("build_options");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const grep_search = @import("../../core/workspace/grep_search.zig");
+const regex_engine = @import("../../core/regex/regex.zig");
 const tool_files = @import("../../core/workspace/tool_files.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const testing_fifo = @import("../../core/shared/testing_fifo.zig");
@@ -34,6 +35,7 @@ pub const Input = struct {
     path: []u8,
     include: ?[]u8,
     case_insensitive: bool,
+    regex: bool = false,
     mode: OutputMode = .matches,
     head_limit: usize,
     offset: usize,
@@ -48,6 +50,7 @@ pub const Input = struct {
             .path = &.{},
             .include = null,
             .case_insensitive = false,
+            .regex = false,
             .mode = .matches,
             .head_limit = output_cap,
             .offset = 0,
@@ -58,7 +61,7 @@ pub const Input = struct {
 
 /// The fields grep_files takes, in the order its schema advertises them
 /// (`src/builtins/tools.zig` pins the two lists equal).
-pub const fields = [_][]const u8{ "pattern", "path", "include", "case_insensitive", "mode", "context_lines", "head_limit", "offset" };
+pub const fields = [_][]const u8{ "pattern", "path", "include", "case_insensitive", "regex", "mode", "context_lines", "head_limit", "offset" };
 
 /// grep_files's rules for validate-then-repair at intake (`src/core/tool_repair/`).
 pub const input_rules: tool_repair.ToolRules = .{ .repair_fn = repairCountAlias };
@@ -83,6 +86,11 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         .null => false,
         .bool => |enabled| enabled,
         else => return .{ .failure = try ctx.allocator.dupe(u8, "grep_files field \"case_insensitive\" must be a boolean") },
+    } else false;
+    const regex = if (object.get("regex")) |value| switch (value) {
+        .null => false,
+        .bool => |enabled| enabled,
+        else => return .{ .failure = try ctx.allocator.dupe(u8, "grep_files field \"regex\" must be a boolean") },
     } else false;
     const raw_mode = args.optionalString(object, "mode") catch |err| return .{ .failure = try args.takeFailure(err) };
     const mode: OutputMode = if (raw_mode) |raw| std.meta.stringToEnum(OutputMode, raw) orelse {
@@ -123,6 +131,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         .path = owned_path,
         .include = owned_include,
         .case_insensitive = case_insensitive,
+        .regex = regex,
         .mode = mode,
         .head_limit = head_limit,
         .offset = offset,
@@ -188,8 +197,7 @@ const CollectDirectoryFn = *const fn (
     Allocator,
     []const u8,
     []const u8,
-    []const u8,
-    bool,
+    grep_search.Pattern,
     []const []const u8,
     ?glob_pattern.Pattern,
 ) anyerror!grep_search.Result;
@@ -197,8 +205,7 @@ const CollectFileFn = *const fn (
     Allocator,
     []const u8,
     []const u8,
-    []const u8,
-    bool,
+    grep_search.Pattern,
     ?glob_pattern.Pattern,
 ) anyerror!grep_search.Result;
 const CountDirectoryFn = *const fn (
@@ -206,8 +213,7 @@ const CountDirectoryFn = *const fn (
     Allocator,
     []const u8,
     []const u8,
-    []const u8,
-    bool,
+    grep_search.Pattern,
     []const []const u8,
     ?glob_pattern.Pattern,
 ) anyerror!grep_search.CountResult;
@@ -215,8 +221,7 @@ const CountFileFn = *const fn (
     Allocator,
     []const u8,
     []const u8,
-    []const u8,
-    bool,
+    grep_search.Pattern,
     ?glob_pattern.Pattern,
 ) anyerror!grep_search.CountResult;
 
@@ -260,6 +265,22 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         };
     }
 
+    var pattern = grep_search.Pattern{ .source = input.pattern, .case_insensitive = input.case_insensitive, .regex = input.regex };
+    _ = pattern.prepare(ctx.scratch_allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"pattern\" must be at most {d} bytes when regex is true", .{regex_engine.max_pattern_bytes}) },
+        error.InvalidPattern => {
+            const problem: regex_engine.Problem = regex_engine.diagnose(input.pattern) orelse .{ .kind = .other, .offset = 0, .len = input.pattern.len };
+            const end = @min(input.pattern.len, problem.offset + problem.len);
+            var out: std.Io.Writer.Allocating = .init(ctx.allocator);
+            errdefer out.deinit();
+            fmt_rt.print(&out.writer, "grep_files field \"pattern\" is not a valid regular expression at byte {d}: ", .{problem.offset}) catch return error.OutOfMemory;
+            out.writer.print("{f}", .{text_utils.terminalSafe(input.pattern[problem.offset..end])}) catch return error.OutOfMemory;
+            return .{ .failure = try out.toOwnedSlice() };
+        },
+    };
+    defer pattern.deinit(ctx.scratch_allocator);
+
     const root_stat = ops.stat_root(absolute_root) catch |err| {
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
@@ -267,7 +288,7 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         return tool_dispatch.failureWithScalar(ctx, "Unable to stat grep search root: {f} ({s})", .{ model_context_encoding.scalar(absolute_root), @errorName(err) });
     };
 
-    return switch (try searchGrepRoot(ctx, arena, input, absolute_root, root_stat, include_pattern, ops)) {
+    return switch (try searchGrepRoot(ctx, arena, input, pattern, absolute_root, root_stat, include_pattern, ops)) {
         .failure => |body| .{ .failure = body },
         .count => |count_result| .{ .success = try formatCount(ctx.allocator, input.pattern, count_result) },
         .matches => |search_result| switch (input.mode) {
@@ -282,6 +303,7 @@ fn searchGrepRoot(
     ctx: tool_dispatch.DispatchContext,
     arena: Allocator,
     input: *const Input,
+    pattern: grep_search.Pattern,
     absolute_root: []const u8,
     root_stat: std.Io.File.Stat,
     include_pattern: ?glob_pattern.Pattern,
@@ -289,18 +311,18 @@ fn searchGrepRoot(
 ) tool_dispatch.DispatchError!SearchOutcome {
     return switch (root_stat.kind) {
         .directory => switch (input.mode) {
-            .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
+            .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, pattern, ctx.ignored_list_entries, include_pattern) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
-            .matches, .files_with_matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
+            .matches, .files_with_matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, pattern, ctx.ignored_list_entries, include_pattern) catch |err| {
                 return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
         },
         .file => switch (input.mode) {
-            .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
+            .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, pattern, include_pattern) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
-            .matches, .files_with_matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
+            .matches, .files_with_matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, pattern, include_pattern) catch |err| {
                 return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
         },
@@ -632,6 +654,7 @@ fn expectDecodeInput(
                 try std.testing.expect(input.include == null);
             }
             try std.testing.expectEqual(case_insensitive, input.case_insensitive);
+            try std.testing.expectEqual(false, input.regex);
             try std.testing.expectEqual(head_limit, input.head_limit);
             try std.testing.expectEqual(offset, input.offset);
         },
@@ -854,6 +877,37 @@ test "grep_files keeps tabs and plain text unchanged" {
     try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - a.txt:1: needle\there\n", result.body);
 }
 
+test "grep_files regex matches alternation and anchors, and stays literal by default" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const path = try writeTempFile(alloc, &tmp, "a.txt", "alpha\nbeta\nxalpha\n");
+    defer alloc.free(path);
+
+    var literal_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"^alpha$\",\"path\":\"a.txt\"}");
+    defer literal_result.deinit(alloc);
+    try std.testing.expectEqual(.success, literal_result.status);
+    try std.testing.expect(std.mem.find(u8, literal_result.body, "no matches") != null);
+
+    var anchored_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"^alpha$\",\"path\":\"a.txt\",\"regex\":true}");
+    defer anchored_result.deinit(alloc);
+    try std.testing.expectEqual(.success, anchored_result.status);
+    try std.testing.expectEqualStrings("[grep] 1 matches for ^alpha$\n - a.txt:1: alpha\n", anchored_result.body);
+
+    var alternation_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"alpha|beta\",\"path\":\"a.txt\",\"regex\":true}");
+    defer alternation_result.deinit(alloc);
+    try std.testing.expectEqual(.success, alternation_result.status);
+    try std.testing.expect(std.mem.find(u8, alternation_result.body, "a.txt:1: alpha") != null);
+    try std.testing.expect(std.mem.find(u8, alternation_result.body, "a.txt:2: beta") != null);
+    try std.testing.expect(std.mem.find(u8, alternation_result.body, "a.txt:3: xalpha") != null);
+
+    var invalid_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"(\",\"path\":\"a.txt\",\"regex\":true}");
+    defer invalid_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, invalid_result.status);
+}
+
 test "grep_files clips a long match line at a whole UTF-8 character" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1063,8 +1117,7 @@ fn failingCollectDirectory(
     _: Allocator,
     _: []const u8,
     _: []const u8,
-    _: []const u8,
-    _: bool,
+    _: grep_search.Pattern,
     _: []const []const u8,
     _: ?glob_pattern.Pattern,
 ) anyerror!grep_search.Result {
@@ -1075,8 +1128,7 @@ fn failingCollectFile(
     _: Allocator,
     _: []const u8,
     _: []const u8,
-    _: []const u8,
-    _: bool,
+    _: grep_search.Pattern,
     _: ?glob_pattern.Pattern,
 ) anyerror!grep_search.Result {
     return error.InjectedScanFailure;
@@ -1090,18 +1142,19 @@ test "grep_files decodes invalid argument shapes as failures" {
     try expectDecodeFailure("{\"pattern\":\"needle\",\"path\":1}", "grep_files field \"path\" must be a string");
     try expectDecodeFailure("{\"pattern\":\"needle\",\"include\":[\"*.zig\"]}", "grep_files field \"include\" must be a string");
     try expectDecodeFailure("{\"pattern\":\"needle\",\"case_insensitive\":\"true\"}", "grep_files field \"case_insensitive\" must be a boolean");
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"regex\":\"true\"}", "grep_files field \"regex\" must be a boolean");
     try expectDecodeFailure("{\"pattern\":\"needle\",\"mode\":\"files\"}", "grep_files field \"mode\" must be one of matches, files_with_matches, count");
     try expectDecodeFailure("{\"pattern\":\"needle\",\"mode\":2}", "grep_files field \"mode\" must be a string");
 }
 
 test "grep_files names the fields it does not take and a wrong pattern in one refusal" {
-    const fields_note = "; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset";
+    const fields_note = "; its fields are pattern, path, include, case_insensitive, regex, mode, context_lines, head_limit, offset";
     try expectDecodeFailure("{\"query\":\"needle\",\"limit\":5}", "grep_files has no fields \"query\", \"limit\"; requires string field \"pattern\"" ++ fields_note);
     try expectDecodeFailure("{\"pattern\":null,\"glob\":\"*.zig\"}", "grep_files has no field \"glob\"; field \"pattern\" must be a string" ++ fields_note);
 }
 
 test "grep_files refuses a field it does not take before searching, and names its fields" {
-    const fields_note = "; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset";
+    const fields_note = "; its fields are pattern, path, include, case_insensitive, regex, mode, context_lines, head_limit, offset";
     try expectDecodeFailure("{\"pattern\":\"needle\",\"head_limt\":1}", "grep_files has no field \"head_limt\"" ++ fields_note);
     try expectDecodeFailure("{\"pattern\":\"needle\",\"limit\":1}", "grep_files has no field \"limit\"" ++ fields_note);
     try expectDecodeFailure("{\"pattern\":\"needle\",\"head_limit\":2,\"limit\":1}", "grep_files has no field \"limit\"" ++ fields_note);

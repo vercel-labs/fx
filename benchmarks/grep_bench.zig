@@ -141,7 +141,7 @@ fn timeScan(io: std.Io, root: []const u8) !ScanSample {
     defer arena.deinit();
     const started = nowNs(io);
     // The tool runtime's scratch allocator (tool_dispatch.zig DispatchContext).
-    const result = try benchmark_exports.grep_search.collectDirectoryMatches(std.heap.c_allocator, arena.allocator(), root, root, needle, false, null);
+    const result = try benchmark_exports.grep_search.collectDirectoryMatches(std.heap.c_allocator, arena.allocator(), root, root, .{ .source = needle }, null);
     const elapsed_ns: u64 = @intCast(nowNs(io) - started);
     return .{ .elapsed_ns = elapsed_ns, .matches = result.matches.len };
 }

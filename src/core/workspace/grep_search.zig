@@ -6,6 +6,7 @@ const io_mod = @import("../shared/io.zig");
 const pathing = @import("pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_files = @import("tool_files.zig");
+const regex_engine = @import("../regex/regex.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -59,7 +60,48 @@ pub const CountResult = struct {
     skipped_by_name: tool_files.SkippedByName = .{},
 };
 
-/// Collects literal line matches below a directory root. Returned slices are
+/// A line matcher: a literal substring by default, or a compiled regular
+/// expression when `regex` is set and `prepare` has run. Copies share the
+/// compiled program; only the caller whose `prepare` compiled it calls
+/// `deinit`, with the same allocator. Search entry points prepare an
+/// unprepared regex themselves, so callers may pass one either way. An
+/// unprepared regex matches nothing rather than silently falling back to
+/// literal text if it reaches `matches` directly.
+pub const Pattern = struct {
+    source: []const u8,
+    case_insensitive: bool = false,
+    regex: bool = false,
+    compiled: ?regex_engine.Regex = null,
+
+    /// Compiles the regex when `regex` is set and no program is compiled
+    /// yet, returning whether this call compiled it (the caller then owns
+    /// the program and calls `deinit` after the search).
+    pub fn prepare(self: *Pattern, alloc: Allocator) regex_engine.CompileError!bool {
+        if (!self.regex or self.compiled != null) return false;
+        self.compiled = try regex_engine.compileWithOptions(alloc, self.source, .{ .case_insensitive = self.case_insensitive });
+        return true;
+    }
+
+    pub fn deinit(self: *Pattern, alloc: Allocator) void {
+        if (self.compiled) |*compiled| compiled.deinit(alloc);
+        self.compiled = null;
+    }
+
+    pub fn isRegex(self: *const Pattern) bool {
+        return self.compiled != null;
+    }
+
+    pub fn matches(self: *const Pattern, line: []const u8) bool {
+        if (self.compiled) |*compiled| return compiled.matches(line);
+        if (self.regex) return false;
+        return if (self.case_insensitive)
+            text_utils.containsIgnoreCase(line, self.source)
+        else
+            std.mem.find(u8, line, self.source) != null;
+    }
+};
+
+/// Collects line matches below a directory root. Returned slices are
 /// owned by `arena`, which only the calling thread uses. `scratch` must be
 /// thread-safe; it backs the listing and the content scan and is released
 /// before return, so retained memory grows with matches, not scanned bytes.
@@ -69,11 +111,10 @@ pub fn collectDirectoryMatches(
     arena: Allocator,
     workspace_root: []const u8,
     absolute_root: []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     include: ?glob_pattern.Pattern,
 ) !Result {
-    return collectDirectoryMatchesWithIgnored(scratch, arena, workspace_root, absolute_root, pattern, case_insensitive, tool_files.default_skipped_names, include);
+    return collectDirectoryMatchesWithIgnored(scratch, arena, workspace_root, absolute_root, pattern, tool_files.default_skipped_names, include);
 }
 
 pub fn collectDirectoryMatchesWithIgnored(
@@ -81,12 +122,11 @@ pub fn collectDirectoryMatchesWithIgnored(
     arena: Allocator,
     workspace_root: []const u8,
     absolute_root: []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     ignored_names: []const []const u8,
     include: ?glob_pattern.Pattern,
 ) !Result {
-    return collectDirectoryMatchesWithOptions(scratch, arena, workspace_root, absolute_root, pattern, case_insensitive, ignored_names, include, .{});
+    return collectDirectoryMatchesWithOptions(scratch, arena, workspace_root, absolute_root, pattern, ignored_names, include, .{});
 }
 
 pub fn countDirectoryMatchesWithIgnored(
@@ -94,12 +134,11 @@ pub fn countDirectoryMatchesWithIgnored(
     arena: Allocator,
     workspace_root: []const u8,
     absolute_root: []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     ignored_names: []const []const u8,
     include: ?glob_pattern.Pattern,
 ) !CountResult {
-    return countDirectoryMatchesWithOptions(scratch, arena, workspace_root, absolute_root, pattern, case_insensitive, ignored_names, include, .{});
+    return countDirectoryMatchesWithOptions(scratch, arena, workspace_root, absolute_root, pattern, ignored_names, include, .{});
 }
 
 fn collectDirectoryMatchesWithOptions(
@@ -107,16 +146,18 @@ fn collectDirectoryMatchesWithOptions(
     arena: Allocator,
     workspace_root: []const u8,
     absolute_root: []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     ignored_names: []const []const u8,
     include: ?glob_pattern.Pattern,
     list_options: tool_files.Options,
 ) !Result {
+    var prepared = pattern;
+    const compiled_here = try prepared.prepare(scratch);
+    defer if (compiled_here) prepared.deinit(scratch);
     const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, include, list_options);
     var matches: std.ArrayList(Match) = .empty;
     errdefer matches.deinit(arena);
-    const truncated_reason = try scanCandidateList(scratch, arena, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &matches);
+    const truncated_reason = try scanCandidateList(scratch, arena, workspace_root, absolute_root, listing.files, prepared, include, &matches);
     return finishMatches(arena, &matches, truncated_reason, .fromListing(listing));
 }
 
@@ -125,15 +166,17 @@ fn countDirectoryMatchesWithOptions(
     arena: Allocator,
     workspace_root: []const u8,
     absolute_root: []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     ignored_names: []const []const u8,
     include: ?glob_pattern.Pattern,
     list_options: tool_files.Options,
 ) !CountResult {
+    var prepared = pattern;
+    const compiled_here = try prepared.prepare(scratch);
+    defer if (compiled_here) prepared.deinit(scratch);
     const listing = try listCandidates(scratch, arena, workspace_root, absolute_root, ignored_names, include, list_options);
     var count_result: CountResult = .{ .candidate_cap = listing.candidate_cap };
-    try countCandidateList(scratch, workspace_root, absolute_root, listing.files, pattern, case_insensitive, include, &count_result);
+    try countCandidateList(scratch, workspace_root, absolute_root, listing.files, prepared, include, &count_result);
     return finishCount(count_result, .fromListing(listing));
 }
 
@@ -158,15 +201,17 @@ fn listCandidates(
     return tool_files.list(scratch, arena, workspace_root, absolute_root, options);
 }
 
-/// Collects literal line matches from a single regular-file root.
+/// Collects line matches from a single regular-file root.
 pub fn collectRegularFileRoot(
     arena: Allocator,
     workspace_root: []const u8,
     absolute_path: []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     include: ?glob_pattern.Pattern,
 ) !Result {
+    var prepared = pattern;
+    const compiled_here = try prepared.prepare(arena);
+    defer if (compiled_here) prepared.deinit(arena);
     var matches: std.ArrayList(Match) = .empty;
     errdefer matches.deinit(arena);
 
@@ -181,7 +226,7 @@ pub fn collectRegularFileRoot(
     var buffers: ScanBuffers = undefined;
     buffers.init();
     defer buffers.deinit(arena);
-    const truncated_reason = try scanFileAt(arena, absolute_path, file, pattern, case_insensitive, &buffers, &matches);
+    const truncated_reason = try scanFileAt(arena, absolute_path, file, prepared, &buffers, &matches);
 
     return finishMatches(arena, &matches, truncated_reason, .{
         .count = 1,
@@ -189,15 +234,17 @@ pub fn collectRegularFileRoot(
     });
 }
 
-/// Counts literal line matches from a single regular-file root.
+/// Counts line matches from a single regular-file root.
 pub fn countRegularFileRoot(
     arena: Allocator,
     workspace_root: []const u8,
     absolute_path: []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     include: ?glob_pattern.Pattern,
 ) !CountResult {
+    var prepared = pattern;
+    const compiled_here = try prepared.prepare(arena);
+    defer if (compiled_here) prepared.deinit(arena);
     if (!try fileRootIncluded(arena, workspace_root, absolute_path, include)) {
         return finishCount(.{}, .{ .cap = tool_files.default_candidate_cap });
     }
@@ -207,7 +254,7 @@ pub fn countRegularFileRoot(
     var buffers: ScanBuffers = undefined;
     buffers.init();
     defer buffers.deinit(arena);
-    const file_count = try countFileAt(arena, absolute_path, file, pattern, case_insensitive, &buffers);
+    const file_count = try countFileAt(arena, absolute_path, file, prepared, &buffers);
     return finishCount(.{
         .matching_lines = file_count.matching_lines,
         .matching_files = if (file_count.matching_lines > 0) 1 else 0,
@@ -383,8 +430,7 @@ const ParallelScan = struct {
     workspace_root: []const u8,
     provider_root: []const u8,
     files: []const []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     mode: ScanMode,
     outcomes: []FileOutcome,
     /// Candidate resolution and per-file matches, one arena per worker over
@@ -435,7 +481,7 @@ const ParallelScan = struct {
         switch (self.mode) {
             .matches => {
                 var local: std.ArrayList(Match) = .empty;
-                _ = scanFileAt(work, candidate.display_path, candidate.file, self.pattern, self.case_insensitive, buffers, &local) catch |err| {
+                _ = scanFileAt(work, candidate.display_path, candidate.file, self.pattern, buffers, &local) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     logScanSkipped(candidate.display_path, err);
                     return;
@@ -443,7 +489,7 @@ const ParallelScan = struct {
                 self.outcomes[index] = .{ .matches = local.items };
             },
             .count => {
-                const file_count = countFileAt(work, candidate.display_path, candidate.file, self.pattern, self.case_insensitive, buffers) catch |err| {
+                const file_count = countFileAt(work, candidate.display_path, candidate.file, self.pattern, buffers) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     logScanSkipped(candidate.display_path, err);
                     return;
@@ -506,8 +552,7 @@ fn initParallelScan(
     workspace_root: []const u8,
     provider_root: []const u8,
     files: []const []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     mode: ScanMode,
 ) !ParallelScan {
     const outcomes = try work.alloc(FileOutcome, files.len);
@@ -518,7 +563,6 @@ fn initParallelScan(
         .provider_root = provider_root,
         .files = files,
         .pattern = pattern,
-        .case_insensitive = case_insensitive,
         .mode = mode,
         .outcomes = outcomes,
     };
@@ -530,8 +574,7 @@ fn scanCandidateList(
     workspace_root: []const u8,
     provider_root: []const u8,
     candidates: []const []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     include: ?glob_pattern.Pattern,
     matches: *std.ArrayList(Match),
 ) !?TruncatedReason {
@@ -539,7 +582,7 @@ fn scanCandidateList(
     defer work_state.deinit();
     const work = work_state.allocator();
     const files = try selectCandidates(work, candidates, include);
-    var scan = try initParallelScan(work, scratch, workspace_root, provider_root, files, pattern, case_insensitive, .matches);
+    var scan = try initParallelScan(work, scratch, workspace_root, provider_root, files, pattern, .matches);
     defer scan.deinit();
     runParallelScan(&scan);
     return mergeMatches(arena, &scan, matches);
@@ -566,8 +609,7 @@ fn countCandidateList(
     workspace_root: []const u8,
     provider_root: []const u8,
     candidates: []const []const u8,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     include: ?glob_pattern.Pattern,
     count_result: *CountResult,
 ) !void {
@@ -575,7 +617,7 @@ fn countCandidateList(
     defer work_state.deinit();
     const work = work_state.allocator();
     const files = try selectCandidates(work, candidates, include);
-    var scan = try initParallelScan(work, scratch, workspace_root, provider_root, files, pattern, case_insensitive, .count);
+    var scan = try initParallelScan(work, scratch, workspace_root, provider_root, files, pattern, .count);
     defer scan.deinit();
     runParallelScan(&scan);
     // A count needs every file.
@@ -613,8 +655,7 @@ fn countFileAt(
     scratch: Allocator,
     display_path: []const u8,
     file: std.Io.File,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     buffers: *ScanBuffers,
 ) !FileCount {
     var counter: struct {
@@ -627,7 +668,7 @@ fn countFileAt(
             return false;
         }
     } = .{};
-    return switch (try scanLines(scratch, display_path, file, pattern, case_insensitive, buffers, &counter)) {
+    return switch (try scanLines(scratch, display_path, file, pattern, buffers, &counter)) {
         .done, .stopped => .{ .matching_lines = counter.matching_lines },
         .not_text => .{},
     };
@@ -637,8 +678,7 @@ fn scanFileAt(
     arena: Allocator,
     display_path: []const u8,
     file: std.Io.File,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     buffers: *ScanBuffers,
     matches: *std.ArrayList(Match),
 ) !?TruncatedReason {
@@ -654,7 +694,7 @@ fn scanFileAt(
         }
     } = .{ .arena = arena, .matches = matches, .display_path = display_path };
     const first = matches.items.len;
-    return switch (try scanLines(arena, display_path, file, pattern, case_insensitive, buffers, &collector)) {
+    return switch (try scanLines(arena, display_path, file, pattern, buffers, &collector)) {
         .done => null,
         .stopped => .collection_cap,
         .not_text => {
@@ -691,8 +731,7 @@ fn scanLines(
     scratch: Allocator,
     display_path: []const u8,
     file: std.Io.File,
-    pattern: []const u8,
-    case_insensitive: bool,
+    pattern: Pattern,
     buffers: *ScanBuffers,
     sink: anytype,
 ) !ScanEnd {
@@ -702,7 +741,7 @@ fn scanLines(
     const reader = &file_reader.interface;
     // A file with no match gives no output, text or not, so skipping its text check is safe.
     const filled = try fillChunk(&file_reader);
-    if (filled == .whole_file and !lineMatchesPattern(reader.buffered(), pattern, case_insensitive)) return .done;
+    if (filled == .whole_file and !pattern.isRegex() and !pattern.matches(reader.buffered())) return .done;
     const long = &buffers.long;
 
     var number: usize = 1;
@@ -717,7 +756,7 @@ fn scanLines(
                 const buffered = reader.buffered();
                 const piece = buffered[0 .. buffered.len - text_utils.incompleteUtf8Tail(buffered)];
                 if (!isLineText(display_path, piece)) return .not_text;
-                try long.add(scratch, piece, pattern, case_insensitive);
+                try long.add(scratch, piece, pattern);
                 reader.toss(piece.len);
                 continue;
             },
@@ -725,10 +764,10 @@ fn scanLines(
         };
         if (!isLineText(display_path, line)) return .not_text;
         const matched, const text = if (long.len == 0)
-            .{ lineMatchesPattern(line, pattern, case_insensitive), line }
+            .{ pattern.matches(line), line }
         else blk: {
-            try long.add(scratch, line, pattern, case_insensitive);
-            break :blk .{ long.matched, long.kept() };
+            try long.add(scratch, line, pattern);
+            break :blk .{ long.finishLine(), long.kept() };
         };
         if (matched and try sink.line(number, text)) return .stopped;
         if (last) return .done;
@@ -751,10 +790,15 @@ const LongLine = struct {
     /// from the next piece, so a match across two pieces is found.
     window: []u8 = &.{},
     carry_len: usize = 0,
+    /// Regex state fed byte by byte across pieces, allocated lazily only
+    /// for a regex search that meets a long line. Owned by `scratch`; the
+    /// compiled program it borrows belongs to the `Pattern` owner.
+    stream: ?*regex_engine.Stream = null,
 
     fn deinit(self: *LongLine, scratch: Allocator) void {
         scratch.free(self.head);
         scratch.free(self.window);
+        if (self.stream) |stream| scratch.destroy(stream);
     }
 
     fn reset(self: *LongLine) void {
@@ -762,30 +806,37 @@ const LongLine = struct {
         self.matched = false;
         self.head_len = 0;
         self.carry_len = 0;
+        if (self.stream) |stream| stream.reset();
     }
 
     fn kept(self: *const LongLine) []const u8 {
         return self.head[0..self.head_len];
     }
 
-    fn add(self: *LongLine, scratch: Allocator, piece: []const u8, pattern: []const u8, case_insensitive: bool) Allocator.Error!void {
+    fn add(self: *LongLine, scratch: Allocator, piece: []const u8, pattern: Pattern) Allocator.Error!void {
         if (self.head.len == 0) self.head = try scratch.alloc(u8, chunk_bytes + 1);
         const take = @min(piece.len, self.head.len - self.head_len);
         @memcpy(self.head[self.head_len..][0..take], piece[0..take]);
         self.head_len += take;
         self.len += piece.len;
         if (self.matched) return;
-        if (lineMatchesPattern(piece, pattern, case_insensitive)) {
+        if (pattern.isRegex()) {
+            const stream = try self.streamOrCreate(scratch, pattern);
+            for (piece) |byte| stream.feedByte(byte);
+            if (stream.isMatched()) self.matched = true;
+            return;
+        }
+        if (pattern.matches(piece)) {
             self.matched = true;
             return;
         }
         // A pattern of one byte or less cannot span two pieces.
-        if (pattern.len <= 1) return;
-        const carry_cap = pattern.len - 1;
+        if (pattern.source.len <= 1) return;
+        const carry_cap = pattern.source.len - 1;
         if (self.window.len == 0) self.window = try scratch.alloc(u8, 2 * carry_cap);
         const prefix = piece[0..@min(piece.len, carry_cap)];
         @memcpy(self.window[self.carry_len..][0..prefix.len], prefix);
-        if (lineMatchesPattern(self.window[0 .. self.carry_len + prefix.len], pattern, case_insensitive)) {
+        if (pattern.matches(self.window[0 .. self.carry_len + prefix.len])) {
             self.matched = true;
             return;
         }
@@ -799,6 +850,22 @@ const LongLine = struct {
             @memmove(self.window[0..keep], self.window[total - keep .. total]);
             self.carry_len = keep;
         }
+    }
+
+    fn streamOrCreate(self: *LongLine, scratch: Allocator, pattern: Pattern) Allocator.Error!*regex_engine.Stream {
+        if (self.stream) |stream| return stream;
+        const stream = try scratch.create(regex_engine.Stream);
+        // The caller reaches this only for a prepared regex pattern.
+        stream.* = .{ .re = pattern.compiled.? };
+        stream.reset();
+        self.stream = stream;
+        return stream;
+    }
+
+    fn finishLine(self: *LongLine) bool {
+        if (self.matched) return true;
+        if (self.stream) |stream| self.matched = stream.finish();
+        return self.matched;
     }
 };
 
@@ -850,13 +917,6 @@ fn modelUnsafeReason(content: []const u8) []const u8 {
     if (std.mem.findScalar(u8, content, 0) != null) return "contains_nul";
     if (!std.unicode.utf8ValidateSlice(content)) return "invalid_utf8";
     return "not_model_safe";
-}
-
-fn lineMatchesPattern(line: []const u8, pattern: []const u8, case_insensitive: bool) bool {
-    return if (case_insensitive)
-        text_utils.containsIgnoreCase(line, pattern)
-    else
-        std.mem.find(u8, line, pattern) != null;
 }
 
 fn writeTempFile(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []const u8, content: []const u8) ![]u8 {
@@ -916,7 +976,7 @@ test "grep search preserves explicitly requested ignored directory roots" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, try io_mod.dirRealpathAlloc(arena_state.allocator(), tmp.dir, "node_modules/pkg"), "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, try io_mod.dirRealpathAlloc(arena_state.allocator(), tmp.dir, "node_modules/pkg"), .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
@@ -935,7 +995,7 @@ test "grep search preserves explicitly requested ignored file roots" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, ignored, "needle", false, null);
+    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, ignored, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
@@ -954,7 +1014,7 @@ test "grep search does not ignore workspace because ignored name is outside work
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
@@ -972,7 +1032,7 @@ test "grep search falls back to Zig scanner outside git repositories" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "src/main.zig"));
@@ -995,7 +1055,7 @@ test "grep search scans untracked files after git grep tracked backend" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "untracked.txt"));
@@ -1016,7 +1076,7 @@ test "grep search git grep backend skips files with unsafe bytes outside matched
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 0), result.matches.len);
 }
@@ -1038,7 +1098,7 @@ test "grep search logs skipped non-model-safe files" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, binary, "needle", false, null);
+    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, binary, .{ .source = "needle" }, null);
     try std.testing.expectEqual(@as(usize, 0), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
 
@@ -1069,7 +1129,7 @@ test "grep search logs skipped per-file scan errors during directory traversal" 
     defer pattern.deinit(alloc);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, pattern);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, pattern);
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
 
@@ -1107,7 +1167,7 @@ test "grep search never lists a Unix socket, and an open of one, as after a swap
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "good.txt"));
@@ -1159,7 +1219,7 @@ test "grep search directory traversal skips external symlink targets with trace"
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const links_root = try io_mod.dirRealpathAlloc(arena_state.allocator(), workspace_tmp.dir, "links");
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, links_root, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, links_root, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "links/internal.txt"));
@@ -1188,7 +1248,7 @@ test "grep search skips a symlink to a FIFO instead of waiting for a writer" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     // A blocking open of the FIFO would wait here forever for a writer.
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "docs/real.txt"));
@@ -1212,13 +1272,13 @@ test "grep search scans a file root of any size" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, large, "needle", false, null);
+    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, large, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expectEqual(@as(usize, 3001), result.matches[0].line_number);
     try std.testing.expectEqualStrings("needle late", result.matches[0].line);
 
-    const counted = try countRegularFileRoot(arena_state.allocator(), workspace, large, "needle", false, null);
+    const counted = try countRegularFileRoot(arena_state.allocator(), workspace, large, .{ .source = "needle" }, null);
     try std.testing.expectEqual(@as(usize, 1), counted.matching_lines);
 }
 
@@ -1237,7 +1297,7 @@ test "grep search searches large files during directory traversal" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 2), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
@@ -1265,13 +1325,13 @@ test "grep search finds a match split across the chunks of a long line" {
         .{ .pattern = "needle", .case_insensitive = false },
         .{ .pattern = "NEEDLE", .case_insensitive = true },
     }) |case| {
-        const result = try collectRegularFileRoot(arena_state.allocator(), workspace, long, case.pattern, case.case_insensitive, null);
+        const result = try collectRegularFileRoot(arena_state.allocator(), workspace, long, .{ .source = case.pattern, .case_insensitive = case.case_insensitive }, null);
         try std.testing.expectEqual(@as(usize, 1), result.matches.len);
         try std.testing.expectEqual(@as(usize, 1), result.matches[0].line_number);
         // The match keeps the line's first chunk plus one byte to mark the cut.
         try std.testing.expectEqual(chunk_bytes + 1, result.matches[0].line.len);
     }
-    const missing = try collectRegularFileRoot(arena_state.allocator(), workspace, long, "needles", false, null);
+    const missing = try collectRegularFileRoot(arena_state.allocator(), workspace, long, .{ .source = "needles" }, null);
     try std.testing.expectEqual(@as(usize, 0), missing.matches.len);
 }
 
@@ -1293,7 +1353,7 @@ test "grep search keeps a UTF-8 character cut by a chunk edge as text" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, wide, "needle", false, null);
+    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, wide, .{ .source = "needle" }, null);
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expectEqual(@as(usize, 2), result.matches[0].line_number);
 }
@@ -1317,7 +1377,7 @@ test "grep search resets the long-line state between files" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(std.mem.endsWith(u8, result.matches[0].absolute_path, "b.txt"));
@@ -1345,9 +1405,9 @@ test "grep search skips a file whose NUL byte comes after a match" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, binary, "needle", false, null);
+    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, binary, .{ .source = "needle" }, null);
     try std.testing.expectEqual(@as(usize, 0), result.matches.len);
-    const counted = try countRegularFileRoot(arena_state.allocator(), workspace, binary, "needle", false, null);
+    const counted = try countRegularFileRoot(arena_state.allocator(), workspace, binary, .{ .source = "needle" }, null);
     try std.testing.expectEqual(@as(usize, 0), counted.matching_lines);
 
     const trace = try readTrace(alloc, trace_path);
@@ -1375,7 +1435,7 @@ test "grep search skips a file without a match before checking it as text" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
 
@@ -1395,7 +1455,7 @@ test "grep search case-insensitive search matches inside a file that fits the bu
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", true, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle", .case_insensitive = true }, null);
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expectEqualStrings("Needle Here", result.matches[0].line);
 }
@@ -1411,8 +1471,53 @@ test "grep search pattern with a newline matches no line" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "a\nb", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "a\nb" }, null);
     try std.testing.expectEqual(@as(usize, 0), result.matches.len);
+}
+
+test "grep search regex anchors apply per line in a file that fits the buffer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const lines = try writeTempFile(alloc, &tmp, "lines.txt", "x\nNeedle Here\nneedle\n");
+    defer alloc.free(lines);
+
+    var pattern = Pattern{ .source = "^needle", .case_insensitive = true, .regex = true };
+    _ = try pattern.prepare(alloc);
+    defer pattern.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, lines, pattern, null);
+    try std.testing.expectEqual(@as(usize, 2), result.matches.len);
+    try std.testing.expectEqual(@as(usize, 2), result.matches[0].line_number);
+    try std.testing.expectEqual(@as(usize, 3), result.matches[1].line_number);
+}
+
+test "grep search regex spans the chunks of a long line to its end anchor" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const content = try alloc.alloc(u8, 3 * chunk_bytes + 1);
+    defer alloc.free(content);
+    @memset(content, 'x');
+    @memcpy(content[content.len - 7 ..][0..6], "needle");
+    content[content.len - 1] = '\n';
+    const long = try writeTempFile(alloc, &tmp, "long.txt", content);
+    defer alloc.free(long);
+
+    var pattern = Pattern{ .source = "nee.*dle$", .regex = true };
+    _ = try pattern.prepare(alloc);
+    defer pattern.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, long, pattern, null);
+    try std.testing.expectEqual(@as(usize, 1), result.matches.len);
+    try std.testing.expectEqual(@as(usize, 1), result.matches[0].line_number);
+    try std.testing.expectEqual(chunk_bytes + 1, result.matches[0].line.len);
 }
 
 test "grep search include matches a file root by its workspace path" {
@@ -1436,9 +1541,9 @@ test "grep search include matches a file root by its workspace path" {
     }) |case| {
         var include = try glob_pattern.Pattern.compile(arena, case.include);
         defer include.deinit(arena);
-        const result = try collectRegularFileRoot(arena, workspace, file, "needle", false, include);
+        const result = try collectRegularFileRoot(arena, workspace, file, .{ .source = "needle" }, include);
         try std.testing.expectEqual(case.matches, result.matches.len);
-        const counted = try countRegularFileRoot(arena, workspace, file, "needle", false, include);
+        const counted = try countRegularFileRoot(arena, workspace, file, .{ .source = "needle" }, include);
         try std.testing.expectEqual(case.matches, counted.matching_lines);
     }
 }
@@ -1465,7 +1570,7 @@ test "grep search retained allocations scale with matches not scanned bytes" {
 
     var retained_buf: [8 * 1024]u8 = undefined;
     var retained_fba = std.heap.FixedBufferAllocator.init(&retained_buf);
-    const result = try collectDirectoryMatches(std.testing.allocator, retained_fba.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, retained_fba.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
@@ -1491,7 +1596,7 @@ test "grep search finds match beyond former traversal cap" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(@as(usize, 1), result.matches.len);
     try std.testing.expect(result.truncated_reason == null);
@@ -1522,8 +1627,7 @@ test "grep_files include filter applies before candidate cap" {
         arena_state.allocator(),
         workspace,
         workspace,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         include,
         .{ .candidate_cap = 1 },
@@ -1539,8 +1643,7 @@ test "grep_files include filter applies before candidate cap" {
         arena_state.allocator(),
         workspace,
         workspace,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         include,
         .{ .candidate_cap = 1 },
@@ -1556,8 +1659,7 @@ test "grep_files include filter applies before candidate cap" {
         arena_state.allocator(),
         workspace,
         workspace,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         include,
         .{ .candidate_cap = 1 },
@@ -1572,8 +1674,7 @@ test "grep_files include filter applies before candidate cap" {
         arena_state.allocator(),
         workspace,
         workspace,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         include,
         .{ .candidate_cap = 1 },
@@ -1591,8 +1692,7 @@ test "grep_files include filter applies before candidate cap" {
         arena_state.allocator(),
         workspace,
         workspace,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         slash_include,
         .{ .candidate_cap = 1 },
@@ -1607,8 +1707,7 @@ test "grep_files include filter applies before candidate cap" {
         arena_state.allocator(),
         workspace,
         workspace,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         slash_include,
         .{ .candidate_cap = 1 },
@@ -1639,8 +1738,7 @@ test "grep_files path narrowing applies before candidate cap" {
         arena_state.allocator(),
         workspace,
         narrowed_root,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         null,
         .{ .candidate_cap = 1 },
@@ -1681,8 +1779,7 @@ test "grep_files prunes recursion by include pattern depth before candidate cap"
         arena,
         workspace,
         workspace,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         shallow,
         .{ .candidate_cap = 2 },
@@ -1698,8 +1795,7 @@ test "grep_files prunes recursion by include pattern depth before candidate cap"
         arena,
         workspace,
         workspace,
-        "needle",
-        false,
+        .{ .source = "needle" },
         tool_files.default_skipped_names,
         shallow,
         .{ .candidate_cap = 2 },
@@ -1713,12 +1809,12 @@ test "grep_files prunes recursion by include pattern depth before candidate cap"
     // Recursive `**` and slash-free includes remain unbounded.
     for ([_][]const u8{ "**/*.zig", "*.zig" }) |raw| {
         const include = try glob_pattern.Pattern.compile(arena, raw);
-        const all = try countDirectoryMatchesWithOptions(alloc, arena, workspace, workspace, "needle", false, tool_files.default_skipped_names, include, .{});
+        const all = try countDirectoryMatchesWithOptions(alloc, arena, workspace, workspace, .{ .source = "needle" }, tool_files.default_skipped_names, include, .{});
         try std.testing.expectEqual(@as(usize, 6), all.matching_files);
     }
 
     // Caller-supplied `max_depth` in `list_options` is preserved.
-    const explicit = try countDirectoryMatchesWithOptions(alloc, arena, workspace, workspace, "needle", false, tool_files.default_skipped_names, null, .{ .max_depth = 3 });
+    const explicit = try countDirectoryMatchesWithOptions(alloc, arena, workspace, workspace, .{ .source = "needle" }, tool_files.default_skipped_names, null, .{ .max_depth = 3 });
     try std.testing.expectEqual(@as(usize, 1), explicit.matching_files);
 }
 
@@ -1740,7 +1836,7 @@ test "grep search collection cap saturation reports metadata" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, path, "needle", false, null);
+    const result = try collectRegularFileRoot(arena_state.allocator(), workspace, path, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(collection_cap, result.matches.len);
     try std.testing.expectEqual(TruncatedReason.collection_cap, result.truncated_reason.?);
@@ -1772,7 +1868,7 @@ test "grep search collection cap takes precedence at traversal boundary" {
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+    const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
 
     try std.testing.expectEqual(collection_cap, result.matches.len);
     try std.testing.expectEqual(TruncatedReason.collection_cap, result.truncated_reason.?);
@@ -1830,7 +1926,7 @@ test "grep search parallel scan matches single-threaded order and cap truncation
     for (0..5) |_| {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
-        const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, null);
+        const result = try collectDirectoryMatches(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, null);
         try std.testing.expectEqual(TruncatedReason.collection_cap, result.truncated_reason.?);
         try std.testing.expectEqual(collection_cap, result.matches.len);
         for (result.matches, 0..) |match, position| {
@@ -1840,7 +1936,7 @@ test "grep search parallel scan matches single-threaded order and cap truncation
             try std.testing.expectEqual(2 * (position % 2) + 1, match.line_number);
         }
 
-        const counted = try countDirectoryMatchesWithIgnored(std.testing.allocator, arena_state.allocator(), workspace, workspace, "needle", false, tool_files.default_skipped_names, null);
+        const counted = try countDirectoryMatchesWithIgnored(std.testing.allocator, arena_state.allocator(), workspace, workspace, .{ .source = "needle" }, tool_files.default_skipped_names, null);
         try std.testing.expectEqual(@as(usize, 3000), counted.matching_lines);
         try std.testing.expectEqual(@as(usize, 1500), counted.matching_files);
     }

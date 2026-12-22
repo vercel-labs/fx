@@ -46,9 +46,9 @@ const path_description = "Relative to the workspace, or absolute.";
 const glob_files_description =
     "Find files whose paths match a glob pattern. mode=count returns only the number of matches.";
 const grep_files_description =
-    "Search file contents for literal text (not a regex).";
+    "Search file contents for literal text, or a regular expression when regex=true (supports |, (...), [...], *, +, ?, \\d, \\w, \\s, ^ and $; not \\b, {m,n} repeats, or lookarounds).";
 const read_file_description =
-    "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
+    "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count. For a directory, use glob_files to list it first.";
 // A reply that runs out of output tokens is cut off, and fx cannot run a call
 // it cut, so the file tools tell the model to keep each reply small
 // (`src/core/agent/runtime/output_limit.zig`).
@@ -152,10 +152,11 @@ const packed_schemas = model_tool_schema.packMany(.{
     },
     .grep_files = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
-            .{ .name = "pattern", .json_type = .string, .description = "Literal text to find." },
+            .{ .name = "pattern", .json_type = .string, .description = "Literal text to find, or a regular expression when regex is true." },
             .{ .name = "path", .json_type = .string, .description = "File or directory to search. Defaults to the workspace." },
             .{ .name = "include", .json_type = .string, .description = "Only search files matching this glob, such as *.py." },
             .{ .name = "case_insensitive", .json_type = .boolean },
+            .{ .name = "regex", .json_type = .boolean, .description = "Interpret pattern as a regular expression. Default false (literal text)." },
             .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "files_with_matches", "count" } }, .description = "matches lists lines (default), files_with_matches lists paths, count gives totals." },
             .{ .name = "context_lines", .json_type = .integer, .bounds = &.{ .minimum = 0, .maximum = grep_files_impl.context_lines_cap }, .description = "Lines to show before and after each match." },
             .{ .name = "head_limit", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "Maximum results." },
@@ -1288,13 +1289,14 @@ test "built-in grep_files owns product metadata schema and callbacks" {
     defer std.testing.allocator.free(schema_json);
 
     try std.testing.expectEqualStrings("grep_files", grep_files.name);
-    try std.testing.expect(std.mem.find(u8, grep_files.description, "literal text (not a regex)") != null);
+    try std.testing.expect(std.mem.find(u8, grep_files.description, "regular expression when regex=true") != null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "shell") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "glob_files") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "read_file") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"pattern\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"include\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"case_insensitive\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "\"regex\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"files_with_matches\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"head_limit\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"offset\"") != null);
