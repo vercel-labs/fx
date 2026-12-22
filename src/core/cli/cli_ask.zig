@@ -2810,33 +2810,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             return error.UnavailableReasoningEffort;
         }
     }
-    const defer_model_served = !std_builtin.is_test and
-        options.model_override != null and
-        options.effort_override == null and
-        options.fast_override == null and
-        options.ultrafast_override == null;
-    if (defer_model_served) startCatalogLoad(&ctx);
-    const deferred_model_values: ?session_codec.RunValues = if (defer_model_served and
-        ctx.v2 != null and
-        flaggedModel(run_values) != null and
-        ctx.cfg.provider_set.select(ctx.provider).capabilities.authoritative_model_catalog and
-        !ctx.capability_resolver.answered())
-        run_values
-    else
-        null;
-    defer if (deferred_model_values) |values| reconcileDeferredModelServed(&ctx, alloc, values);
     if (ctx.v2) |v2| {
-        // A model the run's provider does not list is not kept with it. When
-        // `--model` is explicit without effort or speed flags, send step 1
-        // while `/models` loads in parallel and reconcile the pair at run end.
-        var immediate_values = run_values;
-        if (deferred_model_values != null) {
-            immediate_values.model = null;
-            immediate_values.provider = null;
-        } else if (flaggedModel(run_values) != null) {
-            immediate_values.model_served = catalogListsModel(&ctx, alloc, ctx.model);
-        }
-        const run_choices = session_codec.runChoices(immediate_values);
+        // A model the run's provider does not list is not kept with it.
+        if (flaggedModel(run_values) != null) run_values.model_served = catalogListsModel(&ctx, alloc, ctx.model);
+        const run_choices = session_codec.runChoices(run_values);
         if (run_choices.any()) {
             ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer ctx.session_write_mutex.unlock(io_mod.getIo());
@@ -2965,7 +2942,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         startup.session_title_generation,
         owned_prompt,
         options.save_session and ctx.requested_resume == null,
-        defer_model_served,
     );
     scope.title_task = title_task;
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -3159,7 +3135,6 @@ fn maybeStartAskTitleTask(
     setting_enabled: bool,
     prompt: []const u8,
     fresh_session: bool,
-    defer_catalog_wait: bool,
 ) ?*session_title_generation.Task {
     // Unit tests share the real provider bundles; never spawn network side
     // calls from a test process. Wiring is covered by e2e mock servers.
@@ -3172,15 +3147,11 @@ fn maybeStartAskTitleTask(
     const provider_title_model = bundle.title_model orelse return null;
     // A Token Pass session of a team with Token Pass titles itself with a
     // Token Pass model the catalog marks, so the title waits for the catalog
-    // unless this run defers the catalog wait to send step 1 in parallel.
+    // the turn would load anyway.
     const title_model = if (ctx.provider == .gateway) title: {
-        if (defer_catalog_wait) {
-            adoptEndedCatalogLoad(ctx);
-        } else {
-            _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
-                debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
-            };
-        }
+        _ = resolveModelCapabilities(ctx, ctx.alloc, ctx.model) catch |err| {
+            debug_trace.logf("token_pass", "catalog not loaded for the title model err={s}", .{@errorName(err)});
+        };
         break :title token_pass_team.modelForSideCall(.title, ctx.model, provider_title_model);
     } else provider_title_model;
     const agent_stream = bundle.agent_stream orelse return null;
@@ -3602,51 +3573,6 @@ fn startCatalogLoad(ctx: *AskContext) void {
     });
 }
 
-fn adoptEndedCatalogLoad(ctx: *AskContext) void {
-    if (!ctx.capability_resolver.loadEnded()) return;
-    const bundle = ctx.cfg.provider_set.select(ctx.provider);
-    const catalog = bundle.model_catalog orelse return;
-    // Best-effort adoption without blocking; on OOM, leave the current state intact.
-    const access = dupeModelCatalogAccess(ctx, ctx.alloc) catch return;
-    defer gateway_provider.freeCatalogAccess(ctx.alloc, access);
-    _ = ctx.capability_resolver.adoptEndedLoad(ctx.alloc, catalog, access);
-}
-
-fn reconcileDeferredModelServed(ctx: *AskContext, alloc: Allocator, values: session_codec.RunValues) void {
-    const v2 = ctx.v2 orelse return;
-    adoptEndedCatalogLoad(ctx);
-    var final_values = values;
-    {
-        ctx.capability_resolver.lockAdoption();
-        defer ctx.capability_resolver.unlockAdoption();
-        if (ctx.capability_resolver.catalogEntries()) |entries| {
-            final_values.model_served = model_catalog.findEntry(entries, ctx.model) != null;
-        }
-    }
-    const run_choices = session_codec.runChoices(final_values);
-    if (run_choices.any()) {
-        ctx.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer ctx.session_write_mutex.unlock(io_mod.getIo());
-        saveRunChoices(alloc, v2, run_choices) catch |err| {
-            debug_trace.logf("cli_ask", "deferred run choice save failed err={s}", .{@errorName(err)});
-        };
-    }
-    if (run_choices.provider_not_kept) |not_kept| {
-        if (not_kept.text(alloc)) |line| {
-            defer alloc.free(line);
-            // Best-effort stderr note after the turn already returned.
-            writeStderrLine(ctx, "fx ask: note: ", line) catch {};
-        } else |_| {}
-    }
-    if (run_choices.model_not_kept) |not_kept| {
-        if (not_kept.text(alloc)) |line| {
-            defer alloc.free(line);
-            // Best-effort stderr note after the turn already returned.
-            writeStderrLine(ctx, "fx ask: note: ", line) catch {};
-        } else |_| {}
-    }
-}
-
 fn resolveModelCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8) model_capabilities.ResolveError!model_capabilities.Capabilities {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
@@ -3736,9 +3662,6 @@ fn chosenEffortRejection(ctx: *AskContext, alloc: Allocator, effort: types.Reaso
 
 fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capabilities.Capabilities {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    // Adopt a completed background `/models` load before taking `adoption_mutex`
-    // (strict lock order `load_mutex -> adoption_mutex`).
-    adoptEndedCatalogLoad(ctx);
     ctx.capability_resolver.lockAdoption();
     defer ctx.capability_resolver.unlockAdoption();
     return ctx.capability_resolver.available(

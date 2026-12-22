@@ -6207,17 +6207,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             if (comptime !agents.hasAgentField(App, "session_title")) return false;
             if (comptime !agents.hasAgentField(App, "session")) return false;
-            const load = &agent.session_persistence.title_generation;
-            if (!load.first_turn_completed and agent.session.agent.history.items.len == 0) {
-                const pending = load.task orelse return false;
-                if (!pending.isDone()) return false;
-                // Hold a finished, non-cancelled generated title until turn 1
-                // settles (`tests/tla/session_title/SessionTitle.tla`
-                // InstallTitle) so a late Esc drops it instead of leaving it
-                // installed. Failed and cancelled tasks still drain at once.
-                if (pending.status == .generated and !pending.isCancelled()) return false;
-            }
-            const task = load.takeCompleted() orelse return false;
+            const task = agent.session_persistence.title_generation.takeCompleted() orelse return false;
             defer task.destroy();
             agent.session_persistence.title_generation.recordFinished(task);
             if (task.isCancelled()) {
@@ -17982,7 +17972,6 @@ test "session title generation never sends a sign-in its agent's provider does n
     app.selected_provider = .gateway;
     Runtime(TitleGenerationFakeApp).maybeStartSessionTitleGeneration(&app, (&app).agent(), "refactor the renderer loop");
     try std.testing.expect(app.agent().session_persistence.title_generation.task != null);
-    app.agent().session_persistence.title_generation.markFirstTurnCompleted();
     try awaitTitleTask(&app);
 }
 
@@ -18113,12 +18102,7 @@ test "applyGeneratedTitle drops a finished title task that was cancelled and kee
     const task = app.agent().session_persistence.title_generation.task orelse return error.TestExpectedTitleTask;
     task.join();
     try std.testing.expect(task.isDone());
-    // While turn 1 is still running, polling holds a finished generated title
-    // instead of installing it (`SessionTitle.tla` InstallTitle).
-    try std.testing.expect(!try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(&app, (&app).agent()));
-    try std.testing.expect(app.agent().session_persistence.title_generation.task != null);
-    try std.testing.expect(Runtime(TitleGenerationFakeApp).cachedSessionTitle((&app).agent()) == null);
-    // Cancel arrives after the background title task already finished.
+    // Cancel arrives before polling drains the already-finished title task.
     app.agent().session_persistence.title_generation.cancelForTurn();
     try std.testing.expect(task.isCancelled());
 

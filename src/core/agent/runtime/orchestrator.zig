@@ -11375,11 +11375,12 @@ fn processQueuedPromptInner(
         if (deps.settle_launch_effort) |settle| settle(deps.ctx, .{ .effort = job.agent_settings.effort, .refused = verdict == .unlisted });
     }
 
-    const has_images = job.images.len > 0 or job.authorized_image_catalog.len > 0;
+    const vision_fallback_available = config.provider_capabilities.vision_fallback and
+        deps.tool_registry.lookup("vision") != null;
     var request_capabilities = launch_read orelse deps.available_model_capabilities(deps.ctx, job.model);
     if (launch_read == null and (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
-        has_images,
-        false,
+        job.images.len > 0 or job.authorized_image_catalog.len > 0,
+        vision_fallback_available,
         job.agent_settings.effort,
         job.agent_settings.fast_mode,
         deps.agent_stream_provider.effortUpdates(job.model),
@@ -13828,13 +13829,6 @@ fn processQueuedPromptLoop(
             try stream_ctx.beginRecoveryAttempt();
         }
 
-        if (step > 0 and !request_capabilities.catalog_listed) {
-            const refreshed = deps.available_model_capabilities(deps.ctx, job.model);
-            if (refreshed.catalog_listed) {
-                request_capabilities = refreshed;
-                modelChangedForImages(&image_route_state, request_capabilities);
-            }
-        }
         var advertised_dynamic_tools = try runtime_gateway_step.snapshotDynamicTools(arena, deps, &selected_dynamic_tools);
         var advertised_dynamic_tool_names = try arena.alloc([]const u8, advertised_dynamic_tools.len);
         for (advertised_dynamic_tools, 0..) |tool, index| advertised_dynamic_tool_names[index] = tool.name;

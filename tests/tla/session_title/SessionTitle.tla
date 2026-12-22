@@ -220,9 +220,11 @@ CancelFirstTurn ==
     /\ turnCancelled' = TRUE
     /\ UNCHANGED <<envVars, prompts, attempted, starts, title, catalog, titleInstalled>>
 
-(* Install the generated title after the first turn ends, never after a    *)
-(* cancel of that turn (unless the planted `install-after-cancel` bug is   *)
-(* active).                                                                *)
+(* Install the generated title after the first turn ends (`fx ask` and     *)
+(* ACP), never after a cancel of that turn (unless the planted             *)
+(* `install-after-cancel` bug is active). The TUI still installs           *)
+(* uncancelled titles once ready during turn 1 (`tui-host-switch`,         *)
+(* `tui-permissions`) and drops any task cancelled before apply.           *)
 InstallTitle ==
     /\ turn \in {"stopped", "committed"}
     /\ title.phase = "done"
