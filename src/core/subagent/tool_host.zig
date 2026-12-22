@@ -1499,6 +1499,7 @@ pub const Runtime = struct {
     /// only noted approvals left for this owner to answer. While mail is on its
     /// way, or a child's approval is registered but not yet marked noted, it
     /// looks again every `handoff_recheck_ms`.
+    /// A set `cancel` returns `.stopped`, polled every `cancel_poll` if external.
     fn awaitPost(
         self: *Runtime,
         worker: *worker_runtime.WorkerRuntime,
@@ -3033,7 +3034,7 @@ pub const Runtime = struct {
         defer roster_arena.deinit();
         const waited_for = try self.roster(roster_arena.allocator(), true);
         debug_trace.eventf("mailbox", "wait_begin", .{}, "agent={s}", .{self.ownerName()});
-        const wake = switch (self.awaitPost(worker, options.cancel_flag)) {
+        var wake = switch (self.awaitPost(worker, options.cancel_flag)) {
             .quiet => {
                 debug_trace.eventf("mailbox", "wait_end", .{}, "agent={s} reason=quiet", .{self.ownerName()});
                 return self.encodeManaged(alloc, .{ .ok = true, .result = nothing_can_arrive, .subagents = waited_for });
@@ -3044,7 +3045,9 @@ pub const Runtime = struct {
             },
             .wake => |value| value,
         };
-        if (options.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
+        if (options.cancel_flag) |flag| {
+            if (flag.load(.seq_cst)) wake = .stopped;
+        }
         // Mail joins the owner's running turn only where the host marks its
         // turns; elsewhere, as in ACP, it starts the next one, and the owner
         // must end this turn to read it (`tests/tla/subagent/MainMail.tla`
@@ -10366,6 +10369,7 @@ fn expectBlockedWaitCancelledByExternalFlag(nudge: bool) !void {
     try waitForRuns(&fixture, 1);
     defer {
         fixture.release.set(io_mod.getIo());
+        // Cleanup-only in defer; defer cannot propagate errors.
         waitUntilQuiet(runtime) catch {};
     }
 
@@ -10405,7 +10409,7 @@ fn expectBlockedWaitCancelledByExternalFlag(nudge: bool) !void {
     if (nudge) worker.nudgeWaiter();
     waiting.done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return waitRanOut(error.WaitIgnoredCancel, "wait to return after external cancel_flag was set");
     thread.join();
-    if (waiting.body) |b| std.debug.print("wait returned body instead of Cancelled: {s}\n", .{b});
+    if (waiting.body) |b| try std.testing.expectEqualStrings("", b);
     try std.testing.expectEqual(@as(?anyerror, error.Cancelled), waiting.err);
     try std.testing.expect(!worker.worker_cancel_requested.load(.seq_cst));
     try std.testing.expectError(error.Cancelled, runWaitWithCancel(runtime, arena, "call-3", &worker, &cancel));
