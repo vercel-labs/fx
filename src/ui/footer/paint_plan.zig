@@ -2796,7 +2796,7 @@ test "footer paint plan composes a 2000-model menu search under budget" {
 test "session picker loading-enter hint fits 40 to 120 cols and clears as soon as the list is ready (R3.8)" {
     const alloc = std.testing.allocator;
     const display_width = @import("../../core/shared/display_width.zig");
-    const session_store = @import("../../core/session/session_store.zig");
+    const SessionSummary = std.meta.Elem(@FieldType(render_input.SessionMenuProjection, "summaries"));
     var input = InputRuntime{};
     defer input.deinit(alloc);
 
@@ -2809,7 +2809,7 @@ test "session picker loading-enter hint fits 40 to 120 cols and clears as soon a
         .{ .cols = 120, .expected = "loading sessions… press enter when the list appears     esc close" },
     };
 
-    const summary = session_store.SessionSummary{
+    const summary = SessionSummary{
         .id = @constCast("s-1"),
         .workspace_root = @constCast("/Users/example/project"),
         .title = @constCast("first turn"),
@@ -2818,7 +2818,7 @@ test "session picker loading-enter hint fits 40 to 120 cols and clears as soon a
         .conversation_language = .{},
         .history_len = 1,
     };
-    const summaries = [_]session_store.SessionSummary{summary};
+    const summaries = [_]SessionSummary{summary};
 
     for (cases) |case| {
         var shell = TranscriptRuntime{
