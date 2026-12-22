@@ -7137,6 +7137,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "frame_checkpoint",
     "has_committed_frame",
     "committed_frame_layout",
+    "last_primary_cursor_to_cleanup_rows",
     "footer_close_reset_owed",
     "pending_session_scrollback_handoff",
     "terminal_dimensions_invalid",
@@ -7372,6 +7373,12 @@ pub const TranscriptRuntime = struct {
     /// still use the startup error path.
     has_committed_frame: bool = false,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot = .{},
+    /// Number of rows from the last committed primary frame's cursor row up to
+    /// its earliest transient row (`activity_row`, `tool_activity_row`, or
+    /// footer top). Retained across resize invalidation (`footer_viewport.has_frame
+    /// = false`) so unanchored exit cleanup erases stale activity rows without
+    /// touching completed conversation lines above (UI-7.1, R1.8).
+    last_primary_cursor_to_cleanup_rows: u16 = 0,
     /// A reprint skipped while a surface opens is owed to the next plain composer frame.
     footer_close_reset_owed: bool = false,
     transcript_commit_state: TranscriptCommitState = .invalid,
@@ -17315,6 +17322,23 @@ pub const TranscriptRuntime = struct {
     /// without a frame (`transcript_io.drainOwedBytes`).
     pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) !void {
         try transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    pub fn recordCommittedPrimaryCleanupOffset(self: *TranscriptRuntime) void {
+        if (!self.footer_viewport.has_frame) return;
+        const anchor_cursor = self.footer_viewport.cursor.row;
+        if (anchor_cursor == 0) return;
+        var row = self.footer_viewport.geometry.top;
+        if (self.footer_viewport.geometry.activity_row) |act_row| {
+            if (act_row > 0) row = @min(row, act_row);
+        }
+        if (self.committed_frame_layout.activity_row) |act_row| {
+            if (act_row > 0) row = @min(row, act_row);
+        }
+        if (self.committed_frame_layout.tool_activity_row) |tool_row| {
+            if (tool_row > 0) row = @min(row, tool_row);
+        }
+        self.last_primary_cursor_to_cleanup_rows = anchor_cursor -| @max(@as(u16, 1), row);
     }
 
     pub fn hasOwedBytes(self: *const TranscriptRuntime) bool {
