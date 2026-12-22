@@ -13704,3 +13704,65 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         try std.testing.expectEqualStrings("yielded", results[0].output);
     }
 }
+
+test "disarmCacheWarming records ping usage before syncBefore(.send) across holdForRestart .go_on and .stop" {
+    const cache_warmer = @import("../cache_warmer.zig");
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"news\"}")};
+    const HoldEnd = @FieldType(FakeAgentRuntimeDeps, "restart_hold_end");
+    for ([_]HoldEnd{ .go_on, .stop }) |hold_end| {
+        const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "final" } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_record = true;
+        hooks.enable_session_sync = true;
+        hooks.record_usages = true;
+        hooks.note_usage_in_send_order = true;
+        const warmer = try cache_warmer.Warmer.create();
+        defer warmer.destroy();
+        warmer.usage = .{ .cache_read_tokens = 321 };
+        hooks.cache_warmer = warmer;
+        const Rearm = struct {
+            warmer: *cache_warmer.Warmer,
+            fn run(raw: *anyopaque, _: runtime_tool_contracts.ToolExecutionRequest) anyerror!runtime_tool_contracts.ToolExecutionResult {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.warmer.usage = .{ .cache_read_tokens = 654 };
+                return .{ .model_output = "ok" };
+            }
+        };
+        var rearm: Rearm = .{ .warmer = warmer };
+        hooks.execute_delegate = .{ .ctx = &rearm, .run = Rearm.run };
+        var yield_flag = std.atomic.Value(bool).init(true);
+        var config = fixture.config();
+        config.yield_flag = &yield_flag;
+        hooks.restart_hold_end = hold_end;
+        hooks.restart_yield_flag = &yield_flag;
+
+        const run_res = runFakePrompt(&gateway, &hooks, config, fixture.job());
+        if (hold_end == .stop) try std.testing.expectError(error.TurnYielded, run_res) else try run_res;
+        const order = hooks.sendOrder();
+        // Each ping usage ('U', recorded only for source == null) must be synced ('Y') before any later send ('R').
+        var u_count: usize = 0;
+        for (order, 0..) |ch, idx| {
+            if (ch != 'U') continue;
+            u_count += 1;
+            const next_y = std.mem.findScalarPos(u8, order, idx + 1, 'Y') orelse return error.TestExpectedSync;
+            if (std.mem.findScalarPos(u8, order, idx + 1, 'R')) |next_r| try std.testing.expect(next_y < next_r);
+        }
+        try std.testing.expectEqual(@as(usize, 2), u_count);
+        // Step 1 (321) and step 2 (654) ping usages (`source == null`) were both flushed before holdForRestart.
+        try std.testing.expectEqual(@as(?types.Usage, null), warmer.takeUsage());
+        var ping_reads: [2]u64 = undefined;
+        var ping_count: usize = 0;
+        for (hooks.recorded_usages.items, hooks.recorded_sources.items) |usage, source| {
+            if (source != null) continue;
+            if (ping_count < 2) ping_reads[ping_count] = usage.cache_read_tokens orelse 0;
+            ping_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 2), ping_count);
+        try std.testing.expectEqualSlices(u64, &.{ 321, 654 }, &ping_reads);
+    }
+}

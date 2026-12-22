@@ -719,6 +719,8 @@ pub const FakeAgentRuntimeDeps = struct {
     permission_errors: []const ?anyerror = &.{},
     permission_human_approvals: []const command_admission.HumanApprovalProvenance = &.{},
     permission_request_override: ?PermissionRequestOverride = null,
+    /// When true, `recordUsage` appends `'U'` to `send_order` for ordering checks.
+    note_usage_in_send_order: bool = false,
     validate_tool_call_texts_override: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!runtime_tool_contracts.ToolCallValidationTexts = null,
     permission_wait_index: ?usize = null,
     permission_waiting: ?*std.atomic.Value(bool) = null,
@@ -2445,6 +2447,7 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn recordUsage(ctx: *anyopaque, reply: session_usage.Reply) anyerror!void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(ctx));
+        if (self.note_usage_in_send_order and reply.source == null) self.noteSendOrder('U');
         try self.recorded_usages.append(self.alloc, reply.usage);
         const source = reply.source orelse return self.recorded_sources.append(self.alloc, null);
         const provider = try self.alloc.dupe(u8, source.provider);
