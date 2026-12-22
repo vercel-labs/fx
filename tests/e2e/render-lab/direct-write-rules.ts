@@ -90,6 +90,7 @@ export const allowlist: AllowRule[] = [
   rule("src/core/app/app_render_runtime.zig", "checkRewritePublicationRetry", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/flight_recorder/lab.zig", ".+", /stdio_acquisition_write/, "noninteractive_output", "flight-recorder-lab test program output"),
   rule("src/core/flight_recorder/lab_script.zig", ".+", /(?:stdio_acquisition|stdio_acquisition_write|debug_print)/, "noninteractive_output", "flight-recorder-lab test program output"),
+  rule("src/coverage_test_runner.zig", "(?:main|log)", /debug_print/, "noninteractive_output", "nightly fuzz coverage test runner output (test-only binary, not linked into fx)"),
   rule("src/core/indexer/scan.zig", "expectEntries", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/mcp_host/owner_client.zig", "(?:expectStormWaitEnded|expectEndedBy)", /debug_print/, "tests", "test diagnostics"),
   rule("src/core/indexer/wildmatch.zig", "expectCases", /debug_print/, "tests", "test diagnostics"),
