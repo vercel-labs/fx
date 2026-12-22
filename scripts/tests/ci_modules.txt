@@ -35,6 +35,7 @@ scripts.tests.test_pgso_concurrency
 scripts.tests.test_process_state
 scripts.tests.test_publish_libfx
 scripts.tests.test_release_dry_run
+scripts.tests.test_release_guard
 scripts.tests.test_release_handoff
 scripts.tests.test_release_inbox
 scripts.tests.test_release_production_inbox
