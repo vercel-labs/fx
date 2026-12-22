@@ -2282,6 +2282,7 @@ const App = struct {
             .input_wake_ms = self.terminal_input_runtime.nextTerminalActionWakeMs(
                 io_mod.milliTimestamp(),
                 InputAppRuntime.terminalActionTimeoutMs(self, input_escape_timeout_ms),
+                InputAppRuntime.pasteMarkerNoIdleTimeoutActive(self, agents.screenAgentOf(self)),
             ),
         };
     }
