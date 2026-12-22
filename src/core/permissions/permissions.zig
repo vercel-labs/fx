@@ -2695,6 +2695,8 @@ fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, targe
 }
 
 /// Rules match this text, so out of memory is returned, as in `displayPathTarget`.
+/// The shown folder is written as `commandTarget` writes it, so a folder whose
+/// name holds `::` stays apart from the command.
 fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
     const parts = commandTargetParts(target_path) orelse return alloc.dupe(u8, target_path);
     const cwd = try commandTargetCwd(alloc, parts.written_cwd);
@@ -2709,7 +2711,7 @@ fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, ta
         alloc.dupe(u8, cwd));
     defer alloc.free(display_cwd);
 
-    return alloc.print("{s}::{s}", .{ display_cwd, command });
+    return commandTarget(alloc, display_cwd, command);
 }
 
 fn ownedRuleSet(alloc: std.mem.Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
@@ -3178,6 +3180,22 @@ test "command cwd and grep accept explicit external paths" {
     try std.testing.expectEqualStrings(shared, search_target);
     const external_search_target = try permissionTargetForCallInScope(arena_state.allocator(), removed_scope, search_call, .path_optional_existing);
     try std.testing.expectEqualStrings(shared, external_search_target);
+}
+
+test "displayTargetForPolicy keeps a command apart from a folder whose name holds the target separator" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "/tmp/workspace/x::npm test", "/tmp/other::npm test", "/tmp/workspace/50%3A" }) |cwd| {
+        const target = try commandTarget(alloc, cwd, "touch build.log");
+        defer alloc.free(target);
+        const shown = try displayTargetForPolicy(alloc, "/tmp/workspace", target, .command_cwd);
+        defer alloc.free(shown);
+        const parts = commandTargetParts(shown) orelse return error.TestExpectedCommandTarget;
+        try std.testing.expectEqualStrings("touch build.log", parts.identity);
+        const shown_cwd = try commandTargetCwd(alloc, parts.written_cwd);
+        defer alloc.free(shown_cwd);
+        const expected_cwd = if (std.mem.startsWith(u8, cwd, "/tmp/workspace/")) cwd["/tmp/workspace/".len..] else cwd;
+        try std.testing.expectEqualStrings(expected_cwd, shown_cwd);
+    }
 }
 
 test "displayTargetForPolicy renders workspace-relative paths and command cwd" {
