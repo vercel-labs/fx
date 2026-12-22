@@ -3760,7 +3760,7 @@ test "detached and mutation shadows preserve tail_last_line wrapping policy" {
         .hint_row = 12,
     };
 
-    for ([_]transcript_blocks.LastLine{ .open, .closed }) |policy| {
+    for ([_]transcript_blocks.LastLine{ .open, .live, .closed }) |policy| {
         var runtime = Runtime{ .layout = layout, .tail_last_line = policy };
         defer runtime.deinit(alloc);
 

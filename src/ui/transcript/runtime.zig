@@ -6864,7 +6864,7 @@ const InstalledFullTranscriptPage = struct {
 const CompactSourceTailKey = struct {
     shown: bool = false,
     revision: u64 = 0,
-    last_line: render_engine.transcript_blocks.LastLine = .closed,
+    last_line: render_engine.transcript_blocks.LastLine = .live,
     preview_max_rows: ?u16 = null,
 };
 
@@ -7281,7 +7281,7 @@ pub const TranscriptRuntime = struct {
     /// How the unfinished last line of `assistant_tail` wraps. The interactive
     /// TUI uses `.closed` so partial words and live rewrapping show immediately;
     /// `fx ask` uses `.open` to preserve its decided wrap hold.
-    tail_last_line: render_engine.transcript_blocks.LastLine = .closed,
+    tail_last_line: render_engine.transcript_blocks.LastLine = .live,
     stdout_file: std.Io.File = std.Io.File.stdout(),
     test_frame_sink: if (@import("builtin").is_test) ?render_engine.terminal_diff.FrameSink else void = if (@import("builtin").is_test) null else {},
     /// Plants the bug the resumed fill's busy-frame law must catch: every
