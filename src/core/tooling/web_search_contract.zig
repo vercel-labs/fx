@@ -74,7 +74,7 @@ pub const Source = struct {
     }
 };
 
-pub const SearchBlock = struct {
+const SearchBlock = struct {
     tool_use_id: []const u8,
     content: []const Source,
 
@@ -85,7 +85,7 @@ pub const SearchBlock = struct {
     }
 };
 
-pub const TerminalIncomplete = struct {
+const TerminalIncomplete = struct {
     stop_reason: []const u8,
     message: []const u8,
 

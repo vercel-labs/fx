@@ -86,7 +86,7 @@ pub const Trace = struct {
     }
 };
 
-pub const discard_trace: Trace = .{ .context = null, .line = ignoreLine };
+const discard_trace: Trace = .{ .context = null, .line = ignoreLine };
 
 fn ignoreLine(context: ?*anyopaque, text: []const u8) void {
     _ = context;
@@ -121,7 +121,7 @@ fn readDisk(context: ?*anyopaque, arena: std.mem.Allocator, path: []const u8) st
 /// skips the expiry check. A token expires when `expiresAt` is not later than
 /// `now_unix_s + expiry_margin_s`. The token is a copy on `arena`, which the
 /// caller frees with `Token.wipe`.
-pub fn parseAuthJson(arena: std.mem.Allocator, bytes: []const u8, now_unix_s: i64) std.mem.Allocator.Error!AuthResult {
+fn parseAuthJson(arena: std.mem.Allocator, bytes: []const u8, now_unix_s: i64) std.mem.Allocator.Error!AuthResult {
     if (bytes.len > max_auth_file_bytes) return .missing;
     // The parse decodes the token, even one the file only escapes, and `arena`
     // gives its blocks back unwiped, so the parse runs on a scratch arena that is
@@ -549,7 +549,7 @@ test "disk reads an absolute auth file and refuses a relative path" {
     try std.testing.expect((try disk.read(null, arena, "relative/auth.json")) == .unreadable);
 }
 
-test "FXC-2736: disk reads a regular auth file through the regular-file helper" {
+test "disk reads a regular auth file through the regular-file helper" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -563,7 +563,7 @@ test "FXC-2736: disk reads a regular auth file through the regular-file helper" 
     try std.testing.expectEqualStrings("{\"token\":\"vca_regular\"}", read.bytes);
 }
 
-test "FXC-2736: disk refuses a FIFO auth file at once, as an unreadable file, and never waits for a writer" {
+test "disk refuses a FIFO auth file at once, as an unreadable file, and never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

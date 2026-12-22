@@ -299,7 +299,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     try @import("fuzz_seed").expectEqualEscaped(name, decoded);
 
     // With tools offered, the text only adds a suggestion: one offered tool,
-    // never the name itself (FXC-4153).
+    // never the name itself.
     const offered: tool_dispatch.OfferedTools = .{
         .builtin = &.{ "read_file", "read_tool_result", "grep_files", "glob_files", "shell" },
         .dynamic = &.{"mcp_fixture_echo"},

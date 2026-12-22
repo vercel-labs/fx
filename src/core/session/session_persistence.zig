@@ -32,6 +32,7 @@ const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const presentation = @import("../agent/assistant_presentation.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 
 const Allocator = std.mem.Allocator;
@@ -67,7 +68,7 @@ const SwitchInputsSession = struct {
 };
 
 /// A save-failure notice in the transcript: its entry and the save's error.
-pub const WrittenSaveFailure = struct {
+const WrittenSaveFailure = struct {
     entry_id: u32,
     failure: anyerror,
 };
@@ -113,6 +114,10 @@ pub const SessionPicker = struct {
     window_start: usize = 0,
     scope: SessionPickerScope = .current_workspace,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    /// Enter arrived before a selectable session row loaded; clears when the
+    /// list is ready, fails, or closes so the hint row explains why Enter did
+    /// not open a session without a fixed timer (R3.8).
+    enter_while_loading: bool = false,
     /// The session a launch named, which works in another folder (D112):
     /// the listing that shows its row selects it, and the picker opens it
     /// there. Owned by the allocator `deinit` takes.
@@ -521,6 +526,7 @@ pub fn applySessionPickerCatalogPage(
     picker.has_more = page.has_more;
     picker.loading_more = false;
     picker.load_state = .ready;
+    picker.enter_while_loading = false;
     if (!append) {
         if (selected_index) |index| picker.selected = index;
         picker.selected = @min(picker.selected, picker.filteredItemCount(query) -| 1);
@@ -546,7 +552,7 @@ pub fn selectionAfterLoadedPage(
 
 /// What the picker does with the session a launch named (D112) after a
 /// poll. Pure.
-pub const LaunchPickStep = enum {
+const LaunchPickStep = enum {
     /// No listing shows its row yet, or an open the person chose runs.
     wait,
     /// Open the selected row, the session's own, as Enter does: its folder
@@ -559,7 +565,7 @@ pub const LaunchPickStep = enum {
     drop,
 };
 
-pub const LaunchPickFacts = struct {
+const LaunchPickFacts = struct {
     load_state: session_catalog.LoadState,
     /// The picker shows v2's sessions while the listing still reads v1's.
     rest_loading: bool,
@@ -977,6 +983,27 @@ pub const SessionPickerLoad = struct {
     }
 };
 
+/// Run during a session read, never while painting the saved rows.
+pub fn prepareHistoryLinks(targets: *presentation.FileTargets, allocator: std.mem.Allocator, root: []const u8, turn: types.HistoryTurn) void {
+    if (root.len == 0) return;
+    const execution = switch (turn) {
+        .compacted_summary => return,
+        inline else => |entry| entry.execution,
+    };
+    for (execution.tool_steps) |step| {
+        if (step.assistant) |text| presentation.prepareFileLinks(targets, allocator, root, text, 0);
+    }
+    for (execution.steering) |item| {
+        if (item.assistant_prefix) |text| presentation.prepareFileLinks(targets, allocator, root, text, 0);
+    }
+    const text = switch (turn) {
+        .assistant => |entry| entry.assistant,
+        .interrupted => |entry| entry.assistant orelse return,
+        .compacted_summary => return,
+    };
+    presentation.prepareFileLinks(targets, allocator, root, text, 0);
+}
+
 /// Opens the session the picker chose without the UI thread waiting on it
 /// (R2.1): a worker opens it, converting a v1 session first, decodes its
 /// state, and reads its newest compaction cycle; the UI thread replays that
@@ -1049,6 +1076,7 @@ pub const SessionPickerOpen = struct {
         /// The session never ran in another workspace, so a saved call's
         /// relative path names a file here.
         ran_only_here: bool = false,
+        file_links: presentation.FileTargets = .{},
         replay: ?Replay = null,
         /// What the session's conversion said, such as a file it left out,
         /// which the install shows in the opened session. The worker
@@ -1165,6 +1193,9 @@ pub const SessionPickerOpen = struct {
 
                 pub fn append(visitor: *@This(), turn: types.HistoryTurn) !void {
                     if (visitor.task.cancelled()) return error.Cancelled;
+                    if (visitor.task.ran_only_here and !visitor.task.request.fork) {
+                        prepareHistoryLinks(&visitor.task.file_links, alloc, visitor.task.request.workspace_root, turn);
+                    }
                     try visitor.task.cycle.ensureUnusedCapacity(alloc, 1);
                     visitor.task.cycle.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
@@ -1263,6 +1294,7 @@ pub const SessionPickerOpen = struct {
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.cycle.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.cycle.deinit(alloc);
+            self.file_links.deinit(alloc);
             if (self.resumed) |*resumed| resumed.deinit(alloc);
             if (self.session) |session| session.close();
             self.request.deinit();
@@ -2017,8 +2049,7 @@ pub const PendingCancelledCommand = struct {
     command_artifact_handle: ?[]u8 = null,
 
     pub fn matches(self: PendingCancelledCommand, id: types.ToolLifecycleId) bool {
-        return self.lifecycle_id.turn_id == id.turn_id and
-            std.mem.eql(u8, self.lifecycle_id.call_id, id.call_id);
+        return self.lifecycle_id.eql(id);
     }
 
     pub fn discard(self: *PendingCancelledCommand, alloc: Allocator) void {
@@ -2074,6 +2105,7 @@ pub const TranscriptArchiveRead = struct {
 
     /// What a read is for, which the main thread checks when it finishes.
     pub const Request = struct {
+        link_root: []const u8 = "",
         /// Cycles before the held entries: 1 is the newest older one.
         back: u32,
         /// The compaction line the cycle opens at, or null at the log's start.
@@ -2099,6 +2131,7 @@ pub const TranscriptArchiveRead = struct {
         future: ?std.Io.Future(void) = null,
         done: std.atomic.Value(bool) = .init(false),
         cancel_requested: std.atomic.Value(bool) = .init(false),
+        file_links: presentation.FileTargets = .{},
         reader: session_adapter.CycleReader,
         request: Request,
         started_ns: i128,
@@ -2140,6 +2173,7 @@ pub const TranscriptArchiveRead = struct {
 
                 pub fn append(visitor: *@This(), turn: types.HistoryTurn) !void {
                     if (visitor.task.cancel_requested.load(.acquire)) return error.TranscriptArchiveReadCancelled;
+                    prepareHistoryLinks(&visitor.task.file_links, alloc, visitor.task.request.link_root, turn);
                     try visitor.task.turns.ensureUnusedCapacity(alloc, 1);
                     if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
                     visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
@@ -2178,6 +2212,8 @@ pub const TranscriptArchiveRead = struct {
             if (self.replay) |replay| replay.deinit_fn(replay.state);
             for (self.turns.items) |turn| types.freeHistoryTurn(alloc, turn);
             self.turns.deinit(alloc);
+            self.file_links.deinit(alloc);
+            alloc.free(self.request.link_root);
             self.reader.deinit();
             alloc.destroy(self);
         }
@@ -2205,6 +2241,11 @@ pub const TranscriptArchiveRead = struct {
             return err;
         };
         task.* = .{ .reader = owned_reader, .request = request, .started_ns = io_mod.nanoTimestamp() };
+        task.request.link_root = Task.alloc.dupe(u8, request.link_root) catch |err| {
+            owned_reader.deinit();
+            Task.alloc.destroy(task);
+            return err;
+        };
         if (comptime builtin.single_threaded or host_target.is_wasm) {
             task.run();
         } else {
@@ -2910,12 +2951,16 @@ pub const Persistence = struct {
     /// The cursor where the resumed session's in-memory replay began, or null
     /// when the entire current session is held in memory.
     resumed_archive_boundary: ?session_adapter.LogCursor = null,
+    history_ran_here: bool = false,
     /// The background read of the cycle Ctrl+O asked for.
     transcript_archive_read: TranscriptArchiveRead = .{},
     /// The deferred, off-main-thread restore of undelivered accepted prompts.
     pending_input_restore: PendingInputRestore = .{},
     /// The input box's unsent text, kept in the session's draft file.
     draft: draft_saver.DraftSaver = .{},
+    /// The unsent inputs of `v2`'s log whose prompts the box holds, until
+    /// the draft file names them. Allocated with `draft.alloc`.
+    held_inputs: draft_saver.HeldInputs = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
@@ -2946,7 +2991,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 59) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 61) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2995,9 +3040,11 @@ pub const Persistence = struct {
         storage.pending_cancelled_command = null;
         storage.transcript_archive_boundaries = .{};
         storage.resumed_archive_boundary = null;
+        storage.history_ran_here = false;
         storage.transcript_archive_read = .{};
         storage.pending_input_restore = .{};
         storage.draft = .{};
+        storage.held_inputs = .{};
         storage.image_snapshot_temp_dir = null;
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
@@ -3133,6 +3180,7 @@ pub const Persistence = struct {
         self.pending_input_restore.deinit();
         // Only the main conversation keeps a draft, and its exit already
         // ended the draft's task (`flushDraftForExit`).
+        self.held_inputs.deinit(self.draft.alloc);
         self.draft.deinit();
         self.transcript_archive_boundaries.deinit(alloc);
         // After the picker's listing and open, which read through it, ended
@@ -4455,9 +4503,6 @@ test "the theme hold ends on every path: an abandoned read at once, a failed fin
     try std.testing.expect(!open.holdsTheme());
 }
 
-// From #6064's deep review: closing an agent handed its open off while the
-// worker still finalized, and the theme hold read only the agents' opens, so a
-// theme change rewrote the theme the finalize read.
 test "a closed agent's finalize that still runs holds the theme from the handed-off tasks until it ends" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
     var home: OpenTestHome = undefined;
@@ -4986,4 +5031,34 @@ test "a new title request drops the running one at once, and that request goes o
     CloseTestHold.letGo();
     awaitHandedOffTasks(null);
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "applySessionPickerCatalogPage clears enter_while_loading when the list becomes ready (R3.8)" {
+    const alloc = std.testing.allocator;
+    const catalog_alloc = std.heap.c_allocator;
+    var cache: SessionPickerCatalogCache = .{};
+    defer cache.deinit();
+    var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+    try catalog.summaries.append(catalog_alloc, .{
+        .id = try catalog_alloc.dupe(u8, "s-ready"),
+        .workspace_root = try catalog_alloc.dupe(u8, "/Users/example/project"),
+        .title = try catalog_alloc.dupe(u8, "first turn"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .{},
+        .history_len = 1,
+    });
+    try cache.install(&catalog, null);
+
+    var picker: SessionPicker = .{
+        .active = true,
+        .load_state = .loading,
+        .enter_while_loading = true,
+    };
+    defer picker.deinit(alloc);
+
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/Users/example/project", "", null, 10, false);
+    try std.testing.expectEqual(session_catalog.LoadState.ready, picker.load_state);
+    try std.testing.expect(!picker.enter_while_loading);
+    try std.testing.expectEqual(@as(usize, 1), picker.summaries.items.len);
 }

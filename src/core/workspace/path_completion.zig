@@ -6,7 +6,7 @@ const io_mod = @import("../shared/io.zig");
 const pathing = @import("pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
-pub const QueryMode = enum {
+const QueryMode = enum {
     workspace_index,
     explicit_path,
 };

@@ -107,7 +107,7 @@ export function outputEvents(records: readonly TapeFrame[]): OutputEvent[] {
 /// A frame fx's output ended: `record` is the write that finished its
 /// SYNC_END. It straddled a resize when the resize came after its SYNC_START's
 /// first byte and before its SYNC_END's last, while its owed tail was still
-/// going out (FXC-3561). It is a cut frame's cleanup (`terminal_diff`
+/// going out. It is a cut frame's cleanup (`terminal_diff`
 /// recoveryBytes) when a RECOVERY_START begins after its start, or after the
 /// frame before it when it has no SYNC_START.
 export type EndedFrame = { record: number; straddled: boolean; cleanup: boolean };
@@ -391,6 +391,9 @@ export type FillSteps = {
   /// reports it: tmux answers fx's background query from the pane's style,
   /// after the theme notification.
   switchTheme: () => void;
+  /// Releases `FX_TEST_HISTORY_FILL_RELEASE` so owed history slices begin
+  /// draining immediately.
+  releaseFill: () => void;
 };
 
 let socketCounter = 0;
@@ -439,14 +442,21 @@ export function paintedRead(read: string, before: string, after: string, shows: 
 
 /// Every read of tmux that a check compares goes through here. It reads
 /// only while fx owes the terminal nothing, and reads again until the read
-/// is `paintedRead`.
-async function readPainted(trace: () => string, what: string, read: () => Promise<string>, shows?: (read: string) => boolean, timeout = TIMEOUT * 2): Promise<string> {
+/// is `paintedRead`, returning both the read and the settled trace snapshot.
+async function readPainted(
+  trace: () => string,
+  what: string,
+  read: () => Promise<string>,
+  shows?: (read: string) => boolean,
+  timeout = TIMEOUT * 2,
+): Promise<{ value: string; trace: string }> {
   const deadline = Date.now() + timeout;
   for (;;) {
     const before = trace();
     if (!owesTerminal(before)) {
       const value = await read();
-      if (paintedRead(value, before, trace(), shows)) return value;
+      const after = trace();
+      if (paintedRead(value, before, after, shows)) return { value, trace: after };
     }
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}, read while fx owed the terminal nothing.`);
     await Bun.sleep(25);
@@ -538,7 +548,7 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
     if (!frame) continue;
     // The rest of a frame that straddled a resize was planned for the old
     // size, so its end is not checked; the resize's replay, a later reset
-    // frame, must show the live view (FXC-3561).
+    // frame, must show the live view.
     if (frame.straddled) continue;
     if (paintsNothing) continue;
     // A cut frame's cleanup ends no frame: the frame after it is the one
@@ -686,6 +696,19 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
     if (code !== 0) throw new Error(`Seeding the session exited with ${code}.`);
     seeding = false;
     const sessionId = JSON.parse(out).session_id;
+    const holdHistoryFill =
+      scenario.send !== "launch" ||
+      scenario.duringFill !== undefined ||
+      (scenario.stopReader !== undefined && scenario.replyWhileStopped === undefined) ||
+      scenario.escThenSecond === true ||
+      scenario.escOnly === true;
+    const historyFillReleasePath = join(root, "history-fill.release");
+    let fillReleased = !holdHistoryFill;
+    const releaseFill = () => {
+      if (fillReleased) return;
+      fillReleased = true;
+      writeFileSync(historyFillReleasePath, "1");
+    };
     const traceScopes = process.env.FX_RESUME_FILL_TRACE_SCOPES ?? `scroll,input,session${scenario.busyTerminal ? ",frame_commit,terminal" : ""}${scenario.textWhileStopped ? ",transcript" : ""}${scenario.clearAfterRecovery ? ",native_clear" : ""}${scenario.progressWhileStopped && !scenario.busyTerminal ? ",terminal" : ""}${scenario.replyWhileStopped !== undefined ? ",agent" : ""}${scenario.heldRedraw?.suspend ? ",app" : ""}`;
     const terminalEnv = {
       ...env,
@@ -696,6 +719,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       FX_RECORD: tapePath,
       ...(scenario.typedKey !== undefined ? { FX_RECORD_INPUT: "1" } : {}),
       ...(scenario.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(scenario.sliceBytes) } : {}),
+      ...(holdHistoryFill ? { FX_TEST_HISTORY_FILL_RELEASE: historyFillReleasePath } : {}),
     };
     const args = scenario.send === "picker"
       ? " -r"
@@ -733,6 +757,10 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       // The prompt must land while the history is still owed.
       if (historyWritten(trace())) throw new Error("The history was written before the prompt could land in it.");
       await terminal.sendText(prompt);
+      await waitFor(() => trace().includes("event=pending_prompt_adopted"), "the typed prompt to land while history is owed", TIMEOUT);
+      if (scenario.duringFill === undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
+        releaseFill();
+      }
     }
     const session = terminal;
     let light = false;
@@ -746,7 +774,11 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         tmux(["load-buffer", "-b", buffer, "-"], Buffer.from(light ? "\x1b[?997;2n" : "\x1b[?997;1n"));
         tmux(["paste-buffer", ...tmuxRawPasteFlags(), "-d", "-b", buffer, "-t", session.name]);
       },
+      releaseFill,
     });
+    if (scenario.duringFill !== undefined && scenario.stopReader === undefined && !scenario.escThenSecond && !scenario.escOnly) {
+      releaseFill();
+    }
     let heldRedraw: { resets_cut: number; frames_while_owed: number; progress_reports: number; held_seconds: number; cpu_seconds: number } | undefined;
     if (scenario.heldRedraw) {
       requireTerminalScope(traceScopes);
@@ -863,10 +895,15 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       const fxPid = Number(tmux(["display-message", "-p", "-t", terminal.name, "#{pane_pid}"]));
       const fxTty = tmux(["display-message", "-p", "-t", terminal.name, "#{pane_tty}"]);
       if (scenario.stopReader === "at_start") {
-        // Wait until fx has started (past tmux's wait-for launcher) before
-        // stopping the tmux server, so the pane wrapper does not stall in
-        // `tmux wait-for` waiting on the stopped server.
-        await waitFor(() => existsSync(tapePath), "fx to start", TIMEOUT);
+        // Wait until fx has started (past tmux's wait-for launcher) and committed
+        // its initial resumed view with owed history before stopping the tmux
+        // server, so the pane wrapper does not stall in `tmux wait-for` and the
+        // held history is ready to drain into the stopped terminal upon release.
+        await waitFor(
+          () => existsSync(tapePath) && /transcript_transition_commit state=stable start=\d+ visual_offset=[1-9]/.test(trace()),
+          "fx to start with owed history",
+          TIMEOUT,
+        );
       } else if (scenario.stopReader === "after_turn_starts") {
         await waitFor(() => trace().includes("event=pending_prompt_adopted"), "the turn to start", TIMEOUT);
       }
@@ -884,6 +921,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         const reply = scenario.replyWhileStopped;
         if (reply !== undefined) hold.send(replyRows(reply, scenario.replyRowText));
         else if (!owedAtStop) throw new Error("The history was written before the reader stopped, so fx had nothing left for the stopped terminal to refuse.");
+        else releaseFill();
         const replyText = scenario.replyRowText ?? REPLY_TEXT;
         // The refused write, and the commit of the frame it cut. Frames fx
         // plans from there on, while nothing reads the terminal, count below.
@@ -958,7 +996,9 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       await waitFor(() => stops() > stopsBefore, "Esc to stop the turn", TIMEOUT);
       await terminal.waitForComposer(TIMEOUT);
       if (scenario.escThenSecond) await terminal.sendText(SECOND);
+      releaseFill();
     }
+    releaseFill();
     // A turn that Esc stopped with no prompt after it ends on its "Cancelled".
     const turnEnded = (pane: string) => pane.includes(scenario.escOnly ? "Cancelled" : DONE) && turnSettled(pane);
     if (scenario.replyEndsBeforeFill) {
@@ -998,7 +1038,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         key_shown: await readPainted(trace, "the key after the clear in the composer", () => session.capturePane(), (pane) => composerContains(pane, "y"), TIMEOUT).then(() => true, () => false),
       };
     }
-    const scrollback = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
+    const { value: scrollback, trace: settledTrace } = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();
     terminal = undefined;
@@ -1020,17 +1060,17 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       prompt_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${prompt}`).length,
       // Each time fx's response-language check dropped the reply and asked
       // again; the gateway answers a second request with its final text only.
-      language_retries: (trace().match(/response_language_mismatch/g) ?? []).length,
+      language_retries: (settledTrace.match(/response_language_mismatch/g) ?? []).length,
       second_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${SECOND}`).length,
       // Each rewrite of an entry during the fill that kept the anchor and the
       // rows the fill still owed: a forced rewrite keeps them, and Esc's
       // "Cancelled", which settles its own pinned line in the live view,
       // preserves the anchor.
-      anchor_kept_rewrites: (trace().match(/transcript_anchor_(live_rewrite_keeps_owed_rows|structured_rewrite_preserve) /g) ?? []).length,
+      anchor_kept_rewrites: (settledTrace.match(/transcript_anchor_(live_rewrite_keeps_owed_rows|structured_rewrite_preserve) /g) ?? []).length,
       frames,
-      partial_frames: partialFrames(trace()),
-      reset_frames: resetFrames(trace()),
-      owed_tails: owedFrameTails(trace()),
+      partial_frames: partialFrames(settledTrace),
+      reset_frames: resetFrames(settledTrace),
+      owed_tails: owedFrameTails(settledTrace),
       key_shown: keyShown,
       key_frame: scenario.typedKey === undefined ? undefined : keyFrameFacts(tapePath, scenario.typedKey, scenario.lines, SCREEN_ROWS),
       held_redraw: heldRedraw,

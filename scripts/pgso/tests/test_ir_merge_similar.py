@@ -2521,9 +2521,8 @@ attributes #0 = { minsize nounwind }
 
 class IrMergeSimilarErrorTests(unittest.TestCase):
     def test_an_error_names_the_library_path_escaped_with_no_traceback(self) -> None:
-        # The deep review of #4664: the pipeline copies this script's stderr
-        # to the terminal, and a missing --libllvm ended in a traceback that
-        # printed the path raw.
+        # The pipeline copies this script's stderr to the terminal, so a
+        # missing --libllvm must not end in a traceback that prints the path raw.
         script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
         with tempfile.TemporaryDirectory() as tmp:
             library = pathlib.Path(tmp) / "lib\x1b]0;t\x07\u202e.so"
@@ -2541,7 +2540,7 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
             self.assertNotIn(raw, result.stderr)
 
     def test_the_path_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4730: GitHub Actions reads "##[command]"
+        # GitHub Actions reads "##[command]"
         # anywhere in a line.
         script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
         with tempfile.TemporaryDirectory() as tmp:
@@ -2555,8 +2554,8 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         self.assertIn("x ##\\x5berror title=forged]lib.so", result.stderr)
 
     def test_a_line_break_in_the_path_cannot_start_a_line_of_its_own(self) -> None:
-        # The gate of #4681: display_text kept the line break, so a path could
-        # print a second line that looks like the pipeline's own.
+        # display_text keeps line breaks, so a path must not print a second
+        # line that looks like the pipeline's own.
         script = pathlib.Path(__file__).resolve().parents[1] / "ir_merge_similar.py"
         with tempfile.TemporaryDirectory() as tmp:
             library = f"{tmp}/a\n[pgso] fake line"
@@ -2570,8 +2569,8 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
         self.assertIn("a\\x0a[pgso] fake line", result.stderr)
 
     def test_a_path_that_is_not_utf_8_reaches_llvm_as_its_bytes(self) -> None:
-        # The gate of #4681: str(path).encode() raised UnicodeEncodeError, a
-        # traceback, for a path that is not UTF-8.
+        # str(path).encode() raises UnicodeEncodeError, a traceback, for a
+        # path that is not UTF-8.
         from unittest import mock
 
         from scripts.pgso import ir_merge_similar
@@ -2602,7 +2601,7 @@ class IrMergeSimilarErrorTests(unittest.TestCase):
 
 class IrMergeSimilarJsonOutputTests(unittest.TestCase):
     def test_a_name_in_the_summary_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4753, as for ir_size.py: the pipeline copies this
+        # As for ir_size.py, the pipeline copies this
         # script's stdout to the CI log, and the summary can hold function
         # names from the bitcode.
         import contextlib

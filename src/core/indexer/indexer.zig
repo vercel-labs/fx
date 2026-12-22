@@ -20,11 +20,14 @@ const Allocator = std.mem.Allocator;
 
 pub const Kind = scan_mod.Kind;
 pub const Entry = scan_mod.Entry;
+pub const FileFilter = scan_mod.FileFilter;
+pub const StopClock = scan_mod.StopClock;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
 pub const ImmediateOptions = scan_mod.ImmediateOptions;
 pub const ImmediateFiles = scan_mod.ImmediateFiles;
 pub const default_skipped_names = scan_mod.default_skipped_names;
+pub const default_max_visited_files = scan_mod.default_max_visited_files;
 /// The environment variables that locate git config. A saved listing is valid
 /// only under the values it was built with.
 pub const config_environment_names = git_config.environment_names;
@@ -53,9 +56,12 @@ pub const Snapshot = snapshot_mod.Snapshot;
 /// caller chose, or null when missing or not admissible.
 pub const loadSnapshot = snapshot_mod.load;
 /// Saves trees atomically to the absolute path; an all-empty save deletes it.
+/// Pass only full (unfiltered, unbounded) scans; a tree from `scan` with
+/// `file_filter` or `max_depth` set is partial and must not be saved as a
+/// snapshot.
 pub const saveSnapshot = snapshot_mod.save;
 
-pub const RepoFilters = struct {
+const RepoFilters = struct {
     /// Absolute git directory of the repository containing the root, found
     /// the way git discovers one, or null outside a repository.
     git_dir: ?[]const u8,
@@ -112,7 +118,7 @@ pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error
     return result;
 }
 
-pub const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
+const RepoFiltersError = error{ OutOfMemory, RepoConfigUnavailable };
 
 /// Finds the repository containing the absolute `workspace_root` and every
 /// filter driver its own config defines: `config`, `config.worktree` and the

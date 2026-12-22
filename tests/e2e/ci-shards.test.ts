@@ -315,7 +315,7 @@ describe("macOS platform E2E list", () => {
     });
     expect(missing).toEqual([]);
     // It reads every root test file, which on a loaded runner can pass Bun's
-    // 5 s default (FXC-4159).
+    // 5 s default.
   }, 30_000);
 
   test("plans the listed files with their checked-in weights", () => {
@@ -365,9 +365,9 @@ describe("macOS platform E2E list", () => {
   // On macOS CI the steps before the tests took 51 to 105 s and the native SDK
   // addon step 232 to 303 s. The pull request run plans the platform list;
   // the scheduled full run plans every root file.
-  for (const { workflowFile, onlyList } of [
-    { workflowFile: "macos.yml", onlyList: ["--only", "macos-platform-tests.json"] },
-    { workflowFile: "macos-e2e.yml", onlyList: [] as string[] },
+  for (const { workflowFile, jobName, onlyList } of [
+    { workflowFile: "pr.yml", jobName: "macos-e2e", onlyList: ["--only", "macos-platform-tests.json"] },
+    { workflowFile: "nightly.yml", jobName: "macos-e2e", onlyList: [] as string[] },
   ]) {
     test(`every macOS shard in ${workflowFile} fits its time limit with one retry of its biggest file`, () => {
       const setupSeconds = 150;
@@ -376,16 +376,14 @@ describe("macOS platform E2E list", () => {
       const workflow = Bun.YAML.parse(
         readFileSync(join(import.meta.dir, "..", "..", ".github", "workflows", workflowFile), "utf8"),
       ) as {
-        jobs: {
-          e2e: {
-            "runs-on": string;
-            "timeout-minutes": number;
-            steps: Array<{ name?: string; run?: string }>;
-            strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
-          };
-        };
+        jobs: Record<string, {
+          "runs-on": string;
+          "timeout-minutes": number;
+          steps: Array<{ name?: string; run?: string }>;
+          strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
+        }>;
       };
-      const job = workflow.jobs.e2e;
+      const job = workflow.jobs[jobName]!;
       expect(job["runs-on"]).toBe("macos-15");
       const shards = job.strategy.matrix.shard;
       expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
@@ -702,7 +700,7 @@ describe("parts of a split E2E file", () => {
   // its FX_E2E_PART is FAIL_ALWAYS, or is FAIL_ONCE on its first run.
   function runFiles(
     args: string[],
-    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string; LINK_TO?: string; LINK_DIR?: string },
+    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string; LINK_TO?: string; LINK_DIR?: string; FX_E2E_NO_RETRY?: string },
   ) {
     const root = mkdtempSync(join(tmpdir(), "fx-ci-run-files-"));
     try {
@@ -731,6 +729,7 @@ describe("parts of a split E2E file", () => {
           `}`,
           `appendFileSync(${JSON.stringify(seenPath)}, JSON.stringify(part) + "\\n");`,
           `appendFileSync(${JSON.stringify(tmuxSeenPath)}, JSON.stringify(process.env.TMUX ?? null) + "\\n");`,
+          `if (process.env.FX_E2E_NO_RETRY !== undefined) throw new Error("the retry choice reached the test");`,
           `test("probe", () => {`,
           `  if (part !== null && part === process.env.FAIL_ALWAYS) throw new Error("fails every run");`,
           `  if (part !== null && part === process.env.FAIL_ONCE && !existsSync(${JSON.stringify(failedOnce)})) {`,
@@ -752,6 +751,7 @@ describe("parts of a split E2E file", () => {
         TMUX_PANE: env.TMUX_PANE,
         LINK_TO: env.LINK_TO,
         LINK_DIR: env.LINK_DIR,
+        FX_E2E_NO_RETRY: env.FX_E2E_NO_RETRY,
       };
       for (const key of Object.keys(childEnv)) if (childEnv[key] === undefined) delete childEnv[key];
       const result = Bun.spawnSync({
@@ -797,9 +797,17 @@ describe("parts of a split E2E file", () => {
     expect(broken.seen).toEqual(["1/2", "2/2", "2/2", null]);
   }, 60_000);
 
+  test("ci-run-files.sh with FX_E2E_NO_RETRY=1 fails a unit that fails once, with no retry", () => {
+    const run = runFiles(["probe.test.ts#1/2", "probe.test.ts#2/2"], { FAIL_ONCE: "1/2", FX_E2E_NO_RETRY: "1" });
+    expect(run.exitCode).toBe(1);
+    expect(run.seen).toEqual(["1/2", "2/2"]);
+    expect(run.stdout).toContain("E2E unit failed, and FX_E2E_NO_RETRY=1 allows no retry: probe.test.ts#1/2\n");
+    expect(run.stdout).not.toContain("Retrying");
+  }, 60_000);
+
   // Run from a developer's tmux pane, ci-run-files.sh inherits TMUX, which
-  // makes tmux find the developer's server in place of the script's own: its
-  // kill-server stopped it (FXC-3256). A private server, under a TMUX_TMPDIR
+  // makes tmux find the developer's server in place of the script's own, and
+  // its kill-server would stop it. A private server, under a TMUX_TMPDIR
   // of its own, stands in for the developer's here.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never reaches the tmux server that TMUX names", () => {
     const outer = mkdtempSync(join(tmpdir(), "fx-outer-tmux-"));
@@ -829,7 +837,7 @@ describe("parts of a split E2E file", () => {
   }, 60_000);
 
   // A link among the unit's sockets could lead to a server outside the unit;
-  // ci-run-files.sh stops only real sockets (#4499 deep review).
+  // ci-run-files.sh stops only real sockets.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never stops a server that a link among its sockets leads to", () => {
     const outer = mkdtempSync(join("/tmp", "fx-link-tmux-"));
     const tmuxEnv: Record<string, string> = { TMUX_TMPDIR: outer };
@@ -850,8 +858,8 @@ describe("parts of a split E2E file", () => {
     }
   }, 60_000);
 
-  // A linked tmux-* folder led reset_tmux to the sockets of a server outside
-  // the unit (#4557 deep review): it stops only sockets in real folders.
+  // A linked tmux-* folder could lead reset_tmux to the sockets of a server
+  // outside the unit: it stops only sockets in real folders.
   test.skipIf(!Bun.which("tmux"))("ci-run-files.sh never stops a server in a folder that a link among its socket folders leads to", () => {
     const outer = mkdtempSync(join("/tmp", "fx-link-dir-tmux-"));
     const tmuxEnv: Record<string, string> = { TMUX_TMPDIR: outer };
@@ -948,7 +956,7 @@ describe("TLA+ driver binary", () => {
     expect(reads).toBeGreaterThan(0);
     expect(found).toEqual([]);
     // It reads every driver and checker under tests/tla, which on a loaded
-    // runner can pass Bun's 5 s default (FXC-4260).
+    // runner can pass Bun's 5 s default.
   }, 30_000);
 });
 
@@ -1956,7 +1964,7 @@ describe("fx process door", () => {
   test("no file in tests/e2e starts FX_BIN or a path to zig-out/bin/fx outside fx-spawn.ts", () => {
     expect(directFxStarts(import.meta.dir)).toEqual([]);
     // It reads every source file under tests/e2e, which on a loaded runner
-    // can pass Bun's 5 s default (FXC-4159).
+    // can pass Bun's 5 s default.
   }, 30_000);
 
   test("the scan sees each form of a direct start, and passes the door and a shell command", () => {
@@ -1992,7 +2000,7 @@ describe("fx process door", () => {
         "spawnSync(FX_BIN_DIR, []);",
       ]);
       // A file that names only one of the two words, or neither, so each
-      // branch of the scan's search of the raw bytes runs (FXC-4260).
+      // branch of the scan's search of the raw bytes runs.
       write(join(dir, "only-bin.ts"), ['execFileSync(@FX_BIN, ["--version"]);']);
       write(join(dir, "only-zig-out.ts"), ['const fx = join(@__dirname, "zig-out/bin/fx");']);
       write(join(dir, "neither.ts"), ['spawn("sh", ["-c", "exit 0"]);']);
@@ -2007,6 +2015,382 @@ describe("fx process door", () => {
         "only-bin.ts:1: execFileSync(@FX_BIN",
         'only-zig-out.ts:1: join(@__dirname, "zig-out/bin/fx',
       ].map((start) => start.replaceAll("@", "")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Scans `text` starting at `{` (at `openBrace`) and returns the index of its
+// matching `}`, skipping comments and quoted strings so braces inside strings
+// or regexes do not throw off nesting.
+function matchingCloseBrace(text: string, openBrace: number): number {
+  let depth = 0;
+  for (let i = openBrace; i < text.length; i += 1) {
+    const c = text[i]!;
+    const next = text[i + 1];
+    if (c === "/" && next === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      const quote = c;
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      i += 1;
+      continue;
+    }
+    if (c === "{") {
+      depth += 1;
+    } else if (c === "}") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function matchingStatementEnd(text: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    const c = text[i]!;
+    const next = text[i + 1];
+    if (c === "/" && next === "/") {
+      i += 2;
+      while (i < text.length && text[i] !== "\n") i += 1;
+      if (depth === 0) return i;
+      continue;
+    }
+    if (c === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+      continue;
+    }
+    if (c === "'" || c === '"' || c === "`") {
+      const quote = c;
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) break;
+        i += 1;
+      }
+      continue;
+    }
+    if (c === "\\") {
+      i += 1;
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "{") {
+      depth += 1;
+    } else if (c === ")" || c === "]" || c === "}") {
+      depth = Math.max(0, depth - 1);
+    } else if ((c === ";" || c === "\n") && depth === 0) {
+      return i;
+    }
+  }
+  return text.length;
+}
+
+function lineNumberAt(text: string, offset: number): number {
+  let line = 1;
+  for (let i = 0; i < offset; i += 1) {
+    if (text.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
+function callsIdentifier(body: string, name: string): boolean {
+  const pattern = new RegExp(`(?<![\\w$.])${name}\\s*\\(`);
+  return pattern.test(body);
+}
+
+// Each test, `beforeEach`, or helper block in a `tests/e2e/*.test.ts` file that
+// both installs a `SKILL.md` file and creates a fixture directory with raw
+// `mkdtempSync` / `mkdtemp` (directly, via `fs.mkdtempSync` / `fs.promises.mkdtemp`,
+// or through a local function or arrow helper in the same file). Skill search
+// matches `Skill.path`, so raw `mkdtemp` suffixes can match alphabetic skill
+// queries; skill fixtures must use `makeSkillFixtureRoot()` or
+// `createIsolatedTestHome()` from `tests/evals/eval-helpers.ts`.
+function rawSkillFixtureRoots(root: string): string[] {
+  const skillFile = ["SKILL", "md"].join(".");
+  const mkdtempWord = ["mkd", "temp"].join("");
+  const skillWrite = new RegExp(
+    `(?:\\bwriteFile(?:Sync)?\\s*\\([^)]*${skillFile.replace(".", "\\.")}\\b|\\bjoin\\s*\\([^)]*["'\`][^"'\`]*${skillFile.replace(".", "\\.")}["'\`]|["'\`][^"'\`]*/${skillFile.replace(".", "\\.")}["'\`]\\s*:)`,
+  );
+  const mkdtempCall = new RegExp(`(?<![\\w$])(?:${mkdtempWord}Sync|${mkdtempWord})\\s*\\(`);
+  const fnHeader = /^[ \t]*(?:export\s+)?(?:async\s+)?function\s+(\w+)\s*\(/gm;
+  const arrowHeader = /^[ \t]*(?:export\s+)?(?:const|let)\s+(\w+)\s*=\s*(?:async\s+)?(?:\([^)]*\)|\w+)(?:\s*:\s*[^=]+)?\s*=>/gm;
+  const testHeader = /(?<![\w$.])(?:test(?:\.(?:skipIf|if|only|todo|concurrent)\([^)]*\))?|tmuxTest)\s*\(/g;
+  const hookHeader = /(?<![\w$.])(?:beforeEach|beforeAll)\s*\(/g;
+  const describeHeader = /(?<![\w$.])describe(?:\.(?:skipIf|if|only|skip)\([^)]*\))?\s*\(/g;
+  const findings: string[] = [];
+
+  const entries = readdirSync(root, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith(".test.ts")) continue;
+    const path = join(root, entry.name);
+    const bytes = readFileSync(path);
+    if (bytes.indexOf(skillFile) < 0 || bytes.indexOf(mkdtempWord) < 0) continue;
+    const text = bytes.toString("utf8");
+
+    const functions = new Map<string, { line: number; body: string }>();
+    for (const match of text.matchAll(fnHeader)) {
+      const name = match[1]!;
+      const openBrace = text.indexOf("{", match.index + match[0].length);
+      if (openBrace < 0) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      functions.set(name, {
+        line: lineNumberAt(text, match.index),
+        body: text.slice(openBrace, closeBrace + 1),
+      });
+    }
+    for (const match of text.matchAll(arrowHeader)) {
+      const name = match[1]!;
+      let bodyStart = match.index + match[0].length;
+      while (bodyStart < text.length && /\s/.test(text[bodyStart]!)) bodyStart += 1;
+      let body = "";
+      if (text[bodyStart] === "{") {
+        const closeBrace = matchingCloseBrace(text, bodyStart);
+        if (closeBrace < 0) continue;
+        body = text.slice(bodyStart, closeBrace + 1);
+      } else {
+        const stmtEnd = matchingStatementEnd(text, bodyStart);
+        body = text.slice(bodyStart, stmtEnd);
+      }
+      functions.set(name, {
+        line: lineNumberAt(text, match.index),
+        body,
+      });
+    }
+
+    const mkdtempFns = new Set<string>();
+    const skillFns = new Set<string>();
+    for (const [name, fn] of functions) {
+      if (mkdtempCall.test(fn.body)) mkdtempFns.add(name);
+      if (skillWrite.test(fn.body)) skillFns.add(name);
+    }
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [name, fn] of functions) {
+        if (!mkdtempFns.has(name)) {
+          for (const target of mkdtempFns) {
+            if (callsIdentifier(fn.body, target)) {
+              mkdtempFns.add(name);
+              changed = true;
+              break;
+            }
+          }
+        }
+        if (!skillFns.has(name)) {
+          for (const target of skillFns) {
+            if (callsIdentifier(fn.body, target)) {
+              skillFns.add(name);
+              changed = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    const usesRawMkdtemp = (body: string): { direct: boolean; viaHelper?: string } => {
+      if (mkdtempCall.test(body)) return { direct: true };
+      const viaHelper = [...mkdtempFns].find((fn) => callsIdentifier(body, fn));
+      return { direct: false, viaHelper };
+    };
+
+    const writesSkillIn = (body: string): boolean =>
+      skillWrite.test(body) || [...skillFns].some((fn) => callsIdentifier(body, fn));
+
+    const checkBlock = (label: string, line: number, body: string) => {
+      if (!writesSkillIn(body)) return;
+      const raw = usesRawMkdtemp(body);
+      if (raw.direct) {
+        findings.push(`${entry.name}:${line}: ${label} installs SKILL.md under raw mkdtemp`);
+      } else if (raw.viaHelper) {
+        findings.push(`${entry.name}:${line}: ${label} installs SKILL.md using ${raw.viaHelper}() which calls raw mkdtemp`);
+      }
+    };
+
+    const describeRanges: Array<{ start: number; end: number }> = [];
+    for (const match of text.matchAll(describeHeader)) {
+      const arrow = text.indexOf("=>", match.index + match[0].length);
+      if (arrow < 0 || arrow - match.index > 300) continue;
+      const openBrace = text.indexOf("{", arrow);
+      if (openBrace < 0 || openBrace - arrow > 20) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      describeRanges.push({ start: openBrace, end: closeBrace });
+    }
+    const enclosingScope = (offset: number): { start: number; end: number } => {
+      let best = { start: 0, end: text.length };
+      for (const range of describeRanges) {
+        if (range.start <= offset && offset <= range.end && (range.end - range.start) < (best.end - best.start)) {
+          best = range;
+        }
+      }
+      return best;
+    };
+
+    const mkdtempHookScopes: Array<{ line: number; scope: { start: number; end: number }; viaHelper?: string }> = [];
+    for (const match of text.matchAll(hookHeader)) {
+      const arrow = text.indexOf("=>", match.index + match[0].length);
+      if (arrow < 0 || arrow - match.index > 100) continue;
+      const openBrace = text.indexOf("{", arrow);
+      if (openBrace < 0 || openBrace - arrow > 20) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      const line = lineNumberAt(text, match.index);
+      const body = text.slice(openBrace, closeBrace + 1);
+      checkBlock("beforeEach", line, body);
+      const raw = usesRawMkdtemp(body);
+      if (raw.direct || raw.viaHelper) {
+        mkdtempHookScopes.push({ line, scope: enclosingScope(match.index), viaHelper: raw.viaHelper });
+      }
+    }
+
+    for (const [name, fn] of functions) {
+      checkBlock(`function ${name}`, fn.line, fn.body);
+    }
+
+    for (const match of text.matchAll(testHeader)) {
+      const arrow = text.indexOf("=>", match.index + match[0].length);
+      if (arrow < 0 || arrow - match.index > 300) continue;
+      const openBrace = text.indexOf("{", arrow);
+      if (openBrace < 0 || openBrace - arrow > 20) continue;
+      const closeBrace = matchingCloseBrace(text, openBrace);
+      if (closeBrace < 0) continue;
+      const line = lineNumberAt(text, match.index);
+      const body = text.slice(openBrace, closeBrace + 1);
+      const before = findings.length;
+      checkBlock("test", line, body);
+      if (findings.length === before && writesSkillIn(body)) {
+        const hook = mkdtempHookScopes.find((h) => h.scope.start <= match.index && match.index <= h.scope.end);
+        if (hook) {
+          findings.push(
+            hook.viaHelper
+              ? `${entry.name}:${line}: test installs SKILL.md under beforeEach (line ${hook.line}) using ${hook.viaHelper}() which calls raw mkdtemp`
+              : `${entry.name}:${line}: test installs SKILL.md under beforeEach (line ${hook.line}) which calls raw mkdtemp`,
+          );
+        }
+      }
+    }
+  }
+  return findings;
+}
+
+describe("skill fixture roots", () => {
+  test("no e2e test file installs SKILL.md under a raw mkdtempSync folder", () => {
+    expect(rawSkillFixtureRoots(import.meta.dir)).toEqual([]);
+  }, 30_000);
+
+  test("the scan catches direct, helper, arrow, fs.mkdtempSync, async mkdtemp, and beforeEach skill fixtures and allows makeSkillFixtureRoot", () => {
+    // Each "@" keeps this file's own text out of the scan; the synthetic files
+    // get the text without it.
+    const write = (path: string, lines: string[]) => writeFileSync(path, lines.join("\n").replaceAll("@", ""));
+    const dir = mkdtempSync(join(tmpdir(), "fx-skill-root-scan-"));
+    try {
+      write(join(dir, "direct.test.ts"), [
+        'test("bad direct", () => {',
+        '  const root = mkd@tempSync(join(tmpdir(), "fx-bad-"));',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+      ]);
+      write(join(dir, "helper.test.ts"), [
+        "function makeRoot() {",
+        '  return mkd@tempSync(join(tmpdir(), "fx-bad-helper-"));',
+        "}",
+        "function installSkill(home: string) {",
+        '  writeFileSync(join(home, "SK@ILL.md"), "body");',
+        "}",
+        'test("bad helper", () => {',
+        "  const root = makeRoot();",
+        "  installSkill(root);",
+        "});",
+      ]);
+      write(join(dir, "arrow-helper.test.ts"), [
+        'const makeExprRoot = () => mkd@tempSync(join(tmpdir(), "fx-bad-arrow-"));',
+        "const makeBlockRoot = async (): Promise<string> => {",
+        '  return await fs.promises.mkd@temp(join(tmpdir(), "fx-bad-async-"));',
+        "};",
+        'test("bad expr arrow", () => {',
+        "  const root = makeExprRoot();",
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'test("bad block arrow", async () => {',
+        "  const root = await makeBlockRoot();",
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+      ]);
+      write(join(dir, "fs-and-async.test.ts"), [
+        'test("bad fs.mkd@tempSync", () => {',
+        '  const root = fs.mkd@tempSync(join(tmpdir(), "fx-bad-fs-"));',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'test("bad async mkd@temp", async () => {',
+        '  const root = await mkd@temp(join(tmpdir(), "fx-bad-async-"));',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+      ]);
+      write(join(dir, "before-each.test.ts"), [
+        "let root = \"\";",
+        "beforeEach(() => {",
+        '  root = mkd@tempSync(join(tmpdir(), "fx-bad-hook-"));',
+        "});",
+        'test("skill after beforeEach", () => {',
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'describe("self-contained beforeEach", () => {',
+        "  beforeEach(() => {",
+        '    const r = fs.mkd@tempSync(join(tmpdir(), "fx-bad-hook2-"));',
+        '    writeFileSync(join(r, "SK@ILL.md"), "body");',
+        "  });",
+        "});",
+      ]);
+      write(join(dir, "clean.test.ts"), [
+        "const makeRoot = () => makeSkillFixtureRoot();",
+        'test("good skill", () => {',
+        "  const root = makeRoot();",
+        '  writeFileSync(join(root, "SK@ILL.md"), "body");',
+        "});",
+        'test("unrelated non-skill test", () => {',
+        '  const root = mkd@tempSync(join(tmpdir(), "fx-non-skill-"));',
+        '  writeFileSync(join(root, "notes.txt"), "ok");',
+        "});",
+      ]);
+      expect(rawSkillFixtureRoots(dir)).toEqual([
+        "arrow-helper.test.ts:5: test installs SKILL.md using makeExprRoot() which calls raw mkdtemp",
+        "arrow-helper.test.ts:9: test installs SKILL.md using makeBlockRoot() which calls raw mkdtemp",
+        "before-each.test.ts:9: beforeEach installs SKILL.md under raw mkdtemp",
+        "before-each.test.ts:5: test installs SKILL.md under beforeEach (line 2) which calls raw mkdtemp",
+        "direct.test.ts:1: test installs SKILL.md under raw mkdtemp",
+        "fs-and-async.test.ts:1: test installs SKILL.md under raw mkdtemp",
+        "fs-and-async.test.ts:5: test installs SKILL.md under raw mkdtemp",
+        "helper.test.ts:7: test installs SKILL.md using makeRoot() which calls raw mkdtemp",
+      ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

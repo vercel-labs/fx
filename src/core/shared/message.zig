@@ -129,14 +129,10 @@ pub const Request = struct {
     pub fn init(messages: []const Message) Request {
         return .{ .messages = messages };
     }
-
-    pub fn initWithToolChoice(messages: []const Message, tool_choice: types.ToolChoice) Request {
-        return .{ .messages = messages, .tool_choice = tool_choice };
-    }
 };
 
 /// Frees an owned tool-call slice returned by the gateway.
-pub fn freeToolCalls(alloc: std.mem.Allocator, tool_calls: []const ToolCall) void {
+fn freeToolCalls(alloc: std.mem.Allocator, tool_calls: []const ToolCall) void {
     for (tool_calls) |call| {
         alloc.free(call.id);
         alloc.free(call.name);

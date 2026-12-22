@@ -1070,7 +1070,7 @@ fn stringifyOmittingNulls(arena: Allocator, value: anytype) Allocator.Error![]co
 }
 
 /// The longest purpose a child keeps, its ellipsis included.
-pub const purpose_max_bytes: usize = 100;
+const purpose_max_bytes: usize = 100;
 const purpose_ellipsis = "…";
 
 const PurposeCut = struct {
@@ -1290,7 +1290,7 @@ pub fn finishOwesFlag(data: ?[]const u8) ?bool {
 /// a v1 session (`v1ImportLines`), which writes data only for a failure,
 /// leave it out there; the import's spawns name no report rule, so its
 /// finishes owe nothing.
-pub const FinishOwed = struct {
+const FinishOwed = struct {
     owed: bool,
     end: EndFacts,
 };
@@ -1378,7 +1378,7 @@ test "a folded child's name is its spawn's agent, when it is an agent name" {
     }
 }
 
-test "FXC-2206: foldedName returns OutOfMemory when its copy of the name runs out, and null on malformed JSON" {
+test "foldedName returns OutOfMemory when its copy of the name runs out, and null on malformed JSON" {
     const alloc = testing_allocator.no_resize;
     const entry: session_adapter.Child = .{
         .id = @constCast("c"),
@@ -1449,7 +1449,7 @@ fn endFactsOf(by: ?[]const u8, cause: ?[]const u8) EndFacts {
 
 /// Pure: who started the work a `child_finished` line's `data` ends, and
 /// why it was cancelled, or that the user closed a completed work.
-pub fn finishEndFacts(data: ?[]const u8) EndFacts {
+fn finishEndFacts(data: ?[]const u8) EndFacts {
     const bytes = data orelse return .{};
     var buf: ChildDataBuffer = undefined;
     const Wire = struct { by: ?[]const u8 = null, cause: ?[]const u8 = null, unrun: ?usize = null };
@@ -2474,7 +2474,10 @@ test "a work without the admission fields writes its spawn line as before" {
 
 /// What the profile of folded child `entry` set when it started, from its
 /// newest spawn line, in `alloc`. Null when the line has none, which is a
-/// child from before it was saved or one whose profile did not fit. A block fx
+/// child from before it was saved or one whose profile did not fit. A block
+/// from the retired `mod` source returns `error.InvalidState` so the child is
+/// left out instead of dropping its saved restrictions and reloading a
+/// same-named profile from another source (R4.2, R4.3). Any other block fx
 /// would not have written, or one with no profile named beside it, is not
 /// believed: the child has none, reads its profile by name again, and a trace
 /// line says so. `scratch` holds only the parse.
@@ -2482,6 +2485,10 @@ fn savedStartedWith(alloc: Allocator, scratch: Allocator, entry: session_adapter
     const spawn = entry.spawn_data orelse return null;
     switch (try started_with_mod.read(scratch, spawn)) {
         .none => return null,
+        .retired => {
+            debug_trace.logf("subagent", "saved profile retired child={s} profile={s} reason=retired_source", .{ entry.id, profile orelse "" });
+            return error.InvalidState;
+        },
         .invalid => {
             debug_trace.logf("subagent", "saved profile ignored child={s} profile={s} reason=unreadable", .{ entry.id, profile orelse "" });
             return null;
@@ -2511,7 +2518,7 @@ pub const Unread = struct {
     }
 };
 
-pub fn freeUnread(alloc: Allocator, unread: []const Unread) void {
+fn freeUnread(alloc: Allocator, unread: []const Unread) void {
     for (unread) |child| child.deinit(alloc);
     alloc.free(unread);
 }
@@ -2841,6 +2848,32 @@ pub fn isDiscoveredManagedChildSession(
     return sessions.loadListedLegacyChildIdentity(alloc, session_id) catch |err| switch (err) {
         // A session without an event log has no first event to record it.
         error.SessionNotFound, error.FileNotFound => false,
+        else => return err,
+    };
+}
+
+/// `isDiscoveredManagedChildSession` reusing an already-opened session dir.
+/// When `check_subagent_dir` is false, the caller already observed `subagent`
+/// is absent in this directory snapshot.
+pub fn isDiscoveredManagedChildSessionInDir(
+    sessions: session_store.Store,
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    session_id: []const u8,
+    subagent_child: ?bool,
+    check_subagent_dir: bool,
+) !bool {
+    if (subagent_child == true) return true;
+    if (check_subagent_dir) {
+        var capability = try sessions.openListedSubagentControlReadOnlyInDir(alloc, session_dir, session_id);
+        defer if (capability) |*value| value.deinit();
+        if (capability) |*value| {
+            if (try capabilityHasManagedChildMarker(alloc, value)) return true;
+        }
+    }
+    if (subagent_child) |identity| return identity;
+    return session_store.Store.loadListedLegacyChildIdentityInDir(session_dir, alloc) catch |err| switch (err) {
+        error.FileNotFound => false,
         else => return err,
     };
 }
@@ -4025,7 +4058,7 @@ test "a closed v2 child is gone for good, and an older fx still reads its log" {
     try std.testing.expect(!older.last_report_owed);
 }
 
-test "FXC-4564: a work's finish names the report rule a message changed while it ran, and a reopen and a fork read it" {
+test "a work's finish names the report rule a message changed while it ran, and a reopen and a fork read it" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4109,7 +4142,7 @@ test "FXC-4564: a work's finish names the report rule a message changed while it
     }
 }
 
-test "FXC-4961: a fork's copy of open work keeps the rule its spawn names, not the rule the work before it ended under" {
+test "a fork's copy of open work keeps the rule its spawn names, not the rule the work before it ended under" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4496,6 +4529,40 @@ test "a spawn line saves what the profile set only when there is something to sa
     };
     try std.testing.expectError(error.InvalidState, childFromFolded(alloc, repeated));
 
+    // A block from the retired `mod` source fails closed so a resumed child
+    // never drops its saved restrictions and reloads a same-named workspace
+    // profile; sibling children stay in the registry and it goes to `unread`.
+    const retired_mod: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0003"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"r\",\"started_with\":{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"tools\":[\"read_file\"]}}"),
+        .finish_data = null,
+        .seq = 1,
+    };
+    const sibling: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0004"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, saved),
+        .finish_data = null,
+        .seq = 2,
+    };
+    try std.testing.expectError(error.InvalidState, childFromFolded(alloc, retired_mod));
+    var unread: std.ArrayList(Unread) = .empty;
+    defer {
+        for (unread.items) |child| child.deinit(alloc);
+        unread.deinit(alloc);
+    }
+    var reg = try registryFromChildren(alloc, "parent", &.{ retired_mod, sibling }, &unread);
+    defer reg.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), reg.children.len);
+    try std.testing.expectEqualStrings(sibling.id, reg.children[0].id);
+    try std.testing.expectEqual(@as(usize, 1), unread.items.len);
+    try std.testing.expectEqualStrings(retired_mod.id, unread.items[0].id);
+
     // A block over its budget is left out of the line, not cut.
     var long: [40][]const u8 = undefined;
     for (&long, 0..) |*slot, index| slot.* = try arena.print("{s}{d}", .{ text_utils.repeat("t", 90), index });
@@ -4670,7 +4737,7 @@ test "a v2 child keeps the profile it started in after a reopen" {
     try std.testing.expectEqualStrings("reviewer", registry.children[0].profile.?);
 }
 
-test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFailed on writer OOM" {
+test "child_state JSON writers return OutOfMemory instead of WriteFailed on writer OOM" {
     const alloc = testing_allocator.no_resize;
     const folded: session_adapter.Child = .{
         .id = @constCast("01J00000000000000000000001"),
@@ -4708,7 +4775,7 @@ test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFail
     }
 }
 
-test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null on invalid spawn data" {
+test "V2Children.closedName returns OutOfMemory on parse OOM and null on invalid spawn data" {
     var tp: TestParent = undefined;
     try tp.init(std.testing.allocator);
     defer tp.deinit();
@@ -4762,7 +4829,7 @@ test "a closed child's name reads as the name it goes by, beside a field this fx
     }
 }
 
-test "FXC-2112: childFromFolded returns OutOfMemory on parse OOM and InvalidState on malformed JSON" {
+test "childFromFolded returns OutOfMemory on parse OOM and InvalidState on malformed JSON" {
     const alloc = testing_allocator.no_resize;
     const valid_spawn =
         "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";

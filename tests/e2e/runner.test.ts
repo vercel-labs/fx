@@ -815,7 +815,7 @@ describe("a run that goes somewhere other than the request says why (D2, D3, D7)
           action: "run",
           command: "sleep 2; echo done",
           runner: "remote",
-          yield_time_ms: 200,
+          yield_time_ms: 0,
         }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", {
@@ -1063,7 +1063,7 @@ describe("a command grant names its placement and project (A1, AC-13)", () => {
   }, TIMEOUT * 3);
 });
 
-// ---- FXC-2596: a hostile refusal reaches the model encoded and the person plain ----
+// ---- A hostile refusal reaches the model encoded and the person plain ----
 
 // The text as it sits inside a JSON string, without the quotes.
 function jsonText(text: string): string {
@@ -1179,7 +1179,7 @@ async function expectHostileRefusal(options: {
   );
 }
 
-describe("FXC-2596: a hostile sandbox config or provider refusal shows plain text to the person", () => {
+describe("a hostile sandbox config or provider refusal shows plain text to the person", () => {
   test("a config path with ESC, BEL, LF and a quote: the model gets it encoded, the log and ACP plain", async () => {
     await expectHostileRefusal({
       call: "call_hostile_config",
@@ -1205,7 +1205,7 @@ describe("FXC-2596: a hostile sandbox config or provider refusal shows plain tex
   }, TIMEOUT * 3);
 });
 
-describe("FXC-2621: a hostile remote cwd refusal shows plain text to the person", () => {
+describe("a hostile remote cwd refusal shows plain text to the person", () => {
   test("a workspace folder with ESC, BEL, LF and a quote: the encoded text, the log and ACP show plain text", async () => {
     await expectHostileRefusal({
       call: "call_hostile_cwd",
@@ -3549,7 +3549,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
     const overlap = spawnRemote(repo, "mkdir -p zig-out/bin && echo O > zig-out/bin/fx && sleep 30", [], ["zig-out/bin"]);
     await waitFor(() => execsSince(before) >= 2);
     // The shell's > creates the file before echo writes in it, so the stop
-    // waits for the text, not only for the file (FXC-4344).
+    // waits for the text, not only for the file.
     await waitForFileState(join(sandboxRoot, "zig-out", "bin", "fx"), (state) => state === "O\n", {
       timeoutMs: TIMEOUT,
       describe: "the overlapping run's line O",
@@ -3951,7 +3951,7 @@ describe("the built-in remote runner runs a command through the fake sandbox", (
       expect((await runRemote(repo, "true")).code).toBe(0);
       const stopping = spawnRemote(repo, "echo made > made.txt; sleep 30");
       // The shell's > creates the file before echo writes in it, so the stop
-      // waits for the text, not only for the file (FXC-4344).
+      // waits for the text, not only for the file.
       await waitForFileState(join(runner.api.remotePath(repo), "made.txt"), (state) => state === "made\n", {
         timeoutMs: TIMEOUT,
         describe: "the stopped run's line made",
@@ -4348,7 +4348,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a placed background run that times out gives N7 once, in the notice of the call that reports its end", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", timeout_ms: 5000, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
         (body: string) =>
@@ -4370,7 +4370,7 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a force stop of a placed background run gives N6 once, and a second force stop gives none", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", runner: "remote", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         (body: string) =>
@@ -4387,10 +4387,10 @@ describe("a placed run's result through the host: the runner's lines pass throug
   test("a local background run gets neither N7 nor N6: its own timeout and force stop print no host line", async () => {
     await withSandboxFixture(
       [
-        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-1", "shell", { command: "sleep 30", timeout_ms: 1500, yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-2", "shell", { request: { action: "interact", session_id: lastSessionId(body), yield_time_ms: 8000 } }),
-        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 300 }),
+        fakeGatewayToolCall("call-3", "shell", { command: "sleep 30", yield_time_ms: 0 }),
         (body: string) =>
           fakeGatewayToolCall("call-4", "shell", { request: { action: "stop", session_id: lastSessionId(body), force: true } }),
         fakeGatewayFinalText("done\n"),

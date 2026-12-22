@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const host_target = @import("target.zig");
 
 pub const Profile = struct {
@@ -9,7 +10,6 @@ pub const Profile = struct {
     file_index: bool,
     mcp: bool,
     hooks: bool,
-    mods: bool,
     subagents: bool,
     auto_upgrade: bool,
     skills: bool,
@@ -40,8 +40,7 @@ pub const native = Profile{
     .native_auth = true,
     .file_index = true,
     .mcp = true,
-    .hooks = true,
-    .mods = true,
+    .hooks = experiment_build.included,
     .subagents = true,
     .auto_upgrade = true,
     .skills = true,
@@ -67,7 +66,6 @@ pub const wasm = Profile{
     .file_index = false,
     .mcp = false,
     .hooks = false,
-    .mods = false,
     .subagents = false,
     .auto_upgrade = false,
     .skills = false,

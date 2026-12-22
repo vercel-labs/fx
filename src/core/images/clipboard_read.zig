@@ -36,7 +36,7 @@ const CaptureBudget = image_attachments.CaptureBudget;
 const ClipboardImageAttachment = image_attachments.ClipboardImageAttachment;
 
 /// How long osascript may run before the read stops it.
-pub const default_timeout: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .fromSeconds(5) };
+const default_timeout: std.Io.Clock.Duration = .{ .clock = .awake, .raw = .fromSeconds(5) };
 
 /// How a read ended.
 pub const Outcome = union(enum) {
@@ -147,7 +147,7 @@ pub const Loader = struct {
 
 /// osascript on macOS. Over SSH the caller asks the terminal for the image
 /// instead and never starts this read (`image_commands.ctrlVAsksTerminalForImage`).
-pub const system_loader: Loader = .{
+const system_loader: Loader = .{
     .load = loadSystemClipboard,
     .supported = builtin.target.os.tag == .macos,
 };

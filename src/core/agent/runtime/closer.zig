@@ -54,7 +54,7 @@ pub const Finish = std.posix.Sigaction.handler_fn;
 /// milliseconds. The app's own exit and every close share it: its SessionEnd
 /// hooks, its sign-out revocations, and this thread's save and stop
 /// (R2.5, `tests/tla/tui_close/TuiClose.tla` ExitWithinBudget).
-pub const exit_budget_ms: i64 = 2_000;
+const exit_budget_ms: i64 = 2_000;
 
 /// The end of the budget that no wait takes: the end deadline that every
 /// wait shares (`close_latch.endDeadline`) is this long before the budget
@@ -71,12 +71,12 @@ const stop_floor_ms: u32 = 100;
 
 /// The end of the waits that a cut's save and stop keep (`saveAndStop`):
 /// the closer cuts an exit still running this long before the deadline.
-pub const save_and_stop_reserve_ms: i64 = 250;
+const save_and_stop_reserve_ms: i64 = 250;
 
 /// The end of the waits that the host's exit keeps for its last steps after
 /// them: its waits end this long before the deadline (`exitHandoverMs`), and
 /// the steps after them, its own save and stop included, have until the cut.
-pub const exit_steps_reserve_ms: i64 = 500;
+const exit_steps_reserve_ms: i64 = 500;
 
 /// The most the host's exit waits for its servers to end after it sent them
 /// SIGTERM, before the stop kills what is left.
@@ -153,7 +153,7 @@ fn endsElsewhere(claim: i32) bool {
 
 /// Only a deadline may finish a requested restart. A signal always ends fx by that signal.
 pub const ExitCut = enum(u8) { deadline, signal };
-pub const ExitFinish = *const fn (ExitCut) u8;
+const ExitFinish = *const fn (ExitCut) u8;
 var exit_finish: std.atomic.Value(?ExitFinish) = .init(null);
 /// Set by `beginExit` before it claims the exit, so the closer runs the
 /// exit's finish on every cut: also on a close signal that claimed the end
@@ -166,6 +166,19 @@ var exit_began: std.atomic.Value(bool) = .init(false);
 /// start. The closer thread gets its own copies when it spawns.
 var wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1);
 var host_finish: std.atomic.Value(?Finish) = .init(null);
+/// Async-signal-safe callback that wakes the interactive event loop when a
+/// close signal arrives so the loop can run the single normal exit presentation
+/// owner (leave alt screen with Kitty pop, erase transient UI only, print
+/// resume hint) before `closerMain` re-raises the signal (R1.8, UI-7.1).
+var loop_wake_fn: std.atomic.Value(?*const fn () void) = .init(null);
+const pres_none: u32 = 0;
+const pres_armed: u32 = 1;
+const pres_done: u32 = 2;
+var presentation_state: std.atomic.Value(u32) = .init(pres_none);
+/// Short bounded wait for the main event loop's exit presentation after
+/// `saveAndStop()`, clamped by the exit budget so a hung main thread falls back
+/// to the minimal async-signal-safe restore within `ExitWithinBudget` (R2.5).
+const signal_presentation_wait_ms: i64 = 250;
 
 /// Set by `start` on the host's main thread, and read only there.
 var started = false;
@@ -187,6 +200,7 @@ pub fn handler(sig: std.posix.SIG) callconv(.c) void {
     while (true) {
         const claimed = end_claim.cmpxchgStrong(expected, number, .seq_cst, .seq_cst) orelse {
             wakeCloser();
+            if (loop_wake_fn.load(.acquire)) |wake| wake();
             return;
         };
         // The host's exit runs: the signal cuts it, and the closer saves
@@ -219,6 +233,57 @@ fn wakeCloser() void {
 /// signal changes nothing (`tests/tla/recovery/HeadlessClose.tla` Signal).
 pub fn closeTaken() bool {
     return end_claim.load(.seq_cst) > open;
+}
+
+/// Whether a close signal (`SIGTERM`, `SIGHUP`, or outside `SIGINT`) has
+/// claimed the end of fx. Async-signal-safe and lock-free so the interactive
+/// event loop can check it on wake and run normal exit presentation (R1.8).
+pub fn closeSignalPending() bool {
+    const claim = end_claim.load(.seq_cst);
+    return claim > open and claim != deadline_cut and claim != close_taken;
+}
+
+/// Arms the main-thread exit-presentation handoff while the interactive event
+/// loop runs. If a close signal already arrived before arming, wakes the loop
+/// immediately.
+pub fn armLoopSignalPresentation(wake: *const fn () void) void {
+    loop_wake_fn.store(wake, .release);
+    _ = presentation_state.cmpxchgStrong(pres_none, pres_armed, .seq_cst, .seq_cst);
+    if (closeSignalPending()) wake();
+}
+
+/// Disarms the main-thread exit-presentation handoff once the event loop exits
+/// cleanly (without a pending close signal).
+pub fn disarmLoopSignalPresentation() void {
+    if (presentation_state.cmpxchgStrong(pres_armed, pres_none, .seq_cst, .seq_cst) == null) {
+        loop_wake_fn.store(null, .release);
+    }
+}
+
+/// Signals `closerMain` that the main thread has finished normal exit
+/// presentation (left alt screen, erased transient UI, restored modes, printed
+/// resume hint) and `closerMain` may immediately re-raise the signal.
+pub fn finishLoopSignalPresentation() void {
+    loop_wake_fn.store(null, .release);
+    presentation_state.store(pres_done, .release);
+}
+
+/// Waits on the main thread after signal exit presentation until `closerMain`
+/// re-raises the winning signal and ends fx with status `128 + sig`.
+pub fn holdForCloseSignal() void {
+    const claimed = end_claim.load(.seq_cst);
+    holdUntilEnd(exit_claimed, claimed);
+}
+
+fn waitForLoopPresentation() void {
+    if (presentation_state.load(.acquire) != pres_armed) return;
+    const within: i64 = @intCast(close_latch.waitWithin(@intCast(signal_presentation_wait_ms)));
+    const wait_ms: i64 = @max(@as(i64, 50), within);
+    const deadline_ms = io_mod.awakeMilliTimestamp() + wait_ms;
+    while (presentation_state.load(.acquire) == pres_armed) {
+        if (io_mod.awakeMilliTimestamp() >= deadline_ms) break;
+        io_mod.sleep(2 * std.time.ns_per_ms);
+    }
 }
 
 /// A host calls this when its run ended, before it gives the close signals
@@ -386,7 +451,7 @@ pub fn saveAndStop() usize {
 /// as the tool images its terminal draws from
 /// (`tool_image_display.removeFolderForClose`). Every close and the exit's
 /// own end run it, after the stop. Safe from any thread.
-pub const RemoveFiles = *const fn () void;
+const RemoveFiles = *const fn () void;
 var remove_files: std.atomic.Value(?RemoveFiles) = .init(null);
 
 /// Sets the host's `RemoveFiles`, once, before a close can run.
@@ -413,10 +478,10 @@ fn stopEveryProcess() void {
 /// The step a host sets that asks the children it owns to end, before the
 /// stop kills what is left: the MCP host's SIGTERM to its servers
 /// (`mcp_host.signalServersForExit`). Safe from any thread.
-pub const SignalChildren = *const fn () void;
+const SignalChildren = *const fn () void;
 /// How many of the children `SignalChildren` signalled still run
 /// (`mcp_host.serversLeftForExit`). Safe from any thread.
-pub const SignalledLeft = *const fn () usize;
+const SignalledLeft = *const fn () usize;
 var signal_children: std.atomic.Value(?SignalChildren) = .init(null);
 var signalled_left: std.atomic.Value(?SignalledLeft) = .init(null);
 
@@ -547,6 +612,13 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     // said, then the signal ends fx.
     if (exit_began.load(.acquire)) {
         if (exit_finish.load(.acquire)) |exit| _ = exit(.signal);
+    } else {
+        // Give the live interactive event loop a short bounded window to run
+        // the single normal exit presentation owner (leave alt screen with
+        // Kitty pop, erase transient UI only, print resume hint) before
+        // re-raising `sig`. If the loop is hung or absent, falls back to
+        // `finish(sig)` cleanly within `ExitWithinBudget` (R1.8, R2.5).
+        waitForLoopPresentation();
     }
     finish(sig);
     // `finish` does not return outside tests. If it ever did, fx would still
@@ -631,6 +703,8 @@ pub fn resetForTest() void {
         thread.join();
     }
     host_finish.store(null, .seq_cst);
+    loop_wake_fn.store(null, .seq_cst);
+    presentation_state.store(pres_none, .seq_cst);
     exit_finish.store(null, .seq_cst);
     exit_began.store(false, .seq_cst);
     signal_children.store(null, .seq_cst);
@@ -907,6 +981,17 @@ test "a host's exit that finishes in time saves and stops itself and is never cu
     try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
 }
 
+test "resetForTest waits for a pending close before clearing the host's finish" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    beginExit(TestExitFinish.finish);
+    handler(.INT);
+    resetForTest();
+    try std.testing.expectEqual(@as(u32, 1), TestExitFinish.calls.load(.seq_cst));
+    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
+}
+
 test "a close signal while the host's exit runs its own save and stop changes nothing" {
     resetAll();
     defer resetAll();
@@ -1098,4 +1183,42 @@ test "every close and the exit's own end remove the host's files, after the chil
     setRemoveFiles(Steps.remove);
     _ = finishExit();
     try std.testing.expectEqual(@as(u32, 1), Steps.removed_at.load(.seq_cst));
+}
+
+test "armed loop signal presentation wakes on signal, unblocks closer on finish, and bounds a hung loop" {
+    // 1. Happy path: handler wakes armed loop; finishLoopSignalPresentation unblocks closerMain.
+    {
+        resetAll();
+        defer resetAll();
+        const Hook = struct {
+            var woke: std.atomic.Value(bool) = .init(false);
+            fn wake() void {
+                woke.store(true, .seq_cst);
+                finishLoopSignalPresentation();
+            }
+        };
+        Hook.woke.store(false, .seq_cst);
+        try std.testing.expect(start(TestFinish.finish));
+        armLoopSignalPresentation(Hook.wake);
+        handler(.TERM);
+        try std.testing.expect(closeSignalPending());
+        try std.testing.expect(Hook.woke.load(.seq_cst));
+        try std.testing.expectEqual(@as(i32, @intCast(@backingInt(std.posix.SIG.TERM))), TestFinish.waitForSignal());
+        try std.testing.expectEqual(pres_done, presentation_state.load(.acquire));
+    }
+
+    // 2. Hung loop: never calls finishLoopSignalPresentation; closerMain still finishes within budget.
+    {
+        resetAll();
+        defer resetAll();
+        const Hook = struct {
+            fn wake() void {}
+        };
+        try std.testing.expect(start(TestFinish.finish));
+        armLoopSignalPresentation(Hook.wake);
+        const start_ms = io_mod.awakeMilliTimestamp();
+        handler(.TERM);
+        try std.testing.expectEqual(@as(i32, @intCast(@backingInt(std.posix.SIG.TERM))), TestFinish.waitForSignal());
+        try std.testing.expect(io_mod.awakeMilliTimestamp() - start_ms < 1_000);
+    }
 }

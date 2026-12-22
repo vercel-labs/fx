@@ -15,6 +15,7 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   REPO_ROOT,
 } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
@@ -24,6 +25,7 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayTitleDefault,
   fakeGatewayToolCall,
   type FakeGatewayResponse,
   hasEmptyComposer,
@@ -31,6 +33,7 @@ import {
   isComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
+  TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -61,7 +64,7 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
   test(
     "invalid /skills create name reports an inline error and preserves the session",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-invalid-skill-name-"));
+      const root = makeSkillFixtureRoot();
       const home = join(root, "home");
       const stderrPath = join(root, "stderr.log");
       mkdirSync(home);
@@ -206,8 +209,8 @@ type LocalGitFixture = {
 
 /// A local git server on 127.0.0.1 with one skill repository, so no test
 /// clones from the network.
-function createLocalGitFixture(prefix: string): LocalGitFixture {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function createLocalGitFixture(_prefix: string): LocalGitFixture {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const work = join(root, "work");
   const repos = join(root, "repos");
@@ -610,6 +613,184 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
         expect(stats).not.toBeNull();
         expect(Number(stats![1])).toBeGreaterThanOrEqual(state.metrics.footer_updates);
         expect(Number(stats![2])).toBeGreaterThan(state.metrics.stream_chunks);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("tui: trace stop keys", () => {
+  test(
+    "a trace names the key that stopped each turn and the turn it stopped, and a trace before any says none did",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      // Each turn's request stays open with no bytes until fx cancels it.
+      let requests = 0;
+      let cancelled = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        requests += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelled += 1;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      });
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stop-key-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 24,
+        });
+        await session.waitForComposer(10_000);
+        const before = await runTrace(session, tmpDir, 15_000);
+        expect(before.one("key_stops").retained).toBe(0);
+        expect(before.all("key_stop")).toHaveLength(0);
+
+        // Esc arms, and a second Esc stops the first turn.
+        await session.sendText("First request.");
+        expect(await waitForCondition(() => requests >= 1, 10_000)).toBe(true);
+        await session.sendKeys("Escape");
+        await session.waitForText("esc again to interrupt", 5_000);
+        await session.sendKeys("Escape");
+        expect(await waitForCondition(() => cancelled >= 1, 10_000)).toBe(true);
+        await session.waitForComposer(10_000);
+
+        // One Ctrl+C stops the second.
+        await session.sendText("Second request.");
+        expect(await waitForCondition(() => requests >= 2, 10_000)).toBe(true);
+        await session.sendKeys("C-c");
+        expect(await waitForCondition(() => cancelled >= 2, 10_000)).toBe(true);
+        await session.waitForComposer(10_000);
+
+        const after = await runTrace(session, tmpDir, 15_000);
+        expect(after.one("key_stops").retained).toBe(2);
+        const stops = after.all("key_stop");
+        expect(stops.map((stop) => [stop.key, stop.stopped, stop.source])).toEqual([
+          ["esc_esc", "turn", "parent"],
+          ["ctrl_c", "turn", "parent"],
+        ]);
+        expect(Number(stops[0]!.esc_gap_ms)).toBeGreaterThanOrEqual(0);
+        expect(Number(stops[0]!.esc_gap_ms)).toBeLessThanOrEqual(1_000);
+        expect(stops[1]!.esc_gap_ms).toBeUndefined();
+        // Each names the turn whose request it cancelled.
+        const cancelledTurns = after.all("network_call").filter((call) => call.error === "Cancelled").map((call) => call.turn_id);
+        expect(cancelledTurns).toHaveLength(2);
+        expect(stops.map((stop) => stop.turn_id)).toEqual(cancelledTurns);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "Esc Esc on a subagent's screen stops only its turn, and the trace names that subagent",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      const mainPrompt = "STOP_KEY_MAIN start a helper.";
+      const childTask = "STOP_KEY_CHILD_TASK";
+      const spawnId = "stop_key_spawn";
+      const opened = { main: 0, child: 0 };
+      const cancelled = { main: 0, child: 0 };
+      const held = (agent: "main" | "child") => {
+        opened[agent] += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelled[agent] += 1;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      };
+      // A child's own user messages hold its task and never the main prompt.
+      const isChild = (body: string) => {
+        const users = (JSON.parse(body).prompt ?? [])
+          .filter((message: { role?: string }) => message.role === "user")
+          .map((message: unknown) => JSON.stringify(message));
+        return users.some((text: string) => text.includes(childTask)) && !users.some((text: string) => text.includes("STOP_KEY_MAIN"));
+      };
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        if (isChild(body)) return held("child");
+        if (!body.includes(spawnId)) {
+          return fakeGatewayToolCall(spawnId, "subagent", { request: { action: "message", agent: "helper", message: childTask } });
+        }
+        return held("main");
+      });
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stop-key-child-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText(mainPrompt);
+        expect(await waitForCondition(() => opened.main >= 1 && opened.child >= 1, 15_000)).toBe(true);
+
+        // Ctrl+X, Down, and Enter show the subagent; Esc Esc there stops its turn.
+        await session.sendKeys("C-x");
+        await session.waitForText("enter switch", 5_000);
+        await session.sendKeys("Down");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => !pane.includes("enter switch"), 5_000);
+        await session.sendKeys("Escape");
+        await session.waitForText("esc again to interrupt", 5_000);
+        await session.sendKeys("Escape");
+        expect(await waitForCondition(() => cancelled.child >= 1, 10_000)).toBe(true);
+
+        // Back on the main screen, the main turn still waits on its request.
+        await session.sendKeys("C-x");
+        await session.waitForText("enter switch", 5_000);
+        await session.sendKeys("Up");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => !pane.includes("enter switch"), 5_000);
+        const report = await runTrace(session, tmpDir, 15_000);
+        expect(cancelled.main).toBe(0);
+
+        expect(report.one("key_stops").retained).toBe(1);
+        const stop = report.one("key_stop");
+        expect([stop.key, stop.stopped, stop.source]).toEqual(["esc_esc", "turn", "subagent"]);
+        const childCall = report.all("network_call").find((call) => call.error === "Cancelled");
+        expect(childCall?.source).toBe("subagent");
+        expect(stop.subagent_id).toBe(childCall!.subagent_id);
+        expect(stop.turn_id).toBe(childCall!.turn_id);
       } finally {
         if (session) {
           await session.kill();
@@ -1730,7 +1911,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         expect(Number(failure[2])).toBe(replyBytes);
         expect(Number(failure[1])).toBeLessThan(replyBytes);
 
-        // The notice follows the failure by about 2 s (FXC-2215), so it waits on its own timeout.
+        // The notice follows the failure by about 2 s, so it waits on its own timeout.
         await session.waitForText("Failed to copy to clipboard.", 15_000);
         const helperPid = Number(readFileSync(helperPidPath, "utf8").trim());
         expect(processIsGone(helperPid)).toBe(true);

@@ -202,14 +202,14 @@ pub fn read(alloc: Allocator, path: []const u8) !?[]u8 {
 const profile_lock_deadline_ms: u64 = 2_000;
 
 /// The lock every MCP config write holds, in the profile directory.
-pub fn lockProfile(profile_path: []const u8) !io_mod.TimedAdvisoryLock {
+fn lockProfile(profile_path: []const u8) !io_mod.TimedAdvisoryLock {
     var dir = try profileDir(profile_path);
     defer dir.close();
     return io_mod.acquireTimedAdvisoryLock(&dir, "mcp.lock", profile_lock_deadline_ms);
 }
 
 /// Replaces the profile file durably, readable only by its owner.
-pub fn replaceProfile(alloc: Allocator, profile_path: []const u8, text: []const u8) !void {
+fn replaceProfile(alloc: Allocator, profile_path: []const u8, text: []const u8) !void {
     var dir = try profileDir(profile_path);
     defer dir.close();
     try io_mod.durableReplaceVerified(alloc, &dir, std.Io.Dir.path.basename(profile_path), text);

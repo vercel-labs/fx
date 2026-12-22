@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import types
@@ -59,13 +61,14 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual("unit-tests.bc", self.paths.bitcode.name)
         self.assertEqual(("aarch64-linux", "x86_64-linux"), unit_tests.TARGETS)
 
-    def test_every_function_is_marked_minsize_before_the_profile_use_passes(self) -> None:
+    def test_every_function_is_marked_minsize_and_cold_before_the_profile_use_passes(self) -> None:
         argv = unit_tests.optimize_argv(self.toolchain(), self.paths)
 
         self.assertEqual(
             (
                 str(self.root / "opt"),
                 "-force-attribute=minsize",
+                "-force-attribute=cold",
                 f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
                 str(self.paths.bitcode),
                 "-o",
@@ -73,7 +76,60 @@ class TransformedUnitTestsTests(unittest.TestCase):
             ),
             argv,
         )
-        self.assertFalse(any("profile" in item for item in argv[1:3]))
+        self.assertFalse(any("profile" in item for item in argv[1:4]))
+
+    def test_x86_64_unit_test_flags_actually_run_machine_outliner_under_conservative_pgo(self) -> None:
+        llvm_bin = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/llvm@22/bin"))
+        llvm_as = llvm_bin / "llvm-as"
+        opt = llvm_bin / "opt"
+        llc = llvm_bin / "llc"
+        if not (llvm_as.is_file() and opt.is_file() and llc.is_file()):
+            self.skipTest("pinned LLVM 22 tools are not installed")
+
+        ir = (
+            'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+            'target triple = "x86_64-unknown-linux-musl"\n'
+            "declare void @sink(i64, i64, i64, i64) noinline\n"
+            + "".join(
+                f"define i64 @f{i}(i64 %a, i64 %b) noinline {{\n"
+                "  %x = add i64 %a, 11\n"
+                "  %y = mul i64 %x, 3\n"
+                "  %z = xor i64 %y, %b\n"
+                "  %w = sub i64 %z, 7\n"
+                "  call void @sink(i64 %x, i64 %y, i64 %z, i64 %w)\n"
+                f"  %r = add i64 %w, {i}\n"
+                "  ret i64 %r\n"
+                "}\n"
+                for i in range(1, 5)
+            )
+        )
+        ll_path = self.root / "x86_outliner.ll"
+        ll_path.write_text(ir, encoding="utf-8")
+        self.paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.profile_use_base_bitcode.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([str(llvm_as), str(ll_path), "-o", str(self.paths.bitcode)], check=True)
+
+        x86_toolchain = types.SimpleNamespace(
+            opt=opt,
+            llc=llc,
+            tools=linux.Tools(ld_lld=self.root / "ld.lld", readelf=self.root / "llvm-readelf"),
+            platform=linux.X86_64,
+            target=linux.X86_64.TARGET,
+        )
+        subprocess.run(unit_tests.optimize_argv(x86_toolchain, self.paths), check=True)
+
+        # Point object_argv at the optimized bitcode and emit text assembly so we can
+        # verify MachineOutliner actually outlines under -enable-machine-outliner=conservative-pgo.
+        self.paths.profile_use_bitcode.write_bytes(self.paths.profile_use_base_bitcode.read_bytes())
+        asm_path = self.root / "x86_outliner.s"
+        obj_argv = list(unit_tests.object_argv(x86_toolchain, self.paths))
+        obj_argv[obj_argv.index("-filetype=obj")] = "-filetype=asm"
+        obj_argv[-1] = str(asm_path)
+        subprocess.run(obj_argv, check=True)
+
+        asm = asm_path.read_text(encoding="utf-8")
+        self.assertIn("OUTLINED_FUNCTION_", asm)
+        self.assertIn("callq\tOUTLINED_FUNCTION_", asm)
 
     def test_the_object_uses_the_fx_candidate_code_generation(self) -> None:
         argv = unit_tests.object_argv(self.toolchain(), self.paths)
@@ -221,8 +277,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertIn("reached unreachable code", first["stderr"])
 
     def test_the_retry_warning_shows_a_test_name_escaped_on_one_line(self) -> None:
-        # The deep review of #4639: the names come from the run's stderr and
-        # went into the annotation raw.
+        # The names come from the run's stderr, so the annotation escapes them.
         marker = self.root / "first-run-done"
         binary = self.write_executable(
             "fx-test",
@@ -243,9 +298,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertNotIn("\u202e", stdout)
 
     def test_the_retry_warning_shows_the_first_error_escaped_when_no_test_name_was_read(self) -> None:
-        # The deep review of #4661: with no failed test names, the warning
-        # shows the first run's error, which names outside text, such as a
-        # path, and this branch had no test.
+        # With no failed test names, the warning shows the first run's error,
+        # which names outside text, such as a path.
         from unittest import mock
 
         runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath ##[add-mask]x"), {"passed": 2, "skipped": 0, "failed": 0}]
@@ -268,7 +322,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
             self.assertNotIn(raw, stdout.getvalue())
 
     def test_a_test_run_that_fails_twice_keeps_both_runs_notes(self) -> None:
-        # FXC-3525: the error made from both runs' text dropped their notes.
+        # The error made from both runs' text keeps their notes.
         from unittest import mock
 
         runs = []
@@ -288,8 +342,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["first note", "retry note"], raised.exception.__notes__)
 
     def test_a_run_that_passes_on_retry_keeps_the_first_errors_notes(self) -> None:
-        # The deep review of #5012: the summary and the warning kept only
-        # str(error), so the first run's notes were dropped.
+        # The summary and the warning keep the first run's notes, not only
+        # str(error).
         from unittest import mock
 
         first = PgsoError("first run ended")
@@ -310,8 +364,8 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["::warning title=Unit tests passed only on retry::first run ended\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
 
     def test_a_retry_warning_with_test_names_keeps_the_first_errors_notes(self) -> None:
-        # The ship gate of #5022: when the first run named its failed tests,
-        # the warning showed only the names and lost the first error's notes.
+        # When the first run names its failed tests, the warning shows the
+        # names and the first error's notes.
         from unittest import mock
 
         first = PgsoError("first run ended")
@@ -334,6 +388,24 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["b", "c"], summary["first_attempt"]["failed_tests"])
         warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
         self.assertEqual(["::warning title=Unit tests passed only on retry::b, c\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
+
+    def test_cancelled_unit_test_run_is_never_retried_into_a_pass(self) -> None:
+        from unittest import mock
+
+        from scripts.pgso.runner import PipelineCancelled
+
+        calls = 0
+
+        def run_once(*_args: object) -> dict[str, int]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise PipelineCancelled("pipeline cancelled by SIGTERM")
+            return {"passed": 2, "skipped": 0, "failed": 0}
+
+        with mock.patch.object(unit_tests, "_run_once", run_once), self.assertRaises(PipelineCancelled):
+            unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual(1, calls)
 
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
@@ -630,6 +702,51 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual({"alpha.a.", "beta.b."}, set(first) | set(second))
         self.assertEqual(set(), set(first) & set(second))
 
+    def test_shard_filters_weight_shards_from_unit_test_weights_and_cover_five_shards(self) -> None:
+        from scripts import unit_test_shards
+
+        repo = self.root / "weighted-repo"
+        counts = {"heavy/a": 1, "heavy/b": 1, "light/c": 20, "light/d": 20, "light/e": 20, "light/f": 20}
+        for namespace, count in counts.items():
+            path = repo / "src" / f"{namespace}.zig"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(f'test "case {i}" {{}}\n' for i in range(count)))
+        files = unit_test_shards.test_files(repo / "src")
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
+        (repo / "scripts").mkdir()
+        weights_file = repo / "scripts" / unit_test_shards.WEIGHTS.name
+        weights_file.write_text(json.dumps({"run_seconds": {"heavy/a": 200.0, "heavy/b": 150.0}}))
+
+        shards = [unit_tests.shard_filters(repo, (index, 5)) for index in range(1, 6)]
+        self.assertTrue(all(shards), shards)
+        combined = [item for shard in shards for item in shard]
+        self.assertEqual(6, len(combined))
+        self.assertEqual({"heavy.a.", "heavy.b.", "light.c.", "light.d.", "light.e.", "light.f."}, set(combined))
+        heavy_a_shard = next(shard for shard in shards if "heavy.a." in shard)
+        self.assertNotIn("heavy.b.", heavy_a_shard)
+
+        weights_file.write_text(json.dumps({"run_seconds": {"heavy/a": 200.0, "gone/mod": 10.0}}))
+        with self.assertRaisesRegex(PgsoError, "unit test sharding check failed"):
+            unit_tests.shard_filters(repo, (1, 5))
+
+    def test_real_repo_five_shards_use_weights_without_omitted_or_empty_shards(self) -> None:
+        from scripts import unit_test_shards
+
+        repo_root = pathlib.Path(__file__).resolve().parents[3]
+        names = unit_test_shards.test_names(repo_root / "src")
+        files = {namespace: len(found) for namespace, found in names.items()}
+        run_seconds = unit_test_shards.read_weights(repo_root / "scripts" / unit_test_shards.WEIGHTS.name)
+        self.assertEqual([], unit_test_shards.weights_problems(files, run_seconds))
+        self.assertEqual([], unit_test_shards.problems(files, 5, names, run_seconds))
+
+        # Only run shard_filters on the real tree when src/unit_test_files.zig is current
+        # (CI writes `imports` right before unit-tests; local checkouts match when clean).
+        if not unit_test_shards.imports_problems(repo_root / "src", files):
+            shards = [unit_tests.shard_filters(repo_root, (index, 5)) for index in range(1, 6)]
+            self.assertTrue(all(shards))
+            expected = [tuple(unit_test_shards.filters(files, index - 1, 5, run_seconds)) for index in range(1, 6)]
+            self.assertEqual(expected, shards)
+
     def test_zig_build_argv_forwards_test_filters_to_install_test_and_pgso_ir(self) -> None:
         spec = ArtifactSpec(
             repo_root=self.root,
@@ -710,6 +827,8 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             )
 
         self.assertEqual("1/3", summary["shard"])
+        summary_file = self.root / "sharded-out" / "unit-summary.json"
+        self.assertEqual(summary, json.loads(summary_file.read_text()))
         self.assertEqual(2, len(seen_build_argvs))
         for argv in seen_build_argvs:
             for item in expected_filters:

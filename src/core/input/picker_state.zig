@@ -24,7 +24,7 @@ pub const InlinePickerKind = enum {
 };
 
 /// The level an untouched Enter wrote into the `/model` text, and that text.
-pub const UntouchedEffort = struct {
+const UntouchedEffort = struct {
     level: types.ReasoningEffort,
     text_len: usize,
     text_hash: u64,
@@ -85,14 +85,14 @@ pub const CopySections = struct {
 /// The composer text that opens the effort column for the current model.
 pub const effort_prefix = "/effort ";
 /// The composer text that opens the `/model` columns.
-pub const model_prefix = "/model ";
+const model_prefix = "/model ";
 
 /// `/login` is an alias of `/provider`: both open the same columnar picker.
 /// Typed text keeps whichever spelling the user wrote; executing the bare
 /// command reseeds the composer with the canonical `/provider ` prefix.
 pub const provider_prefix = "/provider ";
 pub const login_prefix = "/login ";
-pub const provider_picker_prefixes = [_][]const u8{ provider_prefix, login_prefix };
+const provider_picker_prefixes = [_][]const u8{ provider_prefix, login_prefix };
 
 /// The command a model picker query belongs to. `/effort ` opens the effort
 /// column of `/model` on its own, for the current model.
@@ -115,7 +115,7 @@ pub const ModelPickerQuery = struct {
 
 /// A `/model ` or `/effort ` command in the composer, before its columns are
 /// read: the words after `args_start` say which column is active.
-pub const ModelCommand = struct {
+const ModelCommand = struct {
     command: ModelPickerCommand,
     args_start: usize,
 };
@@ -189,7 +189,7 @@ const FileListingWait = struct {
 
 /// The row a draft's `$` list highlights: the skill at `path`, in the list
 /// of the `$` word that starts at `start`, with the list's first row shown.
-pub const SkillHighlight = struct {
+const SkillHighlight = struct {
     start: usize,
     path: []const u8,
     window_start: usize,

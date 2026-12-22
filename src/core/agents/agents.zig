@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const wait = @import("../wait/wait.zig");
+const submission_state = @import("../session/submission_state.zig");
 
 pub const Agent = @import("agent.zig").Agent;
 /// One request's tool context for a command's `fx mcp call`, which the app
@@ -66,26 +66,18 @@ pub fn loadTotal(total: *const u64) u64 {
     return @atomicLoad(u64, total, .monotonic);
 }
 
-/// What an agent waits for, one slot for each owner: its waiting prompt's
-/// wait, then its worker's (`WorkerRuntime.turnWait`). `wait.shown` picks
-/// the one the activity row names.
-pub const Waits = [2]?wait.Wait;
-
-/// The waits `agent` publishes now. A queued prompt can wait behind a turn
-/// the worker started first, and that turn shows its own row, so the
-/// prompt's wait counts only while no turn runs, and the worker's only
-/// while its turn is on screen.
-pub fn waitsOf(agent: anytype) Waits {
+/// What `agent`'s activity row shows while it has no turn of its own on
+/// screen: its waiting prompt's row (`submission_state.State.row`). A running
+/// turn shows its own row, on the clock that same prompt handed it, so it
+/// holds the row as a sign-in does, and a prompt queued behind that turn adds
+/// nothing.
+pub fn waitingRowOf(agent: anytype) submission_state.PromptRow {
     const AgentType = @TypeOf(agent.*);
-    var waits: Waits = .{ null, null };
-    const turn_runs = if (comptime @hasField(AgentType, "stream")) agent.stream.active else false;
-    if (comptime @hasField(AgentType, "submission")) {
-        if (!turn_runs) waits[0] = agent.submission.wait();
+    if (comptime !@hasField(AgentType, "submission")) return .none;
+    if (comptime @hasField(AgentType, "stream")) {
+        if (agent.stream.active) return .own_state;
     }
-    if (comptime @hasField(AgentType, "worker") and @hasDecl(@FieldType(AgentType, "worker"), "turnWait")) {
-        if (turn_runs) waits[1] = agent.worker.turnWait();
-    }
-    return waits;
+    return agent.submission.row();
 }
 
 /// Asserts, in debug and test builds, that the main loop's own thread is
@@ -127,39 +119,31 @@ test {
     _ = @import("child_run.zig");
 }
 
-test "an agent's waits are its waiting prompt's and its worker's" {
-    const submission_state = @import("../session/submission_state.zig");
+test "an agent's waiting row is its waiting prompt's, until a turn of its own shows" {
     const FakeAgent = struct {
         submission: submission_state.State = .{},
         stream: struct { active: bool = false } = .{},
-        worker: struct {
-            published: ?wait.Wait = null,
-            pub fn turnWait(self: *const @This()) ?wait.Wait {
-                return self.published;
-            }
-        } = .{},
     };
     var agent: FakeAgent = .{};
-    try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
+    try std.testing.expectEqual(submission_state.PromptRow.none, waitingRowOf(&agent));
 
-    agent.submission.pending = .{
-        .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} },
-        .wait = .{ .name = .loading_skills, .started_ms = 4_000 },
-    };
-    try std.testing.expectEqual(Waits{ .{ .name = .loading_skills, .started_ms = 4_000 }, null }, waitsOf(&agent));
+    agent.submission.pending = .init(.{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} });
+    agent.submission.pending.?.startClock(4_000);
+    try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 4_000 } }, waitingRowOf(&agent));
 
-    // A queued prompt behind a turn the worker started first: the turn shows its own row.
+    // A turn shows its own row; a prompt queued behind it adds nothing, and no
+    // other clock, such as a switch's, can take the row from it.
     agent.stream.active = true;
-    try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
-
-    // The worker's wait, such as its start before the first request, counts while its turn runs.
-    agent.worker.published = .{ .name = .starting_turn, .started_ms = 5_000 };
-    try std.testing.expectEqual(Waits{ null, .{ .name = .starting_turn, .started_ms = 5_000 } }, waitsOf(&agent));
-    // Once the turn leaves the screen, as a cancel ends it there, its wait no longer counts.
+    try std.testing.expectEqual(submission_state.PromptRow.own_state, waitingRowOf(&agent));
+    // Once that turn leaves the screen, the prompt's clock shows again, as it was.
     agent.stream.active = false;
-    try std.testing.expectEqual(Waits{ .{ .name = .loading_skills, .started_ms = 4_000 }, null }, waitsOf(&agent));
+    try std.testing.expectEqual(submission_state.PromptRow{ .clock = .{ .started_ms = 4_000 } }, waitingRowOf(&agent));
+
+    // A sign-in shows itself, so the row says nothing of its own.
+    agent.submission.pending.?.phase = .awaiting_auth;
+    try std.testing.expectEqual(submission_state.PromptRow.own_state, waitingRowOf(&agent));
     agent.submission.pending = null;
-    try std.testing.expectEqual(Waits{ null, null }, waitsOf(&agent));
+    try std.testing.expectEqual(submission_state.PromptRow.none, waitingRowOf(&agent));
 }
 
 test "an agent's totals are stored, loaded, and added to saturating" {

@@ -297,8 +297,6 @@ test("render-lab analyzer flags excess gap before transient activity", () => {
   expect(failures).toContain("activity-footer-extra-blank");
 });
 
-// FXC-4005: the startup tape check began after the first write that held a
-// whole frame commit, so a commit that two writes split put it off.
 test("render-lab analyzer starts the startup tape checks after a frame commit that two writes split", () => {
   const commit = "\x1b[?2026h\x1b[?25la\x1b[?2026l";
   const splitScroll = [{ kind: 1, payload: "\x1b[5;1H" }, { kind: 1, payload: "\n\n" }];
@@ -320,8 +318,6 @@ test("render-lab analyzer starts the startup tape checks after a frame commit th
   expect(analyzeRun(manifest).failures.map((failure) => failure.invariant)).not.toContain("tape-no-split-scroll");
 });
 
-// FXC-4009: the startup tape check matched CSI 3 J in each write on its own,
-// so a write that cut it hid it.
 test("render-lab analyzer finds a CSI 3 J that two writes split in the startup tape", () => {
   const paint = "\x1b[?2026h\x1b[?25la\x1b[3Jb\x1b[?2026l";
   for (let cut = 1; cut < paint.length; cut += 1) {

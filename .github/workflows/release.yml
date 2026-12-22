@@ -166,6 +166,9 @@ jobs:
               sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
           EOF
 
+      - name: Check stable feature set
+        run: python3 -m scripts.check_stable --run "$RUNNER_TEMP/fx-pgso/candidate/fx"
+
       - name: Smoke-test the candidate
         run: |
           "$RUNNER_TEMP/fx-pgso/candidate/fx" --version
@@ -191,7 +194,7 @@ jobs:
           if-no-files-found: error
 
   # A Linux cross build with these flags gives the same bytes as a build on
-  # macOS (.github/workflows/binary-size.yml), so the Intel binary builds here,
+  # macOS (`.github/workflows/pr.yml` `binary-size`), so the Intel binary builds here,
   # beside PGSO, and sign-macos signs it with the arm64 candidate under one
   # apple-signing approval. verify-macos-x86_64 runs the signed archive on an
   # Intel Mac before release.
@@ -224,6 +227,7 @@ jobs:
       - name: Check the unsigned Intel binary
         id: binary
         run: |
+          python3 -m scripts.check_stable zig-out/bin/fx
           file zig-out/bin/fx | tee "$RUNNER_TEMP/fx-file.txt"
           grep -q 'Mach-O 64-bit x86_64 executable' "$RUNNER_TEMP/fx-file.txt"
           echo "sha256=$(sha256sum zig-out/bin/fx | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
@@ -251,10 +255,9 @@ jobs:
       embed-google-client-secret: true
 
   # The only job with the Apple signing credentials. It signs and notarizes
-  # the Intel binary and the arm64 PGSO candidate under one approval. It runs
-  # when the Intel build passed, even if the arm64 build did not.
+  # the Intel binary and the arm64 PGSO candidate under one approval.
   sign-macos:
-    needs: [check-version, build-macos-arm64, build-macos-x86_64]
+    needs: [check-version, build-macos-arm64, build-macos-x86_64, package-linux]
     if: ${{ !cancelled() && needs.check-version.outputs.needed == 'true' && needs.build-macos-x86_64.result == 'success' }}
     name: Sign macOS
     runs-on: macos-15
@@ -341,8 +344,18 @@ jobs:
       - name: Restore executable mode
         run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
 
+      - name: Check stable feature set
+        run: python3 -m scripts.check_stable "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
       - name: Confirm release eligibility
         run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
+
+      - name: Verify the arm64 bytes before signing
+        run: |
+          root="$RUNNER_TEMP/fx-pgso-aggregate"
+          expected=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["sha256"])' < "$root/manifest.json")
+          test "$(shasum -a 256 "$root/candidate/fx" | cut -d' ' -f1)" = "$expected"
+          test "$(xcrun lipo -archs "$root/candidate/fx")" = arm64
 
       - name: Sign and notarize stable release candidate
         env:

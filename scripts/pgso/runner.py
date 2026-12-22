@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import dataclasses
 import json
@@ -10,14 +11,25 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from typing import Any, TextIO
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, TextIO, TypeVar
 
 from scripts import child_process
 from scripts.zig_imports import display
 from scripts.pgso.model import PgsoError, make_folder, write_text
+
+T = TypeVar("T")
+
+BUILD_WORKERS_ENV = "PGSO_BUILD_WORKERS"
+DEFAULT_BUILD_WORKERS = 1
+MAX_BUILD_WORKER_DIGITS = 9
+WORKER_CANCEL_RECHECK_SECONDS = 0.05
+_SHOW_LOCK = threading.Lock()
+_worker_state = threading.local()
+_cancellation_epoch = 0
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
@@ -165,30 +177,31 @@ def show(sink: TextIO, text: str, give_up: Callable[[], bool] | None = None) -> 
     take now waits for room, up to SINK_WAIT_SECONDS, and not once `give_up`
     says so, as it does once the command got a signal and the script is
     ending. False when not all of `text` got there."""
-    try:
-        fd = sink.fileno()
-    except (AttributeError, OSError, ValueError):
-        # Not a stream of the system's, such as a test's StringIO.
-        sink.write(text)
-        sink.flush()
-        return True
-    deadline = time.monotonic() + SINK_WAIT_SECONDS
-    # What the stream already holds goes first.
-    while True:
+    with _SHOW_LOCK:
         try:
+            fd = sink.fileno()
+        except (AttributeError, OSError, ValueError):
+            # Not a stream of the system's, such as a test's StringIO.
+            sink.write(text)
             sink.flush()
-            break
-        except BlockingIOError:
-            if not _writable(fd, deadline, give_up):
-                return False
-    data = memoryview(text.encode(sink.encoding or "utf-8", errors="replace"))
-    while data:
-        try:
-            data = data[os.write(fd, data):]
-        except BlockingIOError:
-            if not _writable(fd, deadline, give_up):
-                return False
-    return True
+            return True
+        deadline = time.monotonic() + SINK_WAIT_SECONDS
+        # What the stream already holds goes first.
+        while True:
+            try:
+                sink.flush()
+                break
+            except BlockingIOError:
+                if not _writable(fd, deadline, give_up):
+                    return False
+        data = memoryview(text.encode(sink.encoding or "utf-8", errors="replace"))
+        while data:
+            try:
+                data = data[os.write(fd, data):]
+            except BlockingIOError:
+                if not _writable(fd, deadline, give_up):
+                    return False
+        return True
 
 
 def json_result(value: object, **dumps_options: Any) -> str:
@@ -241,21 +254,69 @@ class CommandFailed(PgsoError):
     a command that could not start or was cancelled."""
 
 
-class PipelineCancelled(PgsoError):
-    """SIGINT or SIGTERM ended a `cancellation_guard` block. A loop that goes
-    on past one failed item, such as a measure job, stops for this one."""
+class PipelineCancelled(BaseException):
+    """SIGINT or SIGTERM ended a `cancellation_guard` block. Like
+    `KeyboardInterrupt`, it subclasses `BaseException` rather than `Exception`
+    so retry, fallback, and checkpoint-verification handlers never swallow it."""
+
+
+def cancellation_epoch() -> int:
+    """Monotonic counter incremented each time `cancellation_guard` handles a signal."""
+    return _cancellation_epoch
+
+
+def await_future(
+    future: concurrent.futures.Future[T],
+    *,
+    poll_seconds: float = WORKER_CANCEL_RECHECK_SECONDS,
+) -> T:
+    """Wait for `future` with short timeouts so main-thread signal handlers run
+    promptly even when Linux delivers SIGTERM/SIGINT to a worker thread."""
+    while True:
+        try:
+            return future.result(timeout=poll_seconds)
+        except concurrent.futures.TimeoutError:
+            pass
+
+
+def wait_futures(
+    futures: Iterable[concurrent.futures.Future[Any]],
+    *,
+    return_when: str = concurrent.futures.ALL_COMPLETED,
+    poll_seconds: float = WORKER_CANCEL_RECHECK_SECONDS,
+) -> tuple[set[concurrent.futures.Future[Any]], set[concurrent.futures.Future[Any]]]:
+    """Wait on `futures` with short timeouts so main-thread signal handlers run
+    promptly even when Linux delivers SIGTERM/SIGINT to a worker thread."""
+    pending = set(futures)
+    done: set[concurrent.futures.Future[Any]] = set()
+    while pending:
+        finished, pending = concurrent.futures.wait(
+            pending,
+            timeout=poll_seconds,
+            return_when=return_when,
+        )
+        done |= finished
+        if return_when == concurrent.futures.FIRST_COMPLETED and done:
+            break
+        if return_when == concurrent.futures.FIRST_EXCEPTION and any(
+            not item.cancelled() and item.exception() is not None for item in finished
+        ):
+            break
+    return done, pending
 
 
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
     """Turns SIGINT and SIGTERM on the main thread into PipelineCancelled, a
-    PgsoError, for the block. The handler tells each command that runs off the main thread
+    BaseException, for the block. The handler tells each command that runs off the main thread
     (`child_process.pass_on`), and puts the script's handlers back before it
     raises, so a signal as the block ends leaves nothing swapped
     (`child_process.Handlers`), and a second signal goes to the script's own
     handler. Off the main thread it changes nothing."""
 
     def cancel(signum: int, _frame: object) -> None:
+        global _cancellation_epoch
+        _cancellation_epoch += 1
         child_process.pass_on(signum)
         handlers.restore()
         raise PipelineCancelled(f"pipeline cancelled by {signal.Signals(signum).name}")
@@ -319,7 +380,13 @@ class _Shown:
             self.dropped = True
 
 
-def _wait_for_command(child: child_process.Child, started: float, timeout_s: float, heartbeat: Callable[[float], None]) -> bool:
+def _wait_for_command(
+    child: child_process.Child,
+    started: float,
+    timeout_s: float,
+    heartbeat: Callable[[float], None],
+    cancel_event: threading.Event | None = None,
+) -> bool:
     """Waits for the command to end within `timeout_s` seconds of `started`,
     and calls `heartbeat` with the seconds it has run every
     COMMAND_HEARTBEAT_SECONDS while it runs; whether it ran past its limit.
@@ -329,17 +396,109 @@ def _wait_for_command(child: child_process.Child, started: float, timeout_s: flo
     deadline = started + timeout_s
     next_heartbeat = started + COMMAND_HEARTBEAT_SECONDS
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return False
         now = time.monotonic()
         if now >= deadline:
             return True
+        wait_until = min(deadline, next_heartbeat)
+        if cancel_event is not None:
+            wait_until = min(wait_until, now + WORKER_CANCEL_RECHECK_SECONDS)
         # Below zero only when the script was stopped, such as by SIGSTOP,
         # between the heartbeat and here; then the wait is a look.
-        if child.wait(max(min(deadline, next_heartbeat) - now, 0.0)):
+        if child.wait(max(wait_until - now, 0.0)):
             return False
         now = time.monotonic()
         if next_heartbeat <= now < deadline:
             heartbeat(now - started)
             next_heartbeat = time.monotonic() + COMMAND_HEARTBEAT_SECONDS
+
+
+def parse_build_workers(value: str | None) -> int:
+    """Parse `PGSO_BUILD_WORKERS`, defaulting to sequential mode (`1`)."""
+    if value is None:
+        return DEFAULT_BUILD_WORKERS
+    if len(value) > MAX_BUILD_WORKER_DIGITS or not value.isascii() or not value.isdigit() or int(value) < 1:
+        raise PgsoError(
+            f"{BUILD_WORKERS_ENV} must be a positive integer of at most {MAX_BUILD_WORKER_DIGITS} digits"
+        )
+    return int(value)
+
+
+def build_workers() -> int:
+    """Configured concurrent PGSO build workers from `PGSO_BUILD_WORKERS`."""
+    return parse_build_workers(os.environ.get(BUILD_WORKERS_ENV))
+
+
+def _worker_cancel_event() -> threading.Event | None:
+    return getattr(_worker_state, "cancel_event", None)
+
+
+@contextlib.contextmanager
+def _worker_cancel_scope(cancel_event: threading.Event) -> Iterator[None]:
+    previous = _worker_cancel_event()
+    _worker_state.cancel_event = cancel_event
+    try:
+        yield
+    finally:
+        _worker_state.cancel_event = previous
+
+
+def run_build_steps(
+    steps: Sequence[Callable[[], T]],
+    *,
+    workers: int | None = None,
+) -> list[T]:
+    """Run independent build steps sequentially or with bounded worker threads.
+
+    Results are returned in exact `steps` order. With `workers > 1`, a failure
+    or signal cancels only workers owned by this call and waits for started
+    workers to stop and clean up before raising.
+    """
+    worker_limit = build_workers() if workers is None else workers
+    if isinstance(worker_limit, bool) or not isinstance(worker_limit, int) or worker_limit < 1:
+        raise PgsoError(f"{BUILD_WORKERS_ENV} must be a positive integer, not {worker_limit!r}")
+    if not steps:
+        return []
+    if worker_limit == 1 or len(steps) == 1:
+        return [step() for step in steps]
+
+    cancel_event = threading.Event()
+    start_epoch = cancellation_epoch()
+
+    def is_cancelled() -> bool:
+        return cancel_event.is_set() or cancellation_epoch() != start_epoch
+
+    def run_one(step: Callable[[], T]) -> T:
+        if is_cancelled():
+            raise PipelineCancelled("build step cancelled")
+        try:
+            with _worker_cancel_scope(cancel_event):
+                return step()
+        except BaseException:
+            cancel_event.set()
+            raise
+
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=min(worker_limit, len(steps)), thread_name_prefix="pgso-build"
+    )
+    try:
+        futures = [pool.submit(run_one, step) for step in steps]
+        wait_futures(futures)
+    except BaseException:
+        cancel_event.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+
+    # An earlier step may have stopped in response to a later step's error.
+    # Report the build error, not the cancellation it caused.
+    for future in futures:
+        failure = future.exception()
+        if failure is not None and not isinstance(failure, PipelineCancelled):
+            raise failure
+    return [future.result() for future in futures]
 
 
 def run_checked(
@@ -369,6 +528,9 @@ def run_checked(
     capture_limit = MAX_CAPTURED_OUTPUT_CHARS if max_capture_chars is None else max_capture_chars
     if capture_limit <= 0:
         raise PgsoError("command capture limit must be positive")
+    cancel_event = _worker_cancel_event()
+    if cancel_event is not None and cancel_event.is_set():
+        raise PipelineCancelled(f"build step cancelled before starting: {argv_tuple[0]}")
 
     command_display = shlex.join(argv_tuple)
     emit_progress(f"command started: {command_display} (log: {log_path})")
@@ -376,6 +538,7 @@ def run_checked(
     stdout_capture = _BoundedCapture(capture_limit)
     stderr_capture = _BoundedCapture(capture_limit)
     cancelled_by: int | None = None
+    cancelled_by_sibling = False
     # The child owns the command's process group and its pipes, and ends them
     # all on every way out of the block; it reads the output while this
     # thread waits in it. A signal stops the command; the block logs it as
@@ -417,7 +580,7 @@ def run_checked(
         # Once the command got a signal, the script is ending, so a write to
         # a full stdout or stderr no longer waits for room.
         def signalled() -> bool:
-            return child.signal is not None
+            return child.signal is not None or (cancel_event is not None and cancel_event.is_set())
 
         stdout_shown = _Shown(sys.stdout, stdout_capture, signalled)
         stderr_shown = _Shown(sys.stderr, stderr_capture, signalled)
@@ -428,6 +591,7 @@ def run_checked(
             started,
             timeout_s,
             lambda seconds: emit_progress(f"command still running after {seconds:.1f}s: {command_display} (log: {log_path})", signalled),
+            cancel_event=cancel_event,
         )
         # What is left of the group, such as a grandchild that holds the
         # output pipes open, ends with the command, so the reads end too.
@@ -460,10 +624,16 @@ def run_checked(
             cancelled_by = child.signal
             write_status("cancelled")
             emit_progress(f"command cancelled after {elapsed_seconds:.3f}s: {command_display}", signalled)
+        elif cancel_event is not None and cancel_event.is_set():
+            cancelled_by_sibling = True
+            write_status("cancelled")
+            emit_progress(f"command cancelled after {elapsed_seconds:.3f}s: {command_display}", signalled)
 
     if cancelled_by is not None:
         # The script's handler of the signal did not raise.
         raise PipelineCancelled(f"command cancelled by {signal.Signals(cancelled_by).name}: {argv_tuple[0]}")
+    if cancelled_by_sibling:
+        raise PipelineCancelled(f"command cancelled after sibling failure: {argv_tuple[0]}")
 
     def fail(status: str, message: str) -> CommandFailed:
         """The CommandFailed to raise after its status is logged. A log that

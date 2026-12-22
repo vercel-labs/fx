@@ -35,7 +35,7 @@ const writeJsonStr = jsonrpc.writeJsonStr;
 /// Updates in one page: more than one screen of a chat, which averages about
 /// ten updates a turn, so the newest page fills the window at once, while
 /// building it stays a small share of a load.
-pub const page_updates: usize = 256;
+const page_updates: usize = 256;
 
 /// The longest cursor fx sends: the client keeps it and sends it back.
 const max_cursor_bytes = 1024;

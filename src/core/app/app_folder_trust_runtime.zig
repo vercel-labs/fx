@@ -8,6 +8,7 @@
 //! shows what it found. The App owns the state: the pending list and the one job, which `deinit` awaits on exit (R3.9).
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
@@ -101,6 +102,7 @@ pub const State = struct {
 
     /// The footer's working line while a step runs, or "".
     pub fn statusText(self: *const State) []const u8 {
+        if (comptime !experiment_build.included) return "";
         const job = self.job orelse return "";
         return switch (job.step) {
             .review => "Reading this folder's hooks for /trust…",
@@ -149,24 +151,28 @@ pub const State = struct {
     }
 };
 
-pub const listed_last_line = "Run /trust yes to trust this folder.";
-pub const trusted_line = "Trusted this folder. Its hooks run from now on.";
-pub const changed_line = "The hooks changed since /trust listed them. Run /trust to review them again.";
-pub const nothing_line = "Nothing in this folder waits for trust.";
-pub const no_list_line = "Run /trust first: it lists the hooks that /trust yes turns on.";
-pub const usage_line = "/trust takes no words but yes: run /trust to list what it trusts, then /trust yes.";
-pub const agent_line = "/trust needs a person, so it does not run inside fx's own agent.";
-pub const busy_line = "/trust is still reading or saving. Wait for it to finish.";
+const listed_last_line = "Run /trust yes to trust this folder.";
+const trusted_line = "Trusted this folder. Its hooks run from now on.";
+const changed_line = "The hooks changed since /trust listed them. Run /trust to review them again.";
+const nothing_line = "Nothing in this folder waits for trust.";
+const no_list_line = "Run /trust first: it lists the hooks that /trust yes turns on.";
+const usage_line = "/trust takes no words but yes: run /trust to list what it trusts, then /trust yes.";
+const agent_line = "/trust needs a person, so it does not run inside fx's own agent.";
+const busy_line = "/trust is still reading or saving. Wait for it to finish.";
 
 /// Runs `/trust` (no words) or `/trust yes`. `hooks_enabled` is whether this app runs hooks at all: when it does not,
 /// `/trust` is the one-step MCP trust it was before. The hook part starts a job that allocates with `job_alloc`, which
 /// must be thread-safe, and returns; `collect` shows its end.
 pub fn run(app: anytype, state: *State, job_alloc: std.mem.Allocator, rest: []const u8, hooks_enabled: bool) !void {
     const words = std.mem.trim(u8, rest, " \t");
-    if (words.len > 0 and !std.mem.eql(u8, words, "yes")) return notice(app, .warning, usage_line);
+    if (words.len > 0) {
+        if (comptime !experiment_build.included) return notice(app, .warning, "/trust takes no arguments.");
+        if (!std.mem.eql(u8, words, "yes")) return notice(app, .warning, usage_line);
+    }
     // Trust comes only from the person: fx's own agent gets no list and no grant, of hooks or of .mcp.json servers,
     // with hooks on or off. This is the one check on this path, and it comes before any file is read.
     if (hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) return notice(app, .warning, agent_line);
+    if (comptime !experiment_build.included) return app_mcp_runtime.trustFolder(app);
     if (state.running()) return notice(app, .warning, busy_line);
     if (words.len == 0) return list(app, state, job_alloc, hooks_enabled);
     return confirm(app, state, job_alloc);
@@ -197,6 +203,7 @@ fn confirm(app: anytype, state: *State, job_alloc: std.mem.Allocator) !void {
 /// The tick: shows what a finished step found, and frees the step. Returns whether a step finished, so the caller
 /// draws the footer again.
 pub fn collect(app: anytype, state: *State) !bool {
+    if (comptime !experiment_build.included) return false;
     const job = state.finished() orelse return false;
     defer {
         const finished_wait = input_loop_guard.beginFinishedWait(state.finished() != null);

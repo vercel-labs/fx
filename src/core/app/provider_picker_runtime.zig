@@ -17,7 +17,6 @@ const agents = @import("../agents/agents.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
 const credentials = @import("../auth/credentials.zig");
-const mod_manifest = @import("../mods/manifest.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const provider_picker_catalog = @import("../auth/provider_picker_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -36,7 +35,6 @@ pub const LateComposerWrite = enum { lands, entry_holds_composer, entry_opened_s
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
 const max_options = provider_picker_catalog.max_column_options;
-const max_configured_annotation_bytes = "mod ".len + mod_manifest.max_name_bytes + " · current".len;
 
 /// What a provider-stage row is. A connection named like a built-in (`vercel`,
 /// `ai-gateway`) is still a connection, so the row kind decides what Enter does.
@@ -59,8 +57,6 @@ pub const ColumnBuffer = struct {
     /// Backing bytes for the API key column, whose single row is composed per
     /// frame rather than picked from a list.
     field: [provider_picker_catalog.max_key_field_bytes]u8 = undefined,
-    /// Backing bytes for configured connection annotations (`mod <name>`).
-    configured_annotations: [configured_provider.max_providers][max_configured_annotation_bytes]u8 = undefined,
 };
 
 /// Hosts without a composer, an auth runtime, a provider selection, or native
@@ -215,6 +211,14 @@ pub fn Runtime(comptime App: type) type {
             }
             return null;
         }
+
+        /// The switch that still prepares for the person, whose rows say
+        /// pending, or null with none.
+        fn runningPreparation(app: *App) ?auth_runtime.ProviderPreparationIntent {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationIntent")) return null;
+            return app.auth.providerPreparationIntent();
+        }
+
         /// Fills one column with its options and their `current` annotations,
         /// then narrows both to what the typed query matches.
         pub fn columnOptions(
@@ -233,6 +237,7 @@ pub fn Runtime(comptime App: type) type {
                 return column.count;
             }
             const active_provider = provider_runtime.provider(app);
+            const preparation = runningPreparation(app);
             var count: usize = 0;
             switch (query.stage) {
                 .provider => {
@@ -244,20 +249,24 @@ pub fn Runtime(comptime App: type) type {
                         column.provider_rows[i] = .{ .builtin = id };
                         const is_current = id.eql(active_provider) and
                             model_provider.authorizesCredential(id, app.auth.credentialSource());
-                        column.annotations[i] = providerAnnotation(id, is_current, app.auth.credentialSource());
+                        column.annotations[i] = pendingOr(
+                            preparation,
+                            .{ .provider = id },
+                            providerAnnotation(id, is_current, app.auth.credentialSource()),
+                        );
                     }
                     if (comptime @hasField(App, "provider_selection")) {
                         for (app.provider_selection.definitions.definitions, 0..) |definition, def_index| {
-                            if (count >= max_options or def_index >= column.configured_annotations.len) break;
+                            if (count >= max_options) break;
                             column.labels[count] = definition.id;
                             column.provider_rows[count] = .{ .configured = def_index };
                             const is_current = active_provider == .configured and
                                 std.mem.eql(u8, active_provider.label(), definition.id);
-                            column.annotations[count] = configuredProviderAnnotation(
-                                &column.configured_annotations[def_index],
-                                definition.mod_name,
-                                is_current,
-                            );
+                            const annotation = configuredProviderAnnotation(is_current);
+                            column.annotations[count] = if (model_provider.parse(definition.id)) |id|
+                                pendingOr(preparation, .{ .provider = id }, annotation)
+                            else
+                                annotation;
                             count += 1;
                         }
                     }
@@ -325,7 +334,11 @@ pub fn Runtime(comptime App: type) type {
                         // A team fx cannot use as it is shows why; that
                         // mark wins over `current`.
                         const mark = team_readiness.rowMark(team.state);
-                        column.annotations[count] = if (mark.len > 0) mark else if (is_current) "current" else "";
+                        column.annotations[count] = pendingOr(
+                            preparation,
+                            .{ .team = count },
+                            if (mark.len > 0) mark else if (is_current) "current" else "",
+                        );
                         count += 1;
                     }
                 },
@@ -1116,6 +1129,17 @@ pub fn Runtime(comptime App: type) type {
     };
 }
 
+/// Row `choice`'s annotation: pending while `preparation` switches to it
+/// (`auth_runtime.preparationTargets`), else `annotation`.
+fn pendingOr(
+    preparation: ?auth_runtime.ProviderPreparationIntent,
+    choice: auth_runtime.Choice,
+    annotation: []const u8,
+) []const u8 {
+    const intent = preparation orelse return annotation;
+    return if (auth_runtime.preparationTargets(intent, choice)) auth_runtime.pending_choice_label else annotation;
+}
+
 fn providerAnnotation(
     id: model_provider.ProviderId,
     is_current: bool,
@@ -1131,20 +1155,7 @@ fn providerAnnotation(
     return "current";
 }
 
-fn configuredProviderAnnotation(
-    buf: *[max_configured_annotation_bytes]u8,
-    mod_name: ?[]const u8,
-    is_current: bool,
-) []const u8 {
-    if (mod_name) |name| {
-        var writer = std.Io.Writer.fixed(buf);
-        const printed = if (is_current)
-            writer.print("mod {s} · current", .{name})
-        else
-            writer.print("mod {s}", .{name});
-        printed catch return if (is_current) "mod · current" else "mod";
-        return writer.buffered();
-    }
+fn configuredProviderAnnotation(is_current: bool) []const u8 {
     return if (is_current) "settings · current" else "settings";
 }
 
@@ -1264,9 +1275,15 @@ const ColumnTestApp = struct {
         inventory_refreshes: usize = 0,
         /// The choices handed to the auth runtime: switches, sign-ins, picks.
         handoffs: usize = 0,
+        /// A provider or team switch that still prepares.
+        preparation: ?auth_runtime.ProviderPreparationIntent = null,
 
         fn sourceInventoryRefreshActive(self: *const TestAuth) bool {
             return self.inventory_refresh_active;
+        }
+
+        pub fn providerPreparationIntent(self: *const TestAuth) ?auth_runtime.ProviderPreparationIntent {
+            return self.preparation;
         }
 
         pub fn teamListLoading(self: *const TestAuth) bool {
@@ -1484,10 +1501,10 @@ fn methodColumnFor(app: *ColumnTestApp, provider: model_provider.ProviderId) Col
     return column;
 }
 
-/// Returns a copy of the column, so it serves only stages whose labels and
-/// annotations do not point into the buffer's own `field` or
-/// `configured_annotations`. Use `fillColumn` with a caller-owned buffer for
-/// `.api_key` and for `.provider` when configured connections are loaded.
+/// Returns a copy of the column, so it serves only stages whose labels do not
+/// point into the buffer's own `field`. The key stage writes its row there, and
+/// a copy's label would still point at this function's dead stack frame; use
+/// `fillColumn` with a caller-owned buffer for it.
 fn columnFor(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8) ColumnBuffer {
     std.debug.assert(stage != .api_key);
     var column: ColumnBuffer = .{};
@@ -1508,6 +1525,60 @@ test "provider column lists every provider and marks the active one" {
     for (column.annotations[1..column.count]) |annotation| {
         try std.testing.expectEqualStrings("", annotation);
     }
+}
+
+fn appendColumnTestTeam(selection: *login_flow.TeamSelection, alloc: std.mem.Allocator, slug_value: []const u8) !void {
+    const id = try alloc.dupe(u8, slug_value);
+    errdefer alloc.free(id);
+    const slug = try alloc.dupe(u8, slug_value);
+    errdefer alloc.free(slug);
+    const name = try alloc.dupe(u8, slug_value);
+    errdefer alloc.free(name);
+    try selection.teams.append(alloc, .{ .id = id, .slug = slug, .name = name });
+}
+
+fn providerAnnotationForTest(column: *const ColumnBuffer, id: model_provider.ProviderId) ![]const u8 {
+    for (column.provider_rows[0..column.count], column.annotations[0..column.count]) |row, annotation| {
+        if (row == .builtin and row.builtin.eql(id)) return annotation;
+    }
+    return error.TestProviderRowMissing;
+}
+
+test "the provider or team a switch prepares for says pending, and the one in use stays current" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    app.auth.source = .ai_gateway_api_key;
+
+    // The person picked codex, and its switch still prepares.
+    app.auth.preparation = .{ .provider = .{ .target = .codex, .allow_login = true, .origin = .manual } };
+    const providers = columnFor(&app, .provider, "");
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, try providerAnnotationForTest(&providers, .codex));
+    try std.testing.expectEqualStrings("current", try providerAnnotationForTest(&providers, .gateway));
+    try std.testing.expectEqualStrings("", try providerAnnotationForTest(&providers, .grok));
+
+    // A team pick that turns AI Gateway on marks the team and AI Gateway.
+    app.auth.source = .chatgpt_subscription;
+    app.auth.teams = .{};
+    try appendColumnTestTeam(&app.auth.teams.?, alloc, "vercel");
+    try appendColumnTestTeam(&app.auth.teams.?, alloc, "acme");
+    app.auth.preparation = .{ .team = .{ .index = 1, .activate_gateway = true } };
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, try providerAnnotationForTest(&columnFor(&app, .provider, ""), .gateway));
+    const teams = columnFor(&app, .team, "");
+    try std.testing.expectEqual(@as(usize, 2), teams.count);
+    try std.testing.expectEqualStrings("vercel", teams.labels[0]);
+    try std.testing.expectEqualStrings("", teams.annotations[0]);
+    try std.testing.expectEqualStrings("acme", teams.labels[1]);
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, teams.annotations[1]);
+    // The mark goes with its row when a query hides the rows before it.
+    const filtered = columnFor(&app, .team, "acm");
+    try std.testing.expectEqual(@as(usize, 1), filtered.count);
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, filtered.annotations[0]);
+
+    // Once the switch ends, nothing waits.
+    app.auth.preparation = null;
+    try std.testing.expectEqualStrings("", columnFor(&app, .team, "").annotations[1]);
+    try std.testing.expectEqualStrings("", try providerAnnotationForTest(&columnFor(&app, .provider, ""), .gateway));
 }
 
 test "provider column requires matching authentication for a current annotation" {
@@ -1691,14 +1762,12 @@ test "provider column lists configured connections after built-ins with source a
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     defs[1] = .{
         .id = "gw-demo",
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11435/v1",
         .auth = .none,
-        .mod_name = "demo-kit",
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -1709,24 +1778,24 @@ test "provider column lists configured connections after built-ins with source a
     try std.testing.expectEqualStrings("local", column.labels[4]);
     try std.testing.expectEqualStrings("settings", column.annotations[4]);
     try std.testing.expectEqualStrings("gw-demo", column.labels[5]);
-    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings", column.annotations[5]);
 
     const demo_id = try model_provider.parse("gw-demo").?.bind(app.provider_selection.definitions);
     try app.provider_selection.replaceSelection(demo_id, "openai/gpt-4.1-mini");
     fillColumn(&app, .provider, "", &column);
     try std.testing.expectEqualStrings("settings", column.annotations[4]);
-    try std.testing.expectEqualStrings("mod demo-kit \u{00b7} current", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[5]);
 
     const local_id = try model_provider.parse("local").?.bind(app.provider_selection.definitions);
     try app.provider_selection.replaceSelection(local_id, "local-model");
     fillColumn(&app, .provider, "", &column);
     try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[4]);
-    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings", column.annotations[5]);
 
     fillColumn(&app, .provider, "gw-", &column);
     try std.testing.expectEqual(@as(usize, 1), column.count);
     try std.testing.expectEqualStrings("gw-demo", column.labels[0]);
-    try std.testing.expectEqualStrings("mod demo-kit", column.annotations[0]);
+    try std.testing.expectEqualStrings("settings", column.annotations[0]);
 }
 
 test "provider column fits all built-ins plus max configured connections" {
@@ -1744,7 +1813,6 @@ test "provider column fits all built-ins plus max configured connections" {
             .protocol = .@"openai-chat-completions",
             .base_url = "http://127.0.0.1:11434/v1",
             .auth = .none,
-            .mod_name = "pack",
         };
     }
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
@@ -1753,7 +1821,7 @@ test "provider column fits all built-ins plus max configured connections" {
     fillColumn(&app, .provider, "", &column);
     try std.testing.expectEqual(@as(usize, 4 + configured_provider.max_providers), column.count);
     try std.testing.expectEqualStrings("conn-31", column.labels[column.count - 1]);
-    try std.testing.expectEqualStrings("mod pack", column.annotations[column.count - 1]);
+    try std.testing.expectEqualStrings("settings", column.annotations[column.count - 1]);
 }
 
 test "configured rows keep their kind when a connection shares a built-in's name" {
@@ -1770,14 +1838,12 @@ test "configured rows keep their kind when a connection shares a built-in's name
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     defs[1] = .{
         .id = "vercel",
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11435/v1",
         .auth = .none,
-        .mod_name = null,
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -1827,14 +1893,12 @@ test "the highlighted row wins when it has the typed label, else the first exact
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     defs[1] = .{
         .id = "my-vercel",
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11435/v1",
         .auth = .none,
-        .mod_name = null,
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -1926,7 +1990,6 @@ test "Space on a highlighted connection named vercel is consumed and keeps the t
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -1954,7 +2017,6 @@ test "Tab on a highlighted connection named vercel keeps that connection highlig
         .protocol = .@"openai-chat-completions",
         .base_url = "http://127.0.0.1:11434/v1",
         .auth = .none,
-        .mod_name = null,
     };
     app.provider_selection.definitions = .{ .definitions = defs, .arena = arena };
 
@@ -2652,7 +2714,7 @@ test "a /provider column follows its text whatever edits and picker keys made it
     // The plan opens one sign-in for each answer that leaves no plan to use:
     // it can't be used now, or there is no saved plan. A switch needs none,
     // and a refusal while work runs opens none, since a sign-in would change
-    // the credential just as the choice would (#5068).
+    // the credential just as the choice would.
     for (sign_ins_by_answer, plan_answers_seen, 0..) |began, seen, index| {
         const answer: PlanAnswer = @fromBackingInt(@intCast(index));
         const expected: usize = switch (answer) {

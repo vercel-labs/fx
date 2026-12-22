@@ -7,7 +7,7 @@ const display_width = @import("../shared/display_width.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 /// Rex refuses a longer label: `rex session rename` fails with exit 2.
-pub const max_label_chars = 128;
+const max_label_chars = 128;
 /// Room for `max_label_chars` characters of 4 bytes each.
 pub const max_label_bytes = max_label_chars * 4;
 

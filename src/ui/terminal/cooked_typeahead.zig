@@ -3,8 +3,7 @@
 //! return into a line feed, so fx cannot tell an Enter the person typed from
 //! a line break in pasted text, and the terminal framed no paste yet. fx
 //! hands those queued bytes on as one bracketed paste, so they land in the
-//! composer and nothing is sent until the person presses Enter after startup
-//! (vercel-labs/fx/153):
+//! composer and nothing is sent until the person presses Enter after startup:
 //!
 //! - Line breaks inside the text stay text.
 //! - The one line feed at the end of the text, the Enter that ended the
@@ -655,7 +654,7 @@ const queued_sequences = [_][]const u8{
     "\x1b[?1;2\x18", // cancelled
 };
 
-/// vercel-labs/fx/168: replies that a key decoder could read in part, so that
+/// Replies that a key decoder could read in part, so that
 /// their last digits, which answer an approval, came through.
 const approval_digit_sequences = [_][]const u8{
     // Private CSI past the decoder's 32-byte discard bound, ending in digits.

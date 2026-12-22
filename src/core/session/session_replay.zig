@@ -16,7 +16,7 @@ pub const CommitPosition = struct {
     through_event_log_bytes: u64,
 };
 
-pub const RecoveryValidation = enum {
+const RecoveryValidation = enum {
     valid,
     invalid,
 };
@@ -191,7 +191,7 @@ pub fn readLineAt(
     return readLineAtWithCancellation(alloc, file, offset, max_end, null);
 }
 
-pub fn readLineAtCancellable(
+fn readLineAtCancellable(
     alloc: Allocator,
     file: std.Io.File,
     offset: u64,
@@ -282,15 +282,23 @@ pub fn readSubagentChildIdentityWithin(
     file: std.Io.File,
     max_bytes: usize,
 ) !bool {
-    const buffer = try alloc.alloc(u8, max_bytes);
-    defer alloc.free(buffer);
+    var stack_buf: [16 * 1024]u8 = undefined;
+    const heap_buf = if (max_bytes > stack_buf.len) try alloc.alloc(u8, max_bytes) else null;
+    defer if (heap_buf) |buf| alloc.free(buf);
+    const buffer: []u8 = if (heap_buf) |buf| buf else stack_buf[0..max_bytes];
+
     var filled: usize = 0;
+    // Read a 1 KiB prefix first: a normal `session_started` frame fits in one
+    // short read, and a zero-filled sparse log fails immediately without
+    // reading 16 KiB of zeros.
     const line_end: ?usize = while (filled < buffer.len) {
-        const count = try file.readPositional(io_mod.getIo(), &.{buffer[filled..]}, filled);
+        const want_end = if (filled == 0) @min(buffer.len, 1024) else buffer.len;
+        const count = try file.readPositional(io_mod.getIo(), &.{buffer[filled..want_end]}, filled);
         if (count == 0) break null;
         const start = filled;
         filled += count;
         if (std.mem.findScalar(u8, buffer[start..filled], '\n')) |newline| break start + newline + 1;
+        if (start == 0 and buffer[0] == 0) return error.InvalidSessionFormat;
     } else null;
     const end = line_end orelse {
         if (filled == 0) return error.InvalidSessionFormat;
@@ -322,7 +330,7 @@ fn decodeSessionStarted(alloc: Allocator, bytes: []const u8) !session_event.Enve
     return envelope;
 }
 
-pub fn scanCommitPosition(
+fn scanCommitPosition(
     alloc: Allocator,
     file: std.Io.File,
     position: CommitPosition,
@@ -332,7 +340,7 @@ pub fn scanCommitPosition(
     return eventBoundary(position);
 }
 
-pub fn validateCommitPositionForRecovery(
+fn validateCommitPositionForRecovery(
     alloc: Allocator,
     file: std.Io.File,
     position: CommitPosition,
@@ -346,7 +354,7 @@ pub fn validateCommitPositionForRecovery(
     return .valid;
 }
 
-pub fn replayBoundary(
+fn replayBoundary(
     alloc: Allocator,
     file: std.Io.File,
     position: CommitPosition,
@@ -359,7 +367,7 @@ pub fn replayBoundary(
 }
 
 /// Owns `state`; callers must call `deinit` or transfer it with `takeState`.
-pub const ExactReplay = struct {
+const ExactReplay = struct {
     state: session_codec.DurableSessionState,
     position: CommitPosition,
 
@@ -395,7 +403,7 @@ test "exact replay failures preserve exact error types and identities" {
     );
 }
 
-pub fn replayExactPosition(
+fn replayExactPosition(
     alloc: Allocator,
     file: std.Io.File,
     expected_generation: Identifier,
@@ -485,7 +493,7 @@ fn replayPosition(
     };
 }
 
-pub fn replayFromCheckpoint(
+fn replayFromCheckpoint(
     alloc: Allocator,
     file: std.Io.File,
     checkpoint: CommitPosition,

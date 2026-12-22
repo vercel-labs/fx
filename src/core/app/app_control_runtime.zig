@@ -298,7 +298,7 @@ fn encodeHandoff(alloc: Allocator, key: *const Key, wait_seq: u64, next_request_
 /// non-dumpable, and copy the key out of it, but never a socket (test "the
 /// key reads once from its fd as 64 hex digits, and the fd is closed after").
 /// The caller owns the result and zeroes it before it frees it.
-pub fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
+fn readKeyInput(alloc: Allocator, fd: i32, timeout_ms: i64) error{ ControlKeyUnreadable, ControlKeyInvalid, ControlKeyNotSocket, OutOfMemory }![]u8 {
     defer _ = std.c.close(fd);
     const stat = ownerAndMode(fd) catch return error.ControlKeyUnreadable;
     if (stat.mode & file_type_mask != socket_file_type) return error.ControlKeyNotSocket;
@@ -1100,6 +1100,12 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn tick(app: *App) void {
             if (!app.control.enabled()) return;
+            // Wait until any resumed stopped turn has consumed its waiting
+            // inbox answer (`continueStoppedTurn` -> `takeResumedAskAnswer`)
+            // before polling `inbox/` as live commands (R1.8).
+            if (comptime @hasField(@TypeOf(app.main_agent), "session_persistence")) {
+                if (app.main_agent.session_persistence.pending_request_resume != null) return;
+            }
             // The first instance's close ended main's session for good, and
             // with it the control session: its wait.json goes, and commands
             // stay in inbox/ (RULES.md R3.8, R3.9).

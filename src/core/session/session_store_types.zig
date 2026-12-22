@@ -175,7 +175,7 @@ pub const ReadOnlyDetail = struct {
     storage_format: StorageFormat,
 };
 
-pub const SessionRecoveryStatus = enum {
+const SessionRecoveryStatus = enum {
     recovered,
     recovered_with_unverified_artifacts,
 };

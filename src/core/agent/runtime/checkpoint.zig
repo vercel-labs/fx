@@ -92,7 +92,7 @@ pub const Meta = struct {
 };
 /// The longest libfx version or tool schema hash a host may give. A model id
 /// is bounded by `durable_model.max_bytes` instead.
-pub const max_meta_field_bytes: usize = 1024;
+const max_meta_field_bytes: usize = 1024;
 
 pub const Decoded = struct {
     history: []types.HistoryTurn,
@@ -514,9 +514,6 @@ test "kernel checkpoint rejects corruption and unsupported versions" {
     );
 }
 
-// From #6780's deep review (FXC-5049): a checkpoint that held a steering
-// handoff stayed version 2, and an fx from before handoffs refused it as
-// invalid instead of reporting a newer checkpoint.
 test "kernel checkpoint with a steering handoff is a version an fx that reads up to version 4 reports as newer" {
     const alloc = std.testing.allocator;
     const plain: types.HistoryTurn = .{ .interrupted = .{ .user = .{ .text = @constCast("stop") } } };

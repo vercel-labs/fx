@@ -8,6 +8,7 @@ const cli_flags = @import("cli_flags.zig");
 const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const env_settings = @import("../config/env_settings.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const model_provider = @import("../config/model_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
@@ -30,7 +31,7 @@ const Allocator = std.mem.Allocator;
 fn profileDisplay() []const u8 {
     return profile_paths.displayText("~/.fx/settings.json");
 }
-pub const project_display = ".fx.json";
+const project_display = ".fx.json";
 
 pub const Action = enum { list, get, set, unset, schema };
 
@@ -161,6 +162,22 @@ const Writable = enum {
     update_channel,
 };
 
+fn includedKey(comptime key: []const u8) bool {
+    const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
+    return experiment_build.included or !settings_keys.isExperimentalOnlyKey(head);
+}
+
+fn writableKey(key: []const u8) ?Writable {
+    if (comptime experiment_build.included) return std.meta.stringToEnum(Writable, key);
+    @setEvalBranchQuota(10_000);
+    inline for (@typeInfo(Writable).@"enum".field_names) |name| {
+        if (comptime includedKey(name)) {
+            if (std.mem.eql(u8, key, name)) return @field(Writable, name);
+        }
+    }
+    return null;
+}
+
 pub const Change = struct {
     patch: settings_store.UserSettingsPatch,
     /// The value as it will be saved, or null for `unset`. Strings borrow from
@@ -195,8 +212,10 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             .value = .{ .string = word },
         };
     }
-    if (secretExperiment(key)) |experiment| return secretChange(options, experiment, problem);
-    const writable = std.meta.stringToEnum(Writable, key) orelse {
+    if (comptime experiment_build.included) {
+        if (secretExperiment(key)) |experiment| return secretChange(options, experiment, problem);
+    }
+    const writable = writableKey(key) orelse {
         problem.* = .{ .refused = ownerHint(key) };
         return error.RefusedConfigSetting;
     };
@@ -214,12 +233,12 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
             patch.update_channel = update_target.Channel.parse(raw) orelse return invalid(problem, "stable or dev");
             return .{ .patch = patch, .value = .{ .string = patch.update_channel.?.label() } };
         },
-        .sandbox_team => {
+        .sandbox_team => if (comptime experiment_build.included) {
             if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
             patch.sandbox_team = raw;
             return .{ .patch = patch, .value = .{ .string = raw } };
         },
-        .sandbox_project => {
+        .sandbox_project => if (comptime experiment_build.included) {
             if (!settings_keys.fitsText(.resource_name, raw)) return invalid(problem, resource_name_values);
             patch.sandbox_project = raw;
             return .{ .patch = patch, .value = .{ .string = raw } };
@@ -260,11 +279,21 @@ pub fn change(options: Options, problem: *WriteProblem) error{ RefusedConfigSett
         .cache_warming => patch.cache_warming = enabled,
         .collapse_tool_calls => patch.collapse_tool_calls = enabled,
         .context => patch.context = enabled,
-        .@"experimental.hooks" => patch.experimental_hooks = enabled,
-        .@"experimental.intercom" => patch.experimental_intercom = enabled,
-        .@"experimental.monitor" => patch.experimental_monitor = enabled,
-        .@"experimental.respond_style_short" => patch.experimental_respond_style_short = enabled,
-        .@"experimental.sandbox_execution" => patch.experimental_sandbox_execution = enabled,
+        .@"experimental.hooks" => if (comptime experiment_build.included) {
+            patch.experimental_hooks = enabled;
+        },
+        .@"experimental.intercom" => if (comptime experiment_build.included) {
+            patch.experimental_intercom = enabled;
+        },
+        .@"experimental.monitor" => if (comptime experiment_build.included) {
+            patch.experimental_monitor = enabled;
+        },
+        .@"experimental.respond_style_short" => if (comptime experiment_build.included) {
+            patch.experimental_respond_style_short = enabled;
+        },
+        .@"experimental.sandbox_execution" => if (comptime experiment_build.included) {
+            patch.experimental_sandbox_execution = enabled;
+        },
         .fast_mode => patch.fast_mode = enabled,
         .message_background => patch.message_background = enabled,
         .@"prompt_history.enabled" => patch.prompt_history_enabled = enabled,
@@ -302,7 +331,6 @@ fn secretChange(options: Options, experiment: experiments.Experiment, problem: *
     const enabled = parseSwitch(options.value.?) orelse return invalid(problem, "true or false");
     var patch: settings_store.UserSettingsPatch = .{};
     switch (experiment) {
-        .mods => patch.experimental_mods = enabled,
         .inline_tool_images => patch.experimental_inline_tool_images = enabled,
         .child_cooperation => patch.experimental_child_cooperation = enabled,
         .remove_env_secrets => patch.experimental_remove_env_secrets = enabled,
@@ -330,7 +358,7 @@ fn wordsProblem(problem: *?[]const u8, text: []const u8) error{InvalidConfigArgs
 
 /// Whether `fx config set` and `unset` change `key`.
 pub fn settable(key: []const u8) bool {
-    return std.meta.stringToEnum(Writable, key) != null or
+    return writableKey(key) != null or
         config_runtime.tool_placement.toolOfKey(key) != null or
         shortcutKeyOf(key) != null;
 }
@@ -441,7 +469,9 @@ fn groupHint(comptime group: []const u8) []const u8 {
 
 /// What to use instead of `fx config` for a setting it doesn't change.
 fn ownerHint(key: []const u8) []const u8 {
-    if (std.mem.eql(u8, key, "experimental")) return groupHint("experimental");
+    if (comptime experiment_build.included) {
+        if (std.mem.eql(u8, key, "experimental")) return groupHint("experimental");
+    }
     const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
     const hints = [_]struct { keys: []const []const u8, hint: []const u8 }{
         .{ .keys = &.{ "model", "models", "codex_model", "grok_model" }, .hint = "use /model in a session" },
@@ -513,7 +543,7 @@ pub fn themeWarning(alloc: Allocator, patch: settings_store.UserSettingsPatch) !
     defer arena_state.deinit();
     const files = switch (try themes.checkName(arena_state.allocator(), value.named)) {
         .files => |files| files,
-        .missing, .shipped, .in_two_mods => return null,
+        .missing, .shipped => return null,
     };
     // A sibling for the other mode that does not load leaves that mode
     // with fx's own colors.
@@ -558,10 +588,12 @@ const one_run_sandbox_reason = "the sandbox destination is saved with fx config 
 
 fn oneRunOverrideRefusal(key: []const u8) ?[]const u8 {
     if (shortcutKeyOf(key) != null) return "shortcuts are saved with fx config set, never for one run";
-    // fx reads these once from the profile file, so a one-run value would do nothing.
-    if (secretExperiment(key) != null) return "this setting is saved with fx config set, never for one run";
-    for (one_run_sandbox_keys) |name| {
-        if (std.mem.eql(u8, key, name)) return one_run_sandbox_reason;
+    if (comptime experiment_build.included) {
+        // fx reads these once from the profile file, so a one-run value would do nothing.
+        if (secretExperiment(key) != null) return "this setting is saved with fx config set, never for one run";
+        for (one_run_sandbox_keys) |name| {
+            if (std.mem.eql(u8, key, name)) return one_run_sandbox_reason;
+        }
     }
     return null;
 }
@@ -702,7 +734,7 @@ pub fn load(
 }
 
 /// A key's value in a run, as `fx config` reports it.
-pub const Effective = union(enum) {
+const Effective = union(enum) {
     /// fx resolves the key where `fx config` doesn't look, so it reports the
     /// value the files set.
     unresolved,
@@ -711,9 +743,20 @@ pub const Effective = union(enum) {
     value: std.json.Value,
 };
 
+fn includedKeys(comptime keys: []const []const u8) []const []const u8 {
+    comptime {
+        @setEvalBranchQuota(10_000);
+        var names: []const []const u8 = &.{};
+        for (keys) |key| {
+            if (includedKey(key)) names = names ++ .{key};
+        }
+        return names;
+    }
+}
+
 /// The keys `fx config` reads from the resolved state instead of the files.
 /// A test checks that each plain key is here or in `files_only_keys`.
-pub const resolved_keys = [_][]const u8{
+const resolved_keys = includedKeys(&.{
     "auto_compact_percent",             "auto_upgrade",                   "cache_warming",
     "collapse_tool_calls",              "context",                        "effort",
     "experimental.hooks",               "experimental.intercom",          "experimental.monitor",
@@ -727,11 +770,11 @@ pub const resolved_keys = [_][]const u8{
     "sound.max",                        "sound.turn_end",                 "status_line.context",
     "status_line.session",              "status_line.workspace",          "theme",
     "ultrafast_mode",                   "update_channel",
-};
+});
 
 /// Keys `fx config` shows as the files set them: objects fx checks with its
 /// own rules, model choices, editor hints, and values fx manages itself.
-const files_only_keys = [_][]const u8{
+const files_only_keys = includedKeys(&.{
     "$schema",                    "additional_directories", "codex_model",
     "context_limits",             "credential_source",      "disabledMcpjsonServers",
     "enableAllProjectMcpServers", "enabledMcpjsonServers",  "env_allow",
@@ -740,12 +783,12 @@ const files_only_keys = [_][]const u8{
     "permission",                 "providers",              "shortcuts",
     "skill_symlink_authorities",  "tool_placement",         "workspaces",
     "yolo_acknowledged",
-};
+});
 
 /// The value a run uses for `key`, read from a state that
 /// `startup_state.resolveSettings` filled; `provider` is the provider the run
 /// selects. Strings borrow from `state`, and `arena` holds anything built here.
-pub fn effectiveValue(
+fn effectiveValue(
     arena: Allocator,
     state: *const startup_state.StartupState,
     provider: model_provider.ProviderId,
@@ -757,17 +800,21 @@ pub fn effectiveValue(
     if (eql(u8, key, "collapse_tool_calls")) return boolean(state.collapse_tool_calls);
     if (eql(u8, key, "context")) return boolean(state.context_enabled);
     if (eql(u8, key, "effort")) return string(state.effort.label());
-    if (eql(u8, key, "experimental.intercom")) return boolean(state.intercom);
-    if (eql(u8, key, "experimental.monitor")) return boolean(state.monitor);
-    if (eql(u8, key, "experimental.respond_style_short")) return boolean(state.respond_style_short);
-    if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
-    if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
+    if (comptime experiment_build.included) {
+        if (eql(u8, key, "experimental.intercom")) return boolean(state.intercom);
+        if (eql(u8, key, "experimental.monitor")) return boolean(state.monitor);
+        if (eql(u8, key, "experimental.respond_style_short")) return boolean(state.respond_style_short);
+        if (eql(u8, key, "experimental.sandbox_execution")) return boolean(state.sandbox_execution);
+        if (eql(u8, key, "experimental.workspace_capture")) return boolean(state.workspace_capture);
+    }
     if (eql(u8, key, "fast_mode")) return boolean(state.fast_mode);
     if (eql(u8, key, "first_call_tool_choice")) return string(state.first_call_tool_choice.label());
     if (eql(u8, key, "max_agent_steps")) return integer(arena, state.agent_step_limit);
     if (eql(u8, key, "max_tool_result_bytes")) return integer(arena, state.max_tool_result_bytes);
     if (eql(u8, key, "permission_mode")) return string(state.permission_mode.label());
-    if (eql(u8, key, "experimental.hooks")) return boolean(state.experimental_hooks);
+    if (comptime experiment_build.included) {
+        if (eql(u8, key, "experimental.hooks")) return boolean(state.experimental_hooks);
+    }
     if (eql(u8, key, "prompt_history.enabled")) return boolean(state.prompt_history_enabled);
     if (eql(u8, key, "provider")) return string(try arena.dupe(u8, provider.label()));
     if (eql(u8, key, "provider_order")) {
@@ -779,8 +826,10 @@ pub fn effectiveValue(
     if (eql(u8, key, "provider_strict")) return boolean(state.provider_strict);
     if (eql(u8, key, "review_model")) return if (state.review_model.len == 0) .none else string(state.review_model);
     if (eql(u8, key, "rex_resume_rule")) return boolean(state.rex_resume_rule);
-    if (eql(u8, key, settings_keys.sandbox_project_key)) return if (state.sandbox_project.len == 0) .none else string(state.sandbox_project);
-    if (eql(u8, key, settings_keys.sandbox_team_key)) return if (state.sandbox_team.len == 0) .none else string(state.sandbox_team);
+    if (comptime experiment_build.included) {
+        if (eql(u8, key, settings_keys.sandbox_project_key)) return if (state.sandbox_project.len == 0) .none else string(state.sandbox_project);
+        if (eql(u8, key, settings_keys.sandbox_team_key)) return if (state.sandbox_team.len == 0) .none else string(state.sandbox_team);
+    }
     if (eql(u8, key, "session_titles")) return boolean(state.session_title_generation);
     if (eql(u8, key, "cache_warming")) return boolean(state.cache_warming);
     if (eql(u8, key, "rex_session_rename")) return boolean(state.rex_session_rename);
@@ -931,7 +980,7 @@ pub fn effectiveEntries(
             .value => |value| try out.append(arena, labeled(set, applied, entry.key, value)),
         }
     }
-    for (resolved_keys ++ config_runtime.tool_placement.setting_keys) |key| {
+    for (resolved_keys ++ &config_runtime.tool_placement.setting_keys) |key| {
         if (seen.contains(key)) continue;
         switch (try effectiveValue(arena, state, provider, key)) {
             .value => |value| try out.append(arena, .{ .key = key, .value = value, .origin = .default }),
@@ -1622,11 +1671,11 @@ test "every plain setting is resolved or deliberately shown from the files" {
             for (key.children()) |child| {
                 var buf: [96]u8 = undefined;
                 const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name, child });
-                try std.testing.expect(inList(&resolved_keys, path) or inList(&files_only_keys, key.name));
+                try std.testing.expect(inList(resolved_keys, path) or inList(files_only_keys, key.name));
             }
             continue;
         }
-        if (!inList(&resolved_keys, key.name) and !inList(&files_only_keys, key.name)) {
+        if (!inList(resolved_keys, key.name) and !inList(files_only_keys, key.name)) {
             std.debug.print("unclassified setting {s}\n", .{key.name});
             return error.TestUnexpectedResult;
         }
@@ -1911,13 +1960,11 @@ test "a run's --config refuses sandbox_team and sandbox_project while keeping ex
 
 test "config set and unset change the secret experiments without naming them anywhere" {
     var problem: WriteProblem = .none;
-    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images", "experimental.child_cooperation", "experimental.remove_env_secrets", "experimental.provider_usage", "experimental.live_steering" }) |key| {
+    for ([_][:0]const u8{ "experimental.inline_tool_images", "experimental.child_cooperation", "experimental.remove_env_secrets", "experimental.provider_usage", "experimental.live_steering" }) |key| {
         const options = try parseForTest(&.{ "set", key, "true" });
         const set = try change(options, &problem);
         try std.testing.expect(set.value.?.bool);
-        const switched = if (std.mem.eql(u8, key, "experimental.mods"))
-            set.patch.experimental_mods
-        else if (std.mem.eql(u8, key, "experimental.inline_tool_images"))
+        const switched = if (std.mem.eql(u8, key, "experimental.inline_tool_images"))
             set.patch.experimental_inline_tool_images
         else if (std.mem.eql(u8, key, "experimental.child_cooperation"))
             set.patch.experimental_child_cooperation
@@ -1937,9 +1984,9 @@ test "config set and unset change the secret experiments without naming them any
         // Completion offers only settable keys, and hints name only `Writable`.
         try std.testing.expect(!settable(key));
     }
-    const off = try change(try parseForTest(&.{ "set", "experimental.mods", "off" }), &problem);
-    try std.testing.expectEqual(false, off.patch.experimental_mods.?);
-    try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "mods") == null);
+    const off = try change(try parseForTest(&.{ "set", "experimental.inline_tool_images", "off" }), &problem);
+    try std.testing.expectEqual(false, off.patch.experimental_inline_tool_images.?);
+    try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "inline_tool_images") == null);
     try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "google") == null);
 }
 
@@ -1953,7 +2000,7 @@ test "the retired experimental.google is an unknown setting, as any retired key 
 
 test "a run's --config refuses the secret experiments" {
     const alloc = std.testing.allocator;
-    for ([_][]const u8{"experimental.mods=true"}) |arg| {
+    for ([_][]const u8{"experimental.inline_tool_images=true"}) |arg| {
         var problem: OverrideProblem = .none;
         try std.testing.expectError(error.InvalidConfigOverride, parseOverride(arg, &problem));
         const message = try formatOverrideProblem(alloc, problem);

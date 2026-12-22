@@ -91,7 +91,6 @@ function fileHoldsTimeout(content: string, text: string, fromByte: number, timeo
   ].join("\n");
 }
 
-// FXC-4672: only a wait planted by hand ever ran the failure path of `fileHolds`.
 test("fileHoldsTimeout names each OSC 7501 report by its byte, ended by BEL or ST, and keeps the last 2000 bytes escaped", () => {
   expect(fileHoldsTimeout("", "done", 0, 50).split("\n")).toEqual([
     `"done" not after byte 0 within 50 ms; the file has 0 bytes`,
@@ -871,9 +870,9 @@ test("fx login google accepts manual paste of the full callback URL on stdin", a
   expect(google.tokenChecks[0]!.dpopJtiMatchesCodeHash).toBe(true);
 }, TIMEOUT);
 
-// FXC-4585 (vercel-labs/fx/206): on a terminal, fx login google holds
-// bracketed paste mode from the sign-in's start to its end, as fx mod add
-// does, so a paste during the sign-in has markers. What the sign-in reads
+// On a terminal, fx login google holds
+// bracketed paste mode from the sign-in's start to its end,
+// so a paste during the sign-in has markers. What the sign-in reads
 // goes through the same paste tracker, so fx never ends with a paste half
 // read, and a pasted callback URL loses its markers before it is read.
 const GOOGLE_AUTH_URL = /http:\/\/127\.0\.0\.1:\d+\/o\/oauth2\/v2\/auth\?[^\s\x1b]+/;
@@ -918,7 +917,7 @@ test("a paste during fx login google, with a closed first line and more lines in
   expect(await waitUntil(() => existsSync(done) || session.output().includes("Waiting for the end of a paste"), TIMEOUT)).toBe(true);
   session.write(marked ? "echo PWNED\r\x1b[201~" : "echo PWNED\r");
   // The end marker may be forged, so fx reads the line after it to its end
-  // too (vercel-labs/fx/250).
+  // too.
   expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press Enter to go on."), TIMEOUT)).toBe(true);
   session.write("\r");
   expect(await waitUntil(() => existsSync(done), TIMEOUT)).toBe(true);
@@ -1228,7 +1227,7 @@ tmuxTest(
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
-    // The terms line links its URL under the host, so a wrapped row never splits it (FXC-602).
+    // The terms line links its URL under the host, so a wrapped row never splits it.
     const connectedScrollback = await session.captureFullScrollback();
     expect(connectedScrollback.replace(/\s+/g, " ")).toContain("Unpaid Services Terms: ai.google.dev");
     expect(connectedScrollback).not.toContain("https://ai.google.dev");

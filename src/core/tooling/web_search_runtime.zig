@@ -19,7 +19,7 @@ else
 
 const Allocator = std.mem.Allocator;
 
-pub const ClockFn = *const fn (*anyopaque) i64;
+const ClockFn = *const fn (*anyopaque) i64;
 
 var default_clock_context: u8 = 0;
 
@@ -115,7 +115,7 @@ fn OwnedText(comptime capacity: usize) type {
 
 /// What one snapshot of the runtime's texts copies: the sign-in, the team, the
 /// model and the URL. The caller frees it with `deinit`.
-pub const OwnedInputs = struct {
+const OwnedInputs = struct {
     api_key: []u8,
     credential_source: ?types.CredentialSource = null,
     gateway_team: ?[]u8 = null,
@@ -625,6 +625,25 @@ test "runtime routes configured inputs and backend selection through provider" {
     try std.testing.expect(fake.configured_inputs_seen);
     try std.testing.expectEqual(@as(usize, 1), fake.calls);
     try std.testing.expect(test_secondary_backend.eql(fake.last_backend.?));
+}
+
+test "empty preferred backend override disables search without falling back or calling provider" {
+    const alloc = std.testing.allocator;
+    const empty = [_]web_search_contract.SearchBackendId{};
+    var fake = FakeProvider{ .preferred_backends = &empty };
+    var runtime = Runtime.init(.{
+        .provider = fake.provider(),
+        .api_key = "provider-key",
+        .worker_model = "provider/private-worker",
+        .gateway_retry_count = 2,
+        .gateway_chat_url = "https://gateway.test/chat",
+    });
+    defer runtime.deinit();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const input = web_search_contract.Request{ .query = "latest Zig release" };
+
+    try std.testing.expectError(error.UnsupportedWebSearchFeatures, runtime.execute(alloc, input, &cancel_flag));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
 test "a refused configured value fails the search before the provider runs" {

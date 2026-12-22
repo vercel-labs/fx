@@ -539,7 +539,7 @@ test.skipIf(!tmuxAvailable())(
       ];
       const leaks = searched.filter((file) => readFileSync(file).includes(Buffer.from(TOKEN)));
       // The tape has a frame header between two writes, so it is searched in
-      // fx's writes joined too (FXC-4196).
+      // fx's writes joined too.
       if (tapeHoldsText(files.tape, TOKEN)) leaks.push(files.tape);
       expect(leaks).toEqual([]);
     } finally {

@@ -35,7 +35,8 @@
 # review-wait-mutation-no-review-again.cfg check ReviewsAgain.
 # Each review-wait-mutation-*.cfg plants one defect:
 #
-#   retry-permanent    a 401, 400, or content filter is sent again       NoRetryAfterPermanent
+#   retry-permanent    a 401/403 (non-refreshable), 400, or filter retries  NoRetryAfterPermanent
+#   retry-refresh      a review refreshes a rejected 401 more than once     RefreshOnce
 #   asks-model         fx ask's no one is asked to approve               OnlyPersonOrParentAsked
 #   parent-word        the parent's approval runs without its own check  RunsOnlyApproved
 #   unbounded          temporary failures retry past the budget          RetriesBounded
@@ -68,6 +69,7 @@ ReviewWait review-wait -
 ReviewWait review-wait-hold-child NoSilentHold
 ReviewWait review-wait-today NoSilentHold
 ReviewWait review-wait-mutation-retry-permanent NoRetryAfterPermanent
+ReviewWait review-wait-mutation-retry-refresh RefreshOnce
 ReviewWait review-wait-mutation-asks-model OnlyPersonOrParentAsked
 ReviewWait review-wait-mutation-parent-word RunsOnlyApproved
 ReviewWait review-wait-mutation-unbounded RetriesBounded

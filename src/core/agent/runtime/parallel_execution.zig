@@ -134,7 +134,7 @@ fn parallelHostPrefixLen(registry: tool_dispatch.Registry, calls: []const ToolCa
     return len;
 }
 
-pub const GroupKind = enum { none, read_only, subagent, host };
+const GroupKind = enum { none, read_only, subagent, host };
 
 pub const LeadingGroup = struct {
     kind: GroupKind = .none,
@@ -155,7 +155,7 @@ pub fn leadingParallelGroup(
     return .{};
 }
 
-pub const ParallelToolResult = struct {
+const ParallelToolResult = struct {
     call_id: []const u8,
     tool_name: []const u8,
     execution: ToolExecutionResult,
@@ -183,7 +183,10 @@ pub const ParallelHookExecContext = struct {
     turn_id: u64,
     /// The trace step whose model reply asked for these calls; 0 when unknown.
     step_id: u64 = 0,
+    credential: types.CredentialLease = .{ .direct = .{} },
     root_user_intent_context: []const u8,
+    root_user_evidence_complete: bool = false,
+    authorized_image_catalog: []const types.ImageAttachment = &.{},
     current_turn_messages: []const ChatMessage,
     session_grants: []const PermissionGrant,
     permission_mode: types.PermissionMode,
@@ -204,7 +207,7 @@ pub const ParallelAttemptObserver = struct {
     notify: ParallelAttemptObserverFn,
 };
 
-pub const ParallelRunOptions = struct {
+const ParallelRunOptions = struct {
     exec_ctx: *anyopaque,
     execute: ParallelExecuteFn,
     format_ctx: *anyopaque,
@@ -452,8 +455,11 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .result_allocator = alloc,
         .call = call,
         .authority = .ordinary,
+        .credential = exec_ctx.credential,
         .permission_mode = exec_ctx.permission_mode,
         .root_user_intent_context = exec_ctx.root_user_intent_context,
+        .root_user_evidence_complete = exec_ctx.root_user_evidence_complete,
+        .authorized_image_catalog = exec_ctx.authorized_image_catalog,
         .current_turn_messages = exec_ctx.current_turn_messages,
         .session_grants = exec_ctx.session_grants,
         .advertised_dynamic_tool_names = exec_ctx.advertised_dynamic_tool_names,
@@ -462,7 +468,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
         .classification_complete = index < exec_ctx.classification_complete.len and
             exec_ctx.classification_complete[index],
-        .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .call_id = call.id },
+        .lifecycle_id = .{ .turn_id = exec_ctx.turn_id, .step_id = exec_ctx.step_id, .call_id = call.id },
         .presentation_group_id = exec_ctx.presentation_group_id,
         .trace_turn_id = exec_ctx.turn_id,
         .trace_step_id = exec_ctx.step_id,
@@ -1077,7 +1083,7 @@ const CancelAfterCallPulse = struct {
     }
 };
 
-test "FXC-3795: a sequential run pulses before each call, and a cancel the pulse learns of starts no next call" {
+test "a sequential run pulses before each call, and a cancel the pulse learns of starts no next call" {
     // The turn's arena, as the orchestrator passes: it also holds each call's
     // own result after the run copies it.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1123,7 +1129,7 @@ const FailingAfterCancelPulse = struct {
     }
 };
 
-test "FXC-4240: a sequential run pulses no more after a call is cancelled, so a later pulse error cannot fail it" {
+test "a sequential run pulses no more after a call is cancelled, so a later pulse error cannot fail it" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -1157,7 +1163,7 @@ test "FXC-4240: a sequential run pulses no more after a call is cancelled, so a 
     try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
 }
 
-test "FXC-4370: a sequential call the turn's cancel ended is cancelled, and an ordinary error.Cancelled stays a failure" {
+test "a sequential call the turn's cancel ended is cancelled, and an ordinary error.Cancelled stays a failure" {
     for ([_]bool{ true, false }) |turn_cancelled| {
         errdefer std.debug.print("failed case: turn_cancelled={}\n", .{turn_cancelled});
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

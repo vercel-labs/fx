@@ -33,9 +33,9 @@ const Protocol = std.http.Client.Protocol;
 const Connection = std.http.Client.Connection;
 
 /// The longest proxy URL read. A longer one is ignored and traced.
-pub const max_proxy_url_bytes = 2048;
+const max_proxy_url_bytes = 2048;
 /// The longest NO_PROXY value kept. The rest is ignored and traced.
-pub const max_no_proxy_bytes = 4096;
+const max_no_proxy_bytes = 4096;
 
 /// One proxy, held in fixed buffers so its slices stay valid for the process.
 pub const Route = struct {
@@ -236,7 +236,7 @@ pub fn newClient(alloc: std.mem.Allocator) std.http.Client {
 
 /// The proxy for each scheme, for a client that another module holds.
 /// `https` is always null, for the reason `newClient` gives.
-pub const Proxies = struct {
+const Proxies = struct {
     http: ?*std.http.Client.Proxy,
     https: ?*std.http.Client.Proxy = null,
 };
@@ -248,7 +248,7 @@ pub fn proxies() Proxies {
 
 /// Whether `text` is one or more ASCII digits: what `std.fmt.parseInt` takes
 /// beyond the number itself, such as a sign or a separator, is not.
-pub fn allDigits(text: []const u8) bool {
+fn allDigits(text: []const u8) bool {
     if (text.len == 0) return false;
     for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
     return true;
@@ -322,7 +322,7 @@ fn connectPlainDirect(client: *std.http.Client, host: HostName, port: u16) std.h
 }
 
 /// How a proxy answered fx's CONNECT.
-pub const TunnelError = error{
+const TunnelError = error{
     /// The proxy wants other credentials (407): those in the proxy URL are
     /// wrong or missing. Retrying cannot help.
     ProxyAuthenticationRequired,
@@ -331,8 +331,46 @@ pub const TunnelError = error{
     ProxyConnectFailed,
 };
 
-pub const OpenError = std.http.Client.RequestError || TunnelError;
+pub const OpenError = std.http.Client.RequestError || TunnelError || error{InvalidHttpHeader};
 pub const ConnectError = std.http.Client.ConnectError || TunnelError;
+
+fn isHeaderNameChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
+}
+
+fn isHeaderNameSendable(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| {
+        if (!isHeaderNameChar(c)) return false;
+    }
+    return true;
+}
+
+fn isHeaderValueSendable(value: []const u8) bool {
+    for (value) |c| {
+        if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+    }
+    return true;
+}
+
+/// Reports whether every header in `options` can be serialized safely onto an
+/// HTTP/1.1 head without CRLF or control-byte injection. Keep in sync with
+/// `src/mcp/protocol/http_headers.zig` `sendable` (RFC 9110 sections 5.5/5.6.2).
+pub fn headersAreSendable(options: std.http.Client.RequestOptions) bool {
+    inline for (@typeInfo(@TypeOf(options.headers)).@"struct".field_names) |field_name| {
+        switch (@field(options.headers, field_name)) {
+            .override => |value| if (!isHeaderValueSendable(value)) return false,
+            else => {},
+        }
+    }
+    for (options.extra_headers) |header| {
+        if (!isHeaderNameSendable(header.name) or !isHeaderValueSendable(header.value)) return false;
+    }
+    for (options.privileged_headers) |header| {
+        if (!isHeaderNameSendable(header.name) or !isHeaderValueSendable(header.value)) return false;
+    }
+    return true;
+}
 
 /// Connects to `host:port`: through a tunnel for HTTPS when a proxy is set,
 /// direct for a host that bypasses the proxy, and otherwise with the
@@ -365,6 +403,7 @@ pub fn open(
     uri: std.Uri,
     options: std.http.Client.RequestOptions,
 ) OpenError!std.http.Client.Request {
+    if (!headersAreSendable(options)) return error.InvalidHttpHeader;
     input_loop_guard.noteBlockingWork(.request_open);
     close_latch.holdWhileClosing("request");
     if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
@@ -1237,4 +1276,33 @@ test "ignored proxy note: one note for all_proxy, none for a usable proxy, and o
     const bad = (try ignoredProxyNote(std.testing.allocator, FakeEnv.get)).?;
     defer std.testing.allocator.free(bad);
     try std.testing.expectEqualStrings("http_proxy is not a valid proxy URL, so fx connects directly.", bad);
+}
+
+test "net_proxy.open rejects CRLF and control bytes in authorization and extra headers" {
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer client.deinit();
+    const uri = try std.Uri.parse("http://127.0.0.1:1/");
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\r\nEvil: 1" } },
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\nEvil: 1" } },
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .headers = .{ .authorization = .{ .override = "Bearer tok\x00x" } },
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .extra_headers = &.{.{ .name = "x-test", .value = "ok\rInjected: 1" }},
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .extra_headers = &.{.{ .name = "bad:name", .value = "ok" }},
+    }));
+    try std.testing.expectError(error.InvalidHttpHeader, open(&client, .GET, uri, .{
+        .privileged_headers = &.{.{ .name = "x-priv", .value = "bad\x7f" }},
+    }));
+    // Spaces, tabs, and non-ASCII obs-text stay allowed in generic header values.
+    try std.testing.expect(headersAreSendable(.{
+        .headers = .{ .authorization = .{ .override = "Bearer tok-123" } },
+        .extra_headers = &.{.{ .name = "x-note", .value = "a b\tc \xc3\xa9" }},
+    }));
 }

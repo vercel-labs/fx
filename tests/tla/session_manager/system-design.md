@@ -2597,16 +2597,28 @@ not drop the cached prompt):
     the open turn as superseded and writes it whole again; the session
     trace names that a stream mismatch (`session_adapter.zig`
     streamedPrefix).
-  - **Known gap, accepted (FXC-1610):** a turn whose steps the block kept
+  - **Known gap, accepted:** a turn whose steps the block kept
     keeps its bytes and does not decide again. When the update that set
     its effort was in a turn the block removed, the rest of that turn runs
     at the anchor's effort, not the one it asked for (the model's `stale`
     case; `tests/e2e/provider-compaction.test.ts` "a GPT-6 block that keeps
     the running turn's steps leaves the rest of that turn at the anchor,
     and the next turn decides again (D106)"). The next turn decides
-    against the block and the kept turns and runs as asked. FXC-1610
-    tracks sending the update after the kept steps, which needs a live
-    provider check.
+    against the block and the kept turns and runs as asked. Sending
+    the update after the kept steps needs a live provider check.
+  - **Model picked for a refused request:** when the person picks another
+    model, with an effort and a speed, for a request the old model refused,
+    and none of the turn's steps has a reply after the newest checkpoint,
+    the turn decides again for the picked model, as after a compaction
+    (`tests/tla/compaction/ProviderCompaction.tla` PickBeforeReply). A model
+    that takes effort changes as messages gets the anchor and the picked
+    effort as the turn's update, checked against the levels fx reads for it
+    then; any other model gets the picked effort as its own `reasoning`, and
+    the turn saves no `turn_effort` item, as any turn on such a model. The
+    turn's next save then writes it whole again, as above. A pick after a
+    step with a reply keeps the turn's bytes, so on a model that takes
+    effort changes as messages the rest of that turn runs at the effort the
+    turn decided as it started.
   - **Recovery:** a recovered turn keeps the effort and update its first
     attempt saved.
   - **Refused updates:** when the model's own provider fails, the AI
@@ -3070,7 +3082,7 @@ not drop the cached prompt):
   - **Unreadable place:** the place is only a cache, so a place in a shape
     this fx can't read (`[1,0]`, `[2]`, a negative or too large number, a
     string, `null`, an object) is dropped, never a reason to refuse the
-    snapshot (FXC-3593); every other field keeps its strict rule. A place
+    snapshot; every other field keeps its strict rule. A place
     that no longer starts a line reads from line 1, and the host forgets it
     (`forgetReportsFrom`), so the place its read keeps replaces it, at the
     same seq too, and the next open reads from there. Each drop is
@@ -3144,7 +3156,7 @@ not drop the cached prompt):
   reader must know (SPACE.md, option B).
 
 - **D118 Decision:** a question that a stop left open is asked again when
-  its turn goes on (FXC-3594). A question is an `ask_user_question` call,
+  its turn goes on. A question is an `ask_user_question` call,
   direct or through `toolbox`, whose result was not recorded when fx
   stopped, so a resume answers it as one that may have partly run (D28).
   Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
@@ -3360,8 +3372,8 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   item, `input_delivered`) that a file-size limit cut after the item kept
   the item and lost the marker. The next launch continued the turn, so
   the prompt reached the model, and also put it back in the composer as
-  not delivered, so Enter sent it a second time (FXC-4217,
-  `tests/tla/session/AcceptedInput.tla` `FailDelivery`, config
+  not delivered, so Enter sent it a second time
+  (`tests/tla/session/AcceptedInput.tla` `FailDelivery`, config
   `accepted-current-failed-write`). **Alternative:** settle a prompt by
   its id in the item line itself, which also covers a crash inside the
   write but changes the item format that every released fx reads.
@@ -3374,7 +3386,7 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   stay in the kernel, but not a machine crash or a power cut before the
   next request's sync, which keeps only synced bytes (D3). The tool's
   effect stayed, the next launch read no running call, resumed the request,
-  and the model ran the tool again with no word that it had run (FXC-4222).
+  and the model ran the tool again with no word that it had run.
   **Cost:** one more sync per tool step, not per tool: 0.085 ms median on
   the test machine. **Alternative:** sync only before a tool that can change
   something, which needs a second rule of which tools change things at the

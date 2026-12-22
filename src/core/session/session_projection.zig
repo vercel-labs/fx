@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const manifest_max_bytes: usize = 64 * 1024;
-pub const checkpoint_max_bytes: usize = 32 * 1024 * 1024;
+const checkpoint_max_bytes: usize = 32 * 1024 * 1024;
 pub const Digest = [Sha256.digest_length]u8;
 
 pub const Manifest = struct {
@@ -88,7 +88,9 @@ pub const EventBoundary = struct {
 
 pub fn decodeManifest(alloc: Allocator, bytes: []const u8) !Manifest {
     if (bytes.len == 0 or bytes.len > manifest_max_bytes) return error.ManifestTooLarge;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
+    var parse_scratch: [8192]u8 = undefined;
+    var parse_buf: std.heap.BufferFirstAllocator = .init(&parse_scratch, alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, parse_buf.allocator(), bytes, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -287,7 +289,7 @@ fn decodeCheckpointImpl(alloc: Allocator, bytes: []const u8) !Checkpoint {
     return checkpoint;
 }
 
-pub fn validateCheckpointReference(
+fn validateCheckpointReference(
     manifest: Manifest,
     checkpoint_bytes: []const u8,
     checkpoint: Checkpoint,

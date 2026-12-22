@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const event_frame_max_bytes: usize = context_limits.emergency_ceiling_bytes;
-pub const raw_state_chunk_bytes: usize = 4 * 1024 * 1024;
+const raw_state_chunk_bytes: usize = 4 * 1024 * 1024;
 pub const Identifier = [16]u8;
 pub const Digest = [Sha256.digest_length]u8;
 
@@ -38,10 +38,10 @@ fn supportedConversationSchema(version: u8) bool {
 }
 pub const max_conversation_text_bytes: usize = event_frame_max_bytes;
 pub const max_conversation_identity_bytes: usize = types.ConversationIdentity.max_bytes;
-pub const max_conversation_arguments_bytes: usize = event_frame_max_bytes;
+const max_conversation_arguments_bytes: usize = event_frame_max_bytes;
 pub const max_conversation_preview_bytes: usize = 4 * 1024;
 
-pub const ArtifactCompleteness = enum {
+const ArtifactCompleteness = enum {
     complete,
     partial,
     unknown,
@@ -53,14 +53,14 @@ pub const ConversationText = struct {
 
 /// A context note's item data (D93): its text and the absolute paths of the
 /// instruction files it delivered.
-pub const ConversationContextNote = struct {
+const ConversationContextNote = struct {
     text: []const u8,
     sources: []const types.ContextNoteSource = &.{},
 };
 
 /// A runtime context's item data (D94): the system message texts the turn
 /// captured for the session and sent ahead of the history.
-pub const ConversationRuntimeContext = struct {
+const ConversationRuntimeContext = struct {
     messages: []const []const u8,
 };
 
@@ -68,7 +68,7 @@ pub const ConversationRuntimeContext = struct {
 /// reasoning effort the turn asked for, and the update it sent before its
 /// message, left out for none. Saved for a model that takes effort changes as
 /// messages.
-pub const ConversationTurnEffort = struct {
+const ConversationTurnEffort = struct {
     effort: types.ReasoningEffort,
     update: ?types.ReasoningEffort = null,
 
@@ -96,7 +96,7 @@ pub const ConversationTurnEffort = struct {
 
 /// A toolbox menu's item data (D103): the bytes the turn kept for the
 /// conversation, and the hash of what they list.
-pub const ConversationToolboxMenu = struct {
+const ConversationToolboxMenu = struct {
     text: []const u8,
     entries_hash: u64,
 };
@@ -312,6 +312,11 @@ pub const ConversationInterruption = struct {
     cancel_question: types.CancelQuestion = .ask,
     /// Kept as a separate v2 item so older readers can skip it.
     steering_handoff: bool = false,
+    /// Remaining calls of the cancelled step that never ran because the user
+    /// cancelled the turn. The piece never holds them: `commitTurn` writes any
+    /// unlogged ones as `tool_running` items before the piece so forks and
+    /// restarts recover them without changing the piece schema.
+    cancelled_pending_calls: []const types.ToolCall = &.{},
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ConversationInterruption {
         const Wire = struct {
@@ -372,7 +377,7 @@ pub const ConversationTurnCompleted = struct {
     turn_summary: ?types.TurnSummary = null,
 };
 
-pub const ConversationCheckpoint = struct {
+const ConversationCheckpoint = struct {
     covers_through_seq: u64,
     summary: []const u8,
 };
@@ -419,7 +424,7 @@ pub const ConversationEnvelope = struct {
     event: ConversationEvent,
 };
 
-pub const DecodedConversationFrame = std.json.Parsed(ConversationEnvelope);
+const DecodedConversationFrame = std.json.Parsed(ConversationEnvelope);
 
 pub const PendingToolCall = struct {
     call_id: []const u8,
@@ -427,13 +432,13 @@ pub const PendingToolCall = struct {
     seq: u64,
 };
 
-pub const ConversationStateView = struct {
+const ConversationStateView = struct {
     last_seq: u64 = 0,
     latest_checkpoint_coverage: u64 = 0,
     pending_tool_calls: []const PendingToolCall = &.{},
 };
 
-pub const ConversationTransitionError = error{
+const ConversationTransitionError = error{
     UnsupportedConversationSchema,
     OutOfOrderConversationEvent,
     InvalidConversationEvent,
@@ -513,9 +518,9 @@ const max_model_call_step: usize = 1 << 20;
 /// A call record read from a log fx does not control: every string short,
 /// valid UTF-8 and free of control characters, and its numbers in range.
 /// One rule for writes and reads: no saved record holds text Ctrl+O may not
-/// show, so a write with such a retry cause is refused here. The read path
-/// and the turn's record keeper leave unsafe retry causes out before this
-/// check (`types.withShowableRetryCauses`), so those words never cost a
+/// show, so a write with such failure words is refused here. The read path
+/// and the turn's record keeper leave unsafe failure words out before this
+/// check (`types.withShowableFailureWords`), so those words never cost a
 /// record or its tries.
 fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransitionError!void {
     if (record.at_ms < 0) return rejectInvalidConversationEvent("model-call-time");
@@ -524,7 +529,7 @@ fn validateModelCallRecord(record: types.ModelCallRecord) ConversationTransition
     }
     if (!types.validModelCallText(record.provider)) return rejectInvalidConversationEvent("model-call-identity");
     if (!types.validModelCallModel(record.model)) return rejectInvalidConversationEvent("model-call-model");
-    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.failure_detail, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| if (!types.validModelCallText(value)) return rejectInvalidConversationEvent("model-call-text");
     }
 }
@@ -867,6 +872,7 @@ pub fn appendHistoryTurnConversationEvents(
                 .cancelled_wait_subagents = if (entry.cancelled_wait) |wait| wait.waited_for else null,
                 .cancel_question = entry.cancel_question,
                 .steering_handoff = entry.steering_handoff,
+                .cancelled_pending_calls = entry.cancelled_pending_calls,
             } });
         },
         .compacted_summary => return error.ConversationCheckpointRequiresSequence,
@@ -1119,14 +1125,14 @@ pub const Kind = enum {
     state_replacement_committed,
 };
 
-pub const ReplacementReason = enum {
+const ReplacementReason = enum {
     compaction,
     migration,
     recovery,
     log_compaction,
 };
 
-pub const SessionStarted = struct {
+const SessionStarted = struct {
     id: []u8,
     created_at_ms: i64,
     origin_workspace_root: []u8,
@@ -1144,7 +1150,7 @@ pub const SessionStarted = struct {
     }
 };
 
-pub const PreferencesChanged = struct {
+const PreferencesChanged = struct {
     provider: ?model_provider.ProviderId = null,
     model: ?[]u8 = null,
     effort: ?types.ReasoningEffort = null,
@@ -1157,7 +1163,7 @@ pub const PreferencesChanged = struct {
     }
 };
 
-pub const WorkspaceRebound = struct {
+const WorkspaceRebound = struct {
     previous_workspace_root: []u8,
     workspace_root: []u8,
 
@@ -1168,7 +1174,7 @@ pub const WorkspaceRebound = struct {
     }
 };
 
-pub const HistoryTurnCommitted = struct {
+const HistoryTurnCommitted = struct {
     conversation_language: session.ConversationLanguage,
     total_input_tokens: u64,
     total_output_tokens: u64,
@@ -1185,9 +1191,9 @@ pub const HistoryTurnCommitted = struct {
 /// A usage snapshot that sessions saved before `/usage` read provider
 /// reports. Old logs still hold these; they replay as nothing but the
 /// session's last update, and fx no longer writes them.
-pub const UsageCheckpointed = struct {};
+const UsageCheckpointed = struct {};
 
-pub const RecoveryCheckpointSet = struct {
+const RecoveryCheckpointSet = struct {
     checkpoint: session_codec.RecoveryCheckpoint,
 
     fn deinit(self: *RecoveryCheckpointSet, alloc: Allocator) void {
@@ -1196,9 +1202,9 @@ pub const RecoveryCheckpointSet = struct {
     }
 };
 
-pub const RecoveryCheckpointCleared = struct {};
+const RecoveryCheckpointCleared = struct {};
 
-pub const StateReplacementStarted = struct {
+const StateReplacementStarted = struct {
     replacement_id: Identifier,
     reason: ReplacementReason,
     encoded_bytes: u64,
@@ -1206,7 +1212,7 @@ pub const StateReplacementStarted = struct {
     chunk_count: u64,
 };
 
-pub const StateReplacementChunk = struct {
+const StateReplacementChunk = struct {
     replacement_id: Identifier,
     chunk_index: u64,
     raw_bytes: u64,
@@ -1219,7 +1225,7 @@ pub const StateReplacementChunk = struct {
     }
 };
 
-pub const StateReplacementCommitted = struct {
+const StateReplacementCommitted = struct {
     replacement_id: Identifier,
     encoded_bytes: u64,
     sha256: Digest,
@@ -1270,7 +1276,7 @@ pub const Envelope = struct {
     }
 };
 
-pub const SequenceValidator = struct {
+const SequenceValidator = struct {
     generation: ?Identifier = null,
     next_seq: u64 = 1,
 
@@ -1293,14 +1299,14 @@ pub const ReductionStart = struct {
     next_seq: u64 = 1,
 };
 
-pub const ReductionBoundary = struct {
+const ReductionBoundary = struct {
     log_generation: Identifier,
     seq: u64,
     event_id: Identifier,
     byte_offset: u64,
 };
 
-pub const Reduction = struct {
+const Reduction = struct {
     state: session_codec.DurableSessionState,
     truncate_from: ?u64 = null,
     through: ?ReductionBoundary = null,
@@ -1398,7 +1404,7 @@ pub fn reduceJsonl(
 
 /// Applies one contiguous semantic event frame to caller-owned state.
 /// On failure, `state` remains valid and unchanged.
-pub fn applyEventFrame(
+fn applyEventFrame(
     alloc: Allocator,
     state: *session_codec.DurableSessionState,
     frame: []const u8,

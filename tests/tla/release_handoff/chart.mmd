@@ -1,0 +1,33 @@
+stateDiagram-v2
+  [*] --> Drafted: GitHub creates the run's unpublished staging draft
+  Drafted --> Building: run starts, coordinator can upload
+  Building --> Imported: GitHub verifies an upload, accepted for its own target
+  Building --> Refused: GitHub refuses an upload for its own target
+  Refused --> Imported: local retry of the same bundle, accepted
+  Refused --> Failed: local retry refused too
+  Building --> Waiting: coordinator offline
+  Waiting --> Building: coordinator connects
+  Imported --> Checked: all four builds done, both targets accepted, natives passed
+  Checked --> Discarded: GitHub discards the run's own draft
+  Failed --> Retained: draft kept for inspection
+  Building --> Stopped: cancelled, expired or disk full
+  Stopped --> Retained: draft kept
+  Refused --> RerunImported: a local retry re-runs GitHub on a later attempt
+  Building --> EarlyCheck: check needs only the two macOS builds
+  Building --> MissingUpload: check passes without the external imports
+  Building --> UntrustedAccepted: a bad bundle is accepted
+  Building --> ReleaseAccepted: a bundle whose mode is not dry-run is accepted
+  Building --> OtherSignerAccepted: a bundle signed by another key is accepted
+  Refused --> OtherTargetLost: a retry discards the other target's accepted import
+  Building --> DraftDeleted: a refused upload deletes the draft
+  Failed --> DraftDiscarded: GitHub discards a failed run's draft
+  classDef violation fill:#ffe7e7,color:#600,stroke:#900
+  class EarlyCheck,MissingUpload,UntrustedAccepted,ReleaseAccepted,OtherSignerAccepted,OtherTargetLost,RerunImported,DraftDeleted,DraftDiscarded violation
+  %% Each violation state is reached by the planted fault that names its rule in check.sh:
+  %% early-advance, skip-upload, trust-upload, accept-release, shared-retry, rerun,
+  %% coordinator-delete, discard-failed, shared-signers, ignore-native.
+  %% Receipts report signing_eligible=false. A receipt is never authority to sign.
+  %% The command line refuses --mode release and a rerun attempt, which the driver checks.
+  %% Events the chart leaves out: the size limits of the inbox download (the inbox unit
+  %% tests cover them, not this model), the wait for a signature before the timeout,
+  %% and reconnects that happen while an import runs.

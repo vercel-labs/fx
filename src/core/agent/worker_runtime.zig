@@ -138,7 +138,7 @@ pub const AgentTurnSettings = struct {
     };
 
     /// A child run's settings: its parent's, with what `child` brings. The
-    /// copy owns its lists, so the child frees only its own (FXC-3129); the
+    /// copy owns its lists, so the child frees only its own; the
     /// caller frees it with `deinit`.
     pub fn forChild(alloc: std.mem.Allocator, parent: AgentTurnSettings, child: Child) std.mem.Allocator.Error!AgentTurnSettings {
         var settings = try parent.clone(alloc);
@@ -188,8 +188,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "permission_mode", .reason = "the session's permissions; admission and the job carry them" },
     .{ .field = "yolo_acknowledged", .reason = "a one-time notice, not a setting" },
     .{ .field = "permission_rules", .reason = "the session's permissions; admission carries them" },
-    .{ .field = "agent_step_limit", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
-    .{ .field = "context_limits", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go (FXC-3069)" },
+    .{ .field = "agent_step_limit", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go" },
+    .{ .field = "context_limits", .reason = "a turn setting the host's Config carries until Config's copies of turn settings go" },
     .{ .field = "tool_placement", .reason = "which tools the host offers; its tool projection reads it" },
     .{ .field = "context_enabled", .reason = "whether the host gathers project context, a host service" },
     .{ .field = "configured_ultrafast_mode", .reason = "where ultrafast came from, for saving preferences; `ultrafast_mode` is the resolved value" },
@@ -223,6 +223,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "notification_max", .reason = "a terminal preference" },
     .{ .field = "experimental_hooks", .reason = "a host service: the user hooks runtime" },
     .{ .field = "theme_monitor_enabled", .reason = "a terminal preference" },
+    .{ .field = "theme_background_probe_asked", .reason = "a terminal launch probe flag" },
+    .{ .field = "theme_background_probe_write_uncertain", .reason = "a terminal launch probe flag" },
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
     .{ .field = "theme_source", .reason = "a terminal preference" },
@@ -296,7 +298,7 @@ pub const SkillDisplaySpan = struct {
     owns_trailing_separator: bool = false,
 };
 
-pub const BeginPromptWithSkillBindings = struct {
+const BeginPromptWithSkillBindings = struct {
     prompt: types.UserTurn,
     skill_bindings: []SkillBinding = &.{},
     skill_display_spans: []SkillDisplaySpan = &.{},
@@ -380,7 +382,7 @@ pub const SteeringBoundaryResult = union(enum) {
 
 /// What a turn takes over from a turn that stopped, set as one value for the
 /// turn that resumes it (`QueuedPrompt.resumed`).
-pub const ResumedTurn = struct {
+const ResumedTurn = struct {
     /// Present only when an explicit host action resumes a durable paused
     /// model turn. The same ownership rules as the other queued fields apply.
     checkpoint: ?session_codec.RecoveryCheckpoint = null,
@@ -687,9 +689,38 @@ pub const PermissionSnapshot = struct {
 };
 
 pub const CommandOutputChunk = struct {
-    lifecycle_id: ?types.ToolLifecycleId = null,
-    stream: command_output_content.Stream,
+    turn_id: u64 = 0,
+    step_id: u64 = 0,
+    call_id: []const u8 = "",
     text: []u8,
+    stream: command_output_content.Stream,
+    has_lifecycle_id: bool = false,
+
+    pub fn init(lifecycle_id: ?types.ToolLifecycleId, stream: command_output_content.Stream, text: []u8) CommandOutputChunk {
+        if (lifecycle_id) |id| {
+            return .{
+                .turn_id = id.turn_id,
+                .step_id = id.step_id,
+                .call_id = id.call_id,
+                .text = text,
+                .stream = stream,
+                .has_lifecycle_id = true,
+            };
+        }
+        return .{
+            .text = text,
+            .stream = stream,
+        };
+    }
+
+    pub fn lifecycleId(self: CommandOutputChunk) ?types.ToolLifecycleId {
+        if (!self.has_lifecycle_id) return null;
+        return .{
+            .turn_id = self.turn_id,
+            .step_id = self.step_id,
+            .call_id = self.call_id,
+        };
+    }
 };
 
 pub const SteeringPresentationSnapshot = struct {
@@ -750,7 +781,7 @@ pub const PendingPermissionReview = struct {
     review: *const diff_mod.FileReview,
 };
 
-pub const FinalizationFailure = struct {
+const FinalizationFailure = struct {
     turn_id: u64,
     outcome: types.TurnPresentationOutcome,
 };
@@ -860,7 +891,7 @@ const HistoryPublicationResponse = union(enum) {
 
 /// A turn that starts again after a restart, and who wrote the message that
 /// opened it: the user, or another agent, such as a subagent's report.
-pub const RestartedPrompt = struct {
+const RestartedPrompt = struct {
     turn_id: u64,
     author: MessageAuthor,
 };
@@ -917,13 +948,29 @@ pub const WorkerEvent = union(enum) {
     finish_prompt: *const types.FinishedPrompt,
     session_grant: types.PermissionGrant,
     error_text: *const types.SemanticNotice,
-    /// A turn that can never recover hands the prompt back to the composer.
-    /// Owned by the event; the consumer frees it.
-    restore_failed_prompt: []u8,
-    /// A step-0 root definitive model-rejection wait cancelled with Esc hands
-    /// the original user prompt back to an empty composer. Owned by the event.
-    restore_cancelled_model_rejection_prompt: []u8,
+    /// A turn gave its prompt back to the composer: its session already left
+    /// the turn out, so the prompt is the person's alone. Owned by the event;
+    /// the consumer frees it.
+    prompt_given_back: GivenBackPrompt,
 };
+
+/// A prompt a turn gave back to the composer (`AgentRuntimeDeps.give_back_prompt`).
+pub const GivenBackPrompt = struct {
+    text: []u8,
+    /// The unsent input the session log keeps the prompt as, until the draft
+    /// file holds it; null when the session keeps no log.
+    input_id: ?u64 = null,
+    /// The session whose log keeps that input. The prompt goes back only to
+    /// that session's composer; another session leaves it in the log.
+    session_id: ?[]u8 = null,
+    /// Set when the turn kept the prompt too (`AgentRuntimeDeps.copy_prompt_back`):
+    /// the copy goes only to an empty composer, and one after a failure is
+    /// dropped when the person stopped the turn meanwhile.
+    copy: ?PromptCopy = null,
+};
+
+/// Why a turn gave back a copy of its prompt.
+pub const PromptCopy = enum { after_failure, after_cancel };
 
 /// Each event a push adds wakes the app's loop when it sleeps armed
 /// (`loop_wake.zig`), from this one place, so no push can skip the wake.
@@ -974,16 +1021,35 @@ pub const HeadSegmentScan = union(enum) {
 
 /// The longest model id a wait's pick keeps; a longer one is dropped with a
 /// trace, because a cut model id would name another model.
-pub const continue_model_max_bytes: usize = durable_model.max_bytes;
+const continue_model_max_bytes: usize = durable_model.max_bytes;
+
+/// The effort and speed the agent had when the person picked a model for its
+/// waiting request. The continued request runs with them, as the line that
+/// announces the pick says.
+pub const PickedSettings = struct {
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+
+    /// Gives `settings` the picked effort and speed. The effort was checked
+    /// against the model when the person chose it, so no launch mark stays.
+    pub fn applyTo(self: PickedSettings, settings: *AgentTurnSettings) void {
+        settings.effort = self.effort;
+        settings.effort_if_unlisted = null;
+        settings.fast_mode = self.fast_mode;
+        settings.ultrafast_mode = self.ultrafast_mode;
+    }
+};
 
 /// The provider and model a waiting request continues with, owned by the
 /// worker that received it.
-pub const ContinueSelection = struct {
+const ContinueSelection = struct {
     provider: model_provider.ProviderId = .gateway,
     model_len: usize = 0,
     model: [continue_model_max_bytes]u8 = undefined,
     /// Non-zero for a root/instance missing-model wait pick; 0 for subagents.
     wait_generation: u64 = 0,
+    settings: ?PickedSettings = null,
 
     pub fn modelText(self: *const ContinueSelection) []const u8 {
         return self.model[0..self.model_len];
@@ -999,7 +1065,7 @@ pub const MissingModelWaitInput = struct {
     gateway_team: ?[]const u8,
 };
 
-pub const MissingModelPick = struct {
+const MissingModelPick = struct {
     expected_generation: u64,
     provider: model_provider.ProviderId,
     credential_source: ?types.CredentialSource,
@@ -1071,7 +1137,7 @@ pub const CancelKeep = enum { kept_in_log, not_kept };
 
 /// How far a cancel of one turn reaches into what the turn waits on
 /// (`WorkerRuntime.cancelRunningTurn`).
-pub const CancelReach = enum {
+const CancelReach = enum {
     /// The turn's model call and its tools: the person's Esc.
     turn,
     /// Also declines the permission request the turn waits on.
@@ -1141,7 +1207,7 @@ pub const WorkerRuntime = struct {
     /// whether a later turn's rows follow a cancel's notice. Guarded by
     /// `worker_mutex`.
     last_begun_turn_id: u64 = 0,
-    active_tool_calls: collections.StringArrayMap(void) = .empty,
+    active_tool_calls: collections.StringArrayMap(u64) = .empty,
     /// Allocator used for active call IDs. Allocator handles are capabilities,
     /// not comparable identities; callers guarantee compatible ownership.
     active_tool_allocator: ?std.mem.Allocator = null,
@@ -1206,6 +1272,14 @@ pub const WorkerRuntime = struct {
     /// request; the request's recovery reads and clears it
     /// (`RequestRecovery.model_pick_flag`).
     recovery_model_picked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set while the worker's active request recovery waits for a sign-in
+    /// (`pushEvent` `.route_recovery_status`), and cleared when the wait ends
+    /// or `requestRecoveryContinue` / `requestRecoverySignInClosed` /
+    /// `requestRecoveryEnd` / `markBeganWork` answers it. Checked by
+    /// `agentWaitsForSignIn` and `drainEvents` so a sign-in that finishes
+    /// before a hidden instance's `.need_user` event drains still continues
+    /// that instance and never opens a second sign-in.
+    recovery_sign_in_waiting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set when the person answers a request that waits for them, and
     /// cleared when the main loop shows the worker's next recovery status, so
     /// a provider switch never reads an old wait on the status row while the
@@ -1890,6 +1964,7 @@ pub const WorkerRuntime = struct {
         // Do not queue a second answer while a root missing-model pick is being consumed.
         if (self.missingModelPickPendingLocked()) return;
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
     }
@@ -1915,6 +1990,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_sign_in_closed.store(true, .seq_cst);
     }
 
@@ -1923,6 +1999,7 @@ pub const WorkerRuntime = struct {
     /// was built for the old provider and never resends there. A request
     /// that is not waiting ignores it.
     pub fn requestRecoveryEnd(self: *WorkerRuntime) void {
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_end_requested.store(true, .seq_cst);
     }
 
@@ -1933,7 +2010,16 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
+    }
+
+    pub fn setRecoverySignInWaiting(self: *WorkerRuntime, waiting: bool) void {
+        self.recovery_sign_in_waiting.store(waiting, .seq_cst);
+    }
+
+    pub fn recoverySignInWaiting(self: *const WorkerRuntime) bool {
+        return self.recovery_sign_in_waiting.load(.seq_cst);
     }
 
     /// Whether the person answered a request that waited for them, and the
@@ -2269,14 +2355,6 @@ pub const WorkerRuntime = struct {
     fn joinsActiveTurnLocked(self: *const WorkerRuntime, prompt: QueuedPrompt) bool {
         if (!self.worker_processing or self.active_turn_id == 0 or self.switchHeldLocked()) return false;
         return prompt.delivery.activeTurnId() == self.active_turn_id;
-    }
-
-    /// How many messages from other agents wait in this queue, places held
-    /// for them included.
-    pub fn agentMessageCount(self: *WorkerRuntime) usize {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        return self.agentMessageCountLocked();
     }
 
     /// Holds a place in this queue for another agent's message that is on
@@ -4184,13 +4262,13 @@ pub const WorkerRuntime = struct {
 
     const ActiveToolTransition = union(enum) {
         none,
-        started: []u8,
+        started: struct { call_id: []u8, step_id: u64 },
         terminal: []const u8,
         clear,
 
         fn deinit(self: *ActiveToolTransition, alloc: std.mem.Allocator) void {
             switch (self.*) {
-                .started => |call_id| alloc.free(call_id),
+                .started => |started| alloc.free(started.call_id),
                 .none, .terminal, .clear => {},
             }
             self.* = .none;
@@ -4214,13 +4292,18 @@ pub const WorkerRuntime = struct {
                         self.active_tool_allocator = alloc;
                     }
                     try self.active_tool_calls.ensureUnusedCapacity(alloc, 1);
-                    break :blk .{ .started = try alloc.dupe(u8, started.id.call_id) };
+                    break :blk .{ .started = .{
+                        .call_id = try alloc.dupe(u8, started.id.call_id),
+                        .step_id = started.id.step_id,
+                    } };
                 },
-                .terminal => |terminal| if (terminal.id.turn_id == self.active_turn_id and
-                    self.active_tool_calls.contains(terminal.id.call_id))
-                    .{ .terminal = terminal.id.call_id }
-                else
-                    .none,
+                .terminal => |terminal| if (terminal.id.turn_id == self.active_turn_id) blk: {
+                    const active_step_id = self.active_tool_calls.get(terminal.id.call_id) orelse break :blk .none;
+                    break :blk if (active_step_id == terminal.id.step_id)
+                        .{ .terminal = terminal.id.call_id }
+                    else
+                        .none;
+                } else .none,
                 .turn_finished => |finished| if (finished.turn_id == self.active_turn_id) .clear else .none,
                 .provisional, .progress, .command_status => .none,
             },
@@ -4234,8 +4317,8 @@ pub const WorkerRuntime = struct {
     ) void {
         switch (transition) {
             .none => {},
-            .started => |call_id| {
-                self.active_tool_calls.putAssumeCapacity(call_id, {});
+            .started => |started| {
+                self.active_tool_calls.putAssumeCapacity(started.call_id, started.step_id);
             },
             .terminal => |call_id| {
                 const removed = self.active_tool_calls.fetchRemove(call_id) orelse return;
@@ -4257,7 +4340,7 @@ pub const WorkerRuntime = struct {
                     // no tool call of the step runs here, whatever the step.
                     .working => self.endToolPhaseLocked(),
                     // Text after a tool call's arguments still ends in that
-                    // call, so only the next step's ends the phase (#5590).
+                    // call, so only the next step's ends the phase.
                     .thinking, .generating => if (self.tool_phase_step_id != update.step_id) self.endToolPhaseLocked(),
                 }
             },
@@ -4346,8 +4429,9 @@ pub const WorkerRuntime = struct {
         self.turn_begins = count;
     }
 
-    /// What the turn waits for now, or null.
-    pub fn turnWait(self: *WorkerRuntime) ?wait.Wait {
+    /// What the turn waits for now, or null. `/trace` reads the same wait
+    /// from the snapshot (`StateSnapshot.turn_wait`).
+    fn turnWait(self: *WorkerRuntime) ?wait.Wait {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.turn_wait.current();
@@ -4450,6 +4534,14 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         return self.active_turn_id;
+    }
+
+    pub fn activeToolLifecycleId(self: *WorkerRuntime, call_id: []const u8) ?types.ToolLifecycleId {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.active_turn_id == 0 or call_id.len == 0) return null;
+        const step_id = self.active_tool_calls.get(call_id) orelse return null;
+        return .{ .turn_id = self.active_turn_id, .step_id = step_id, .call_id = call_id };
     }
 
     fn pendingFeedbackText(event: WorkerEvent) ?[]const u8 {
@@ -4684,7 +4776,18 @@ pub const WorkerRuntime = struct {
         @memcpy(selection.model[0..model.len], model);
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        selection.settings = self.pickedSettingsLocked();
         self.continue_selection = selection;
+    }
+
+    /// The effort and speed a pick made now continues with: the person's
+    /// choice has already set them on this worker.
+    fn pickedSettingsLocked(self: *const WorkerRuntime) PickedSettings {
+        return .{
+            .effort = self.agent_turn_settings.effort,
+            .fast_mode = self.agent_turn_settings.fast_mode,
+            .ultrafast_mode = self.agent_turn_settings.ultrafast_mode,
+        };
     }
 
     /// Takes the selection set above, for one continue: the worker forgets it,
@@ -4696,7 +4799,23 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         const selection = self.continue_selection orelse return null;
         self.continue_selection = null;
+        // The subagent's request continues on the pick's provider too.
+        self.activeTurnTakesPickLocked(selection.provider, selection.settings);
         return selection;
+    }
+
+    /// The request that takes a pick runs the rest of its turn with the
+    /// pick's effort and speed, so the turn context of each later step and
+    /// every reader of the active settings name what its requests use. Null
+    /// `provider` keeps the turn's own. Between turns nothing is active.
+    fn activeTurnTakesPickLocked(self: *WorkerRuntime, provider: ?model_provider.ProviderId, settings: ?PickedSettings) void {
+        const picked = settings orelse return;
+        if (self.active_agent_turn_settings) |*active| picked.applyTo(active);
+        if (self.active_turn_selection) |*selection| {
+            var turn: AgentTurnSettings = .{};
+            picked.applyTo(&turn);
+            selection.* = ActiveTurnSelection.init(provider orelse selection.provider, turn);
+        }
     }
 
     /// Registers a verified root/instance definitive `model_not_found` wait.
@@ -4805,6 +4924,7 @@ pub const WorkerRuntime = struct {
             .provider = pick.provider,
             .model_len = pick.model.len,
             .wait_generation = held.generation,
+            .settings = self.pickedSettingsLocked(),
         };
         @memcpy(selection.model[0..pick.model.len], pick.model);
         held.consumed = true;
@@ -4824,6 +4944,8 @@ pub const WorkerRuntime = struct {
         const selection = self.continue_selection orelse return null;
         self.continue_selection = null;
         if (selection.wait_generation != expected_generation) return null;
+        // A root pick stays on the turn's provider (`applyRootContinuedSelection`).
+        self.activeTurnTakesPickLocked(null, selection.settings);
         return selection;
     }
 
@@ -5907,6 +6029,29 @@ test "an answer to a waiting request stays unread until the next recovery status
     try std.testing.expect(runtime.recoveryAnswerUnread());
 }
 
+test "recoverySignInWaiting tracks a sign-in wait and clears on any recovery answer" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    try std.testing.expect(runtime.recoverySignInWaiting());
+    runtime.requestRecoveryContinue();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.requestRecoverySignInClosed();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.requestRecoveryEnd();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.markBeganWork();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+}
+
 test "a copied tool start keeps whether its arguments read" {
     const alloc = std.testing.allocator;
     const copy = try dupeToolLifecycleEvent(alloc, .{ .authoritative_started = .{
@@ -5964,8 +6109,8 @@ fn enqueueTestCompaction(alloc: std.mem.Allocator, runtime: *WorkerRuntime, turn
 }
 
 test "the queued work test helpers free what they made when an allocation fails" {
-    // From #6035's deep review: queueTestPrompt and the compaction tasks the
-    // tests built left their earlier copies when a later allocation failed.
+    // queueTestPrompt and the compaction tasks the tests build free their
+    // earlier copies when a later allocation fails.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             {
@@ -6054,9 +6199,8 @@ test "a stop of a running turn cancels it and keeps its cancel in the same locke
 }
 
 test "a ninth stop before its take never drops a stop that a take still reads (R2.4, D108)" {
-    // `tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn: the stops
-    // lived in eight places, and a ninth dropped the oldest, whose turn then
-    // began as if never stopped (#5232's review).
+    // `tests/tla/turn_cancel/TurnCancel.tla` StopReachesItsTurn: a ninth
+    // stop drops no older stop, so no turn begins as if never stopped.
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -6407,6 +6551,106 @@ fn discardQueuedPrompt(
         image_attachments.deleteUnreferencedImageSnapshots(prompt.images, retained_images);
     }
     freeQueuedPrompt(alloc, prompt);
+}
+
+test "a model pick for a waiting request carries the effort and speed the agent has then" {
+    var runtime = WorkerRuntime{};
+    runtime.active_turn_id = 3;
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("high");
+    runtime.agent_turn_settings.ultrafast_mode = true;
+    const gen = runtime.beginMissingModelWait(.{
+        .turn_id = 3,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    const root = (runtime.takeContinueSelectionForGeneration(gen) orelse return error.TestExpectedSelection).settings.?;
+    try std.testing.expectEqualStrings("high", root.effort.label());
+    try std.testing.expect(!root.fast_mode);
+    try std.testing.expect(root.ultrafast_mode);
+
+    // A subagent view's pick carries them the same way.
+    runtime.agent_turn_settings.fast_mode = true;
+    runtime.agent_turn_settings.ultrafast_mode = false;
+    runtime.setContinueSelection(.gateway, "gamma");
+    const view = (runtime.takeContinueSelection() orelse return error.TestExpectedSelection).settings.?;
+    try std.testing.expectEqualStrings("high", view.effort.label());
+    try std.testing.expect(view.fast_mode);
+    try std.testing.expect(!view.ultrafast_mode);
+}
+
+test "the request that takes a model pick runs the rest of its turn with the pick's effort and speed" {
+    var runtime = WorkerRuntime{};
+    runtime.active_turn_id = 3;
+    // The turn started on low and fast.
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("low");
+    runtime.agent_turn_settings.fast_mode = true;
+    runtime.setActiveAgentTurnSettings(runtime.agent_turn_settings);
+    runtime.setActiveTurnSelection(ActiveTurnSelection.init(.gateway, runtime.agent_turn_settings));
+    const gen = runtime.beginMissingModelWait(.{
+        .turn_id = 3,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .model = "alpha",
+        .account_id = null,
+        .gateway_team = null,
+    });
+    // The person picks beta with high and normal speed.
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("high");
+    runtime.agent_turn_settings.fast_mode = false;
+    try std.testing.expect(runtime.tryContinueMissingModelWait(.{
+        .expected_generation = gen,
+        .provider = .gateway,
+        .credential_source = .ai_gateway_api_key,
+        .account_id = null,
+        .gateway_team = null,
+        .model = "beta",
+    }));
+    // Until the request takes the pick, the turn runs as it started.
+    try std.testing.expectEqualStrings("low", runtime.activeTurnSelection().?.effort.label());
+    try std.testing.expect(runtime.effectiveAgentTurnSettings().fast_mode);
+
+    _ = runtime.takeContinueSelectionForGeneration(gen) orelse return error.TestExpectedSelection;
+    const root = runtime.activeTurnSelection().?;
+    try std.testing.expectEqualStrings("high", root.effort.label());
+    try std.testing.expect(!root.fast_mode);
+    try std.testing.expect(!root.ultrafast_mode);
+    const root_settings = runtime.effectiveAgentTurnSettings();
+    try std.testing.expectEqualStrings("high", root_settings.effort.label());
+    try std.testing.expect(!root_settings.fast_mode);
+
+    // A subagent view's pick, which can name another provider, applies the same way.
+    runtime.agent_turn_settings.effort = types.ReasoningEffort.literal("medium");
+    runtime.agent_turn_settings.fast_mode = true;
+    runtime.setContinueSelection(.codex, "gamma");
+    try std.testing.expectEqualStrings("high", runtime.activeTurnSelection().?.effort.label());
+    _ = runtime.takeContinueSelection() orelse return error.TestExpectedSelection;
+    const view = runtime.activeTurnSelection().?;
+    try std.testing.expectEqual(model_provider.ProviderId.codex, view.provider);
+    try std.testing.expectEqualStrings("medium", view.effort.label());
+    try std.testing.expect(view.fast_mode);
+    try std.testing.expect(!view.ultrafast_mode);
+    const view_settings = runtime.effectiveAgentTurnSettings();
+    try std.testing.expectEqualStrings("medium", view_settings.effort.label());
+    try std.testing.expect(view_settings.fast_mode);
+
+    // Between turns nothing is active, and a take makes nothing active.
+    runtime.clearActiveTurnSelection();
+    runtime.clearActiveAgentTurnSettings();
+    runtime.setContinueSelection(.gateway, "delta");
+    _ = runtime.takeContinueSelection() orelse return error.TestExpectedSelection;
+    try std.testing.expect(runtime.activeTurnSelection() == null);
+    try std.testing.expect(runtime.active_agent_turn_settings == null);
 }
 
 test "tryContinueMissingModelWait validates identity, rejects same/overlong/stale/repeated picks, and claims once" {
@@ -8029,7 +8273,7 @@ test "finish ownership handoff preserves allocator and filesystem ownership" {
     );
 }
 
-pub fn dupeSkillBindings(alloc: std.mem.Allocator, bindings: []const SkillBinding) ![]SkillBinding {
+fn dupeSkillBindings(alloc: std.mem.Allocator, bindings: []const SkillBinding) ![]SkillBinding {
     if (bindings.len == 0) return &.{};
     const copy = try alloc.alloc(SkillBinding, bindings.len);
     var filled: usize = 0;
@@ -8060,7 +8304,7 @@ pub fn freeSkillBindings(alloc: std.mem.Allocator, bindings: []SkillBinding) voi
     if (bindings.len > 0) alloc.free(bindings);
 }
 
-pub fn dupeSkillDisplaySpans(alloc: std.mem.Allocator, spans: []const SkillDisplaySpan) ![]SkillDisplaySpan {
+fn dupeSkillDisplaySpans(alloc: std.mem.Allocator, spans: []const SkillDisplaySpan) ![]SkillDisplaySpan {
     if (spans.len == 0) return &.{};
     const copy = try alloc.alloc(SkillDisplaySpan, spans.len);
     var filled: usize = 0;
@@ -8096,7 +8340,7 @@ pub fn freeSkillDisplaySpans(alloc: std.mem.Allocator, spans: []SkillDisplaySpan
 }
 
 test "skill copies free what they copied when an allocation fails" {
-    // From #5779's deep review: a failed path copy left its name's copy.
+    // A failed path copy frees its name's copy.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             const bindings = [_]SkillBinding{
@@ -8123,19 +8367,21 @@ test "skill copies free what they copied when an allocation fails" {
 }
 
 test "a command output event's copy frees what it copied when an allocation fails" {
-    // From #5779's deep review: a failed text copy left the call id's copy.
+    // A failed text copy frees the call id's copy.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
-            const event: WorkerEvent = .{ .command_output = .{
-                .lifecycle_id = .{ .turn_id = 4, .call_id = "call-1" },
-                .stream = .stderr,
-                .text = @constCast("line\n"),
-            } };
+            const event: WorkerEvent = .{ .command_output = CommandOutputChunk.init(
+                .{ .turn_id = 4, .step_id = 9, .call_id = "call-1" },
+                .stderr,
+                @constCast("line\n"),
+            ) };
             const copy = try dupeWorkerEvent(alloc, event);
             defer freeWorkerEvent(alloc, copy);
             const chunk = copy.command_output;
-            try std.testing.expectEqual(@as(u64, 4), chunk.lifecycle_id.?.turn_id);
-            try std.testing.expectEqualStrings("call-1", chunk.lifecycle_id.?.call_id);
+            const copied_id = chunk.lifecycleId().?;
+            try std.testing.expectEqual(@as(u64, 4), copied_id.turn_id);
+            try std.testing.expectEqual(@as(u64, 9), copied_id.step_id);
+            try std.testing.expectEqualStrings("call-1", copied_id.call_id);
             try std.testing.expectEqual(command_output_content.Stream.stderr, chunk.stream);
             try std.testing.expectEqualStrings("line\n", chunk.text);
         }
@@ -8224,6 +8470,7 @@ fn dupeDiffEntryPayload(alloc: std.mem.Allocator, payload: diff_mod.DiffEntryPay
             .content = content,
             .lifecycle_id = .{
                 .turn_id = source.lifecycle_id.turn_id,
+                .step_id = source.lifecycle_id.step_id,
                 .call_id = call_id,
             },
         };
@@ -8254,16 +8501,13 @@ fn dupeContextCompaction(alloc: std.mem.Allocator, value: ContextCompaction) !Co
 }
 
 fn dupeCommandOutputChunk(alloc: std.mem.Allocator, chunk: CommandOutputChunk) !CommandOutputChunk {
-    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycle_id) |id| .{
+    const lifecycle_id: ?types.ToolLifecycleId = if (chunk.lifecycleId()) |id| .{
         .turn_id = id.turn_id,
+        .step_id = id.step_id,
         .call_id = try alloc.dupe(u8, id.call_id),
     } else null;
     errdefer if (lifecycle_id) |id| alloc.free(id.call_id);
-    return .{
-        .lifecycle_id = lifecycle_id,
-        .stream = chunk.stream,
-        .text = try alloc.dupe(u8, chunk.text),
-    };
+    return CommandOutputChunk.init(lifecycle_id, chunk.stream, try alloc.dupe(u8, chunk.text));
 }
 
 pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEvent {
@@ -8300,6 +8544,7 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .command_output => |chunk| .{ .command_output = try dupeCommandOutputChunk(alloc, chunk) },
         .command_output_complete => |lifecycle_id| .{ .command_output_complete = if (lifecycle_id) |id| .{
             .turn_id = id.turn_id,
+            .step_id = id.step_id,
             .call_id = try alloc.dupe(u8, id.call_id),
         } else null },
         .tool_lifecycle => |lifecycle| .{
@@ -8312,8 +8557,18 @@ pub fn dupeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) !WorkerEven
         .finish_prompt => |finished| .{ .finish_prompt = try boxOrFree(alloc, try types.dupeFinishedPrompt(alloc, finished.*), types.freeFinishedPrompt) },
         .session_grant => |grant| .{ .session_grant = try types.dupePermissionGrant(alloc, grant) },
         .error_text => |notice| .{ .error_text = try boxOrFree(alloc, try types.dupeSemanticNotice(alloc, notice.*), types.freeSemanticNotice) },
-        .restore_failed_prompt => |text| .{ .restore_failed_prompt = try alloc.dupe(u8, text) },
-        .restore_cancelled_model_rejection_prompt => |text| .{ .restore_cancelled_model_rejection_prompt = try alloc.dupe(u8, text) },
+        .prompt_given_back => |given| .{ .prompt_given_back = try dupeGivenBackPrompt(alloc, given) },
+    };
+}
+
+fn dupeGivenBackPrompt(alloc: std.mem.Allocator, given: GivenBackPrompt) !GivenBackPrompt {
+    const text = try alloc.dupe(u8, given.text);
+    errdefer alloc.free(text);
+    return .{
+        .text = text,
+        .input_id = given.input_id,
+        .session_id = if (given.session_id) |id| try alloc.dupe(u8, id) else null,
+        .copy = given.copy,
     };
 }
 
@@ -8338,7 +8593,7 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
         .api_status_text => |text| alloc.free(text),
         .credential_refreshed => |credential| freeBox(alloc, credential, freeCredential),
         .command_output => |chunk| {
-            if (chunk.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+            if (chunk.lifecycleId()) |id| alloc.free(@constCast(id.call_id));
             alloc.free(chunk.text);
         },
         .command_output_complete => |lifecycle_id| {
@@ -8352,8 +8607,10 @@ pub fn freeWorkerEvent(alloc: std.mem.Allocator, event: WorkerEvent) void {
             types.freePermissionGrant(alloc, grant);
         },
         .error_text => |notice| freeBox(alloc, notice, types.freeSemanticNotice),
-        .restore_failed_prompt => |text| alloc.free(text),
-        .restore_cancelled_model_rejection_prompt => |text| alloc.free(text),
+        .prompt_given_back => |given| {
+            alloc.free(given.text);
+            if (given.session_id) |id| alloc.free(id);
+        },
         else => {},
     }
 }
@@ -8372,8 +8629,10 @@ pub fn dupeToolLifecycleEvent(
             errdefer if (arguments_json) |value| alloc.free(value);
             const cancelled_summary = if (started.cancelled_summary) |value| try alloc.dupe(u8, value) else null;
             errdefer if (cancelled_summary) |value| alloc.free(value);
+            const target = if (started.target) |value| try alloc.dupe(u8, value) else null;
+            errdefer if (target) |value| alloc.free(value);
             break :blk .{ .provisional = .{
-                .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = started.id.turn_id, .step_id = started.id.step_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
                 .tool_name = tool_name,
                 .activity_kind = started.activity_kind,
@@ -8382,6 +8641,8 @@ pub fn dupeToolLifecycleEvent(
                 .provider_executed = started.provider_executed,
                 .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
+                .target = target,
+                .toolbox_entry = started.toolbox_entry,
             } };
         },
         .authoritative_started => |started| blk: {
@@ -8412,7 +8673,7 @@ pub fn dupeToolLifecycleEvent(
             const hint = try alloc.dupe(u8, started.mcp_server_hint);
             errdefer alloc.free(hint);
             break :blk .{ .authoritative_started = .{
-                .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = started.id.turn_id, .step_id = started.id.step_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
                 .reconciles_provisional_call_id = alias,
                 .tool_name = tool_name,
@@ -8434,7 +8695,7 @@ pub fn dupeToolLifecycleEvent(
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, progress.text);
             break :blk .{ .progress = .{
-                .id = .{ .turn_id = progress.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = progress.id.turn_id, .step_id = progress.id.step_id, .call_id = call_id },
                 .text = text,
             } };
         },
@@ -8443,7 +8704,7 @@ pub fn dupeToolLifecycleEvent(
             errdefer alloc.free(call_id);
             const text = try alloc.dupe(u8, status.text);
             break :blk .{ .command_status = .{
-                .id = .{ .turn_id = status.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = status.id.turn_id, .step_id = status.id.step_id, .call_id = call_id },
                 .text = text,
             } };
         },
@@ -8467,7 +8728,7 @@ pub fn dupeToolLifecycleEvent(
             const resolved_path = if (terminal.resolved_path) |path| try alloc.dupe(u8, path) else null;
             errdefer if (resolved_path) |path| alloc.free(path);
             break :blk .{ .terminal = .{
-                .id = .{ .turn_id = terminal.id.turn_id, .call_id = call_id },
+                .id = .{ .turn_id = terminal.id.turn_id, .step_id = terminal.id.step_id, .call_id = call_id },
                 .outcome = .{
                     .kind = terminal.outcome.kind,
                     .summary = summary,
@@ -8493,6 +8754,7 @@ pub fn freeToolLifecycleEvent(
             if (started.tool_name) |name| alloc.free(@constCast(name));
             if (started.arguments_json) |arguments_json| alloc.free(@constCast(arguments_json));
             if (started.cancelled_summary) |summary| alloc.free(@constCast(summary));
+            if (started.target) |target| alloc.free(@constCast(target));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .authoritative_started => |started| {
@@ -9742,6 +10004,50 @@ test "sequential tool lifecycle does not inspect compatible allocator context id
     try std.testing.expect(runtime.active_tool_calls.contains("call_second"));
 }
 
+test "activeToolLifecycleId tracks step_id across repeated call ids and ignores stale step terminals" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "web_search",
+        .activity_kind = .read,
+    } } });
+    const step1 = runtime.activeToolLifecycleId("same").?;
+    try std.testing.expectEqual(@as(u64, 41), step1.turn_id);
+    try std.testing.expectEqual(@as(u64, 10), step1.step_id);
+    try std.testing.expectEqualStrings("same", step1.call_id);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "done" },
+    } } });
+    try std.testing.expect(runtime.activeToolLifecycleId("same") == null);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .authoritative_started = .{
+        .id = .{ .turn_id = 41, .step_id = 11, .call_id = "same" },
+        .reconciles_provisional_call_id = "fx_stream_1",
+        .tool_name = "web_search",
+        .activity_kind = .read,
+    } } });
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 10, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "stale" },
+    } } });
+    const step2 = runtime.activeToolLifecycleId("same").?;
+    try std.testing.expectEqual(@as(u64, 11), step2.step_id);
+
+    try runtime.pushEvent(alloc, .{ .tool_lifecycle = &.{ .terminal = .{
+        .id = .{ .turn_id = 41, .step_id = 11, .call_id = "same" },
+        .outcome = .{ .kind = .completed, .summary = "done 2" },
+    } } });
+    try std.testing.expect(runtime.activeToolLifecycleId("same") == null);
+}
+
 test "tool lifecycle decides whether interactive steering interrupts immediately" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -9883,9 +10189,6 @@ test "steering during a tool-producing step asks the coming tool to yield" {
     try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
 }
 
-// From #6039's deep review (FXC-4659): a steer typed after the next step took its steering and before that step
-// left the tools phase waited for a tool that no longer ran, so it neither stopped the step's PreCompact hook nor
-// joined its request.
 test "steering that waited for a step's tools cuts the turn short once a phase ends the tools phase" {
     const alloc = std.testing.allocator;
     const Ending = struct { name: []const u8, step_id: u64, phase: types.TurnPhase };
@@ -9937,9 +10240,6 @@ test "an image steer that waited for a step's tools ends the turn to run next on
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
 
-// From #6478's deep review (FXC-4720): a reply that ended the tools phase as it finished asked the turn to stop for
-// the steer that waited, and the boundary right after the reply then took nothing while that cancel stood, so the
-// steer ran as a turn of its own.
 test "a boundary after the tools phase ended takes the steer that waited and spends the cancel it asked for" {
     const alloc = std.testing.allocator;
     for ([_]SteeringBoundaryKind{ .model, .finalizing }) |kind| {
@@ -10005,8 +10305,6 @@ test "the person's cancel after a steer's own still ends the turn at a boundary 
     }
 }
 
-// From #6580's deep review (FXC-4793): on a turn's last step nothing settled the cancel the tools phase's end asked
-// for, so it stopped the finished reply's Stop hooks and turned the reply into a failure or an interruption.
 test "a release after the tools phase ended spends the cancel it asked for and keeps the prompt queued" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |image| {
@@ -10073,7 +10371,7 @@ test "a phase that ends the tools phase leaves mail and a step's own text after 
     runtime.active_turn_id = 41;
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
 
-    // Text the model writes after a tool call's arguments still ends in that call (#5590).
+    // Text the model writes after a tool call's arguments still ends in that call.
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer during the tool call", "model"));
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .generating } });
     try std.testing.expectEqual(@as(?u64, 7), runtime.tool_phase_step_id);
@@ -14841,8 +15139,8 @@ fn makePromptWithHistory(alloc: std.mem.Allocator, text: []const u8, earlier: []
 }
 
 test "the test prompt helpers free what they made when an allocation fails" {
-    // From #5973's deep review: makePrompt and makePromptWithHistory left
-    // their earlier copies when a later allocation failed.
+    // makePrompt and makePromptWithHistory free their earlier copies when a
+    // later allocation fails.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn run(alloc: std.mem.Allocator) !void {
             const plain = try makePrompt(alloc, "hello", "model");
@@ -16531,7 +16829,7 @@ test "eb03: admitPrompt OOM rolls back accepted input and popQueuedSteerForEdit 
     try std.testing.expectEqual(@as(?u64, 202), runtime.queued_prompts.items[0].input_id);
 }
 
-test "FXC-4084: a prompt recorded before the worker keeps its one record through admission, and a refusal leaves it to the caller" {
+test "a prompt recorded before the worker keeps its one record through admission, and a refusal leaves it to the caller" {
     const alloc = std.testing.allocator;
     const HookState = struct {
         next_id: u64 = 300,

@@ -9,8 +9,12 @@ const vt_emulator = @import("../../core/terminal/engine.zig");
 /// how much work a measure does without reading a clock (`RULES.md` R7.3).
 threadlocal var test_measure_steps: usize = 0;
 
+pub fn measureStepsForTest() usize {
+    return test_measure_steps;
+}
+
 /// Tests turn this off to measure a run of tabs at the row's last column one
-/// tab at a time, so a test can compare the two (FXC-4178).
+/// tab at a time, so a test can compare the two.
 threadlocal var test_skip_tab_runs: bool = true;
 
 /// Where a run of tabs that reached the row's last column ends: the tabs
@@ -199,6 +203,25 @@ pub fn visualRowsForLine(text: []const u8, cols: u16) u16 {
     while (i < text.len) {
         if (builtin.is_test) test_measure_steps += 1;
         const ch = text[i];
+        if (ch >= 0x20 and ch <= 0x7e) {
+            const end = asciiRunEnd(text, i);
+            if (end > i) {
+                var remaining = end - i;
+                while (remaining > 0) {
+                    if (display_width.shouldWrapAt(col, 1, cols)) {
+                        col = 1;
+                        rows += 1;
+                    }
+                    const room: usize = @as(usize, cols) + 1 - col;
+                    const take = @min(remaining, room);
+                    col += @intCast(take);
+                    remaining -= take;
+                }
+                wrote_on_current_row = true;
+                i = end;
+                continue;
+            }
+        }
         if (ch == 0x1b) {
             i = display_width.ansiSequenceEnd(text, i);
             continue;
@@ -288,11 +311,6 @@ fn engineRows(bytes: []const u8, cols: u16) !u16 {
     return @max(stats.max_row_touched, 1);
 }
 
-// From #5701's ship gate: the measure kept the column of a tab at a full row
-// past the row's end, so it gave the character after the tab a row of its
-// own. fx's terminal engine, as xterm, keeps such a tab on the row's last
-// column, and the character after it draws there, so the transcript painter
-// found fewer rows than it measured and ended fx with AnsiBandOverflow.
 test "the measure counts the rows that fx's terminal engine draws for tabs" {
     const alloc = std.testing.allocator;
     const leads = [_][]const u8{ "a", "\u{754c}", "a\u{301}" };
@@ -304,7 +322,7 @@ test "the measure counts the rows that fx's terminal engine draws for tabs" {
         // The leads put the tab before, at, and past a row's end.
         const counts = [_]usize{ 0, 1, cols_usize - 1, cols_usize, cols_usize + 1, 2 * cols_usize - 1, 2 * cols_usize, 2 * cols_usize + 1 };
         for (leads) |lead| for (counts) |count| for (tails) |tail| {
-            // At one column no row holds a wide character (FXC-3620).
+            // At one column no row holds a wide character.
             const wide = std.mem.find(u8, lead, "\u{754c}") != null or std.mem.find(u8, tail, "\u{754c}") != null;
             if (cols == 1 and wide) continue;
             text.clearRetainingCapacity();
@@ -321,11 +339,6 @@ test "the measure counts the rows that fx's terminal engine draws for tabs" {
     }
 }
 
-// From #5540's deep review (FXC-3989): the reply wrap writes a tab as spaces,
-// so after a full row a tab writes nothing and the next character starts the
-// next row. No character is lost, and the wrap's rows draw as measured in
-// every terminal, though a raw tab there keeps the next character on the full
-// row (the test above).
 test "the reply wrap's rows for a tab past the row's end draw as measured" {
     const alloc = std.testing.allocator;
     const one_column = try assistant_wrap.wrapAssistantText(alloc, "a\tx", 1);
@@ -510,8 +523,8 @@ fn expectTabRunSkipKeepsMeasures(text: []const u8, cols: u16) !void {
     try std.testing.expectEqualDeep(results[1], results[0]);
 }
 
-// From #5818's deep review (FXC-4178): the measures stepped one tab at a time
-// at the row's last column, where a tab moves no column.
+// At the row's last column a tab moves no column, so the measures step over
+// a run of tabs there at once.
 test "a measure steps over a run of tabs at the row's last column at once" {
     const alloc = std.testing.allocator;
     const Measure = enum { walk, skip_rows, rows };
@@ -538,7 +551,7 @@ test "a measure steps over a run of tabs at the row's last column at once" {
     };
 }
 
-// From #5818's deep review (FXC-4178): the runs here start at each column near
+// The runs here start at each column near
 // the row's end, and at a cursor already past it, and reach and pass it.
 test "a measure gives the same result with the tab-run skip as one tab at a time" {
     const alloc = std.testing.allocator;
@@ -580,4 +593,33 @@ test "seeded texts with tab runs measure the same with the tab-run skip as one t
         errdefer std.debug.print("{d} columns: {f}\n", .{ cols, std.zig.fmtString(text.items) });
         try expectTabRunSkipKeepsMeasures(text.items, cols);
     }
+}
+
+test "long reply burst: visualRowsForLine steps over printable ASCII runs in O(runs)" {
+    const alloc = std.testing.allocator;
+    const plain = try alloc.alloc(u8, 1000);
+    defer alloc.free(plain);
+    @memset(plain, 'a');
+
+    const before_plain = test_measure_steps;
+    const plain_rows = visualRowsForLine(plain, 80);
+    const plain_steps = test_measure_steps - before_plain;
+    try std.testing.expectEqual(@as(u16, 13), plain_rows);
+    try std.testing.expect(plain_steps < 16);
+
+    const styled = "\x1b[32m" ++ text_utils.repeat("x", 120) ++ "\x1b[0m" ++ text_utils.repeat("y", 120);
+    const before_styled = test_measure_steps;
+    const styled_rows = visualRowsForLine(styled, 80);
+    const styled_steps = test_measure_steps - before_styled;
+    try std.testing.expectEqual(@as(u16, 3), styled_rows);
+    try std.testing.expect(styled_steps < 16);
+
+    // Keycap sequences, wide runes, combining marks, and exact-margin wraps
+    // keep exact column geometry.
+    try std.testing.expectEqual(@as(u16, 1), visualRowsForLine(text_utils.repeat("a", 80), 80));
+    try std.testing.expectEqual(@as(u16, 2), visualRowsForLine(text_utils.repeat("a", 81), 80));
+    try std.testing.expectEqual(@as(u16, 2), visualRowsForLine("aaa#\u{fe0f}\u{20e3}", 4));
+    try std.testing.expectEqual(@as(u16, 1), visualRowsForLine("aa#\u{fe0f}\u{20e3}", 4));
+    try std.testing.expectEqual(@as(u16, 1), visualRowsForLine("ab\u{301}cd", 4));
+    try std.testing.expectEqual(@as(u16, 2), visualRowsForLine("abc\u{65e5}", 4));
 }

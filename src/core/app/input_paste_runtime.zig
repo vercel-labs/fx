@@ -167,7 +167,7 @@ pub const compact_menu_paste_notice = "paste not added while a menu is open; pas
 /// What fx says when a paste for `owner`, which takes no text, is dropped.
 /// The notice for a paste over a decision that stopped before its end marker:
 /// its quarantine holds every decision until the marker comes, and a new
-/// paste brings one (vercel-labs/fx/163, vercel-labs/fx/177).
+/// paste brings one.
 pub const decision_paste_open_notice = "A paste is still open. Paste again to finish it.";
 
 pub fn droppedPasteNotice(owner: paste_framing.Owner) []const u8 {
@@ -247,8 +247,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
 
         /// Whether a screen that shows a decision holds the keys: a key there
         /// answers, approves, denies, or confirms something, so a paste never
-        /// does (`paste_framing.LateRest`). This is the one list
-        /// (vercel-labs/fx#6281 review B3):
+        /// does (`paste_framing.LateRest`). This is the one list:
         /// - an approval prompt, for a command or a file (an amendment is
         ///   free text);
         /// - a question prompt on a choice (its free-text answer is text);

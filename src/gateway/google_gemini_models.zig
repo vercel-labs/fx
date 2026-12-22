@@ -1146,7 +1146,7 @@ fn expectRefusedListWiped(body: []const u8) !void {
     try scan.expectWiped();
 }
 
-test "FXC-4107: a live list page that quotes a secret gives back wiped every block of its parse" {
+test "a live list page that quotes a secret gives back wiped every block of its parse" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // Escaped, the secret is only in the copies the parse decodes, here the
     // name of a model the catalog leaves out.

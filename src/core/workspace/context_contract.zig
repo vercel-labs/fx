@@ -96,7 +96,7 @@ pub const ProviderError = Allocator.Error || error{
     WriteFailed,
 };
 
-pub const GatheredContribution = struct {
+const GatheredContribution = struct {
     provider_id: []u8,
     content: []u8,
 };
@@ -810,7 +810,7 @@ fn appendDupedStrings(alloc: Allocator, destination: *std.ArrayList([]u8), strin
     }
 }
 
-pub const contract_name = "fx.shared_model_context.v1";
+const contract_name = "fx.shared_model_context.v1";
 
 pub const Fragment = enum {
     workspace_identity,
@@ -846,7 +846,7 @@ pub const Fragment = enum {
     }
 };
 
-pub const EntryPoint = enum {
+const EntryPoint = enum {
     interactive,
     ask,
     acp,
@@ -862,7 +862,7 @@ pub const EntryPoint = enum {
     }
 };
 
-pub const DriftStatus = enum {
+const DriftStatus = enum {
     intentional,
     temporary,
 
@@ -874,7 +874,7 @@ pub const DriftStatus = enum {
     }
 };
 
-pub const EntrypointInventory = struct {
+const EntrypointInventory = struct {
     entrypoint: EntryPoint,
     assembly_path: []const u8,
     static_context: []const u8,
@@ -943,7 +943,7 @@ const current_inventory = [_]EntrypointInventory{
     },
 };
 
-pub fn requiredFragments() []const Fragment {
+fn requiredFragments() []const Fragment {
     return required_fragments[0..];
 }
 
@@ -951,7 +951,7 @@ pub fn inventory() []const EntrypointInventory {
     return current_inventory[0..];
 }
 
-pub fn writeMinimumContractSnapshot(writer: *std.Io.Writer) !void {
+fn writeMinimumContractSnapshot(writer: *std.Io.Writer) !void {
     try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("required_fragments:\n");
     for (requiredFragments()) |fragment| {
@@ -959,7 +959,7 @@ pub fn writeMinimumContractSnapshot(writer: *std.Io.Writer) !void {
     }
 }
 
-pub fn writeEntrypointInventorySnapshot(writer: *std.Io.Writer) !void {
+fn writeEntrypointInventorySnapshot(writer: *std.Io.Writer) !void {
     try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll("entrypoints:\n");
     for (inventory()) |item| {
@@ -975,7 +975,7 @@ pub fn writeEntrypointInventorySnapshot(writer: *std.Io.Writer) !void {
     }
 }
 
-pub fn writeEntrypointLayoutSnapshot(writer: *std.Io.Writer) !void {
+fn writeEntrypointLayoutSnapshot(writer: *std.Io.Writer) !void {
     try fmt_rt.print(writer, "contract: {s}\n", .{contract_name});
     try writer.writeAll(
         \\model_visible_layout:
