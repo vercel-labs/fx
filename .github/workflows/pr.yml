@@ -4081,11 +4081,9 @@ jobs:
           version: "0.17.1"
           cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}
 
-      # Linux script-tests runs the full test_macos_signing and test_signed_macos
-      # suites; macOS runs the bash 3.2 signing script tests once on shard 0.
       - name: Test signing and release routing
         if: matrix.shard == 0
-        run: python3 -m unittest scripts.tests.test_macos_signing.MacosSigningScriptTests -q
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q
 
       - name: Run unit tests
         shell: bash

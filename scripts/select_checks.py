@@ -138,36 +138,43 @@ MACOS_SKIP_ALLOWLIST = (
     "RULES.md",
     "THIRD_PARTY_NOTICES.md",
     # GitHub metadata and non-pr.yml workflows/actions that no pr.yml macOS job
-    # reads (pr.yml, setup-zig, save-zig-cache, and binary-size-report stay off
-    # this list).
+    # reads (omits pr.yml, setup-zig, save-zig-cache, binary-size-report,
+    # release-draft/, and every workflow/action read by test_macos_signing.py).
     ".github/CODEOWNERS",
     ".github/ISSUE_TEMPLATE/",
     ".github/pull_request_template.md",
-    ".github/release-draft/",
     ".github/actions/pgso-bisect-plan/",
     ".github/actions/pgso-bisect-probe/",
-    ".github/actions/setup-llvm/",
-    ".github/actions/setup-pgso/",
     ".github/workflows/cdn-backfill.yml",
-    ".github/workflows/dev.yml",
     ".github/workflows/maintenance.yml",
-    ".github/workflows/nightly.yml",
     ".github/workflows/pgso-bisect.yml",
     ".github/workflows/pgso-bisect-round.yml",
-    ".github/workflows/pgso-linux-arm64.yml",
-    ".github/workflows/pgso-linux-x86_64.yml",
-    ".github/workflows/pgso-macos-arm64.yml",
-    ".github/workflows/publish-libfx.yml",
-    ".github/workflows/receive-pgso.yml",
-    ".github/workflows/receive-release-pgso.yml",
-    ".github/workflows/release.yml",
     ".github/workflows/release-dry-run.yml",
-    ".github/workflows/sign-macos-arm64-from-run.yml",
-    # PGSO pipeline and signed-macOS comparison tooling (none read by pr.yml
-    # macOS jobs; macos-unit runs only MacosSigningScriptTests).
-    "scripts/pgso/",
+    # PGSO scripts and tests not imported by test_signed_macos.py (which
+    # macos-unit shard 0 runs). Omits scripts/pgso/{__init__,ir_cold_pre_minsize,
+    # linux,macos,model,outliner_suffix,pipeline,platforms,profile_supplement,
+    # qualify,runner,toolchain}.py and scripts/compare_signed_macos.py.
+    "scripts/pgso/tests/",
+    "scripts/pgso/workloads/",
+    "scripts/pgso/README.md",
+    "scripts/pgso/__main__.py",
+    "scripts/pgso/addon.py",
+    "scripts/pgso/behavior_parts.py",
+    "scripts/pgso/collect-crash-reports.sh",
+    "scripts/pgso/corpus.json",
+    "scripts/pgso/corpus.py",
+    "scripts/pgso/distributed.py",
+    "scripts/pgso/ir_merge_similar.py",
+    "scripts/pgso/ir_size.py",
+    "scripts/pgso/nightly_bisect.py",
+    "scripts/pgso/parallel.py",
+    "scripts/pgso/parallel_measure.py",
+    "scripts/pgso/parallel_native.py",
+    "scripts/pgso/repository_copy.py",
+    "scripts/pgso/shard-weights.json",
+    "scripts/pgso/stale.py",
+    "scripts/pgso/unit_tests.py",
     "scripts/pgso_size_estimate.py",
-    "scripts/compare_signed_macos.py",
     # Release, cache, and maintenance scripts not read by any macOS job.
     "scripts/release_artifact.py",
     "scripts/release_dry_run.py",
@@ -209,7 +216,8 @@ MACOS_SKIP_ALLOWLIST = (
     "scripts/count_baseline.py",
     "scripts/test_sleep_baseline.json",
     # Script tests run only on Linux (omits __init__.py, workflow_text.py,
-    # test_macos_signing.py, test_binary_size.py, and selector/gate tests).
+    # test_macos_signing.py, test_signed_macos.py, test_binary_size.py, and
+    # selector/gate tests).
     "scripts/tests/ci_modules.txt",
     "scripts/tests/test_arch_move.py",
     "scripts/tests/test_build_fuzz_extra_input.py",
@@ -258,7 +266,6 @@ MACOS_SKIP_ALLOWLIST = (
     "scripts/tests/test_sdk_package_sizes.py",
     "scripts/tests/test_shell_paths.py",
     "scripts/tests/test_shellcheck_list.py",
-    "scripts/tests/test_signed_macos.py",
     "scripts/tests/test_themes.py",
     "scripts/tests/test_tla_auth_check.py",
     "scripts/tests/test_tla_verdict_tables.py",
@@ -270,6 +277,33 @@ MACOS_SKIP_ALLOWLIST = (
     "scripts/tests/test_zig_cache_prune.py",
     "scripts/tests/test_zig_imports.py",
     "scripts/tests/test_zig_verbose.py",
+    # Benchmark Python and Markdown files read by no macOS job (listed by name;
+    # omits benchmarks/session_list_fixture.py executed by tests/e2e/cli.test.ts,
+    # benchmarks/*.zig compiled by build.zig, and .ts/.js/.sh scanned by
+    # tests/e2e/tmux-helpers.test.ts).
+    "benchmarks/agent-capacity.md",
+    "benchmarks/agent_capacity.py",
+    "benchmarks/agent_capacity_test.py",
+    "benchmarks/check_budgets.py",
+    "benchmarks/check_budgets_test.py",
+    "benchmarks/first_frame.py",
+    "benchmarks/first_frame_test.py",
+    "benchmarks/long-turn-memory.md",
+    "benchmarks/long_turn_memory.py",
+    "benchmarks/long_turn_memory_test.py",
+    "benchmarks/mcp_tools_ready.py",
+    "benchmarks/mcp_tools_ready_test.py",
+    "benchmarks/process_state.py",
+    "benchmarks/ps_deadline_test.py",
+    "benchmarks/resume_first_page.py",
+    "benchmarks/resume_first_page_stress.py",
+    "benchmarks/session_list_pages.py",
+    "benchmarks/session_list_pages_test.py",
+    "benchmarks/shell_command_overhead.py",
+    "benchmarks/shell_command_overhead_test.py",
+    "benchmarks/startup_saved_sessions.py",
+    "benchmarks/startup_saved_sessions_test.py",
+    "benchmarks/summarize.py",
     # Non-code TLA+ index (omits mcp_host/, drivers/, and .sh/.ts files scanned
     # by tests/e2e/tmux-helpers.test.ts).
     "tests/tla/README.md",
@@ -315,11 +349,6 @@ def is_macos_skip_allowed(path: str) -> bool:
     if starts_with(path, MACOS_SKIP_ALLOWLIST):
         return True
     if posixpath.basename(path) in ALWAYS_GUIDE_NAMES:
-        return True
-    # Benchmarks Python/Markdown files are never compiled by build.zig (`test`
-    # compiles benchmarks/*.zig) and never scanned by tests/e2e/tmux-helpers.test.ts
-    # (which scans .js/.ts/.sh).
-    if path.startswith("benchmarks/") and path.endswith((".py", ".md")):
         return True
     # Boundary and static check shell scripts run only in Linux static/shellcheck.
     if path.startswith("scripts/check-") and "/" not in path[len("scripts/") :] and path.endswith(".sh"):

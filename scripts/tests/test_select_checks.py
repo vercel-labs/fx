@@ -468,10 +468,9 @@ class MacosAllowlistSkipTests(unittest.TestCase):
     def test_only_allowed_files_skip_macos(self) -> None:
         cases = (
             ["scripts/pgso/ir_size.py", "scripts/pgso/tests/test_ir_size.py"],
-            ["scripts/pgso/outliner_suffix.py", "scripts/pgso/pipeline.py", "scripts/pgso/runner.py"],
-            ["scripts/compare_signed_macos.py", "scripts/pgso/macos.py", "scripts/tests/test_child_process.py"],
-            [".github/workflows/pgso-macos-arm64.yml", ".github/release-draft/release.yml", "scripts/pgso/stale.py"],
-            [".github/workflows/release.yml", "scripts/release_guard.py", "scripts/tests/test_release_guard.py"],
+            ["scripts/pgso/unit_tests.py", "scripts/pgso/stale.py", "scripts/pgso/parallel_native.py"],
+            ["scripts/pgso/README.md", "scripts/pgso/workloads/lib/harness.ts", "scripts/tests/test_child_process.py"],
+            [".github/workflows/maintenance.yml", ".github/workflows/release-dry-run.yml", "scripts/release_guard.py"],
             ["docs/architecture.md", "README.md", "CONTRIBUTING.md", "src/core/AGENTS.md", "src/core/recovery/LAWS.md"],
             ["benchmarks/check_budgets.py", "benchmarks/check_budgets_test.py", "benchmarks/agent-capacity.md"],
             ["scripts/check-public-surface.sh", "ci/arch-v2/run.py", "tests/tla/README.md"],
@@ -491,12 +490,23 @@ class MacosAllowlistSkipTests(unittest.TestCase):
             (["docs/architecture.md", "build.zig.zon"], "macos"),
             (["scripts/pgso/ir_size.py", "scripts/smoke-binary.sh"], "macos"),
             (["scripts/pgso/ir_size.py", "scripts/tests/test_macos_signing.py"], "macos"),
+            (["scripts/pgso/ir_size.py", "scripts/tests/test_signed_macos.py"], "macos"),
+            (["scripts/pgso/ir_size.py", "scripts/compare_signed_macos.py"], "macos"),
+            (["scripts/pgso/ir_size.py", "scripts/pgso/qualify.py"], "macos"),
+            (["scripts/pgso/ir_size.py", "scripts/pgso/outliner_suffix.py"], "macos"),
             (["scripts/pgso/ir_size.py", "scripts/sign-and-notarize-macos.sh"], "macos"),
             (["benchmarks/check_budgets.py", "benchmarks/activity_progress.zig"], "macos"),
+            (["benchmarks/check_budgets.py", "benchmarks/session_list_fixture.py"], "macos"),
             (["docs/architecture.md", "sdk/node.js"], "macos-sdk-native"),
             (["docs/architecture.md", "tests/e2e/cli.test.ts"], "macos"),
             (["docs/architecture.md", "tests/e2e/tmux-helpers.test.ts"], "macos"),
+            (["docs/architecture.md", "scripts/tmux_commands.json"], "macos"),
             (["docs/architecture.md", "scripts/tmux_scan_cases.json"], "macos"),
+            (["docs/architecture.md", ".github/workflows/release.yml"], "macos"),
+            (["docs/architecture.md", ".github/workflows/sign-macos-arm64-from-run.yml"], "macos"),
+            (["docs/architecture.md", ".github/workflows/publish-libfx.yml"], "macos"),
+            (["docs/architecture.md", ".github/actions/setup-pgso/action.yml"], "macos"),
+            (["docs/architecture.md", ".github/actions/setup-llvm/action.yml"], "macos"),
         )
         for changed, expected_group in cases:
             with self.subTest(changed=changed):
@@ -505,37 +515,47 @@ class MacosAllowlistSkipTests(unittest.TestCase):
                 self.assertIn(expected_group, result)
 
     def test_unknown_path_not_on_allowlist_is_rejected_by_allowlist(self) -> None:
-        for path in ("unlisted-top-level.txt", "scripts/new_unknown_helper.py", "sdk/README.md", "src/builtins/system_prompt.md", ".github/workflows/new-workflow.yml"):
+        for path in (
+            "unlisted-top-level.txt",
+            "scripts/new_unknown_helper.py",
+            "benchmarks/new_unknown_helper.py",
+            "benchmarks/session_list_fixture.py",
+            "sdk/README.md",
+            "src/builtins/system_prompt.md",
+            ".github/release-draft/release.yml",
+            ".github/workflows/new-workflow.yml",
+        ):
             with self.subTest(path=path):
                 self.assertFalse(select_checks.is_macos_skip_allowed(path))
                 self.assertFalse(select_checks.macos_skip_allowed([path]))
 
     def test_rename_from_allowed_to_non_allowed_runs_macos(self) -> None:
-        import subprocess
+        from unittest import mock
         from scripts.tests.git_env import run_git
 
+        identity = {
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             run_git(root, "init", "-q")
-            (root / "scripts/pgso").mkdir(parents=True)
-            (root / "scripts/pgso/note.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "scripts/pgso/tests").mkdir(parents=True)
+            (root / "scripts/pgso/tests/note.py").write_text("x = 1\n", encoding="utf-8")
             run_git(root, "add", "-A")
-            run_git(root, "commit", "-q", "-m", "base")
+            run_git(root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "base", **identity)
             base = run_git(root, "rev-parse", "HEAD").strip()
 
             (root / "src").mkdir()
-            run_git(root, "mv", "scripts/pgso/note.py", "src/main.zig")
-            run_git(root, "commit", "-q", "-m", "rename")
+            run_git(root, "mv", "scripts/pgso/tests/note.py", "src/main.zig")
+            run_git(root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "rename", **identity)
             head = run_git(root, "rev-parse", "HEAD").strip()
 
-            listing = subprocess.run(
-                ["git", "-C", str(root), "diff", "--name-status", "-z", "--no-renames", f"{base}...{head}"],
-                check=True,
-                capture_output=True,
-            ).stdout.decode("utf-8", "surrogateescape")
-            parts = [part for part in listing.split("\0") if part]
-            changed = sorted(set(parts[1::2]))
-            self.assertEqual(changed, ["scripts/pgso/note.py", "src/main.zig"])
+            with mock.patch.object(select_checks, "REPO_ROOT", root):
+                changed = select_checks.changed_files(base, head)
+            self.assertEqual(changed, ["scripts/pgso/tests/note.py", "src/main.zig"])
             self.assertFalse(select_checks.macos_skip_allowed(changed))
             self.assertIn("macos", self.chosen(changed))
 
@@ -580,13 +600,20 @@ class MacosAllowlistSkipTests(unittest.TestCase):
         self.assertIn("macos-sdk-native", result)
 
     def test_no_file_read_by_any_pr_yml_macos_job_is_on_the_allowlist(self) -> None:
-        """Evidence guard: every file run or loaded by any macos-15 job in
-        pr.yml, plus every file in the macOS groups' own/covers lists and build
-        inputs, must be rejected by is_macos_skip_allowed."""
-        from scripts.tests.job_files import files_job_runs
+        """Evidence guard: every file run, imported, or indirectly read by any
+        macos-15 job in pr.yml — including tests/e2e/macos-platform-tests.json
+        files, sdk/tests/test-node-napi.mjs child scripts, their indirect file
+        references, and workflows read by macOS Python tests — must be rejected
+        by is_macos_skip_allowed."""
+        import json
+        import posixpath
+        import re
+        from scripts.tests.job_files import files_and_what_they_load, files_git_would_track, files_job_runs
         from scripts.tests.workflow_text import workflow_jobs
 
-        pr_yml = (select_checks.REPO_ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+        root = select_checks.REPO_ROOT
+        tracked = files_git_would_track(root)
+        pr_yml = (root / ".github/workflows/pr.yml").read_text(encoding="utf-8")
         jobs = workflow_jobs(pr_yml)
         macos_jobs = [name for name, body in jobs.items() if "runs-on: macos-" in body]
         self.assertEqual(
@@ -606,12 +633,104 @@ class MacosAllowlistSkipTests(unittest.TestCase):
             "tests/fuzz/targets.json",
         }
         for job_name in macos_jobs:
-            job_inputs |= files_job_runs(select_checks.REPO_ROOT, jobs[job_name])
+            job_inputs |= files_job_runs(root, jobs[job_name])
         for group in self.groups:
             if group.name in select_checks.MACOS_GROUPS:
                 job_inputs |= set(group.covers)
                 job_inputs |= set(group.own)
                 job_inputs |= self.own_files.get(group.name, set())
+
+        # Expand indirect TS/JS test inputs: macos-platform-tests.json tests,
+        # store-lock driver, and test-node-napi.mjs child scripts.
+        mac_e2e_list = json.loads((root / "tests/e2e/macos-platform-tests.json").read_text(encoding="utf-8"))
+        e2e_files = set().union(
+            *select_checks.own_files_of(root, {f"tests/e2e/{name}": f"tests/e2e/{name}" for name in mac_e2e_list}).values()
+        )
+        store_lock_files = files_and_what_they_load(root, {"tests/tla/drivers/mcp_host/store-lock-budget.test.ts"})
+        napi_text = (root / "sdk/tests/test-node-napi.mjs").read_text(encoding="utf-8")
+        napi_children = [f"sdk/tests/{name}" for name in re.findall(r'"(test-[^"]+\.mjs)"', napi_text)]
+        self.assertGreater(len(napi_children), 20)
+        napi_files = set().union(
+            *select_checks.own_files_of(root, {p: p for p in ["sdk/tests/test-node-napi.mjs", "sdk/node.js", *napi_children]}).values()
+        )
+        ts_js_inputs = e2e_files | store_lock_files | napi_files
+        job_inputs |= ts_js_inputs
+        job_inputs |= {p for p in tracked if p.startswith("tests/e2e/fixtures/")}
+
+        # Scan TS/JS test files for indirect repo file references (join/resolve,
+        # new URL(..., import.meta.url), and direct repo path literals).
+        join_repo = re.compile(r"""(?:join|resolve)\(\s*(?:REPO_ROOT|repoRoot|ROOT)\s*,([^)]+)\)""")
+        join_dir = re.compile(r"""(?:join|resolve)\(\s*(?:import\.meta\.dir|__dirname|FIXTURES_DIR)\s*,([^)]+)\)""")
+        new_url = re.compile(r"""new\s+URL\(\s*["'](\.\.?/[^"']+)["']\s*,\s*import\.meta\.url\s*\)""")
+        quoted = re.compile(r"""["']([^"'\n]+)["']""")
+        repo_lit = re.compile(r"""["']((?:benchmarks|scripts|sdk|src|tests|docs|\.github|\.fx)/[\w./-]+)["']""")
+        for rel_file in sorted(ts_js_inputs):
+            text = (root / rel_file).read_text(encoding="utf-8", errors="replace")
+            code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+            parent = posixpath.dirname(rel_file)
+            for match in join_repo.finditer(code):
+                parts = quoted.findall(match.group(1))
+                if parts:
+                    candidate = posixpath.normpath(posixpath.join(*parts))
+                    if candidate in tracked:
+                        job_inputs.add(candidate)
+            for match in join_dir.finditer(code):
+                parts = quoted.findall(match.group(1))
+                if parts:
+                    candidate = posixpath.normpath(posixpath.join(parent, *parts))
+                    if candidate in tracked:
+                        job_inputs.add(candidate)
+            for match in new_url.finditer(code):
+                candidate = posixpath.normpath(posixpath.join(parent, match.group(1)))
+                if candidate in tracked:
+                    job_inputs.add(candidate)
+            for match in repo_lit.finditer(code):
+                if match.group(1) in tracked:
+                    job_inputs.add(match.group(1))
+
+        # Scan Python files loaded by macOS jobs for `REPO_ROOT / ...` file reads
+        # and follow local `uses: ./` references from any workflows they read.
+        py_repo_path = re.compile(r"""REPO_ROOT((?:\s*/\s*["'][^"']+["'])+)""")
+        workflows_pending: list[str] = []
+        for rel_file in sorted(p for p in job_inputs if p.endswith(".py") and (root / p).is_file()):
+            text = (root / rel_file).read_text(encoding="utf-8", errors="replace")
+            for match in py_repo_path.finditer(text):
+                parts = quoted.findall(match.group(1))
+                if parts:
+                    candidate = posixpath.normpath(posixpath.join(*parts))
+                    if candidate in tracked:
+                        job_inputs.add(candidate)
+                        if candidate.endswith((".yml", ".yaml")):
+                            workflows_pending.append(candidate)
+        seen_workflows: set[str] = set()
+        while workflows_pending:
+            wf = workflows_pending.pop()
+            if wf in seen_workflows or wf not in tracked:
+                continue
+            seen_workflows.add(wf)
+            for line in (root / wf).read_text(encoding="utf-8", errors="replace").splitlines():
+                local = re.search(r"uses:\s+\./(\S+)", line)
+                if local:
+                    target = local.group(1)
+                    if not target.endswith((".yml", ".yaml")):
+                        target = posixpath.join(target, "action.yml")
+                    if target in tracked:
+                        job_inputs.add(target)
+                        workflows_pending.append(target)
+
+        # Sanity-check that our indirect scanner actually found the known tricky inputs.
+        for must_find in (
+            "benchmarks/session_list_fixture.py",
+            "scripts/tmux_commands.json",
+            "scripts/tmux_scan_cases.json",
+            "scripts/pgso/qualify.py",
+            ".github/workflows/release.yml",
+            ".github/workflows/sign-macos-arm64-from-run.yml",
+            ".github/workflows/publish-libfx.yml",
+            ".github/actions/setup-pgso/action.yml",
+            ".github/actions/setup-llvm/action.yml",
+        ):
+            self.assertIn(must_find, job_inputs)
 
         leaked = sorted(path for path in job_inputs if select_checks.is_macos_skip_allowed(path))
         self.assertEqual(leaked, [], f"macOS job inputs matched MACOS_SKIP_ALLOWLIST: {leaked}")

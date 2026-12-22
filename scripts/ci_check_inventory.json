@@ -3651,7 +3651,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "python3 -m unittest scripts.tests.test_macos_signing.MacosSigningScriptTests -q"
+      "run": "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q"
     },
     {
       "job": "macos-unit",

@@ -226,7 +226,7 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
 MACOS_YML = REPO_ROOT / ".github" / "workflows" / "pr.yml"
 MACOS_UNIT_JOB = "macos-unit"
 MACOS_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
-MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing.MacosSigningScriptTests"
+MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos"
 MACOS_RUN_STEP = "      - name: Run unit tests\n"
 MACOS_SIGNING_STEP = "      - name: Test signing and release routing\n"
 MACOS_SIGNING_GATE = "        if: matrix.shard == 0\n"
