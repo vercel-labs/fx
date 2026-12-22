@@ -1192,27 +1192,18 @@ test "armed loop signal presentation wakes on signal, unblocks closer on finish,
         defer resetAll();
         const Hook = struct {
             var woke: std.atomic.Value(bool) = .init(false);
-            var finished: std.atomic.Value(bool) = .init(false);
             fn wake() void {
                 woke.store(true, .seq_cst);
                 finishLoopSignalPresentation();
             }
-            fn finish(_: std.posix.SIG) callconv(.c) void {
-                finished.store(true, .seq_cst);
-            }
         };
         Hook.woke.store(false, .seq_cst);
-        Hook.finished.store(false, .seq_cst);
-        try std.testing.expect(start(Hook.finish));
+        try std.testing.expect(start(TestFinish.finish));
         armLoopSignalPresentation(Hook.wake);
         handler(.TERM);
         try std.testing.expect(closeSignalPending());
         try std.testing.expect(Hook.woke.load(.seq_cst));
-        const deadline = io_mod.awakeMilliTimestamp() + 2_000;
-        while (!Hook.finished.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline) {
-            io_mod.sleep(5 * std.time.ns_per_ms);
-        }
-        try std.testing.expect(Hook.finished.load(.seq_cst));
+        try std.testing.expectEqual(@as(i32, @intCast(@backingInt(std.posix.SIG.TERM))), TestFinish.waitForSignal());
         try std.testing.expectEqual(pres_done, presentation_state.load(.acquire));
     }
 
@@ -1221,22 +1212,13 @@ test "armed loop signal presentation wakes on signal, unblocks closer on finish,
         resetAll();
         defer resetAll();
         const Hook = struct {
-            var finished: std.atomic.Value(bool) = .init(false);
             fn wake() void {}
-            fn finish(_: std.posix.SIG) callconv(.c) void {
-                finished.store(true, .seq_cst);
-            }
         };
-        Hook.finished.store(false, .seq_cst);
-        try std.testing.expect(start(Hook.finish));
+        try std.testing.expect(start(TestFinish.finish));
         armLoopSignalPresentation(Hook.wake);
         const start_ms = io_mod.awakeMilliTimestamp();
         handler(.TERM);
-        const deadline = start_ms + 2_000;
-        while (!Hook.finished.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline) {
-            io_mod.sleep(5 * std.time.ns_per_ms);
-        }
-        try std.testing.expect(Hook.finished.load(.seq_cst));
+        try std.testing.expectEqual(@as(i32, @intCast(@backingInt(std.posix.SIG.TERM))), TestFinish.waitForSignal());
         try std.testing.expect(io_mod.awakeMilliTimestamp() - start_ms < 1_000);
     }
 }
