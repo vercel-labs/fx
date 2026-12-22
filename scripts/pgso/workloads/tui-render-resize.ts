@@ -13,6 +13,7 @@ import {
   assert,
   assertEqual,
   recordTuiExit,
+  recordTuiPane,
   runWorkload,
   tmuxFxCommand,
   workloadEnv,
@@ -141,6 +142,7 @@ await runWorkload("tui-render-resize", async (ctx) => {
 
   await session.sendText("Run recovery turn.");
   await session.waitForReplyAndTurnEnd("TUI_RECOVERY_TURN_OK", 30_000);
+  await recordTuiPane("tui-render-resize", "after-recovery", session);
 
   await session.sendText("/quit");
   const ended = await session.waitForSessionEnd(15_000);

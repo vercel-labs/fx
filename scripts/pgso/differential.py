@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import difflib
+import hashlib
 import json
 import os
 import pathlib
@@ -35,6 +36,10 @@ from scripts.pgso.model import (
     PgsoError,
     checked_is_file,
     make_folder,
+    path_error,
+    present,
+    read_bytes,
+    read_text,
     remove_file,
     write_text_replacing,
 )
@@ -44,11 +49,11 @@ from scripts.pgso.runner import (
     PipelineCancelled,
     display_line,
     emit_progress,
-    entry_text,
     error_with_notes,
     run_checked,
     show,
 )
+from scripts.zig_imports import display
 
 _EPHEMERAL_TIMESTAMP_KEYS = frozenset({
     "ts",
@@ -159,6 +164,33 @@ def normalize_text(
     return out
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_TUI_TURN_ELAPSED_RE = re.compile(r"\b\d+s(?=\s+\(↑\d+\s+↓\d+\))")
+
+
+def _normalize_tui_pane_event(
+    event: Mapping[str, object],
+    *,
+    roots: Sequence[str],
+    id_map: dict[str, str],
+) -> dict[str, object]:
+    raw_pane = str(event.get("pane", ""))
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw_pane)
+    lines = [
+        _TUI_TURN_ELAPSED_RE.sub("<ELAPSED>", normalize_text(line.rstrip(), roots=roots, id_map=id_map))
+        for line in cleaned.splitlines()
+    ]
+    non_empty = [line for line in lines if line.strip()]
+    return {
+        "kind": "tui_pane",
+        "workload": event.get("workload"),
+        "label": event.get("label"),
+        "line_count": len(lines),
+        "non_empty_lines": len(non_empty),
+        "lines": lines,
+    }
+
+
 def normalize_json_value(
     value: object,
     *,
@@ -176,6 +208,10 @@ def normalize_json_value(
         return "<PORT>"
     if key in _EPHEMERAL_HASH_KEYS and isinstance(value, (int, str)):
         return f"<{key.upper()}>"
+    if key == "compaction_offset" and isinstance(value, int) and not isinstance(value, bool):
+        return "<BYTE_OFFSET>"
+    if key == "request_estimate" and isinstance(value, dict):
+        return "<REQUEST_ESTIMATE>"
     if key == "blobs" and isinstance(value, list):
         return [
             "<BLOB_SHA>" if isinstance(item, str) and _HEX64_RE.fullmatch(item) else normalize_json_value(item, roots=roots, id_map=id_map)
@@ -183,12 +219,14 @@ def normalize_json_value(
         ]
     if key == "record" and isinstance(value, str) and _HEX64_RE.fullmatch(value):
         return "<RECOVERY_RECORD>"
-    if key == "compaction_offset" and isinstance(value, int):
-        return "<BYTE_OFFSET>"
-    if key == "request_estimate" and isinstance(value, dict):
-        return "<REQUEST_ESTIMATE>"
-    if key in ("preview", "text") and isinstance(value, str) and '"output_truncated":true' in value and len(value) > 3900:
-        return normalize_text(value, roots=roots, id_map=id_map)[:3900] + "<TRUNCATED_TAIL>"
+    if key in ("preview", "text") and isinstance(value, str) and '"output_truncated":true' in value and len(value) >= 4088:
+        normalized_preview = normalize_text(value, roots=roots, id_map=id_map)
+        # A 4096-byte raw preview shifts its tail cutoff by 1-2 chars when an
+        # earlier `duration_ms` has 1 vs 2 vs 3 digits. Fixing the normalized
+        # comparison window to 4000 chars compares >99% of the preview cleanly.
+        if len(normalized_preview) > 4000:
+            return normalized_preview[:4000] + "<TRUNCATED_TAIL>"
+        return normalized_preview
     if key == "session_id" and isinstance(value, str) and value:
         return _map_id(value, id_map, "SESSION")
     if isinstance(value, str):
@@ -196,6 +234,8 @@ def normalize_json_value(
     if isinstance(value, list):
         return [normalize_json_value(item, roots=roots, id_map=id_map) for item in value]
     if isinstance(value, dict):
+        if value.get("kind") == "tui_pane":
+            return _normalize_tui_pane_event(value, roots=roots, id_map=id_map)
         has_timed_payload = any(
             isinstance(value.get(field), str) and '"duration_ms"' in str(value.get(field))
             for field in ("text", "preview")
@@ -241,23 +281,54 @@ def _normalize_jsonl(text: str, *, roots: Sequence[str], id_map: dict[str, str])
     return records
 
 
+def _session_sort_key(sess: Mapping[str, object], *, roots: Sequence[str]) -> str:
+    """Canonical content signature of one session independent of its random UUID
+    and filesystem mtime tick, so same-mtime sessions always receive the same
+    `<SESSION_N>` numbering across runs."""
+    temp_map: dict[str, str] = {}
+    sid = sess.get("id")
+    if isinstance(sid, str) and sid:
+        temp_map[sid] = "<SELF_SESSION>"
+    files = sess.get("files") if isinstance(sess.get("files"), dict) else {}
+    normalized: dict[str, object] = {}
+    for fname, content in sorted(files.items()):
+        if not isinstance(content, str):
+            continue
+        if fname.endswith(".jsonl"):
+            normalized[fname] = _normalize_jsonl(content, roots=roots, id_map=temp_map)
+        else:
+            normalized[fname] = _normalize_output_stream(content, roots=roots, id_map=temp_map)
+    return json.dumps(normalized, sort_keys=True)
+
+
 def normalize_workload_snapshot(raw: Mapping[str, object], *, extra_roots: Sequence[str] = ()) -> dict[str, object]:
     """Normalize a FX_PGSO_DIFF_OUT workload snapshot into a deterministic structure."""
     id_map: dict[str, str] = {}
     roots_list: list[str] = list(extra_roots)
     raw_roots = raw.get("roots") if isinstance(raw.get("roots"), list) else []
+    ordered_sessions_per_root: list[list[dict[str, object]]] = []
     for entry in raw_roots:
         if not isinstance(entry, dict):
+            ordered_sessions_per_root.append([])
             continue
         root_path = entry.get("root_path")
         if isinstance(root_path, str) and root_path:
             roots_list.append(root_path)
+        valid_sessions: list[dict[str, object]] = []
         sessions = entry.get("sessions")
         if isinstance(sessions, list):
             for sess in sessions:
                 if isinstance(sess, dict) and isinstance(sess.get("files"), dict) and "log.jsonl" in sess["files"]:
-                    if isinstance(sess.get("id"), str) and sess["id"]:
-                        _map_id(sess["id"], id_map, "SESSION")
+                    valid_sessions.append(sess)
+        ordered_sessions_per_root.append(valid_sessions)
+
+    # Canonicalize session order by normalized content BEFORE assigning <SESSION_N>
+    # IDs so two sessions written in the same mtime tick get identical IDs.
+    for valid_sessions in ordered_sessions_per_root:
+        valid_sessions.sort(key=lambda s: _session_sort_key(s, roots=roots_list))
+        for sess in valid_sessions:
+            if isinstance(sess.get("id"), str) and sess["id"]:
+                _map_id(sess["id"], id_map, "SESSION")
 
     normalized_invocations: list[dict[str, object]] = []
     raw_invocations = raw.get("invocations") if isinstance(raw.get("invocations"), list) else []
@@ -282,7 +353,7 @@ def normalize_workload_snapshot(raw: Mapping[str, object], *, extra_roots: Seque
     )
 
     normalized_roots: list[dict[str, object]] = []
-    for entry in raw_roots:
+    for root_index, entry in enumerate(raw_roots):
         if not isinstance(entry, dict):
             continue
         settings_raw = entry.get("settings")
@@ -292,27 +363,18 @@ def normalize_workload_snapshot(raw: Mapping[str, object], *, extra_roots: Seque
             else settings_raw
         )
         norm_sessions: list[dict[str, object]] = []
-        sessions = entry.get("sessions")
-        if isinstance(sessions, list):
-            for sess in sessions:
-                if not isinstance(sess, dict):
+        for sess in ordered_sessions_per_root[root_index]:
+            files = sess.get("files") if isinstance(sess.get("files"), dict) else {}
+            sid = _map_id(str(sess.get("id", "")), id_map, "SESSION") if sess.get("id") else ""
+            files_norm: dict[str, object] = {}
+            for fname, content in sorted(files.items()):
+                if not isinstance(content, str):
                     continue
-                files = sess.get("files") if isinstance(sess.get("files"), dict) else {}
-                if "log.jsonl" not in files:
-                    continue
-                sid = _map_id(str(sess.get("id", "")), id_map, "SESSION") if sess.get("id") else ""
-                files_norm: dict[str, object] = {}
-                for fname, content in sorted(files.items()):
-                    if not isinstance(content, str):
-                        continue
-                    if fname.endswith(".jsonl"):
-                        files_norm[fname] = _normalize_jsonl(content, roots=roots_list, id_map=id_map)
-                    else:
-                        files_norm[fname] = _normalize_output_stream(content, roots=roots_list, id_map=id_map)
-                norm_sessions.append({"id": sid, "files": files_norm})
-            # Sort sessions deterministically by normalized content so two sessions
-            # created within the same filesystem mtime tick never swap order.
-            norm_sessions.sort(key=lambda s: json.dumps(s["files"], sort_keys=True))
+                if fname.endswith(".jsonl"):
+                    files_norm[fname] = _normalize_jsonl(content, roots=roots_list, id_map=id_map)
+                else:
+                    files_norm[fname] = _normalize_output_stream(content, roots=roots_list, id_map=id_map)
+            norm_sessions.append({"id": sid, "files": files_norm})
 
         ws_norm: dict[str, object] = {}
         ws_files = entry.get("workspace_files") if isinstance(entry.get("workspace_files"), dict) else {}
@@ -347,18 +409,38 @@ def normalize_workload_snapshot(raw: Mapping[str, object], *, extra_roots: Seque
 
 def _snapshot_direct_home(scenario_home: pathlib.Path, *, roots: Sequence[str], id_map: dict[str, str]) -> dict[str, object]:
     fx_dir = scenario_home / ".fx"
-    if not fx_dir.exists():
-        return {}
+    try:
+        if not present(fx_dir):
+            return {}
+    except OSError as error:
+        raise PgsoError(f"could not inspect direct scenario .fx folder: {path_error(fx_dir, error)}") from error
+
+    def stop(error: OSError) -> None:
+        raise error
+
+    discovered: list[pathlib.Path] = []
+    try:
+        for folder, _dirs, filenames in os.walk(fx_dir, onerror=stop):
+            for name in filenames:
+                candidate = pathlib.Path(folder) / name
+                if checked_is_file(candidate):
+                    discovered.append(candidate)
+    except OSError as error:
+        raise PgsoError(f"could not read direct scenario .fx folder: {path_error(fx_dir, error)}") from error
+
     files: dict[str, object] = {}
-    for path in sorted(fx_dir.rglob("*")):
-        if not path.is_file():
-            continue
+    for path in sorted(discovered):
         rel = str(path.relative_to(fx_dir))
+        raw = read_bytes(path, "direct scenario .fx file")
         try:
-            text = path.read_text(encoding="utf-8")
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            files[rel] = {
+                "size": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest(),
+            }
+        else:
             files[rel] = _normalize_output_stream(text, roots=roots, id_map=id_map)
-        except (OSError, UnicodeDecodeError):
-            files[rel] = {"size": path.stat().st_size}
     return files
 
 
@@ -493,8 +575,8 @@ def _run_one_side(
         raise
     except CommandFailed as error:
         try:
-            logged = json.loads((log_dir / f"{scenario.name}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            logged = json.loads(read_text(log_dir / f"{scenario.name}.json", "differential command log"))
+        except (PgsoError, OSError, ValueError):
             logged = {}
         returncode = int(logged.get("returncode", -1)) if isinstance(logged, dict) else -1
         stdout = str(logged.get("stdout", "")) if isinstance(logged, dict) else ""
@@ -520,7 +602,7 @@ def _run_one_side(
     }
     if scenario.workload_file is not None:
         if diff_out_path is not None and checked_is_file(diff_out_path):
-            raw_workload = json.loads(diff_out_path.read_text(encoding="utf-8"))
+            raw_workload = json.loads(read_text(diff_out_path, "workload differential snapshot"))
             snapshot["workload"] = normalize_workload_snapshot(raw_workload, extra_roots=extra_roots)
         else:
             snapshot["workload"] = None
@@ -554,7 +636,7 @@ def _append_diff_step_summary(results: Sequence[ScenarioDiffResult]) -> None:
         with open(summary_path, "a", encoding="utf-8") as stream:
             stream.write("\n".join(lines) + "\n")
     except OSError as error:
-        show(sys.stderr, f"Differential check could not write step summary: {entry_text(str(error))}\n")
+        show(sys.stderr, f"Differential check could not write step summary: {display(str(error))}\n")
 
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -631,8 +713,8 @@ def _run_parity_e2e_file(
         raise
     except CommandFailed:
         try:
-            logged = json.loads((log_dir / f"{scenario.name}.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            logged = json.loads(read_text(log_dir / f"{scenario.name}.json", "parity command log"))
+        except (PgsoError, OSError, ValueError):
             logged = {}
         returncode = int(logged.get("returncode", -1)) if isinstance(logged, dict) else -1
         stdout = str(logged.get("stdout", "")) if isinstance(logged, dict) else ""
@@ -756,14 +838,14 @@ def run_differential_corpus(
                 f"{scenario.name} diverged ({len(mismatches)} mismatches); "
                 f"first at {first.path}: control={first.control!r} vs candidate={first.candidate!r}"
             )
-            show(sys.stderr, f"PGSO differential mismatch: {entry_text(err_msg)}\n")
+            show(sys.stderr, f"PGSO differential mismatch: {display(err_msg)}\n")
         elif not both_expected:
             status = "failed"
             err_msg = (
                 f"{scenario.name} failed on both binaries: "
                 f"control(exit={ctrl_code}, err={ctrl_err}); candidate(exit={cand_code}, err={cand_err})"
             )
-            show(sys.stderr, f"PGSO differential failure: {entry_text(err_msg)}\n")
+            show(sys.stderr, f"PGSO differential failure: {display(err_msg)}\n")
         else:
             status = "passed"
             err_msg = None
@@ -821,7 +903,7 @@ def run_differential_corpus(
         )
         status = "passed" if err_msg is None else "failed"
         if err_msg is not None:
-            show(sys.stderr, f"PGSO parity mismatch: {entry_text(err_msg)}\n")
+            show(sys.stderr, f"PGSO parity mismatch: {display(err_msg)}\n")
         scenario_record = {
             "schema_version": 1,
             "scenario": scenario.name,

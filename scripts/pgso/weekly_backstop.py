@@ -28,8 +28,17 @@ from scripts.pgso.corpus import (
     _run_behavior_scenarios,
     load_corpus,
 )
-from scripts.pgso.model import PgsoError, make_folder, write_text_replacing
-from scripts.pgso.runner import PipelineCancelled, emit_progress, entry_text, error_with_notes, run_checked, show
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_file,
+    make_folder,
+    path_error,
+    present,
+    read_text,
+    write_text_replacing,
+)
+from scripts.pgso.runner import PipelineCancelled, emit_progress, error_with_notes, run_checked, show
+from scripts.zig_imports import display
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEFAULT_CORPUS = REPO_ROOT / "scripts" / "pgso" / "corpus.json"
@@ -162,8 +171,8 @@ def plan_backstop_shards(
     if shard_count < 1:
         raise PgsoError("shard_count must be positive")
     weights: dict[str, int] = {}
-    if weights_path.is_file():
-        raw = json.loads(weights_path.read_text(encoding="utf-8"))
+    if checked_is_file(weights_path):
+        raw = json.loads(read_text(weights_path, "shard weights"))
         if isinstance(raw, dict) and isinstance(raw.get("scenarios"), dict):
             weights = {str(k): int(v) for k, v in raw["scenarios"].items() if isinstance(v, (int, float))}
     scenarios = list(corpus.weekly_backstop_scenarios)
@@ -472,8 +481,22 @@ def _write_summary(
 
 def _load_results_tree(results_dir: pathlib.Path) -> list[dict[str, object]]:
     loaded: list[dict[str, object]] = []
-    for path in sorted(results_dir.rglob("results.json")):
-        doc = json.loads(path.read_text(encoding="utf-8"))
+    if not present(results_dir):
+        return loaded
+
+    def stop(error: OSError) -> None:
+        raise error
+
+    discovered: list[pathlib.Path] = []
+    try:
+        for folder, _dirs, filenames in os.walk(results_dir, onerror=stop):
+            for name in filenames:
+                if name == "results.json":
+                    discovered.append(pathlib.Path(folder) / name)
+    except OSError as error:
+        raise PgsoError(f"could not read weekly backstop results folder: {path_error(results_dir, error)}") from error
+    for path in sorted(discovered):
+        doc = json.loads(read_text(path, "weekly backstop shard results"))
         if isinstance(doc, dict) and isinstance(doc.get("results"), list):
             loaded.extend(item for item in doc["results"] if isinstance(item, dict))
     return loaded
@@ -548,7 +571,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.write(json.dumps(actions, indent=2, sort_keys=True) + "\n")
             return 0
     except (PgsoError, OSError) as error:
-        show(sys.stderr, f"PGSO weekly backstop failed: {entry_text(error_with_notes(error))}\n")
+        show(sys.stderr, f"PGSO weekly backstop failed: {display(error_with_notes(error))}\n")
         return 1
     return 0
 
