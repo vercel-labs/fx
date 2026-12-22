@@ -214,6 +214,10 @@ const RowStarts = struct {
     }
 };
 
+/// Tests turn this off to verify that the bulk printable-ASCII prose wrap fast
+/// path produces byte-for-byte identical output to the per-unit path.
+threadlocal var test_ascii_bulk_wrap: bool = true;
+
 /// How many steps the wrap's loop has taken in tests, so a test can pin how
 /// much work a wrap does without reading a clock (`RULES.md` R7.3).
 pub threadlocal var test_wrap_steps: usize = 0;
@@ -323,6 +327,9 @@ fn wrapAssistantTextFromRow(
     }
 
     if (source_map) |map| try map.rows.append(alloc, 0);
+    if (row_limit == null and text.len >= 256) {
+        try out.ensureTotalCapacity(alloc, text.len + text.len / 16 + 64);
+    }
     var row_starts: RowStarts = .{ .source_map = source_map };
     var sgr: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
@@ -515,7 +522,128 @@ fn wrapAssistantTextFromRow(
             continue;
         }
 
-        const unit = display_width.displayUnitAt(text, i);
+        // Fast path for a contiguous run of printable ASCII prose (including
+        // single spaces) that fits on the current row with default style, no
+        // hyperlink, and no special line-start marker. Updating `word_breaks`
+        // from the last two spaces in the copied slice preserves overflow
+        // reflow and orphan-wrap semantics identically.
+        if (ch >= 0x21 and ch <= 0x7e and
+            source_map == null and
+            row_limit == null and
+            !literal_command and
+            !in_open_line and
+            content_cols > 0 and
+            col <= cols and
+            i >= line_marker_end and
+            !drop_blank.holds(i) and
+            !sgr.isActive() and
+            hyperlink == null and
+            (!builtin.is_test or test_ascii_bulk_wrap))
+        {
+            const room: usize = @as(usize, cols) + 1 - col;
+            const limit = @min(text.len, i + room);
+            var end = i + 1;
+            while (end < limit) : (end += 1) {
+                const b = text[end];
+                if (b < 0x20 or b > 0x7e) break;
+                if (b == ' ' and end + 1 < limit and text[end + 1] == ' ') break;
+            }
+            if (end < text.len and text[end] >= 0x80) end -= 1;
+            while (end > i and text[end - 1] == ' ') end -= 1;
+            if (end > i) {
+                const run_len = end - i;
+                if (run_len > 1) try build_checkpoint.consume(checkpoint, run_len - 1);
+                try startRowText(alloc, &out, base_gutter, sgr, literal, hyperlink, &row_has_content, &link_due);
+                const out_start = out.items.len;
+                try out.appendSlice(alloc, text[i..end]);
+                if (std.mem.findScalarLast(u8, text[i..end], ' ')) |rel_sp1| {
+                    if (std.mem.findScalarLast(u8, text[i .. i + rel_sp1], ' ')) |rel_sp2| {
+                        const had_before_sp2 = word_breaks.last != null or
+                            std.mem.findScalar(u8, text[i .. i + rel_sp2], ' ') != null;
+                        word_breaks.previous = .{
+                            .start = out_start + rel_sp2,
+                            .end = out_start + rel_sp2 + 1,
+                            .source_end = i + rel_sp2 + 1,
+                            .sgr = .{},
+                            .hyperlink = null,
+                            .next_sgr = .{},
+                            .next_hyperlink = null,
+                            .has_preceding_word = had_before_sp2,
+                        };
+                        word_breaks.last = .{
+                            .start = out_start + rel_sp1,
+                            .end = out_start + rel_sp1 + 1,
+                            .source_end = i + rel_sp1 + 1,
+                            .sgr = .{},
+                            .hyperlink = null,
+                            .next_sgr = .{},
+                            .next_hyperlink = null,
+                            .has_preceding_word = true,
+                        };
+                    } else {
+                        const had_before_sp1 = word_breaks.last != null;
+                        if (word_breaks.last) |prev| word_breaks.previous = prev;
+                        word_breaks.last = .{
+                            .start = out_start + rel_sp1,
+                            .end = out_start + rel_sp1 + 1,
+                            .source_end = i + rel_sp1 + 1,
+                            .sgr = .{},
+                            .hyperlink = null,
+                            .next_sgr = .{},
+                            .next_hyperlink = null,
+                            .has_preceding_word = had_before_sp1,
+                        };
+                    }
+                    word_breaks.drawn_after_last = true;
+                } else if (word_breaks.last != null) {
+                    word_breaks.drawn_after_last = true;
+                }
+                col += @intCast(run_len);
+                has_word_on_row = true;
+                i = end;
+                continue;
+            }
+        }
+
+        // Fast path for a contiguous run of printable non-space ASCII bytes
+        // that fit on the current row without wrapping or reflow. Stopping
+        // before any byte followed by `>= 0x80` preserves keycap and combining
+        // boundaries, and `consume` preserves checkpoint work accounting (R2.1).
+        if (ch >= 0x21 and ch <= 0x7e and
+            source_map == null and
+            content_cols > 0 and
+            col <= cols and
+            !drop_blank.holds(i) and
+            (!builtin.is_test or test_ascii_bulk_wrap))
+        {
+            const room: usize = @as(usize, cols) + 1 - col;
+            const limit = @min(text.len, i + room);
+            var end = i + 1;
+            while (end < limit and text[end] >= 0x21 and text[end] <= 0x7e) : (end += 1) {}
+            if (end < text.len and text[end] >= 0x80) end -= 1;
+            if (end > i) {
+                const run_len = end - i;
+                if (run_len > 1) try build_checkpoint.consume(checkpoint, run_len - 1);
+                if (literal_command) zero_width_run_bytes = 0;
+                try startRowText(alloc, &out, base_gutter, sgr, literal, hyperlink, &row_has_content, &link_due);
+                try openDueLink(alloc, &out, &link_due, hyperlink);
+                try out.appendSlice(alloc, text[i..end]);
+                col += @intCast(run_len);
+                has_word_on_row = true;
+                if (in_open_line and open_after_space) {
+                    open_words.start(word_breaks.last);
+                    open_after_space = false;
+                }
+                i = end;
+                continue;
+            }
+        }
+
+        const unit: display_width.DisplayUnit = if (ch >= 0x20 and ch <= 0x7e and
+            (i + 1 == text.len or text[i + 1] < 0x80))
+            .{ .byte_len = 1, .cell_width = 1 }
+        else
+            display_width.displayUnitAt(text, i);
         if (drop_blank.holds(i) and (ch == ' ' or unit.cell_width == 0)) {
             i = if (ch == ' ')
                 try droppedBlanksEnd(text, i, drop_blank, source_map == null, rest_scans, checkpoint)
@@ -943,6 +1071,7 @@ pub const AssistantWrapCache = struct {
         text: []const u8,
         cols: u16,
         checkpoint: ?*build_checkpoint.BuildCheckpoint,
+        store_result: bool,
     ) !TranscriptAssistantWrap {
         self.last_wrap_reused = false;
         if (text.len == 0 or cols == 0) {
@@ -1000,7 +1129,9 @@ pub const AssistantWrapCache = struct {
                 .source_end = self.checkpoint_source_end,
                 .output_end = self.checkpoint_output_end,
             };
-            try self.store(alloc, entry_id, cols, text, combined, finalized, next_cp);
+            if (store_result) {
+                try self.store(alloc, entry_id, cols, text, combined, finalized, next_cp);
+            }
             self.last_wrap_reused = true;
             return .{
                 .bytes = combined,
@@ -1024,11 +1155,13 @@ pub const AssistantWrapCache = struct {
             .closed,
             null,
             false,
-            &cp,
+            if (store_result) &cp else null,
             false,
         );
         errdefer alloc.free(bytes);
-        try self.store(alloc, entry_id, cols, text, bytes, finalized_prefix_bytes, cp);
+        if (store_result) {
+            try self.store(alloc, entry_id, cols, text, bytes, finalized_prefix_bytes, cp);
+        }
         return .{
             .bytes = bytes,
             .finalized_prefix_bytes = finalized_prefix_bytes,
@@ -1648,6 +1781,14 @@ fn proseLineStart(
     too_wide: TooWide,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !ProseLineStart {
+    // Plain ASCII letters can never start a list/definition/footnote/blockquote
+    // marker, a prose indent, or a leading zero-width blank run.
+    if (line_start < text.len) {
+        const first = text[line_start];
+        if ((first >= 'A' and first <= 'Z') or (first >= 'a' and first <= 'z')) {
+            return .{ .continuation = null, .drop = .{}, .marker_end = line_start };
+        }
+    }
     const continuation = assistantContinuation(text, line_start);
     const line_text = lineTextStart(text, line_start, continuation);
     const prefix_len = if (continuation) |prefix| switch (prefix) {
@@ -6094,5 +6235,48 @@ test "a footnote or definition prefix after a line's own blanks, marks, or text 
             try expectNoMarkOnRowBlanks(prose, cols);
             try expectOpenDrawsClosedRows(alloc, case.text, cols, prose);
         }
+    }
+}
+
+test "long reply burst: bulk ASCII wrap matches per-unit wrap byte-for-byte on seeded texts" {
+    const alloc = std.testing.allocator;
+    const pieces = [_][]const u8{
+        "Line 0: the quick brown fox jumps over the lazy dog",
+        "word",
+        "superlongunbreakableword1234567890",
+        " ",
+        "  ",
+        "\n",
+        "\t",
+        "- item ",
+        "\x1b[1mbold\x1b[0m",
+        "\x1b[36mcode\x1b[0m",
+        "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\",
+        "#\u{fe0f}\u{20e3}",
+        "\u{65e5}\u{301}",
+        "• ",
+    };
+    var prng = std.Random.DefaultPrng.init(0x51a7_2424);
+    const random = prng.random();
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+
+    for (0..1000) |_| {
+        text.clearRetainingCapacity();
+        for (0..random.intRangeAtMost(usize, 1, 20)) |_| {
+            try text.appendSlice(alloc, pieces[random.uintLessThan(usize, pieces.len)]);
+        }
+        const cols = random.intRangeAtMost(u16, 4, 80);
+
+        test_ascii_bulk_wrap = false;
+        const slow = try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        defer alloc.free(slow);
+
+        test_ascii_bulk_wrap = true;
+        const fast = try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        defer alloc.free(fast);
+
+        errdefer std.debug.print("mismatch at cols={d} text={f}\n", .{ cols, std.zig.fmtString(text.items) });
+        try std.testing.expectEqualStrings(slow, fast);
     }
 }
