@@ -1535,6 +1535,9 @@ fn captureHttpError(
 
 fn pushLiveEvent(raw: *anyopaque, event: worker_runtime.WorkerEvent) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
+    if (event == .turn_phase_update) if (context.turn.live_metrics) |metrics| {
+        metrics.notePhase(event.turn_phase_update.step_id, event.turn_phase_update.phase, io_mod.awakeMilliTimestamp());
+    };
     context.turn.appendLiveEvent(event);
     worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
 }
@@ -2652,4 +2655,10 @@ test "noteCallActivity records live call start time on the awake clock" {
     const current = metrics.currentCall() orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(i64, 0), current.started_ms);
     try std.testing.expectEqual(@as(u64, 5_000), current.runningMs(io_mod.awakeMilliTimestamp()));
+
+    try pushLiveEvent(@ptrCast(&context), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 2, .phase = .thinking } });
+    const activity = metrics.currentStatus().?.activity.?;
+    try std.testing.expectEqual(@as(u32, 1), activity.step_count);
+    try std.testing.expectEqual(@as(?types.TurnPhase, .thinking), activity.phase);
+    try std.testing.expectEqual(@as(i64, 5_000), activity.phase_started_ms);
 }

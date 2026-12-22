@@ -2794,6 +2794,9 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.stream.active or update.turn_id != agent.worker.activeTurnId()) return;
             if (update.step_id < agent.stream.phase_step_id) return;
 
+            if (comptime agents.hasAgentField(App, "child_run")) {
+                app_agents_runtime.Runtime(App).noteChildTurnPhase(app, agent, update);
+            }
             agent.stream.phase = activity_status.shownTurnPhase(agent.stream.phase, update.phase);
             agent.stream.phase_step_id = update.step_id;
             // Also when the phase stays: its first update comes as the turn's

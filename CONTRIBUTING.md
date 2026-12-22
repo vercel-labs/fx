@@ -150,7 +150,7 @@ Without those options, the sanitizer aborts a test binary once it has reported a
 
 ### Check startup performance
 
-The `Startup Latency` check fails a pull request when any benchmarked command takes longer than 2 ms on the Linux CI runner. To measure before you push, run:
+The `Startup Latency` check holds every benchmarked command to a 2 ms mean on the Linux CI runner; a command over 2 ms is re-measured once, and the check fails when the second measurement is also over 2 ms. To measure before you push, run:
 
 ```bash
 ./benchmarks/startup.sh --quick
