@@ -1094,6 +1094,9 @@ fn handleRestoreSession(
     // A paged load finds the owed reports once its newest page is out.
     if (paged) server.postOwedReports(state);
     prompt_handler.sendHeldStoreNotices(state, session_id, kind.replaysHistory());
+    if (v2_resumed) |resumed| if (resumed.cycle_cut) {
+        prompt_handler.sendStoreNotice(state, session_id, session_adapter.open_cut_notice, kind.replaysHistory());
+    };
     try notifyPendingAcceptedInputs(state, alloc, session_id);
     try sendActiveSessionInfoUpdate(state, alloc);
     try sendAvailableCommandsForState(state, alloc, session_id);

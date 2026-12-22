@@ -177,6 +177,11 @@ const replay_page_lines: usize = 256;
 /// (Release QA S4.9 and S4.11).
 const max_open_cycle_bytes_default: u64 = 20 * 1024 * 1024;
 
+/// Hard ceiling on raw log bytes `oversizedCycleCut` scans while skipping
+/// discarded `tool_running` / `assistant_running` progress entries, preventing
+/// unbounded decode/OOM on a hostile log (R3.7).
+const max_open_cycle_raw_scan_bytes_default: u64 = 128 * 1024 * 1024;
+
 /// What the model reads in place of the turns an open left out of a cycle
 /// that failed to compact (`Source.openCycleCut`). It is plain text, so
 /// it stands beside a compaction summary before it, never for the turns
@@ -196,10 +201,16 @@ fn tellCycleCut(visitor: anytype) !void {
 /// Tests set a small bound to cut a small log. Set it before an open starts,
 /// and reset it once the open ended, since the open may run on another thread.
 pub var test_max_open_cycle_bytes: ?u64 = null;
+var test_max_open_cycle_raw_scan_bytes: ?u64 = null;
 
 fn maxOpenCycleBytes() u64 {
     if (builtin.is_test) if (test_max_open_cycle_bytes) |bytes| return bytes;
     return max_open_cycle_bytes_default;
+}
+
+fn maxOpenCycleRawScanBytes() u64 {
+    if (builtin.is_test) if (test_max_open_cycle_raw_scan_bytes) |bytes| return bytes;
+    return max_open_cycle_raw_scan_bytes_default;
 }
 
 pub const Host = sm.Host;
@@ -1913,6 +1924,7 @@ pub const Restored = struct {
     title: ?[]u8 = null,
     created_at_ms: i64,
     updated_at_ms: i64 = 0,
+    cycle_cut: bool = false,
 
     pub fn deinit(restored: *Restored, alloc: Allocator) void {
         types.freeHistoryTurnSlice(alloc, restored.history);
@@ -1927,6 +1939,7 @@ pub const Restored = struct {
 pub const Resumed = struct {
     state: session_codec.DurableSessionState,
     title: ?[]u8,
+    cycle_cut: bool = false,
 
     pub fn deinit(resumed: *Resumed, alloc: Allocator) void {
         resumed.state.deinit(alloc);
@@ -6697,33 +6710,70 @@ const Source = struct {
             break :blk last.entries[0].offset;
         };
         const bound = maxOpenCycleBytes();
-        if (end_line -| cycle_start <= bound) return null;
+        const raw_bound = maxOpenCycleRawScanBytes();
+        const fast_bound = @min(bound, raw_bound);
+        if (end_line -| cycle_start <= fast_bound) return null;
         const turns_end: ?sm.Cursor = if (cycle_end) |cursor| try src.cycleTurnsEnd(cursor) else null;
         const end = if (turns_end) |cursor| cursor.offset else end_line;
-        if (end -| cycle_start <= bound) return null;
-        const floor = end - bound;
+        if (end -| cycle_start <= fast_bound) return null;
         // One backward pass with `historyPageStart`'s rule: a turn start
-        // qualifies once the line before it ends a turn.
+        // qualifies once the line before it ends a turn. Running-progress lines
+        // inside a `.turn_completed` turn are discarded on replay, so they do
+        // not count toward `bound`, while `raw_bound` still caps the scan (R3.7).
         var candidate: ?Session.PageTurn = null;
         var newest: ?Session.PageTurn = null;
         var oldest_inside: ?Session.PageTurn = null;
+        var prev_offset: u64 = end;
+        var retained_bytes: u64 = 0;
+        var candidate_retained: u64 = 0;
+        var candidate_raw: u64 = 0;
+        var in_committed_turn = false;
+        var exceeded = false;
         var damaged = false;
         var from: sm.From = if (turns_end) |cursor| .{ .at = cursor } else .end;
         scan: while (true) {
             var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
-                if (entry.offset <= cycle_start) break :scan;
+                if (entry.offset <= cycle_start) {
+                    if (!(in_committed_turn and isRunningProgressEntry(entry))) {
+                        retained_bytes +|= prev_offset -| cycle_start;
+                    }
+                    if (retained_bytes > bound or (end -| cycle_start) > raw_bound) exceeded = true;
+                    break :scan;
+                }
+                const line_bytes = prev_offset -| entry.offset;
+                prev_offset = entry.offset;
+                const raw_scanned = end -| entry.offset;
+                if (!(in_committed_turn and isRunningProgressEntry(entry))) {
+                    retained_bytes +|= line_bytes;
+                }
+                if (retained_bytes > bound) exceeded = true;
                 switch (classifyForPageStart(entry)) {
-                    .turn_start => |turn| candidate = .{ .cursor = .{ .offset = entry.offset, .seq = entry.seq }, .turn = turn },
-                    .turn_end => if (candidate) |found| {
-                        candidate = null;
-                        if (newest == null) newest = found;
-                        if (found.cursor.offset < floor) break :scan;
-                        oldest_inside = found;
+                    .turn_start => |turn| {
+                        candidate = .{ .cursor = .{ .offset = entry.offset, .seq = entry.seq }, .turn = turn };
+                        candidate_retained = retained_bytes;
+                        candidate_raw = raw_scanned;
+                        in_committed_turn = false;
+                    },
+                    .turn_end => {
+                        if (candidate) |found| {
+                            candidate = null;
+                            if (newest == null) newest = found;
+                            if (candidate_retained > bound or candidate_raw > raw_bound) {
+                                exceeded = true;
+                                break :scan;
+                            }
+                            oldest_inside = found;
+                        }
+                        in_committed_turn = isTurnCompletedEntry(entry);
                     },
                     .carries => candidate = null,
                     .neutral => {},
+                }
+                if (raw_scanned > raw_bound) {
+                    exceeded = true;
+                    break :scan;
                 }
             }
             if (page.damaged) {
@@ -6732,6 +6782,7 @@ const Source = struct {
             }
             from = .{ .at = page.next orelse break };
         }
+        if (!exceeded and !damaged) return null;
         const cut = oldest_inside orelse newest;
         if (cut == null and !damaged) return null;
         debug_trace.logf("session", "event=sessions_v2_open_cycle_cut session={s} cycle_start={d} cut={?d} end={d} turn={?d} damaged={}", .{
@@ -8344,6 +8395,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
         else => 0,
     };
     if (try src.openCycleCut(cycle_start)) |cut| {
+        restored.cycle_cut = true;
         // The turns of the cycle before the cut stay in the log; the note
         // tells the model so, and the compaction's kept turns and cut steps
         // are among them.
@@ -8527,6 +8579,7 @@ fn resumedOf(alloc: Allocator, restored: *Restored, id: []const u8, origin_works
             .permission_state = restored.permission_state orelse .{},
         },
         .title = restored.title,
+        .cycle_cut = restored.cycle_cut,
     };
     restored.history = &.{};
     restored.permission_state = null;
@@ -9024,6 +9077,25 @@ fn classifyForPageStart(entry: sm.Entry) PageStartLine {
         },
         else => return .neutral,
     }
+}
+
+fn isRunningProgressEntry(entry: sm.Entry) bool {
+    const body = entry.body orelse return false;
+    const piece = switch (body) {
+        .item => |item| item,
+        else => return false,
+    };
+    return std.mem.eql(u8, piece.type, running_type) or
+        std.mem.eql(u8, piece.type, running_assistant_type);
+}
+
+fn isTurnCompletedEntry(entry: sm.Entry) bool {
+    const body = entry.body orelse return false;
+    const piece = switch (body) {
+        .item => |item| item,
+        else => return false,
+    };
+    return (pieceKind(piece.type) orelse return false) == .turn_completed;
 }
 
 /// It reads every page with the store's allocator and frees it before the
@@ -20783,6 +20855,110 @@ test "an open reads only the newest turns of a cycle that failed to compact" {
     var whole = try r.restore(testing.allocator);
     defer whole.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 40), whole.history.len);
+}
+
+test "oversizedCycleCut excludes completed-turn running progress, caps raw scan, and keeps interrupted progress" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const pad: [6000]u8 = @splat('a');
+    const big_args = try a.print("{{\"x\":\"{s}\"}}", .{&pad});
+    const running_call = try encodePiece(a, .{ .tool_call = .{ .call_id = "c1", .tool_name = "bash", .arguments_json = big_args } });
+    const running_text = try encodePiece(a, .{ .assistant = .{ .text = &pad } });
+    const turn_end: sm.Event = .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } };
+    const interrupted_end: sm.Event = .{ .item = .{ .type = "interruption", .data = try encodePiece(a, .{ .interrupted = .{ .reason = .cancelled } }) } };
+
+    // Three committed turns carrying ~36 KiB of discarded running progress, ~1 KiB retained.
+    var committed_events: std.ArrayList(sm.Event) = .empty;
+    for (0..3) |i| {
+        try committed_events.appendSlice(a, &.{
+            .turn_started,
+            .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = try a.print("ok {d}", .{i}) } }) } },
+            .{ .item = .{ .type = running_assistant_type, .data = running_text } },
+            .{ .item = .{ .type = running_type, .data = running_call } },
+            .{ .item = .{ .type = "assistant", .data = try encodePiece(a, .{ .assistant = .{ .text = "done" } }) } },
+            turn_end,
+            .turn_committed,
+        });
+    }
+    const committed_id = "1786460757753-running-committed";
+    const committed_imp = try t.store.manager.openImport(.{ .id = committed_id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try committed_imp.appendAt(committed_events.items, 2000);
+    try committed_imp.publishImport();
+    committed_imp.release();
+
+    // Same progress lines inside an interrupted turn stay counted.
+    var interrupted_events: std.ArrayList(sm.Event) = .empty;
+    try interrupted_events.appendSlice(a, &.{
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = "before" } }) } },
+        .{ .item = .{ .type = "assistant", .data = try encodePiece(a, .{ .assistant = .{ .text = "done" } }) } },
+        turn_end,
+        .turn_committed,
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = "stopped" } }) } },
+        .{ .item = .{ .type = running_type, .data = running_call } },
+        interrupted_end,
+        .{ .turn_interrupted = .cancel },
+        .turn_started,
+        .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = "after" } }) } },
+        .{ .item = .{ .type = "assistant", .data = try encodePiece(a, .{ .assistant = .{ .text = "done" } }) } },
+        turn_end,
+        .turn_committed,
+    });
+    const interrupted_id = "1786460757753-running-interrupted";
+    const interrupted_imp = try t.store.manager.openImport(.{ .id = interrupted_id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+    _ = try interrupted_imp.appendAt(interrupted_events.items, 2000);
+    try interrupted_imp.publishImport();
+    interrupted_imp.release();
+
+    defer {
+        test_max_open_cycle_bytes = null;
+        test_max_open_cycle_raw_scan_bytes = null;
+    }
+
+    const r_ok = try Session.resumeSession(testing.allocator, &t.store, .{ .id = committed_id }, "/w", .ask);
+    defer r_ok.close();
+    test_max_open_cycle_bytes = 4096;
+    test_max_open_cycle_raw_scan_bytes = 128 << 10;
+    var whole = try r_ok.restore(testing.allocator);
+    defer whole.deinit(testing.allocator);
+    try testing.expect(!whole.cycle_cut);
+    try testing.expectEqual(@as(usize, 3), whole.history.len);
+
+    // Lowering the raw-scan cap below total raw bytes still forces a cut.
+    test_max_open_cycle_raw_scan_bytes = 16 << 10;
+    var raw_cut = try r_ok.restore(testing.allocator);
+    defer raw_cut.deinit(testing.allocator);
+    try testing.expect(raw_cut.cycle_cut);
+    try testing.expectEqualStrings(open_cut_model_note, raw_cut.history[0].compacted_summary.summary);
+
+    // Interrupted turn's running progress is not excluded from the 4 KiB retained cap.
+    const r_int = try Session.resumeSession(testing.allocator, &t.store, .{ .id = interrupted_id }, "/w", .ask);
+    defer r_int.close();
+    test_max_open_cycle_bytes = 4096;
+    test_max_open_cycle_raw_scan_bytes = 128 << 10;
+    var int_cut = try r_int.restore(testing.allocator);
+    defer int_cut.deinit(testing.allocator);
+    try testing.expect(int_cut.cycle_cut);
+
+    // durableState propagates cycle_cut onto Resumed.
+    var model = "m".*;
+    const many_id = blk: {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+        try commitNumberedTurns(s, 0, 40);
+        break :blk try closeForId(s);
+    };
+    defer testing.allocator.free(many_id);
+    const r_many = try Session.resumeSession(testing.allocator, &t.store, .{ .id = many_id }, "/w", .ask);
+    defer r_many.close();
+    var resumed = try r_many.durableState(testing.allocator, "/w");
+    defer resumed.deinit(testing.allocator);
+    try testing.expect(resumed.cycle_cut);
 }
 
 test "a cut after a compaction keeps its summary and adds the note" {
