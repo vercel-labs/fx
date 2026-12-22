@@ -96,13 +96,15 @@ jobs:
           fi
 
   # Waits for the newest pr.yml push run on main for this commit and requires
-  # its gate job `CI` to pass.
+  # its gate job `CI` to pass. If attempt 1 fails on main, waits briefly for
+  # main-ci-rerun.yml to start attempt 2 (`--failed`) and then waits for attempt
+  # 2 to finish.
   gate:
     name: Dev gate
     needs: plan
     if: needs.plan.outputs.needed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 130
     permissions:
       actions: read
       contents: read
@@ -128,11 +130,17 @@ jobs:
           workflow_path = ".github/workflows/pr.yml"
           branch = "main"
           gate_job_name = "CI"
-          poll_seconds = 20
+          poll_seconds = float(os.environ.get("DEV_GATE_POLL_SECONDS", "20"))
           # On main, give GitHub up to 5 minutes to create the push run after a merge.
           # On another ref, check once and fail right away if no main push run exists.
-          appear_timeout_seconds = 5 * 60 if run_ref == "refs/heads/main" else 0
-          total_timeout_seconds = 80 * 60
+          default_appear = 5 * 60 if run_ref == "refs/heads/main" else 0
+          appear_timeout_seconds = float(os.environ.get("DEV_GATE_APPEAR_TIMEOUT_SECONDS", str(default_appear)))
+          # Allow time for attempt 1 plus an automatic --failed attempt 2 rerun.
+          total_timeout_seconds = float(os.environ.get("DEV_GATE_TOTAL_TIMEOUT_SECONDS", str(120 * 60)))
+          # Give main-ci-rerun.yml up to 3 minutes after attempt 1 fails on main to
+          # start attempt 2 before treating the failure as final.
+          default_rerun_grace = 3 * 60 if run_ref == "refs/heads/main" else 0
+          rerun_grace_seconds = float(os.environ.get("DEV_GATE_RERUN_GRACE_SECONDS", str(default_rerun_grace)))
           max_consecutive_errors = 5
 
           def gh_api_pages(path: str, *, paginate: bool) -> list[dict]:
@@ -164,6 +172,7 @@ jobs:
           started = time.monotonic()
           consecutive_errors = 0
           last_state: tuple | None = None
+          first_attempt_failed_at: dict[int, float] = {}
 
           while True:
               elapsed = time.monotonic() - started
@@ -225,17 +234,36 @@ jobs:
 
               newest = max(matching, key=lambda r: (r.get("run_number") or 0, r["id"]))
               run_id = newest["id"]
+              run_attempt = newest.get("run_attempt") if isinstance(newest.get("run_attempt"), int) else 1
               run_status = newest.get("status")
               run_conclusion = newest.get("conclusion")
               run_url = newest.get("html_url") or f"run {run_id}"
 
               if run_status != "completed":
-                  state = ("running", run_id, run_status)
+                  state = ("running", run_id, run_attempt, run_status)
                   if state != last_state:
-                      print(f"Waiting for pr.yml run {run_id} ({run_status}): {run_url}", flush=True)
+                      print(
+                          f"Waiting for pr.yml run {run_id} attempt {run_attempt} ({run_status}): {run_url}",
+                          flush=True,
+                      )
                       last_state = state
                   time.sleep(poll_seconds)
                   continue
+
+              if run_conclusion == "failure" and run_attempt == 1 and rerun_grace_seconds > 0:
+                  failed_since = first_attempt_failed_at.setdefault(run_id, time.monotonic())
+                  waited = time.monotonic() - failed_since
+                  if waited < rerun_grace_seconds:
+                      state = ("awaiting_rerun", run_id)
+                      if state != last_state:
+                          print(
+                              f"pr.yml run {run_id} attempt 1 failed; waiting up to {int(rerun_grace_seconds)}s "
+                              f"for automatic attempt 2 rerun: {run_url}",
+                              flush=True,
+                          )
+                          last_state = state
+                      time.sleep(poll_seconds)
+                      continue
 
               jobs_path = f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"
               try:
@@ -266,7 +294,11 @@ jobs:
                   and ci_jobs[0].get("status") == "completed"
                   and ci_jobs[0].get("conclusion") == "success"
               ):
-                  print(f"pr.yml run {run_id} passed (gate job {gate_job_name}: success): {run_url}", flush=True)
+                  print(
+                      f"pr.yml run {run_id} attempt {run_attempt} passed "
+                      f"(gate job {gate_job_name}: success): {run_url}",
+                      flush=True,
+                  )
                   sys.exit(0)
 
               ci_summary = (
@@ -275,7 +307,7 @@ jobs:
                   else f"found {len(ci_jobs)} jobs named {gate_job_name}"
               )
               print(
-                  f"::error::pr.yml run {run_id} did not pass for {head_sha} "
+                  f"::error::pr.yml run {run_id} attempt {run_attempt} did not pass for {head_sha} "
                   f"(run conclusion: {run_conclusion}, gate job {gate_job_name}: {ci_summary}): {run_url}",
                   flush=True,
               )
