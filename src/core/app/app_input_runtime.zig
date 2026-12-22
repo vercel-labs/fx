@@ -3392,10 +3392,29 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }) return true;
 
-            if (agent.session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items) == null) return true;
+            const picker = &agent.session_persistence.session_picker;
+            if (picker.selectedId(app.input_runtime.edit_state.input.items) == null) {
+                const still_loading = picker.load_state == .loading or
+                    (picker.load_state == .ready and agent.session_persistence.pickerListingRest());
+                const reason: []const u8 = if (still_loading)
+                    "loading"
+                else if (picker.load_state == .failed)
+                    "failed"
+                else
+                    "no_selection";
+                debug_trace.logf("input", "session picker enter ignored reason={s}", .{reason});
+                if (still_loading) {
+                    try status_note.showOn(app, .{
+                        .topic = "session",
+                        .tone = .neutral,
+                        .body = "sessions are still loading; press enter once listed",
+                    });
+                }
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
 
             _ = app.resumeSelectedSession(agent) catch |err| {
-                const picker = &agent.session_persistence.session_picker;
                 debug_trace.logf(
                     "session",
                     "picker resume failed err={s} picker_active={s}",
@@ -15672,6 +15691,58 @@ test "the busy row, the folder question, and /fork's question trace the kind of 
     }
     // One line for each byte: z and the two bytes of é are text.
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "busy row ignored key=text"));
+}
+
+test "session picker enter with no selection traces reason and notifies while loading (R3.8)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "session-picker-enter.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .loading;
+        const notes_before = app.notice_write_count;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+        try std.testing.expectEqual(notes_before + 1, app.notice_write_count);
+        try std.testing.expectEqualStrings("sessions are still loading; press enter once listed", app.notice_body.items);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .failed;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+    }
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=loading") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=failed") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=no_selection") != null);
 }
 
 test "the control keys /fork's question drops still edit the composer when no prompt covers it" {
