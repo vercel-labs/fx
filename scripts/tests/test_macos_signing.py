@@ -1805,6 +1805,39 @@ class SignFromRunWorkflowTests(unittest.TestCase):
                 self.assertFalse(line.startswith('"${binary_path}"'), line)
                 self.assertFalse(line.startswith("${binary_path}"), line)
 
+    def test_mac_signing_refuses_changed_bytes_or_wrong_architecture(self) -> None:
+        jobs = read_workflow(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))["jobs"]
+        steps = jobs["sign-macos"]["steps"]
+        names = [step.get("name") for step in steps]
+        index = names.index("Verify the arm64 bytes before signing")
+        self.assertLess(names.index("Download eligible candidate"), index)
+        self.assertLess(index, names.index("Sign and notarize stable release candidate"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            directory = root / "fx-pgso-aggregate"
+            binary = directory / "candidate/fx"
+            binary.parent.mkdir(parents=True)
+            expected = hashlib.sha256(b"verified").hexdigest()
+            manifest = {"evidence": {"artifacts": {"candidate": {"sha256": expected}}}}
+            (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            tool = root / "xcrun"
+            tool.write_text('#!/bin/sh\ntest "$1" = lipo && test "$2" = -archs && echo "$ARCH"\n', encoding="utf-8")
+            tool.chmod(0o700)
+            for content, arch, valid in (
+                (b"verified", "arm64", True),
+                (b"changed", "arm64", False),
+                (b"verified", "x86_64", False),
+            ):
+                with self.subTest(content=content, arch=arch):
+                    binary.write_bytes(content)
+                    env = dict(RUNNER_TEMP=tmp, ARCH=arch, PATH=tmp + os.pathsep + os.environ["PATH"])
+                    result = subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", steps[index]["run"]],
+                        env=env,
+                        capture_output=True,
+                    )
+                    self.assertEqual(result.returncode == 0, valid, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

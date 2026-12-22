@@ -13,7 +13,7 @@
 # - Stale-profile PGSO checks: Linux arm64 and macOS arm64 stale candidates.
 # - Release dry run (replaces release-dry-run.yml after the release switch):
 #   Linux and macOS PGSO qualification, packaging checks, arm64 eligibility,
-#   and Intel smoke test, plus manual external-build rehearsals.
+#   and Intel smoke test.
 # - Session compatibility against all v2 releases (`session-compat-all`): tests
 #   every published release from v0.0.15 (the first v2 session format release)
 #   up to the newest against the nightly build. Releases older than v0.0.15 are
@@ -30,15 +30,15 @@
 # - This workflow runs beside the old workflows until the switch.
 # - The 02:07 UTC schedule runs every suite once a day during the shadow weeks
 #   and after the switch.
-# - The extra sub-daily schedules (`17 1,4,19 * * *` for macOS E2E,
+# - The extra sub-daily schedules (`17 1,4,9 * * *` for macOS E2E,
 #   `47 */6 * * *` for macOS arm64 stale PGSO, and
 #   `17 0,4,6,8,10,12,14,16,18,20,22 * * *` for Linux arm64 stale PGSO, skipping
 #   02:xx because `7 2 * * *` already runs it) run only when
 #   `vars.FX_NEW_CI == 'true'`.
-# - Release dry-run jobs (`dry-run-*`) and their issue/inbox side effects stay
+# - Release dry-run jobs (`dry-run-*`) and their issue side effects stay
 #   gated on `vars.FX_NEW_RELEASE == 'true'` until the release switch removes
 #   `release-dry-run.yml`; manual `suite=release-dry-run` still runs the builds
-#   and checks without touching the issue or release inbox.
+#   and checks without touching the issue.
 # - Every other step or job that writes outside the run (opening, commenting
 #   on, or closing GitHub issues; pruning stale binary-size caches) runs only
 #   when `vars.FX_NEW_CI == 'true'`.
@@ -49,8 +49,8 @@ on:
     # Full nightly run (all suites, 02:07 UTC: fewest merges and shortest macOS queue).
     - cron: "7 2 * * *"
     # Extra sub-daily schedules (active only when vars.FX_NEW_CI == 'true'):
-    # macOS full E2E (3x/day, macOS quiet hours 00:00-05:59, 18:00-20:59 UTC)
-    - cron: "17 1,4,19 * * *"
+    # macOS full E2E (3x/day, macOS quiet hours outside US workday: 01:17, 04:17, 09:17 UTC)
+    - cron: "17 1,4,9 * * *"
     # Stale-profile PGSO macOS arm64 (4x/day)
     - cron: "47 */6 * * *"
     # Stale-profile PGSO Linux arm64 (11 sub-daily runs; skips 02:xx since 02:07 runs it)
@@ -786,7 +786,7 @@ jobs:
   macos-e2e-gate:
     name: Decide whether main changed (macOS E2E)
     if: >-
-      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,19 * * *' && vars.FX_NEW_CI == 'true'))) ||
+      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,9 * * *' && vars.FX_NEW_CI == 'true'))) ||
       (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'macos-e2e'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -969,7 +969,7 @@ jobs:
     needs: [macos-e2e-gate, macos-e2e-build, macos-e2e]
     if: >-
       always() && (
-        (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,19 * * *' && vars.FX_NEW_CI == 'true'))) ||
+        (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,9 * * *' && vars.FX_NEW_CI == 'true'))) ||
         (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'macos-e2e'))
       )
     runs-on: ubuntu-24.04

@@ -32,6 +32,7 @@ scripts.tests.test_job_files
 scripts.tests.test_macos_e2e
 scripts.tests.test_macos_signing
 scripts.tests.test_pgso_concurrency
+scripts.tests.test_pr_triggers
 scripts.tests.test_process_state
 scripts.tests.test_publish_libfx
 scripts.tests.test_release_dry_run
