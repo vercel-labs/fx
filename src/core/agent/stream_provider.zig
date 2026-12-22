@@ -884,6 +884,27 @@ test "a context overflow is recognized in each family's words, and nothing else 
     try std.testing.expect(!isContextOverflow(.{ .kind = .rate_limited, .detail = @constCast("context_length_exceeded") }));
 }
 
+test "a reply whose provider removed the compaction block comes back as a refusal of it, with the provider's words" {
+    const alloc = std.testing.allocator;
+    const words = "provider_error: Amazon Bedrock cannot replay custom content of kind 'openai.compaction'.";
+    const removed: Result = .{ .completed = .{
+        .completion = .{ .finish_reason = .provider_error, .provider_failure_cause = .removed_compaction_block, .provider_failure_detail = try alloc.dupe(u8, words) },
+        .ownership = .owned,
+    } };
+    var refusal = removed.removedBlockAsRefusal(alloc);
+    defer refusal.deinit(alloc);
+    try std.testing.expectEqual(FailureKind.invalid_request, refusal.failed.kind);
+    try std.testing.expectEqualStrings(words, refusal.failed.detail.?);
+
+    // Any other reply, failed or not, stays as it is.
+    const served: Result = .{ .completed = .{ .completion = .{ .content = "ok", .finish_reason = .stop } } };
+    try std.testing.expectEqualStrings("ok", served.removedBlockAsRefusal(alloc).completed.completion.content.?);
+    const timed_out: Result = .{ .completed = .{ .completion = .{ .finish_reason = .provider_error, .provider_failure_cause = .gateway_stream_timeout } } };
+    try std.testing.expectEqual(types.ProviderFailureCause.gateway_stream_timeout, timed_out.removedBlockAsRefusal(alloc).completed.completion.provider_failure_cause.?);
+    const refused: Result = .{ .failed = .{ .kind = .forbidden } };
+    try std.testing.expectEqual(FailureKind.forbidden, refused.removedBlockAsRefusal(alloc).failed.kind);
+}
+
 pub const Result = union(enum) {
     completed: Completed,
     failed: Failure,
@@ -920,6 +941,27 @@ pub const Result = union(enum) {
                 dst.tool_calls = try types.dupeToolCallSlice(alloc, src.tool_calls);
                 return copy;
             },
+        }
+    }
+
+    /// A reply whose provider removed the request's compaction block, which
+    /// it cannot send (`types.ProviderFailureCause.removed_compaction_block`),
+    /// as the refusal of that block it stands for: an `invalid_request` with
+    /// the provider's words, which the turn answers by dropping the block
+    /// (`compactor.Request.drop_block`). Any other result comes back as it
+    /// is. Takes `self`, which must be owned when it changes.
+    pub fn removedBlockAsRefusal(self: Result, alloc: Allocator) Result {
+        var result = self;
+        switch (result) {
+            .completed => |*completed| {
+                if (completed.completion.provider_failure_cause != .removed_compaction_block) return result;
+                std.debug.assert(completed.ownership == .owned);
+                const detail = completed.completion.provider_failure_detail;
+                completed.completion.provider_failure_detail = null;
+                result.deinit(alloc);
+                return .{ .failed = .{ .kind = .invalid_request, .detail = if (detail) |text| @constCast(text) else null, .ownership = .owned } };
+            },
+            .failed => return result,
         }
     }
 

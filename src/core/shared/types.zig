@@ -3384,6 +3384,10 @@ pub const ProviderFailureCause = enum {
     uncoded_error,
     /// A stream that finished with an error that no error event explained.
     unexplained_error_finish,
+    /// The provider removed the request's compaction block, which it cannot
+    /// send, and said so only in a warning when the stream started
+    /// (vercel/ai#26605). fx stopped reading before any output.
+    removed_compaction_block,
 };
 
 pub const ProviderServiceTier = enum {

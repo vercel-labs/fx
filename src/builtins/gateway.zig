@@ -893,7 +893,7 @@ fn streamAgentCompletion(
         completed.deinit(alloc);
         return err;
     };
-    return completed;
+    return completed.removedBlockAsRefusal(alloc);
 }
 
 /// Gateway reports the last provider it tried, so a provider's size rejection
