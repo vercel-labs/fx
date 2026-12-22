@@ -81,6 +81,7 @@ test {
     _ = @import("core/agent/runtime/runtime_context.zig");
     _ = @import("core/agent/runtime/sent_rules.zig");
     _ = @import("core/agent/runtime/session_callbacks.zig");
+    _ = @import("core/agent/runtime/step_review_pool.zig");
     _ = @import("core/agent/runtime/task_snapshot_sources.zig");
     _ = @import("core/agent/runtime/telemetry.zig");
     _ = @import("core/agent/runtime/tests/assistant_tail_flow.zig");

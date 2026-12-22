@@ -184,6 +184,9 @@ pub const PermissionOutcome = struct {
     /// Owned by the allocator passed to the permission request.
     auto_review_result: ?auto_classifier.Result = null,
     auto_review_failure: ?auto_classifier.InvalidReason = null,
+    /// True when a pre-step review worker already counted this unavailable
+    /// outcome against `TurnReviewCache.unavailable_reviews`.
+    auto_review_budget_counted: bool = false,
     /// For an unavailable review: why no decision came, in words for the
     /// person a prompt asks. Owned by the allocator passed to the permission
     /// request.

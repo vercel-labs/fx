@@ -13704,3 +13704,226 @@ test "steering yield defers remaining sequential and parallel batch calls withou
         try std.testing.expectEqualStrings("yielded", results[0].output);
     }
 }
+
+test "parallel pre-step review discards clear on grant drift, keeps unreached caution uncached, and avoids duplicate observer events" {
+    if (comptime builtin.single_threaded) return;
+    const observation_testing = @import("../observation_testing.zig");
+    const alloc = std.testing.allocator;
+    const tools = [_]tool_dispatch.Tool{builtin_tools.shell};
+
+    // 1. Grant drift (call 0 approves .always -> local_grants grows) discards call 1's captured clear and re-checks.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(workspace);
+        var worker: worker_runtime.WorkerRuntime = .{};
+        defer worker.deinit(alloc);
+
+        const State = struct {
+            workspace: []const u8,
+            worker: *worker_runtime.WorkerRuntime,
+            tools: []const tool_dispatch.Tool,
+            reviews: std.atomic.Value(usize) = .init(0),
+            c1_reviewed: std.Io.Event = .unset,
+            fn review(raw: ?*anyopaque, a: std.mem.Allocator, _: permission_auto_classifier.ProviderInput, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = self.reviews.fetchAdd(1, .seq_cst);
+                if (std.mem.eql(u8, req.review_turn.target_call_id, "c1")) self.c1_reviewed.set(std.testing.io);
+                return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = try a.dupe(u8, "ok") } };
+            }
+            fn request(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, mode: types.PermissionMode, grants: []const PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, dyn: []const []const u8) !command_admission.PermissionOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                var out = try tooling_tool_admission.requestPermissionOutcome(.{
+                    .workspace_root = self.workspace,
+                    .permission_grants = grants,
+                    .permission_rules = .{},
+                    .tool_registry = .{ .tools = self.tools },
+                    .worker = self.worker,
+                    .advertised_dynamic_tool_names = dyn,
+                    .mcp_runtime = .{},
+                    .auto_classifier = .{ .provider = .{ .context = self, .review_fn = review } },
+                    .permission_review_turn = review_turn,
+                }, arena, call, mode, grants);
+                if (review_turn.preflight != .capture_packet and std.mem.eql(u8, call.id, "c0")) {
+                    // Wait until c1's speculative clear finished so we verify it is discarded on drift.
+                    try self.c1_reviewed.wait(std.testing.io);
+                    out.decision = .always;
+                }
+                return out;
+            }
+        };
+        var state: State = .{ .workspace = workspace, .worker = &worker, .tools = &tools };
+        const calls = [_]ToolCall{
+            toolCall("c0", "shell", "{\"action\":\"run\",\"command\":\"touch a\"}"),
+            toolCall("c1", "shell", "{\"action\":\"run\",\"command\":\"touch b\"}"),
+        };
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var capture: observation_testing.Capture = .{};
+        var obs = capture.observer();
+        hooks.observer = &obs;
+        hooks.workspace_root = workspace;
+        hooks.tool_registry = .{ .tools = &tools };
+        hooks.permission_target = "only-a";
+        hooks.allow_capture_preflight = true;
+        hooks.permission_request_override = .{ .context = &state, .request_fn = State.request };
+        hooks.exec_plans = &.{ .{ .result = .{ .model_output = "a" } }, .{ .result = .{ .model_output = "b" } } };
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        // 2 pre-step reviews + 1 re-review for c1 after c0's .always grant bumped policy_epoch/local_grants.len.
+        try std.testing.expectEqual(@as(usize, 3), state.reviews.load(.seq_cst));
+        // Observer saw permission_start/end once per call (never during .capture_packet).
+        try std.testing.expectEqual(@as(usize, 2), capture.count(.permission_start));
+        try std.testing.expectEqual(@as(usize, 2), capture.count(.permission_end));
+    }
+
+    // 2. Unreached caution after steering yield stays uncached and is reviewed again on the next step.
+    {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(workspace);
+        var worker: worker_runtime.WorkerRuntime = .{};
+        defer worker.deinit(alloc);
+
+        const State = struct {
+            workspace: []const u8,
+            worker: *worker_runtime.WorkerRuntime,
+            tools: []const tool_dispatch.Tool,
+            c1_reviews: std.atomic.Value(usize) = .init(0),
+            c1_retry_reviews: std.atomic.Value(usize) = .init(0),
+            c1_reviewed: std.Io.Event = .unset,
+            fn review(raw: ?*anyopaque, a: std.mem.Allocator, _: permission_auto_classifier.ProviderInput, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (std.mem.eql(u8, req.review_turn.target_call_id, "c1")) {
+                    const n = self.c1_reviews.fetchAdd(1, .seq_cst);
+                    self.c1_reviewed.set(std.testing.io);
+                    if (n == 0) return .{ .valid = .{ .risk = .high, .decision = .caution, .rationale = try a.dupe(u8, "risky") } };
+                }
+                if (std.mem.eql(u8, req.review_turn.target_call_id, "c1_retry")) {
+                    _ = self.c1_retry_reviews.fetchAdd(1, .seq_cst);
+                }
+                return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = try a.dupe(u8, "ok") } };
+            }
+            fn exec(raw: *anyopaque, req: runtime_tool_contracts.ToolExecutionRequest) anyerror!runtime_tool_contracts.ToolExecutionResult {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (std.mem.eql(u8, req.call.id, "c0")) {
+                    try self.c1_reviewed.wait(std.testing.io);
+                    return .{ .model_output = "yielded", .yielded_for_steering = true };
+                }
+                return .{ .model_output = "ran" };
+            }
+            fn request(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, mode: types.PermissionMode, grants: []const PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, dyn: []const []const u8) !command_admission.PermissionOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                return tooling_tool_admission.requestPermissionOutcome(.{
+                    .workspace_root = self.workspace,
+                    .permission_grants = grants,
+                    .permission_rules = .{},
+                    .tool_registry = .{ .tools = self.tools },
+                    .worker = self.worker,
+                    .advertised_dynamic_tool_names = dyn,
+                    .mcp_runtime = .{},
+                    .auto_classifier = .{ .provider = .{ .context = self, .review_fn = review } },
+                    .permission_review_turn = review_turn,
+                }, arena, call, mode, grants);
+            }
+        };
+        var state: State = .{ .workspace = workspace, .worker = &worker, .tools = &tools };
+        const step1_calls = [_]ToolCall{
+            toolCall("c0", "shell", "{\"action\":\"run\",\"command\":\"touch a\"}"),
+            toolCall("c1", "shell", "{\"action\":\"run\",\"command\":\"touch risky\"}"),
+        };
+        const step2_calls = [_]ToolCall{
+            toolCall("c1_retry", "shell", "{\"action\":\"run\",\"command\":\"touch risky\"}"),
+        };
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &step1_calls }, .{ .tool_calls = &step2_calls }, .{ .content = "done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.workspace_root = workspace;
+        hooks.tool_registry = .{ .tools = &tools };
+        hooks.allow_capture_preflight = true;
+        hooks.permission_request_override = .{ .context = &state, .request_fn = State.request };
+        hooks.execute_delegate = .{ .ctx = &state, .run = State.exec };
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        // c1 returned caution before steering yield, yet c1_retry was still reviewed and executed.
+        try std.testing.expectEqual(@as(usize, 1), state.c1_reviews.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), state.c1_retry_reviews.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), hooks.executed_call_ids.items.len);
+        try std.testing.expectEqualStrings("c1_retry", hooks.executed_call_ids.items[1]);
+    }
+
+    // 3. User denial / human once / feedback on c0 discards c1's finished speculative clear.
+    for ([_]u8{ 0, 1, 2 }) |kind| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(workspace);
+        var worker: worker_runtime.WorkerRuntime = .{};
+        defer worker.deinit(alloc);
+        const State = struct {
+            workspace: []const u8,
+            worker: *worker_runtime.WorkerRuntime,
+            tools: []const tool_dispatch.Tool,
+            kind: u8,
+            reviews: std.atomic.Value(usize) = .init(0),
+            c1_reviewed: std.Io.Event = .unset,
+            fn review(raw: ?*anyopaque, a: std.mem.Allocator, _: permission_auto_classifier.ProviderInput, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = self.reviews.fetchAdd(1, .seq_cst);
+                if (std.mem.eql(u8, req.review_turn.target_call_id, "c1")) self.c1_reviewed.set(std.testing.io);
+                return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = try a.dupe(u8, "ok") } };
+            }
+            fn request(raw: *anyopaque, arena: std.mem.Allocator, call: ToolCall, review_turn: permission_auto_classifier.ReviewTurnContext, mode: types.PermissionMode, grants: []const PermissionGrant, _: ?runtime_tool_contracts.LiveToolAuthority, _: ?runtime_tool_contracts.LivePermissionRevalidation, dyn: []const []const u8) !command_admission.PermissionOutcome {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                var out = try tooling_tool_admission.requestPermissionOutcome(.{
+                    .workspace_root = self.workspace,
+                    .permission_grants = grants,
+                    .permission_rules = .{},
+                    .tool_registry = .{ .tools = self.tools },
+                    .worker = self.worker,
+                    .advertised_dynamic_tool_names = dyn,
+                    .mcp_runtime = .{},
+                    .auto_classifier = .{ .provider = .{ .context = self, .review_fn = review } },
+                    .permission_review_turn = review_turn,
+                }, arena, call, mode, grants);
+                if (review_turn.preflight != .capture_packet and std.mem.eql(u8, call.id, "c0")) {
+                    try self.c1_reviewed.wait(std.testing.io);
+                    switch (self.kind) {
+                        0 => out = .{ .decision = .deny, .denial_reason = .user_denied },
+                        1 => out.human_approval = .{ .kind = .once, .shell_epoch = 0 },
+                        else => out.feedback = "be careful",
+                    }
+                }
+                return out;
+            }
+        };
+        var state: State = .{ .workspace = workspace, .worker = &worker, .tools = &tools, .kind = kind };
+        const calls = [_]ToolCall{
+            toolCall("c0", "shell", "{\"action\":\"run\",\"command\":\"touch a\"}"),
+            toolCall("c1", "shell", "{\"action\":\"run\",\"command\":\"touch b\"}"),
+        };
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.workspace_root = workspace;
+        hooks.tool_registry = .{ .tools = &tools };
+        hooks.allow_capture_preflight = true;
+        hooks.permission_request_override = .{ .context = &state, .request_fn = State.request };
+        hooks.exec_plans = &.{ .{ .result = .{ .model_output = "a" } }, .{ .result = .{ .model_output = "b" } } };
+        var fixture = PromptFixture{ .workspace_root = workspace };
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 3), state.reviews.load(.seq_cst));
+    }
+}

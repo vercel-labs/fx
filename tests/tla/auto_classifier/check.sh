@@ -94,4 +94,10 @@ ResultViewsTrust result-views-trust-mutant-model-coupling NoUnreadTrustedClear
 ResultViewsTrust result-views-trust-mutant-oversize-clear NoUnreadTrustedClear
 ResultViewsTrust result-views-trust-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 ResultViewsTrust result-views-trust-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
+ParallelReview parallel-review -
+ParallelReview parallel-review-mutation-no-reserve TurnBounded
+ParallelReview parallel-review-mutation-no-release TurnThreadSlotReserved
+ParallelReview parallel-review-mutation-no-reclaim TurnThreadSlotReserved
+ParallelReview parallel-review-mutation-stale-clear NoStaleClear
+ParallelReview parallel-review-mutation-save-while-inflight NoInFlightAfterSave
 VERDICTS

@@ -92,6 +92,7 @@ const runtime_tool_admission = @import("tool_admission.zig");
 const runtime_interruption = @import("interruption.zig");
 const recovery_rules = @import("../../recovery/recovery.zig");
 const runtime_parallel_execution = @import("parallel_execution.zig");
+const runtime_step_review_pool = @import("step_review_pool.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
 const InstructionReadCheck = @import("instruction_read_check.zig").InstructionReadCheck;
@@ -4426,6 +4427,46 @@ const permissionModeForAction = runtime_deps.permissionModeForAction;
 fn snapshotRootPermissionMode(deps: *const AgentRuntimeDeps) ?types.PermissionMode {
     const snapshot = deps.snapshot_root_permission_mode orelse return null;
     return snapshot(deps.ctx);
+}
+
+const StepReviewWaitGuard = struct {
+    deps: *const AgentRuntimeDeps,
+    job_mode: types.PermissionMode,
+    child_mode: ?types.PermissionMode,
+    epoch: *const u64,
+    expected_epoch: u64,
+
+    fn check(raw: *const anyopaque) bool {
+        const self: *const StepReviewWaitGuard = @ptrCast(@alignCast(raw));
+        return self.epoch.* == self.expected_epoch and
+            permissionModeForAction(self.job_mode, snapshotRootPermissionMode(self.deps), self.child_mode) == .auto;
+    }
+};
+
+fn reclaimStepReviewBudget(arena: Allocator, pool: *runtime_step_review_pool.StepReviewPool, cache: *runtime_tool_admission.TurnReviewCache, mode: types.PermissionMode, captured: *?*const permission_auto_classifier.CapturedReview, copied_storage: *?permission_auto_classifier.CapturedReview) Allocator.Error!bool {
+    if (mode != .auto or cache.reviewAttemptAvailable()) return true;
+    if (!pool.isInitialized()) return false;
+    if (captured.*) |c| {
+        var copy = c.*;
+        switch (copy.result) {
+            .completed => |*done| if (done.outcome == .valid) {
+                done.outcome.valid.rationale = try arena.dupe(u8, done.outcome.valid.rationale);
+            },
+            .needs_auth_refresh => |*pending| if (pending.outcome == .valid) {
+                pending.outcome.valid.rationale = try arena.dupe(u8, pending.outcome.valid.rationale);
+            },
+        }
+        copied_storage.* = copy;
+        captured.* = &copied_storage.*.?;
+    }
+    pool.cancelAndJoin();
+    return cache.reviewAttemptAvailable();
+}
+
+fn outcomeInvalidatesPreflight(outcome: command_admission.PermissionOutcome, denial_reason: ?types.ToolPermissionDenialReason, hook_retry: bool) bool {
+    if (hook_retry or outcome.feedback != null or outcome.decision == .always) return true;
+    if (outcome.decision == .once and outcome.human_approval.kind != .none) return true;
+    return if (denial_reason) |reason| (reason == .user_denied or reason == .parent_denied) else false;
 }
 
 test "permission mode for action prefers child then live root then captured fallback" {
@@ -17737,6 +17778,103 @@ fn processQueuedPromptLoop(
         step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
         var steering_yielded = false;
+        var step_policy_epoch: u64 = 0;
+        var step_review_pool: runtime_step_review_pool.StepReviewPool = .{};
+        defer step_review_pool.cancelAndJoin();
+        if (comptime !builtin.single_threaded and !host_target.is_wasm) {
+            const cap_root_mode = snapshotRootPermissionMode(deps);
+            const cap_yielded = if (config.yield_flag) |flag| flag.load(.seq_cst) else false;
+            const cap_maybe_auto = deps.live_tool_authority != null or
+                permissionModeForAction(job.permission_mode, cap_root_mode, null) == .auto;
+            if (prepared_tool_calls.len > 1 and cap_maybe_auto and !cap_yielded and
+                !try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))
+            {
+                var cap_scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                defer cap_scratch.deinit();
+                const cap_arena = cap_scratch.allocator();
+                var seen_action_ids: std.ArrayList(runtime_tool_admission.PermissionActionId) = .empty;
+                for (prepared_tool_calls, 0..) |cap_prepared, cap_index| {
+                    if (cap_prepared != .ready) continue;
+                    if (context_deferred_calls[cap_index]) {
+                        if (preparation_batch.preparations[cap_index]) |p| if (p == .candidate) continue;
+                    }
+                    var cap_requires_legacy = true;
+                    if (preparation_batch.preparations[cap_index]) |p| switch (p) {
+                        .terminal => continue,
+                        .candidate => |c| cap_requires_legacy = !preparedCandidateClassificationComplete(c),
+                    };
+                    var cap_call = toolbox_subjects[cap_index] orelse cap_prepared.call();
+                    if (cap_call.argument_integrity != .valid or cap_call.provenance == .provider_executed) continue;
+                    const cap_is_file_mutation = file_mutation_contract.isToolName(cap_call.name) and
+                        (deps.tool_registry.lookup(cap_call.name) == null or
+                            deps.tool_registry.lookup(cap_call.name).?.executor_kind != .host);
+                    if (cap_is_file_mutation) continue;
+                    if (cap_requires_legacy or tool_mcp_runtime.isAdvertisedDynamicToolName(advertised_dynamic_tool_names, cap_call.name)) {
+                        const val = runtime_tool_admission.toolCallValidationTexts(deps, cap_arena, cap_call) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            error.Cancelled => break,
+                            else => continue,
+                        };
+                        if (val.result == .failure) continue;
+                        const avail = runtime_tool_admission.toolAvailabilityFailure(deps, cap_arena, cap_call) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            error.Cancelled => break,
+                            else => continue,
+                        };
+                        if (avail != null) continue;
+                    }
+                    if (turn_review_cache.cached(cap_call) != null) continue;
+                    const action_id = runtime_tool_admission.permissionActionId(cap_call);
+                    var is_dup = false;
+                    for (seen_action_ids.items) |prev| if (std.mem.eql(u8, &prev, &action_id)) {
+                        is_dup = true;
+                        break;
+                    };
+                    if (is_dup) continue;
+                    var cap_live_authority: ?runtime_tool_contracts.LiveToolAuthority = null;
+                    if (deps.live_tool_authority != null) {
+                        const res = resolveLiveToolAuthority(deps, cap_arena, authorityCall(cap_call), config.workspace_root, advertised_dynamic_tool_names, if (cap_call.toolbox_lookup) |lookup| lookup.target else null) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            error.Cancelled => break,
+                            else => continue,
+                        };
+                        const resolved = switch (res) {
+                            .resolved => |v| v,
+                            .tool_failure => continue,
+                        };
+                        if (liveAuthorityRejectsExecution(resolved)) continue;
+                        cap_live_authority = resolved.authority;
+                    }
+                    if (permissionModeForAction(job.permission_mode, cap_root_mode, if (cap_live_authority) |a| a.permission_mode else null) != .auto) continue;
+                    const cap_grants: []const PermissionGrant = if (cap_live_authority) |a| a.grants else local_grants.items;
+                    if (deps.resolve_command_placement) |resolve| {
+                        cap_call.command_placement = resolve(deps.ctx, cap_arena, cap_call) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            error.Cancelled => break,
+                            else => continue,
+                        };
+                    }
+                    var captured_packet: ?permission_auto_classifier.CapturedPacket = null;
+                    defer if (captured_packet) |*pkt| pkt.deinit();
+                    var cap_review = buildReviewTurnContext(config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, pending_assistant, activeCredentialLease(active_api_key, job), cap_call.id, turn_review_cache.reviewAttemptAvailable());
+                    cap_review.hook_permission = hook_permissions[cap_index];
+                    cap_review.preflight = .{ .capture_packet = .{ .backing_alloc = std.heap.c_allocator, .policy_epoch = step_policy_epoch, .live_authority_generation = if (cap_live_authority) |a| a.generation else 0, .out = &captured_packet } };
+                    _ = runtime_tool_admission.requestToolPermissionTraced(deps, cap_arena, cap_call, cap_review, .auto, cap_grants, cap_live_authority, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.Cancelled => break,
+                        else => continue,
+                    };
+                    if (captured_packet) |pkt| {
+                        try seen_action_ids.append(cap_arena, action_id);
+                        if (!step_review_pool.isInitialized()) try step_review_pool.init(io_mod.getIo(), std.heap.c_allocator, &turn_review_cache, prepared_tool_calls.len);
+                        step_review_pool.enqueue(cap_index, pkt);
+                        captured_packet = null;
+                    }
+                }
+                if (!config.cancel_flag.load(.seq_cst) and step_review_pool.shouldStart()) step_review_pool.start() else step_review_pool.cancelAndJoin();
+            }
+        }
+        const captured_policy_epoch = step_policy_epoch;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             // What the model called, which an interrupted turn saves; the
@@ -17830,6 +17968,7 @@ fn processQueuedPromptLoop(
                             advertised_dynamic_tool_names,
                         );
                         try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                        step_review_pool.cancelAndJoin();
                         try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, parallel_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                         finish_trace.finish("interrupted");
                         return;
@@ -17900,6 +18039,7 @@ fn processQueuedPromptLoop(
                             advertised_dynamic_tool_names,
                         );
                         try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                        step_review_pool.cancelAndJoin();
                         try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, parallel_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                         finish_trace.finish("interrupted");
                         return;
@@ -17912,8 +18052,24 @@ fn processQueuedPromptLoop(
                         turn_review_cache.cached(parallel_call)
                     else
                         null;
-                    const parallel_review_attempt_available = root_action_permission_mode != .auto or
-                        turn_review_cache.reviewAttemptAvailable();
+                    var parallel_call_mode = root_action_permission_mode;
+                    var parallel_wait_cancelled = false;
+                    const parallel_guard: StepReviewWaitGuard = .{ .deps = deps, .job_mode = job.permission_mode, .child_mode = null, .epoch = &step_policy_epoch, .expected_epoch = captured_policy_epoch };
+                    var parallel_captured: ?*const permission_auto_classifier.CapturedReview = if (parallel_preserved_review_hold == null and parallel_call_mode == .auto and step_policy_epoch == captured_policy_epoch)
+                        step_review_pool.waitSlot(tool_call_index + group_index, config.cancel_flag, config.yield_flag, deps.cooperative_transport_pulse, .{ .ctx = &parallel_guard, .still_valid_fn = StepReviewWaitGuard.check }) catch |err| blk: {
+                            if (err != error.Cancelled) return err;
+                            parallel_wait_cancelled = true;
+                            break :blk null;
+                        }
+                    else blk: {
+                        if (parallel_call_mode != .auto or step_policy_epoch != captured_policy_epoch) step_review_pool.cancelAndJoin() else step_review_pool.cancelSlot(tool_call_index + group_index);
+                        break :blk null;
+                    };
+                    if (parallel_captured == null and !parallel_wait_cancelled and deps.snapshot_root_permission_mode != null) {
+                        parallel_call_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
+                    }
+                    var parallel_copied_captured: ?permission_auto_classifier.CapturedReview = null;
+                    const parallel_review_attempt_available = try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, parallel_call_mode, &parallel_captured, &parallel_copied_captured);
                     var parallel_review_context = buildReviewTurnContext(
                         config,
                         successful_gateway_model,
@@ -17936,6 +18092,7 @@ fn processQueuedPromptLoop(
                         .trace_ctx = step_ctx,
                     };
                     parallel_review_context.credential_refresher = parallel_review_refresher.asCallback();
+                    if (parallel_captured) |captured| parallel_review_context.preflight = .{ .use_captured = .{ .policy_epoch = step_policy_epoch, .captured = captured } };
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -17946,10 +18103,12 @@ fn processQueuedPromptLoop(
                         );
                         tooling_tool_admission.recordReusedReviewHold(parallel_call, hold, config.origin == .subagent, config.trace_chat);
                     }
-                    const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_preserved_review_hold) |outcome|
+                    const maybe_parallel_permission: ?command_admission.PermissionOutcome = if (parallel_wait_cancelled)
+                        null
+                    else if (parallel_preserved_review_hold) |outcome|
                         outcome
                     else
-                        runtime_tool_admission.requestToolPermissionTraced(deps, arena, parallel_call, parallel_review_context, root_action_permission_mode, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
+                        runtime_tool_admission.requestToolPermissionTraced(deps, arena, parallel_call, parallel_review_context, parallel_call_mode, local_grants.items, null, null, advertised_dynamic_tool_names, advertised_dynamic_tools, config.workspace_root, step_ctx) catch |err| blk: {
                             if (err != error.Cancelled or !(try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse))) return err;
                             break :blk null;
                         };
@@ -17971,6 +18130,7 @@ fn processQueuedPromptLoop(
                             advertised_dynamic_tool_names,
                         );
                         try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                        step_review_pool.cancelAndJoin();
                         try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, parallel_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                         finish_trace.finish("interrupted");
                         return;
@@ -17994,6 +18154,10 @@ fn processQueuedPromptLoop(
                         // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
                         const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
                             user_hooks.permissionDenied(arena, parallel_call, permission_outcome.mcp_permission, @tagName(reason));
+                        if (outcomeInvalidatesPreflight(permission_outcome, reason, hook_retry)) {
+                            step_policy_epoch += 1;
+                            step_review_pool.cancelAndJoin();
+                        }
                         if (!hook_retry) try turn_review_cache.remember(
                             arena,
                             parallel_call,
@@ -18034,6 +18198,10 @@ fn processQueuedPromptLoop(
                     if (decision == .always) {
                         const target_path = try deps.permission_target_for_call(deps.ctx, arena, parallel_call, advertised_dynamic_tool_names);
                         try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, parallel_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
+                    }
+                    if (outcomeInvalidatesPreflight(permission_outcome, null, false)) {
+                        step_policy_epoch += 1;
+                        step_review_pool.cancelAndJoin();
                     }
 
                     if (!parallel_status_started[group_index]) {
@@ -18078,6 +18246,7 @@ fn processQueuedPromptLoop(
                             advertised_dynamic_tool_names,
                         );
                         try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                        step_review_pool.cancelAndJoin();
                         try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, executable_calls.items[0], completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                         finish_trace.finish("interrupted");
                         return;
@@ -18272,6 +18441,7 @@ fn processQueuedPromptLoop(
                         advertised_dynamic_tool_names,
                     );
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                    step_review_pool.cancelAndJoin();
                     try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                     finish_trace.finish("interrupted");
                     return;
@@ -18305,6 +18475,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                step_review_pool.cancelAndJoin();
                 try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                 finish_trace.finish("interrupted");
                 return;
@@ -18975,7 +19146,7 @@ fn processQueuedPromptLoop(
                 }
                 break :live resolved;
             } else null;
-            const action_permission_mode = permissionModeForAction(
+            var action_permission_mode = permissionModeForAction(
                 job.permission_mode,
                 root_live_permission_mode,
                 if (live_authority) |resolved| resolved.authority.permission_mode else null,
@@ -19070,7 +19241,28 @@ fn processQueuedPromptLoop(
             if (live_target_failure == null and preserved_denial == null) {
                 if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, config.trace_chat);
             }
-            const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled)
+            var review_wait_cancelled = false;
+            const child_live_mode = if (live_authority) |resolved| resolved.authority.permission_mode else null;
+            const serial_guard: StepReviewWaitGuard = .{ .deps = deps, .job_mode = job.permission_mode, .child_mode = child_live_mode, .epoch = &step_policy_epoch, .expected_epoch = captured_policy_epoch };
+            var serial_captured: ?*const permission_auto_classifier.CapturedReview = if (!live_cancelled and live_target_failure == null and effective_preserved_denial == null and prepared_file_mutation.* == null and action_permission_mode == .auto and step_policy_epoch == captured_policy_epoch)
+                step_review_pool.waitSlot(tool_call_index, config.cancel_flag, config.yield_flag, deps.cooperative_transport_pulse, .{ .ctx = &serial_guard, .still_valid_fn = StepReviewWaitGuard.check }) catch |err| blk: {
+                    if (err != error.Cancelled) return err;
+                    review_wait_cancelled = true;
+                    break :blk null;
+                }
+            else blk: {
+                if (step_policy_epoch != captured_policy_epoch or (deps.live_tool_authority == null and action_permission_mode != .auto)) step_review_pool.cancelAndJoin() else step_review_pool.cancelSlot(tool_call_index);
+                break :blk null;
+            };
+            if (serial_captured == null and !review_wait_cancelled and deps.snapshot_root_permission_mode != null) {
+                action_permission_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), child_live_mode);
+            }
+            var serial_copied_captured: ?permission_auto_classifier.CapturedReview = null;
+            if (!live_cancelled and !review_wait_cancelled and live_target_failure == null and effective_preserved_denial == null) {
+                review_context.review_attempt_available = try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, action_permission_mode, &serial_captured, &serial_copied_captured);
+                if (serial_captured) |captured| review_context.preflight = .{ .use_captured = .{ .policy_epoch = step_policy_epoch, .live_authority_generation = permission_authority_generation, .captured = captured } };
+            }
+            const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled or review_wait_cancelled)
                 null
             else if (live_target_failure) |failure|
                 .{ .tool_failure = failure.model, .display_output = failure.display }
@@ -19161,6 +19353,10 @@ fn processQueuedPromptLoop(
                     const prepared_authority = permission_result.execution_authority orelse
                         return error.MissingToolExecutionAuthority;
                     review_context.credential = activeCredentialLease(active_api_key, job);
+                    review_context.preflight = .normal;
+                    var no_cap: ?*const permission_auto_classifier.CapturedReview = null;
+                    var no_copy: ?permission_auto_classifier.CapturedReview = null;
+                    review_context.review_attempt_available = try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, refreshed.authority.permission_mode, &no_cap, &no_copy);
                     const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
                         deps,
                         call_allocator,
@@ -19241,6 +19437,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                step_review_pool.cancelAndJoin();
                 try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                 finish_trace.finish("interrupted");
                 return;
@@ -19340,6 +19537,10 @@ fn processQueuedPromptLoop(
                 // A PermissionDenied retry leaves the denial uncached, so the next try is reviewed again.
                 const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and
                     user_hooks.permissionDenied(arena, execution_call, permission_outcome.mcp_permission, @tagName(reason));
+                if (outcomeInvalidatesPreflight(permission_outcome, reason, hook_retry)) {
+                    step_policy_epoch += 1;
+                    step_review_pool.cancelAndJoin();
+                }
                 if (!hook_retry) try turn_review_cache.remember(
                     arena,
                     tool_call,
@@ -19515,6 +19716,10 @@ fn processQueuedPromptLoop(
                     try runtime_tool_admission.applyInitialSessionGrants(deps, arena, &local_grants, config.workspace_root, tool_call, permission_outcome.mcp_permission, target_path, permission_outcome.human_approval.shell_epoch);
                 }
             }
+            if (outcomeInvalidatesPreflight(permission_outcome, null, false)) {
+                step_policy_epoch += 1;
+                step_review_pool.cancelAndJoin();
+            }
 
             tool_scope.one_time_execution_grants_live = true;
             const one_time_execution_grants = &tool_scope.one_time_execution_grants;
@@ -19563,6 +19768,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                step_review_pool.cancelAndJoin();
                 try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                 finish_trace.finish("interrupted");
                 return;
@@ -19708,6 +19914,7 @@ fn processQueuedPromptLoop(
                     .{ .waited_for = tool_display_target }
                 else
                     null;
+                step_review_pool.cancelAndJoin();
                 const persist_error = if (execution_is_command)
                     runtime_interruption.persistInterruptedCommandTurnOnce(
                         deps,
@@ -19987,6 +20194,7 @@ fn processQueuedPromptLoop(
                 else
                     null };
                 stop_state.terminal_materializing = true;
+                step_review_pool.cancelAndJoin();
                 try finishCommonAssistantTerminal(
                     deps,
                     finalization,
@@ -20061,8 +20269,12 @@ fn processQueuedPromptLoop(
                     &.{feedback},
                 );
             }
-            if (execution.yielded_for_steering) steering_yielded = true;
+            if (execution.yielded_for_steering) {
+                steering_yielded = true;
+                step_review_pool.cancelAndJoin();
+            }
         }
+        step_review_pool.cancelAndJoin();
         if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
             const transition = try runtime_vision_contracts.transition_pending_images(
                 arena,
@@ -21485,4 +21697,93 @@ test "waitForUser checks sign_in_renewed immediately after publishing sign-in wa
         if (status.kind == .retrying) saw_retrying = true;
     }
     try std.testing.expect(saw_retrying);
+}
+
+test "outcomeInvalidatesPreflight flags always, user/parent deny, human once, feedback, and hook_retry" {
+    try std.testing.expect(!outcomeInvalidatesPreflight(.{ .decision = .once }, null, false));
+    try std.testing.expect(!outcomeInvalidatesPreflight(.{ .decision = .deny, .denial_reason = .review_caution }, .review_caution, false));
+    try std.testing.expect(!outcomeInvalidatesPreflight(.{ .decision = .policy_denied }, .policy_denied, false));
+    try std.testing.expect(outcomeInvalidatesPreflight(.{ .decision = .always }, null, false));
+    try std.testing.expect(outcomeInvalidatesPreflight(.{ .decision = .once, .human_approval = .{ .kind = .once, .shell_epoch = 0 } }, null, false));
+    try std.testing.expect(outcomeInvalidatesPreflight(.{ .decision = .once, .feedback = "use caution" }, null, false));
+    try std.testing.expect(outcomeInvalidatesPreflight(.{ .decision = .deny }, .user_denied, false));
+    try std.testing.expect(outcomeInvalidatesPreflight(.{ .decision = .deny }, .parent_denied, false));
+    try std.testing.expect(outcomeInvalidatesPreflight(.{ .decision = .deny }, .review_caution, true));
+}
+
+test "reclaimStepReviewBudget frees speculative reservation at cap and keeps copied rationale valid" {
+    if (comptime builtin.single_threaded) return;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var cache: runtime_tool_admission.TurnReviewCache = .{ .unavailable_reviews = 62 };
+    defer cache.deinit(alloc);
+    const Hold = struct {
+        entered: std.Io.Event = .unset,
+        fn review(raw: ?*anyopaque, _: Allocator, input: permission_auto_classifier.ProviderInput, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.entered.set(std.testing.io);
+            const cond_wait = @import("../../shared/cond_wait.zig");
+            var m: std.Io.Mutex = .init;
+            var c: std.Io.Condition = .init;
+            const Done = struct {
+                flag: *const std.atomic.Value(bool),
+                pub fn done(d: @This()) bool {
+                    return d.flag.load(.seq_cst);
+                }
+            };
+            m.lockUncancelable(std.testing.io);
+            defer m.unlock(std.testing.io);
+            while (!input.cancel_flag.?.load(.seq_cst)) {
+                _ = cond_wait.waitUntil(std.testing.io, &c, &m, .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } }, Done{ .flag = input.cancel_flag.? }) catch break;
+            }
+            return error.Cancelled;
+        }
+    };
+    var hold: Hold = .{};
+    var pool: runtime_step_review_pool.StepReviewPool = .{};
+    try pool.init(io, alloc, &cache, 1);
+    defer pool.cancelAndJoin();
+    const pkt_arena = std.heap.ArenaAllocator.init(alloc);
+    pool.enqueue(0, .{
+        .backing_alloc = alloc,
+        .arena = pkt_arena,
+        .classifier = .{ .provider = .{ .context = &hold, .review_fn = Hold.review } },
+        .request = .{
+            .review_turn = .{ .model = "m", .pending_assistant = .{ .role = .assistant }, .target_call_id = "c0", .origin = .root },
+            .targets = &.{},
+            .action = .{ .tool = .{ .tool_name = "shell", .arguments_json = "{}" } },
+        },
+        .owned_credential = &.{},
+        .credential_digest = @splat(0),
+        .evidence_digest = @splat(0),
+    });
+    pool.start();
+    try hold.entered.wait(io);
+    // An uncaptured turn-thread failure hits unavailable=63, reserved=1 (sum 64).
+    cache.budget_mutex.lockUncancelable(io);
+    cache.unavailable_reviews = 63;
+    cache.budget_mutex.unlock(io);
+    try std.testing.expect(!cache.reviewAttemptAvailable());
+
+    const heap_rationale = try alloc.dupe(u8, "safe-copy");
+    var freed = false;
+    defer if (!freed) alloc.free(heap_rationale);
+    const src: permission_auto_classifier.CapturedReview = .{
+        .evidence_digest = @splat(0),
+        .started_ms = 1,
+        .finished_ms = 2,
+        .attempt_log = .{},
+        .result = .{ .completed = .{ .outcome = .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = heap_rationale } } } },
+    };
+    var cap_ptr: ?*const permission_auto_classifier.CapturedReview = &src;
+    var copied: ?permission_auto_classifier.CapturedReview = null;
+    try std.testing.expect(try reclaimStepReviewBudget(arena_state.allocator(), &pool, &cache, .auto, &cap_ptr, &copied));
+    try std.testing.expect(!pool.isInitialized());
+    try std.testing.expectEqual(@as(usize, 0), cache.reserved_reviews);
+    // Free original rationale buffer to confirm cap_ptr points to the arena copy, not src.
+    alloc.free(heap_rationale);
+    freed = true;
+    try std.testing.expectEqualStrings("safe-copy", cap_ptr.?.result.completed.outcome.valid.rationale);
 }

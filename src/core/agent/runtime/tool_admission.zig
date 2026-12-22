@@ -34,7 +34,7 @@ const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
 const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
-const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+pub const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const RetryIdentity = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
 const max_turn_unavailable_reviews: usize = 64;
@@ -53,14 +53,22 @@ const CachedReviewHold = struct {
 
 pub const TurnReviewCache = struct {
     holds: std.ArrayList(CachedReviewHold) = .empty,
+    /// Guards `unavailable_reviews` and `reserved_reviews` shared with
+    /// `StepReviewPool` workers. `holds` stays turn-thread-only.
+    budget_mutex: std.Io.Mutex = .init,
     /// Unavailable reviews this turn. An unavailable review is no security
     /// judgment, and a reviewer that was down can be back, so the same
     /// action may be reviewed again later in the turn. Each one spent I/O,
     /// so the turn stops reviewing after `max_turn_unavailable_reviews`
     /// (`tests/tla/auto_classifier/ReviewWait.tla` ReviewsAgain, TurnBounded).
     unavailable_reviews: usize = 0,
+    /// Slots currently reserved by in-flight `StepReviewPool` workers
+    /// (`tests/tla/auto_classifier/ParallelReview.tla` TurnBounded,
+    /// TurnThreadSlotReserved).
+    reserved_reviews: usize = 0,
 
     pub fn deinit(self: *TurnReviewCache, alloc: Allocator) void {
+        std.debug.assert(self.reserved_reviews == 0);
         for (self.holds.items) |entry| switch (entry.detail) {
             .caution => |caution| alloc.free(caution.rationale),
             .evidence_incomplete => {},
@@ -79,7 +87,10 @@ pub const TurnReviewCache = struct {
         switch (denial_reason) {
             .review_caution, .review_evidence_incomplete => {},
             .review_unavailable => {
-                if (outcome.auto_review_failure == null) return;
+                if (outcome.auto_review_failure == null or outcome.auto_review_budget_counted) return;
+                const io = io_mod.getIo();
+                self.budget_mutex.lockUncancelable(io);
+                defer self.budget_mutex.unlock(io);
                 if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
@@ -113,9 +124,40 @@ pub const TurnReviewCache = struct {
         }
     }
 
+    /// Atomically reserves a worker slot while leaving at least one slot for the turn thread.
+    pub fn tryReserveSlot(self: *TurnReviewCache) bool {
+        const io = io_mod.getIo();
+        self.budget_mutex.lockUncancelable(io);
+        defer self.budget_mutex.unlock(io);
+        if (self.unavailable_reviews + self.reserved_reviews + 1 >= max_turn_unavailable_reviews) return false;
+        self.reserved_reviews += 1;
+        return true;
+    }
+
+    /// Releases a worker slot (`commit = false`) or converts it into a counted unavailable review.
+    pub fn releaseSlot(self: *TurnReviewCache) void {
+        self.finishReservedSlot(false);
+    }
+
+    pub fn commitUnavailableSlot(self: *TurnReviewCache) void {
+        self.finishReservedSlot(true);
+    }
+
+    fn finishReservedSlot(self: *TurnReviewCache, commit: bool) void {
+        const io = io_mod.getIo();
+        self.budget_mutex.lockUncancelable(io);
+        defer self.budget_mutex.unlock(io);
+        std.debug.assert(self.reserved_reviews > 0);
+        self.reserved_reviews -= 1;
+        if (commit and self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
+    }
+
     /// Whether the turn may still send an action to the reviewer.
-    pub fn reviewAttemptAvailable(self: *const TurnReviewCache) bool {
-        return self.unavailable_reviews < max_turn_unavailable_reviews;
+    pub fn reviewAttemptAvailable(self: *TurnReviewCache) bool {
+        const io = io_mod.getIo();
+        self.budget_mutex.lockUncancelable(io);
+        defer self.budget_mutex.unlock(io);
+        return self.unavailable_reviews + self.reserved_reviews < max_turn_unavailable_reviews;
     }
 
     pub fn cached(
@@ -173,7 +215,7 @@ pub const ReviewWaitLine = struct {
     }
 };
 
-fn permissionActionId(call: ToolCall) PermissionActionId {
+pub fn permissionActionId(call: ToolCall) PermissionActionId {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("fx.permission-action.v1\x00");
     hash.update(call.name);
@@ -1013,6 +1055,44 @@ test "the same action is reviewed again after an unavailable review until the tu
     try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
 }
 
+test "turn review cache reservations keep one turn-thread slot free and avoid double-counting" {
+    const alloc = std.testing.allocator;
+    var cache: TurnReviewCache = .{};
+    defer cache.deinit(alloc);
+    const call = ToolCall{ .id = "u", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"true\"}" };
+
+    // Workers may reserve at most max_turn_unavailable_reviews - 1 slots.
+    for (0..max_turn_unavailable_reviews - 1) |_| {
+        try std.testing.expect(cache.tryReserveSlot());
+    }
+    try std.testing.expect(!cache.tryReserveSlot());
+    try std.testing.expectEqual(max_turn_unavailable_reviews - 1, cache.reserved_reviews);
+    try std.testing.expect(cache.reviewAttemptAvailable());
+
+    // Committing one and releasing the rest yields exactly 1 unavailable review.
+    cache.commitUnavailableSlot();
+    for (0..max_turn_unavailable_reviews - 2) |_| cache.releaseSlot();
+    try std.testing.expectEqual(@as(usize, 0), cache.reserved_reviews);
+    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_reviews);
+
+    // Pre-counted unavailable outcomes do not increment unavailable_reviews again.
+    try cache.remember(alloc, call, .{
+        .decision = .deny,
+        .denial_reason = .review_unavailable,
+        .auto_review_failure = .transport_timed_out,
+        .auto_review_budget_counted = true,
+    });
+    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_reviews);
+
+    // Uncounted outcomes still increment normally up to the cap.
+    try cache.remember(alloc, call, .{
+        .decision = .deny,
+        .denial_reason = .review_unavailable,
+        .auto_review_failure = .transport_timed_out,
+    });
+    try std.testing.expectEqual(@as(usize, 2), cache.unavailable_reviews);
+}
+
 /// Explicit user and parent denials retained only for the current agent turn.
 /// Entries use the canonical external file action rather than the provider's
 /// tool-call ID. Unanswered requests (`.parent_unanswered`) are not retained.
@@ -1144,18 +1224,25 @@ pub fn requestToolPermissionTraced(
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
-    const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
-    tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
+    const capturing = review_turn.preflight == .capture_packet;
+    const target_class = if (capturing) "" else classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
+    if (!capturing) tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
     const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);
-    if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
+    if (!capturing) if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
     var observed_review = review_turn;
-    observed_review.observer = hooks.observer;
+    observed_review.observer = if (capturing) null else hooks.observer;
     const outcome = hooks.request_tool_permission(hooks.ctx, arena, call, observed_review, mode, local_grants, live_authority, revalidation, advertised_dynamic_tool_names, review_schema) catch |err| {
+        if (capturing) return switch (err) {
+            error.OutOfMemory, error.Cancelled => err,
+            else => .{ .decision = .deny },
+        };
         if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .error_name = @errorName(err) } });
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
-    if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
-    tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
+    if (!capturing) {
+        if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
+        tracePermissionOutcome(call, mode, local_grants.len, target_class, ctx, outcome);
+    }
     return outcome;
 }
 

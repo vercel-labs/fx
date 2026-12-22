@@ -719,6 +719,9 @@ pub const FakeAgentRuntimeDeps = struct {
     permission_errors: []const ?anyerror = &.{},
     permission_human_approvals: []const command_admission.HumanApprovalProvenance = &.{},
     permission_request_override: ?PermissionRequestOverride = null,
+    /// When false, `.capture_packet` preflight calls return `.deny` without
+    /// invoking `permission_request_override` or recording permission logs.
+    allow_capture_preflight: bool = false,
     validate_tool_call_texts_override: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!runtime_tool_contracts.ToolCallValidationTexts = null,
     permission_wait_index: ?usize = null,
     permission_waiting: ?*std.atomic.Value(bool) = null,
@@ -1930,6 +1933,9 @@ pub const FakeAgentRuntimeDeps = struct {
         _: ?[]const u8,
     ) !command_admission.PermissionOutcome {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (review_turn.preflight == .capture_packet and !self.allow_capture_preflight) {
+            return .{ .decision = .deny };
+        }
         if (self.permission_request_override) |override| {
             return override.request_fn(
                 override.context,

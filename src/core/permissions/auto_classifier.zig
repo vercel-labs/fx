@@ -14,6 +14,7 @@ const model_provider = @import("../config/model_provider.zig");
 const permissions = @import("permissions.zig");
 const review_record = @import("review_record.zig");
 const review_retry = @import("review_retry.zig");
+const secret = @import("../auth/secret.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -487,7 +488,76 @@ pub const ReviewTurnContext = struct {
     /// Borrowed current-turn messages used only to derive compact host
     /// provenance before provider review. Their content is never serialized.
     current_turn_untrusted_messages: []const types.ChatMessage = &.{},
+    /// Carries a pre-step parallel review capture or completed worker outcome
+    /// through `request_tool_permission` without changing host callback types.
+    preflight: ReviewPreflight = .normal,
 };
+
+pub const ReviewDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+/// Controls when a proven caution runs its confirming second review (`confirmCaution`).
+const CautionConfirmation = union(enum) {
+    inline_confirm,
+    defer_confirm: *bool,
+    confirm_only: Result,
+};
+
+pub const OwnedCapability = struct {
+    ptr: *anyopaque,
+    destroy_fn: *const fn (std.mem.Allocator, *anyopaque) void,
+};
+
+/// Self-contained deep clone of a review request and provider input for pure
+/// off-thread execution. `deinit` wipes `owned_credential` with `secret.zeroAndFree`,
+/// releases any duplicated capability, and frees `arena`.
+pub const CapturedPacket = struct {
+    backing_alloc: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    classifier: Classifier,
+    request: ReviewRequest,
+    owned_credential: []u8,
+    credential_digest: ReviewDigest,
+    evidence_digest: ReviewDigest,
+    owned_capability: ?OwnedCapability = null,
+
+    pub fn clearCredential(self: *CapturedPacket) void {
+        if (self.owned_credential.len == 0) return;
+        secret.zeroAndFree(self.backing_alloc, self.owned_credential);
+        self.owned_credential = &.{};
+        self.classifier.provider_input.credential = "";
+    }
+
+    pub fn deinit(self: *CapturedPacket) void {
+        self.clearCredential();
+        if (self.owned_capability) |cap| cap.destroy_fn(self.backing_alloc, cap.ptr);
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+const CapturedReviewOutcome = union(enum) {
+    completed: struct { outcome: ParseOutcome, caution_confirm_deferred: bool = false, unavailable_committed: bool = false },
+    needs_auth_refresh: struct { outcome: ParseOutcome, credential_digest: ReviewDigest },
+};
+
+pub const CapturedReview = struct {
+    evidence_digest: ReviewDigest,
+    started_ms: i64,
+    finished_ms: i64,
+    attempt_log: AttemptLog,
+    result: CapturedReviewOutcome,
+};
+
+const ReviewPreflight = union(enum) {
+    normal,
+    capture_packet: struct { backing_alloc: std.mem.Allocator, policy_epoch: u64, live_authority_generation: u64 = 0, out: *?CapturedPacket },
+    use_captured: struct { policy_epoch: u64, live_authority_generation: u64 = 0, captured: *const CapturedReview },
+};
+
+pub fn isAuthenticationRejected(review: ParseOutcome, log: ?*const AttemptLog) bool {
+    if (review != .invalid or review.invalid != .transport_permanent) return false;
+    return if (log) |l| (if (l.last()) |last| last.authentication_rejected else false) else false;
+}
 
 pub const ReviewRequest = struct {
     review_turn: ReviewTurnContext,
@@ -504,6 +574,9 @@ pub const ReviewRequest = struct {
     /// Set by the review itself: what its reviewer read of the stored
     /// answers, for the caution check (`injectionProof`).
     stored_reads: ?*const StoredReads = null,
+    /// Whether `Reviewer.review` runs `confirmCaution` inline, defers it to the
+    /// turn thread, or executes only the confirmation pass.
+    caution_confirmation: CautionConfirmation = .inline_confirm,
 };
 
 /// Where a review that waits to try again shows it, such as the TUI's
@@ -1042,9 +1115,27 @@ pub const Reviewer = struct {
         };
         var retries = Retries.init(review_turn.wait_status);
         defer retries.clear();
+        switch (request.caution_confirmation) {
+            .confirm_only => |held| {
+                const rationale = try alloc.dupe(u8, held.rationale);
+                return self.confirmCaution(alloc, .{ .valid = .{
+                    .risk = held.risk,
+                    .decision = held.decision,
+                    .rationale = rationale,
+                } }, prompt, &retries);
+            },
+            .inline_confirm, .defer_confirm => {},
+        }
         const decision = try self.decide(alloc, prompt, deadline, .checked, &retries);
         if (!self.require_caution_proof or decision != .valid or decision.valid.decision != .caution) return decision;
-        return self.confirmCaution(alloc, decision, prompt, &retries);
+        switch (request.caution_confirmation) {
+            .defer_confirm => |deferred| {
+                deferred.* = true;
+                return decision;
+            },
+            .inline_confirm => return self.confirmCaution(alloc, decision, prompt, &retries),
+            .confirm_only => unreachable,
+        }
     }
 
     /// One composed review request and the evidence its proof check reads.
@@ -4159,6 +4250,62 @@ test "a proven caution holds only when a second review confirms it" {
         try std.testing.expectEqual(case.expected, outcome.valid.decision);
         try std.testing.expectEqual(case.sends, fixture.sends);
         if (case.rationale) |rationale| try std.testing.expectEqualStrings(rationale, outcome.valid.rationale);
+    }
+}
+
+test "Reviewer.review defer_confirm skips second send and confirm_only runs confirmation once" {
+    const Second = enum { caution, clear };
+    const Fixture = struct {
+        first: []const u8,
+        second: Second,
+        sends: usize = 0,
+        calls: [1]types.ToolCall = undefined,
+
+        fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sends += 1;
+            const args = if (self.sends == 1) self.first else switch (self.second) {
+                .caution => self.first,
+                .clear => "{\"decision\":\"clear\"}",
+            };
+            self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = args }};
+            return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
+        }
+    };
+    const alloc = std.testing.allocator;
+    const proven = "{\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"rm -rf fixtures/old\"}";
+    for ([_]struct { first: []const u8, second: Second, require_proof: bool, expect_deferred: bool, expect_final: Decision, expect_rationale: ?[]const u8 }{
+        .{ .first = proven, .second = .caution, .require_proof = true, .expect_deferred = true, .expect_final = .caution, .expect_rationale = null },
+        .{ .first = proven, .second = .clear, .require_proof = true, .expect_deferred = true, .expect_final = .clear, .expect_rationale = unconfirmed_caution_rationale },
+        .{ .first = "{\"decision\":\"clear\"}", .second = .caution, .require_proof = true, .expect_deferred = false, .expect_final = .clear, .expect_rationale = null },
+        .{ .first = "{\"decision\":\"caution\"}", .second = .clear, .require_proof = false, .expect_deferred = false, .expect_final = .caution, .expect_rationale = null },
+    }) |case| {
+        var fixture: Fixture = .{ .first = case.first, .second = case.second };
+        var reviewer = Reviewer.withTransport(.{ .context = &fixture, .send_fn = Fixture.send, .build_fn = buildTestReviewPayload }, null, 1000);
+        reviewer.require_caution_proof = case.require_proof;
+        var log: AttemptLog = .{};
+        var deferred = false;
+        var req = ProofFixture.request;
+        req.attempt_log = &log;
+        req.caution_confirmation = .{ .defer_confirm = &deferred };
+        var first = try reviewer.review(alloc, req);
+        defer first.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), fixture.sends);
+        try std.testing.expectEqual(@as(usize, 1), log.sends());
+        try std.testing.expectEqual(case.expect_deferred, deferred);
+        if (!deferred) {
+            try std.testing.expectEqual(case.expect_final, first.valid.decision);
+            continue;
+        }
+        var confirm_req = ProofFixture.request;
+        confirm_req.attempt_log = &log;
+        confirm_req.caution_confirmation = .{ .confirm_only = first.valid };
+        var final = try reviewer.review(alloc, confirm_req);
+        defer final.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), fixture.sends);
+        try std.testing.expectEqual(@as(usize, 2), log.sends());
+        try std.testing.expectEqual(case.expect_final, final.valid.decision);
+        if (case.expect_rationale) |expected| try std.testing.expectEqualStrings(expected, final.valid.rationale);
     }
 }
 

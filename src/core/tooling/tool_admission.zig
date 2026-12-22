@@ -24,6 +24,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const diff_mod = @import("../output/diff.zig");
 const pathing = @import("../workspace/pathing.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
+const auth_secret = @import("../auth/secret.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const terminal_contracts = @import("../terminal/contracts.zig");
 const terminal_managed_observer = @import("../terminal/managed_observer.zig");
@@ -1606,6 +1607,222 @@ fn nonAllowAutoReviewOutcome(
     };
 }
 
+fn isCapturingPreflight(input: Input) bool {
+    return if (input.permission_review_turn) |turn| turn.preflight == .capture_packet else false;
+}
+
+fn destroyCapturedCapability(alloc: Allocator, raw: *anyopaque) void {
+    const cap: *session_child_store.SessionChildCapability = @ptrCast(@alignCast(raw));
+    cap.deinit();
+    alloc.destroy(cap);
+}
+
+fn sha256Digest(bytes: []const u8) permission_auto_classifier.ReviewDigest {
+    var out: permission_auto_classifier.ReviewDigest = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &out, .{});
+    return out;
+}
+
+/// Canonical length-prefixed SHA-256 over pure value types; rejects raw pointers at comptime.
+fn hashValue(h: *std.crypto.hash.sha2.Sha256, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .void => {},
+        .bool => h.update(&.{@intFromBool(value)}),
+        .int, .comptime_int => h.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, @as(u64, value)))),
+        .@"enum" => hashValue(h, @as([]const u8, @tagName(value))),
+        .optional => {
+            hashValue(h, value != null);
+            if (value) |inner| hashValue(h, inner);
+        },
+        .@"union" => switch (value) {
+            inline else => |inner, tag| {
+                hashValue(h, @as([]const u8, @tagName(tag)));
+                hashValue(h, inner);
+            },
+        },
+        .@"struct" => |info| inline for (info.field_names) |name| hashValue(h, @field(value, name)),
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => {
+                hashValue(h, @as(u64, value.len));
+                if (ptr.child == u8) h.update(value) else for (value) |item| hashValue(h, item);
+            },
+            .one => switch (@typeInfo(ptr.child)) {
+                .array => |arr| if (arr.child == u8) hashValue(h, @as([]const u8, value)) else @compileError("unsupported pointer"),
+                else => @compileError("hashValue refuses raw pointers"),
+            },
+            else => @compileError("hashValue refuses raw pointers"),
+        },
+        else => @compileError("unsupported type in hashValue"),
+    }
+}
+
+/// Deep-clones pure value types (slices, optionals, tagged unions, structs) into an arena.
+fn cloneValue(arena: Allocator, value: anytype) Allocator.Error!@TypeOf(value) {
+    const T = @TypeOf(value);
+    return switch (@typeInfo(T)) {
+        .void, .bool, .int, .@"enum" => value,
+        .optional => if (value) |inner| try cloneValue(arena, inner) else null,
+        .@"union" => switch (value) {
+            inline else => |inner, tag| @unionInit(T, @tagName(tag), try cloneValue(arena, inner)),
+        },
+        .@"struct" => |info| blk: {
+            var out: T = undefined;
+            inline for (info.field_names) |name| @field(out, name) = try cloneValue(arena, @field(value, name));
+            break :blk out;
+        },
+        .pointer => |ptr| blk: {
+            comptime std.debug.assert(ptr.size == .slice);
+            if (ptr.child == u8) break :blk try arena.dupe(u8, value);
+            const out = try arena.alloc(ptr.child, value.len);
+            for (value, out) |item, *dst| dst.* = try cloneValue(arena, item);
+            break :blk out;
+        },
+        else => @compileError("unsupported type in cloneValue"),
+    };
+}
+
+/// Canonical SHA-256 over semantic review inputs only; excludes pointers, secrets,
+/// observers, hooks, attempt logs, stored-result handles, preflight state, and timestamps
+/// (`tests/tla/auto_classifier/ParallelReview.tla` NoStaleClear).
+fn computeEvidenceDigest(input: Input, request: permission_auto_classifier.ReviewRequest, permission_mode: PermissionMode, live_authority_generation: u64, local_grants_len: usize, policy_epoch: u64) permission_auto_classifier.ReviewDigest {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("fx.review-evidence.v1\x00");
+    const turn = request.review_turn;
+    hashValue(&h, .{ turn.model, turn.pending_assistant.role, turn.pending_assistant.tool_calls.len });
+    for (turn.pending_assistant.tool_calls) |tc| hashValue(&h, .{ tc.id, tc.name, tc.arguments_json, tc.argument_integrity, tc.final_identity, tc.provenance });
+    hashValue(&h, .{ turn.target_call_id, turn.origin, turn.hook_permission, turn.trusted_root_context, request.proven_bindings.current_branch, request.prior_tool_results, request.targets });
+    switch (request.action) {
+        .command => |cmd| hashValue(&h, .{ "command", cmd }),
+        .tool => |tool| hashValue(&h, .{ "tool", tool }),
+        .shell_input => |si| hashValue(&h, .{ "shell_input", si }),
+        .file_mutation => |fm| hashValue(&h, .{ "file_mutation", fm.tool_name, fm.display_path, fm.preimage, fm.additions, fm.deletions }),
+    }
+    const pi = input.auto_classifier.provider_input;
+    const approval_epoch: u64 = if (builtin_tools_built and !host_target.is_wasm) shell_snapshot.processOwner().approvalEpoch() else 0;
+    hashValue(&h, .{ pi.endpoint, pi.reviewer_model, pi.gateway_routing, pi.credential_source, pi.account_id, pi.tenant, request.stored_results != null, permission_mode, live_authority_generation, local_grants_len, approval_epoch, policy_epoch });
+    return h.finalResult();
+}
+
+/// Deep-clones `request` and `provider_input` into a self-contained `CapturedPacket`
+/// backed by `backing_alloc`. Returns null for excluded action kinds.
+fn captureReviewPacket(backing_alloc: Allocator, input: Input, request: permission_auto_classifier.ReviewRequest, evidence_digest: permission_auto_classifier.ReviewDigest) !?permission_auto_classifier.CapturedPacket {
+    if (request.action == .shell_input or request.action == .file_mutation) return null;
+    var slot_arena = std.heap.ArenaAllocator.init(backing_alloc);
+    errdefer slot_arena.deinit();
+    const arena = slot_arena.allocator();
+
+    const src_pi = input.auto_classifier.provider_input;
+    const owned_credential = try backing_alloc.dupe(u8, src_pi.credential);
+    errdefer auth_secret.zeroAndFree(backing_alloc, owned_credential);
+    var owned_capability: ?permission_auto_classifier.OwnedCapability = null;
+    errdefer if (owned_capability) |cap| cap.destroy_fn(backing_alloc, cap.ptr);
+
+    var classifier = input.auto_classifier;
+    const account_id = try cloneValue(arena, src_pi.account_id);
+    const tenant = try cloneValue(arena, src_pi.tenant);
+    const endpoint = try arena.dupe(u8, src_pi.endpoint);
+    const reviewer_model = try arena.dupe(u8, src_pi.reviewer_model);
+    const gateway_routing = try cloneValue(arena, src_pi.gateway_routing);
+    classifier.provider_input = .{ .credential = owned_credential, .credential_source = src_pi.credential_source, .account_id = account_id, .tenant = tenant, .endpoint = endpoint, .reviewer_model = reviewer_model, .gateway_routing = gateway_routing, .cancel_flag = null };
+
+    const src_turn = request.review_turn;
+    const dup_calls = try types.dupeToolCallSlice(arena, src_turn.pending_assistant.tool_calls);
+    const dup_prior = try cloneValue(arena, request.prior_tool_results);
+    const dup_targets = try cloneValue(arena, request.targets);
+    const dup_action: permission_auto_classifier.Action = switch (request.action) {
+        .command => |cmd| .{ .command = try cloneValue(arena, cmd) },
+        .tool => |tool| .{ .tool = try cloneValue(arena, tool) },
+        .shell_input, .file_mutation => unreachable,
+    };
+
+    var stored_results: ?permission_auto_classifier.StoredResults = null;
+    if (input.review_result_store) |store| {
+        var cloned_store: ReviewResultStore = .{};
+        if (store.capability) |src_cap| {
+            const cap_ptr = try backing_alloc.create(session_child_store.SessionChildCapability);
+            errdefer backing_alloc.destroy(cap_ptr);
+            cap_ptr.* = try src_cap.duplicate(backing_alloc);
+            owned_capability = .{ .ptr = cap_ptr, .destroy_fn = destroyCapturedCapability };
+            cloned_store.capability = cap_ptr;
+        }
+        cloned_store.result_dir = try cloneValue(arena, store.result_dir);
+        if (cloned_store.capability != null or cloned_store.result_dir != null) {
+            const reader = try arena.create(ReviewResultReader);
+            reader.* = .{ .store = cloned_store };
+            stored_results = .{ .context = reader, .read_fn = ReviewResultReader.readWhole };
+        }
+    }
+
+    const dup_model = try arena.dupe(u8, src_turn.model);
+    const dup_target_id = try arena.dupe(u8, src_turn.target_call_id);
+    const dup_root = try arena.dupe(u8, src_turn.trusted_root_context);
+    const dup_branch = try cloneValue(arena, request.proven_bindings.current_branch);
+    return .{
+        .backing_alloc = backing_alloc,
+        .arena = slot_arena,
+        .classifier = classifier,
+        .request = .{ .review_turn = .{ .model = dup_model, .pending_assistant = .{ .role = src_turn.pending_assistant.role, .tool_calls = dup_calls }, .target_call_id = dup_target_id, .origin = src_turn.origin, .hook_permission = src_turn.hook_permission, .trusted_root_context = dup_root }, .proven_bindings = .{ .current_branch = dup_branch }, .prior_tool_results = dup_prior, .targets = dup_targets, .action = dup_action, .stored_results = stored_results },
+        .owned_credential = owned_credential,
+        .credential_digest = sha256Digest(owned_credential),
+        .evidence_digest = evidence_digest,
+        .owned_capability = owned_capability,
+    };
+}
+
+fn budgetExhaustedOutcome(input: Input, arena: Allocator, call: ToolCall) !command_admission.PermissionOutcome {
+    debug_trace.logf("permission", "event=auto_review_budget_exhausted tool_name={s} call_id={s} execution_started=false", .{ call.name, call.id });
+    return reviewerUnavailableOutcome(input, arena, call, .turn_review_budget_exhausted);
+}
+
+fn recordAndTraceAutoReview(input: Input, arena: Allocator, call: ToolCall, request: permission_auto_classifier.ReviewRequest, review: permission_auto_classifier.ParseOutcome, started_ms: i64, ended_ms: i64) void {
+    var trace = reviewTraceOf(review);
+    trace.attempts = traceAttempts(arena, request);
+    trace.attempts_omitted = traceAttemptsOmitted(request);
+    recordAutoReview(input.trace_chat, call, request.review_turn, request.action, trace, started_ms, ended_ms);
+    const elapsed_ms = ended_ms - started_ms;
+    switch (review) {
+        .valid => |result| debug_trace.logf("permission", "event=auto_review_result tool_name={s} decision={s} fallback_reason=none elapsed_ms={d} execution_started=false call_id={s}", .{ call.name, @tagName(result.decision), elapsed_ms, call.id }),
+        .evidence_incomplete => debug_trace.logf("permission", "event=auto_review_result tool_name={s} decision=held fallback_reason=review_evidence_incomplete recovery=agent_replan elapsed_ms={d} execution_started=false call_id={s}", .{ call.name, elapsed_ms, call.id }),
+        .invalid => |reason| debug_trace.logf("permission", "event=auto_review_result tool_name={s} decision=unavailable fallback_reason={s} recovery=agent_replan elapsed_ms={d} execution_started=false call_id={s}", .{ call.name, @tagName(reason), elapsed_ms, call.id }),
+    }
+}
+
+const ResolvedAutoReview = struct { review: permission_auto_classifier.ParseOutcome, budget_counted: bool = false };
+
+fn finishCapturedReview(input: Input, arena: Allocator, call: ToolCall, request: permission_auto_classifier.ReviewRequest, captured: *const permission_auto_classifier.CapturedReview) !ResolvedAutoReview {
+    switch (captured.result) {
+        .completed => |done| {
+            var review = try cloneValue(arena, done.outcome);
+            var ended_ms = captured.finished_ms;
+            if (done.caution_confirm_deferred and review == .valid and review.valid.decision == .caution) {
+                var confirm_request = request;
+                confirm_request.caution_confirmation = .{ .confirm_only = review.valid };
+                review = runAutomaticReviewWithAuthRefresh(input, arena, call, confirm_request) catch |err| {
+                    recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, captured.started_ms, io_mod.milliTimestamp());
+                    return err;
+                };
+                ended_ms = io_mod.milliTimestamp();
+            }
+            recordAndTraceAutoReview(input, arena, call, request, review, captured.started_ms, ended_ms);
+            return .{ .review = review, .budget_counted = done.unavailable_committed };
+        },
+        .needs_auth_refresh => |pending| {
+            const current_digest = sha256Digest(input.auto_classifier.provider_input.credential);
+            if (!std.mem.eql(u8, &current_digest, &pending.credential_digest)) {
+                if (request.attempt_log) |log| log.* = .{};
+                return .{ .review = try runAutomaticReview(input, arena, call, request) };
+            }
+            const review = maybeRefreshAndReplayAfterReview(input, arena, call, request, pending.outcome) catch |err| {
+                recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, captured.started_ms, io_mod.milliTimestamp());
+                return err;
+            };
+            recordAndTraceAutoReview(input, arena, call, request, review, captured.started_ms, io_mod.milliTimestamp());
+            return .{ .review = review };
+        },
+    }
+}
+
 fn automaticReviewOutcome(
     input: Input,
     arena: Allocator,
@@ -1613,20 +1830,32 @@ fn automaticReviewOutcome(
     targets: []const permissions.PermissionCallTarget,
     is_dynamic_tool: bool,
     file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
+    permission_mode: PermissionMode,
+    local_grants_len: usize,
 ) !command_admission.PermissionOutcome {
+    const capturing = isCapturingPreflight(input);
     if (!input.auto_classifier.enabled()) {
+        if (capturing) return .{ .decision = .deny };
         return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
     }
     const review_turn = input.permission_review_turn orelse
-        return reviewerUnavailableOutcome(input, arena, call, .invalid_context);
-    if (!review_turn.review_attempt_available) {
-        debug_trace.logf(
-            "permission",
-            "event=auto_review_budget_exhausted tool_name={s} call_id={s} execution_started=false",
-            .{ call.name, call.id },
-        );
-        return reviewerUnavailableOutcome(input, arena, call, .turn_review_budget_exhausted);
+        return if (capturing) .{ .decision = .deny } else reviewerUnavailableOutcome(input, arena, call, .invalid_context);
+    if (capturing) {
+        if (!review_turn.review_attempt_available or file_authorization != null) return .{ .decision = .deny };
+        if (builtin_tools_built and try isShellInputCall(input, arena, call)) return .{ .decision = .deny };
+        const capture = review_turn.preflight.capture_packet;
+        const req = reviewRequestForCall(input, arena, call, targets, is_dynamic_tool, null) catch |err| return switch (err) {
+            error.OutOfMemory, error.Cancelled => err,
+            else => .{ .decision = .deny },
+        };
+        const digest = computeEvidenceDigest(input, req, permission_mode, capture.live_authority_generation, local_grants_len, capture.policy_epoch);
+        if (try captureReviewPacket(capture.backing_alloc, input, req, digest)) |packet| {
+            if (capture.out.*) |*prev| prev.deinit();
+            capture.out.* = packet;
+        }
+        return .{ .decision = .deny };
     }
+    if (review_turn.preflight == .normal and !review_turn.review_attempt_available) return budgetExhaustedOutcome(input, arena, call);
 
     var request = reviewRequestForCall(
         input,
@@ -1643,8 +1872,26 @@ fn automaticReviewOutcome(
     };
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     request.attempt_log = &attempt_log;
-    const review = try runAutomaticReview(input, arena, call, request);
-    if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |blocked| return blocked;
+    const preflight = review_turn.preflight;
+    request.review_turn.preflight = .normal;
+    const matched_captured: ?*const permission_auto_classifier.CapturedReview = if (file_authorization == null and preflight == .use_captured) blk: {
+        const used = preflight.use_captured;
+        const digest = computeEvidenceDigest(input, request, permission_mode, used.live_authority_generation, local_grants_len, used.policy_epoch);
+        break :blk if (std.mem.eql(u8, &digest, &used.captured.evidence_digest)) used.captured else null;
+    } else null;
+    const resolved: ResolvedAutoReview = if (matched_captured) |captured| blk: {
+        if (captured.result == .needs_auth_refresh and !review_turn.review_attempt_available) return budgetExhaustedOutcome(input, arena, call);
+        attempt_log = captured.attempt_log;
+        break :blk try finishCapturedReview(input, arena, call, request, captured);
+    } else blk: {
+        if (!review_turn.review_attempt_available) return budgetExhaustedOutcome(input, arena, call);
+        break :blk .{ .review = try runAutomaticReview(input, arena, call, request) };
+    };
+    if (try nonAllowAutoReviewOutcome(arena, resolved.review, &attempt_log)) |blocked| {
+        var out = blocked;
+        if (resolved.budget_counted and out.denial_reason == .review_unavailable) out.auto_review_budget_counted = true;
+        return out;
+    }
     var outcome = if (file_authorization) |authorization|
         try exactOnceFileMutationOutcome(arena, call.name, authorization)
     else
@@ -1655,7 +1902,7 @@ fn automaticReviewOutcome(
             .once,
             .auto_classifier,
         );
-    outcome.auto_review_result = review.valid;
+    outcome.auto_review_result = resolved.review.valid;
     return outcome;
 }
 
@@ -1692,17 +1939,12 @@ fn reviewCancelled(input: Input) bool {
     return flag.load(.seq_cst);
 }
 
-fn runAutomaticReviewWithAuthRefresh(
-    input: Input,
-    arena: Allocator,
-    call: ToolCall,
-    request: permission_auto_classifier.ReviewRequest,
-) !permission_auto_classifier.ParseOutcome {
-    const review = try input.auto_classifier.review(arena, request);
-    if (review != .invalid or review.invalid != .transport_permanent) return review;
-    const log = request.attempt_log orelse return review;
-    const last = log.last() orelse return review;
-    if (!last.authentication_rejected) return review;
+fn runAutomaticReviewWithAuthRefresh(input: Input, arena: Allocator, call: ToolCall, request: permission_auto_classifier.ReviewRequest) !permission_auto_classifier.ParseOutcome {
+    return maybeRefreshAndReplayAfterReview(input, arena, call, request, try input.auto_classifier.review(arena, request));
+}
+
+fn maybeRefreshAndReplayAfterReview(input: Input, arena: Allocator, call: ToolCall, request: permission_auto_classifier.ReviewRequest, review: permission_auto_classifier.ParseOutcome) !permission_auto_classifier.ParseOutcome {
+    if (!permission_auto_classifier.isAuthenticationRejected(review, request.attempt_log)) return review;
     const refresher = request.review_turn.credential_refresher orelse return review;
     const source = input.auto_classifier.provider_input.credential_source orelse return review;
     if (source == .host_managed) return review;
@@ -1736,8 +1978,10 @@ fn runAutomaticReviewWithAuthRefresh(
         "event=auto_review_auth_refresh tool_name={s} call_id={s}",
         .{ call.name, call.id },
     );
+    const refreshed_token = try arena.dupe(u8, refreshed.token);
+    defer std.crypto.secureZero(u8, refreshed_token);
     var retry_classifier = input.auto_classifier;
-    retry_classifier.provider_input.credential = refreshed.token;
+    retry_classifier.provider_input.credential = refreshed_token;
     retry_classifier.provider_input.account_id = account_id_copy;
     retry_classifier.provider_input.tenant = refreshed.tenant orelse tenant_copy;
     return retry_classifier.review(arena, request);
@@ -1764,27 +2008,7 @@ fn runAutomaticReview(
         recordAutoReview(input.trace_chat, call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp());
         return err;
     };
-    var trace = reviewTraceOf(review);
-    trace.attempts = traceAttempts(arena, request);
-    trace.attempts_omitted = traceAttemptsOmitted(request);
-    recordAutoReview(input.trace_chat, call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp());
-    switch (review) {
-        .valid => |result| debug_trace.logf(
-            "permission",
-            "event=auto_review_result tool_name={s} decision={s} fallback_reason=none elapsed_ms={d} execution_started=false call_id={s}",
-            .{ call.name, @tagName(result.decision), io_mod.milliTimestamp() - started_ms, call.id },
-        ),
-        .evidence_incomplete => debug_trace.logf(
-            "permission",
-            "event=auto_review_result tool_name={s} decision=held fallback_reason=review_evidence_incomplete recovery=agent_replan elapsed_ms={d} execution_started=false call_id={s}",
-            .{ call.name, io_mod.milliTimestamp() - started_ms, call.id },
-        ),
-        .invalid => |reason| debug_trace.logf(
-            "permission",
-            "event=auto_review_result tool_name={s} decision=unavailable fallback_reason={s} recovery=agent_replan elapsed_ms={d} execution_started=false call_id={s}",
-            .{ call.name, @tagName(reason), io_mod.milliTimestamp() - started_ms, call.id },
-        ),
-    }
+    recordAndTraceAutoReview(input, arena, call, request, review, started_ms, io_mod.milliTimestamp());
     return review;
 }
 
@@ -1795,6 +2019,7 @@ fn resolveOrdinaryPermissionOutcome(
     targets: []const permissions.PermissionCallTarget,
     is_dynamic_tool: bool,
     permission_mode: PermissionMode,
+    local_grants_len: usize,
 ) !command_admission.PermissionOutcome {
     const command_call = if (builtin_tools_built) try isRunCommandCall(input, arena, call) else false;
     if (command_call) {
@@ -1850,6 +2075,8 @@ fn resolveOrdinaryPermissionOutcome(
             targets,
             is_dynamic_tool,
             null,
+            permission_mode,
+            local_grants_len,
         );
     }
 
@@ -1983,6 +2210,8 @@ fn resolveFileMutationPreflightAdmission(
                     targets,
                     false,
                     authorization,
+                    permission_mode,
+                    input.permission_grants.len,
                 );
                 if (reviewed.decision != .permission_required) {
                     if (unavailableReviewAsks(input, reviewed)) break :blk .{ .prompt = .{
@@ -2431,6 +2660,7 @@ fn requestPermissionOutcomeResolved(
         (input.tool_registry.lookup(call.name) == null or
             input.tool_registry.lookup(call.name).?.executor_kind != .host))
     {
+        if (isCapturingPreflight(input)) return .{ .decision = .deny };
         // libfx builds leave fx's file edits out, so the call fails as an unregistered one does.
         if (!builtin_tools_built) return .{ .tool_failure = "file mutation tool is not registered" };
         return requestFileMutationPermissionOutcome(
@@ -2475,8 +2705,13 @@ fn requestPermissionOutcomeResolved(
     const permission_name = try permissionNameForCall(input, arena, call);
     const grant_tool_name = try sessionGrantToolNameForCall(input.tool_registry, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
-    var targets = permissionTargetsForCall(input, arena, call) catch |err|
+    var targets = permissionTargetsForCall(input, arena, call) catch |err| {
+        if (isCapturingPreflight(input)) return switch (err) {
+            error.OutOfMemory, error.Cancelled => err,
+            else => .{ .decision = .deny },
+        };
         return (try permissionTargetRefusalForAdmission(input, arena, call, permission_mode, local_grants, err)) orelse return err;
+    };
     defer targets.deinit(arena);
     const vision_path_authority = visionPathExecutionAuthority(
         arena,
@@ -2617,6 +2852,7 @@ fn requestPermissionOutcomeResolved(
     if (hook_permission == .ask) configured_ask = true;
 
     if (configured_ask) {
+        if (isCapturingPreflight(input)) return .{ .decision = .deny };
         if (input.permission_prompter == null) return .{
             .decision = noninteractivePermissionRequired(call, "configured_rule_ask"),
             .denial_reason = .permission_required,
@@ -2686,14 +2922,19 @@ fn requestPermissionOutcomeResolved(
         policy_targets,
         is_mcp_tool,
         permission_mode,
+        local_grants.len,
     );
     if (resolution.decision != .permission_required) {
-        if (unavailableReviewAsks(input, resolution)) return bindVisionPathExecutionAuthority(
-            try promptUnavailableReview(input, arena, call, resolution, vision_path_label),
-            vision_path_authority,
-        );
+        if (unavailableReviewAsks(input, resolution)) {
+            if (isCapturingPreflight(input)) return .{ .decision = .deny };
+            return bindVisionPathExecutionAuthority(
+                try promptUnavailableReview(input, arena, call, resolution, vision_path_label),
+                vision_path_authority,
+            );
+        }
         return bindVisionPathExecutionAuthority(resolution, vision_path_authority);
     }
+    if (isCapturingPreflight(input)) return .{ .decision = .deny };
     const unavailable_requirement: command_admission.PermissionRequirement = .approval_required;
     if (input.permission_prompter == null) {
         _ = noninteractivePermissionRequired(
@@ -17268,5 +17509,298 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
         try std.testing.expectError(error.Cancelled, requestPermissionOutcome(input, arena, call, .auto, &.{}));
         try std.testing.expectEqual(@as(usize, 0), refresher.calls);
         try std.testing.expectEqual(@as(usize, 1), provider.sends);
+    }
+}
+
+test "capture_packet survives freed copy arena, duplicates capability, and wipes credential on deinit" {
+    const alloc = std.testing.allocator;
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+
+    var mem_blobs = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer mem_blobs.deinit();
+    var cap = try session_child_store.SessionChildCapability.initBlobs(alloc, mem_blobs.blobs(), "/tmp/term", .read_only);
+    defer cap.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mem_blobs.refs);
+
+    const Noop = struct {
+        fn review(_: ?*anyopaque, _: Allocator, _: permission_auto_classifier.ProviderInput, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = "ok" } };
+        }
+    };
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "EPHEMERAL_COPY_SECRET" };
+    var captured: ?permission_auto_classifier.CapturedPacket = null;
+    {
+        var copy = std.heap.ArenaAllocator.init(alloc);
+        defer copy.deinit();
+        const ca = copy.allocator();
+        const order = try ca.alloc([]const u8, 2);
+        order[0] = try ca.dupe(u8, "azure");
+        order[1] = try ca.dupe(u8, "anthropic");
+        const call_id = try ca.dupe(u8, "cap-1");
+        const call = ToolCall{ .id = call_id, .name = "shell", .arguments_json = try ca.dupe(u8, "{\"action\":\"run\",\"command\":\"touch out\"}") };
+        const pending_calls = try ca.alloc(ToolCall, 1);
+        pending_calls[0] = call;
+        var input = testInputWithClassifier(&worker, .{
+            .provider = .{ .review_fn = Noop.review },
+            .provider_input = .{
+                .credential = try ca.dupe(u8, "EPHEMERAL_COPY_SECRET"),
+                .credential_source = .fx_login,
+                .account_id = try ca.dupe(u8, "acct-copy"),
+                .tenant = try ca.dupe(u8, "team-copy"),
+                .endpoint = try ca.dupe(u8, "https://example.invalid/v1"),
+                .reviewer_model = try ca.dupe(u8, "openai/gpt-test"),
+                .gateway_routing = .{ .order = order, .strict = true },
+            },
+        });
+        input.review_result_store = .{ .capability = &cap, .result_dir = try ca.dupe(u8, "/tmp/res") };
+        input.permission_review_turn = .{
+            .model = try ca.dupe(u8, "openai/gpt-5"),
+            .pending_assistant = .{ .role = .assistant, .tool_calls = pending_calls },
+            .target_call_id = call_id,
+            .origin = .root,
+            .trusted_root_context = try ca.dupe(u8, "user asked"),
+            .preflight = .{ .capture_packet = .{ .backing_alloc = scan.allocator(), .policy_epoch = 7, .out = &captured } },
+        };
+        const out = try requestPermissionOutcome(input, ca, call, .auto, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.deny, out.decision);
+        try std.testing.expect(captured != null);
+    }
+    // `copy` arena is now freed; packet fields and duplicated capability stay valid.
+    try std.testing.expectEqual(@as(usize, 2), mem_blobs.refs);
+    var pkt = captured.?;
+    try std.testing.expectEqualStrings("https://example.invalid/v1", pkt.classifier.provider_input.endpoint);
+    try std.testing.expectEqualStrings("azure", pkt.classifier.provider_input.gateway_routing.order[0]);
+    try std.testing.expectEqualStrings("anthropic", pkt.classifier.provider_input.gateway_routing.order[1]);
+    try std.testing.expect(pkt.classifier.provider_input.gateway_routing.strict);
+    try std.testing.expectEqualStrings("cap-1", pkt.request.review_turn.target_call_id);
+    try std.testing.expectEqualStrings("user asked", pkt.request.review_turn.trusted_root_context);
+    try std.testing.expect(pkt.request.review_turn.observer == null);
+    try std.testing.expect(pkt.request.review_turn.credential_refresher == null);
+    try std.testing.expect(pkt.request.stored_results != null);
+    pkt.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mem_blobs.refs);
+    try scan.expectWiped();
+}
+
+test "capture_packet skips shell interact input, configured_ask, and ask_only without prompting" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var prompter = RecordingPrompter{};
+    const Noop = struct {
+        fn review(_: ?*anyopaque, _: Allocator, _: permission_auto_classifier.ProviderInput, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return error.UnexpectedReview;
+        }
+    };
+    const cls: permission_auto_classifier.Classifier = .{ .provider = .{ .review_fn = Noop.review } };
+
+    // shell(interact, chars="y") is skipped; isShellInputCall is false for chars="".
+    {
+        var captured: ?permission_auto_classifier.CapturedPacket = null;
+        defer if (captured) |*p| p.deinit();
+        var input = testInputWithClassifier(&worker, cls);
+        input.permission_prompter = prompter.prompter();
+        const interact_y = ToolCall{ .id = "iy", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"y\"}" };
+        const interact_empty = ToolCall{ .id = "ie", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"\"}" };
+        try std.testing.expect(try isShellInputCall(input, arena, interact_y));
+        try std.testing.expect(!try isShellInputCall(input, arena, interact_empty));
+        input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = alloc, .policy_epoch = 0, .out = &captured } };
+        const out = try requestPermissionOutcome(input, arena, interact_y, .auto, &.{});
+        try std.testing.expect(out.decision != .permission_required);
+        try std.testing.expect(captured == null);
+    }
+
+    // configured_ask does not prompt or return .permission_required.
+    {
+        var captured: ?permission_auto_classifier.CapturedPacket = null;
+        defer if (captured) |*p| p.deinit();
+        var rules = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("*"), .action = .ask }};
+        var input = testInputWithClassifier(&worker, cls);
+        input.permission_rules = .{ .rules = &rules };
+        input.permission_prompter = prompter.prompter();
+        input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = alloc, .policy_epoch = 0, .out = &captured } };
+        const call = ToolCall{ .id = "ask1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch x\"}" };
+        const out = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+        try std.testing.expect(out.decision != .permission_required);
+        try std.testing.expect(captured == null);
+    }
+
+    // ask_only in .ask mode does not prompt or return .permission_required.
+    {
+        var captured: ?permission_auto_classifier.CapturedPacket = null;
+        defer if (captured) |*p| p.deinit();
+        var ask_only_tool = test_builtin_tools.read_file;
+        ask_only_tool.name = "test_ask_only";
+        ask_only_tool.model_schema.name = "test_ask_only";
+        ask_only_tool.requires_approval = true;
+        ask_only_tool.approval_policy = .ask_only;
+        ask_only_tool.permission_target_kind = .none;
+        const tools = [_]tool_dispatch.Tool{ask_only_tool};
+        var input = testInputWithClassifier(&worker, cls);
+        input.tool_registry = .{ .tools = &tools };
+        input.permission_prompter = prompter.prompter();
+        input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = alloc, .policy_epoch = 0, .out = &captured } };
+        const call = ToolCall{ .id = "ao1", .name = "test_ask_only", .arguments_json = "{}" };
+        const out = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+        try std.testing.expect(out.decision != .permission_required);
+        try std.testing.expect(captured == null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), prompter.calls);
+}
+
+test "use_captured reuses matching digest, re-reviews on drift, and replays refreshable 401 once" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const call = ToolCall{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch x\"}" };
+    const Provider = struct {
+        calls: usize = 0,
+        last_token: []const u8 = "",
+        borrowed_token: []const u8 = "",
+        fn review(raw: ?*anyopaque, a: Allocator, pi: permission_auto_classifier.ProviderInput, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            // `ProviderInput.credential` is borrowed only until `review` returns;
+            // copy before `maybeRefreshAndReplayAfterReview` calls `secureZero`.
+            self.last_token = try a.dupe(u8, pi.credential);
+            self.borrowed_token = pi.credential;
+            return .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = try a.dupe(u8, "fresh") } };
+        }
+    };
+    const Refresher = struct {
+        calls: usize = 0,
+        fn renew(raw: *anyopaque, _: ?types.CredentialSource, _: ?[]const u8, _: []const u8) error{OutOfMemory}!?permission_auto_classifier.RefreshedCredential {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .token = "new-tok" };
+        }
+    };
+    var provider = Provider{};
+    var captured_pkt: ?permission_auto_classifier.CapturedPacket = null;
+    var input = testInputWithClassifier(&worker, .{
+        .provider = .{ .context = &provider, .review_fn = Provider.review },
+        .provider_input = .{ .credential = "old-tok", .credential_source = .fx_login },
+    });
+    input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = alloc, .policy_epoch = 1, .out = &captured_pkt } };
+    _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    var pkt = captured_pkt.?;
+    defer pkt.deinit();
+
+    // Matching digest -> zero provider calls.
+    const review_clear: permission_auto_classifier.CapturedReview = .{
+        .evidence_digest = pkt.evidence_digest,
+        .started_ms = 1,
+        .finished_ms = 2,
+        .attempt_log = .{},
+        .result = .{ .completed = .{ .outcome = .{ .valid = .{ .risk = .low, .decision = .clear, .rationale = "cached" } } } },
+    };
+    input.permission_review_turn.?.preflight = .{ .use_captured = .{ .policy_epoch = 1, .captured = &review_clear } };
+    const matched = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, matched.decision);
+    try std.testing.expectEqual(@as(usize, 0), provider.calls);
+
+    // Policy epoch drift -> discards and re-reviews.
+    input.permission_review_turn.?.preflight = .{ .use_captured = .{ .policy_epoch = 2, .captured = &review_clear } };
+    _ = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), provider.calls);
+
+    // needs_auth_refresh with matching stale token -> refreshes once and replays without repeating 401.
+    var log: permission_auto_classifier.AttemptLog = .{};
+    log.items[0] = .{ .result = .permanent_failure, .elapsed_ms = 1, .http_status = 401, .authentication_rejected = true };
+    log.len = 1;
+    const review_401: permission_auto_classifier.CapturedReview = .{
+        .evidence_digest = pkt.evidence_digest,
+        .started_ms = 1,
+        .finished_ms = 2,
+        .attempt_log = log,
+        .result = .{ .needs_auth_refresh = .{ .outcome = .{ .invalid = .transport_permanent }, .credential_digest = pkt.credential_digest } },
+    };
+    var refresher = Refresher{};
+    input.permission_review_turn.?.credential_refresher = .{ .context = &refresher, .renew_fn = Refresher.renew };
+    input.permission_review_turn.?.preflight = .{ .use_captured = .{ .policy_epoch = 1, .captured = &review_401 } };
+    const replayed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, replayed.decision);
+    try std.testing.expectEqual(@as(usize, 1), refresher.calls);
+    try std.testing.expectEqual(@as(usize, 2), provider.calls);
+    try std.testing.expectEqualStrings("new-tok", provider.last_token);
+    // The temporary `refreshed_token` copy in `arena` is wiped on return.
+    try std.testing.expectEqualStrings("\x00\x00\x00\x00\x00\x00\x00", provider.borrowed_token);
+
+    // Changing credential metadata or stored_results presence invalidates the digest.
+    var alt = input;
+    alt.auto_classifier.provider_input.tenant = "team-other";
+    alt.permission_review_turn.?.preflight = .{ .use_captured = .{ .policy_epoch = 1, .captured = &review_clear } };
+    _ = try requestPermissionOutcome(alt, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 3), provider.calls);
+    alt = input;
+    alt.auto_classifier.provider_input.account_id = "acct-other";
+    alt.permission_review_turn.?.preflight = .{ .use_captured = .{ .policy_epoch = 1, .captured = &review_clear } };
+    _ = try requestPermissionOutcome(alt, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 4), provider.calls);
+    alt = input;
+    alt.auto_classifier.provider_input.credential_source = .chatgpt_subscription;
+    alt.permission_review_turn.?.preflight = .{ .use_captured = .{ .policy_epoch = 1, .captured = &review_clear } };
+    _ = try requestPermissionOutcome(alt, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 5), provider.calls);
+    alt = input;
+    alt.review_result_store = .{ .result_dir = "/tmp/res" };
+    alt.permission_review_turn.?.preflight = .{ .use_captured = .{ .policy_epoch = 1, .captured = &review_clear } };
+    _ = try requestPermissionOutcome(alt, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 6), provider.calls);
+
+    // Deferred caution confirmation runs `.confirm_only` once on the turn thread via Reviewer.review.
+    const ConfirmProvider = struct {
+        reply_clear: bool,
+        sends: usize = 0,
+        saw_confirm_only: bool = false,
+        tc: [1]ToolCall = undefined,
+        fn build(_: *anyopaque, a: Allocator, _: []const u8, _: []const u8, _: []const types.ChatMessage, _: []const types.ChatMessage, _: []const types.ChatMessage, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror![]u8 {
+            return a.dupe(u8, "{}");
+        }
+        fn send(raw: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) anyerror!permission_auto_classifier.TransportOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.sends += 1;
+            self.tc = .{.{ .id = "r1", .name = permission_auto_classifier.tool_name, .arguments_json = if (self.reply_clear) "{\"decision\":\"clear\"}" else "{\"decision\":\"caution\",\"category\":\"system_harm\",\"evidence\":\"touch x\"}" }};
+            return .{ .completion = .{ .completion = .{ .tool_calls = &self.tc } } };
+        }
+        fn review(raw: ?*anyopaque, a: Allocator, pi: permission_auto_classifier.ProviderInput, req: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (req.caution_confirmation == .confirm_only) self.saw_confirm_only = true;
+            return permission_auto_classifier.Reviewer.withTransportModel(.{ .context = self, .build_fn = build, .send_fn = send }, pi.cancel_flag, 1000, "test/rev").review(a, req);
+        }
+    };
+    const pending_calls = [_]ToolCall{call};
+    for ([_]bool{ true, false }) |reply_clear| {
+        var cp: ConfirmProvider = .{ .reply_clear = reply_clear };
+        var c_input = testInputWithClassifier(&worker, .{ .provider = .{ .context = &cp, .review_fn = ConfirmProvider.review } });
+        c_input.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_calls };
+        c_input.permission_review_turn.?.target_call_id = call.id;
+        var cpkt: ?permission_auto_classifier.CapturedPacket = null;
+        c_input.permission_review_turn.?.preflight = .{ .capture_packet = .{ .backing_alloc = alloc, .policy_epoch = 0, .out = &cpkt } };
+        _ = try requestPermissionOutcome(c_input, arena, call, .auto, &.{});
+        var owned_cpkt = cpkt.?;
+        defer owned_cpkt.deinit();
+        const held: permission_auto_classifier.CapturedReview = .{
+            .evidence_digest = owned_cpkt.evidence_digest,
+            .started_ms = 1,
+            .finished_ms = 2,
+            .attempt_log = .{},
+            .result = .{ .completed = .{
+                .outcome = .{ .valid = .{ .risk = .high, .decision = .caution, .rationale = "proven" } },
+                .caution_confirm_deferred = true,
+            } },
+        };
+        c_input.permission_review_turn.?.preflight = .{ .use_captured = .{ .policy_epoch = 0, .captured = &held } };
+        const confirmed = try requestPermissionOutcome(c_input, arena, call, .auto, &.{});
+        try std.testing.expect(cp.saw_confirm_only);
+        try std.testing.expectEqual(@as(usize, 1), cp.sends);
+        try std.testing.expectEqual(if (reply_clear) ToolPermissionDecision.once else ToolPermissionDecision.deny, confirmed.decision);
     }
 }
