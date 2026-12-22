@@ -1,4 +1,5 @@
 const std = @import("std");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const build_options = @import("build_options");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
@@ -257,7 +258,10 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         include_pattern = glob_pattern.Pattern.compile(arena, include) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"include\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
-            error.TooManyBraceExpansions => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"include\" must expand to at most {d} brace alternatives", .{glob_pattern.max_brace_expansions}) },
+            error.TooManyBraceExpansions => {
+                debug_trace.logf("tool", "grep_files include rejected reason=too_many_brace_expansions include_len={d} limit={d}", .{ include.len, glob_pattern.max_brace_expansions });
+                return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"include\" must expand to at most {d} brace alternatives", .{glob_pattern.max_brace_expansions}) };
+            },
         };
     }
 

@@ -51,7 +51,8 @@ pub const Pattern = struct {
             alloc.free(self.raw);
         }
 
-        fn matchesPath(self: Alternative, candidate_path: []const u8) bool {
+        /// Returns true when this single expanded alternative matches `candidate_path`.
+        pub fn matchesPath(self: Alternative, candidate_path: []const u8) bool {
             if (!self.has_path_separator) {
                 return matchSegment(self.raw, std.Io.Dir.path.basename(candidate_path));
             }
@@ -195,14 +196,26 @@ fn splitSegments(alloc: Allocator, path: []const u8) Allocator.Error![]const []c
 
 fn appendSegments(alloc: Allocator, path: []const u8, segments: *std.ArrayList([]const u8)) Allocator.Error!void {
     var rest = path;
+    // Keep `"./"` as `&.{ "." }` (depth 1, rejects `""`) and leave `raw` and
+    // `has_path_separator` untouched so single-segment `{./a.ts,b.ts}` stays root-anchored.
+    while (rest.len > 2 and std.mem.startsWith(u8, rest, "./")) {
+        rest = rest[2..];
+    }
     while (rest.len > 0) {
         const slash = std.mem.findScalar(u8, rest, '/') orelse {
-            try segments.append(alloc, rest);
+            try appendSegment(alloc, rest, segments);
             return;
         };
-        try segments.append(alloc, rest[0..slash]);
+        try appendSegment(alloc, rest[0..slash], segments);
         rest = rest[slash + 1 ..];
     }
+}
+
+fn appendSegment(alloc: Allocator, segment: []const u8, segments: *std.ArrayList([]const u8)) Allocator.Error!void {
+    if (isDoubleStar(segment) and segments.items.len > 0 and isDoubleStar(segments.items[segments.items.len - 1])) {
+        return;
+    }
+    try segments.append(alloc, segment);
 }
 
 fn matchSegmented(pattern_segments: []const []const u8, candidate_path: []const u8) bool {
@@ -738,6 +751,133 @@ test "glob pattern treats square brackets literally for route paths" {
     try expectCompiledMatch("{a[}],b}", "b", false);
 }
 
+fn expectNoAdjacentDoubleStars(segments: []const []const u8) !void {
+    if (segments.len < 2) return;
+    for (segments[0 .. segments.len - 1], segments[1..]) |prev, next| {
+        try std.testing.expect(!(isDoubleStar(prev) and isDoubleStar(next)));
+    }
+}
+
+test "glob pattern collapses adjacent double-star segments only" {
+    const alloc = std.testing.allocator;
+
+    var trailing = try Pattern.compile(alloc, "**/**");
+    defer trailing.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), trailing.segments.len);
+    try std.testing.expectEqualStrings("**", trailing.segments[0]);
+    try std.testing.expectEqual(@as(?usize, null), trailing.maxDepth());
+    try std.testing.expect(trailing.matchesPath(""));
+    try std.testing.expect(trailing.matchesPath("a/b"));
+
+    var leading = try Pattern.compile(alloc, "**/**/a");
+    defer leading.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), leading.segments.len);
+    try std.testing.expectEqualStrings("**", leading.segments[0]);
+    try std.testing.expectEqualStrings("a", leading.segments[1]);
+    try std.testing.expectEqual(@as(?usize, null), leading.maxDepth());
+    try std.testing.expect(leading.matchesPath("a"));
+    try std.testing.expect(leading.matchesPath("x/y/a"));
+    try std.testing.expect(!leading.matchesPath("b"));
+
+    var repeated = try Pattern.compile(alloc, "src/**/**/**/a");
+    defer repeated.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), repeated.segments.len);
+    try std.testing.expectEqualStrings("src", repeated.segments[0]);
+    try std.testing.expectEqualStrings("**", repeated.segments[1]);
+    try std.testing.expectEqualStrings("a", repeated.segments[2]);
+
+    var braced = try Pattern.compile(alloc, "{**,src}/**/a");
+    defer braced.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), braced.alternatives.len);
+    try std.testing.expectEqual(@as(usize, 2), braced.alternatives[0].segments.len);
+    try std.testing.expectEqualStrings("**", braced.alternatives[0].segments[0]);
+    try std.testing.expectEqualStrings("a", braced.alternatives[0].segments[1]);
+    try std.testing.expectEqual(@as(usize, 3), braced.alternatives[1].segments.len);
+    try std.testing.expect(braced.matchesPath("a"));
+    try std.testing.expect(braced.matchesPath("src/x/a"));
+
+    var empty_separated = try Pattern.compile(alloc, "**//**");
+    defer empty_separated.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), empty_separated.segments.len);
+    try std.testing.expectEqualStrings("**", empty_separated.segments[0]);
+    try std.testing.expectEqualStrings("", empty_separated.segments[1]);
+    try std.testing.expectEqualStrings("**", empty_separated.segments[2]);
+    try std.testing.expect(empty_separated.matchesPath("a//b"));
+    try std.testing.expect(!empty_separated.matchesPath("a/b"));
+    try std.testing.expect(!empty_separated.matchesPath(""));
+
+    var triple_star = try Pattern.compile(alloc, "***/**");
+    defer triple_star.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), triple_star.segments.len);
+    try std.testing.expectEqualStrings("***", triple_star.segments[0]);
+    try std.testing.expectEqualStrings("**", triple_star.segments[1]);
+    try std.testing.expect(triple_star.matchesPath("a"));
+    try std.testing.expect(triple_star.matchesPath("a/b"));
+    try std.testing.expect(!triple_star.matchesPath(""));
+
+    var embedded = try Pattern.compile(alloc, "a**/**");
+    defer embedded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), embedded.segments.len);
+    try std.testing.expectEqualStrings("a**", embedded.segments[0]);
+    try std.testing.expectEqualStrings("**", embedded.segments[1]);
+    try std.testing.expect(embedded.matchesPath("ax/b"));
+    try std.testing.expect(!embedded.matchesPath("b/ax"));
+}
+
+test "glob pattern strips leading dot-slash segments while staying anchored" {
+    const alloc = std.testing.allocator;
+
+    try expectMaxDepth("{././src,lib}/*.ts", 2);
+    try expectCompiledMatch("{././src,lib}/*.ts", "src/a.ts", true);
+    try expectCompiledMatch("{././src,lib}/*.ts", "lib/b.ts", true);
+    try expectCompiledMatch("{././src,lib}/*.ts", "nested/src/a.ts", false);
+
+    try expectMaxDepth("./src/*.ts", 2);
+    try expectCompiledMatch("./src/*.ts", "src/a.ts", true);
+    try expectCompiledMatch("./src/*.ts", "nested/src/a.ts", false);
+
+    try expectMaxDepth("{./a.ts,b.ts}", null);
+    try expectCompiledMatch("{./a.ts,b.ts}", "a.ts", true);
+    try expectCompiledMatch("{./a.ts,b.ts}", "nested/a.ts", false);
+    try expectCompiledMatch("{./a.ts,b.ts}", "b.ts", true);
+    try expectCompiledMatch("{./a.ts,b.ts}", "nested/b.ts", true);
+
+    try expectMaxDepth("{./a.ts,./b.ts}", 1);
+    try expectCompiledBasename("{./a.ts,./b.ts}", "a.ts", false);
+    try expectCompiledMatch("{./a.ts,./b.ts}", "a.ts", true);
+    try expectCompiledMatch("{./a.ts,./b.ts}", "nested/a.ts", false);
+
+    var dot_slash = try Pattern.compile(alloc, "./");
+    defer dot_slash.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), dot_slash.segments.len);
+    try std.testing.expectEqualStrings(".", dot_slash.segments[0]);
+    try std.testing.expectEqual(@as(?usize, 1), dot_slash.maxDepth());
+    try std.testing.expect(!dot_slash.matchesPath(""));
+
+    var braced_dot_slash = try Pattern.compile(alloc, "{./,./}");
+    defer braced_dot_slash.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), braced_dot_slash.alternatives.len);
+    try std.testing.expectEqualStrings("./", braced_dot_slash.alternatives[0].raw);
+    try std.testing.expectEqual(@as(usize, 1), braced_dot_slash.alternatives[0].segments.len);
+    try std.testing.expectEqualStrings(".", braced_dot_slash.alternatives[0].segments[0]);
+    try std.testing.expectEqual(@as(?usize, 1), braced_dot_slash.maxDepth());
+    try std.testing.expect(!braced_dot_slash.matchesPath(""));
+
+    var distinct = try Pattern.compile(alloc, "{./a.ts,a.ts}");
+    defer distinct.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), distinct.alternatives.len);
+    try std.testing.expectEqualStrings("./a.ts", distinct.alternatives[0].raw);
+    try std.testing.expectEqualStrings("a.ts", distinct.alternatives[1].raw);
+
+    var dot_empty_brace = try Pattern.compile(alloc, ".{,}/**/*.yml");
+    defer dot_empty_brace.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), dot_empty_brace.alternatives.len);
+    try std.testing.expectEqualStrings("./**/*.yml", dot_empty_brace.alternatives[0].raw);
+    try std.testing.expectEqual(@as(usize, 2), dot_empty_brace.alternatives[0].segments.len);
+    try std.testing.expect(dot_empty_brace.matchesPath("src/public/p.yml"));
+    try std.testing.expect(dot_empty_brace.matchesPath("p.yml"));
+}
+
 fn compileAndDeinitTwice(alloc: Allocator, raw: []const u8) !void {
     var compiled = Pattern.compile(alloc, raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -756,6 +896,11 @@ test "glob pattern cleans up brace expansion allocations on OOM and repeated dei
         "{src/a.js,b.js}",
         "{a,a}{b,b}",
         "{,}",
+        "{./src,lib}/*.ts",
+        "{././src,lib}/*.ts",
+        "{./,./}",
+        "**/**",
+        "{**,src}/**/**/a",
         "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}",
     };
     for (cases) |raw| {
@@ -789,9 +934,11 @@ fn fuzzGlobPatternCompile(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expect(pattern.len <= max_pattern_bytes);
     try std.testing.expect(compiled.alternatives.len <= max_brace_expansions);
     try std.testing.expectEqual(std.mem.findScalar(u8, pattern, '/') != null, compiled.has_path_separator);
+    try expectNoAdjacentDoubleStars(compiled.segments);
     for (compiled.alternatives, 0..) |alt, i| {
         try std.testing.expect(alt.raw.len <= pattern.len);
         try std.testing.expectEqual(std.mem.findScalar(u8, alt.raw, '/') != null, alt.has_path_separator);
+        try expectNoAdjacentDoubleStars(alt.segments);
         for (compiled.alternatives[i + 1 ..]) |other| {
             try std.testing.expect(!std.mem.eql(u8, alt.raw, other.raw));
         }
