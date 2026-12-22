@@ -10099,6 +10099,78 @@ test "processQueuedPrompt places transient overlay before history and current pr
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
 }
 
+/// One turn of `agent` with project rules and toolbox, as a host runs its
+/// conversation's turns, and its kept record, owned by the testing
+/// allocator. `lost` makes the host fail to keep the record, so it never
+/// reaches the history and the result is null.
+fn runRulesTurn(agent: *runtime_agent.Agent, history: []HistoryTurn, toolbox_behind: []const []const u8, lost: bool) !?HistoryTurn {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "Answer" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.context_enabled = true;
+    hooks.context_registry = .{ .default_provider = builtin_context.provider };
+    hooks.static_context_text = "PROJECT_RULES";
+    hooks.tool_registry = builtin_tools.registry;
+    if (lost) hooks.history_propagation_error = error.TestHistoryNotKept;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.advertised_tool_names = &.{"toolbox"};
+    config.advertised_functions = &.{builtin_tools.toolbox.model_schema};
+    config.toolbox_behind = toolbox_behind;
+    var job = fixture.job();
+    job.history = history;
+    const lifecycle = test_support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root);
+    if (lost) {
+        try std.testing.expectError(error.TestHistoryNotKept, test_support.runFakeNextTurn(agent, &gateway, &hooks, config, job, lifecycle));
+        try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items.len);
+        return null;
+    }
+    try test_support.runFakeNextTurn(agent, &gateway, &hooks, config, job, lifecycle);
+    try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+    return try types.dupeHistoryTurn(alloc, hooks.history_turns.items[0]);
+}
+
+test "rules and a toolbox menu that a lost turn sent are saved by the next turn that is kept (D93, D103)" {
+    const alloc = std.testing.allocator;
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    _ = try runRulesTurn(&agent, &.{}, &.{}, true);
+
+    const kept = (try runRulesTurn(&agent, &.{}, &.{}, false)).?;
+    defer types.freeHistoryTurn(alloc, kept);
+    const saved = kept.assistant.execution.sent_rules orelse return error.TestExpectedSavedRules;
+    try std.testing.expect(std.mem.find(u8, saved.instructions, "PROJECT_RULES") != null);
+    try std.testing.expect(kept.assistant.execution.toolbox_menu != null);
+
+    // A later kept turn saves neither again.
+    var history = [_]HistoryTurn{kept};
+    const later = (try runRulesTurn(&agent, &history, &.{}, false)).?;
+    defer types.freeHistoryTurn(alloc, later);
+    try std.testing.expect(later.assistant.execution.sent_rules == null);
+    try std.testing.expect(later.assistant.execution.toolbox_menu == null);
+}
+
+test "a toolbox change that a lost turn noted is noted again by the next turn (D103)" {
+    const alloc = std.testing.allocator;
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    const first = (try runRulesTurn(&agent, &.{}, &.{}, false)).?;
+    defer types.freeHistoryTurn(alloc, first);
+    try std.testing.expect(first.assistant.execution.toolbox_noted == null);
+
+    // install_skill moves behind toolbox, and the turn that says so is lost.
+    var history = [_]HistoryTurn{first};
+    const behind: []const []const u8 = &.{"install_skill"};
+    _ = try runRulesTurn(&agent, &history, behind, true);
+
+    const kept = (try runRulesTurn(&agent, &history, behind, false)).?;
+    defer types.freeHistoryTurn(alloc, kept);
+    try std.testing.expect(kept.assistant.execution.toolbox_noted != null);
+}
+
 test "processQueuedPrompt keeps toolbox advertised after an empty search" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("search_empty", "toolbox", "{\"search\":\"missing capability\"}")};

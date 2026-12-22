@@ -585,12 +585,13 @@ pub fn validateConversationEventShape(event: ConversationEvent, schema_version: 
         .model_call => |value| try validateModelCallRecord(value),
         // Its decoder accepts only an effort label.
         .turn_effort => {},
-        // Rules a turn sent may be empty, and a copy may hold no text.
+        // Rules a turn sent may be empty, and a copy may hold no text. fx
+        // saves a copy only of a rule file.
         .sent_rules => |value| {
             if (value.workspace_root.len == 0) return rejectInvalidConversationEvent("sent-rules-workspace");
             try validateOptionalConversationText(value.instructions);
             for (value.copies) |copy| {
-                if (copy.path.len == 0) return rejectInvalidConversationEvent("sent-rules-copy-path");
+                if (!types.isRuleFilePath(copy.path)) return rejectInvalidConversationEvent("sent-rules-copy-path");
                 if (copy.text) |text| try validateOptionalConversationText(text);
             }
         },
@@ -3458,6 +3459,28 @@ test "a model call record keeps a model ID up to the model ID bound, edge spaces
     var long_provider = base;
     long_provider.provider = text_utils.repeat("p", types.model_call_text_max_bytes + 1);
     try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .model_call = long_provider }, conversation_schema_version));
+}
+
+test "sent rules keep a workspace, valid text, and only rule file copies (D93)" {
+    var rule = [_]types.SavedRuleCopy{
+        .{ .path = @constCast("/w/AGENTS.md"), .stamp = 7, .text = @constCast("rules"), .seeded = true },
+        .{ .path = @constCast("/w/sub/AGENTS.md"), .stamp = 9 },
+    };
+    try validateConversationEventShape(.{ .sent_rules = .{ .workspace_root = "/w", .instructions = "", .copies = &rule } }, conversation_schema_version);
+    var empty_path = [_]types.SavedRuleCopy{.{ .path = @constCast(""), .stamp = 1 }};
+    var secret = [_]types.SavedRuleCopy{.{ .path = @constCast("/w/.env"), .stamp = 1 }};
+    var named_like_one = [_]types.SavedRuleCopy{.{ .path = @constCast("/w/AGENTS.md.bak"), .stamp = 1 }};
+    var bad_text = [_]types.SavedRuleCopy{.{ .path = @constCast("/w/AGENTS.md"), .stamp = 1, .text = @constCast("\xff") }};
+    for ([_]ConversationSentRules{
+        .{ .workspace_root = "", .instructions = "" },
+        .{ .workspace_root = "/w", .instructions = "\xff" },
+        .{ .workspace_root = "/w", .instructions = "", .copies = &empty_path },
+        .{ .workspace_root = "/w", .instructions = "", .copies = &secret },
+        .{ .workspace_root = "/w", .instructions = "", .copies = &named_like_one },
+        .{ .workspace_root = "/w", .instructions = "", .copies = &bad_text },
+    }) |invalid| {
+        try std.testing.expectError(error.InvalidConversationEvent, validateConversationEventShape(.{ .sent_rules = invalid }, conversation_schema_version));
+    }
 }
 
 test "a provider replay keeps a model ID up to the model ID bound and refuses a longer one" {

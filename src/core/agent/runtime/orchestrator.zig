@@ -10449,6 +10449,7 @@ pub fn processAgentPrompt(
         effective_lifecycle,
     );
     defer finalization.deinit();
+    defer returnUnkeptTurnState(agent, &finalization);
     finalization.noteOpeningPrompt(effective_job);
 
     var observed_error: ?anyerror = null;
@@ -10941,6 +10942,7 @@ fn toolboxMenu(
     }
     // A skipped skill is told where the skills are listed, as the catalog did.
     const lead = if (kept) "" else (try skill_runtime.discoveryWarningMarker(arena, config.skill_catalog.diagnostics)) orelse "";
+    const noted_before = agent.toolbox_menu.noted_hash;
     const decided = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, entries.items, lead, .{
         .max_bytes = skill_runtime.skillListBudget(config.context_limits, context_window),
     });
@@ -10949,8 +10951,15 @@ fn toolboxMenu(
         skill_runtime.writeListShortened(&notice.writer, config.context_limits, context_window) catch return error.OutOfMemory;
         try deps.pushContextNotice(notice.written());
     }
-    if (!kept) finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, decided.menu), .entries_hash = agent.toolbox_menu.entries_hash };
+    // A menu no kept turn holds yet, rendered now or by a turn whose record
+    // no host kept, is this turn's to save (`returnUnkeptTurnState`).
+    if (agent.toolbox_menu.unsaved) {
+        finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, decided.menu), .entries_hash = agent.toolbox_menu.entries_hash };
+        agent.toolbox_menu.unsaved = false;
+        finalization.took_toolbox_menu = true;
+    }
     if (decided.note) |note| {
+        finalization.noted_hash_before = noted_before;
         finalization.toolbox_noted = .{ .entries_hash = agent.toolbox_menu.noted_hash, .compaction_count = runtime_agent.compactionCount(job.history) };
         // A note in the turn, saved with it, so the model learns of the
         // change while the menu and everything earlier requests sent stay as
@@ -12289,9 +12298,13 @@ fn appendStablePromptContext(
 }
 
 /// The rules every save of the turn carries (D93): what its first attempt
-/// saved, when it is being recovered, or the rules this turn gathered. A
-/// turn saves rules once, so an item near its start never changes; rules
-/// gathered again after a compaction inside it wait for the next turn.
+/// saved, when it is being recovered and those rules still hold, or the rules
+/// this turn gathered. Rules the first attempt saved in another workspace or
+/// before a compaction no longer hold, so the request gathered them again and
+/// the turn saves those. A turn saves rules once, so an item near its start
+/// never changes; rules gathered again after a compaction inside it wait for
+/// the next turn. The turn takes the rules it saves from the agent until a
+/// host keeps its record (`returnUnkeptTurnState`).
 fn keepSentRules(
     arena: Allocator,
     agent: *runtime_agent.Agent,
@@ -12301,13 +12314,79 @@ fn keepSentRules(
     finalization: *TurnFinalizationGuard,
 ) Allocator.Error!void {
     if (finalization.saved_sent_rules != null) return;
-    if (attempt) |execution| if (execution.sent_rules) |saved| {
+    const first: ?types.SavedSentRules = if (attempt) |execution| execution.sent_rules else null;
+    const first_holds = if (first) |saved| saved.compaction_count == compaction_count and std.mem.eql(u8, saved.workspace_root, workspace_root) else false;
+    if (first_holds) {
+        const saved = first.?;
         finalization.saved_sent_rules = try types.dupeSavedSentRules(arena, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count);
+    } else if (agent.sent_rules.unsaved) {
+        finalization.saved_sent_rules = try agent.sent_rules.saved(arena, workspace_root, compaction_count);
+    } else {
+        // With no rules of its own to save, the turn keeps the ones it saved
+        // first, so every save matches; a resume does not restore them.
+        if (first) |saved| finalization.saved_sent_rules = try types.dupeSavedSentRules(arena, saved.workspace_root, saved.instructions, saved.copies, saved.compaction_count);
         return;
-    };
-    if (!agent.sent_rules.unsaved) return;
-    finalization.saved_sent_rules = try agent.sent_rules.saved(arena, workspace_root, compaction_count);
+    }
     agent.sent_rules.unsaved = false;
+    finalization.took_sent_rules = true;
+}
+
+/// Gives back what a turn took from the agent for its saves when no host
+/// kept its record (D93, D103): the next turn saves the rules and the
+/// toolbox menu, and notes the toolbox change again. A yielded turn stays
+/// open, and the run that resumes it keeps what its saves hold.
+fn returnUnkeptTurnState(agent: *runtime_agent.Agent, finalization: *const TurnFinalizationGuard) void {
+    if (finalization.turn_kept or finalization.state == .yielded) return;
+    if (finalization.took_sent_rules and agent.sent_rules.instructions != null) agent.sent_rules.unsaved = true;
+    if (finalization.took_toolbox_menu and agent.toolbox_menu.get() != null) agent.toolbox_menu.unsaved = true;
+    // Unless a compaction in the turn already set what the conversation was told.
+    if (finalization.noted_hash_before) |before| if (finalization.toolbox_noted) |noted| {
+        if (agent.toolbox_menu.noted_hash == noted.entries_hash) agent.toolbox_menu.noted_hash = before;
+    };
+    if (finalization.took_sent_rules or finalization.took_toolbox_menu or finalization.noted_hash_before != null) {
+        debug_trace.logf("agent", "turn record not kept turn={d}: its rules, menu, and toolbox note wait for the next turn", .{finalization.turn_id});
+    }
+}
+
+test "a recovered turn saves the rules it gathered when its first attempt's rules no longer hold (D93)" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const stale: types.SavedSentRules = .{ .workspace_root = @constCast("/first"), .instructions = @constCast("rules of the first attempt"), .copies = &.{}, .compaction_count = 0 };
+    const attempt: types.ExecutionMemory = .{ .sent_rules = stale };
+
+    // The attempt ran in another workspace, or a compaction came since it
+    // saved its rules: the request gathered them again.
+    for ([_]struct { workspace_root: []const u8, compaction_count: usize }{
+        .{ .workspace_root = "/second", .compaction_count = 0 },
+        .{ .workspace_root = "/first", .compaction_count = 1 },
+    }) |case| {
+        var agent: runtime_agent.Agent = .{};
+        defer agent.deinit(alloc);
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, case.workspace_root));
+        defer finalization.deinit();
+        try agent.sent_rules.take(alloc, "rules gathered now", &.{}, null);
+        try keepSentRules(arena, &agent, attempt, case.workspace_root, case.compaction_count, &finalization);
+        const saved = finalization.saved_sent_rules.?;
+        try std.testing.expectEqualStrings("rules gathered now", saved.instructions);
+        try std.testing.expectEqualStrings(case.workspace_root, saved.workspace_root);
+        try std.testing.expectEqual(case.compaction_count, saved.compaction_count);
+        try std.testing.expect(!agent.sent_rules.unsaved);
+    }
+
+    // Rules that still hold are the ones the turn saved first.
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(alloc);
+    var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, "/first"));
+    defer finalization.deinit();
+    try agent.sent_rules.restore(alloc, stale);
+    try keepSentRules(arena, &agent, attempt, "/first", 0, &finalization);
+    try std.testing.expectEqualStrings("rules of the first attempt", finalization.saved_sent_rules.?.instructions);
 }
 
 /// The instructions' project rules as this conversation first sent them,
@@ -17123,7 +17202,7 @@ fn processQueuedPromptLoop(
                 .saved_execution = finalization.savedExecution(finish_execution),
             } };
             types.setHistoryTurnSummary(&turn, completed_summary);
-            try deps.propagate_history_turn(deps.ctx, turn);
+            try finalization.propagateTurn(deps, turn);
             try finalization.finish(.failed, .length_limited, .{
                 .turn = try types.dupeHistoryTurn(std.heap.c_allocator, turn),
                 .summary = completed_summary,
@@ -20628,7 +20707,7 @@ fn finishFailedTurnWithNotice(
         .saved_execution = finalization.savedExecution(execution_memory),
     } };
     types.setHistoryTurnSummary(&turn, completed_summary);
-    try deps.propagate_history_turn(deps.ctx, turn);
+    try finalization.propagateTurn(deps, turn);
     try finalization.finish(.failed, disposition, .{
         .turn = try types.dupeHistoryTurn(std.heap.c_allocator, turn),
         .summary = completed_summary,

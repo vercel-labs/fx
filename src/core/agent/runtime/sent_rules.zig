@@ -81,23 +81,27 @@ pub const SentRules = struct {
         self.unsaved = true;
     }
 
-    /// Starts from rules a turn saved: the same instructions and copies.
-    /// Copies its input.
+    /// Starts from rules a turn saved: the same instructions and copies. A
+    /// copy of a file that is not a rule file is left out, so no turn reads
+    /// it. Copies its input.
     pub fn restore(self: *SentRules, alloc: Allocator, from: types.SavedSentRules) Allocator.Error!void {
         self.clear(alloc);
         errdefer self.clear(alloc);
         self.instructions = try alloc.dupe(u8, from.instructions);
         for (from.copies) |copy| {
+            if (!types.isRuleFilePath(copy.path)) continue;
             try self.put(alloc, copy.path, copy.stamp, copy.text);
             self.copies.items[self.index(copy.path).?].seeded = copy.seeded;
         }
     }
 
-    /// The model got each file a saved note names, at the note's stamp, after
-    /// these rules were saved; fx keeps no text for it. A stamp of 0 says
-    /// the file is gone.
+    /// The model got each rule file a saved note names, at the note's stamp,
+    /// after these rules were saved; fx keeps no text for it. A stamp of 0
+    /// says the file is gone.
     pub fn notedAll(self: *SentRules, alloc: Allocator, notes: []const types.PersistedContextNote) Allocator.Error!void {
-        for (notes) |note| for (note.sources) |source| try self.put(alloc, source.path, source.stamp, null);
+        for (notes) |note| for (note.sources) |source| {
+            if (types.isRuleFilePath(source.path)) try self.put(alloc, source.path, source.stamp, null);
+        };
     }
 
     /// These rules as a turn saves them, with `workspace_root` and the
@@ -285,6 +289,26 @@ test "saved rules restore the same instructions and copies, and a restore is not
     try std.testing.expectEqualStrings("sub rules", restored.copies.items[1].text.?);
     try std.testing.expectEqual(@as(u64, 9), restored.copies.items[1].stamp);
     try std.testing.expect(!restored.unsaved);
+}
+
+test "a restore and a note keep copies only of rule files, so no turn checks any other file" {
+    const alloc = std.testing.allocator;
+    var copies = [_]types.SavedRuleCopy{
+        .{ .path = @constCast("/home/example/.env"), .stamp = 1 },
+        .{ .path = @constCast("/w/AGENTS.md"), .stamp = 7, .seeded = true },
+        .{ .path = @constCast("/w/.env"), .stamp = 0, .text = @constCast("x") },
+    };
+    var rules: SentRules = .{};
+    defer rules.clear(alloc);
+    try rules.restore(alloc, .{ .workspace_root = @constCast("/w"), .instructions = @constCast("rules"), .copies = &copies });
+    try std.testing.expectEqual(@as(usize, 1), rules.copies.items.len);
+    try std.testing.expect(rules.isSeed("/w/AGENTS.md"));
+
+    var sources = [_]types.ContextNoteSource{ .{ .path = "/w/secret.txt", .stamp = 3 }, .{ .path = "/w/sub/AGENTS.md", .stamp = 4 } };
+    const notes = [_]types.PersistedContextNote{.{ .text = @constCast("note"), .after_tool_step_count = 0, .sources = &sources }};
+    try rules.notedAll(alloc, &notes);
+    try std.testing.expect(!rules.holds("/w/secret.txt"));
+    try std.testing.expect(rules.holds("/w/sub/AGENTS.md"));
 }
 
 test "take frees what it held on every allocation failure" {

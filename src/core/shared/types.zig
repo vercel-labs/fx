@@ -2449,6 +2449,15 @@ pub const SavedToolboxMenu = struct {
     entries_hash: u64,
 };
 
+/// The name of every rule file fx gathers (`src/builtins/context.zig`).
+pub const rule_file_name = "AGENTS.md";
+
+/// Whether `path` names a rule file. A saved copy or note source of any
+/// other file is not one fx wrote, so no turn reads it.
+pub fn isRuleFilePath(path: []const u8) bool {
+    return std.mem.eql(u8, std.Io.Dir.path.basename(path), rule_file_name);
+}
+
 /// One rule file as the model holds it (`src/core/agent/runtime/sent_rules.zig`).
 pub const SavedRuleCopy = struct {
     path: []u8,
