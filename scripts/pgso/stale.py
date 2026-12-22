@@ -105,7 +105,7 @@ from scripts.pgso.pipeline import (
     verify_candidate,
     zeroext_i16_evidence,
 )
-from scripts.pgso.runner import emit_progress, run_checked
+from scripts.pgso.runner import PipelineCancelled, emit_progress, run_checked
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import show_error
 
@@ -1331,7 +1331,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ProfileTooOldError as error:
         show_error("pgso stale", error)
         return EXIT_PROFILE_STALE
-    except (PgsoError, release_dry_run.ReleaseDryRunError) as error:
+    except (PgsoError, PipelineCancelled, release_dry_run.ReleaseDryRunError) as error:
         show_error("pgso stale", error)
         return 1
     return 0
