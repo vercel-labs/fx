@@ -33,10 +33,10 @@ const max_host_len: usize = 255;
 const max_dns_error_len: usize = 24;
 const max_so_error_len: usize = 24;
 const max_x_vercel_id_len: usize = 64;
-pub const ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 32 else 128;
+pub const ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 128;
 /// Failed calls kept apart from the window, so later successful calls never
 /// push them out.
-pub const failure_ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 32 else 64;
+pub const failure_ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 8 else 64;
 
 pub const NetworkCallKind = enum {
     gateway,

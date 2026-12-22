@@ -7,12 +7,13 @@
 //! report can say which subagent did what. Every agent's worker thread
 //! records here, so one mutex guards the ring.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
-pub const ring_capacity: usize = 128;
+pub const ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 128;
 const max_session_id_len: usize = 64;
 const max_name_len: usize = 64;
 pub const max_model_len: usize = 96;

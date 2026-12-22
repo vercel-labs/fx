@@ -1129,8 +1129,8 @@ fn waitingStatus(state: *const State, now_ms: u64) Status {
 
 fn retryingStatus(state: *const State, now_ms: u64) Status {
     const show_stage = state.stage != .none and switch (state.retry_label) {
-        .after_failure, .after_user, .after_sign_in, .resuming => true,
-        .compacting, .without_effort_updates, .after_content_filter => false,
+        .after_failure, .after_user, .after_sign_in => true,
+        .resuming, .compacting, .without_effort_updates, .after_content_filter => false,
     };
     if (show_stage) {
         const elapsed = Clock.of((now_ms -| state.stage_started_ms) / 1000);

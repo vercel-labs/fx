@@ -1111,6 +1111,10 @@ const StepCancel = struct {
         steered_resend,
         /// The host asked the turn to stop for a restart and it yielded cleanly.
         yielded,
+        /// The restart hold ended as cancelled (for example, steering arrived
+        /// while held); the request record was reopened so the caller ends the
+        /// request through `step_cancel.end` without waiting on `cancel_flag`.
+        yield_cancelled,
         /// The cancel or the retry budget ended the wait.
         stopped,
     };
@@ -1160,7 +1164,7 @@ const StepCancel = struct {
                         },
                         .cancelled => {
                             request_recovery.reopenToCancel();
-                            return .stopped;
+                            return .yield_cancelled;
                         },
                     }
                 }
@@ -15231,7 +15235,7 @@ fn processQueuedPromptLoop(
                                 .fast_mode = attempt_fast_mode,
                             });
                             if (wait == .yielded) return error.TurnYielded;
-                            delay_completed = wait != .stopped;
+                            delay_completed = wait != .stopped and wait != .yield_cancelled;
                             steered_during_wait = wait == .steered_resend;
                         }
                     }
@@ -15694,6 +15698,17 @@ fn processQueuedPromptLoop(
                             stream_result_set = false;
                             return error.TurnYielded;
                         }
+                        if (wait == .yield_cancelled) {
+                            stream_result.deinit(arena);
+                            stream_result_set = false;
+                            switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                                .steered => {
+                                    steering_joins_step = true;
+                                    continue :agent_steps_loop;
+                                },
+                                .interrupted => return,
+                            }
+                        }
                         if (wait != .stopped) {
                             stream_result.deinit(arena);
                             stream_result_set = false;
@@ -15766,6 +15781,17 @@ fn processQueuedPromptLoop(
                     stream_result.deinit(arena);
                     stream_result_set = false;
                     return error.TurnYielded;
+                }
+                if (wait == .yield_cancelled) {
+                    stream_result.deinit(arena);
+                    stream_result_set = false;
+                    switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                        .steered => {
+                            steering_joins_step = true;
+                            continue :agent_steps_loop;
+                        },
+                        .interrupted => return,
+                    }
                 }
                 if (wait != .stopped) {
                     stream_result.deinit(arena);
@@ -16317,6 +16343,19 @@ fn processQueuedPromptLoop(
                                     stream_result_set = false;
                                 }
                                 return error.TurnYielded;
+                            },
+                            .yield_cancelled => {
+                                if (stream_result_set) {
+                                    stream_result.deinit(arena);
+                                    stream_result_set = false;
+                                }
+                                switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                                    .steered => {
+                                        steering_joins_step = true;
+                                        continue :agent_steps_loop;
+                                    },
+                                    .interrupted => return,
+                                }
                             },
                             .stopped => {},
                         }

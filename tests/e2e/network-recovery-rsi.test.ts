@@ -412,6 +412,7 @@ function sampleProcessMemoryKiB(pid: number): { rssKiB: number; vszKiB: number }
   const result = Bun.spawnSync(["ps", "-o", "rss=,vsz=", "-p", String(pid)], {
     stdout: "pipe",
     stderr: "pipe",
+    timeout: 5_000,
   });
   if (result.exitCode !== 0) return null;
   const parts = result.stdout.toString("utf8").trim().split(/\s+/);

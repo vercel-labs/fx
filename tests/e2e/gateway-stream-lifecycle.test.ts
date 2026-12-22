@@ -12067,7 +12067,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         expect(json.exit_code).toBe(0);
         expect(json.output).toContain(expectedOutput);
         expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
-        expect(result.elapsedMs).toBeGreaterThanOrEqual(40_000);
+        // Default dead-peer probes wait 10s idle + 3 * 3s = 19s before dropping.
+        expect(result.elapsedMs).toBeGreaterThanOrEqual(15_000);
         expect(result.elapsedMs).toBeLessThan(90_000);
         expect(connections).toBeGreaterThanOrEqual(2);
         expect(requests).toBe(2);

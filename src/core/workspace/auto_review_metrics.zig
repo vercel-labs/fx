@@ -6,6 +6,7 @@
 //! clear, so a session of cleared commands can't push out the one that was
 //! held. Every agent's worker thread reviews, so one mutex guards both rings.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
@@ -13,8 +14,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
 
-pub const recent_capacity: usize = 64;
-pub const held_capacity: usize = 32;
+pub const recent_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 64;
+pub const held_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 8 else 32;
 const max_tool_name_len: usize = 64;
 const max_action_kind_len: usize = 16;
 const max_reason_len: usize = 48;

@@ -65,7 +65,7 @@ pub const Note = struct {
     }
 };
 
-const dns_capacity: usize = 32;
+const dns_capacity: usize = if (supported) 32 else 0;
 
 const DnsNote = struct {
     host_buf: [255]u8 = @splat(0),
