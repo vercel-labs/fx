@@ -4055,8 +4055,8 @@ pub const Runtime = struct {
     /// registry binding goes with it: main's later answer finds nothing and
     /// reads that the request is no longer waiting
     /// (`tests/tla/subagent/TuiParentApproval.tla` AnswerOnce).
-    pub fn withdrawAnsweredApproval(self: *Runtime, child_id: []const u8) usize {
-        return self.approvals.withdrawChild(child_id);
+    pub fn withdrawAnsweredApproval(self: *Runtime, child_id: []const u8, request_id: u64) usize {
+        return self.approvals.withdrawChild(child_id, request_id);
     }
 
     /// Whether `child_id`'s worker request `request_id` waits on this host's

@@ -2767,7 +2767,7 @@ pub fn Runtime(comptime App: type) type {
                     // whose worker is gone (`tests/tla/subagent/TuiParentApproval.tla`
                     // AnswerOnce).
                     if (comptime @hasDecl(App, "withdrawAnsweredApproval")) {
-                        app.withdrawAnsweredApproval(agent);
+                        app.withdrawAnsweredApproval(agent, request_id);
                     }
                     // An accepted answer clears the prompt, so no frame retries
                     // this screen and the notice shows once.
@@ -6844,6 +6844,7 @@ const ApprovalScreenFailureTestApp = struct {
     pub fn withdrawAnsweredApproval(
         self: *ApprovalScreenFailureTestApp,
         agent: *ApprovalScreenFailureAgent,
+        _: u64,
     ) void {
         const child = self.hosted_child orelse return;
         if (agent != child) return;

@@ -611,19 +611,19 @@ pub const Registry = struct {
         return null;
     }
 
-    /// Drops every binding of `child_id` without answering its worker: the
-    /// person already answered it on the child's own screen, so the worker has
-    /// its decision and the binding must not outlive it. Main's later answer
-    /// then finds nothing and says the request is no longer waiting. Takes the
+    /// Drops `child_id`'s binding for `worker_request_id` without answering its
+    /// worker: the person already answered it on the child's own screen, so the
+    /// binding must not outlive it or drop a newer waiting request. Takes the
     /// registry's mutex and no other lock, so a listener's worker never waits
     /// behind it.
-    pub fn withdrawChild(self: *Registry, child_id: []const u8) usize {
+    pub fn withdrawChild(self: *Registry, child_id: []const u8, worker_request_id: u64) usize {
         self.mutex.lockUncancelable(io_mod.getIo());
         var removed: usize = 0;
         var index = self.bindings.items.len;
         while (index > 0) {
             index -= 1;
-            if (!std.mem.eql(u8, self.bindings.items[index].child_id, child_id)) continue;
+            const entry = self.bindings.items[index];
+            if (entry.worker_request_id != worker_request_id or !std.mem.eql(u8, entry.child_id, child_id)) continue;
             var binding = self.bindings.items[index];
             _ = self.bindings.orderedRemove(index);
             binding.deinit(self.alloc);
@@ -1013,7 +1013,7 @@ fn expectChangeEndsWait(registry: *Registry, change: PendingChange, worker: *Tes
         .register => try worker.register(registry),
         .resolve, .resolve_unpinned => _ = try registry.resolve("request", "child", .deny, null, 0),
         .withdraw => registry.withdraw("request"),
-        .withdraw_child => try std.testing.expectEqual(@as(usize, 1), registry.withdrawChild("child")),
+        .withdraw_child => try std.testing.expectEqual(@as(usize, 1), registry.withdrawChild("child", 1)),
         .invalidate_child => try std.testing.expectEqual(@as(usize, 1), try registry.invalidateChild("child")),
     }
     thread.join();
@@ -1064,4 +1064,21 @@ test "a wait for a pending change counts its limit from the call, not from each 
     // The waker was still waking the wait when its limit ran out.
     try std.testing.expect(waker.wakes.load(.seq_cst) > 0);
     try std.testing.expect(!waker.gave_up.load(.seq_cst));
+}
+
+test "38-F2: withdrawChild removes only the matching worker_request_id" {
+    const alloc = std.testing.allocator;
+    var registry = Registry{ .alloc = alloc };
+    defer registry.deinit();
+    var worker = TestWorker{};
+    try registry.registerTool("req-7", "child", "root", "work", .{ .id = 7, .label = "run 7" }, .{ .id = "c7", .name = "shell", .arguments_json = "{}" }, &.{}, worker.route(), 1);
+    try registry.registerTool("req-8", "child", "root", "work", .{ .id = 8, .label = "run 8" }, .{ .id = "c8", .name = "shell", .arguments_json = "{}" }, &.{}, worker.route(), 2);
+    registry.markNoted("req-7");
+    registry.markNoted("req-8");
+
+    try std.testing.expectEqual(@as(usize, 0), registry.withdrawChild("child", 99));
+    try std.testing.expectEqual(@as(usize, 1), registry.withdrawChild("child", 7));
+    try std.testing.expectEqual(@as(usize, 0), registry.withdrawChild("child", 7));
+    try std.testing.expect(!registry.waitsNoted("child", 7));
+    try std.testing.expect(registry.waitsNoted("child", 8));
 }

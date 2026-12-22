@@ -4158,10 +4158,10 @@ pub fn Runtime(comptime App: type) type {
         /// The person answered a subagent's request on its own screen, so the
         /// registry binding goes with it. An agent that is not a hosted child
         /// does nothing.
-        pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent) void {
+        pub fn withdrawAnsweredApproval(app: *App, agent: *AppAgent, request_id: u64) void {
             const child = hostedOf(app, agent) orelse return;
             const host = hostOf(app, child) orelse return;
-            _ = host.withdrawAnsweredApproval(child.id);
+            _ = host.withdrawAnsweredApproval(child.id, request_id);
         }
 
         fn hostedOf(app: *App, agent: *const AppAgent) ?*ChildAgent {

@@ -5202,8 +5202,8 @@ const App = struct {
     /// The person answered a subagent's request on its own screen, so its
     /// registry binding goes with it and main's later answer reads that it no
     /// longer waits.
-    pub fn withdrawAnsweredApproval(self: *App, agent: *agents.Agent) void {
-        AgentsAppRuntime.withdrawAnsweredApproval(self, agent);
+    pub fn withdrawAnsweredApproval(self: *App, agent: *agents.Agent, request_id: u64) void {
+        AgentsAppRuntime.withdrawAnsweredApproval(self, agent, request_id);
     }
 
     /// Whether `agent` keeps its approval prompt this pass,
