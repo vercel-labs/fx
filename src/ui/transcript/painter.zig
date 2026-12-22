@@ -1584,6 +1584,24 @@ fn resolveResizeHistoryTarget(
                     }
                 }
             }
+        } else if (comptime @hasDecl(@TypeOf(self.*), "committedStableHistoryVisualOffset")) {
+            // When a live width-changing resize rewraps `transcript_bytes`
+            // mid-stream so it no longer starts with `anchor.flow`, keep the
+            // committed scrollback row floor when `row_delta <= 0` and native
+            // scrollback still exceeds the terminal's height growth, instead of
+            // falling back to 0 (which underflows `offsetBySignedRows(0, delta)`
+            // to 0 and duplicates rows already in terminal scrollback).
+            if (row_delta <= 0 and
+                self.committed_frame_layout.terminal_cols > 0 and
+                self.committed_frame_layout.terminal_cols != self.layout.cols)
+            {
+                const row_growth: u32 = self.layout.rows -| self.committed_frame_layout.terminal_rows;
+                if (self.committedStableHistoryVisualOffset()) |history_offset| {
+                    if (history_offset > row_growth) {
+                        committed_offset = history_offset;
+                    }
+                }
+            }
         }
     }
     if (recovery_accepted_visual_offset) |accepted_visual_offset| {
