@@ -2651,7 +2651,7 @@ test "streamed paragraphs keep words together through shrink and grow" {
 fn applyProvisionalTail(h: *Harness, processor: *const assistant_presentation.MarkdownProcessor) !void {
     var events: std.ArrayList(assistant_presentation.Event) = .empty;
     defer events.deinit(h.alloc);
-    const policy: assistant_presentation.OpenLinePreview = if (h.shell.tail_last_line == .closed) .live else .decided;
+    const policy: assistant_presentation.OpenLinePreview = if (h.shell.tail_last_line == .open) .decided else .live;
     _ = try processor.renderProvisionalWithPolicy(h.alloc, &events, policy);
     const id = h.shell.stageAssistantTail(h.alloc, try events.toOwnedSlice(h.alloc));
     h.shell.applyStagedAssistantTail(h.alloc, id);
@@ -2884,15 +2884,25 @@ test "live TUI tail shows partial words, ten bold words, live rewrap, and preser
         try applyProvisionalTail(&h, &processor);
         try h.renderTranscriptFrame();
         try h.flush();
+        // On a live unfinished line (`LastLine.live`), orphan avoidance stays
+        // off so `"gamma"` stays on row 1 instead of bouncing down to join
+        // `"delta"` while more words may still stream (UI-3.6; see
+        // "a live provisional tail does not bounce an already-placed word").
         const wrapped_first = try findRowContaining(&h, "alpha beta");
-        try expectRowTrimmedEquals(&h, wrapped_first, "  alpha beta");
-        try expectRowTrimmedEquals(&h, wrapped_first + 1, "  gamma delta");
+        try expectRowTrimmedEquals(&h, wrapped_first, "  alpha beta gamma");
+        try expectRowTrimmedEquals(&h, wrapped_first + 1, "  delta");
+        var first_buf: std.ArrayList(u8) = .empty;
+        defer first_buf.deinit(h.alloc);
+        try h.vt.rowText(wrapped_first, &first_buf);
+        const gamma_at = std.mem.find(u8, first_buf.items, "gamma") orelse return error.TestMissingPlainWord;
+        const gamma_cell = h.vt.cellAt(wrapped_first, @intCast(gamma_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(gamma_cell.codepoint == 'g' and gamma_cell.style.eql(.{}));
         var second_buf: std.ArrayList(u8) = .empty;
         defer second_buf.deinit(h.alloc);
         try h.vt.rowText(wrapped_first + 1, &second_buf);
-        const gamma_at = std.mem.find(u8, second_buf.items, "gamma") orelse return error.TestMissingPlainWord;
-        const gamma_cell = h.vt.cellAt(wrapped_first + 1, @intCast(gamma_at + 1)) orelse return error.TestMissingCell;
-        try std.testing.expect(gamma_cell.codepoint == 'g' and gamma_cell.style.eql(.{}));
+        const delta_at = std.mem.find(u8, second_buf.items, "delta") orelse return error.TestMissingPlainWord;
+        const delta_cell = h.vt.cellAt(wrapped_first + 1, @intCast(delta_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(delta_cell.codepoint == 'd' and delta_cell.style.eql(.{}));
     }
 
     // Open wrap mode (fx ask) still holds the last two words of an open line.
@@ -2912,6 +2922,86 @@ test "live TUI tail shows partial words, ten bold words, live rewrap, and preser
         try h.flush();
         try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "Streaming bold"));
         try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "words"));
+    }
+}
+
+test "a live provisional tail does not bounce an already-placed word across rows while streaming in tiny chunks" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        cols: u16,
+        rows: u16,
+        chunks: []const []const u8,
+        pinned_row_prefix: []const u8,
+        pinned_word: []const u8,
+        final_line2_prefix: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .cols = 80,
+            .rows = 24,
+            .chunks = &.{
+                "[T002] Tiny-chunk paragraph two after pause: testing whether paused bursts ",
+                "c",
+                "re",
+                "at",
+                "e ",
+                "ph",
+                "antom gaps.\n",
+            },
+            .pinned_row_prefix = "  [T002] Tiny-chunk paragraph two after pause: testing whether paused bursts",
+            .pinned_word = "bursts",
+            .final_line2_prefix = "  create phantom gaps.",
+        },
+        .{
+            .cols = 48,
+            .rows = 16,
+            .chunks = &.{
+                "Tiny-chunk paragraph testing paused bursts ",
+                "c",
+                "re",
+                "at",
+                "e ",
+                "ph",
+                "antom gaps.\n",
+            },
+            .pinned_row_prefix = "  Tiny-chunk paragraph testing paused bursts",
+            .pinned_word = "bursts",
+            .final_line2_prefix = "  create phantom gaps.",
+        },
+    };
+
+    for (cases) |case| {
+        var h = try Harness.init(alloc, case.cols, case.rows, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+
+        var pinned_row: ?u16 = null;
+        for (case.chunks) |chunk| {
+            try processor.push(alloc, chunk, &committed);
+            if (committed.items.len > 0) {
+                _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+                committed.clearRetainingCapacity();
+                h.shell.clearAssistantTail(alloc);
+            } else {
+                try applyProvisionalTail(&h, &processor);
+            }
+            try h.renderTranscriptFrame();
+            try h.flush();
+
+            const row = try findRowContaining(&h, case.pinned_word);
+            if (pinned_row) |expected_row| {
+                try std.testing.expectEqual(expected_row, row);
+            } else {
+                pinned_row = row;
+            }
+            try expectRowPrefix(&h, row, case.pinned_row_prefix);
+        }
+        try expectRowPrefix(&h, pinned_row.? + 1, case.final_line2_prefix);
     }
 }
 
