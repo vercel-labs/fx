@@ -3789,12 +3789,20 @@ fn readTeamPickerKeyFromFdWithDecoder(fd: std.posix.fd_t, decoder: *TeamPickerKe
 const paste_mode_on = "\x1b[?2004h";
 const paste_mode_off = "\x1b[?2004l";
 
+const picker_close_signal_list = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+
+fn pickerCloseSignalMask() std.posix.sigset_t {
+    var mask = std.posix.sigemptyset();
+    for (picker_close_signal_list) |sig| std.posix.sigaddset(&mask, sig);
+    return mask;
+}
+
 /// Restores bracketed paste mode and the original terminal attributes when
 /// SIGTERM, SIGHUP, or an outside SIGINT terminates the process while
 /// `TeamPickerRawMode` is active, leaving ignored signals ignored
 /// (`signal_disposition.zig`).
 const picker_close_signals = if (supports_cli_interrupt) struct {
-    const signals = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+    const signals = picker_close_signal_list;
     var saved_termios: std.posix.termios = undefined;
     var active: std.atomic.Value(bool) = .init(false);
     var old: [signals.len]?std.posix.Sigaction = @splat(null);
@@ -3804,7 +3812,7 @@ const picker_close_signals = if (supports_cli_interrupt) struct {
         active.store(true, .release);
         const action: std.posix.Sigaction = .{
             .handler = .{ .handler = handle },
-            .mask = std.posix.sigemptyset(),
+            .mask = pickerCloseSignalMask(),
             .flags = 0,
         };
         for (signals, &old) |sig, *slot| {
@@ -3822,7 +3830,7 @@ const picker_close_signals = if (supports_cli_interrupt) struct {
     }
 
     /// Async-signal-safe: atomic swap, write(2), tcsetattr(3), sigaction(2),
-    /// and raise(3).
+    /// sigprocmask(2), and raise(3).
     fn handle(sig: std.posix.SIG) callconv(.c) void {
         if (active.swap(false, .acq_rel)) {
             // Signal context cannot recover from a failed write or tcsetattr.
@@ -3835,6 +3843,9 @@ const picker_close_signals = if (supports_cli_interrupt) struct {
             .flags = 0,
         };
         std.posix.sigaction(sig, &default_action, null);
+        var unblock = std.posix.sigemptyset();
+        std.posix.sigaddset(&unblock, sig);
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
         _ = std.c.raise(sig);
     }
 } else struct {
@@ -7149,4 +7160,12 @@ test "a pasted code loses its bracketed paste markers, and other bytes stay" {
     try std.testing.expectEqualStrings("plain\x1b[2Jcode", withoutPasteMarkers(&buffer, "plain\x1b[2Jcode"));
     const long: [65]u8 = @splat('a');
     try std.testing.expectEqual(@as(usize, 65), withoutPasteMarkers(&buffer, &long).len);
+}
+
+test "picker_close_signals action mask blocks SIGTERM, SIGHUP, and SIGINT" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const mask = pickerCloseSignalMask();
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.HUP));
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.INT));
 }
