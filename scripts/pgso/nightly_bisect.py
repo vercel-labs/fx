@@ -41,6 +41,7 @@ from collections.abc import Callable, Mapping, Sequence
 from scripts import child_process, release_dry_run
 from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.model import PgsoError, make_folder, path_error, present, read_text, resolved, write_text
+from scripts.pgso.runner import PipelineCancelled
 from scripts.pgso.stale import DRIFT_MESSAGE
 from scripts.zig_imports import show_error
 
@@ -536,7 +537,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             found, text = report(read_commits(arguments.commits), _verdicts(arguments), arguments.width, arguments.repo, reasons=reasons)
             print(text, end="")
             return 0 if found else 1
-    except (PgsoError, release_dry_run.ReleaseDryRunError) as error:
+    except (PgsoError, PipelineCancelled, release_dry_run.ReleaseDryRunError) as error:
         show_error("pgso bisect", error)
         return 1
     return 0

@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, HAS_API_KEY, runFx } from "../evals/eval-helpers";
+import { ignoresFileModes } from "./file-modes";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -2952,18 +2953,22 @@ describe("glob_files and grep_files with the @ snapshot", () => {
       }
 
       // A save the file system refuses leaves no snapshot to reuse.
-      rmSync(saved);
-      chmodSync(fileIndexDir(current), 0o500);
-      try {
-        await launchFileIndex(current);
-        await waitForFileText(current.tracePath, "file index cache not saved");
-        await closeFileIndex();
-      } finally {
-        chmodSync(fileIndexDir(current), 0o700);
+      if (!ignoresFileModes()) {
+        rmSync(saved);
+        chmodSync(fileIndexDir(current), 0o500);
+        try {
+          await launchFileIndex(current);
+          await waitForFileText(current.tracePath, "file index cache not saved");
+          await closeFileIndex();
+        } finally {
+          chmodSync(fileIndexDir(current), 0o700);
+        }
+        expect(savedSnapshot(current)).toBeNull();
+        const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);
+        expect(unsaved).toEqual({ outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
+      } else {
+        console.log("tui-file-picker: this process ignores file permissions, so the read-only snapshot save check skips");
       }
-      expect(savedSnapshot(current)).toBeNull();
-      const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);
-      expect(unsaved).toEqual({ outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
     },
     120_000,
   );
