@@ -4338,10 +4338,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendLiteralText("workspace");
       await waitForSkillsMenu(session, 1);
       await session.sendKeys("Enter");
-      grid = await session.capturePaneGrid();
-      expect(composerContains(grid.join("\n"), "workspace-menu")).toBe(true);
-      expect(grid.join("\n")).toContain("𝒇x");
-      expect(grid.join("\n")).not.toContain("↑↓ navigate");
+      const selectedSkillPane = await session.waitForPane(
+        (current) => composerContains(current, "workspace-menu") && !current.includes("↑↓ navigate"),
+        5_000,
+      );
+      expect(composerContains(selectedSkillPane, "workspace-menu")).toBe(true);
+      expect(selectedSkillPane).toContain("𝒇x");
+      expect(selectedSkillPane).not.toContain("↑↓ navigate");
       expect(capturePaneHistory(session, -1000)).not.toContain("Unknown command");
       expect(session.isAlive()).toBe(true);
 
@@ -4757,8 +4760,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       await session.sendKeys("Enter");
-      await session.waitForText(`» Switched to ${selectedModel}`, 5_000);
-      pane = await session.capturePane();
+      pane = await session.waitForPane(
+        (current) =>
+          current.includes(`» Switched to ${selectedModel}`) &&
+          composerContains(current, "hello drXaft"),
+        5_000,
+      );
       expect(composerContains(pane, "hello drXaft")).toBe(true);
       expect(composerContains(pane, "/model")).toBe(false);
 
