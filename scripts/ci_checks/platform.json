@@ -200,6 +200,7 @@
         "ci:macos"
       ],
       "jobs": [
+        "macos-unit-build",
         "macos-unit",
         "macos-build",
         "macos-e2e",

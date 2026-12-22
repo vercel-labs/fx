@@ -3640,6 +3640,34 @@
       "run": "started_at=$SECONDS\nelapsed() { printf 'Unit tests elapsed: %ss\\n' \"$((SECONDS - started_at))\"; }\ntrap elapsed EXIT\nif [ \"$UNIT_SHARD\" = other ]; then\n  printf 'Unit test builds besides fx'\"'\"'s own: zig build test-other\\n'\n  timeout \"${TEST_TIMEOUT_SECONDS}s\" zig build test-other -Doptimize=ReleaseSafe --summary all --test-timeout 300s\n  exit 0\nfi\npython3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nfilters_file=\"$RUNNER_TEMP/unit-test-filters\"\npython3 -m scripts.unit_test_shards filters \"$UNIT_SHARD\" \"$UNIT_SHARD_COUNT\" > \"$filters_file\"\nmapfile -t filters < \"$filters_file\"\ntest \"${#filters[@]}\" -gt 0\nstep=\"test-fx\"\nprintf 'Unit test shard %s/%s: zig build %s with %s filters\\n' \"$((UNIT_SHARD + 1))\" \"$UNIT_SHARD_COUNT\" \"$step\" \"${#filters[@]}\"\ntimeout \"${TEST_TIMEOUT_SECONDS}s\" zig build \"$step\" -Doptimize=ReleaseSafe \"${filters[@]}\" --summary all --test-timeout 300s"
     },
     {
+      "job": "macos-unit-build",
+      "step": "Cross-compile macOS arm64 unit test shard",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nfilters_file=\"$RUNNER_TEMP/unit-test-filters\"\npython3 -m scripts.ci_unit_bundle build-filters --shard \"$UNIT_SHARD\" --count \"$UNIT_SHARD_COUNT\" > \"$filters_file\"\nmapfile -t filters < \"$filters_file\"\ntest \"${#filters[@]}\" -gt 0\nif [ \"$UNIT_SHARD\" = 0 ]; then\n  zig build install-test-bundle -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dportable-test-paths=true \"${filters[@]}\" --summary all\nelse\n  zig build install-test-bundle-fx -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dportable-test-paths=true \"${filters[@]}\" --summary all\nfi\nmkdir -p zig-out/test-bundle/shards\nmv zig-out/test-bundle/fx-test \"zig-out/test-bundle/shards/fx-test-${UNIT_SHARD}\""
+    },
+    {
+      "job": "macos-unit",
+      "step": "Restore executable bits and verify Mach-O signatures",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "chmod +x zig-out/bin/fx zig-out/test-bundle/other/* zig-out/test-bundle/shards/*\ncodesign --verify zig-out/bin/fx zig-out/test-bundle/shards/fx-test-0"
+    },
+    {
       "job": "macos-unit",
       "step": "Test signing and release routing",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'macos')",
@@ -3665,7 +3693,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "started_at=$SECONDS\nelapsed() { printf 'Unit tests elapsed: %ss\\n' \"$((SECONDS - started_at))\"; }\ntrap elapsed EXIT\npython3 -m scripts.unit_test_shards imports > src/unit_test_files.zig\nfilters_file=\"$RUNNER_TEMP/unit-test-filters\"\npython3 -m scripts.unit_test_shards filters \"$UNIT_SHARD\" \"$UNIT_SHARD_COUNT\" > \"$filters_file\"\n# macOS has bash 3.2, which has no mapfile.\nfilters=()\nwhile IFS= read -r filter; do\n  filters+=(\"$filter\")\ndone < \"$filters_file\"\ntest \"${#filters[@]}\" -gt 0\nstep=\"test-fx\"\nif [ \"$UNIT_SHARD\" = 0 ]; then\n  step=\"test\"\nfi\nprintf 'Unit test shard %s/%s: zig build %s with %s filters\\n' \"$((UNIT_SHARD + 1))\" \"$UNIT_SHARD_COUNT\" \"$step\" \"${#filters[@]}\"\nzig build \"$step\" -Doptimize=ReleaseSafe \"${filters[@]}\" --summary all --test-timeout 10m"
+      "run": "started_at=$SECONDS\nelapsed() { printf 'Unit tests elapsed: %ss\\n' \"$((SECONDS - started_at))\"; }\ntrap elapsed EXIT\npython3 -m scripts.ci_unit_bundle run-sharded \\\n  --bundle zig-out/test-bundle \\\n  --build-count 8 \\\n  --run-shard \"$UNIT_SHARD\" \\\n  --run-count \"$UNIT_SHARD_COUNT\" \\\n  --timeout 600"
     },
     {
       "job": "macos-build",
