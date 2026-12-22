@@ -5440,9 +5440,14 @@ const App = struct {
         if (comptime !host_target.is_wasm) {
             const launch = &self.terminal_input_runtime.terminal_launch_cursor;
             if (launch.waiting()) {
-                switch (launch.feedEventLoop(byte, io_mod.milliTimestamp())) {
-                    .pending => return,
+                const now_ms = io_mod.milliTimestamp();
+                switch (launch.feedEventLoop(byte, now_ms)) {
+                    .pending => {
+                        self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
+                        return;
+                    },
                     .position => |position| {
+                        self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
                         try app_lifecycle.applyLateLaunchCursorPosition(&self.shell, &self.metrics, position, false);
                         return;
                     },
@@ -5477,13 +5482,16 @@ const App = struct {
             return;
         }
 
-        self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(io_mod.milliTimestamp());
+        const now_ms = io_mod.milliTimestamp();
+        self.terminal_input_runtime.terminal_cursor_probe.noteInputActivity(now_ms);
         switch (self.terminal_input_runtime.terminal_cursor_probe.feed(byte)) {
-            .pending => {},
+            .pending => self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms),
             .position => |position| {
+                self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
                 shell_runtime.completeResizeCursorProbe(&self.shell, position);
             },
             .late_response => {
+                self.terminal_input_runtime.terminal_theme_monitor.noteReplyStreamProgress(now_ms);
                 if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
                     self.terminal_input_runtime.native_clear_probe.finishLateResponse();
                     debug_trace.logf("native_clear", "native_clear_probe_late_response_discarded", .{});
