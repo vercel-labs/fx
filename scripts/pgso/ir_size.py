@@ -257,6 +257,8 @@ INT_EQ = 32
 CASTS = {30: "trunc", 39: "ptrtoint", 40: "inttoptr", 41: "bitcast", 60: "addrspacecast", 69: "ptrtoaddr"}
 EXTRACT_ELEMENT, INSERT_ELEMENT, SHUFFLE_VECTOR = 50, 51, 52
 EXTRACT_VALUE, INSERT_VALUE = 53, 54
+ATOMIC_CMP_XCHG, ATOMIC_RMW = 56, 57
+ATOMIC_RMW_XCHG = 0
 FREEZE = 68
 HANDLER_PASSTHROUGH_OPCODES = frozenset(
     (EXTRACT_ELEMENT, INSERT_ELEMENT, SHUFFLE_VECTOR, EXTRACT_VALUE, INSERT_VALUE, FREEZE)
@@ -511,6 +513,7 @@ class Llvm:
         self.GetMDNodeNumOperands = f("LLVMGetMDNodeNumOperands", C.c_uint, P)
         self.GetMDNodeOperands = f("LLVMGetMDNodeOperands", None, P, C.POINTER(P))
         self.IsAMDString = f("LLVMIsAMDString", P, P)
+        self.GetAtomicRMWBinOp = f("LLVMGetAtomicRMWBinOp", C.c_int, P)
 
     def bind_zeroext_i16(self) -> None:
         # Missing optional-pass symbols must not prevent earlier passes from running.
@@ -3680,6 +3683,15 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
                 dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 1))
                 if dst:
                     stores[dst].append(llvm.GetOperand(inst, 0))
+            elif llvm.InstOpcode(inst) == ATOMIC_RMW:
+                if llvm.GetAtomicRMWBinOp(inst) == ATOMIC_RMW_XCHG:
+                    dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
+                    if dst:
+                        stores[dst].append(llvm.GetOperand(inst, 1))
+            elif llvm.InstOpcode(inst) == ATOMIC_CMP_XCHG:
+                dst = _strip_ptr_casts(llvm, llvm.GetOperand(inst, 0))
+                if dst:
+                    stores[dst].append(llvm.GetOperand(inst, 2))
             elif llvm.IsACallInst(inst) or llvm.IsAInvoke(inst):
                 callee = llvm.CalledValue(inst)
                 if (
@@ -3694,6 +3706,28 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
                         stores[dst].append(src)
         fn_stores_cache[fn_obj] = stores
         return stores
+
+    def trace_global_atomic_writes(
+        ptr_val, allowed_params: tuple[int, ...], out: set[str], seen: set, depth: int
+    ) -> None:
+        key = ("gaw", ptr_val, allowed_params)
+        if not ptr_val or key in seen or depth > 12:
+            return
+        seen.add(key)
+        for u in _users(llvm, ptr_val):
+            if llvm.IsAInstruction(u):
+                u_op = llvm.InstOpcode(u)
+                u_fn = llvm.BlockParent(llvm.InstParent(u))
+                if u_op == ATOMIC_RMW:
+                    if llvm.GetAtomicRMWBinOp(u) == ATOMIC_RMW_XCHG and llvm.GetOperand(u, 0) == ptr_val:
+                        trace_handler_ptrs(llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, depth + 1)
+                elif u_op == ATOMIC_CMP_XCHG:
+                    if llvm.GetOperand(u, 0) == ptr_val:
+                        trace_handler_ptrs(llvm.GetOperand(u, 2), u_fn, allowed_params, out, seen, depth + 1)
+                elif u_op in CASTS:
+                    trace_global_atomic_writes(u, allowed_params, out, seen, depth + 1)
+            elif llvm.IsAConstantExpr(u) and llvm.ConstOpcode(u) in CASTS:
+                trace_global_atomic_writes(u, allowed_params, out, seen, depth + 1)
 
     def trace_handler_ptrs(
         val, fn_obj, allowed_params: tuple[int, ...], out: set[str], seen: set, depth: int = 0
@@ -3710,6 +3744,8 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
             init = llvm.GetInitializer(val)
             if init:
                 _collect_fn_ptrs_in_const(llvm, init, allowed_params, out, set())
+            if not llvm.IsGlobalConstant(val):
+                trace_global_atomic_writes(val, allowed_params, out, seen, depth + 1)
             return
         if llvm.IsConstant(val):
             _collect_fn_ptrs_in_const(llvm, val, allowed_params, out, set())
@@ -3731,6 +3767,15 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
                 trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
                 return
             op = llvm.InstOpcode(val)
+            if op == ATOMIC_RMW:
+                if llvm.GetAtomicRMWBinOp(val) == ATOMIC_RMW_XCHG:
+                    trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
+                    trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1)
+                return
+            if op == ATOMIC_CMP_XCHG:
+                trace_handler_ptrs(llvm.GetOperand(val, 0), fn_obj, allowed_params, out, seen, depth + 1)
+                trace_handler_ptrs(llvm.GetOperand(val, 2), fn_obj, allowed_params, out, seen, depth + 1)
+                return
             if op in HANDLER_PASSTHROUGH_OPCODES or op in CASTS:
                 for i in range(llvm.NumOperands(val)):
                     trace_handler_ptrs(llvm.GetOperand(val, i), fn_obj, allowed_params, out, seen, depth + 1)

@@ -4787,6 +4787,124 @@ class CompressColdRodataTests(LlvmCase):
             self.assertIn(kept, cleaned)
         self.assertNotIn("@s_normal_cold =", cleaned)
 
+    def test_traces_atomicrmw_xchg_and_cmpxchg_handlers_and_ignores_atomicrmw_add(self) -> None:
+        s_xchg_old, _ = self._compressible_str("s_xchg_old", "atomicrmw_xchg_old_sig_handler")
+        s_xchg_new, _ = self._compressible_str("s_xchg_new", "atomicrmw_xchg_new_sig_handler")
+        s_xchg_act, _ = self._compressible_str("s_xchg_act", "atomicrmw_xchg_sigaction_handler")
+        s_xchg_global, _ = self._compressible_str("s_xchg_global", "atomicrmw_xchg_global_slot_handler")
+        s_cmpxchg_old, _ = self._compressible_str("s_cmpxchg_old", "cmpxchg_old_sig_handler")
+        s_cmpxchg_new, _ = self._compressible_str("s_cmpxchg_new", "cmpxchg_new_sig_handler")
+        s_cmpxchg_act, _ = self._compressible_str("s_cmpxchg_act", "cmpxchg_sigaction_handler")
+        s_cmpxchg_global, _ = self._compressible_str("s_cmpxchg_global", "cmpxchg_global_slot_handler")
+        s_atfork_xchg_old, _ = self._compressible_str("s_atfork_xchg_old", "atfork_xchg_old_cb")
+        s_atfork_xchg_new, _ = self._compressible_str("s_atfork_xchg_new", "atfork_xchg_new_cb")
+        s_atfork_cx_old, _ = self._compressible_str("s_atfork_cx_old", "atfork_cmpxchg_old_cb")
+        s_atfork_cx_new, _ = self._compressible_str("s_atfork_cx_new", "atfork_cmpxchg_new_cb")
+        s_add_cold, _ = self._compressible_str("s_add_cold", "atomicrmw_add_non_handler_cold")
+        s_normal_cold, _ = self._compressible_str("s_normal_cold", "normal_cold_after_atomics")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_xchg_old
+            + s_xchg_new
+            + s_xchg_act
+            + s_xchg_global
+            + s_cmpxchg_old
+            + s_cmpxchg_new
+            + s_cmpxchg_act
+            + s_cmpxchg_global
+            + s_atfork_xchg_old
+            + s_atfork_xchg_new
+            + s_atfork_cx_old
+            + s_atfork_cx_new
+            + s_add_cold
+            + s_normal_cold
+            + "@slot_xchg = internal global ptr @sig_xchg_old, align 8\n"
+            + "@slot_cmpxchg = internal global ptr @sig_cmpxchg_old, align 8\n"
+            + "@slot_global_dyn = internal global ptr null, align 8\n"
+            + "@slot_atfork_xchg = internal global ptr @atfork_xchg_old, align 8\n"
+            + "@slot_atfork_cmpxchg = internal global ptr @atfork_cx_old, align 8\n"
+            + "@counter = internal global i64 0, align 8\n"
+            + "declare i32 @sigaction(i32, ptr, ptr)\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare i32 @pthread_atfork(ptr, ptr, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_xchg_old(i32 %sig) minsize {\n  call void @sink(ptr @s_xchg_old)\n  ret void\n}\n"
+            + "define internal void @sig_xchg_new(i32 %sig) minsize {\n  call void @sink(ptr @s_xchg_new)\n  ret void\n}\n"
+            + "define internal void @sig_xchg_act(i32 %sig) minsize {\n  call void @sink(ptr @s_xchg_act)\n  ret void\n}\n"
+            + "define internal void @sig_xchg_global(i32 %sig) minsize {\n  call void @sink(ptr @s_xchg_global)\n  ret void\n}\n"
+            + "define internal void @sig_cmpxchg_old(i32 %sig) minsize {\n  call void @sink(ptr @s_cmpxchg_old)\n  ret void\n}\n"
+            + "define internal void @sig_cmpxchg_new(i32 %sig) minsize {\n  call void @sink(ptr @s_cmpxchg_new)\n  ret void\n}\n"
+            + "define internal void @sig_cmpxchg_act(i32 %sig) minsize {\n  call void @sink(ptr @s_cmpxchg_act)\n  ret void\n}\n"
+            + "define internal void @sig_cmpxchg_global(i32 %sig) minsize {\n  call void @sink(ptr @s_cmpxchg_global)\n  ret void\n}\n"
+            + "define internal void @atfork_xchg_old() minsize {\n  call void @sink(ptr @s_atfork_xchg_old)\n  ret void\n}\n"
+            + "define internal void @atfork_xchg_new() minsize {\n  call void @sink(ptr @s_atfork_xchg_new)\n  ret void\n}\n"
+            + "define internal void @atfork_cx_old() minsize {\n  call void @sink(ptr @s_atfork_cx_old)\n  ret void\n}\n"
+            + "define internal void @atfork_cx_new() minsize {\n  call void @sink(ptr @s_atfork_cx_new)\n  ret void\n}\n"
+            + "define internal void @rmw_add_not_handler(i32 %sig) minsize {\n  call void @sink(ptr @s_add_cold)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_normal_cold)\n  ret void\n}\n"
+            + "define internal void @publish_global_handlers() minsize {\n"
+            + "  %d1 = atomicrmw xchg ptr @slot_global_dyn, ptr @sig_xchg_global seq_cst\n"
+            + "  %d2 = cmpxchg ptr @slot_global_dyn, ptr null, ptr @sig_cmpxchg_global seq_cst seq_cst\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_atomic_handlers() minsize {\n"
+            + "  %old_x = atomicrmw xchg ptr @slot_xchg, ptr @sig_xchg_new seq_cst\n"
+            + "  %r1 = call ptr @signal(i32 2, ptr %old_x)\n"
+            + "  %act_x = alloca { ptr, i64 }, align 8\n"
+            + "  %d3 = atomicrmw xchg ptr %act_x, ptr @sig_xchg_act seq_cst\n"
+            + "  %r2 = call i32 @sigaction(i32 15, ptr %act_x, ptr null)\n"
+            + "  %pair_c = cmpxchg ptr @slot_cmpxchg, ptr null, ptr @sig_cmpxchg_new seq_cst seq_cst\n"
+            + "  %old_c = extractvalue { ptr, i1 } %pair_c, 0\n"
+            + "  %r3 = call ptr @signal(i32 3, ptr %old_c)\n"
+            + "  %act_c = alloca { ptr, i64 }, align 8\n"
+            + "  %d4 = cmpxchg ptr %act_c, ptr null, ptr @sig_cmpxchg_act seq_cst seq_cst\n"
+            + "  %r4 = call i32 @sigaction(i32 1, ptr %act_c, ptr null)\n"
+            + "  %dyn = load ptr, ptr @slot_global_dyn, align 8\n"
+            + "  %r5 = call ptr @signal(i32 10, ptr %dyn)\n"
+            + "  %af_x = atomicrmw xchg ptr @slot_atfork_xchg, ptr @atfork_xchg_new seq_cst\n"
+            + "  %af_pair = cmpxchg ptr @slot_atfork_cmpxchg, ptr null, ptr @atfork_cx_new seq_cst seq_cst\n"
+            + "  %af_c = extractvalue { ptr, i1 } %af_pair, 0\n"
+            + "  %r6 = call i32 @pthread_atfork(ptr %af_x, ptr %af_c, ptr null)\n"
+            + "  %cnt = atomicrmw add ptr @counter, i64 1 seq_cst\n"
+            + "  %add_int = atomicrmw add ptr @counter, i64 ptrtoint (ptr @rmw_add_not_handler to i64) seq_cst\n"
+            + "  %add_ptr = inttoptr i64 %add_int to ptr\n"
+            + "  %r7 = call ptr @signal(i32 12, ptr %add_ptr)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main() {\n"
+            + "  call void @publish_global_handlers()\n"
+            + "  call void @install_atomic_handlers()\n"
+            + "  call void @rmw_add_not_handler(i32 0)\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("atomic_handler_trace", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(2, summary["items"], summary)
+        self.assertEqual(8, summary["excluded_auto_signal"], summary)
+        self.assertEqual(4, summary["excluded_auto_fork"], summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in (
+            "@s_xchg_old =",
+            "@s_xchg_new =",
+            "@s_xchg_act =",
+            "@s_xchg_global =",
+            "@s_cmpxchg_old =",
+            "@s_cmpxchg_new =",
+            "@s_cmpxchg_act =",
+            "@s_cmpxchg_global =",
+            "@s_atfork_xchg_old =",
+            "@s_atfork_xchg_new =",
+            "@s_atfork_cx_old =",
+            "@s_atfork_cx_new =",
+        ):
+            self.assertIn(kept, cleaned)
+        self.assertNotIn("@s_add_cold =", cleaned)
+        self.assertNotIn("@s_normal_cold =", cleaned)
+
     def test_strips_invariant_load_and_constant_tbaa_so_machine_licm_cannot_hoist_above_ensure(self) -> None:
         s_inv, _ = self._compressible_str("s_loop_inv", "invariant_load_loop_payload")
         s_tbaa, _ = self._compressible_str("s_loop_tbaa", "const_tbaa_loop_payload")
