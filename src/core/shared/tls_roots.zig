@@ -79,9 +79,11 @@ var cached: ?CachedRoots = null;
 /// Fills `bundle`, which the caller owns and frees, with the roots for one
 /// connection.
 pub fn load(gpa: std.mem.Allocator, io: std.Io, now: std.Io.Timestamp, bundle: *Bundle) LoadError!void {
-    return loadWith(gpa, io, now, bundle, termux.active(), io_mod.getenv(cert_file_env), Bundle.rescan);
+    _ = try loadWith(gpa, io, now, bundle, termux.active(), io_mod.getenv(cert_file_env), Bundle.rescan);
 }
 
+/// Returns whether the system roots (or Termux's full CA bundle) loaded; false
+/// when `SSL_CERT_FILE` stood in alone after a failed system scan.
 fn loadWith(
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -90,11 +92,11 @@ fn loadWith(
     is_termux: bool,
     cert_file: ?[]const u8,
     scan: Scan,
-) LoadError!void {
+) LoadError!bool {
     if (is_termux) {
         return loadOnTermux(gpa, io, now, bundle, cert_file, scan, termux.prefix ++ "/etc/tls/cert.pem");
     }
-    return loadFrom(gpa, io, now, bundle, cert_file, scan);
+    return loadFromStatus(gpa, io, now, bundle, cert_file, scan);
 }
 
 fn loadOnTermux(
@@ -105,10 +107,10 @@ fn loadOnTermux(
     cert_file: ?[]const u8,
     scan: Scan,
     fallback: []const u8,
-) LoadError!void {
-    if (nonEmpty(cert_file) != null) return loadFrom(gpa, io, now, bundle, cert_file, scan);
+) LoadError!bool {
+    if (nonEmpty(cert_file) != null) return loadFromStatus(gpa, io, now, bundle, cert_file, scan);
     if (scan(bundle, gpa, io, now)) {
-        if (bundle.map.count() != 0) return;
+        if (bundle.map.count() != 0) return true;
     } else |err| switch (err) {
         error.FileNotFound, error.AccessDenied, error.PermissionDenied => {},
         else => return err,
@@ -123,6 +125,7 @@ fn loadOnTermux(
     };
     if (roots.map.count() == 0) return error.CertificateBundleLoadFailure;
     std.mem.swap(Bundle, bundle, &roots);
+    return true;
 }
 
 /// `load` with its environment value and system scan passed in, so tests can
@@ -135,7 +138,21 @@ pub fn loadFrom(
     cert_file: ?[]const u8,
     scan: Scan,
 ) LoadError!void {
-    const path = nonEmpty(cert_file) orelse return scan(bundle, gpa, io, now);
+    _ = try loadFromStatus(gpa, io, now, bundle, cert_file, scan);
+}
+
+fn loadFromStatus(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    now: std.Io.Timestamp,
+    bundle: *Bundle,
+    cert_file: ?[]const u8,
+    scan: Scan,
+) LoadError!bool {
+    const path = nonEmpty(cert_file) orelse {
+        try scan(bundle, gpa, io, now);
+        return true;
+    };
     // Read the file once, before the system store, so an unusable file fails
     // closed even when the system store loads.
     var file_roots: Bundle = .empty;
@@ -145,14 +162,16 @@ pub fn loadFrom(
     scan(bundle, gpa, io, now) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory => return err,
         else => {
-            // The system store did not load, so the file's roots stand alone.
+            // The system store did not load, so the file's roots stand alone
+            // for this call without poisoning the process-wide cache.
             bundle.deinit(gpa);
             bundle.* = .empty;
             std.mem.swap(Bundle, bundle, &file_roots);
-            return;
+            return false;
         },
     };
     try addRoots(gpa, bundle, &file_roots, now.toSeconds());
+    return true;
 }
 
 /// Adds the certificates `from` holds to `into` without reading their file
@@ -225,12 +244,12 @@ fn prepareClientWith(
         }
     }
     if (!hit) {
-        loadWith(client.allocator, io, now, &bundle, is_termux, cert_file, scan) catch |err| return switch (err) {
+        const system_roots_loaded = loadWith(client.allocator, io, now, &bundle, is_termux, cert_file, scan) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.SslCertFileUnusable => error.SslCertFileUnusable,
             else => error.CertificateBundleLoadFailure,
         };
-        if (cacheable) {
+        if (cacheable and system_roots_loaded) {
             const unchanged = if (cert_file_path) |path| blk: {
                 const after_stat = try statCertFile(io, path);
                 break :blk cert_file_stat != null and after_stat != null and cert_file_stat.?.eql(after_stat.?);
@@ -493,7 +512,7 @@ test "Termux loads its CA file when the system store is empty" {
     defer gpa.free(path);
     var bundle: Bundle = .empty;
     defer bundle.deinit(gpa);
-    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, "", emptyScan, path);
+    try std.testing.expect(try loadOnTermux(gpa, std.testing.io, .zero, &bundle, "", emptyScan, path));
     try std.testing.expectEqual(1, bundle.map.count());
 }
 
@@ -506,7 +525,7 @@ test "Termux loads its CA file when the system store is missing or inaccessible"
     for ([_]Scan{ missingScan, failingScan }) |scan| {
         var bundle: Bundle = .empty;
         defer bundle.deinit(gpa);
-        try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, scan, path);
+        try std.testing.expect(try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, scan, path));
         try std.testing.expectEqual(1, bundle.map.count());
     }
 }
@@ -523,9 +542,9 @@ test "Termux keeps a nonempty system store and honors SSL_CERT_FILE before fallb
     var bundle: Bundle = .empty;
     defer bundle.deinit(gpa);
     const missing = "/nonexistent/fx-ca.pem";
-    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, OneRootScan.scan, missing);
+    try std.testing.expect(try loadOnTermux(gpa, std.testing.io, .zero, &bundle, null, OneRootScan.scan, missing));
     try std.testing.expectEqual(1, bundle.map.count());
-    try loadOnTermux(gpa, std.testing.io, .zero, &bundle, path, OneRootScan.scan, missing);
+    try std.testing.expect(try loadOnTermux(gpa, std.testing.io, .zero, &bundle, path, OneRootScan.scan, missing));
     try std.testing.expectEqual(2, bundle.map.count());
     try std.testing.expectError(error.SslCertFileUnusable, loadOnTermux(gpa, std.testing.io, .zero, &bundle, missing, emptyScan, path));
 }
@@ -973,4 +992,41 @@ test "prepareClient never caches load errors" {
         error.SslCertFileUnusable,
         prepareClientWith(&c, false, "/nonexistent/fx-ca.pem", emptyScan, 1_000),
     );
+}
+
+test "prepareClient does not cache SSL_CERT_FILE bundle when system scan fails" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    resetCacheForTest();
+    defer resetCacheForTest();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cert_path = try writeTestFile(&tmp, "extra.pem", test_ca_pem);
+    defer gpa.free(cert_path);
+    const system_path = try writeTestFile(&tmp, "system.pem", test_ca2_pem);
+    defer gpa.free(system_path);
+    OneRootScan.path = system_path;
+    CountingScan.inner = failingScan;
+    CountingScan.calls = 0;
+
+    // While the system scan fails, callers still get `SSL_CERT_FILE` alone,
+    // without caching the partial bundle for 6 h.
+    for (1..3) |expected_calls| {
+        var client: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer client.deinit();
+        try prepareClientWith(&client, false, cert_path, CountingScan.scan, 1_000);
+        try std.testing.expectEqual(expected_calls, CountingScan.calls);
+        try std.testing.expectEqual(@as(usize, 1), client.ca_bundle.map.count());
+    }
+
+    // Once the system scan succeeds, the merged bundle is cached and reused.
+    CountingScan.inner = OneRootScan.scan;
+    for (0..2) |_| {
+        var client: std.http.Client = .{ .allocator = gpa, .io = io };
+        defer client.deinit();
+        try prepareClientWith(&client, false, cert_path, CountingScan.scan, 1_000);
+        try std.testing.expectEqual(@as(usize, 3), CountingScan.calls);
+        try std.testing.expectEqual(@as(usize, 2), client.ca_bundle.map.count());
+    }
 }

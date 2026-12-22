@@ -575,6 +575,11 @@ pub fn endPooledRequest(pool: ?*HttpPool, request: *std.http.Client.Request) voi
         .received_head => c: {
             if (request.payload_pending) break :c true;
             if (request.method == .HEAD) break :c false;
+            // Unbounded response framing (`.none` with no `Content-Length`,
+            // including post-head `receiveHead` failures before framing fields
+            // are populated) would block reading the raw socket until EOF and
+            // still leave `reader.state == .body_none != .ready`.
+            if (request.response_transfer_encoding == .none and request.response_content_length == null) break :c true;
 
             const reader = request.reader.bodyReader(&.{}, request.response_transfer_encoding, request.response_content_length);
             _ = reader.discardRemaining() catch |err| switch (err) {
@@ -1176,4 +1181,85 @@ test "PoolPair shares one 500 ms deinit deadline across both pools and only warm
     second_clock_pool.side_call.beginOpenJob();
     try std.testing.expectEqual(HttpPool.DestroyDisposition.abandoned_open_job, second_clock_pool.deinit());
     try std.testing.expectEqual(default_deinit_budget_ms * 2, FakeAwakeClock.elapsedMs());
+}
+
+test "endPooledRequest closes without blocking when received_head has no framing" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const testing_listener = @import("testing_listener.zig");
+    const cases = [_]struct {
+        raw: []const u8,
+        expect_err: ?anyerror,
+    }{
+        .{ .raw = "NOT-HTTP\r\n\r\n", .expect_err = error.HttpHeadersInvalid },
+        .{ .raw = "HTTP/1.1 200 OK\r\n\r\n", .expect_err = null },
+    };
+    for (cases) |case| {
+        const Server = struct {
+            io_backend: std.Io.Threaded = .init_single_threaded,
+            server: std.Io.net.Server,
+            stopping: std.atomic.Value(bool) = .init(false),
+            response: []const u8,
+            failure: ?anyerror = null,
+
+            fn run(self: *@This()) void {
+                self.serve() catch |err| {
+                    self.failure = err;
+                };
+            }
+
+            fn serve(self: *@This()) !void {
+                const zio = self.io_backend.io();
+                var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+                defer stream.close(zio);
+                var read_buf: [4096]u8 = undefined;
+                var reader = stream.reader(zio, &read_buf);
+                var head: [8192]u8 = undefined;
+                var len: usize = 0;
+                while (len < head.len) {
+                    head[len] = try reader.interface.takeByte();
+                    len += 1;
+                    if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) break;
+                }
+                var write_buf: [256]u8 = undefined;
+                var writer = stream.writer(zio, &write_buf);
+                try writer.interface.writeAll(self.response);
+                try writer.interface.flush();
+                // Keep the socket open until `endPooledRequest` closes it.
+                _ = reader.interface.discardRemaining() catch {};
+            }
+        };
+
+        var server: Server = .{ .server = undefined, .response = case.raw };
+        var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+        defer server.server.deinit(server.io_backend.io());
+        const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+        var joined = false;
+        defer if (!joined) {
+            server.stopping.store(true, .seq_cst);
+            thread.join();
+        };
+        const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+        defer std.testing.allocator.free(url);
+
+        var pool: HttpPool = undefined;
+        pool.init(std.testing.allocator);
+        defer _ = pool.deinit();
+        var opened = try pool.openRequest(.POST, try std.Uri.parse(url), .{ .keep_alive = true });
+        try opened.request.sendBodiless();
+        if (case.expect_err) |expected| {
+            try std.testing.expectError(expected, opened.request.receiveHead(&.{}));
+        } else {
+            _ = try opened.request.receiveHead(&.{});
+        }
+        try std.testing.expect(opened.request.reader.state == .received_head);
+        try std.testing.expect(!opened.request.connection.?.closing);
+
+        endPooledRequest(&pool, &opened.request);
+        try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+        // Wait for the server to observe EOF from the closed socket before stopping.
+        thread.join();
+        joined = true;
+        if (server.failure) |err| return err;
+    }
 }

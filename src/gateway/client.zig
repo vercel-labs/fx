@@ -1057,7 +1057,11 @@ fn fetchGatewayJsonAtUrlCore(
         null;
     defer {
         cancel_watch_done.set(io_mod.getIo());
-        if (cancel_watcher) |*watcher| watcher.await(io_mod.getIo());
+        if (cancel_watcher) |*watcher| {
+            if (watcher.await(io_mod.getIo())) {
+                if (req.connection) |conn| conn.closing = true;
+            }
+        }
     }
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -2780,7 +2784,11 @@ fn streamGatewayCompletionCoreWithOptions(
             null;
         defer {
             cancel_watch_done.set(io_mod.getIo());
-            if (cancel_watcher) |*watcher| watcher.await(io_mod.getIo());
+            if (cancel_watcher) |*watcher| {
+                if (watcher.await(io_mod.getIo())) {
+                    if (req.connection) |conn| conn.closing = true;
+                }
+            }
         }
         if (cancel_flag.load(.seq_cst)) return error.Cancelled;
 
@@ -2836,6 +2844,11 @@ fn streamGatewayCompletionCoreWithOptions(
         }
         debug_trace.eventf("gateway", "before_receive_head", trace_ctx, "attempt={d}", .{attempt + 1});
         var response = req.receiveHead(&.{}) catch |err| {
+            // Zig's `receiveHead` leaves `reader.state == .received_head` with
+            // `closing == false` and unset framing on post-head errors (such as
+            // `HttpHeadersInvalid` or `HttpContentEncodingUnsupported`), which
+            // would otherwise make `endPooledRequest` discard an unbounded stream.
+            if (req.connection) |conn| conn.closing = true;
             const socket_error = transportErrorDetail(req, null, err);
             debug_trace.eventf("gateway", "receive_head_error", trace_ctx, "attempt={d} err={s} socket_err={s}", .{
                 attempt + 1,
@@ -2868,7 +2881,6 @@ fn streamGatewayCompletionCoreWithOptions(
                 if (request.delivery) |delivery| delivery.confirmDelivery();
             }
             if (!stale_retry_used and isStaleConnectionFailure(evidence)) {
-                markPooledConnectionClosing(req, request);
                 stale_retry_used = true;
                 attempt_limit += 1;
                 delivery_ambiguous = true;
@@ -3013,11 +3025,12 @@ fn streamGatewayCompletionCoreWithOptions(
                 break :blk false;
             };
             drain_watch_done.set(io_mod.getIo());
-            if (drain_watcher) |*watcher| watcher.await(io_mod.getIo());
+            const drain_shut_down = if (drain_watcher) |*watcher| watcher.await(io_mod.getIo()) else false;
             // `endPooledRequest` stamps the monotonic idle time right before
-            // releasing a clean connection. Mark an incomplete drain closing so
-            // `endPooledRequest` destroys the socket instead of reusing it.
-            if (!drain_ok) {
+            // releasing a clean connection. Mark an incomplete drain or any
+            // socket the watcher shut down closing so `endPooledRequest`
+            // destroys the socket instead of reusing a `SHUT_RDWR` one.
+            if (!drain_ok or drain_shut_down) {
                 if (req.connection) |conn| conn.closing = true;
             }
         }
@@ -3570,13 +3583,15 @@ const LocalAddressWatch = struct {
 const cancel_watcher_poll_ms: i64 = 10;
 
 const GatewayCancelWatcher = struct {
+    /// Returns true when the watcher shut down `stream` so its owner can mark
+    /// `conn.closing = true` after `await` without racing on the non-atomic bool.
     fn run(
         done: *std.Io.Event,
         cancel_flag: *std.atomic.Value(bool),
         deadline: ?std.Io.Clock.Timestamp,
         connected_watch: ?*ConnectedRequestWatch,
         stream: std.Io.net.Stream,
-    ) void {
+    ) bool {
         var poll_ms: i64 = cancel_watcher_poll_ms;
         if (builtin.is_test) {
             if (test_cancel_watcher_poll_ms) |ms| poll_ms = ms;
@@ -3586,36 +3601,39 @@ const GatewayCancelWatcher = struct {
             if (cancel_flag.load(.seq_cst)) {
                 if (connected_watch == null or connected_watch.?.win(.cancelled)) {
                     stream.shutdown(io_mod.getIo(), .both) catch {};
+                    return true;
                 }
-                return;
+                return false;
             }
             if (address_watch.gone(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake))) {
                 if (connected_watch == null or connected_watch.?.win(.address_gone)) {
                     debug_trace.logf("gateway", "event=local_address_gone dropped=connection reason=the network changed under it", .{});
                     stream.shutdown(io_mod.getIo(), .both) catch {};
+                    return true;
                 }
-                return;
+                return false;
             }
             if (deadline) |limit| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (!std.Io.Clock.Timestamp.compare(now, .lt, limit)) {
                     if (connected_watch == null or connected_watch.?.win(.timed_out)) {
                         stream.shutdown(io_mod.getIo(), .both) catch {};
+                        return true;
                     }
-                    return;
+                    return false;
                 }
             }
             if (connected_watch) |watch| {
                 const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
                 if (watch.response_head_expired(now) and watch.win_response_head_timeout()) {
                     stream.shutdown(io_mod.getIo(), .both) catch {};
-                    return;
+                    return true;
                 }
                 if (watch.stream_stall_expired(now) and watch.win_stall_timeout()) {
                     stream.shutdown(io_mod.getIo(), .both) catch {};
-                    return;
+                    return true;
                 }
-                if (watch.phase.load(.seq_cst) == .completed) return;
+                if (watch.phase.load(.seq_cst) == .completed) return false;
             }
             if (builtin.is_test) {
                 if (test_cancel_watcher_waiting) |waiting| waiting.set(io_mod.getIo());
@@ -3629,6 +3647,7 @@ const GatewayCancelWatcher = struct {
                 error.Canceled => {},
             };
         }
+        return false;
     }
 };
 
@@ -3939,7 +3958,10 @@ fn decompressError(content_encoding: std.http.ContentEncoding, decompress: *cons
 /// to `failure`, and call `finish` after a complete response.
 pub const ConnectionWatch = struct {
     done: std.Io.Event = .unset,
-    watcher: ?std.Io.Future(void) = null,
+    watcher: ?std.Io.Future(bool) = null,
+    /// Borrowed on the owning thread only (never touched by the watcher task);
+    /// marked closing in `stop()` when the watcher shut down its socket.
+    http_connection: ?*std.http.Client.Connection = null,
     state: ConnectedRequestWatch,
 
     pub fn init(timing: ResponseHeadTiming) ConnectionWatch {
@@ -3960,6 +3982,14 @@ pub const ConnectionWatch = struct {
     pub fn start(self: *ConnectionWatch, cancel: *std.atomic.Value(bool), deadline: ?std.Io.Clock.Timestamp, connection: std.Io.net.Stream) !void {
         self.done.reset();
         self.watcher = try spawn_gateway_cancel_watcher(&self.done, cancel, deadline, &self.state, connection);
+    }
+
+    /// Watches `connection`'s socket and marks `connection.closing = true` in
+    /// `stop()` if the watcher shut it down.
+    pub fn startConnection(self: *ConnectionWatch, cancel: *std.atomic.Value(bool), deadline: ?std.Io.Clock.Timestamp, connection: *std.http.Client.Connection) !void {
+        self.http_connection = connection;
+        errdefer self.http_connection = null;
+        try self.start(cancel, deadline, connection.stream_writer.stream);
     }
 
     /// Starts the response-head wait. An error names the cause that already
@@ -3998,8 +4028,12 @@ pub const ConnectionWatch = struct {
 
     pub fn stop(self: *ConnectionWatch) void {
         self.done.set(io_mod.getIo());
-        if (self.watcher) |*watcher| watcher.await(io_mod.getIo());
+        const shut_down = if (self.watcher) |*watcher| watcher.await(io_mod.getIo()) else false;
         self.watcher = null;
+        if (shut_down) {
+            if (self.http_connection) |conn| conn.closing = true;
+        }
+        self.http_connection = null;
     }
 };
 
@@ -4131,7 +4165,7 @@ test "gateway cancel watcher wakes when done is set without finishing its poll" 
     watcher_waiting.waitTimeout(zio, test_open_wait_limit) catch {};
     const started_ms = io_mod.milliTimestamp();
     done.set(zio);
-    watcher.await(zio);
+    try std.testing.expect(!watcher.await(zio));
     try std.testing.expect(watcher_waiting.isSet());
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1000);
 }
@@ -4374,7 +4408,7 @@ fn spawn_gateway_cancel_watcher(
     deadline: ?std.Io.Clock.Timestamp,
     connected_watch: ?*ConnectedRequestWatch,
     stream: std.Io.net.Stream,
-) !std.Io.Future(void) {
+) !std.Io.Future(bool) {
     // `zig build check-single-threaded-watcher` checks this refusal.
     if (comptime builtin.single_threaded) {
         @compileError("a gateway request's watcher runs beside the request, so a single-threaded build cannot send one");
@@ -16940,4 +16974,186 @@ test "OpenJob.start rejects CRLF in authorization and extra headers before spawn
     try std.testing.expectError(error.InvalidHttpHeader, OpenJob.start(null, .POST, uri, .{
         .extra_headers = &.{.{ .name = "x-goog-api-key", .value = "k\nEvil: 1" }},
     }, null, false));
+}
+
+test "receiveHead error marks pooled connection closing without blocking in endPooledRequest" {
+    const listener_helper = @import("../core/shared/testing_listener.zig");
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            var stream = (try listener_helper.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            try readKeepAliveRequest(&reader.interface);
+            try writeLoopbackGatewayBytes(zio, stream, "NOT-HTTP\r\n\r\n");
+            // Keep the socket open until `endPooledRequest` closes it.
+            _ = reader.interface.discardRemaining() catch {};
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var joined = false;
+    defer if (!joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    try std.testing.expectError(error.HttpHeadersInvalid, pooledLoopbackCall(&pool, url));
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    thread.join();
+    joined = true;
+    if (server.failure) |err| return err;
+}
+
+test "gateway cancel watcher shutdown marks pooled connection closing instead of returning it to pool.free" {
+    const zio = io_mod.getIo();
+    {
+        var listen_address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener = try listen_address.listen(zio, .{ .reuse_address = true });
+        defer listener.deinit(zio);
+        const connect_address = std.Io.net.IpAddress{ .ip4 = .loopback(listener.socket.address.getPort()) };
+        const stream = try connect_address.connect(zio, .{ .mode = .stream });
+        defer stream.close(zio);
+        var done: std.Io.Event = .unset;
+        var cancel = std.atomic.Value(bool).init(true);
+        var watcher = try spawn_gateway_cancel_watcher(&done, &cancel, null, null, stream);
+        try std.testing.expect(watcher.await(zio));
+
+        const stream2 = try connect_address.connect(zio, .{ .mode = .stream });
+        defer stream2.close(zio);
+        var done2: std.Io.Event = .unset;
+        var cancel2 = std.atomic.Value(bool).init(false);
+        const expired = std.Io.Clock.Timestamp.fromNow(zio, .{ .clock = .awake, .raw = .fromMilliseconds(0) });
+        var watcher2 = try spawn_gateway_cancel_watcher(&done2, &cancel2, expired, null, stream2);
+        try std.testing.expect(watcher2.await(zio));
+
+        var listen_address3 = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var listener3 = try listen_address3.listen(zio, .{ .reuse_address = true });
+        defer listener3.deinit(zio);
+        const connect_address3 = std.Io.net.IpAddress{ .ip4 = .loopback(listener3.socket.address.getPort()) };
+        const stream3 = try connect_address3.connect(zio, .{ .mode = .stream });
+        defer stream3.close(zio);
+        var peer3 = try listener3.accept(zio);
+        defer peer3.close(zio);
+        var conn3: std.http.Client.Connection = undefined;
+        conn3.stream_writer = stream3.writer(zio, &.{});
+        conn3.closing = false;
+        var watch3: ConnectionWatch = .init(.{});
+        try watch3.startConnection(&cancel, null, &conn3);
+        var peer3_buf: [16]u8 = undefined;
+        var peer3_reader = peer3.reader(zio, &peer3_buf);
+        _ = peer3_reader.interface.discardRemaining() catch {};
+        watch3.stop();
+        try std.testing.expect(conn3.closing);
+    }
+
+    const listener_helper = @import("../core/shared/testing_listener.zig");
+    const response_bytes = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",
+        .{keep_alive_sse_payload.len},
+    ) ++ keep_alive_sse_payload;
+    const ShutdownHook = struct {
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var server_saw_shutdown: std.Io.Event = .unset;
+
+        fn onBeforeDrain() void {
+            test_cancel_watcher_spawn_error = error.TestDrainWatcherNotStarted;
+            cancel_flag.store(true, .seq_cst);
+            server_saw_shutdown.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch {};
+        }
+    };
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const server_io = self.io_backend.io();
+            var stream = (try listener_helper.acceptUnlessStopping(&self.server, server_io, &self.stopping)) orelse return;
+            defer stream.close(server_io);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buf);
+            try readKeepAliveRequest(&reader.interface);
+            try writeLoopbackGatewayBytes(server_io, stream, response_bytes);
+            // `GatewayCancelWatcher` calls `stream.shutdown(.both)` once `cancel_flag` flips.
+            _ = reader.interface.discardRemaining() catch {};
+            ShutdownHook.server_saw_shutdown.set(io_mod.getIo());
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    ShutdownHook.cancel_flag.store(false, .seq_cst);
+    ShutdownHook.server_saw_shutdown = .unset;
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    defer {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    }
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    test_cancel_watcher_poll_ms = 5;
+    test_before_pool_drain = ShutdownHook.onBeforeDrain;
+    defer test_cancel_watcher_poll_ms = null;
+    defer test_before_pool_drain = null;
+    defer test_cancel_watcher_spawn_error = null;
+
+    var callback_ctx: u8 = 0;
+    const result = streamGatewayCompletionCore(
+        std.testing.allocator,
+        .{
+            .api_key = "test-key",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .shared_pool = &pool,
+        },
+        @ptrCast(&callback_ctx),
+        discardConnectionSetupTestChunk,
+        null,
+        &ShutdownHook.cancel_flag,
+        null,
+        true,
+    );
+    try std.testing.expectError(error.Cancelled, result);
+    try std.testing.expect(ShutdownHook.server_saw_shutdown.isSet());
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    if (server.failure) |err| return err;
 }
