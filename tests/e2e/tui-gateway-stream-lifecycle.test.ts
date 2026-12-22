@@ -8937,6 +8937,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const steeringGateway = startFakeGateway([
         fakeGatewaySse([
           run("stubborn_tool_1", pidPaths[0]!),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewaySse([
           run("stubborn_tool_2", pidPaths[1]!),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
@@ -8971,17 +8974,19 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       try {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the stubborn escape fixture.");
-        // The calls run in turn: steering moves the first to the background,
-        // and the second returns running at once for the same steering.
+        // Detach each command in its own step of the same turn so both stay
+        // tracked as steering-detached when Escape ends the turn.
         await waitForCondition(() => pidWritten(pidPaths[0]!), "first stubborn command pid");
-        await session.sendText("Check the config while those commands run.");
+        await session.sendText("Check the first config while that command runs.");
+        await waitForCondition(() => pidWritten(pidPaths[1]!), "second stubborn command pid");
+        await session.sendText("Check the second config while both commands run.");
         await waitForCondition(
-          () => pidPaths.every(pidWritten) && steeringGateway.requests.length === 2 && hold.started,
+          () => pidPaths.every(pidWritten) && steeringGateway.requests.length === 3 && hold.started,
           "steering request while both commands run",
         );
         pids.push(...pidPaths.map((path) => Number(readTrimmed(path))));
         expect(pids.every(isProcessAlive)).toBe(true);
-        const continued = steeringGateway.requests[1]!.body;
+        const continued = steeringGateway.requests[2]!.body;
         expect(continued.match(/steering_notice/g) ?? []).toHaveLength(2);
 
         await session.sendInterruptEscapePair(TIMEOUT);
@@ -8990,7 +8995,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         // The stops run in the background, so the next prompt starts while
         // the commands still run.
         await session.sendText("Send the next request.");
-        await waitForCondition(() => steeringGateway.requests.length === 3, "next request after Escape", TIMEOUT);
+        await waitForCondition(() => steeringGateway.requests.length === 4, "next request after Escape", TIMEOUT);
         const nextRequestMs = Date.now() - escaped;
         expect(pids.some(isProcessAlive)).toBe(true);
         await session.waitForText("NEXT_PROMPT_DONE", TIMEOUT);
@@ -9030,7 +9035,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(finishEventAt).toBeGreaterThan(-1);
         expect(finishEventAt).toBeLessThan(trace.search(/stopped steering-detached command /));
         expect(finishEventAt).toBeLessThan(trace.search(/steering-detached command stops done/));
-        expect(steeringGateway.requests).toHaveLength(3);
+        expect(steeringGateway.requests).toHaveLength(4);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         expect(session.isAlive()).toBe(true);
         expect(session.isPaneAlive()).toBe(true);
@@ -9065,6 +9070,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const steeringGateway = startFakeGateway([
         fakeGatewaySse([
           run("stubborn_quit_1", pidPaths[0]!),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewaySse([
           run("stubborn_quit_2", pidPaths[1]!),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
@@ -9099,9 +9107,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the stubborn quit fixture.");
         await waitForCondition(() => pidWritten(pidPaths[0]!), "first stubborn command pid");
-        await session.sendText("Check the config while those commands run.");
+        await session.sendText("Check the first config while that command runs.");
+        await waitForCondition(() => pidWritten(pidPaths[1]!), "second stubborn command pid");
+        await session.sendText("Check the second config while both commands run.");
         await waitForCondition(
-          () => pidPaths.every(pidWritten) && steeringGateway.requests.length === 2 && hold.started,
+          () => pidPaths.every(pidWritten) && steeringGateway.requests.length === 3 && hold.started,
           "steering request while both commands run",
         );
         pids.push(...pidPaths.map((path) => Number(readTrimmed(path))));
@@ -9153,6 +9163,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const steeringGateway = startFakeGateway([
         fakeGatewaySse([
           run("stubborn_close_1", pidPaths[0]!),
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewaySse([
           run("stubborn_close_2", pidPaths[1]!),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]),
@@ -9191,9 +9204,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the stubborn close fixture.");
         await waitForCondition(() => pidWritten(pidPaths[0]!), "first stubborn command pid");
-        await session.sendText("Check the config while those commands run.");
+        await session.sendText("Check the first config while that command runs.");
+        await waitForCondition(() => pidWritten(pidPaths[1]!), "second stubborn command pid");
+        await session.sendText("Check the second config while both commands run.");
         await waitForCondition(
-          () => pidPaths.every(pidWritten) && steeringGateway.requests.length === 2 && hold.started,
+          () => pidPaths.every(pidWritten) && steeringGateway.requests.length === 3 && hold.started,
           "steering request while both commands run",
         );
         pids.push(...pidPaths.map((path) => Number(readTrimmed(path))));
@@ -9253,15 +9268,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         `trap '' TERM HUP INT; printf %s $$ > ${JSON.stringify(path)}; while :; do sleep 1; done`;
       const hold: HoldState = { started: false, cancelled: false };
       const steeringGateway = startFakeGateway([
-        fakeGatewaySse([
-          ...pidPaths.map((path, index) => ({
+        ...pidPaths.map((path, index) => fakeGatewaySse([
+          {
             type: "tool-call",
             toolCallId: `stubborn_running_${index + 1}`,
             toolName: "shell",
             input: { request: { action: "run", yield_time_ms: 30_000, timeout_ms: 600_000, tty: true, command: stubborn(path) } },
-          })),
+          },
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-        ]),
+        ])),
         () => heldGatewayResponse(hold),
       ]);
       gateway = steeringGateway;
@@ -9295,10 +9310,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
         await session.waitForComposer(TIMEOUT);
         await session.sendText("Run the stubborn running-close fixture.");
-        await waitForCondition(() => pidWritten(pidPaths[0]!), "first stubborn command pid");
-        await session.sendText("Check the config while those commands run.");
+        for (const [index, path] of pidPaths.entries()) {
+          await waitForCondition(() => pidWritten(path), `stubborn command pid ${index + 1}`);
+          await session.sendText(`Check config ${index + 1} while that command runs.`);
+        }
         await waitForCondition(
-          () => pidPaths.every(pidWritten) && steeringGateway.requests.length === 2 && hold.started,
+          () => pidPaths.every(pidWritten) && steeringGateway.requests.length === pidPaths.length + 1 && hold.started,
           "steering request while the commands run",
         );
         pids.push(...pidPaths.map((path) => Number(readTrimmed(path))));
@@ -11008,8 +11025,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       // The provider's search is a web search, and the header names the site
       // it kept to, live and after a resume. A narrow header keeps its
       // states and cuts the site.
-      const liveHeader = "● Searched agentclientprotocol.com, searched · 1 denied";
-      const resumedHeader = (width: number) => (width >= liveHeader.length ? liveHeader : "● Searched agentclientprotocol.c… · 1 denied");
+      // Any failed fetch marks the header with ✗ and the exact failure count
+      // alongside the 1 denied fetch (UI-4.8).
+      const liveHeader = "● Searched agentclientprotocol.com, searched ✗ · 8 failed · 1 denied";
+      const resumedHeader = (width: number) => (width >= liveHeader.length ? liveHeader : "● Searched agentclientprotocol.com ✗ · 8 fa…");
       const expectRows = (rows: string[], header: string, cols = Infinity) => {
         const clip = (row: string) => (row.length + 2 <= cols ? row : `${row.slice(0, cols - 3)}…`);
         expect(rows).toContain(header);
@@ -11870,10 +11889,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Run the supported call after the unknown call.");
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
-      // The failed call is not a command, so the header keeps the command's
-      // mark. The turn went on after it, so its row says only that it
-      // failed, and the header does not count it.
-      const header = "● Ran a command ✓";
+      // Any failed tool call in a group marks the header ✗ · N failed (UI-4.8),
+      // never ✓.
+      const header = "● Ran a command ✗ · 1 failed";
       const failedRow = `├ Couldn't run ${unsupportedToolName}`;
       const completedRow = `└ Ran ${supportedCommand}`;
       const compact = await session.captureFullScrollback();
@@ -12711,8 +12729,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
 
       const compact = await session.captureFullScrollback();
-      // Live and resumed group all three commands into one compact row.
-      const liveRows = "● Ran pwd, printf · 3 calls ✓";
+      // Live and resumed keep one header and one row per distinct command in call order (UI-4.2, UI-4.7).
+      const liveRows = [
+        "● Ran commands ✓",
+        "├ Ran printf",
+        "├ Ran pwd",
+        `└ Ran ${thirdCommand}`,
+      ].join("\n");
       expect(compact).toContain(liveRows);
       expect(withoutWorkspaceStatusline(compact)).not.toContain(workspace);
       expect(compact).not.toContain(`Ran ${firstCommand}`);
@@ -12781,7 +12804,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       });
       await session.waitForText(finalText, TIMEOUT);
       const resumed = await session.captureFullScrollback();
-      expect(resumed).toContain("● Ran pwd, printf · 3 calls ✓\n");
+      expect(resumed).toContain(`${liveRows}\n`);
       expect(resumed).not.toContain(`Ran ${firstCommand}`);
       expect(withoutWorkspaceStatusline(resumed)).not.toContain(workspace);
       expect(summaryGateway.requests).toHaveLength(2);
@@ -14349,7 +14372,7 @@ async function startLateCommandLiveReplySession(options: {
   const held = heldFakeGatewayFinalText();
   held.send(options.heldText);
   const host = startFakeGateway([
-    fakeShellRun("bg_cmd_1", bgCmd, { profile: "clean", yield_time_ms: 100 }),
+    fakeShellRun("bg_cmd_1", bgCmd, { profile: "clean", yield_time_ms: 0 }),
     held.response,
     ...(options.extraResponses ?? []),
   ]);

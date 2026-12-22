@@ -1,6 +1,6 @@
 """Decide and report the scheduled full macOS E2E run.
 
-`.github/workflows/macos-e2e.yml` runs every root `tests/e2e/*.test.ts` file
+`.github/workflows/nightly.yml` (`macos-e2e`) runs every root `tests/e2e/*.test.ts` file
 on macOS for main's newest commit. Its first job runs `gate`: a scheduled run
 whose commit the last finished run already tested does nothing, and a
 dispatch always runs. Its last job runs `report` with the result of the build
@@ -26,10 +26,11 @@ from scripts.release_dry_run import GhRunner, ReleaseDryRunError, outcome, parse
 from scripts.zig_imports import show_error
 
 ISSUE_TITLE = "Scheduled macOS E2E failed"
-WORKFLOW = "macos-e2e.yml"
-# The newest finished run is among the newest runs; skipped and cancelled
-# runs sit in between only after a person cancels many in a row.
-RUN_LIST_LIMIT = 20
+WORKFLOW = "nightly.yml"
+BUILD_JOB = "Build fx for macOS arm64"
+# The newest finished run is among the newest runs; nightly.yml also runs
+# sub-daily PGSO schedules that skip macOS E2E, so check enough recent runs.
+RUN_LIST_LIMIT = 40
 FINISHED = ("success", "failure")
 # Each shard writes the units it still failed to a file named like this.
 FAILED_LIST_GLOB = "failed-units-*.txt"
@@ -52,6 +53,23 @@ def should_run(event: str, commit: str, runs: Sequence[Mapping[str, object]], cu
     return last_tested_commit(runs, current_run_id) != commit
 
 
+def _run_tested_macos_e2e(repo: str, run_id: int, gh: GhRunner) -> bool:
+    """Whether `run_id` actually ran macOS E2E (not a sub-daily nightly run
+    that skipped it): its macOS E2E build job finished with success or failure."""
+    listed = gh(
+        ["api", "--paginate", "--slurp", f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100"],
+        None,
+    )
+    try:
+        pages = json.loads(listed)
+        if not isinstance(pages, list):
+            raise TypeError
+        jobs = [job for page in pages if isinstance(page, dict) for job in page.get("jobs", []) if isinstance(job, dict)]
+    except (json.JSONDecodeError, TypeError):
+        raise ReleaseDryRunError("gh api did not return a list of jobs") from None
+    return any(job.get("name") == BUILD_JOB and job.get("conclusion") in FINISHED for job in jobs)
+
+
 def finished_runs(repo: str, gh: GhRunner) -> list[dict[str, object]]:
     listed = gh(
         [
@@ -67,7 +85,15 @@ def finished_runs(repo: str, gh: GhRunner) -> list[dict[str, object]]:
             raise TypeError
     except (json.JSONDecodeError, TypeError):
         raise ReleaseDryRunError("gh run list did not return a list of runs") from None
-    return runs
+    tested: list[dict[str, object]] = []
+    for run in runs:
+        run_id = run.get("databaseId")
+        if run.get("conclusion") in FINISHED and isinstance(run_id, int) and _run_tested_macos_e2e(repo, run_id, gh):
+            tested.append(run)
+            # Two tested runs are enough even if current_run_id appears first.
+            if len(tested) >= 2:
+                break
+    return tested
 
 
 def read_failed_units(folder: pathlib.Path) -> list[str]:

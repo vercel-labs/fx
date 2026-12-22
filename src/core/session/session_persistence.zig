@@ -114,6 +114,10 @@ pub const SessionPicker = struct {
     window_start: usize = 0,
     scope: SessionPickerScope = .current_workspace,
     selection_failure: ?session_catalog.ResumeFailure = null,
+    /// Enter arrived before a selectable session row loaded; clears when the
+    /// list is ready, fails, or closes so the hint row explains why Enter did
+    /// not open a session without a fixed timer (R3.8).
+    enter_while_loading: bool = false,
     /// The session a launch named, which works in another folder (D112):
     /// the listing that shows its row selects it, and the picker opens it
     /// there. Owned by the allocator `deinit` takes.
@@ -522,6 +526,7 @@ pub fn applySessionPickerCatalogPage(
     picker.has_more = page.has_more;
     picker.loading_more = false;
     picker.load_state = .ready;
+    picker.enter_while_loading = false;
     if (!append) {
         if (selected_index) |index| picker.selected = index;
         picker.selected = @min(picker.selected, picker.filteredItemCount(query) -| 1);
@@ -5026,4 +5031,34 @@ test "a new title request drops the running one at once, and that request goes o
     CloseTestHold.letGo();
     awaitHandedOffTasks(null);
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "applySessionPickerCatalogPage clears enter_while_loading when the list becomes ready (R3.8)" {
+    const alloc = std.testing.allocator;
+    const catalog_alloc = std.heap.c_allocator;
+    var cache: SessionPickerCatalogCache = .{};
+    defer cache.deinit();
+    var catalog: session_catalog_cache.ActionableSessionCatalog = .{};
+    try catalog.summaries.append(catalog_alloc, .{
+        .id = try catalog_alloc.dupe(u8, "s-ready"),
+        .workspace_root = try catalog_alloc.dupe(u8, "/Users/example/project"),
+        .title = try catalog_alloc.dupe(u8, "first turn"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .{},
+        .history_len = 1,
+    });
+    try cache.install(&catalog, null);
+
+    var picker: SessionPicker = .{
+        .active = true,
+        .load_state = .loading,
+        .enter_while_loading = true,
+    };
+    defer picker.deinit(alloc);
+
+    try applySessionPickerCatalogPage(&picker, alloc, &cache, "/Users/example/project", "", null, 10, false);
+    try std.testing.expectEqual(session_catalog.LoadState.ready, picker.load_state);
+    try std.testing.expect(!picker.enter_while_loading);
+    try std.testing.expectEqual(@as(usize, 1), picker.summaries.items.len);
 }

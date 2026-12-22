@@ -871,8 +871,8 @@ test("fx login google accepts manual paste of the full callback URL on stdin", a
 }, TIMEOUT);
 
 // On a terminal, fx login google holds
-// bracketed paste mode from the sign-in's start to its end, as fx mod add
-// does, so a paste during the sign-in has markers. What the sign-in reads
+// bracketed paste mode from the sign-in's start to its end,
+// so a paste during the sign-in has markers. What the sign-in reads
 // goes through the same paste tracker, so fx never ends with a paste half
 // read, and a pasted callback URL loses its markers before it is read.
 const GOOGLE_AUTH_URL = /http:\/\/127\.0\.0\.1:\d+\/o\/oauth2\/v2\/auth\?[^\s\x1b]+/;

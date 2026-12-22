@@ -287,7 +287,7 @@ const ESCAPED_PATTERN_OPERATORS: StoryStep[] = [
 // searches the test's own saved sessions.
 const SPACED_COMMAND = `cd ~/.fx/sessions/v2; grep -l -i "Chief Of Staff" */log.jsonl 2>/dev/null | head; `;
 const SPACED_COMMANDS: StoryStep[] = [
-  { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sleep 2; ${SPACED_COMMAND}`, yield_time_ms: 500 } }] },
+  { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sleep 2; ${SPACED_COMMAND}`, yield_time_ms: 0 } }] },
   { at: 1, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", yield_time_ms: 30_000 } }] },
   { at: 2, text: "I will search once more.", calls: [{ name: "shell", input: { action: "run", command: SPACED_COMMAND, yield_time_ms: 120_000 } }] },
   { at: 3, text: "No session log names it." },
@@ -571,9 +571,9 @@ test.skipIf(!tmuxAvailable())(
     // The turn's recap shows just after its last words.
     const lines = paneLines(await session.waitForText(/^ {2}1 file changed \+1 -1 · ran 4 commands · /m, TIMEOUT));
 
-    const checks = group(lines, "● Ran commands ✗");
+    const checks = group(lines, "● Ran commands ✗ · 1 failed");
     const failedBuild = expect.stringMatching(/^└ .*sh build\.sh · Expected 1 arguments, but got 3\.$/);
-    expect(treeRows(checks)).toEqual(["├ Ran sh check.sh · 2 calls", failedBuild]);
+    expect(treeRows(checks)).toEqual(["├ Ran sh check.sh status", "├ Ran sh check.sh remote", failedBuild]);
     expect(checks.some((line) => line.includes("✗ exit"))).toBe(false);
 
     // Edits come first; the other kinds tie, and the fourth is "more".
@@ -602,7 +602,11 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(resumed);
     await resumed.waitForText("Fixed the build.", TIMEOUT);
     const resumedLines = paneLines(await resumed.waitForComposer(TIMEOUT));
-    expect(treeRows(group(resumedLines, "● Ran commands ✗"))).toEqual(["├ Ran sh check.sh · 2 calls", failedBuild]);
+    expect(treeRows(group(resumedLines, "● Ran commands ✗ · 1 failed"))).toEqual([
+      "├ Ran sh check.sh status",
+      "├ Ran sh check.sh remote",
+      failedBuild,
+    ]);
     expect(group(resumedLines, "● Edited a file, ran a command, read a file, and more ✓")).toEqual(fix);
   },
   TIMEOUT * 3,
@@ -1120,22 +1124,26 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const finalText = "Searched the web.";
     const scenarios = [
-      { calls: [{ query: "zaubacorp scraper python", include_domains: ["github.com"] }], row: "● Searched GitHub for zaubacorp scraper python" },
-      { calls: [{ query: "zig 0.17 release notes" }], row: "● Searched the web for zig 0.17 release notes" },
+      { calls: [{ query: "zaubacorp scraper python", include_domains: ["github.com"] }], rows: ["● Searched GitHub for zaubacorp scraper python"] },
+      { calls: [{ query: "zig 0.17 release notes" }], rows: ["● Searched the web for zig 0.17 release notes"] },
       {
         calls: [{ query: "zig 0.17 release notes", include_domains: ["github.com"] }, { query: "zig 0.17 release notes", include_domains: ["github.com"] }],
-        row: "● Searched GitHub for zig 0.17 release notes · 2 calls",
+        rows: [
+          "● Searched GitHub · 2 queries",
+          "├ zig 0.17 release notes",
+          "└ zig 0.17 release notes",
+        ],
       },
     ];
     for (const [index, scenario] of scenarios.entries()) {
       const events = providerSearchEvents(`single_${index}`, scenario.calls, finalText);
       const steps: StoryStep[] = [{ at: 0, response: () => fakeGatewaySse([...events.start, ...events.end]) }];
       const { root, gateway, session, pane } = await runStory(steps, { prompt: "search the web", finalText, width: 120 });
-      expect(searchGroup(paneLines(pane), "● Search")).toEqual([scenario.row]);
+      expect(searchGroup(paneLines(pane), "● Search")).toEqual(scenario.rows);
       await session.kill();
       sessions.splice(sessions.indexOf(session), 1);
       const { lines: resumedLines } = await resumeStory(root, gateway, finalText, undefined, { ready: /^● (Searched|Used) /m, width: 120 });
-      expect(searchGroup(resumedLines, "● ")).toEqual([scenario.row]);
+      expect(searchGroup(resumedLines, "● ")).toEqual(scenario.rows);
     }
   },
   TIMEOUT * 6,
@@ -1837,7 +1845,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "Both messages are sent.";
     // The first comes back still running, as when steering arrives.
     const steps: StoryStep[] = [
-      { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sh ./rexboard/send.sh 925 "${message}" | tail -1;`, yield_time_ms: 500 } }] },
+      { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sh ./rexboard/send.sh 925 "${message}" | tail -1;`, yield_time_ms: 0 } }] },
       {
         at: 1,
         text: "The first message is still sending.",
@@ -1904,25 +1912,43 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer();
     await session.sendText("look around the desktop app");
 
-    // The row names each of its nine steps once, where it last ran, so only
-    // its count says it holds twelve calls, and the count stays as the row
-    // goes from running to ran.
-    const running = "● Running +6, tail, sh check.sh, sh wait.sh · 12 calls";
-    expect(paneLines(await session.waitForText(running, TIMEOUT))).toContain(running);
+    // Distinct commands keep one row per call in call order under one header
+    // while running, once completed, at a narrow width, and after resume (UI-4.2, UI-4.7).
+    const runningLines = paneLines(await session.waitForText("└ Running sh wait.sh", TIMEOUT));
+    expect(runningLines).toContain("● Ran commands");
+    expect(treeRows(group(runningLines, "● Ran commands"))).toHaveLength(12);
     writeFileSync(join(root.workspace, "released"), "");
     await session.waitForReplyAndTurnEnd("The desktop app has two source files.", TIMEOUT);
-    const ran = "● Ran +6, tail, sh check.sh, sh wait.sh · 12 calls ✓";
-    const expectRow = (pane: string, row: string) => {
-      expect(paneLines(pane).filter((line) => line.includes(" calls"))).toEqual([row]);
+    const expectedRows = [
+      "├ Ran ls desktop",
+      "├ Ran cat desktop/src/main.ts",
+      "├ Ran wc -l desktop/src/main.ts",
+      "├ Ran grep -c export desktop/src/window.ts",
+      "├ Ran ls desktop/src",
+      "├ Ran sed -n 1p desktop/src/main.ts",
+      "├ Ran head -1 desktop/src/window.ts",
+      "├ Ran sh check.sh status",
+      "├ Ran cat desktop/src/window.ts",
+      "├ Ran tail -1 desktop/src/main.ts",
+      "├ Ran sh check.sh remote",
+      "└ Ran sh wait.sh",
+    ];
+    const expectGroup = (pane: string, narrow: boolean) => {
+      const rows = treeRows(group(paneLines(pane), "● Ran commands ✓"));
+      expect(rows).toHaveLength(12);
+      if (narrow) {
+        expect(rows[0]).toBe("├ Ran ls desktop");
+        expect(rows.at(-1)).toBe("└ Ran sh wait.sh");
+      } else {
+        expect(rows).toEqual(expectedRows);
+      }
     };
-    expectRow(await session.waitForComposer(TIMEOUT), ran);
+    expectGroup(await session.waitForComposer(TIMEOUT), false);
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
-    // After resume the row reads the same. A narrow terminal counts more of
-    // its older steps in front, and keeps its newest step and its count.
-    const resumedRows: Array<[number, string]> = [[110, ran], [40, "● Ran +8, sh wait.sh · 12 calls ✓"]];
-    for (const [width, row] of resumedRows) {
+    // After resume the group reads the same at wide and narrow widths.
+    for (const width of [110, 40]) {
       const resumed = await TmuxSession.create({
         cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: root.workspace,
@@ -1932,7 +1958,7 @@ test.skipIf(!tmuxAvailable())(
       });
       sessions.push(resumed);
       await resumed.waitForText("The desktop app has two source files.", TIMEOUT);
-      expectRow(await resumed.waitForComposer(TIMEOUT), row);
+      expectGroup(await resumed.waitForComposer(TIMEOUT), width === 40);
       await resumed.kill();
       sessions.splice(sessions.indexOf(resumed), 1);
     }
@@ -1997,15 +2023,20 @@ test.skipIf(!tmuxAvailable())(
 
     releaseReply();
     await session.waitForReplyAndTurnEnd("The three checks passed.", TIMEOUT);
-    expect(paneLines(await session.waitForComposer(TIMEOUT))).toContain("● Ran printf · 3 calls ✓");
+    const finalLines = paneLines(await session.waitForComposer(TIMEOUT));
+    expect(treeRows(group(finalLines, "● Ran commands ✓"))).toEqual([
+      "├ Ran printf one",
+      "├ Ran printf two",
+      "└ Ran printf three",
+    ]);
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
-    // On every frame fx drew: once the row showed a check mark, it never went
+    // On every frame fx drew: once the header showed a check mark, it never went
     // back to Running, and once a command ran, the row above the composer
     // never said Working.
     const grids = [...replayGrids(FX_BIN, tape, join(root.root, "replay")).values()];
-    const rowOf = (grid: string[]) => grid.map((line) => line.trimEnd()).find((line) => /^● (Ran|Running) printf/.test(line));
+    const rowOf = (grid: string[]) => grid.map((line) => line.trimEnd()).find((line) => /^● (Ran|Running) (printf|commands)/.test(line));
     const firstMark = grids.findIndex((grid) => rowOf(grid)?.endsWith("✓"));
     expect(firstMark).toBeGreaterThan(0);
     expect(grids.slice(firstMark).map(rowOf).filter((row) => row?.startsWith("● Running"))).toEqual([]);
@@ -2185,7 +2216,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "The calls are done.";
     const { pane } = await runStory(
       [
-        { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 500 } }] },
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 0 } }] },
         { at: 1, calls: [{ name: "shell", input: { action: "run", command: "null" } }] },
         { at: 2, text: finalText },
       ],
@@ -2207,7 +2238,7 @@ describe("[dev-experiment:monitor]", () => {
       const finalText = "The calls are done.";
       const { pane } = await runStory(
         [
-          { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 500 } }] },
+          { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 0 } }] },
           { at: 1, calls: [{ name: "monitor", input: { action: "stop", id: "m1", session_id: "shell-1" } }] },
           { at: 2, text: finalText },
         ],
@@ -2233,7 +2264,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane, tape } = await runStory(
       [
-        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 } }] },
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 120`, yield_time_ms: 0 } }] },
         { at: 1, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 } }] },
         { at: 2, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 } }] },
         { at: 3, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1", command: "null" } }] },
@@ -2270,7 +2301,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane } = await runStory(
       [
-        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, session_id: "null", yield_time_ms: 500 } }] },
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, session_id: "null", yield_time_ms: 0 } }] },
         { at: 1, calls: [{ name: "read_file", input: { path: "desktop/src/main.ts", session_id: "shell-1" } }] },
         { at: 2, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1" } }] },
         { at: 3, text: finalText },
@@ -2279,7 +2310,7 @@ test.skipIf(!tmuxAvailable())(
     );
     const rows = (lines: string[]) => lines.filter((line) => /^[●├└] /.test(line));
     const live = rows(paneLines(pane));
-    expect(live).toEqual(["● Ran a command", "├ Stopped sleep · 2 calls", "└ Couldn't read main.ts"]);
+    expect(live).toEqual(["● Ran a command ✗ · 1 failed", "├ Stopped sleep · 2 calls", "└ Couldn't read main.ts"]);
     expect(pane).not.toContain("FAKEVALUE");
 
     await session.kill();
@@ -2745,11 +2776,12 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForReplyAndTurnEnd("REPORT_READ_1", TIMEOUT);
     const startRows = started.flat().filter((line) => line.includes("scout"));
     expect(startRows).toContain("● Preparing a request for scout");
-    expect(startRows).toContain("● Started scout");
+    expect(startRows).toContain("└ Started scout");
     for (const row of startRows) {
-      expect(["● Preparing a request for scout", "● Starting scout", "● Started scout"]).toContain(row);
+      expect(["● Preparing a request for scout", "└ Preparing a request for scout", "└ Starting scout", "└ Started scout"]).toContain(row);
     }
-    expect(started.at(-1)).toContain("● Started scout");
+    expect(started.at(-1)).toContain("● Started a subagent");
+    expect(started.at(-1)).toContain("└ Started scout");
 
     // A message to the subagent that exists: pending while streaming, then
     // "Messaged scout", never back, under a header that says the same.
@@ -2783,7 +2815,7 @@ test.skipIf(!tmuxAvailable())(
     const finalGroup = group(finalPane, /^● Messaged a subagent, ran a command ✓$/);
     expect(treeRows(finalGroup)).toEqual(["├ Ran sh check.sh status", "├ Messaged scout", "└ Waited for scout"]);
     const liveRows = finalPane.filter((line) => /^(●|├|└) /.test(line));
-    expect(liveRows.filter((line) => line === "● Started scout")).toHaveLength(1);
+    expect(liveRows.filter((line) => line === "└ Started scout")).toHaveLength(1);
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
@@ -2857,8 +2889,9 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
     expect(alphaRows).toContain("● Preparing a request for alpha");
-    expect(alphaRows.filter((line) => line.includes("● Messaging alpha"))).toEqual([]);
-    expect(reopenFrames.at(-1)).toContain("● Started alpha");
+    expect(alphaRows.filter((line) => line.includes("Messaging alpha"))).toEqual([]);
+    expect(reopenFrames.at(-1)).toContain("● Started a subagent");
+    expect(reopenFrames.at(-1)).toContain("└ Started alpha");
   },
   TIMEOUT * 3,
 );
@@ -2971,7 +3004,7 @@ test.skipIf(!tmuxAvailable())(
     const live = paneLines(await session.waitForComposer(TIMEOUT)).filter((line) => /^(●|├|└) /.test(line));
     // One line for the waits and the messages they took; the report keeps
     // a line of its own.
-    expect(live).toEqual(["● Started lander", "● Waited for lander · 2 messages", "● lander finished"]);
+    expect(live).toEqual(["● Started a subagent", "└ Started lander", "● Waited for lander · 2 messages", "● lander finished"]);
     expect(waitsBegun()).toBe(3);
 
     // Ctrl+O still shows each message.
@@ -3241,7 +3274,7 @@ test.skipIf(!tmuxAvailable())(
       settings: { collapse_tool_calls: true },
     });
     const lines = paneLines(pane);
-    expect(lines).toContain("● Ran commands ✗");
+    expect(lines).toContain("● Ran commands ✗ · 1 failed");
     // With no rows to show them, the header keeps the edit's counts.
     expect(lines).toContain("● Edited a file +1 -1, ran a command, read a file, and more ✓");
     expect(lines.filter((line) => line.startsWith("├ ") || line.startsWith("└ "))).toEqual([]);
@@ -3271,42 +3304,44 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a repeated command label updates the same row after a read, live and on resume",
+  "a repeated command label keeps each call in call order after a read, live and on resume",
   async () => {
     const { root, gateway, session, pane, tape } = await runStory(SAID_AGAIN, {
       width: 155,
-      // Fill the terminal. A spare child would scroll a row into history
-      // and leave a second blank line above the activity when it folded.
       height: 14,
       record: true,
-      showBatch: { step: 2, visible: "├ Writing a command: sed, grep", completed: "├ Ran sed, grep · 2 calls" },
+      showBatch: { step: 2, visible: "└ Writing a command: sed, grep" },
       prompt: "what do the files export?",
       finalText: "Both files export their functions.",
     });
     const header = /^● Ran commands, read a file/;
     expect(treeRows(group(paneLines(pane), header))).toEqual([
-      "├ Ran sed, grep · 2 calls",
-      "└ Read main.ts",
+      "├ Ran sed, grep",
+      "├ Read main.ts",
+      "└ Ran sed, grep",
     ]);
     const frames = [...replayGrids(FX_BIN, tape!, join(root.root, "replay")).values()];
     const writing = frames.findIndex((frame) => treeRows(frame).some((line) => line.includes("Writing a command: sed, grep")));
-    const ran = frames.findIndex((frame) => frame.some((line) => line.includes("Ran sed, grep · 2 calls")));
+    const ran = frames.findIndex((frame) => treeRows(frame).at(-1)?.trimEnd() === "└ Ran sed, grep");
     expect(writing).toBeGreaterThanOrEqual(0);
     expect(ran).toBeGreaterThan(writing);
     const readRow = frames[writing]!.findIndex((line) => line.includes("Read main.ts"));
     expect(readRow).toBeGreaterThan(0);
     const composer = findFooterBlocks(frames[writing]!).at(-1)!.input;
-    for (const frame of frames.slice(writing, ran + 1)) {
-      expect(treeRows(frame)).toHaveLength(2);
-      expect(frame[readRow]!.trimEnd()).toBe("└ Read main.ts");
-      expect(frame[readRow + 1]!.trim()).toBe("");
-      expect(frame[readRow + 2]).toContain("Running");
+    for (const frame of frames.slice(writing, ran)) {
+      expect(treeRows(frame)).toHaveLength(3);
+      expect(frame[readRow]!.trimEnd()).toBe("├ Read main.ts");
       expect(findFooterBlocks(frame).at(-1)?.input).toBe(composer);
     }
+    expect(treeRows(frames[ran]!).map((line) => line.trimEnd())).toEqual([
+      "├ Ran sed, grep",
+      "├ Read main.ts",
+      "└ Ran sed, grep",
+    ]);
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const saved = await resumeStory(root, gateway, "Both files export their functions.", undefined, { ready: /Ran sed, grep/ });
-    expect(treeRows(group(saved.lines, header))).toEqual(["├ Ran sed, grep · 2 calls", "└ Read main.ts"]);
+    expect(treeRows(group(saved.lines, header))).toEqual(["├ Ran sed, grep", "├ Read main.ts", "└ Ran sed, grep"]);
   },
   TIMEOUT * 3,
 );
@@ -4665,11 +4700,13 @@ test.skipIf(!tmuxAvailable())(
         await pane.sendText("PROBE");
         const livePane = await pane.waitForReplyAndTurnEnd("FIRST_DONE", TIMEOUT);
         const expectedCount = mode === "contention" ? 3 : 2;
-        const expectedRow =
-          mode === "contention" || mode === "changed"
-            ? `● Ran printf · ${expectedCount} calls`
-            : `● Ran printf ×${expectedCount}`;
-        expect(livePane).toContain(expectedRow);
+        const expectedBlock =
+          mode === "contention"
+            ? "● Ran commands ✓\n├ Ran printf ×2\n└ Ran printf"
+            : mode === "changed"
+              ? "● Ran commands ✓\n├ Ran printf\n└ Ran printf"
+              : `● Ran printf ×${expectedCount}`;
+        expect(livePane).toContain(expectedBlock);
         expect(livePane).toContain(`Ran ${expectedCount} commands`);
         await pane.sendText("/exit");
         expect(await waitForPaneExit(pane, TIMEOUT)).toBe(0);
@@ -5143,4 +5180,85 @@ test.skipIf(!tmuxAvailable())(
     expect(frames.some((frame) => frame.some((line) => line.trimEnd() === "├ Read skills factory, how-to-work, map-first, profile, ste-english"))).toBe(true);
   },
   TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "cancelling mid-group then resuming keeps one tool group and does not duplicate step prose",
+  async () => {
+    for (const collapse of [false, true]) {
+      const root = createStoryRoot();
+      roots.push(root);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ auto_upgrade: false, collapse_tool_calls: collapse }),
+      );
+      const tcEvents = (id: string, command: string) => {
+        const input = JSON.stringify({ action: "run", command, yield_time_ms: 15_000 });
+        return [
+          { type: "tool-input-start", id, toolName: "shell" },
+          { type: "tool-input-delta", id, delta: input },
+          { type: "tool-input-end", id },
+          { type: "tool-call", toolCallId: id, toolName: "shell", input },
+        ];
+      };
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "t1", delta: "Mixed cancel." },
+          ...tcEvents("c1", "echo ok"),
+          ...tcEvents("c2", "false"),
+          ...tcEvents("c3", "sleep 8"),
+          TOOL_CALLS_FINISH,
+        ]),
+        fakeGatewayFinalText("done"),
+      ]);
+      gateways.push(gateway);
+
+      const env = { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "yolo" };
+      const live = await TmuxSession.create({ cwd: root.workspace, env, width: 100, height: 30 });
+      sessions.push(live);
+      await live.waitForComposer(TIMEOUT);
+      await live.sendText("run mixed cancel");
+      await live.waitForText(collapse ? "✗ · 1 failed" : "Running sleep 8", TIMEOUT);
+      await live.sendInterruptEscapePair(TIMEOUT);
+      await live.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const liveScrollback = await live.captureFullScrollback();
+      const groupAndCancelLines = (text: string) =>
+        paneLines(text).filter((line) => /^[●├└▪] /.test(line));
+      const liveRows = groupAndCancelLines(liveScrollback);
+      const expectedRows = collapse
+        ? ["● Ran commands ✗ · 1 failed · 1 cancelled", "▪ Cancelled · What can fx do differently?"]
+        : [
+            "● Ran commands ✗ · 1 failed · 1 cancelled",
+            "├ Ran echo ok",
+            "├ Exited 1 false",
+            "└ Cancelled sleep 8",
+            "▪ Cancelled · What can fx do differently?",
+          ];
+      expect(liveRows).toEqual(expectedRows);
+      expect(liveScrollback.split("Mixed cancel.").length - 1).toBe(1);
+
+      await live.sendText("/quit");
+      expect(await live.waitForSessionEnd(10_000)).toBe(true);
+      await live.kill();
+      sessions.splice(sessions.indexOf(live), 1);
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env,
+        width: 100,
+        height: 30,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const resumedScrollback = await resumed.captureFullScrollback();
+      expect(groupAndCancelLines(resumedScrollback)).toEqual(expectedRows);
+      expect(resumedScrollback.split("Mixed cancel.").length - 1).toBe(1);
+      await resumed.sendKeys("C-o");
+      await resumed.waitForText("esc close", TIMEOUT);
+      const resumedFull = await resumed.capturePane();
+      expect(resumedFull.split("Mixed cancel.").length - 1).toBe(1);
+    }
+  },
+  TIMEOUT * 3,
 );

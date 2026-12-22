@@ -59,7 +59,7 @@ test "projection source index resolves direct tool and command associations" {
         .command_output_entry_id = 20,
     }};
 
-    var index = try ProjectionSourceIndex.build(alloc, &details, &blocks, null);
+    var index = try ProjectionSourceIndex.build(alloc, &.{}, &details, &blocks, null, null);
     defer index.deinit(alloc);
 
     try std.testing.expect(index.detailForEntry(10) == &details[0]);
@@ -282,6 +282,12 @@ pub const FullDiffResolver = struct {
     context: *anyopaque,
     full_for_marker: *const fn (context: *anyopaque, id: u32) ?[]const u8,
     has_full_for_lifecycle: *const fn (context: *anyopaque, lifecycle_id: types.ToolLifecycleId) bool,
+    lifecycle_for_marker: ?*const fn (context: *anyopaque, id: u32) ?types.ToolLifecycleId = null,
+
+    pub fn lifecycleForMarker(self: FullDiffResolver, id: u32) ?types.ToolLifecycleId {
+        const lookup = self.lifecycle_for_marker orelse return null;
+        return lookup(self.context, id);
+    }
 };
 
 const ViewportOffsetSelector = struct {
@@ -4649,6 +4655,11 @@ fn buildProjectionWithResolver(
     };
 }
 
+const LiveTail = struct {
+    entries: []const transcript_blocks.TranscriptEntry = &.{},
+    last_line: transcript_blocks.LastLine = .closed,
+};
+
 /// Builds the projection and polls `checkpoint` as it goes, so the page
 /// worker's build stops at its next checkpoint once its page is no longer
 /// wanted (R2.1).
@@ -4663,6 +4674,32 @@ pub fn buildProjectionWithDiffResolverInterruptible(
     full_diff_resolver: ?FullDiffResolver,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
+    return buildProjectionWithDiffResolverAndTailInterruptible(
+        alloc,
+        entries,
+        details,
+        command_blocks,
+        styles,
+        cols,
+        anchor_entry_id,
+        full_diff_resolver,
+        .{},
+        checkpoint,
+    );
+}
+
+pub fn buildProjectionWithDiffResolverAndTailInterruptible(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    details: []const ToolDetailRecord,
+    command_blocks: []const command_output_runtime.CommandOutputBlock,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+    anchor_entry_id: ?u32,
+    full_diff_resolver: ?FullDiffResolver,
+    tail: LiveTail,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
     var group_projection = try tool_group_projection.buildExpandedStyledInterruptible(
         alloc,
         entries,
@@ -4671,7 +4708,7 @@ pub fn buildProjectionWithDiffResolverInterruptible(
         checkpoint,
     );
     defer group_projection.deinit(alloc);
-    return buildProjectionWithEntryActionsInterruptible(
+    return buildProjectionWithEntryActionsAndTailInterruptible(
         alloc,
         entries,
         details,
@@ -4681,11 +4718,12 @@ pub fn buildProjectionWithDiffResolverInterruptible(
         anchor_entry_id,
         full_diff_resolver,
         group_projection.entry_actions.items,
+        tail,
         checkpoint,
     );
 }
 
-pub fn buildProjectionWithEntryActionsInterruptible(
+fn buildProjectionWithEntryActionsInterruptible(
     alloc: Allocator,
     entries: []const transcript_blocks.TranscriptEntry,
     details: []const ToolDetailRecord,
@@ -4697,10 +4735,152 @@ pub fn buildProjectionWithEntryActionsInterruptible(
     entry_actions: []const transcript_blocks.EntryRenderAction,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
+    return buildProjectionWithEntryActionsAndTailInterruptible(
+        alloc,
+        entries,
+        details,
+        command_blocks,
+        styles,
+        cols,
+        anchor_entry_id,
+        full_diff_resolver,
+        entry_actions,
+        .{},
+        checkpoint,
+    );
+}
+
+const StepOrderedEntries = struct {
+    entries: []const transcript_blocks.TranscriptEntry,
+    entry_actions: []const transcript_blocks.EntryRenderAction,
+    owned_entries: ?[]transcript_blocks.TranscriptEntry = null,
+    owned_actions: ?[]transcript_blocks.EntryRenderAction = null,
+
+    fn deinit(self: *StepOrderedEntries, alloc: Allocator) void {
+        if (self.owned_entries) |slice| alloc.free(slice);
+        if (self.owned_actions) |slice| alloc.free(slice);
+        self.* = undefined;
+    }
+};
+
+fn isToolStatusEntry(entry: transcript_blocks.TranscriptEntry) bool {
+    return switch (entry) {
+        .raw_bytes => |raw| raw.class == .tool_status,
+        else => false,
+    };
+}
+
+/// Orders `.tool_status` entries sharing a `step_order.step_id` by ascending
+/// `ordinal` so non-provisional calls (such as unknown tools appended after
+/// provisional sibling rows) render in model call order in Ctrl+O, matching
+/// compact view and session resume (UI-5.4, UI-4.2). Zero-copy fast path when
+/// every step is already in order.
+fn orderEntriesByStepOrder(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    entry_actions: []const transcript_blocks.EntryRenderAction,
+    details: []const ToolDetailRecord,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !StepOrderedEntries {
+    var order_by_entry: std.AutoHashMapUnmanaged(u32, types.ToolStepOrder) = .empty;
+    defer order_by_entry.deinit(alloc);
+    for (details) |detail| {
+        try build_checkpoint.tick(checkpoint);
+        if (detail.step_order) |order| {
+            try order_by_entry.put(alloc, detail.entry_id, order);
+        }
+    }
+    if (order_by_entry.count() == 0) {
+        return .{ .entries = entries, .entry_actions = entry_actions };
+    }
+
+    var max_ordinal_by_step: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    defer max_ordinal_by_step.deinit(alloc);
+    var needs_reorder = false;
+    for (entries) |entry| {
+        try build_checkpoint.tick(checkpoint);
+        if (!isToolStatusEntry(entry)) continue;
+        const order = order_by_entry.get(entry.id()) orelse continue;
+        const gop = try max_ordinal_by_step.getOrPut(alloc, order.step_id);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = order.ordinal;
+        } else if (order.ordinal < gop.value_ptr.*) {
+            needs_reorder = true;
+            break;
+        } else {
+            gop.value_ptr.* = order.ordinal;
+        }
+    }
+    if (!needs_reorder) {
+        return .{ .entries = entries, .entry_actions = entry_actions };
+    }
+
+    const owned_entries = try alloc.dupe(transcript_blocks.TranscriptEntry, entries);
+    errdefer alloc.free(owned_entries);
+    const owned_actions = try alloc.dupe(transcript_blocks.EntryRenderAction, entry_actions);
+    errdefer alloc.free(owned_actions);
+
+    var i: usize = 0;
+    while (i < owned_entries.len) : (i += 1) {
+        try build_checkpoint.tick(checkpoint);
+        const entry = owned_entries[i];
+        if (!isToolStatusEntry(entry)) continue;
+        const order = order_by_entry.get(entry.id()) orelse continue;
+        var target: ?usize = null;
+        var j: usize = 0;
+        while (j < i) : (j += 1) {
+            const earlier = owned_entries[j];
+            if (!isToolStatusEntry(earlier)) continue;
+            const earlier_order = order_by_entry.get(earlier.id()) orelse continue;
+            if (earlier_order.step_id == order.step_id and earlier_order.ordinal > order.ordinal) {
+                target = j;
+                break;
+            }
+        }
+        if (target) |dest| {
+            const moved_entry = owned_entries[i];
+            const moved_action = owned_actions[i];
+            @memmove(owned_entries[dest + 1 .. i + 1], owned_entries[dest..i]);
+            @memmove(owned_actions[dest + 1 .. i + 1], owned_actions[dest..i]);
+            owned_entries[dest] = moved_entry;
+            owned_actions[dest] = moved_action;
+        }
+    }
+
+    return .{
+        .entries = owned_entries,
+        .entry_actions = owned_actions,
+        .owned_entries = owned_entries,
+        .owned_actions = owned_actions,
+    };
+}
+
+pub fn buildProjectionWithEntryActionsAndTailInterruptible(
+    alloc: Allocator,
+    entries: []const transcript_blocks.TranscriptEntry,
+    details: []const ToolDetailRecord,
+    command_blocks: []const command_output_runtime.CommandOutputBlock,
+    styles: transcript_blocks.Styles,
+    cols: u16,
+    anchor_entry_id: ?u32,
+    full_diff_resolver: ?FullDiffResolver,
+    entry_actions: []const transcript_blocks.EntryRenderAction,
+    tail: LiveTail,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
     std.debug.assert(entry_actions.len == entries.len);
+    var ordered = try orderEntriesByStepOrder(alloc, entries, entry_actions, details, checkpoint);
+    defer ordered.deinit(alloc);
     var builder = ProjectionBuilder.init(alloc, styles, cols);
     errdefer builder.deinit();
-    var source_index = try ProjectionSourceIndex.build(alloc, details, command_blocks, checkpoint);
+    var source_index = try ProjectionSourceIndex.build(
+        alloc,
+        ordered.entries,
+        details,
+        command_blocks,
+        full_diff_resolver,
+        checkpoint,
+    );
     defer source_index.deinit(alloc);
     const emitted_command_blocks = try alloc.alloc(bool, command_blocks.len);
     defer alloc.free(emitted_command_blocks);
@@ -4709,9 +4889,9 @@ pub fn buildProjectionWithEntryActionsInterruptible(
     var context = ProjectionComposeContext{
         .alloc = alloc,
         .builder = &builder,
-        .entries = entries,
+        .entries = ordered.entries,
         .source_index = &source_index,
-        .entry_actions = entry_actions,
+        .entry_actions = ordered.entry_actions,
         .anchor_entry_id = anchor_entry_id,
         .emitted_command_blocks = emitted_command_blocks,
         .full_diff_resolver = full_diff_resolver,
@@ -4727,9 +4907,11 @@ pub fn buildProjectionWithEntryActionsInterruptible(
         .append_detail = ProjectionComposeContext.appendDetail,
         .attaches_below = ProjectionComposeContext.attachesBelow,
     };
-    try transcript_blocks.renderEntriesForFullPresentationInterruptible(
+    try transcript_blocks.renderEntriesWithTailForFullPresentationInterruptible(
         alloc,
-        entries,
+        ordered.entries,
+        tail.entries,
+        tail.last_line,
         cols,
         builder.styles(),
         &sink,
@@ -9151,10 +9333,12 @@ const CommandLifecycleIndex = std.HashMapUnmanaged(
 );
 
 const SourceEntryAssociation = struct {
+    entry_index: ?usize = null,
     detail_index: ?usize = null,
     command_block_index: ?usize = null,
     command_source_owned: bool = false,
     command_line: ?transcript_presentation.CommandLineBookmark = null,
+    diff_owner_detail_index: ?usize = null,
 };
 
 const ProjectionSourceIndex = struct {
@@ -9162,22 +9346,39 @@ const ProjectionSourceIndex = struct {
     command_blocks: []const command_output_runtime.CommandOutputBlock,
     by_entry: std.AutoHashMapUnmanaged(u32, SourceEntryAssociation) = .empty,
     command_by_lifecycle: CommandLifecycleIndex = .empty,
+    detail_by_lifecycle: CommandLifecycleIndex = .empty,
     detail_by_command_block: []?usize,
+    command_block_inline_at_detail: []bool,
+    diff_entry_indices_by_detail: []std.ArrayList(usize),
 
     fn build(
         alloc: Allocator,
+        entries: []const transcript_blocks.TranscriptEntry,
         details: []const ToolDetailRecord,
         command_blocks: []const command_output_runtime.CommandOutputBlock,
+        full_diff_resolver: ?FullDiffResolver,
         checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !ProjectionSourceIndex {
-        const detail_by_command_block = try alloc.alloc(?usize, command_blocks.len);
-        @memset(detail_by_command_block, null);
         var index = ProjectionSourceIndex{
             .details = details,
             .command_blocks = command_blocks,
-            .detail_by_command_block = detail_by_command_block,
+            .detail_by_command_block = &.{},
+            .command_block_inline_at_detail = &.{},
+            .diff_entry_indices_by_detail = &.{},
         };
         errdefer index.deinit(alloc);
+        index.detail_by_command_block = try alloc.alloc(?usize, command_blocks.len);
+        @memset(index.detail_by_command_block, null);
+        index.command_block_inline_at_detail = try alloc.alloc(bool, command_blocks.len);
+        @memset(index.command_block_inline_at_detail, false);
+        index.diff_entry_indices_by_detail = try alloc.alloc(std.ArrayList(usize), details.len);
+        @memset(index.diff_entry_indices_by_detail, .empty);
+
+        for (entries, 0..) |entry, entry_index| {
+            try build_checkpoint.tick(checkpoint);
+            const association = try index.entryAssociation(alloc, entry.id());
+            if (association.entry_index == null) association.entry_index = entry_index;
+        }
 
         for (command_blocks, 0..) |block, block_index| {
             try build_checkpoint.tick(checkpoint);
@@ -9204,6 +9405,12 @@ const ProjectionSourceIndex = struct {
             try build_checkpoint.tick(checkpoint);
             const association = try index.entryAssociation(alloc, detail.entry_id);
             if (association.detail_index == null) association.detail_index = detail_index;
+            if (detail.lifecycle_id) |lifecycle_id| {
+                if (association.entry_index != null) {
+                    const result = try index.detail_by_lifecycle.getOrPut(alloc, lifecycle_id);
+                    if (!result.found_existing) result.value_ptr.* = detail_index;
+                }
+            }
 
             const block_index = index.commandBlockIndexForDetail(detail);
             if (block_index) |value| {
@@ -9246,14 +9453,107 @@ const ProjectionSourceIndex = struct {
                 }
             }
         }
+
+        if (command_blocks.len > 0 and entries.len > 0) {
+            const first_pos = try alloc.alloc(?usize, command_blocks.len);
+            defer alloc.free(first_pos);
+            const last_pos = try alloc.alloc(usize, command_blocks.len);
+            defer alloc.free(last_pos);
+            @memset(first_pos, null);
+            @memset(last_pos, 0);
+
+            for (entries, 0..) |entry, entry_index| {
+                try build_checkpoint.tick(checkpoint);
+                const block_index = index.commandBlockIndexForEntry(entry.id()) orelse continue;
+                if (first_pos[block_index] == null) first_pos[block_index] = entry_index;
+                last_pos[block_index] = entry_index;
+            }
+
+            for (command_blocks, 0..) |block, block_index| {
+                try build_checkpoint.tick(checkpoint);
+                if (block.tail_trimmed or !commandBlockHasRenderableOutput(block)) continue;
+                if (!block.canReconstructEntries() and !block.retention_overflow) continue;
+                const detail_index = index.detail_by_command_block[block_index] orelse continue;
+                const detail_pos = index.entryIndex(details[detail_index].entry_id) orelse continue;
+                const first = first_pos[block_index] orelse continue;
+                if (first != detail_pos + 1) {
+                    index.command_block_inline_at_detail[block_index] = true;
+                    continue;
+                }
+                const last = last_pos[block_index];
+                var pos = first + 1;
+                while (pos < last) : (pos += 1) {
+                    try build_checkpoint.tick(checkpoint);
+                    const candidate = entries[pos];
+                    if (index.detailForEntry(candidate.id()) != null) {
+                        index.command_block_inline_at_detail[block_index] = true;
+                        break;
+                    }
+                    if (index.commandBlockIndexForEntry(candidate.id())) |other_block| {
+                        if (other_block != block_index) {
+                            index.command_block_inline_at_detail[block_index] = true;
+                            break;
+                        }
+                    }
+                    if (candidate == .raw_bytes and candidate.raw_bytes.class == .diff_block) {
+                        index.command_block_inline_at_detail[block_index] = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (full_diff_resolver) |resolver| {
+            if (resolver.lifecycle_for_marker != null) {
+                for (entries, 0..) |entry, entry_index| {
+                    try build_checkpoint.tick(checkpoint);
+                    const raw = switch (entry) {
+                        .raw_bytes => |value| value,
+                        else => continue,
+                    };
+                    if (raw.class != .diff_block) continue;
+                    const marker_id = diff_mod.markedDiffBlockId(raw.bytes) orelse continue;
+                    const lifecycle_id = resolver.lifecycleForMarker(marker_id) orelse continue;
+                    const owner_detail_index = index.detail_by_lifecycle.get(lifecycle_id) orelse continue;
+                    try index.diff_entry_indices_by_detail[owner_detail_index].append(alloc, entry_index);
+                    const association = try index.entryAssociation(alloc, entry.id());
+                    association.diff_owner_detail_index = owner_detail_index;
+                }
+            }
+        }
+
         return index;
     }
 
     fn deinit(self: *ProjectionSourceIndex, alloc: Allocator) void {
+        for (self.diff_entry_indices_by_detail) |*list| list.deinit(alloc);
+        alloc.free(self.diff_entry_indices_by_detail);
+        alloc.free(self.command_block_inline_at_detail);
         alloc.free(self.detail_by_command_block);
+        self.detail_by_lifecycle.deinit(alloc);
         self.command_by_lifecycle.deinit(alloc);
         self.by_entry.deinit(alloc);
         self.* = undefined;
+    }
+
+    fn entryIndex(self: *const ProjectionSourceIndex, entry_id: u32) ?usize {
+        return (self.by_entry.get(entry_id) orelse return null).entry_index;
+    }
+
+    fn detailIndexForEntry(self: *const ProjectionSourceIndex, entry_id: u32) ?usize {
+        return (self.by_entry.get(entry_id) orelse return null).detail_index;
+    }
+
+    fn commandBlockRendersInlineAtDetail(self: *const ProjectionSourceIndex, block_index: usize) bool {
+        return self.command_block_inline_at_detail[block_index];
+    }
+
+    fn diffOwnedByDetail(self: *const ProjectionSourceIndex, entry_id: u32) bool {
+        return (self.by_entry.get(entry_id) orelse return false).diff_owner_detail_index != null;
+    }
+
+    fn diffEntriesForDetailIndex(self: *const ProjectionSourceIndex, detail_index: usize) []const usize {
+        return self.diff_entry_indices_by_detail[detail_index].items;
     }
 
     fn entryAssociation(
@@ -9384,7 +9684,10 @@ const ProjectionComposeContext = struct {
         const self = fromOpaque(context);
         self.entry_index = entry_index;
         if (self.entryAction(entry) == .hide) return true;
-        if (self.source_index.renderableCommandBlockIndexForEntry(entry.id()) != null) return false;
+        if (self.source_index.diffOwnedByDetail(entry.id())) return true;
+        if (self.source_index.renderableCommandBlockIndexForEntry(entry.id())) |block_index| {
+            return self.source_index.commandBlockRendersInlineAtDetail(block_index);
+        }
         if (self.source_index.commandSourceOwned(entry.id())) return true;
         return false;
     }
@@ -9565,6 +9868,10 @@ const ProjectionComposeContext = struct {
         _ = out;
         const self = fromOpaque(context);
         std.debug.assert(self.entries[self.entry_index].id() == entry_id);
+        if (self.source_index.diffOwnedByDetail(entry_id)) return;
+        if (self.source_index.commandBlockIndexForEntry(entry_id)) |block_index| {
+            if (self.source_index.commandBlockRendersInlineAtDetail(block_index)) return;
+        }
         const renderable_command_block = self.source_index.renderableCommandBlockIndexForEntry(entry_id) != null;
         const skipped_owned_command_entry =
             !renderable_command_block and
@@ -9605,17 +9912,13 @@ const ProjectionComposeContext = struct {
         const entry = self.entries[self.entry_index];
         std.debug.assert(entry.id() == entry_id);
         if (entry == .user_turn) return self.appendPromptTime(out, entry.createdAtMs());
-        const detail = self.source_index.detailForEntry(entry_id) orelse return .{};
+        const detail_index = self.source_index.detailIndexForEntry(entry_id) orelse return .{};
         var clock_buf: [32]u8 = undefined;
         return appendDetailContent(
+            self,
             out,
-            self.builder,
-            self.entries,
-            detail,
+            detail_index,
             full_transcript_metadata.formatLineTime(&clock_buf, self.metadataCreatedAtMs(entry), self.previousTimeMs()),
-            self.source_index,
-            self.full_diff_resolver,
-            self.checkpoint,
         );
     }
 
@@ -10041,6 +10344,112 @@ fn appendCommandBlockAtEntry(
     return ends_with_newline;
 }
 
+/// Renders an entire `CommandOutputBlock` directly under its owning tool call
+/// when the block's `.command_output` entries are detached from the call's
+/// status row in `notebook.entries` (for example, pending parallel calls whose
+/// status rows were created before execution).
+fn appendOwnedCommandBlockInline(
+    context: *ProjectionComposeContext,
+    out: *std.Io.Writer.Allocating,
+    block_index: usize,
+    detail: *const ToolDetailRecord,
+) !bool {
+    const block = context.source_index.command_blocks[block_index];
+    const styles = context.builder.styles();
+    const active_partial = isActivePartialCommand(detail, block);
+    const terminal_source = !active_partial and
+        (storedResultForDetail(detail) != null or detail.result != null);
+    const has_full_in_memory = commandBlockHasFullOutputInMemory(block);
+    const stored_terminal_source = if (!active_partial) terminalStoredCommandSource(detail) else null;
+
+    context.emitted_command_blocks[block_index] = true;
+    var ends_with_newline = true;
+    const stable_count = stableCommandRecordCount(block);
+    for (block.lines.items[0..stable_count], 0..) |line, line_index| {
+        const prior_ordinal = if (line_index == 0)
+            0
+        else
+            commandLineRecordOrdinal(block, line_index - 1) +| 1;
+        const record_ordinal = commandLineRecordOrdinal(block, line_index);
+        if (record_ordinal < prior_ordinal) return error.CommandProjectionOrdinalMismatch;
+        if (terminal_source and record_ordinal > prior_ordinal) {
+            ends_with_newline = try appendDeferredCommandRange(
+                context,
+                out,
+                detail,
+                prior_ordinal,
+                record_ordinal,
+            );
+        }
+        if (!line.visible) continue;
+        std.debug.assert(out == context.builder.staticOut());
+        if (commandLineEntryId(block, line_index)) |line_entry_id| {
+            if (context.anchor_entry_id != null and context.anchor_entry_id.? == line_entry_id) {
+                try context.builder.markAnchor();
+            }
+        }
+        try context.builder.markCommandLine(detail.entry_id, record_ordinal);
+        const rendered = try command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
+            context.alloc,
+            styles,
+            line.text,
+            context.cols,
+            context.checkpoint,
+        );
+        defer context.alloc.free(rendered);
+        try out.writer.writeAll(rendered);
+        ends_with_newline = std.mem.endsWith(u8, rendered, "\n");
+    }
+
+    if (active_partial) {
+        try writeDetailLine(
+            &out.writer,
+            styles,
+            "… full output available when command finishes",
+        );
+        ends_with_newline = true;
+    } else {
+        const tail_start = if (stable_count == 0)
+            0
+        else
+            commandLineRecordOrdinal(block, stable_count - 1) +| 1;
+        var tail_end = representedCommandRecordEnd(block, stable_count);
+        if (block.retention_overflow) tail_end = @max(tail_end, block.total_lines);
+        if (terminal_source and tail_start < tail_end) {
+            ends_with_newline = try appendDeferredCommandRange(
+                context,
+                out,
+                detail,
+                tail_start,
+                tail_end,
+            );
+        }
+        if (stored_terminal_source) |stored| {
+            const complete_without_artifact = has_full_in_memory and
+                detail.command_artifact_handle == null;
+            try appendOpenEndedStoredCommandTail(
+                context,
+                stored,
+                detail.entry_id,
+                @max(tail_end, block.total_lines),
+                complete_without_artifact,
+            );
+            ends_with_newline = true;
+        }
+    }
+    if (detail.command_process_presentation) |presentation| {
+        try appendCommandProcessPresentation(
+            &out.writer,
+            context.alloc,
+            styles,
+            presentation,
+            context.cols,
+        );
+        ends_with_newline = true;
+    }
+    return ends_with_newline;
+}
+
 fn appendCommandBlockMarked(
     builder: *ProjectionBuilder,
     owner_entry_id: u32,
@@ -10200,16 +10609,6 @@ fn storedResultForDetail(detail: *const ToolDetailRecord) ?StoredResult {
         };
     }
     return null;
-}
-
-fn transcriptHasEntry(
-    entries: []const transcript_blocks.TranscriptEntry,
-    entry_id: u32,
-) bool {
-    for (entries) |entry| {
-        if (entry.id() == entry_id) return true;
-    }
-    return false;
 }
 
 fn appendTerminalSafeToolOutput(
@@ -10449,60 +10848,71 @@ fn appendFullSemanticArguments(
 
 fn detailHasAdjacentFullDiff(
     entries: []const transcript_blocks.TranscriptEntry,
-    entry_id: u32,
+    detail: *const ToolDetailRecord,
+    source_index: *const ProjectionSourceIndex,
     resolver: FullDiffResolver,
 ) bool {
-    var found_detail = false;
-    for (entries) |entry| {
-        if (!found_detail) {
-            found_detail = entry.id() == entry_id;
-            continue;
-        }
-        const raw = switch (entry) {
-            .raw_bytes => |candidate| candidate,
-            else => return false,
-        };
-        if (raw.class != .diff_block) return false;
-        const id = diff_mod.markedDiffBlockId(raw.bytes) orelse return false;
-        return resolver.full_for_marker(resolver.context, id) != null;
+    const detail_pos = source_index.entryIndex(detail.entry_id) orelse return false;
+    if (detail_pos + 1 >= entries.len) return false;
+    const next_entry = entries[detail_pos + 1];
+    const raw = switch (next_entry) {
+        .raw_bytes => |candidate| candidate,
+        else => return false,
+    };
+    if (raw.class != .diff_block) return false;
+    if (source_index.diffOwnedByDetail(next_entry.id())) return false;
+    const id = diff_mod.markedDiffBlockId(raw.bytes) orelse return false;
+    if (resolver.lifecycleForMarker(id)) |diff_lifecycle| {
+        const detail_lifecycle = detail.lifecycle_id orelse return false;
+        if (!diff_lifecycle.eql(detail_lifecycle)) return false;
     }
-    return false;
+    return resolver.full_for_marker(resolver.context, id) != null;
 }
 
 /// A tool's detail under its line: the arguments the line doesn't show, the
-/// time it happened (`clock`), then its whole result.
+/// time it happened (`clock`), its whole result, and any diff blocks owned by
+/// this call's lifecycle.
 fn appendDetailContent(
+    context: *ProjectionComposeContext,
     out: *std.Io.Writer.Allocating,
-    builder: *ProjectionBuilder,
-    entries: []const transcript_blocks.TranscriptEntry,
-    detail: *const ToolDetailRecord,
+    detail_index: usize,
     clock: ?[]const u8,
-    source_index: *const ProjectionSourceIndex,
-    full_diff_resolver: ?FullDiffResolver,
-    checkpoint: ?*BuildCheckpoint,
 ) !transcript_blocks.FullDetailAppend {
+    const builder = context.builder;
+    const entries = context.entries;
+    const source_index = context.source_index;
+    const detail = &source_index.details[detail_index];
+    const full_diff_resolver = context.full_diff_resolver;
+    const checkpoint = context.checkpoint;
     const alloc = builder.alloc;
     const styles = builder.styles();
     const command_blocks = source_index.command_blocks;
     const owned_command_block_index = source_index.commandBlockIndexForDetail(detail);
+    const inline_command_block_index: ?usize = if (owned_command_block_index) |block_index|
+        if (source_index.commandBlockRendersInlineAtDetail(block_index)) block_index else null
+    else
+        null;
     const command_block_index = if (owned_command_block_index) |block_index|
         if (command_blocks[block_index].canReconstructEntries()) block_index else null
     else
         null;
-    const deferred_command_source = if (owned_command_block_index) |block_index| blk: {
+    const deferred_command_source = if (inline_command_block_index != null)
+        false
+    else if (owned_command_block_index) |block_index| blk: {
         const block = command_blocks[block_index];
         if (block.tail_trimmed or !commandBlockHasRenderableOutput(block)) break :blk false;
         break :blk (block.canReconstructEntries() or block.retention_overflow) and
             if (commandDeferredAnchorEntryId(block)) |entry_id|
-                transcriptHasEntry(entries, entry_id)
+                source_index.entryIndex(entry_id) != null
             else
                 false;
     } else false;
+    const owned_diff_entries = source_index.diffEntriesForDetailIndex(detail_index);
     const full_diff_covers_arguments = if (full_diff_resolver) |resolver|
         (if (detail.lifecycle_id) |lifecycle_id|
             resolver.has_full_for_lifecycle(resolver.context, lifecycle_id)
         else
-            false) or detailHasAdjacentFullDiff(entries, detail.entry_id, resolver)
+            false) or detailHasAdjacentFullDiff(entries, detail, source_index, resolver)
     else
         false;
     var semantic_arguments: std.Io.Writer.Allocating = .init(alloc);
@@ -10530,158 +10940,183 @@ fn appendDetailContent(
         break :blk no_stored_command_replay and
             commandBlockHasFullOutputInMemory(block);
     } else false;
-    const stored_result = if (deferred_command_source or retained_complete_command_block)
+    const stored_result = if (deferred_command_source or inline_command_block_index != null or retained_complete_command_block)
         null
     else
         authoritative_stored_result;
-    const has_detail = has_semantic_arguments or
+    const has_pre_diff_detail = has_semantic_arguments or
         clock != null or
         stored_result != null or
         detail.result != null or
         command_block_index != null or
         active_partial or
-        deferred_command_source;
-    if (!has_detail) return .{};
+        deferred_command_source or
+        inline_command_block_index != null;
+    if (!has_pre_diff_detail and owned_diff_entries.len == 0) return .{};
 
-    try out.writer.writeByte('\n');
-    var ends_with_newline = has_semantic_arguments or clock != null;
-    if (has_semantic_arguments) try out.writer.writeAll(semantic_arguments.written());
-    if (clock) |value| try writeDetailLine(&out.writer, styles, value);
-    if (stored_result) |stored_value| {
-        var stored = stored_value;
-        stored.owner_entry_id = detail.entry_id;
-        stored.line_prefix = detail_indent;
-        if (isCapturedCommandDetail(detail) and
-            (stored.kind == .command_replay or stored.required_replay_unavailable))
-        {
-            if (owned_command_block_index) |block_index| {
-                const block = command_blocks[block_index];
-                stored.retained_command_complete = detail.command_artifact_handle == null and
-                    commandBlockHasFullOutputInMemory(block);
-            }
-            stored.retained_command_fallback = try degradedInlineCommandFallback(
-                alloc,
-                entries,
-                detail,
-                command_blocks,
-                owned_command_block_index,
-                styles,
-                builder.projection_cols,
-                checkpoint,
-            );
-        } else if (owned_command_block_index) |block_index| {
-            stored.retained_command_fallback = try retainedCommandFallback(
-                alloc,
-                entries,
-                detail,
-                command_blocks,
-                block_index,
-                styles,
-                builder.projection_cols,
-                stored.required_replay_unavailable,
-                checkpoint,
-            );
-        }
-        try builder.appendStoredResult(stored);
-        ends_with_newline = stored.kind != .tool_result;
-    } else if (deferred_command_source) {
-        ends_with_newline = true;
-    } else if (active_partial) {
-        try appendStableActiveCommandPrefix(
-            builder,
-            detail.entry_id,
-            alloc,
-            command_blocks[owned_command_block_index.?],
-            styles,
-            builder.projection_cols,
-            checkpoint,
-        );
-        ends_with_newline = true;
-    } else if (retained_complete_command_block) {
-        if (command_block_index) |block_index| {
-            ends_with_newline = try appendCommandBlockMarked(
-                builder,
-                detail.entry_id,
-                alloc,
-                command_blocks[block_index],
-                styles,
-                builder.projection_cols,
-                checkpoint,
-            );
-        }
-    } else if (detail.result) |result| {
-        if (isCapturedCommandDetail(detail)) {
-            std.debug.assert(out == builder.staticOut());
-            const parsed = try appendInlineCommandResultMarked(
-                builder,
-                detail.entry_id,
-                alloc,
-                styles,
-                result,
-                builder.projection_cols,
-                checkpoint,
-            );
-            if (!parsed) {
-                if (command_block_index != null and
-                    commandBlockHasVisibleLines(command_blocks[command_block_index.?]))
-                {
-                    _ = try appendCommandBlockMarked(
-                        builder,
-                        detail.entry_id,
-                        alloc,
-                        command_blocks[command_block_index.?],
-                        styles,
-                        builder.projection_cols,
-                        checkpoint,
-                    );
-                } else {
-                    try appendTerminalSafeToolOutputInterruptible(
-                        &out.writer,
-                        alloc,
-                        styles,
-                        tool_result_display.contentForDisplay(result),
-                        builder.projection_cols,
-                        checkpoint,
-                    );
+    var ends_with_newline = false;
+    if (has_pre_diff_detail) {
+        try out.writer.writeByte('\n');
+        ends_with_newline = has_semantic_arguments or clock != null;
+        if (has_semantic_arguments) try out.writer.writeAll(semantic_arguments.written());
+        if (clock) |value| try writeDetailLine(&out.writer, styles, value);
+        if (inline_command_block_index) |block_index| {
+            ends_with_newline = try appendOwnedCommandBlockInline(context, out, block_index, detail);
+        } else if (stored_result) |stored_value| {
+            var stored = stored_value;
+            stored.owner_entry_id = detail.entry_id;
+            stored.line_prefix = detail_indent;
+            if (isCapturedCommandDetail(detail) and
+                (stored.kind == .command_replay or stored.required_replay_unavailable))
+            {
+                if (owned_command_block_index) |block_index| {
+                    const block = command_blocks[block_index];
+                    stored.retained_command_complete = detail.command_artifact_handle == null and
+                        commandBlockHasFullOutputInMemory(block);
                 }
+                stored.retained_command_fallback = try degradedInlineCommandFallback(
+                    alloc,
+                    entries,
+                    detail,
+                    command_blocks,
+                    owned_command_block_index,
+                    styles,
+                    builder.projection_cols,
+                    checkpoint,
+                );
+            } else if (owned_command_block_index) |block_index| {
+                stored.retained_command_fallback = try retainedCommandFallback(
+                    alloc,
+                    entries,
+                    detail,
+                    command_blocks,
+                    block_index,
+                    styles,
+                    builder.projection_cols,
+                    stored.required_replay_unavailable,
+                    checkpoint,
+                );
             }
-        } else {
-            const display = tool_result_display.contentForDisplay(result);
-            try appendTerminalSafeToolOutputInterruptible(
-                &out.writer,
-                alloc,
-                styles,
-                display,
-                builder.projection_cols,
-                checkpoint,
-            );
-        }
-        ends_with_newline = true;
-    }
-    if (!deferred_command_source and stored_result == null and detail.result == null and !active_partial and !retained_complete_command_block) {
-        if (command_block_index) |block_index| {
-            ends_with_newline = try appendCommandBlockMarked(
+            try builder.appendStoredResult(stored);
+            ends_with_newline = stored.kind != .tool_result;
+        } else if (deferred_command_source) {
+            ends_with_newline = true;
+        } else if (active_partial) {
+            try appendStableActiveCommandPrefix(
                 builder,
                 detail.entry_id,
                 alloc,
-                command_blocks[block_index],
+                command_blocks[owned_command_block_index.?],
                 styles,
                 builder.projection_cols,
                 checkpoint,
-            );
-        }
-    }
-    if (!deferred_command_source) {
-        if (detail.command_process_presentation) |presentation| {
-            try appendCommandProcessPresentation(
-                &out.writer,
-                alloc,
-                styles,
-                presentation,
-                builder.projection_cols,
             );
             ends_with_newline = true;
+        } else if (retained_complete_command_block) {
+            if (command_block_index) |block_index| {
+                ends_with_newline = try appendCommandBlockMarked(
+                    builder,
+                    detail.entry_id,
+                    alloc,
+                    command_blocks[block_index],
+                    styles,
+                    builder.projection_cols,
+                    checkpoint,
+                );
+            }
+        } else if (detail.result) |result| {
+            if (isCapturedCommandDetail(detail)) {
+                std.debug.assert(out == builder.staticOut());
+                const parsed = try appendInlineCommandResultMarked(
+                    builder,
+                    detail.entry_id,
+                    alloc,
+                    styles,
+                    result,
+                    builder.projection_cols,
+                    checkpoint,
+                );
+                if (!parsed) {
+                    if (command_block_index != null and
+                        commandBlockHasVisibleLines(command_blocks[command_block_index.?]))
+                    {
+                        _ = try appendCommandBlockMarked(
+                            builder,
+                            detail.entry_id,
+                            alloc,
+                            command_blocks[command_block_index.?],
+                            styles,
+                            builder.projection_cols,
+                            checkpoint,
+                        );
+                    } else {
+                        try appendTerminalSafeToolOutputInterruptible(
+                            &out.writer,
+                            alloc,
+                            styles,
+                            tool_result_display.contentForDisplay(result),
+                            builder.projection_cols,
+                            checkpoint,
+                        );
+                    }
+                }
+            } else {
+                const display = tool_result_display.contentForDisplay(result);
+                try appendTerminalSafeToolOutputInterruptible(
+                    &out.writer,
+                    alloc,
+                    styles,
+                    display,
+                    builder.projection_cols,
+                    checkpoint,
+                );
+            }
+            ends_with_newline = true;
         }
+        if (inline_command_block_index == null and !deferred_command_source and stored_result == null and detail.result == null and !active_partial and !retained_complete_command_block) {
+            if (command_block_index) |block_index| {
+                ends_with_newline = try appendCommandBlockMarked(
+                    builder,
+                    detail.entry_id,
+                    alloc,
+                    command_blocks[block_index],
+                    styles,
+                    builder.projection_cols,
+                    checkpoint,
+                );
+            }
+        }
+        if (inline_command_block_index == null and !deferred_command_source) {
+            if (detail.command_process_presentation) |presentation| {
+                try appendCommandProcessPresentation(
+                    &out.writer,
+                    alloc,
+                    styles,
+                    presentation,
+                    builder.projection_cols,
+                );
+                ends_with_newline = true;
+            }
+        }
+    }
+
+    for (owned_diff_entries) |diff_entry_index| {
+        const diff_entry = entries[diff_entry_index];
+        const diff_bytes = context.diffForEntry(diff_entry) orelse continue;
+        try out.writer.splatByteAll('\n', if (ends_with_newline) 1 else 2);
+        try builder.markEntryWithCommandLine(diff_entry.id(), null);
+        if (context.anchor_entry_id != null and context.anchor_entry_id.? == diff_entry.id()) {
+            try builder.markAnchor();
+        }
+        const reflowed = try transcript_blocks.reflowDiffBlockInterruptible(
+            alloc,
+            diff_bytes,
+            context.cols,
+            checkpoint,
+        );
+        defer alloc.free(reflowed);
+        try out.writer.writeAll(reflowed);
+        ends_with_newline = std.mem.endsWith(u8, reflowed, "\n");
     }
     return .{ .attached = true, .ends_with_newline = ends_with_newline };
 }
@@ -12595,7 +13030,7 @@ test "projection source index skips invisible command lines when assigning comma
     defer details[0].deinit(alloc);
     const blocks = [_]command_output_runtime.CommandOutputBlock{block};
 
-    var index = try ProjectionSourceIndex.build(alloc, &details, &blocks, null);
+    var index = try ProjectionSourceIndex.build(alloc, &entries, &details, &blocks, null, null);
     defer index.deinit(alloc);
     try std.testing.expectEqual(
         @as(?transcript_presentation.CommandLineBookmark, .{ .owner_entry_id = 7, .record_ordinal = 1 }),
@@ -13485,5 +13920,509 @@ test "full projection shows a fetch's URL, its own or a toolbox run's, without a
         try std.testing.expect(std.mem.find(u8, painted, "url: ") == null);
         // The record still holds the call's own arguments.
         try std.testing.expect(std.mem.find(u8, details[0].arguments_json.?, url) != null);
+    }
+}
+
+test "full projection attributes parallel shell outputs and exit codes to each call in call order" {
+    const alloc = std.testing.allocator;
+    const styles: transcript_blocks.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    const live_entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 10, .created_at_ms = 0, .bytes = @constCast("● Ran echo OUT-ZERO\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 11, .created_at_ms = 0, .bytes = @constCast("● Exited 1 echo OUT-ONE; exit 1\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 12, .created_at_ms = 0, .bytes = @constCast("● Exited 2 echo OUT-TWO; exit 2\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 13, .created_at_ms = 0, .bytes = @constCast("│ OUT-ZERO\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 14, .created_at_ms = 0, .bytes = @constCast("│ OUT-ONE\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 15, .created_at_ms = 0, .bytes = @constCast("│ OUT-TWO\n"), .class = .command_output } },
+    };
+    const resumed_entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 10, .created_at_ms = 0, .bytes = @constCast("● Ran echo OUT-ZERO\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 13, .created_at_ms = 0, .bytes = @constCast("│ OUT-ZERO\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 11, .created_at_ms = 0, .bytes = @constCast("● Exited 1 echo OUT-ONE; exit 1\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 14, .created_at_ms = 0, .bytes = @constCast("│ OUT-ONE\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 12, .created_at_ms = 0, .bytes = @constCast("● Exited 2 echo OUT-TWO; exit 2\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 15, .created_at_ms = 0, .bytes = @constCast("│ OUT-TWO\n"), .class = .command_output } },
+    };
+
+    var blocks = [_]command_output_runtime.CommandOutputBlock{
+        .{ .entry_id = 13, .lifecycle_id = .{ .turn_id = 7, .step_id = 1, .call_id = try alloc.dupe(u8, "call-0") } },
+        .{ .entry_id = 14, .lifecycle_id = .{ .turn_id = 7, .step_id = 1, .call_id = try alloc.dupe(u8, "call-1") } },
+        .{ .entry_id = 15, .lifecycle_id = .{ .turn_id = 7, .step_id = 1, .call_id = try alloc.dupe(u8, "call-2") } },
+    };
+    defer for (&blocks) |*block| block.deinit(alloc);
+    try blocks[0].live_entry_ids.append(alloc, 13);
+    try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "OUT-ZERO"), .record_ordinal = 0, .entry_id = 13, .terminated = true });
+    blocks[0].total_lines = 1;
+    try blocks[1].live_entry_ids.append(alloc, 14);
+    try blocks[1].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "OUT-ONE"), .record_ordinal = 0, .entry_id = 14, .terminated = true });
+    blocks[1].total_lines = 1;
+    try blocks[2].live_entry_ids.append(alloc, 15);
+    try blocks[2].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "OUT-TWO"), .record_ordinal = 0, .entry_id = 15, .terminated = true });
+    blocks[2].total_lines = 1;
+
+    var details = [_]ToolDetailRecord{
+        .{
+            .entry_id = 10,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .lifecycle_id = .{ .turn_id = 7, .step_id = 1, .call_id = try alloc.dupe(u8, "call-0") },
+            .command_output_entry_id = 13,
+            .outcome = .completed,
+        },
+        .{
+            .entry_id = 11,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .lifecycle_id = .{ .turn_id = 7, .step_id = 1, .call_id = try alloc.dupe(u8, "call-1") },
+            .command_output_entry_id = 14,
+            .command_process_presentation = .{ .exit_code = 1 },
+            .outcome = .failed,
+        },
+        .{
+            .entry_id = 12,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .lifecycle_id = .{ .turn_id = 7, .step_id = 1, .call_id = try alloc.dupe(u8, "call-2") },
+            .command_output_entry_id = 15,
+            .command_process_presentation = .{ .exit_code = 2 },
+            .outcome = .failed,
+        },
+    };
+    defer for (&details) |*detail| detail.deinit(alloc);
+
+    var live_proj = try buildProjection(alloc, &live_entries, &details, &blocks, styles, 80, null);
+    defer live_proj.deinit(alloc);
+    const live_out = try paintProjectionRowsForTest(alloc, &live_proj, 80);
+    defer alloc.free(live_out);
+
+    var resumed_proj = try buildProjection(alloc, &resumed_entries, &details, &blocks, styles, 80, null);
+    defer resumed_proj.deinit(alloc);
+    const resumed_out = try paintProjectionRowsForTest(alloc, &resumed_proj, 80);
+    defer alloc.free(resumed_out);
+
+    errdefer std.debug.print("LIVE:\n{s}\nRESUMED:\n{s}\n", .{ live_out, resumed_out });
+    const h0 = std.mem.find(u8, live_out, "● Ran echo OUT-ZERO") orelse return error.TestExpectedHeader0;
+    const o0 = std.mem.find(u8, live_out, "    OUT-ZERO") orelse return error.TestExpectedOut0;
+    const h1 = std.mem.find(u8, live_out, "● Exited 1 echo OUT-ONE; exit 1") orelse return error.TestExpectedHeader1;
+    const o1 = std.mem.find(u8, live_out, "    OUT-ONE") orelse return error.TestExpectedOut1;
+    const e1 = std.mem.find(u8, live_out, "    exit code 1") orelse return error.TestExpectedExit1;
+    const h2 = std.mem.find(u8, live_out, "● Exited 2 echo OUT-TWO; exit 2") orelse return error.TestExpectedHeader2;
+    const o2 = std.mem.find(u8, live_out, "    OUT-TWO") orelse return error.TestExpectedOut2;
+    const e2 = std.mem.find(u8, live_out, "    exit code 2") orelse return error.TestExpectedExit2;
+    try std.testing.expect(h0 < o0 and o0 < h1);
+    try std.testing.expect(h1 < o1 and o1 < e1 and e1 < h2);
+    try std.testing.expect(h2 < o2 and o2 < e2);
+    try std.testing.expectEqualStrings(resumed_out, live_out);
+}
+
+test "full projection attributes live edit diffs to their own file header and preserves following call arguments" {
+    const alloc = std.testing.allocator;
+    const styles: transcript_blocks.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    const preview_a = try diff_mod.wrapWithMarkers(alloc, 201, "  │ 1 - old a\n  │ 1 + new a\n");
+    defer alloc.free(preview_a);
+    const preview_b = try diff_mod.wrapWithMarkers(alloc, 202, "  │ 1 - old b\n  │ 1 + new b\n");
+    defer alloc.free(preview_b);
+
+    const Resolver = struct {
+        const full_a = "  │ 1 - old a\n  │ 1 + FULL_DIFF_A\n";
+        const full_b = "  │ 1 - old b\n  │ 1 + FULL_DIFF_B\n";
+
+        fn fullForMarker(_: *anyopaque, id: u32) ?[]const u8 {
+            return switch (id) {
+                201 => full_a,
+                202 => full_b,
+                else => null,
+            };
+        }
+
+        fn hasFullForLifecycle(_: *anyopaque, lifecycle_id: types.ToolLifecycleId) bool {
+            return lifecycle_id.turn_id == 9 and lifecycle_id.step_id == 1 and
+                (std.mem.eql(u8, lifecycle_id.call_id, "edit-a") or
+                    std.mem.eql(u8, lifecycle_id.call_id, "edit-b"));
+        }
+
+        fn lifecycleForMarker(_: *anyopaque, id: u32) ?types.ToolLifecycleId {
+            return switch (id) {
+                201 => .{ .turn_id = 9, .step_id = 1, .call_id = "edit-a" },
+                202 => .{ .turn_id = 9, .step_id = 1, .call_id = "edit-b" },
+                else => null,
+            };
+        }
+    };
+    var resolver_ctx: u8 = 0;
+    const resolver: FullDiffResolver = .{
+        .context = &resolver_ctx,
+        .full_for_marker = Resolver.fullForMarker,
+        .has_full_for_lifecycle = Resolver.hasFullForLifecycle,
+        .lifecycle_for_marker = Resolver.lifecycleForMarker,
+    };
+
+    // (b1) edit a.txt then edit b.txt
+    {
+        const live_entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("● Edited a.txt +1 / -1\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .created_at_ms = 0, .bytes = @constCast("● Edited b.txt +1 / -1\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .created_at_ms = 0, .bytes = preview_a, .class = .diff_block } },
+            .{ .raw_bytes = .{ .id = 4, .created_at_ms = 0, .bytes = preview_b, .class = .diff_block } },
+        };
+        const resumed_entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("● Edited a.txt +1 / -1\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .created_at_ms = 0, .bytes = preview_a, .class = .diff_block } },
+            .{ .raw_bytes = .{ .id = 2, .created_at_ms = 0, .bytes = @constCast("● Edited b.txt +1 / -1\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 4, .created_at_ms = 0, .bytes = preview_b, .class = .diff_block } },
+        };
+        var details = [_]ToolDetailRecord{
+            .{
+                .entry_id = 1,
+                .tool_name = try alloc.dupe(u8, "edit_file"),
+                .arguments_json = try alloc.dupe(u8, "{\"path\":\"a.txt\",\"old_string\":\"old a\",\"new_string\":\"new a\"}"),
+                .lifecycle_id = .{ .turn_id = 9, .step_id = 1, .call_id = try alloc.dupe(u8, "edit-a") },
+                .outcome = .completed,
+            },
+            .{
+                .entry_id = 2,
+                .tool_name = try alloc.dupe(u8, "edit_file"),
+                .arguments_json = try alloc.dupe(u8, "{\"path\":\"b.txt\",\"old_string\":\"old b\",\"new_string\":\"new b\"}"),
+                .lifecycle_id = .{ .turn_id = 9, .step_id = 1, .call_id = try alloc.dupe(u8, "edit-b") },
+                .outcome = .completed,
+            },
+        };
+        defer for (&details) |*detail| detail.deinit(alloc);
+
+        var live_proj = try buildProjectionWithResolver(alloc, &live_entries, &details, &.{}, styles, 80, null, resolver);
+        defer live_proj.deinit(alloc);
+        const live_meas = try measureProjection(alloc, &live_proj, null, 80);
+        const live_out = try renderProjectionViewportSource(alloc, &live_proj, null, 80, @intCast(live_meas.total_rows), 0);
+        defer alloc.free(live_out);
+
+        var resumed_proj = try buildProjectionWithResolver(alloc, &resumed_entries, &details, &.{}, styles, 80, null, resolver);
+        defer resumed_proj.deinit(alloc);
+        const resumed_meas = try measureProjection(alloc, &resumed_proj, null, 80);
+        const resumed_out = try renderProjectionViewportSource(alloc, &resumed_proj, null, 80, @intCast(resumed_meas.total_rows), 0);
+        defer alloc.free(resumed_out);
+
+        errdefer std.debug.print("EDIT+EDIT LIVE:\n{s}\nRESUMED:\n{s}\n", .{ live_out, resumed_out });
+        const ha = std.mem.find(u8, live_out, "● Edited a.txt") orelse return error.TestExpectedHeaderA;
+        const da = std.mem.find(u8, live_out, "FULL_DIFF_A") orelse return error.TestExpectedDiffA;
+        const hb = std.mem.find(u8, live_out, "● Edited b.txt") orelse return error.TestExpectedHeaderB;
+        const db = std.mem.find(u8, live_out, "FULL_DIFF_B") orelse return error.TestExpectedDiffB;
+        try std.testing.expect(ha < da and da < hb and hb < db);
+        try std.testing.expectEqualStrings(resumed_out, live_out);
+    }
+
+    // (b2) edit a.txt then read b.txt (with arguments on b.txt that must not be suppressed)
+    {
+        const live_entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("● Edited a.txt +1 / -1\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .created_at_ms = 0, .bytes = @constCast("● Read b.txt\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .created_at_ms = 0, .bytes = preview_a, .class = .diff_block } },
+        };
+        const resumed_entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("● Edited a.txt +1 / -1\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .created_at_ms = 0, .bytes = preview_a, .class = .diff_block } },
+            .{ .raw_bytes = .{ .id = 2, .created_at_ms = 0, .bytes = @constCast("● Read b.txt\n"), .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            .{
+                .entry_id = 1,
+                .tool_name = try alloc.dupe(u8, "edit_file"),
+                .arguments_json = try alloc.dupe(u8, "{\"path\":\"a.txt\",\"old_string\":\"old a\",\"new_string\":\"new a\"}"),
+                .lifecycle_id = .{ .turn_id = 9, .step_id = 1, .call_id = try alloc.dupe(u8, "edit-a") },
+                .outcome = .completed,
+            },
+            .{
+                .entry_id = 2,
+                .tool_name = try alloc.dupe(u8, "read_file"),
+                .arguments_json = try alloc.dupe(u8, "{\"path\":\"b.txt\",\"start_line\":2,\"line_count\":5}"),
+                .result = try alloc.dupe(u8, "<path>b.txt</path>\n<content>\n2\tb two\n</content>"),
+                .lifecycle_id = .{ .turn_id = 9, .step_id = 1, .call_id = try alloc.dupe(u8, "read-b") },
+                .outcome = .completed,
+            },
+        };
+        defer for (&details) |*detail| detail.deinit(alloc);
+
+        var live_proj = try buildProjectionWithResolver(alloc, &live_entries, &details, &.{}, styles, 80, null, resolver);
+        defer live_proj.deinit(alloc);
+        const live_meas = try measureProjection(alloc, &live_proj, null, 80);
+        const live_out = try renderProjectionViewportSource(alloc, &live_proj, null, 80, @intCast(live_meas.total_rows), 0);
+        defer alloc.free(live_out);
+
+        var resumed_proj = try buildProjectionWithResolver(alloc, &resumed_entries, &details, &.{}, styles, 80, null, resolver);
+        defer resumed_proj.deinit(alloc);
+        const resumed_meas = try measureProjection(alloc, &resumed_proj, null, 80);
+        const resumed_out = try renderProjectionViewportSource(alloc, &resumed_proj, null, 80, @intCast(resumed_meas.total_rows), 0);
+        defer alloc.free(resumed_out);
+
+        errdefer std.debug.print("EDIT+READ LIVE:\n{s}\nRESUMED:\n{s}\n", .{ live_out, resumed_out });
+        const ha = std.mem.find(u8, live_out, "● Edited a.txt") orelse return error.TestExpectedHeaderA;
+        const da = std.mem.find(u8, live_out, "FULL_DIFF_A") orelse return error.TestExpectedDiffA;
+        const hb = std.mem.find(u8, live_out, "● Read b.txt") orelse return error.TestExpectedHeaderB;
+        const arg_b = std.mem.find(u8, live_out, "start_line: 2") orelse return error.TestExpectedReadBArg;
+        const res_b = std.mem.find(u8, live_out, "b two") orelse return error.TestExpectedReadBBody;
+        try std.testing.expect(ha < da and da < hb and hb < arg_b and arg_b < res_b);
+        try std.testing.expectEqualStrings(resumed_out, live_out);
+    }
+}
+
+test "full projection attributes interleaved parallel shells, cancelled calls, and mixed edits in call order" {
+    const alloc = std.testing.allocator;
+    const styles: transcript_blocks.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    const preview_edit = try diff_mod.wrapWithMarkers(alloc, 301, "  │ 1 - before\n  │ 1 + after\n");
+    defer alloc.free(preview_edit);
+
+    const Resolver = struct {
+        const full_edit = "  │ 1 - before\n  │ 1 + FULL_MIXED_DIFF\n";
+
+        fn fullForMarker(_: *anyopaque, id: u32) ?[]const u8 {
+            return if (id == 301) full_edit else null;
+        }
+
+        fn hasFullForLifecycle(_: *anyopaque, lifecycle_id: types.ToolLifecycleId) bool {
+            return lifecycle_id.turn_id == 12 and lifecycle_id.step_id == 2 and
+                std.mem.eql(u8, lifecycle_id.call_id, "mixed-edit");
+        }
+
+        fn lifecycleForMarker(_: *anyopaque, id: u32) ?types.ToolLifecycleId {
+            return if (id == 301) .{ .turn_id = 12, .step_id = 2, .call_id = "mixed-edit" } else null;
+        }
+    };
+    var resolver_ctx: u8 = 0;
+    const resolver: FullDiffResolver = .{
+        .context = &resolver_ctx,
+        .full_for_marker = Resolver.fullForMarker,
+        .has_full_for_lifecycle = Resolver.hasFullForLifecycle,
+        .lifecycle_for_marker = Resolver.lifecycleForMarker,
+    };
+
+    // Live order: all 4 status rows precede interleaved command output and trailing diff block.
+    const live_entries = [_]transcript_blocks.TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = @constCast("● Ran cmd-one\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .created_at_ms = 0, .bytes = @constCast("● Edited notes.txt +1 / -1\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .created_at_ms = 0, .bytes = @constCast("● Cancelled cmd-cancelled\n"), .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .created_at_ms = 0, .bytes = @constCast("● Exited 3 cmd-two\n"), .class = .tool_status } },
+        // Interleaved: cmd-two line 0, cmd-one line 0, cmd-cancelled partial, cmd-one line 1, diff, cmd-two line 1.
+        .{ .raw_bytes = .{ .id = 5, .created_at_ms = 0, .bytes = @constCast("│ TWO_A\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 6, .created_at_ms = 0, .bytes = @constCast("│ ONE_A\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 7, .created_at_ms = 0, .bytes = @constCast("│ CANCEL_PARTIAL\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 8, .created_at_ms = 0, .bytes = @constCast("│ ONE_B\n"), .class = .command_output } },
+        .{ .raw_bytes = .{ .id = 9, .created_at_ms = 0, .bytes = preview_edit, .class = .diff_block } },
+        .{ .raw_bytes = .{ .id = 10, .created_at_ms = 0, .bytes = @constCast("│ TWO_B\n"), .class = .command_output } },
+    };
+
+    var blocks = [_]command_output_runtime.CommandOutputBlock{
+        .{ .entry_id = 6, .lifecycle_id = .{ .turn_id = 12, .step_id = 2, .call_id = try alloc.dupe(u8, "cmd-1") } },
+        .{ .entry_id = 7, .lifecycle_id = .{ .turn_id = 12, .step_id = 2, .call_id = try alloc.dupe(u8, "cmd-cancel") } },
+        .{ .entry_id = 5, .lifecycle_id = .{ .turn_id = 12, .step_id = 2, .call_id = try alloc.dupe(u8, "cmd-2") } },
+    };
+    defer for (&blocks) |*block| block.deinit(alloc);
+    try blocks[0].live_entry_ids.appendSlice(alloc, &.{ 6, 8 });
+    try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "ONE_A"), .record_ordinal = 0, .entry_id = 6, .terminated = true });
+    try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "ONE_B"), .record_ordinal = 1, .entry_id = 8, .terminated = true });
+    blocks[0].total_lines = 2;
+
+    try blocks[1].live_entry_ids.append(alloc, 7);
+    try blocks[1].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "CANCEL_PARTIAL"), .record_ordinal = 0, .entry_id = 7, .terminated = true });
+    blocks[1].total_lines = 1;
+
+    try blocks[2].live_entry_ids.appendSlice(alloc, &.{ 5, 10 });
+    try blocks[2].lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "TWO_A"), .record_ordinal = 0, .entry_id = 5, .terminated = true });
+    try blocks[2].lines.append(alloc, .{ .stream = .stderr, .text = try alloc.dupe(u8, "TWO_B"), .record_ordinal = 1, .entry_id = 10, .terminated = true });
+    blocks[2].total_lines = 2;
+
+    var details = [_]ToolDetailRecord{
+        .{
+            .entry_id = 1,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .lifecycle_id = .{ .turn_id = 12, .step_id = 2, .call_id = try alloc.dupe(u8, "cmd-1") },
+            .command_output_entry_id = 6,
+            .outcome = .completed,
+        },
+        .{
+            .entry_id = 2,
+            .tool_name = try alloc.dupe(u8, "edit_file"),
+            .arguments_json = try alloc.dupe(u8, "{\"path\":\"notes.txt\",\"old_string\":\"before\",\"new_string\":\"after\"}"),
+            .lifecycle_id = .{ .turn_id = 12, .step_id = 2, .call_id = try alloc.dupe(u8, "mixed-edit") },
+            .outcome = .completed,
+        },
+        .{
+            .entry_id = 3,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .lifecycle_id = .{ .turn_id = 12, .step_id = 2, .call_id = try alloc.dupe(u8, "cmd-cancel") },
+            .command_output_entry_id = 7,
+            .outcome = .cancelled,
+        },
+        .{
+            .entry_id = 4,
+            .tool_name = try alloc.dupe(u8, "shell"),
+            .captured_command = true,
+            .activity_kind = .command,
+            .lifecycle_id = .{ .turn_id = 12, .step_id = 2, .call_id = try alloc.dupe(u8, "cmd-2") },
+            .command_output_entry_id = 5,
+            .command_process_presentation = .{ .exit_code = 3 },
+            .outcome = .failed,
+        },
+    };
+    defer for (&details) |*detail| detail.deinit(alloc);
+
+    var proj = try buildProjectionWithResolver(alloc, &live_entries, &details, &blocks, styles, 80, null, resolver);
+    defer proj.deinit(alloc);
+    const out = try paintProjectionRowsForTest(alloc, &proj, 80);
+    defer alloc.free(out);
+    errdefer std.debug.print("MIXED:\n{s}\n", .{out});
+
+    const h1 = std.mem.find(u8, out, "● Ran cmd-one") orelse return error.TestExpectedH1;
+    const o1a = std.mem.find(u8, out, "ONE_A") orelse return error.TestExpectedO1A;
+    const o1b = std.mem.find(u8, out, "ONE_B") orelse return error.TestExpectedO1B;
+    const he = std.mem.find(u8, out, "● Edited notes.txt") orelse return error.TestExpectedHE;
+    const de = std.mem.find(u8, out, "FULL_MIXED_DIFF") orelse return error.TestExpectedDE;
+    const hc = std.mem.find(u8, out, "● Cancelled cmd-cancelled") orelse return error.TestExpectedHC;
+    const oc = std.mem.find(u8, out, "CANCEL_PARTIAL") orelse return error.TestExpectedOC;
+    const h2 = std.mem.find(u8, out, "● Exited 3 cmd-two") orelse return error.TestExpectedH2;
+    const o2a = std.mem.find(u8, out, "TWO_A") orelse return error.TestExpectedO2A;
+    const o2b = std.mem.find(u8, out, "TWO_B") orelse return error.TestExpectedO2B;
+    const e2 = std.mem.find(u8, out, "exit code 3") orelse return error.TestExpectedE2;
+    try std.testing.expect(h1 < o1a and o1a < o1b and o1b < he);
+    try std.testing.expect(he < de and de < hc);
+    try std.testing.expect(hc < oc and oc < h2);
+    try std.testing.expect(h2 < o2a and o2a < o2b and o2b < e2);
+}
+
+test "Ctrl+O unknown tool call orders by step_order instead of late notebook entry position" {
+    const alloc = std.testing.allocator;
+    const styles = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    // Case 1: u1 (ord 0), u3 (ord 2), u4 (ord 3) had provisional rows created
+    // first, followed by u3's command output and late prose, and then u2
+    // (unknown tool, ord 1) appended last when the step ran.
+    {
+        var entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = @constCast("● Couldn't run shell\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = @constCast("● Exited 1 echo VALID-1; exit 1\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = @constCast("● Exited 3 echo VALID-2; exit 3\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 4, .bytes = @constCast("VALID-1\n"), .class = .command_output } },
+            .{ .raw_bytes = .{ .id = 5, .bytes = @constCast("FINAL_PROSE\n"), .class = .unknown_raw } },
+            .{ .raw_bytes = .{ .id = 6, .bytes = @constCast("● Couldn't run no_such_tool\n"), .class = .tool_status } },
+        };
+        var block = command_output_runtime.CommandOutputBlock{
+            .lifecycle_id = .{ .turn_id = 1, .step_id = 1, .call_id = try alloc.dupe(u8, "u3") },
+            .entry_id = 4,
+        };
+        defer block.deinit(alloc);
+        try block.live_entry_ids.append(alloc, 4);
+        try block.lines.append(alloc, .{ .stream = .stdout, .text = try alloc.dupe(u8, "VALID-1"), .record_ordinal = 0, .entry_id = 4, .terminated = true });
+        block.total_lines = 1;
+        const blocks = [_]command_output_runtime.CommandOutputBlock{block};
+
+        var details = [_]ToolDetailRecord{
+            .{
+                .entry_id = 1,
+                .tool_name = try alloc.dupe(u8, "shell"),
+                .outcome = .failed,
+                .step_order = .{ .step_id = 1, .ordinal = 0 },
+            },
+            .{
+                .entry_id = 2,
+                .tool_name = try alloc.dupe(u8, "shell"),
+                .captured_command = true,
+                .activity_kind = .command,
+                .lifecycle_id = .{ .turn_id = 1, .step_id = 1, .call_id = try alloc.dupe(u8, "u3") },
+                .command_output_entry_id = 4,
+                .command_process_presentation = .{ .exit_code = 1 },
+                .outcome = .failed,
+                .step_order = .{ .step_id = 1, .ordinal = 2 },
+            },
+            .{
+                .entry_id = 3,
+                .tool_name = try alloc.dupe(u8, "shell"),
+                .outcome = .failed,
+                .step_order = .{ .step_id = 1, .ordinal = 3 },
+            },
+            .{
+                .entry_id = 6,
+                .tool_name = try alloc.dupe(u8, "no_such_tool"),
+                .outcome = .failed,
+                .result = try alloc.dupe(u8, "Unsupported tool: no_such_tool"),
+                .step_order = .{ .step_id = 1, .ordinal = 1 },
+            },
+        };
+        defer for (&details) |*d| d.deinit(alloc);
+
+        var proj = try buildProjection(alloc, &entries, &details, &blocks, styles, 80, null);
+        defer proj.deinit(alloc);
+        const out = try paintProjectionRowsForTest(alloc, &proj, 80);
+        defer alloc.free(out);
+        errdefer std.debug.print("CTRL+O ORDER:\n{s}\n", .{out});
+
+        const h1 = std.mem.find(u8, out, "● Couldn't run shell") orelse return error.TestExpectedH1;
+        const h2 = std.mem.find(u8, out, "● Couldn't run no_such_tool") orelse return error.TestExpectedH2;
+        const h2_err = std.mem.find(u8, out, "Unsupported tool: no_such_tool") orelse return error.TestExpectedH2Err;
+        const h3 = std.mem.find(u8, out, "● Exited 1 echo VALID-1; exit 1") orelse return error.TestExpectedH3;
+        const h3_out = std.mem.find(u8, out, "VALID-1") orelse return error.TestExpectedH3Out;
+        const h3_exit = std.mem.find(u8, out, "exit code 1") orelse return error.TestExpectedH3Exit;
+        const h4 = std.mem.find(u8, out, "● Exited 3 echo VALID-2; exit 3") orelse return error.TestExpectedH4;
+        const prose = std.mem.find(u8, out, "FINAL_PROSE") orelse return error.TestExpectedProse;
+        try std.testing.expect(h1 < h2 and h2 < h2_err and h2_err < h3);
+        try std.testing.expect(h3 < h3_out and h3_out < h3_exit and h3_exit < h4);
+        try std.testing.expect(h4 < prose);
+    }
+
+    // Case 2: Two interleaved unknown tools (ordinals 0 and 2) appended after provisional calls (ordinals 1 and 3).
+    {
+        var entries = [_]transcript_blocks.TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 10, .bytes = @constCast("● Ran first_known\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 11, .bytes = @constCast("● Ran second_known\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 12, .bytes = @constCast("● Couldn't run unk_zero\n"), .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 13, .bytes = @constCast("● Couldn't run unk_two\n"), .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            .{ .entry_id = 10, .tool_name = try alloc.dupe(u8, "shell"), .outcome = .completed, .step_order = .{ .step_id = 2, .ordinal = 1 } },
+            .{ .entry_id = 11, .tool_name = try alloc.dupe(u8, "shell"), .outcome = .completed, .step_order = .{ .step_id = 2, .ordinal = 3 } },
+            .{ .entry_id = 12, .tool_name = try alloc.dupe(u8, "unk_zero"), .outcome = .failed, .step_order = .{ .step_id = 2, .ordinal = 0 } },
+            .{ .entry_id = 13, .tool_name = try alloc.dupe(u8, "unk_two"), .outcome = .failed, .step_order = .{ .step_id = 2, .ordinal = 2 } },
+        };
+        defer for (&details) |*d| d.deinit(alloc);
+
+        var proj = try buildProjection(alloc, &entries, &details, &.{}, styles, 80, null);
+        defer proj.deinit(alloc);
+        const out = try paintProjectionRowsForTest(alloc, &proj, 80);
+        defer alloc.free(out);
+        errdefer std.debug.print("INTERLEAVED:\n{s}\n", .{out});
+
+        const p0 = std.mem.find(u8, out, "● Couldn't run unk_zero") orelse return error.TestExpectedP0;
+        const p1 = std.mem.find(u8, out, "● Ran first_known") orelse return error.TestExpectedP1;
+        const p2 = std.mem.find(u8, out, "● Couldn't run unk_two") orelse return error.TestExpectedP2;
+        const p3 = std.mem.find(u8, out, "● Ran second_known") orelse return error.TestExpectedP3;
+        try std.testing.expect(p0 < p1 and p1 < p2 and p2 < p3);
     }
 }

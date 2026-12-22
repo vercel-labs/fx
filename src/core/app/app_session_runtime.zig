@@ -3526,6 +3526,21 @@ pub fn Runtime(comptime App: type) type {
             return saver.takeOpenedInputs();
         }
 
+        /// Milliseconds until `collectDraft` has work to do, or null when the
+        /// loop can sleep. Mirrors `collectDraft`'s guards so the loop never
+        /// polls with a 0 ms timeout when no save can start, such as while a
+        /// secret entry holds the composer or after a move fails (R3.9).
+        pub fn draftWakeMs(app: *App, now_ms: i64) ?i32 {
+            if (comptime !keepsDrafts()) return null;
+            const agent = &app.main_agent;
+            const v2 = agent.session_persistence.v2 orelse return null;
+            const saver = &agent.session_persistence.draft;
+            if (saver.busy()) return saver.wakeMs(now_ms);
+            if (saver.bindsAnother(v2.draftKey())) return null;
+            if (ownDraftHolder(app) == null) return null;
+            return saver.wakeMs(now_ms);
+        }
+
         /// Keeps the main conversation's unsent text in its session's draft
         /// file, off the input path (`draft_saver.zig`), and puts a kept
         /// draft back in the box once its session opens. Only the window
@@ -3565,6 +3580,7 @@ pub fn Runtime(comptime App: type) type {
             if (saver.needsNote(revision)) {
                 const draft = own_draft.read(app.alloc, holder) catch |err| {
                     debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                    if (saver.saveDue(now_ms)) saver.noteReadFailed();
                     return;
                 };
                 defer draft.deinit(app.alloc);
@@ -3573,6 +3589,7 @@ pub fn Runtime(comptime App: type) type {
             if (!saver.saveDue(now_ms)) return;
             const draft = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                saver.noteReadFailed();
                 return;
             };
             defer draft.deinit(app.alloc);
@@ -4675,6 +4692,7 @@ pub fn Runtime(comptime App: type) type {
                 );
             } else if (task.failure) |err| {
                 if (picker.load_state != .ready) picker.load_state = .failed;
+                picker.enter_while_loading = false;
                 // A Load more that waited on this listing ends with it, so
                 // the person can ask again.
                 picker.loading_more = false;
@@ -6371,15 +6389,21 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn suspendToJobControl(app: *App, footer_rows: u16) !void {
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
-                app.terminal_input_runtime.paste_events_enabled
+                app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
                 true;
+            const resume_cursor = if (comptime @hasField(App, "terminal_input_runtime") and
+                @hasField(@FieldType(App, "terminal_input_runtime"), "terminal_launch_cursor"))
+                &app.terminal_input_runtime.terminal_launch_cursor
+            else
+                null;
             return app_lifecycle.suspendToJobControl(
                 &app.terminal,
                 &app.shell,
                 &app.metrics,
                 footer_rows,
                 paste_events_enabled,
+                resume_cursor,
             );
         }
 
@@ -7563,7 +7587,9 @@ pub fn Runtime(comptime App: type) type {
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
                         try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant) |assistant| {
-                            if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
+                            if (assistant.len > 0 and !isDuplicatedInterruptedStepAssistant(entry, final_calls)) {
+                                try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
+                            }
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
                         var wrote_cancelled_call = false;
@@ -7710,6 +7736,27 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.tool_identities.remember(std.heap.c_allocator, session, alias, identity) catch |err| {
                 debug_trace.logf("session", "MCP tool identity not recorded for resume tool={s} err={s}", .{ alias, @errorName(err) });
             };
+        }
+
+        /// Sessions saved before mid-step cancel stopped copying the current
+        /// step's prose onto `interrupted.assistant` carry that prose twice: on
+        /// the last `tool_step` and again on `interrupted.assistant` before the
+        /// cancelled call. Skip the duplicate on resume without rewriting the
+        /// saved log (R3.5).
+        fn isDuplicatedInterruptedStepAssistant(
+            entry: types.InterruptedHistoryTurn,
+            final_calls: full_transcript_metadata.StepCalls,
+        ) bool {
+            const assistant = entry.assistant orelse return false;
+            if (assistant.len == 0 or entry.tool_call == null) return false;
+            if (entry.execution.tool_steps.len == 0) return false;
+            if (final_calls.all.len > 0) return false;
+            for (entry.execution.steering) |steering| {
+                if (steering.after_tool_step_count >= entry.execution.tool_steps.len) return false;
+            }
+            const last_step = entry.execution.tool_steps[entry.execution.tool_steps.len - 1];
+            const step_assistant = last_step.assistant orelse return false;
+            return std.mem.eql(u8, step_assistant, assistant);
         }
 
         fn writeCancelledCommandPresentation(
@@ -21724,4 +21771,42 @@ test "a restored MCP failure reads a 20 KiB zod cause from the full stored copy 
     no_handle.output_handle = null;
     const fallback = (try Runtime(TestApp).historicalMcpFailureCause((&app).agent(), arena, no_handle)).?;
     try std.testing.expectEqualStrings("the server rejected the call's parameters (-32602)", fallback);
+}
+
+test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same step and keeps next-step prose (R3.5)" {
+    const ToolStep = std.meta.Elem(@FieldType(types.ExecutionMemory, "tool_steps"));
+    const ModelCall = std.meta.Elem(@FieldType(types.ExecutionMemory, "model_calls"));
+    const c3: types.ToolCall = .{
+        .id = @constCast("c3"),
+        .name = @constCast("shell"),
+        .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"sleep 8\"}"),
+    };
+    var steps = [_]ToolStep{.{
+        .assistant = @constCast("Mixed cancel."),
+        .tool_calls = &.{},
+        .tool_results = &.{},
+    }};
+    const base: types.InterruptedHistoryTurn = .{
+        .user = .{ .text = @constCast("run mixed cancel") },
+        .assistant = @constCast("Mixed cancel."),
+        .tool_call = c3,
+        .execution = .{ .tool_steps = &steps },
+    };
+    const no_calls = full_transcript_metadata.stepModelCalls(&.{}, 1);
+    try std.testing.expect(Runtime(TestApp).isDuplicatedInterruptedStepAssistant(base, no_calls));
+
+    // A later model step with identical prose is distinct and must still render.
+    const next_step_call = [_]ModelCall{.{
+        .after_tool_step_count = 1,
+        .provider = "local",
+        .model = "gpt-5",
+        .at_ms = 1,
+    }};
+    const next_calls = full_transcript_metadata.stepModelCalls(&next_step_call, 1);
+    try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(base, next_calls));
+
+    // Distinct prose is never treated as duplicate.
+    var distinct = base;
+    distinct.assistant = @constCast("Next step prose.");
+    try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
 }

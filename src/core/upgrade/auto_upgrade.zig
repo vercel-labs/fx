@@ -360,7 +360,13 @@ pub const AutoUpgrade = struct {
     ) void {
         const cdn_base = helpers.resolveCdnBase();
         if (helpers.cancelRequested(&self.should_stop)) return;
-        var target = helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl()) catch return;
+        // Run steady-state update checks in a short-lived owned subprocess while
+        // the current binary is still on disk, so DNS/TLS/keychain pages are
+        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` R3.9, R6.3).
+        var target = (if (!staged.installed and !@import("builtin").is_test)
+            helpers.fetchTargetInSubprocess(alloc, self.selected_channel, self.transferControl())
+        else
+            helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl())) catch return;
         defer target.deinit(alloc);
 
         if (!target.shouldInstall(staged.baseline(current))) return;

@@ -46,6 +46,16 @@ pub const folder_question_hint_variants = [_][]const u8{
     "enter n esc",
 };
 
+/// Shown on the hint row when Enter was pressed while sessions were still
+/// loading, widest first, until the list finishes loading or closes (R3.8).
+pub const loading_enter_hint_variants = [_][]const u8{
+    "loading sessions… press enter when the list appears     esc close",
+    "loading sessions… enter when the list appears  esc close",
+    "loading… enter when listed  esc close",
+    "loading…  esc close",
+    "esc close",
+};
+
 const SessionMenuLayout = struct {
     session_count: usize = 0,
     navigation_count: usize = 0,

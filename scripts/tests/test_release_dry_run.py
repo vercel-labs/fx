@@ -357,7 +357,7 @@ class ReleaseParityTests(unittest.TestCase):
         self.assertIn("python3 -m scripts.release_dry_run report", body)
 
 
-BENCH_PATH = WORKFLOWS / "bench.yml"
+BENCH_PATH = WORKFLOWS / "nightly.yml"
 
 
 @unittest.skipIf(shutil.which("jq") is None, "jq is not installed")

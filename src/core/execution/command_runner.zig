@@ -1033,11 +1033,30 @@ pub fn executeCommandInEnvironment(
         },
         else => {},
     }
-    const invocation = try shell_resolver.capturedInvocation(scratch, environment, command);
+    var path_restore_bytes: usize = 0;
+    const effective_command = switch (environment) {
+        .user => blk: {
+            const inherited = io_mod.getenv("PATH") orelse break :blk command;
+            if (command.len > shell_resolver.max_path_restore_arg_bytes) {
+                debug_trace.logf("core", "command runner path restore bytes={d} skipped={}", .{ @as(usize, 0), true });
+                break :blk command;
+            }
+            const prelude = try shell_resolver.formatPathResetRestore(scratch, inherited) orelse break :blk command;
+            if (prelude.len > shell_resolver.max_path_restore_arg_bytes - command.len) {
+                debug_trace.logf("core", "command runner path restore bytes={d} skipped={}", .{ prelude.len, true });
+                break :blk command;
+            }
+            path_restore_bytes = prelude.len;
+            debug_trace.logf("core", "command runner path restore bytes={d} skipped={}", .{ prelude.len, false });
+            break :blk try std.mem.concat(scratch, u8, &.{ prelude, command });
+        },
+        else => command,
+    };
+    const invocation = try shell_resolver.capturedInvocation(scratch, environment, effective_command);
     debug_trace.logf(
         "core",
-        "command runner explicit environment={s} shell={s}",
-        .{ @tagName(std.meta.activeTag(environment)), invocation.path },
+        "command runner explicit environment={s} shell={s} path_restore_bytes={d}",
+        .{ @tagName(std.meta.activeTag(environment)), invocation.path, path_restore_bytes },
     );
     return executeRawInvocation(
         arena,
@@ -3162,6 +3181,51 @@ test "zsh commands keep words that start with = literal in every captured profil
     const full_startup = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .user = paths.shell });
     try std.testing.expectEqualStrings(expected, full_startup.output);
     try std.testing.expectEqualStrings("loaded\nloaded\n", try readAbsoluteFile(arena, loads_path, 4096));
+}
+
+test "zsh commands keep unmatched globs literal in every captured profile" {
+    if (comptime !shell_snapshot.isSupported() or !supports_foreground_session) return;
+    std.Io.Dir.accessAbsolute(io_mod.getIo(), "/bin/zsh", .{}) catch
+        return error.SkipZigTest;
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Startup files that turn the option on explicitly do not reach the command.
+    const paths = try writeSnapshotTestShell(
+        arena,
+        &tmp,
+        "print -r -- loaded >> \"$HOME/rc-loads.log\"\nsetopt nomatch\n",
+    );
+    const hit_path = try std.Io.Dir.path.join(arena, &.{ paths.workspace, "match.txt" });
+    var hit_file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), hit_path, .{});
+    hit_file.close(io_mod.getIo());
+    const loads_path = try std.Io.Dir.path.join(arena, &.{ paths.home, "rc-loads.log" });
+    // Both unmatched globs (`*` and `?`) stay literal while matching globs still expand.
+    const command = "echo before; echo *.nope https://example.com?a=1 *.txt; echo after";
+    const expected = "exit_code=0\n<stdout>\nbefore\n*.nope https://example.com?a=1 match.txt\nafter\n</stdout>\n";
+    const config = Config{ .max_command_output_bytes = 16 * 1024 };
+
+    const clean = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .clean = "/bin/zsh" });
+    try std.testing.expectEqualStrings(expected, clean.output);
+
+    const snapshot = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .user = paths.shell });
+    try std.testing.expectEqualStrings(expected, snapshot.output);
+    try std.testing.expectEqualStrings("loaded\n", try readAbsoluteFile(arena, loads_path, 4096));
+
+    shell_snapshot.resetProcessOwnerForTest(brokenReplayCapture);
+    const full_startup = try executeCommandInEnvironment(config, arena, command, paths.workspace, .{ .user = paths.shell });
+    try std.testing.expectEqualStrings(expected, full_startup.output);
+    try std.testing.expectEqualStrings("loaded\nloaded\n", try readAbsoluteFile(arena, loads_path, 4096));
+
+    // A command that opts back in keeps zsh's nomatch failure.
+    const opt_in = try executeCommandInEnvironment(config, arena, "setopt nomatch; echo *.nope", paths.workspace, .{ .clean = "/bin/zsh" });
+    try std.testing.expect(std.mem.startsWith(u8, opt_in.output, "exit_code=1\n"));
+    try std.testing.expect(std.mem.find(u8, opt_in.output, "no matches found") != null);
 }
 
 test "a startup file's builtin function never runs in place of fx's shell setup" {

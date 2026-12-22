@@ -54,7 +54,6 @@ const agent_run_flags = @import("agent_run_flags.zig");
 const flag_placement = @import("flag_placement.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const configured_provider = @import("../config/configured_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
@@ -2267,7 +2266,6 @@ fn missingCredentialResult(
     options: RunOptions,
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
-    definitions: []const configured_provider.Definition,
     /// Why startup could not load the credential, when it knows, such as an
     /// older fx that changed the shared fx login.
     load_failure: ?credentials.LoadFailure,
@@ -2278,8 +2276,7 @@ fn missingCredentialResult(
         .google_saved_without_active = auth_runtime.googleSavedWithoutActive(alloc, provider),
         .failure = failure,
     };
-    const definition = if (provider == .configured) (configured_provider.Registry{ .definitions = definitions }).get(provider.label()) else null;
-    const message = (try status.missingHelpFor(alloc, .cli, definition)).?;
+    const message = (try status.missingHelpFor(alloc, .cli)).?;
     defer alloc.free(message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
@@ -2502,7 +2499,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             }
             if (auth_runtime.preparationError(auth_runtime.classifyCredentialFailure(failure.source, failure.err))) |err| return err;
         }
-        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.configured_providers.definitions, startup.credential_load_failure);
+        return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference, startup.credential_load_failure);
     }
 
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
@@ -2726,7 +2723,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 break :prepared try auth_runtime.prepareCredentialRead(alloc, ctx.provider, preferred_source, resolved);
             };
             if (routed_credential == null) {
-                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, startup.configured_providers.definitions, read_failure);
+                return missingCredentialResult(alloc, options, ctx.provider, preferred_source, read_failure);
             }
             break :routed &routed_credential.?;
         };
@@ -4778,9 +4775,13 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .raw => try writeRawAssistantBytes(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
+                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
-            .quiet => try writeSeparateStderr(ctx, text),
+            .quiet => {
+                if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
+                try writeSeparateStderr(ctx, text);
+            },
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
@@ -5399,11 +5400,13 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     if (ctx.presenter) |presenter| {
         const body = try types.renderContextNoticeBody(ctx.alloc, text);
         defer ctx.alloc.free(body);
+        const inline_skill_warning = skill_runtime.isDiagnosticSummary(text) and
+            skill_runtime.hasUnreadableDiagnostic(ctx.loaded_skills.diagnostics);
         return presenter.pushNotice(.{
-            .topic = "context",
+            .topic = if (inline_skill_warning) "skills" else "context",
             .tone = .warning,
             .body = body,
-            .visibility = .full_only,
+            .visibility = if (inline_skill_warning) .compact_and_full else .full_only,
         });
     }
     try pushSystemNotice(raw_ctx, text);
@@ -7971,6 +7974,7 @@ test "fx ask refuses a refreshed login on another team" {
 }
 
 test "fx ask never hands a safety review a sign-in the reviewer's provider does not take" {
+    const configured_provider = @import("../config/configured_provider.zig");
     const Reviewer = struct {
         var calls: usize = 0;
 
@@ -13131,11 +13135,14 @@ test "fx ask --json, --quiet and --stream-events start stderr text with no blank
         try deps.push_text(deps.ctx, .{ .saved_reply = "\n\n" });
         try deps.push_text(deps.ctx, .{ .saved_reply = "The reply reached the limit." });
         try deps.push_text(deps.ctx, .{ .saved_reply = "\n" });
-        // A restart after fx's own open line ends that line once.
+        // A restart after fx's own open line ends that line once, whether the
+        // restart payload brings leading line breaks or none.
         try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 2)" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 3)" });
+        try deps.push_text(deps.ctx, .{ .assistant_restarted = "↻ Restarted the answer\n\n" });
         // A restart after an ended line starts with its own text.
-        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 3)\n" });
+        try deps.push_text(deps.ctx, .{ .operational = "[notice] Unreadable reply · retrying (try 4)\n" });
         try deps.push_text(deps.ctx, .{ .assistant_restarted = restarted });
 
         try std.testing.expectEqualStrings(
@@ -13143,6 +13150,8 @@ test "fx ask --json, --quiet and --stream-events start stderr text with no blank
                 "[notice] Unreadable reply · retrying (try 2)\n" ++
                 "↻ Restarted the answer\n" ++
                 "[notice] Unreadable reply · retrying (try 3)\n" ++
+                "↻ Restarted the answer\n" ++
+                "[notice] Unreadable reply · retrying (try 4)\n" ++
                 "↻ Restarted the answer\n",
             stderr_capture.bytes.items,
         );

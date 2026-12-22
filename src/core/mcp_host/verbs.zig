@@ -782,13 +782,12 @@ fn isProfileConfigError(err: anyerror) bool {
     return std.mem.startsWith(u8, @errorName(err), "McpConfig");
 }
 
-const Paths = struct { profile: []const u8, project: []const u8, mods_dir: []const u8 = "" };
+const Paths = struct { profile: []const u8, project: []const u8 };
 
 fn paths(c: Context, arena: Allocator) !Paths {
     return .{
         .profile = try profile_paths.mcpConfigPath(arena, c.home),
         .project = try std.Io.Dir.path.join(arena, &.{ c.workspace_root, ".mcp.json" }),
-        .mods_dir = try profile_paths.modsDir(arena, c.home),
     };
 }
 
@@ -799,28 +798,8 @@ fn fileLabel(file: config_file.File) []const u8 {
     };
 }
 
-fn sourceLabel(arena: Allocator, status: Status) Allocator.Error![]const u8 {
-    return switch (status.source) {
-        .workspace => ".mcp.json",
-        .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
-        .mod => fmt_rt.allocPrint(arena, "mod {s}", .{try safe(arena, status.mod_name orelse "unknown")}),
-    };
-}
-
-fn sourceToken(status: Status) []const u8 {
-    return switch (status.source) {
-        .workspace => "project",
-        .mod => "mod",
-        .profile, .acp => "profile",
-    };
-}
-
-fn sourceFilePath(arena: Allocator, status: Status, p: Paths) Allocator.Error![]const u8 {
-    return switch (status.source) {
-        .workspace => p.project,
-        .profile, .acp => p.profile,
-        .mod => std.Io.Dir.path.join(arena, &.{ p.mods_dir, status.mod_name orelse "unknown", "mod.json" }),
-    };
+fn sourceFile(status: Status) config_file.File {
+    return if (status.source == .workspace) .project else .profile;
 }
 
 fn list(c: Context, arena: Allocator, json: bool) !u8 {
@@ -836,7 +815,7 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     if (host) |h| try writeNotes(c, arena, h);
     const p = try paths(c, arena);
     if (json) {
-        try writeListJson(c.out, arena, statuses, p);
+        try writeListJson(c.out, statuses, p);
         return 0;
     }
     if (statuses.len == 0) {
@@ -966,7 +945,7 @@ fn writeList(w: *Writer, arena: Allocator, statuses: []const Status) !void {
     const rows = try arena.alloc([4][]const u8, statuses.len);
     var widths: [3]usize = .{ headers[0].len, headers[1].len, headers[2].len };
     for (statuses, rows) |s, *row| {
-        row.* = .{ try safe(arena, s.name), try sourceLabel(arena, s), @tagName(s.transport), try status_words.row(arena, s) };
+        row.* = .{ try safe(arena, s.name), fileLabel(sourceFile(s)), @tagName(s.transport), try status_words.row(arena, s) };
         for (0..3) |k| widths[k] = @max(widths[k], text_utils.terminalSafeVisibleWidth(row[k]));
     }
     try writeRow(w, headers, widths);
@@ -981,24 +960,24 @@ fn writeRow(w: *Writer, row: [4][]const u8, widths: [3]usize) !void {
     try fmt_rt.print(w, "{s}\n", .{row[3]});
 }
 
-fn writeListJson(w: *Writer, arena: Allocator, statuses: []const Status, p: Paths) !void {
+fn writeListJson(w: *Writer, statuses: []const Status, p: Paths) !void {
     var j: JsonOut = .{ .w = w };
     try w.writeAll("{\"servers\":[");
     for (statuses, 0..) |s, i| {
         if (i > 0) try w.writeByte(',');
         try j.beginObj();
-        try writeStatusFields(&j, arena, s, p);
+        try writeStatusFields(&j, s, p);
         try j.optUint("tools", status_words.toolCount(s));
         try j.endObj();
     }
     try w.writeAll("]}\n");
 }
 
-noinline fn writeStatusFields(j: *JsonOut, arena: Allocator, s: Status, p: Paths) !void {
+noinline fn writeStatusFields(j: *JsonOut, s: Status, p: Paths) !void {
+    const file = sourceFile(s);
     try j.str("name", s.name);
-    try j.str("source", sourceToken(s));
-    if (s.source == .mod) try j.optStr("mod", s.mod_name);
-    try j.str("file", try sourceFilePath(arena, s, p));
+    try j.str("source", @tagName(file));
+    try j.str("file", if (file == .project) p.project else p.profile);
     try j.str("transport", @tagName(s.transport));
     try j.str("status", status_words.token(s));
     try j.optStr("login", status_words.login(s));
@@ -1061,7 +1040,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
     if (json) {
         var j: JsonOut = .{ .w = c.out };
         try j.beginObj();
-        try writeStatusFields(&j, arena, status, p);
+        try writeStatusFields(&j, status, p);
         try j.optStr("version", status.version);
         try j.optStr("url", server.url);
         try j.optStr("command", server.command);
@@ -1085,7 +1064,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
         try fmt_rt.print(w, "  transport  {s}\n", .{@tagName(status.transport)});
         if (server.url) |u| try fmt_rt.print(w, "  url        {s}\n", .{try safe(arena, u)});
         if (server.command) |cmd| try fmt_rt.print(w, "  command    {s}\n", .{try safe(arena, cmd)});
-        try fmt_rt.print(w, "  source     {s}\n", .{try sourceLabel(arena, status)});
+        try fmt_rt.print(w, "  source     {s}\n", .{fileLabel(sourceFile(status))});
         if (status.last_error) |e| try fmt_rt.print(w, "  error      {s}\n", .{try safe(arena, e)});
         if (status.needs_login) try fmt_rt.print(w, "  next       {s} login {s}\n", .{ c.surface.prog(), try safe(arena, name) });
         if (status.state == .waiting_for_approval) try fmt_rt.print(w, "  next       {s} approve {s}\n", .{ c.surface.prog(), try safe(arena, name) });
@@ -1974,7 +1953,7 @@ test "list lines up its columns and keeps hostile names inert" {
     , out.written());
 
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
         \\{"servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","login":null,"error":null,"tools_error":null,"tools_left_out":null,"tools":2}]}
         \\
@@ -2003,7 +1982,7 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
 
     // `error` still says a server is down, and this one is not; `status` and `tools` keep their meaning.
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, a, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
         \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
         \\
@@ -2149,7 +2128,7 @@ test "tools fx left out are said once, in the same words, by show's line and the
     escaped.name = "escaped";
     const statuses = [_]Status{ kept, one, mixed, escaped };
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
     const servers = parsed.object.get("servers").?.array.items;
     try testing.expect(servers[0].object.get("tools_left_out").? == .null);
@@ -2164,29 +2143,6 @@ test "tools fx left out are said once, in the same words, by show's line and the
     try testing.expectEqualStrings("a name is written with an escape", left_escaped.get("reason").?.string);
 }
 
-test "list and show format mod servers with mod <name> text and source/mod/file JSON" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const statuses = [_]Status{
-        .{ .name = "fs", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .ready, .tools = 2 },
-        .{ .name = "evil", .source = .mod, .mod_name = "a\x1b[31mb", .transport = .http, .state = .idle },
-    };
-    var text: Writer.Allocating = .init(a);
-    try writeList(&text.writer, a, &statuses);
-    try testing.expect(std.mem.find(u8, text.written(), "mod alpha") != null);
-    try testing.expect(std.mem.findScalar(u8, text.written(), 0x1b) == null);
-    try testing.expectEqualStrings("mod alpha", try sourceLabel(a, statuses[0]));
-
-    var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
-    const entry = parsed.object.get("servers").?.array.items[0].object;
-    try testing.expectEqualStrings("mod", entry.get("source").?.string);
-    try testing.expectEqualStrings("alpha", entry.get("mod").?.string);
-    try testing.expectEqualStrings("/h/.fx/mods/alpha/mod.json", entry.get("file").?.string);
-}
-
 test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -2197,18 +2153,18 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     try writeJsonUsage(&ju.writer, "mcp_list", "fx mcp list: ", "fx mcp list: unknown flag");
     try testing.expectEqualStrings("{\"kind\":\"mcp_list\",\"error\":\"unknown flag\",\"code\":\"InvalidLocalSurfaceArgs\"}\n", ju.written());
 
-    // 2. writeListJson (profile + mod + dropped)
+    // 2. writeListJson (profile + project + dropped)
     var dropped: @FieldType(Status, "dropped") = .{};
     dropped.add(.unnamed, 1);
     const statuses = [_]Status{
         .{ .name = "srv", .source = .profile, .transport = .http, .state = .ready, .tools = 2, .last_error = "warn" },
-        .{ .name = "m1", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle, .dropped = dropped },
+        .{ .name = "m1", .source = .workspace, .transport = .stdio, .state = .idle, .dropped = dropped },
         .{ .name = "web", .source = .profile, .transport = .http, .state = .idle, .signed_in = true, .tools = 4, .tools_known = true },
     };
     var lj: Writer.Allocating = .init(a);
-    try writeListJson(&lj.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
+    try writeListJson(&lj.writer, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
     try testing.expectEqualStrings(
-        "{\"servers\":[{\"name\":\"srv\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"ready\",\"login\":null,\"error\":\"warn\",\"tools_error\":null,\"tools_left_out\":null,\"tools\":2},{\"name\":\"m1\",\"source\":\"mod\",\"mod\":\"alpha\",\"file\":\"/h/.fx/mods/alpha/mod.json\",\"transport\":\"stdio\",\"status\":\"idle\",\"login\":null,\"error\":null,\"tools_error\":null,\"tools_left_out\":{\"count\":1,\"reason\":\"a name or schema is missing\"},\"tools\":null},{\"name\":\"web\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"idle\",\"login\":\"saved\",\"error\":null,\"tools_error\":null,\"tools_left_out\":null,\"tools\":4}]}\n",
+        "{\"servers\":[{\"name\":\"srv\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"ready\",\"login\":null,\"error\":\"warn\",\"tools_error\":null,\"tools_left_out\":null,\"tools\":2},{\"name\":\"m1\",\"source\":\"project\",\"file\":\"/w/.mcp.json\",\"transport\":\"stdio\",\"status\":\"idle\",\"login\":null,\"error\":null,\"tools_error\":null,\"tools_left_out\":{\"count\":1,\"reason\":\"a name or schema is missing\"},\"tools\":null},{\"name\":\"web\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"idle\",\"login\":\"saved\",\"error\":null,\"tools_error\":null,\"tools_left_out\":null,\"tools\":4}]}\n",
         lj.written(),
     );
 
