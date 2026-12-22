@@ -424,32 +424,69 @@ pub fn inspectLocalConfig(
         }
     }
 
-    var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
-        var fallback = project_config.mergeNative(alloc, &profile, &empty_workspace) catch return error.OutOfMemory;
-        defer freeConfigs(alloc, &fallback);
-        try composeForInspection(alloc, &fallback, &profile_notes);
-        return localInspectionFromConfigs(
-            alloc,
-            fallback.items,
-            profile_notes.items,
-            profile_diagnostic,
-            inspection_error,
-        );
+    // Check `.mcp.json` before reading profile `settings.json` for project MCP
+    // choices: when the workspace has no `.mcp.json`, those choices are unused.
+    const workspace_bytes = workspace_config.readFile(alloc, workspace_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ConfigNotRegularFile, error.ConfigTooLarge, error.UnreadableConfig => {
+            var bad = workspace_config.invalidFileResult(alloc, switch (err) {
+                error.ConfigNotRegularFile => .not_regular_file,
+                error.ConfigTooLarge => .too_large,
+                error.UnreadableConfig => .unreadable,
+                else => unreachable,
+            }) catch return error.OutOfMemory;
+            defer bad.deinit(alloc);
+            var configs = project_config.mergeNative(alloc, &profile, &bad.configs) catch return error.OutOfMemory;
+            defer freeConfigs(alloc, &configs);
+            var held_back: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+            defer held_back.deinit(alloc);
+            try held_back.appendSlice(alloc, profile_notes.items);
+            try held_back.appendSlice(alloc, bad.diagnostics.items);
+            try composeForInspection(alloc, &configs, &held_back);
+            return localInspectionFromConfigs(
+                alloc,
+                configs.items,
+                held_back.items,
+                profile_diagnostic,
+                inspection_error,
+            );
+        },
+        else => blk: {
+            inspection_error = inspection_error orelse @errorName(err);
+            break :blk null;
+        },
     };
-    defer choice_load.deinit(alloc);
-    var workspace = workspace_config.load(
-        alloc,
-        workspace_root,
-        .workspace,
-        choice_load.choices,
-    ) catch |err| workspace: {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        inspection_error = inspection_error orelse @errorName(err);
-        break :workspace project_config.WorkspaceParseResult{};
-    };
+    defer if (workspace_bytes) |bytes| alloc.free(bytes);
+
+    var workspace: project_config.WorkspaceParseResult = .{};
     defer workspace.deinit(alloc);
+    if (workspace_bytes) |bytes| {
+        var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
+            var fallback = project_config.mergeNative(alloc, &profile, &empty_workspace) catch return error.OutOfMemory;
+            defer freeConfigs(alloc, &fallback);
+            try composeForInspection(alloc, &fallback, &profile_notes);
+            return localInspectionFromConfigs(
+                alloc,
+                fallback.items,
+                profile_notes.items,
+                profile_diagnostic,
+                inspection_error,
+            );
+        };
+        defer choice_load.deinit(alloc);
+        workspace = workspace_config.loadBytes(
+            alloc,
+            bytes,
+            .workspace,
+            choice_load.choices,
+        ) catch |err| workspace: {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            inspection_error = inspection_error orelse @errorName(err);
+            break :workspace project_config.WorkspaceParseResult{};
+        };
+    }
     var configs = project_config.mergeNative(
         alloc,
         &profile,

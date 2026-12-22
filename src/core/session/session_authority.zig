@@ -122,7 +122,9 @@ fn loadAuthorityMarkerOptional(
         16 * 1024,
     ) orelse return null;
     defer alloc.free(bytes);
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
+    var parse_scratch: [2048]u8 = undefined;
+    var parse_buf: std.heap.BufferFirstAllocator = .init(&parse_scratch, alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, parse_buf.allocator(), bytes, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -192,12 +194,14 @@ pub fn readOptionalSessionFile(
     name: []const u8,
     max_bytes: usize,
 ) !?[]u8 {
-    var file = openSessionFile(session_dir, name, .read_only) catch |err| switch (err) {
+    std.debug.assert(std.mem.findScalar(u8, name, '/') == null);
+    var opened = io_mod.openPrivateReadOnlyRegularFileWithStat(session_dir.dir, name, false) catch |err| switch (err) {
         error.FileNotFound => return null,
+        error.DurablePathUnsafe, error.SymLinkLoop, error.IsDir, error.NotDir => return error.SessionPathUnsafe,
         else => return err,
     };
-    defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, max_bytes) catch |err| switch (err) {
+    defer opened.file.close(io_mod.getIo());
+    return io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, opened.stat.size, max_bytes) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSessionFormat,
     };

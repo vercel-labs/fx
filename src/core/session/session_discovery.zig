@@ -19,7 +19,6 @@ const types = @import("session_store_types.zig");
 
 const classifyAuthority = authority.classifyAuthority;
 const entryExistsRelative = authority.entryExistsRelative;
-const eventLogSize = authority.eventLogSize;
 const loadClassifiedAuthorityMarker = authority.loadClassifiedAuthorityMarker;
 const manifestSchemaVersion = authority.manifestSchemaVersion;
 const openSessionFile = authority.openSessionFile;
@@ -50,6 +49,9 @@ pub const ReadOnlyCandidate = struct {
     storage: CandidateStorage,
     projection_state: ProjectionState,
     subagent_child: ?bool = null,
+    /// Post-stat of `events.jsonl` observed while classifying this candidate,
+    /// used by the catalog cache to detect concurrent in-place appends.
+    observed_event_log_stat: ?std.Io.File.Stat = null,
 
     pub fn deinit(self: *ReadOnlyCandidate, alloc: Allocator) void {
         self.summary.deinit(alloc);
@@ -257,10 +259,17 @@ fn classifySchemaV3Candidate(
     {
         return error.InvalidSessionFormat;
     }
-    const event_log_size = try eventLogSize(session_dir, "events.jsonl");
+    const event_log_stat = session_dir.dir.statFile(io_mod.getIo(), "events.jsonl", .{
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.InvalidSessionFormat,
+        error.SymLinkLoop, error.NotDir => return error.SessionPathUnsafe,
+        else => return err,
+    };
+    if (event_log_stat.kind != .file or event_log_stat.nlink != 1) return error.SessionPathUnsafe;
     const projection_state: ProjectionState = if (session_projection.isManifestStale(
         manifest,
-        event_log_size,
+        event_log_stat.size,
     )) .stale else .current;
     try requireAuthorityFenceAbsent(alloc, session_dir, session_id);
 
@@ -293,6 +302,7 @@ fn classifySchemaV3Candidate(
         },
         .storage = .schema_v3,
         .projection_state = projection_state,
+        .observed_event_log_stat = event_log_stat,
     };
 }
 

@@ -265,6 +265,14 @@ pub const Store = struct {
         return self.canonical_root.loadListedLegacyChildIdentity(alloc, session_id);
     }
 
+    /// Reads the legacy child identity from an already-opened session dir.
+    pub fn loadListedLegacyChildIdentityInDir(
+        session_dir: *io_mod.VerifiedDir,
+        alloc: Allocator,
+    ) !bool {
+        return session_log.loadListedLegacyChildIdentityInDir(session_dir, alloc);
+    }
+
     /// Opens verified read-only storage restricted to subagent control files.
     /// The caller has already classified the session; no history is replayed.
     pub fn openListedSubagentControlReadOnly(
@@ -274,6 +282,16 @@ pub const Store = struct {
     ) !?session_child_store.SessionChildCapability {
         var session_dir = try self.openSessionDir(session_id);
         defer session_dir.close();
+        return self.openListedSubagentControlReadOnlyInDir(alloc, &session_dir, session_id);
+    }
+
+    /// `openListedSubagentControlReadOnly` reusing an already-opened session dir.
+    pub fn openListedSubagentControlReadOnlyInDir(
+        self: Store,
+        alloc: Allocator,
+        session_dir: *io_mod.VerifiedDir,
+        session_id: []const u8,
+    ) !?session_child_store.SessionChildCapability {
         const display = try paths.sessionDirPath(alloc, self.sessions_dir, session_id);
         defer alloc.free(display);
         return session_child_store.SessionChildCapability.initLegacySubagentControl(alloc, session_dir.dir, display);
@@ -370,18 +388,31 @@ pub const Store = struct {
         }
         var dir = try self.openSessionDir(session_id);
         defer dir.close();
+        return readOnlyCandidateInDir(alloc, &dir, session_id, cancelled);
+    }
+
+    /// `readOnlyCandidate` reusing an already-opened, verified session dir.
+    pub fn readOnlyCandidateInDir(
+        alloc: Allocator,
+        dir: *io_mod.VerifiedDir,
+        session_id: []const u8,
+        cancelled: ?*const std.atomic.Value(bool),
+    ) !ReadOnlyCandidate {
+        if (cancelled) |stop| {
+            if (stop.load(.acquire)) return error.Cancelled;
+        }
         const classified = if (cancelled) |stop|
-            discovery.classifyReadOnlyCandidateCancellable(alloc, &dir, session_id, stop)
+            discovery.classifyReadOnlyCandidateCancellable(alloc, dir, session_id, stop)
         else
-            classifyReadOnlyCandidate(alloc, &dir, session_id);
+            classifyReadOnlyCandidate(alloc, dir, session_id);
         var candidate = classified catch |err| switch (err) {
             // A missing or undecodable manifest; every other failure is
             // reported, not recovered.
-            error.SessionNotFound, error.InvalidSessionFormat => (try discovery.recoverSchemaV3Candidate(alloc, &dir, session_id, cancelled)) orelse return err,
+            error.SessionNotFound, error.InvalidSessionFormat => (try discovery.recoverSchemaV3Candidate(alloc, dir, session_id, cancelled)) orelse return err,
             else => return err,
         };
         errdefer candidate.deinit(alloc);
-        try discovery.summarizeStaleProjection(alloc, &dir, &candidate, cancelled);
+        try discovery.summarizeStaleProjection(alloc, dir, &candidate, cancelled);
         return candidate;
     }
 
@@ -396,6 +427,44 @@ pub const Store = struct {
         var dir = try self.openSessionDir(session_id);
         defer dir.close();
         return discovery.classifyFencedLegacyCandidate(alloc, &dir, session_id, cancelled);
+    }
+
+    /// `readOnlyFencedLegacyCandidate` reusing an already-opened session dir.
+    pub fn readOnlyFencedLegacyCandidateInDir(
+        alloc: Allocator,
+        dir: *io_mod.VerifiedDir,
+        session_id: []const u8,
+        cancelled: ?*const std.atomic.Value(bool),
+    ) !ReadOnlyCandidate {
+        return discovery.classifyFencedLegacyCandidate(alloc, dir, session_id, cancelled);
+    }
+
+    pub const OpenedSessionDir = struct {
+        dir: io_mod.VerifiedDir,
+        stat: std.Io.File.Stat,
+    };
+
+    /// Opens a verified read-only directory handle for `session_id`, returning
+    /// its post-open stat alongside the handle. Caller owns `dir`.
+    pub fn openReadOnlySessionDirWithStat(
+        self: Store,
+        session_id: []const u8,
+    ) !OpenedSessionDir {
+        try validateSessionId(session_id);
+        const sessions = self.canonical_root.sessions orelse
+            return error.SessionNotFound;
+        var dir = sessions.dir.openDir(io_mod.getIo(), session_id, .{
+            .iterate = true,
+            .follow_symlinks = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound => return error.SessionNotFound,
+            error.NotDir, error.SymLinkLoop => return error.SessionPathUnsafe,
+            else => return err,
+        };
+        errdefer dir.close(io_mod.getIo());
+        const stat = try dir.stat(io_mod.getIo());
+        if (stat.kind != .directory) return error.SessionPathUnsafe;
+        return .{ .dir = .{ .dir = dir }, .stat = stat };
     }
 
     fn openSessionDir(

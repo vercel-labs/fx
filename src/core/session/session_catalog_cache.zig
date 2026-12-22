@@ -528,6 +528,58 @@ fn fingerprint(dir: std.Io.Dir, id: []const u8) !?Fingerprint {
     return value;
 }
 
+const DirFingerprint = struct {
+    stamp: ?Fingerprint,
+    dir_stat: ?std.Io.File.Stat = null,
+    events_stat: ?std.Io.File.Stat = null,
+    /// False only when `subagent` was observed missing in this snapshot.
+    may_have_subagent_dir: bool = true,
+};
+
+/// Same digest as `fingerprint`, taken relative to an already-open verified
+/// session directory handle to avoid repeated `"<id>/<name>"` path traversal
+/// and record whether `subagent/` is present.
+fn fingerprintInDir(session_dir: std.Io.Dir) !DirFingerprint {
+    const before = try session_dir.stat(io_mod.getIo());
+    if (before.kind != .directory) return .{ .stamp = null };
+    var digest = Sha256.init(.{});
+    addStat(&digest, before);
+    var events_stat: ?std.Io.File.Stat = null;
+    for ([_][]const u8{ "session.json", "events.jsonl", "authority.json", "authority.pending.json", "display.json" }) |name| {
+        if (try statOptional(session_dir, name)) |stat| {
+            if (stat.kind != .file or stat.nlink != 1) return .{ .stamp = null };
+            if (std.mem.eql(u8, name, "events.jsonl")) events_stat = stat;
+            digest.update(&.{1});
+            addStat(&digest, stat);
+        } else digest.update(&.{0});
+    }
+    const child = try statOptional(session_dir, "subagent");
+    var may_have_subagent_dir = false;
+    if (child) |stat| {
+        may_have_subagent_dir = true;
+        if (stat.kind != .directory) return .{ .stamp = null, .may_have_subagent_dir = true };
+        digest.update(&.{1});
+        addStat(&digest, stat);
+        for ([_][]const u8{ "subagent/owner.json", "subagent/control.json" }) |path| {
+            if (try statOptional(session_dir, path)) |marker| {
+                if (marker.kind != .file or marker.nlink != 1) return .{ .stamp = null, .may_have_subagent_dir = true };
+                digest.update(&.{1});
+                addStat(&digest, marker);
+            } else digest.update(&.{0});
+        }
+    } else digest.update(&.{0});
+    const after = try session_dir.stat(io_mod.getIo());
+    if (!sameStat(before, after)) return .{ .stamp = null, .may_have_subagent_dir = may_have_subagent_dir };
+    var value: Fingerprint = undefined;
+    digest.final(&value);
+    return .{
+        .stamp = value,
+        .dir_stat = after,
+        .events_stat = events_stat,
+        .may_have_subagent_dir = may_have_subagent_dir,
+    };
+}
+
 fn statOptional(dir: std.Io.Dir, path: []const u8) !?std.Io.File.Stat {
     return dir.statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => null,
@@ -574,7 +626,11 @@ pub const ActionableSessionCatalog = struct {
 
 const CatalogRead = struct {
     store: session_store.Store,
-    candidates: session_store.CandidateIterator,
+    /// Candidate ids already read during the initial single-pass folder scan.
+    prefetched: []const []u8 = &.{},
+    prefetched_index: usize = 0,
+    /// Remaining iterator when the folder held more than `sessions_before_helper_threads` entries.
+    candidates: ?session_store.CandidateIterator = null,
     iterator_mutex: std.Io.Mutex = .init,
     active_id: ?[]const u8,
     cancelled: *std.atomic.Value(bool),
@@ -602,11 +658,41 @@ const CatalogRead = struct {
         return true;
     }
 
-    fn nextId(self: *CatalogRead, alloc: Allocator) !?[]u8 {
+    /// Next candidate id; returns `.borrowed` for prefetched ids owned by the
+    /// caller of `listActionableCatalog`, or `.owned` for iterator ids.
+    const NextId = union(enum) {
+        borrowed: []const u8,
+        owned: []u8,
+
+        fn slice(self: NextId) []const u8 {
+            return switch (self) {
+                .borrowed => |id| id,
+                .owned => |id| id,
+            };
+        }
+
+        fn deinit(self: NextId, alloc: Allocator) void {
+            switch (self) {
+                .borrowed => {},
+                .owned => |id| alloc.free(id),
+            }
+        }
+    };
+
+    fn nextId(self: *CatalogRead, alloc: Allocator) !?NextId {
         self.iterator_mutex.lockUncancelable(io_mod.getIo());
         defer self.iterator_mutex.unlock(io_mod.getIo());
         if (self.syncCancel()) return error.Cancelled;
-        return self.candidates.nextId(alloc, self.readCancel());
+        if (self.prefetched_index < self.prefetched.len) {
+            const id = self.prefetched[self.prefetched_index];
+            self.prefetched_index += 1;
+            return .{ .borrowed = id };
+        }
+        if (self.candidates) |*candidates| {
+            const id = (try candidates.nextId(alloc, self.readCancel())) orelse return null;
+            return .{ .owned = id };
+        }
+        return null;
     }
 };
 
@@ -627,32 +713,50 @@ const CatalogWorker = struct {
 
     fn readAll(self: *CatalogWorker) !void {
         const dir = self.read.store.canonical_root.sessions orelse return;
-        while (try self.read.nextId(self.alloc)) |id| {
-            defer self.alloc.free(id);
-            // The stamp is worth taking whenever the folder may be written back:
-            // reused rows are verified against it, and a read here may end up in
-            // the file. A stat is far cheaper than the read it guards.
+        while (try self.read.nextId(self.alloc)) |next| {
+            defer next.deinit(self.alloc);
+            const id = next.slice();
             if (self.read.syncCancel()) return error.Cancelled;
-            const before = fingerprint(dir.dir, id) catch null;
-            if (before) |stamp| {
-                if (try self.read.cache.reuse(self.alloc, id, stamp)) |value| {
-                    var entry = value;
-                    errdefer entry.deinit(self.alloc);
-                    try self.entries.append(self.alloc, entry);
-                    _ = self.read.reused.fetchAdd(1, .monotonic);
-                    continue;
+
+            // Only stat through `sessions_dir` first when this id has a row in
+            // `.resume-catalog` that could be reused without opening the folder.
+            var before: ?Fingerprint = null;
+            if (self.read.cache.index.contains(id)) {
+                before = fingerprint(dir.dir, id) catch null;
+                if (before) |stamp| {
+                    if (try self.read.cache.reuse(self.alloc, id, stamp)) |value| {
+                        var entry = value;
+                        errdefer entry.deinit(self.alloc);
+                        try self.entries.append(self.alloc, entry);
+                        _ = self.read.reused.fetchAdd(1, .monotonic);
+                        continue;
+                    }
                 }
             }
+
+            // Open the session directory once and reuse its handle across the
+            // classification, child-identity, and cache-stamp checks.
+            var opened_dir = self.read.store.openReadOnlySessionDirWithStat(id) catch |err| {
+                session_discovery.logDiscoveryError(.read_only_list, id, null, null, err);
+                _ = self.read.skipped_invalid.fetchAdd(1, .monotonic);
+                try self.invalid.ensureUnusedCapacity(self.alloc, 1);
+                self.invalid.appendAssumeCapacity(try self.alloc.dupe(u8, id));
+                continue;
+            };
+            defer opened_dir.dir.close();
+            var session_dir = opened_dir.dir;
+            const dir_before = opened_dir.stat;
+
             // A fenced session is listed from its stable snapshot, which its
             // own name says may be behind; it is never written back.
             var fenced = false;
-            var candidate = self.read.store.readOnlyCandidate(self.alloc, id, self.read.readCancel()) catch |err| switch (err) {
+            var candidate = session_store.Store.readOnlyCandidateInDir(self.alloc, &session_dir, id, self.read.readCancel()) catch |err| switch (err) {
                 error.OutOfMemory, error.Cancelled => return err,
                 else => fallback: {
                     // A legacy upgrade interrupted mid-rename stays listed from
                     // its stable snapshot; opening it refuses it and keeps it
                     // for `fx session recover` (D70).
-                    if (self.read.store.readOnlyFencedLegacyCandidate(self.alloc, id, self.read.readCancel())) |value| {
+                    if (session_store.Store.readOnlyFencedLegacyCandidateInDir(self.alloc, &session_dir, id, self.read.readCancel())) |value| {
                         fenced = true;
                         break :fallback value;
                     } else |fallback_err| switch (fallback_err) {
@@ -673,29 +777,42 @@ const CatalogWorker = struct {
             if (self.read.syncCancel()) return error.Cancelled;
             // Empty sessions stay listed; the picker alone hides rows without
             // resumable content.
-            const managed: ?bool = child_state.isDiscoveredManagedChildSession(self.read.store, self.alloc, candidate.summary.id, candidate.subagent_child) catch |err| switch (err) {
+            const managed: ?bool = child_state.isDiscoveredManagedChildSessionInDir(
+                self.read.store,
+                self.alloc,
+                &session_dir,
+                candidate.summary.id,
+                candidate.subagent_child,
+                true,
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 // An unverifiable marker or first event stays listed, as
                 // `fx sessions` always did; exact resume still refuses a real
                 // child. What cannot be verified is not written back.
                 else => null,
             };
-            // Store the facts under the stamp taken after the read, and only when
-            // the folder did not move while it was read: otherwise the summary
-            // describes bytes the stamp no longer names, and a later listing
-            // would trust it for the newer ones.
-            const after = fingerprint(dir.dir, id) catch null;
             // Facts worth keeping: read from the session's own current files,
             // not from a fence's older snapshot, a projection that could not
-            // be replayed, or a child check that could not answer. A stamp
-            // taken on both sides of the read, unchanged, so the summary and
-            // the folder it names are the same version.
+            // be replayed, or a child check that could not answer. When `before`
+            // was already taken (cache miss on an existing row), require both
+            // fingerprints to match; otherwise require the directory stat and
+            // observed event-log stat to match `after` so concurrent atomic
+            // replacements or log appends are never stamped under stale facts.
             const authoritative = cacheable(candidate.projection_state, fenced, managed);
             const verified: ?Fingerprint = blk: {
                 if (!authoritative) break :blk null;
-                const b = before orelse break :blk null;
-                const a = after orelse break :blk null;
-                break :blk if (std.mem.eql(u8, &b, &a)) a else null;
+                const after_probe = fingerprintInDir(session_dir.dir) catch DirFingerprint{ .stamp = null };
+                const after = after_probe.stamp orelse break :blk null;
+                if (before) |b| {
+                    break :blk if (std.mem.eql(u8, &b, &after)) after else null;
+                }
+                const after_dir = after_probe.dir_stat orelse break :blk null;
+                if (!sameStat(dir_before, after_dir)) break :blk null;
+                if (candidate.observed_event_log_stat) |observed_events| {
+                    const after_events = after_probe.events_stat orelse break :blk null;
+                    if (!sameStat(observed_events, after_events)) break :blk null;
+                }
+                break :blk after;
             };
             const excluded = managed orelse false;
             var entry = Entry{
@@ -710,7 +827,7 @@ const CatalogWorker = struct {
 };
 
 /// Whether the store holds more than `session_limit` sessions, from their
-/// folder names alone.
+/// folder names alone (used by unit tests).
 fn holdsMoreSessionsThan(
     store: session_store.Store,
     alloc: Allocator,
@@ -718,11 +835,27 @@ fn holdsMoreSessionsThan(
     cancel: ?*const std.atomic.Value(bool),
 ) !bool {
     var candidates = store.readOnlyCandidates();
-    var session_count: usize = 0;
+    var prefetched: collections.List([]u8) = .empty;
+    defer {
+        for (prefetched.items) |id| alloc.free(id);
+        prefetched.deinit(alloc);
+    }
+    return prefetchCandidateIds(&candidates, alloc, session_limit, cancel, &prefetched);
+}
+
+/// Reads up to `session_limit + 1` candidate ids in one pass so small stores
+/// avoid scanning the sessions folder twice.
+fn prefetchCandidateIds(
+    candidates: *session_store.CandidateIterator,
+    alloc: Allocator,
+    session_limit: usize,
+    cancel: ?*const std.atomic.Value(bool),
+    out: *collections.List([]u8),
+) !bool {
     while (try candidates.nextId(alloc, cancel)) |id| {
-        alloc.free(id);
-        session_count += 1;
-        if (session_count > session_limit) return true;
+        errdefer alloc.free(id);
+        try out.append(alloc, id);
+        if (out.items.len > session_limit) return true;
     }
     return false;
 }
@@ -747,22 +880,35 @@ pub fn listActionableCatalog(
     const stop_requested = &stop;
     var cached = try Loaded.load(std.heap.c_allocator, store.canonical_root.sessions);
     defer cached.deinit(std.heap.c_allocator);
-    var read = CatalogRead{
-        .store = store,
-        .candidates = store.readOnlyCandidates(),
-        .active_id = active_id,
-        .cancelled = stop_requested,
-        .external = external_cancel,
-        .cache = &cached,
-    };
     // Worker storage is independent of the caller's allocator and ends after the merge.
     const worker_alloc = std.heap.c_allocator;
-    const start_helpers = holdsMoreSessionsThan(store, worker_alloc, sessions_before_helper_threads, external_cancel) catch |err| switch (err) {
+    var candidates = store.readOnlyCandidates();
+    var prefetched: collections.List([]u8) = .empty;
+    defer {
+        for (prefetched.items) |id| worker_alloc.free(id);
+        prefetched.deinit(worker_alloc);
+    }
+    const start_helpers = prefetchCandidateIds(
+        &candidates,
+        worker_alloc,
+        sessions_before_helper_threads,
+        external_cancel,
+        &prefetched,
+    ) catch |err| switch (err) {
         error.Cancelled => {
             debug_trace.logf("core", "session catalog cache cancelled read=0", .{});
             return error.Cancelled;
         },
         else => return err,
+    };
+    var read = CatalogRead{
+        .store = store,
+        .prefetched = prefetched.items,
+        .candidates = if (start_helpers) candidates else null,
+        .active_id = active_id,
+        .cancelled = stop_requested,
+        .external = external_cancel,
+        .cache = &cached,
     };
     var workers: [4]CatalogWorker = undefined;
     for (&workers) |*worker| worker.* = .{ .read = &read, .alloc = worker_alloc };
@@ -920,6 +1066,39 @@ test "catalog fingerprint binds authority fence display sidecar and missing even
         const present = (try fingerprint(tmp.dir, "session")).?;
         try std.testing.expect(!std.mem.eql(u8, &absent, &present));
         try tmp.dir.deleteFile(std.testing.io, path);
+    }
+}
+
+test "fingerprintInDir matches fingerprint byte-for-byte with and without subagent markers" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, "session");
+    {
+        var file = try tmp.dir.createFile(std.testing.io, "session/session.json", .{});
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, "{}\n");
+    }
+    {
+        var session_dir = try tmp.dir.openDir(std.testing.io, "session", .{ .iterate = true, .follow_symlinks = false });
+        defer session_dir.close(std.testing.io);
+        const via_parent = (try fingerprint(tmp.dir, "session")).?;
+        const via_dir = try fingerprintInDir(session_dir);
+        try std.testing.expectEqualSlices(u8, &via_parent, &via_dir.stamp.?);
+        try std.testing.expect(!via_dir.may_have_subagent_dir);
+    }
+    try tmp.dir.createDirPath(std.testing.io, "session/subagent");
+    {
+        var marker = try tmp.dir.createFile(std.testing.io, "session/subagent/owner.json", .{});
+        defer marker.close(std.testing.io);
+        try marker.writeStreamingAll(std.testing.io, "{}\n");
+    }
+    {
+        var session_dir = try tmp.dir.openDir(std.testing.io, "session", .{ .iterate = true, .follow_symlinks = false });
+        defer session_dir.close(std.testing.io);
+        const via_parent = (try fingerprint(tmp.dir, "session")).?;
+        const via_dir = try fingerprintInDir(session_dir);
+        try std.testing.expectEqualSlices(u8, &via_parent, &via_dir.stamp.?);
+        try std.testing.expect(via_dir.may_have_subagent_dir);
     }
 }
 

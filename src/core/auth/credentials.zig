@@ -766,7 +766,7 @@ pub fn sourceExists(
     secret_store: host.SecretStore,
     source: Source,
 ) !bool {
-    try requireSourceStorage(source);
+    if (try checkSourceStorage(source) == .missing) return false;
     return switch (source) {
         .vercel_oidc_token => nonEmptyEnvValue("VERCEL_OIDC_TOKEN") != null,
         .ai_gateway_api_key => nonEmptyEnvValue("AI_GATEWAY_API_KEY") != null,
@@ -968,13 +968,20 @@ test "a gateway endpoint is a saved Gateway credential when nothing else is save
     try std.testing.expect(!savedCredentialMayExist(store, .google, .google_subscription));
 }
 
-/// Shared admission for reading a saved OAuth credential.
-fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
-    if (!sourceRefreshable(source)) return;
-    if (sourcePresence(host.unavailable_secret_store, source) == .unavailable) {
+/// Shared admission for reading a saved OAuth credential. Returns the
+/// presence so callers can skip opening the file again when it is missing.
+fn checkSourceStorage(source: Source) error{CredentialStorageUnavailable}!host.SecretStorePresence {
+    if (!sourceRefreshable(source)) return .present;
+    const presence = sourcePresence(host.unavailable_secret_store, source);
+    if (presence == .unavailable) {
         debug_trace.logf("auth", "credential storage unavailable source={t}", .{source});
         return error.CredentialStorageUnavailable;
     }
+    return presence;
+}
+
+fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
+    _ = try checkSourceStorage(source);
 }
 
 pub fn requireSignInStorage(source: Source) error{CredentialStorageUnavailable}!void {
@@ -1150,7 +1157,7 @@ pub fn loadFxLoginCredential(
 }
 
 fn loadStoredFxLoginCredential(alloc: std.mem.Allocator) !?Credential {
-    try requireSourceStorage(.fx_login);
+    if (try checkSourceStorage(.fx_login) == .missing) return null;
     var session = switch (try oauth_session.loadChecked(alloc)) {
         .use, .learn => |found| found,
         .none, .verify => return null,

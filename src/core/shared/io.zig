@@ -744,11 +744,94 @@ const RegularFileOpenPolicy = struct {
     hardlinks: HardlinkPolicy,
 };
 
+pub const OpenedRegularFile = struct {
+    file: std.Io.File,
+    stat: std.Io.File.Stat,
+};
+
+/// Opens an existing regular file and returns both the verified handle and its
+/// post-open stat, avoiding a duplicate `stat` call in callers that inspect
+/// file size or metadata. The caller owns `file`.
+pub fn openExistingRegularFileWithStat(
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    mode: std.Io.Dir.OpenFileOptions.Mode,
+) !OpenedRegularFile {
+    return openExistingRegularFileWithPolicyStat(dir, sub_path, .{
+        .mode = mode,
+        .final_symlink = .no_follow,
+        .hardlinks = .reject,
+    });
+}
+
+/// Opens an existing read-only regular file according to `final_symlink` and
+/// returns both the handle and its post-open stat. The caller owns `file`.
+pub fn openExistingReadOnlyRegularFileWithStat(
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    final_symlink: FinalSymlinkPolicy,
+) !OpenedRegularFile {
+    return openExistingRegularFileWithPolicyStat(dir, sub_path, .{
+        .mode = .read_only,
+        .final_symlink = final_symlink,
+        .hardlinks = .allow,
+    });
+}
+
+/// Opens a single-component leaf regular file read-only inside an already
+/// verified private directory without a redundant pre-open `stat`: `O_NONBLOCK`
+/// avoids waiting on a FIFO, `O_NOFOLLOW` refuses symlinks, and the post-open
+/// `stat` enforces regular-file and hardlink policy. Caller owns `file`.
+pub fn openPrivateReadOnlyRegularFileWithStat(
+    dir: std.Io.Dir,
+    leaf_name: []const u8,
+    allow_hardlinks: bool,
+) !OpenedRegularFile {
+    std.debug.assert(std.mem.findScalar(u8, leaf_name, '/') == null);
+    const policy: RegularFileOpenPolicy = .{
+        .mode = .read_only,
+        .final_symlink = .no_follow,
+        .hardlinks = if (allow_hardlinks) .allow else .reject,
+    };
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return openExistingRegularFileWithPolicyStat(dir, leaf_name, policy);
+    }
+    var flags: std.posix.O = .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+    };
+    if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+    if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+
+    const fd = openat(dir.handle, leaf_name, flags, 0) catch |err| switch (err) {
+        error.NoDevice, error.SymLinkLoop, error.NotDir => return error.DurablePathUnsafe,
+        else => return err,
+    };
+    var file = std.Io.File{
+        .handle = fd,
+        .flags = .{ .nonblocking = false },
+    };
+    errdefer file.close(getIo());
+    const stat = try file.stat(getIo());
+    try verifyOpenedRegularFileWithPolicy(stat, policy);
+    return .{ .file = file, .stat = stat };
+}
+
 fn openExistingRegularFileWithPolicy(
     dir: std.Io.Dir,
     sub_path: []const u8,
     policy: RegularFileOpenPolicy,
 ) !std.Io.File {
+    return (try openExistingRegularFileWithPolicyStat(dir, sub_path, policy)).file;
+}
+
+fn openExistingRegularFileWithPolicyStat(
+    dir: std.Io.Dir,
+    sub_path: []const u8,
+    policy: RegularFileOpenPolicy,
+) !OpenedRegularFile {
     const initial = try statFile(dir, sub_path, .{
         .follow_symlinks = policy.final_symlink == .follow,
     });
@@ -766,7 +849,7 @@ fn openExistingRegularFileWithPolicy(
         errdefer file.close(getIo());
         const stat = try file.stat(getIo());
         try verifyOpenedRegularFileWithPolicy(stat, policy);
-        return file;
+        return .{ .file = file, .stat = stat };
     }
 
     var flags: std.posix.O = .{
@@ -793,8 +876,14 @@ fn openExistingRegularFileWithPolicy(
     errdefer file.close(getIo());
     const stat = try file.stat(getIo());
     try verifyOpenedRegularFileWithPolicy(stat, policy);
-    try makeFileBlocking(&file);
-    return file;
+    // O_NONBLOCK has no effect on regular files in POSIX, so a read-only
+    // regular file does not need two fcntl syscalls to clear it.
+    if (policy.mode == .read_only) {
+        file.flags.nonblocking = false;
+    } else {
+        try makeFileBlocking(&file);
+    }
+    return .{ .file = file, .stat = stat };
 }
 
 pub fn verifyOpenedRegularFile(
@@ -1527,6 +1616,66 @@ pub fn readFileToEndWithReaderErr(
             reader_err.* = r.err;
             return err;
         };
+        content.items.len += n;
+        if (n < grow_by) break;
+    }
+    return content.toOwnedSlice(alloc);
+}
+
+/// Reads all of a verified regular `file` whose post-open `known_size` is
+/// already known, avoiding the extra `stat` and trailing 0-byte read that
+/// `readFileToEnd` pays for streams. A file of `max_bytes` or more bytes is
+/// `error.StreamTooLong`. Caller owns the returned bytes.
+pub fn readOpenedRegularFileToEnd(
+    alloc: std.mem.Allocator,
+    file: *std.Io.File,
+    known_size: u64,
+    max_bytes: usize,
+) ![]u8 {
+    if (known_size >= max_bytes) return error.StreamTooLong;
+    if (comptime builtin.is_test) {
+        if (test_after_reader_init != null) return readFileToEnd(alloc, file, max_bytes);
+    }
+    const zio = getIo();
+    // Request one extra byte past `known_size` so a regular file that did not
+    // grow proves EOF in a single positional read.
+    if (known_size < read_chunk_bytes) {
+        var stack_buf: [read_chunk_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &stack_buf);
+        const initial_want: usize = @min(max_bytes, @as(usize, @intCast(known_size)) + 1);
+        const first = try file.readPositional(zio, &.{stack_buf[0..initial_want]}, 0);
+        if (first < initial_want) {
+            return alloc.dupe(u8, stack_buf[0..first]);
+        }
+        if (first >= max_bytes) return error.StreamTooLong;
+        // File grew between stat and read: copy what we read and continue.
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(alloc);
+        try content.appendSlice(alloc, stack_buf[0..first]);
+        while (true) {
+            const remaining = max_bytes - content.items.len;
+            if (remaining == 0) return error.StreamTooLong;
+            const grow_by = @min(remaining, read_chunk_bytes);
+            try content.ensureUnusedCapacity(alloc, grow_by);
+            const dest = content.unusedCapacitySlice()[0..grow_by];
+            const n = try file.readPositional(zio, &.{dest}, content.items.len);
+            content.items.len += n;
+            if (n < grow_by) break;
+        }
+        return content.toOwnedSlice(alloc);
+    }
+
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    const initial_cap: usize = @min(max_bytes, @as(usize, @intCast(known_size)) + 1);
+    try content.ensureTotalCapacity(alloc, initial_cap);
+    while (true) {
+        const remaining = max_bytes - content.items.len;
+        if (remaining == 0) return error.StreamTooLong;
+        const grow_by = @min(remaining, @max(read_chunk_bytes, initial_cap -| content.items.len));
+        try content.ensureUnusedCapacity(alloc, grow_by);
+        const dest = content.unusedCapacitySlice()[0..grow_by];
+        const n = try file.readPositional(zio, &.{dest}, content.items.len);
         content.items.len += n;
         if (n < grow_by) break;
     }
@@ -2678,7 +2827,7 @@ pub fn dirRealpathAlloc(alloc: std.mem.Allocator, dir: std.Io.Dir, sub_path: []c
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.FileNotFound,
         };
-        if (sub_path.len == 0) return dir_path;
+        if (sub_path.len == 0 or std.mem.eql(u8, sub_path, ".")) return dir_path;
         defer alloc.free(dir_path);
         const joined = try std.Io.Dir.path.join(alloc, &.{ dir_path, sub_path });
         defer alloc.free(joined);
@@ -2688,7 +2837,7 @@ pub fn dirRealpathAlloc(alloc: std.mem.Allocator, dir: std.Io.Dir, sub_path: []c
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.FileNotFound,
         };
-        if (sub_path.len == 0) return dir_path;
+        if (sub_path.len == 0 or std.mem.eql(u8, sub_path, ".")) return dir_path;
         defer alloc.free(dir_path);
         const joined = try std.Io.Dir.path.join(alloc, &.{ dir_path, sub_path });
         defer alloc.free(joined);

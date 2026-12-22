@@ -200,7 +200,10 @@ pub fn presence() host_contract.SecretStorePresence {
     // stays unavailable: a read refuses it.
     const old_file = oldRecordFilePresence();
     if (old_file != .missing) return old_file;
-    if (oldRecordPresent()) return .present;
+    if (storageBackend() == .macos_keychain) {
+        const present = keychainBackend().presence() catch .missing;
+        if (present == .present) return .present;
+    }
     var store = (LoginStore.open(false) catch return .unavailable) orelse return .missing;
     defer store.close();
     var key: login_store.KeyBuffer = .{};
@@ -2868,16 +2871,19 @@ fn openExistingPrivateDir(parent: *io_mod.VerifiedDir, name: []const u8) !io_mod
 
     const initial_stat = try dir.stat(io_mod.getIo());
     if (initial_stat.kind != .directory) return error.DurablePathUnsafe;
-    if (initial_stat.permissions.toMode() & 0o200 == 0) {
+    const initial_mode = initial_stat.permissions.toMode() & 0o777;
+    if (initial_mode & 0o200 == 0) {
         return error.PrivateStatePermissionsUnsupported;
     }
-    dir.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o700)) catch {
-        return error.PrivateStatePermissionsUnsupported;
-    };
-    const stat = try dir.stat(io_mod.getIo());
-    if (stat.kind != .directory) return error.DurablePathUnsafe;
-    if (stat.permissions.toMode() & 0o777 != 0o700) {
-        return error.PrivateStatePermissionsUnsupported;
+    if (initial_mode != 0o700) {
+        dir.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o700)) catch {
+            return error.PrivateStatePermissionsUnsupported;
+        };
+        const stat = try dir.stat(io_mod.getIo());
+        if (stat.kind != .directory) return error.DurablePathUnsafe;
+        if (stat.permissions.toMode() & 0o777 != 0o700) {
+            return error.PrivateStatePermissionsUnsupported;
+        }
     }
     return .{ .dir = dir };
 }

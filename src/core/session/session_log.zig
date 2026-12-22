@@ -666,16 +666,37 @@ pub fn readConversationMetadataBytes(alloc: Allocator, dir: *io_mod.VerifiedDir)
 }
 
 fn isConversationMetadata(alloc: Allocator, bytes: []const u8) !bool {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{
-        .parse_numbers = false,
-    }) catch |err| switch (err) {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, bytes);
+    defer scanner.deinit();
+    const first = scanner.next() catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
-    defer parsed.deinit();
-    const object = if (parsed.value == .object) parsed.value.object else return false;
-    const version = object.get("schema_version") orelse return false;
-    return version == .number_string and std.mem.eql(u8, version.number_string, "4");
+    if (first != .object_begin) return false;
+    while (true) {
+        const key = scanner.nextAlloc(alloc, .alloc_if_needed) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+        const key_slice = switch (key) {
+            .object_end => return false,
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return false,
+        };
+        defer if (key == .allocated_string) alloc.free(key.allocated_string);
+        if (std.mem.eql(u8, key_slice, "schema_version")) {
+            const val = scanner.next() catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            };
+            return val == .number and std.mem.eql(u8, val.number, "4");
+        }
+        scanner.skipValue() catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return false,
+        };
+    }
 }
 
 /// One replay frame regardless of origin. Snapshot frames carry their verified
@@ -2591,11 +2612,20 @@ pub const Root = struct {
             else => return err,
         };
         defer session_dir.close();
-        var log_file = try openManagedFile(&session_dir, events_file, .read_only);
-        defer log_file.close(io_mod.getIo());
-        return session_replay.readSubagentChildIdentityWithin(alloc, log_file, listed_first_event_max_bytes);
+        return loadListedLegacyChildIdentityInDir(&session_dir, alloc);
     }
 };
+
+/// Reads the child identity from an already-verified session directory's
+/// `events.jsonl` without reopening the session directory.
+pub fn loadListedLegacyChildIdentityInDir(
+    session_dir: *io_mod.VerifiedDir,
+    alloc: Allocator,
+) !bool {
+    var log_file = try openManagedFile(session_dir, events_file, .read_only);
+    defer log_file.close(io_mod.getIo());
+    return session_replay.readSubagentChildIdentityWithin(alloc, log_file, listed_first_event_max_bytes);
+}
 
 fn validateLeaf(name: []const u8) !void {
     if (name.len == 0 or std.mem.eql(u8, name, ".") or
@@ -2616,6 +2646,10 @@ fn verifyPrivateDir(dir: std.Io.Dir, mode: OpenMode) !void {
 
 fn verifyManagedFile(file: std.Io.File, mode: OpenMode) !void {
     const stat = try file.stat(io_mod.getIo());
+    try verifyManagedFileStat(stat, mode);
+}
+
+fn verifyManagedFileStat(stat: std.Io.File.Stat, mode: OpenMode) !void {
     if (stat.kind != .file or stat.nlink != 1) return error.SessionPathUnsafe;
     if (mode == .writable and stat.permissions.toMode() & 0o777 != 0o600) {
         return error.PrivateStatePermissionsUnsupported;
@@ -2646,19 +2680,30 @@ fn openSessionDir(
 
 /// Opens an existing session file without waiting on a special file such as
 /// a FIFO; non-regular, hard-linked, or linked targets are unsafe.
+fn openManagedFileWithStat(
+    dir: *io_mod.VerifiedDir,
+    name: []const u8,
+    mode: std.Io.Dir.OpenFileOptions.Mode,
+) !io_mod.OpenedRegularFile {
+    try validateLeaf(name);
+    var opened = (if (mode == .read_only)
+        io_mod.openPrivateReadOnlyRegularFileWithStat(dir.dir, name, false)
+    else
+        io_mod.openExistingRegularFileWithStat(dir.dir, name, mode)) catch |err| switch (err) {
+        error.DurablePathUnsafe, error.IsDir, error.NotDir, error.SymLinkLoop => return error.SessionPathUnsafe,
+        else => return err,
+    };
+    errdefer opened.file.close(io_mod.getIo());
+    try verifyManagedFileStat(opened.stat, if (mode == .read_only) .read_only else .writable);
+    return opened;
+}
+
 fn openManagedFile(
     dir: *io_mod.VerifiedDir,
     name: []const u8,
     mode: std.Io.Dir.OpenFileOptions.Mode,
 ) !std.Io.File {
-    try validateLeaf(name);
-    var file = io_mod.openExistingRegularFile(dir.dir, name, mode) catch |err| switch (err) {
-        error.DurablePathUnsafe, error.IsDir, error.NotDir, error.SymLinkLoop => return error.SessionPathUnsafe,
-        else => return err,
-    };
-    errdefer file.close(io_mod.getIo());
-    try verifyManagedFile(file, if (mode == .read_only) .read_only else .writable);
-    return file;
+    return (try openManagedFileWithStat(dir, name, mode)).file;
 }
 
 fn readManagedFileAlloc(
@@ -2667,9 +2712,9 @@ fn readManagedFileAlloc(
     name: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    var file = try openManagedFile(dir, name, .read_only);
-    defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, max_bytes + 1) catch |err| switch (err) {
+    var opened = try openManagedFileWithStat(dir, name, .read_only);
+    defer opened.file.close(io_mod.getIo());
+    return io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, opened.stat.size, max_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => error.InvalidSessionFormat,
         else => err,
     };
