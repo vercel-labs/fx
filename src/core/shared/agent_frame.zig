@@ -44,12 +44,12 @@ pub fn isFrame(text: []const u8) bool {
         monitorHeaderLen(text) != null;
 }
 
-/// The `source` of a linked session's message frame (D125).
-pub const peer_source = "intercom";
+/// The `source` of a peer session's message frame (D125).
+const peer_source = "intercom";
 
-/// A message from the agent of a session that Intercom links to this one:
+/// A message from the agent of another fx session:
 /// only the explicit text and what fx knows of its delivery.
-pub const PeerMessage = struct {
+const PeerMessage = struct {
     /// The sending session's name, which fx shows as `@name`.
     name: []const u8,
     /// The opaque address the receiving agent replies to.
@@ -90,8 +90,8 @@ pub fn peerMessage(alloc: Allocator, peer: PeerMessage) error{ OutOfMemory, Inva
     return out.toOwnedSlice();
 }
 
-/// Who sent a linked session's message, as fx wrote it in the frame.
-pub const PeerSender = struct {
+/// Who sent a peer session's message, as fx wrote it in the frame.
+const PeerSender = struct {
     /// `@` and the sending session's name.
     agent: []const u8 = "",
     source: []const u8 = "",
