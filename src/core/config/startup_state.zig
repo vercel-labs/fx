@@ -355,7 +355,7 @@ pub const StartupState = struct {
         return value;
     }
 
-    /// Moves the held custom-theme source (and any mod pin) out.
+    /// Moves the held custom-theme source out.
     pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
         self.theme_source = .{};
@@ -386,7 +386,7 @@ const ModelOrigin = enum {
 pub const StartupStatus = struct {
     workspace_root: []u8,
     provider_endpoint: ?[]u8 = null,
-    /// The credential's missing help, naming the connection's mod or settings.json
+    /// The credential's missing help, including any refused key file fix
     /// (`auth_runtime.StatusSnapshot.missingHelpFor`). Null when a credential is set.
     auth_help: ?[]u8 = null,
     provider: model_provider.ProviderId = .gateway,
@@ -651,7 +651,7 @@ pub fn loadStartupStatusWithAuthMode(
     errdefer auth_status.deinit(alloc);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
-    const auth_help = try auth_status.missingHelpFor(alloc, .cli, definitions.get(configured_selection.provider.label()));
+    const auth_help = try auth_status.missingHelpFor(alloc, .cli);
     errdefer if (auth_help) |help| alloc.free(help);
     const result = StartupStatus{
         .workspace_root = workspace_root,

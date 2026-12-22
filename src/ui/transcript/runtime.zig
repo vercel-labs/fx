@@ -1201,6 +1201,10 @@ pub const TranscriptScrollFacts = struct {
     /// flow has after it. Only test builds plan one, to fail the frame;
     /// other builds keep those rows owed instead.
     scroll_past_flow: bool = false,
+    /// Catch-up yielded its slice to paint newly appended live reply text first,
+    /// so the follow-up frame must resume draining owed history without waiting
+    /// for another event.
+    live_update_yield: bool = false,
 };
 
 pub const RetainedTranscriptBody = render_engine.frame_retention.RetainedTranscriptBody;
@@ -6694,6 +6698,11 @@ const full_transcript_snapshot_clone_max_bytes: usize = 8 * 1024 * 1024;
 /// for one: it stops the frame before its write, and the frame that shows
 /// it writes none (KeyBeforeSlices).
 pub const history_bytes_per_frame: usize = 128 * 1024;
+/// Byte threshold above which a normal-growth frame defers scrollback writes
+/// to `history_catchup_pending` slices so the live viewport (including a long
+/// reply's tail) reaches the screen immediately without blocking on a large
+/// scrollback append (`tests/tla/flow_ledger/FlowLedger.tla` FrameBudget).
+const default_inline_burst_defer_bytes: usize = 32 * 1024;
 /// The most flow bytes a frame feeds to find where its screen proof starts
 /// (`TranscriptRuntime.screenProofWire`): enough for any view a frame kept a
 /// state near, far less than a long resumed part, whose feed would start
@@ -7137,6 +7146,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "frame_checkpoint",
     "has_committed_frame",
     "committed_frame_layout",
+    "last_primary_cursor_to_cleanup_rows",
     "footer_close_reset_owed",
     "pending_session_scrollback_handoff",
     "terminal_dimensions_invalid",
@@ -7165,6 +7175,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "saved_calls_root",
     "painting",
     "history_slice_bytes",
+    "inline_burst_defer_bytes",
     "footer_viewport",
     "extra_input_rows",
     "trace_shown_surface",
@@ -7373,6 +7384,12 @@ pub const TranscriptRuntime = struct {
     /// still use the startup error path.
     has_committed_frame: bool = false,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot = .{},
+    /// Number of rows from the last committed primary frame's cursor row up to
+    /// its earliest transient row (`activity_row`, `tool_activity_row`, or
+    /// footer top). Retained across resize invalidation (`footer_viewport.has_frame
+    /// = false`) so unanchored exit cleanup erases stale activity rows without
+    /// touching completed conversation lines above (UI-7.1, R1.8).
+    last_primary_cursor_to_cleanup_rows: u16 = 0,
     /// A reprint skipped while a surface opens is owed to the next plain composer frame.
     footer_close_reset_owed: bool = false,
     transcript_commit_state: TranscriptCommitState = .invalid,
@@ -7506,6 +7523,7 @@ pub const TranscriptRuntime = struct {
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
     /// history takes many slices.
     history_slice_bytes: ?usize = null,
+    inline_burst_defer_bytes: usize = default_inline_burst_defer_bytes,
     footer_viewport: footer_viewport_runtime.FooterViewport = .{},
     extra_input_rows: u16 = 0,
     /// The surface on top of the footer at the last committed frame, as `/trace` names it
@@ -12109,6 +12127,13 @@ pub const TranscriptRuntime = struct {
         try self.anchorViewportForReset(metrics);
     }
 
+    pub fn committedStableHistoryVisualOffset(self: *const TranscriptRuntime) ?u32 {
+        return switch (self.transcript_commit_state) {
+            .stable => |anchor| anchor.history_visual_offset,
+            .invalid, .recovering => null,
+        };
+    }
+
     /// The viewport a reset paints from, at the current layout.
     fn anchorViewportForReset(self: *TranscriptRuntime, metrics: *Metrics) !void {
         const min_body_rows = self.min_visible_viewport_rows;
@@ -13466,9 +13491,19 @@ pub const TranscriptRuntime = struct {
         const fill_yields_to_input = history_behind_viewport and
             !anchor.normal_buffer_recovery_pending and
             self.render_requests.input_awaits_frame;
+        // A frame whose live reply grew while scrollback catch-up is owed
+        // paints the updated live view first and yields the catch-up slice to
+        // the next frame, so newly arrived tail text (such as the final line
+        // flushed at turn finish) never waits behind a large scrollback write.
+        const fill_yields_to_live_update = history_behind_viewport and
+            !anchor.normal_buffer_recovery_pending and
+            !geometry_rebase and
+            anchor.history_catchup_pending and
+            source_prefix_growth and
+            self.inlineAppendExceedsBurstBudget(prepared, anchor.history_visual_offset, target_offset);
         const tail_commit_replay = anchor.sealed_header_id != null or anchorHasProvisionalBlockTail(anchor);
         const empty_view_replay = self.anchorHasEmptyView(anchor);
-        const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
+        const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input or fill_yields_to_live_update)
             anchor.history_visual_offset
         else if (history_behind_viewport or anchor.normal_buffer_recovery_pending or tail_commit_replay or empty_view_replay)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
@@ -13535,10 +13570,15 @@ pub const TranscriptRuntime = struct {
             releasable_offset -| anchor.visual_offset
         else
             0;
+        const burst_scroll_deferred = normal_growth_rows > 0 and
+            !self.fullTranscriptActive() and
+            !prepared.selection.split_active and
+            self.inlineAppendExceedsBurstBudget(prepared, anchor.visual_offset, releasable_offset);
         const normal_growth_can_materialize = normal_growth_rows == 0 or
-            self.stableHistoryReplayWanted(anchor, false, releasable_offset) or
-            self.stableViewShown(prepared, anchor) or
-            self.screenAlreadyMatchesTargetPrefix(prepared, anchor, releasable_offset);
+            (!burst_scroll_deferred and
+                (self.stableHistoryReplayWanted(anchor, false, releasable_offset) or
+                    self.stableViewShown(prepared, anchor) or
+                    self.screenAlreadyMatchesTargetPrefix(prepared, anchor, releasable_offset)));
         const unshown_view_hold = normal_growth_rows > 0 and !normal_growth_can_materialize;
         // Geometry displacement (footer growth over transcript rows) keeps
         // its pre-existing semantics: displaced rows are preserved into
@@ -13761,6 +13801,7 @@ pub const TranscriptRuntime = struct {
             .recovery_tracks_semantic_progress = !writes_behind_live_view and (source_compatible or geometry_rebase),
             .recovery_projection_deferred = false,
             .history_behind_live_view = writes_behind_live_view and semantic_rows > 0,
+            .live_update_yield = fill_yields_to_live_update,
         };
     }
 
@@ -16313,6 +16354,7 @@ pub const TranscriptRuntime = struct {
                 if (scroll_facts.semantic_rows > 0) break :settle "slice_progress";
                 if (self.transcript_commit_state == .recovering) break :settle "recovering";
                 if (self.render_requests.input_awaits_frame) break :settle "input_yield";
+                if (scroll_facts.live_update_yield) break :settle "live_update_yield";
             }
             if (!scroll_facts.recovery_rebase and !catchup_unpaused) {
                 break :settle null;
@@ -17318,6 +17360,23 @@ pub const TranscriptRuntime = struct {
     /// without a frame (`transcript_io.drainOwedBytes`).
     pub fn drainOwedBytes(self: *TranscriptRuntime, metrics: *Metrics) !void {
         try transcript_io.drainOwedBytes(self, metrics);
+    }
+
+    pub fn recordCommittedPrimaryCleanupOffset(self: *TranscriptRuntime) void {
+        if (!self.footer_viewport.has_frame) return;
+        const anchor_cursor = self.footer_viewport.cursor.row;
+        if (anchor_cursor == 0) return;
+        var row = self.footer_viewport.geometry.top;
+        if (self.footer_viewport.geometry.activity_row) |act_row| {
+            if (act_row > 0) row = @min(row, act_row);
+        }
+        if (self.committed_frame_layout.activity_row) |act_row| {
+            if (act_row > 0) row = @min(row, act_row);
+        }
+        if (self.committed_frame_layout.tool_activity_row) |tool_row| {
+            if (tool_row > 0) row = @min(row, tool_row);
+        }
+        self.last_primary_cursor_to_cleanup_rows = anchor_cursor -| @max(@as(u16, 1), row);
     }
 
     pub fn hasOwedBytes(self: *const TranscriptRuntime) bool {
@@ -19173,6 +19232,18 @@ pub const TranscriptRuntime = struct {
     /// Scroll calculations must use `result.end_row`, not `self.cursor_row`,
     /// which cannot represent overflow below the viewport. Wrap-exact walks may
     /// return `layout.cols + 1` in `end_col`.
+    fn inlineAppendExceedsBurstBudget(
+        self: *const TranscriptRuntime,
+        prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+        start_row: u32,
+        end_row: u32,
+    ) bool {
+        if (end_row <= start_row) return false;
+        const start = flowOffsetBeforeVisualRow(prepared, self.layout.cols, start_row);
+        const end = flowOffsetBeforeVisualRow(prepared, self.layout.cols, end_row);
+        return end -| start > self.inline_burst_defer_bytes;
+    }
+
     pub fn advanceCursor(self: *TranscriptRuntime, text: []const u8) WalkResult {
         const result = walkText(@as(u32, self.cursor_row), self.cursor_col, text, self.layout.cols);
         self.cursor_col = result.end_col;

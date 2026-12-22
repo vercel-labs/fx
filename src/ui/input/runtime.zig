@@ -876,12 +876,26 @@ pub const Runtime = struct {
         );
     }
 
-    pub fn nextTerminalActionWakeMs(self: *const Runtime, now_ms: i64, timeout_ms: i64) ?i32 {
-        return self.terminal_action_decoder.nextFlushWakeMs(now_ms, timeout_ms);
+    pub fn nextTerminalActionWakeMs(
+        self: *const Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+    ) ?i32 {
+        return self.terminal_action_decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
     }
 
-    pub fn terminalActionFlushDue(self: *const Runtime, now_ms: i64, timeout_ms: i64) bool {
-        return self.terminal_action_decoder.flushDue(now_ms, timeout_ms);
+    pub fn terminalActionFlushDue(
+        self: *const Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+    ) bool {
+        return self.terminal_action_decoder.flushDueWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+    }
+
+    pub fn clearPasteMarkerNoIdleTimeout(self: *Runtime) void {
+        self.terminal_action_decoder.clearPasteMarkerNoIdleTimeout();
     }
 
     pub fn noteQuietInputFlushed(self: *Runtime) void {
@@ -900,12 +914,14 @@ pub const Runtime = struct {
         timeout_ms: i64,
         paste_active: bool,
         enter_orphan_control_string: bool,
+        paste_marker_no_idle_timeout: bool,
     ) input_action.TerminalInputIngress {
-        return self.terminal_action_decoder.flushWithOrphan(
+        return self.terminal_action_decoder.flushWithPolicy(
             now_ms,
             timeout_ms,
             paste_active,
             enter_orphan_control_string,
+            paste_marker_no_idle_timeout,
         );
     }
 
@@ -917,6 +933,7 @@ pub const Runtime = struct {
         enter_orphan_control_string: bool,
         enter_orphan_csi: bool,
         cpr_fence_active: bool,
+        paste_marker_no_idle_timeout: bool,
     ) input_action.TerminalInputIngress {
         return self.terminal_action_decoder.flushWithOrphans(
             now_ms,
@@ -925,6 +942,7 @@ pub const Runtime = struct {
             enter_orphan_control_string,
             enter_orphan_csi,
             cpr_fence_active,
+            paste_marker_no_idle_timeout,
         );
     }
 
@@ -5616,7 +5634,7 @@ test "per-byte decoder provenance property: untrusted bytes never produce approv
         for (0..32) |_| {
             now_ms += time_steps[rand.uintLessThan(usize, time_steps.len)];
             if (rand.uintLessThan(u8, 4) == 0) {
-                const flushed = rt.flushTerminalAction(now_ms, 30, false, false);
+                const flushed = rt.flushTerminalAction(now_ms, 30, false, false, false);
                 try drainAndCheck(&rt, flushed, now_ms, freeform, true);
             }
             if (rand.uintLessThan(u8, 6) == 0) {
@@ -5648,7 +5666,7 @@ test "per-byte decoder provenance property: untrusted bytes never produce approv
             }
         }
         now_ms += 2_000;
-        try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false), now_ms, freeform, true);
+        try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false, false), now_ms, freeform, true);
     }
 
     // 2. Interleaved trusted + untrusted fuzz sweep: 256 trials checking that no
@@ -5660,7 +5678,7 @@ test "per-byte decoder provenance property: untrusted bytes never produce approv
         for (0..32) |_| {
             now_ms += time_steps[rand.uintLessThan(usize, time_steps.len)];
             if (rand.uintLessThan(u8, 4) == 0) {
-                try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false), now_ms, freeform, false);
+                try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false, false), now_ms, freeform, false);
             }
             const is_untrusted = rand.boolean();
             const chunk = if (is_untrusted)
@@ -5679,7 +5697,7 @@ test "per-byte decoder provenance property: untrusted bytes never produce approv
             }
         }
         now_ms += 2_000;
-        try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false), now_ms, freeform, false);
+        try drainAndCheck(&rt, rt.flushTerminalAction(now_ms, 30, false, false, false), now_ms, freeform, false);
     }
 
     // 3. Exact per-byte LateMarker interleaving:
@@ -5688,7 +5706,7 @@ test "per-byte decoder provenance property: untrusted bytes never produce approv
     {
         var rt: Runtime = .{};
         for ("\x1b[") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
-        _ = rt.flushTerminalAction(135, 30, false, false);
+        _ = rt.flushTerminalAction(135, 30, false, false, false);
         const hold_2 = rt.decodeTerminalByte('2', .{ .now_ms = 140, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
         try std.testing.expect(hold_2.event == null);
         const give_2 = rt.decodeTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
@@ -5705,7 +5723,7 @@ test "per-byte decoder provenance property: untrusted bytes never produce approv
     {
         var rt: Runtime = .{};
         for ("\x1b[") |b| _ = rt.decodeTerminalByte(b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false });
-        _ = rt.flushTerminalAction(135, 30, false, false);
+        _ = rt.flushTerminalAction(135, 30, false, false, false);
         _ = rt.decodeTerminalByte('2', .{ .now_ms = 140, .paste_active = false, .cancel_pending = false, .from_reply_hold = false });
         const give_2 = rt.decodeTerminalByte('1', .{ .now_ms = 141, .paste_active = false, .cancel_pending = false, .from_reply_hold = true });
         try std.testing.expectEqual(@as(u8, '2'), give_2.event.?.raw.byte);

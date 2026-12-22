@@ -8646,6 +8646,17 @@ fn waitForUser(
         send = try request_recovery.failed(.{ .kind = .too_long });
     };
     if (send != null) return .resend;
+    // Dekker with `continueSignInWaiters`: `request_recovery.failed` above
+    // already published `recovery_sign_in_waiting = true` before this read. If
+    // another instance's sign-in persisted a new login and cleared
+    // `saved_token_digest` right before we entered sign-in wait, take it now
+    // instead of waiting `sign_in_check_ms` or leaving a second sign-in open.
+    if (kind == .sign_in) if (request_recovery.sign_in_renewed) |renewed| if (renewed.check(renewed.ctx)) {
+        if (try request_recovery.userContinue() != null) {
+            if (deps.stored_sign_in_resumed) |resumed| resumed(deps.ctx);
+            return .resend;
+        }
+    };
     if (kind == .quota) if (deps.ask_out_of_credits) |ask| {
         const choice = try ask(deps.ctx);
         debug_trace.logf("recovery", "out of credits choice={s}", .{@tagName(choice)});
@@ -12174,7 +12185,9 @@ fn appendStablePromptContext(
     // SameWorktreeReuse and ContextChangeKeepsStable).
     markCacheBreakpoint(messages.items[start..]);
     if (inputs.session_context) |text| {
-        try messages.append(alloc, .{ .role = .system, .content = text, .cache_breakpoint = true });
+        // Keep at most two manual breakpoints (src/gateway/vercel_protocol.zig);
+        // Gateway auto and OpenAI implicit caching still cover later blocks (Amazon Nova does not).
+        if (text.len > 0) try messages.append(alloc, .{ .role = .system, .content = text });
     }
 }
 
@@ -18124,7 +18137,10 @@ fn processQueuedPromptLoop(
                         .hooks = deps,
                         .turn_id = turn_id,
                         .step_id = step_ctx.step_id,
+                        .credential = activeCredentialLease(active_api_key, job),
                         .root_user_intent_context = parallel_execution_root_user_context,
+                        .root_user_evidence_complete = true,
+                        .authorized_image_catalog = job.authorized_image_catalog,
                         .current_turn_messages = within_turn_suffix.items,
                         .session_grants = local_grants.items,
                         .permission_mode = root_action_permission_mode,
@@ -20113,7 +20129,8 @@ fn processQueuedPromptLoop(
                 if (terminal_reply != null) try endReply(deps);
                 continue :agent_steps_loop;
             }
-            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            const post_batch_partial: ?[]const u8 = if (step_batch.step_total_count > 0) terminal_history else partial_assistant;
+            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, post_batch_partial, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
         }
@@ -21415,4 +21432,62 @@ test "ReviewCredentialRefresher guards source and account, reuses newer active k
     try std.testing.expectEqualStrings("fresh-key", active_api_key);
     try std.testing.expectEqualStrings("team-b", renewed.tenant.?);
     try std.testing.expectEqualStrings("team-b", job.gateway_team.?);
+}
+
+test "waitForUser checks sign_in_renewed immediately after publishing sign-in wait without sleeping" {
+    const support = @import("tests/support.zig");
+    const Probe = struct {
+        fake: *const support.FakeAgentRuntimeDeps,
+        check_saw_need_user: bool = false,
+        renewed_checks: usize = 0,
+        var resumed_calls: usize = 0;
+
+        fn checkRenewed(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.renewed_checks += 1;
+            for (self.fake.route_recovery_statuses.items) |status| {
+                if (status.kind == .need_user and status.need == .sign_in) {
+                    self.check_saw_need_user = true;
+                }
+            }
+            return true;
+        }
+
+        fn onResumed(_: *anyopaque) void {
+            resumed_calls += 1;
+        }
+    };
+    Probe.resumed_calls = 0;
+
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    deps.stored_sign_in_resumed = Probe.onResumed;
+    var probe: Probe = .{ .fake = &fake };
+    var cancel_flag: std.atomic.Value(bool) = .init(false);
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var rr = runtime_request_recovery.RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer rr.deinit();
+    rr.continue_flag = &continue_flag;
+    rr.sign_in_renewed = .{ .ctx = &probe, .check = Probe.checkRenewed };
+    _ = try rr.start(false, null);
+
+    const start_ms = rr.virtual_now_ms.load(.monotonic);
+    var model = "openai/gpt-5".*;
+    var job: QueuedPrompt = undefined;
+    job.model = &model;
+    job.credential_source = .fx_login;
+    const answer = try waitForUser(&rr, &deps, .sign_in, .{ .kind = .unauthorized, .http_status = .unauthorized }, job, null, false);
+
+    try std.testing.expectEqual(UserAnswer.resend, answer);
+    // Must check and resume before entering waitForAnswer's sign_in_check_ms sleep.
+    try std.testing.expectEqual(start_ms, rr.virtual_now_ms.load(.monotonic));
+    try std.testing.expect(probe.check_saw_need_user);
+    try std.testing.expectEqual(@as(usize, 1), probe.renewed_checks);
+    try std.testing.expectEqual(@as(usize, 1), Probe.resumed_calls);
+    var saw_retrying = false;
+    for (fake.route_recovery_statuses.items) |status| {
+        if (status.kind == .retrying) saw_retrying = true;
+    }
+    try std.testing.expect(saw_retrying);
 }

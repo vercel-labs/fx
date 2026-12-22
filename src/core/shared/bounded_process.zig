@@ -10,8 +10,6 @@ const select_watch = @import("select_watch.zig");
 pub const Options = struct {
     argv: []const []const u8,
     cwd: ?[]const u8 = null,
-    /// Replaces the whole child environment when set.
-    environ_map: ?*const std.process.Environ.Map = null,
     stdout_limit: usize,
     stderr_limit: usize,
     timeout_ms: u64,
@@ -140,7 +138,6 @@ fn runChild(
     return process_group.run(alloc, io, .{
         .argv = options.argv,
         .cwd = childCwd(options.cwd),
-        .environ_map = options.environ_map,
         .stdout_limit = .limited(options.stdout_limit),
         .stderr_limit = .limited(options.stderr_limit),
         .timeout = .{ .duration = .{

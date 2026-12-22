@@ -6,7 +6,6 @@
   "src/core/images/image_attachments.zig": 1,
   "src/core/mcp_host/login_words.zig": 1,
   "src/core/mcp_host/runtime.zig": 3,
-  "src/core/mods/mcp_config.zig": 2,
   "src/core/monitor/monitor.zig": 2,
   "src/core/runner/launch.zig": 3,
   "src/core/runner/vercel/sync.zig": 1,

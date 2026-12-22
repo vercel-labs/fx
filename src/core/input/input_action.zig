@@ -170,6 +170,11 @@ pub const TerminalDecodeContext = struct {
     /// decoder give-back buffer rather than received directly as trusted user
     /// input (`RULES.md` R1.8, R4.1).
     from_reply_hold: bool = false,
+    /// When true (decision or auth surface focused), a partial bracketed-paste
+    /// start marker (`ESC [`, `ESC [ 2`, `ESC [ 20`, `ESC [ 200`, or a `LateMarker`
+    /// after `ESC`) never quiet-expires into raw typing; it ends only on a
+    /// non-matching byte, Esc, or Ctrl+C (R4.1).
+    paste_marker_no_idle_timeout: bool = false,
 };
 
 /// One terminal byte produces at most one event. When a decoded action must be

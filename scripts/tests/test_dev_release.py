@@ -489,6 +489,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
         self.assertIn('-X POST "$FX_WEB_DEPLOY_HOOK_URL"', deploy)
 
     def test_the_gate_and_the_pick_skip_when_the_plan_says_no(self) -> None:
+        self.assertEqual("read", job_permissions(self.jobs["plan"]).get("actions"))
         for name in ("gate", "select", "build"):
             self.assertIn("plan", needs(self.jobs[name]), name)
             self.assertIn("needs.plan.outputs.needed == 'true'", job_key(self.jobs[name], "if"), name)
@@ -586,8 +587,13 @@ class DevReleaseStepTests(unittest.TestCase):
         path = self.root / f"{name}_calls"
         return int(path.read_text()) if path.exists() else 0
 
-    def plan(self, answers: list[str], event: str = "schedule") -> subprocess.CompletedProcess[str]:
-        return self.run_step("plan", PLAN_STEP, answers, EVENT_NAME=event, BUILD_SHA=BUILD_SHA)
+    def plan(self, answers: list[str], event: str = "schedule", **env: str) -> subprocess.CompletedProcess[str]:
+        if not (self.root / "answers.json").exists():
+            self.write_answers({RUNS_PATH: {"workflow_runs": []}})
+        return self.run_step(
+            "plan", PLAN_STEP, answers,
+            EVENT_NAME=event, BUILD_SHA=BUILD_SHA, REPO="vercel-labs/fx", RUN_ID=THIS_RUN, **env,
+        )
 
     def test_plan_skips_a_commit_the_channel_already_names(self) -> None:
         result = self.plan([BUILD_SHA])
@@ -609,6 +615,113 @@ class DevReleaseStepTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("needed=true", self.outputs())
         self.assertEqual(self.calls("curl"), 0)
+
+    def test_plan_skips_when_an_earlier_run_already_published_this_commit_even_with_stale_dev_json(self) -> None:
+        self.runs_answer(
+            {
+                THIS_RUN: (BUILD_SHA, []),
+                "803": (BUILD_SHA, [("2026-12-22T10:16:49Z", "success")]),
+            },
+            published={"803": BUILD_SHA},
+        )
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+    def test_plan_skips_when_a_fallback_publish_already_published_this_commit(self) -> None:
+        self.runs_answer(
+            {"803": ("3" * 40, [("2026-12-22T10:16:49Z", "success")])},
+            published={"803": BUILD_SHA},
+        )
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+    def test_plan_skips_for_a_legacy_unnamed_publish_and_refuses_blank_or_malformed_publish_names(self) -> None:
+        # A legacy unnamed `publish` job published its run's own head commit.
+        self.runs_answer({"803": (BUILD_SHA, [("2026-12-22T10:16:49Z", "success")])})
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+        self.assertEqual(self.calls("curl"), 0)
+
+        # A trailing space ("publish ") or malformed commit suffix must not be
+        # mistaken for a legacy publish of the run's head commit.
+        for suffix in ("", "main", "1234", "G" * 40, BUILD_SHA + " "):
+            with self.subTest(suffix=suffix):
+                self.output.unlink(missing_ok=True)
+                (self.root / "curl_calls").unlink(missing_ok=True)
+                self.runs_answer(
+                    {"803": (BUILD_SHA, [("2026-12-22T10:16:49Z", "success")])},
+                    published={"803": suffix},
+                )
+                result = self.plan([OLD_SHA])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("needed=true", self.outputs())
+
+    def test_plan_skips_when_another_run_for_this_commit_is_in_progress_and_ignores_itself(self) -> None:
+        # Its own run being in_progress must not make it skip itself.
+        self.write_answers({
+            RUNS_PATH: {"workflow_runs": [
+                {"id": int(THIS_RUN), "head_sha": BUILD_SHA, "status": "in_progress", "conclusion": None},
+            ]},
+        })
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+
+        # Another run in_progress for the same commit must be skipped.
+        self.output.unlink()
+        self.write_answers({
+            RUNS_PATH: {"workflow_runs": [
+                {"id": int(THIS_RUN), "head_sha": BUILD_SHA, "status": "in_progress", "conclusion": None},
+                {"id": 899, "head_sha": BUILD_SHA, "status": "in_progress", "conclusion": None},
+            ]},
+        })
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+
+    def test_plan_still_builds_when_an_earlier_run_failed_or_published_an_older_commit(self) -> None:
+        self.runs_answer(
+            {
+                "804": (BUILD_SHA, [("2026-12-22T10:00:00Z", "failure")]),
+                "803": (BUILD_SHA, [("2026-12-22T09:30:00Z", "skipped")]),
+                "802": (BUILD_SHA, [("2026-12-22T09:00:00Z", "success")]),
+            },
+            published={"804": BUILD_SHA, "803": BUILD_SHA, "802": OLD_SHA},
+        )
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+
+    def test_plan_reads_every_page_of_jobs_and_falls_back_to_dev_json_when_gh_fails(self) -> None:
+        jobs_path = "repos/vercel-labs/fx/actions/runs/802/jobs?filter=all&per_page=100"
+        point = "Point dev channel at this commit"
+        self.write_answers({
+            RUNS_PATH: {"workflow_runs": [{"id": 802, "head_sha": BUILD_SHA, "status": "completed", "conclusion": "success"}]},
+            jobs_path: {"pages": [
+                {"jobs": [{"name": "Plan", "steps": []}]},
+                {"jobs": [{"name": f"publish {BUILD_SHA}", "steps": [
+                    {"name": point, "conclusion": "success", "completed_at": "2026-12-22T10:16:49Z"},
+                ]}]},
+            ]},
+        })
+        result = self.plan([OLD_SHA])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
+
+        self.output.unlink()
+        result = self.plan([OLD_SHA], FAKE_GH_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=true", self.outputs())
+
+        self.output.unlink()
+        result = self.plan([BUILD_SHA], FAKE_GH_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("needed=false", self.outputs())
 
     def runs_answer(
         self, runs: dict[str, tuple[str, list[tuple[str | None, str]] | str]], published: dict[str, str] | None = None,

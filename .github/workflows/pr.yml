@@ -23,7 +23,7 @@ on:
     branches: [main]
   merge_group:
   # labeled/unlabeled rerun the plan for label-chosen groups (such as macos or
-  # ci:tla-mods); edited reruns arch-v2's PR text check.
+  # ci:tla-mcp-call); edited reruns arch-v2's PR text check.
   pull_request:
     types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
@@ -169,7 +169,6 @@ jobs:
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-live-steering-boundary.sh
-            scripts/check-mods-store-boundary.sh
             scripts/check-process-door-boundary.sh
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
@@ -219,7 +218,6 @@ jobs:
             tests/tla/live_steering/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
-            tests/tla/mods/check.sh
             tests/tla/recovery/check.sh
             tests/tla/sdk/check.sh
             tests/tla/session/check.sh
@@ -353,9 +351,6 @@ jobs:
 
       - name: Test the libfx boundary check
         run: python3 -m unittest scripts.tests.test_check_libfx_boundary
-
-      - name: Check mod store boundary
-        run: ./scripts/check-mods-store-boundary.sh
 
       - name: Check for unused imports
         run: ./scripts/check-unused-imports.sh
@@ -1516,7 +1511,7 @@ jobs:
           bun-version: "1.4.2"
 
       - name: Model-check CLI hang-up
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b effects-design-a effects-current
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/cli_hangup/check.sh design-a design-b
 
       - name: Walk fx along the CLI hang-up model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
@@ -2445,98 +2440,6 @@ jobs:
           jar="$RUNNER_TEMP/tla2tools.jar"
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/configured_provider/driver.ts request catalog resume auth --self-check
-
-  # ModStore, ModUse, and ModServe models split so mods-use-pin-deep runs in
-  # parallel with the remaining configs, and the three driver walks run side by
-  # side.
-  tla-mods-model:
-    name: TLA+ mod store model (${{ matrix.part }})
-    needs: [plan]
-    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mods')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [use-pin-deep, other]
-    env:
-      AI_GATEWAY_API_KEY: ""
-      VERCEL_OIDC_TOKEN: ""
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Model-check the mod store
-        env:
-          PART: ${{ matrix.part }}
-        run: |
-          set -euo pipefail
-          jar="$RUNNER_TEMP/tla2tools.jar"
-          scripts/download-tla2tools.sh "$jar"
-          mapfile -t configs < <(python3 - "$PART" <<'EOF'
-          import re, sys
-          part = sys.argv[1]
-          lines = open("tests/tla/mods/check.sh").read().splitlines()
-          configs = []
-          i = 0
-          while i < len(lines):
-              m = re.match(r"^tlc_verdicts\b.*<<-?\s*['\"]?(\w+)['\"]?", lines[i])
-              i += 1
-              if not m:
-                  continue
-              end = m.group(1)
-              while i < len(lines) and lines[i] != end:
-                  fields = lines[i].split()
-                  if fields and not fields[0].startswith("#"):
-                      configs.append(fields[1])
-                  i += 1
-              i += 1
-          if part == "use-pin-deep":
-              chosen = ["mods-use-pin-deep"]
-          elif part == "other":
-              chosen = [c for c in configs if c != "mods-use-pin-deep"]
-          else:
-              sys.exit(f"unknown part: {part}")
-          print("\n".join(chosen))
-          EOF
-          )
-          test "${#configs[@]}" -gt 0
-          TLA2TOOLS_JAR="$jar" tests/tla/mods/check.sh "${configs[@]}"
-
-  tla-mods-driver:
-    name: TLA+ mod store driver (${{ matrix.walk }})
-    needs: [plan]
-    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mods')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        walk: [mods-walk, use-walk, serve-walk]
-    env:
-      AI_GATEWAY_API_KEY: ""
-      VERCEL_OIDC_TOKEN: ""
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
-        with:
-          version: "0.17.1"
-          cache-key: pr-build-ReleaseSafe
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.3.14"
-
-      - name: Walk the real store along the model
-        env:
-          WALK: ${{ matrix.walk }}
-        run: |
-          set -euo pipefail
-          jar="$RUNNER_TEMP/tla2tools.jar"
-          scripts/download-tla2tools.sh "$jar"
-          TLA2TOOLS_JAR="$jar" bun tests/tla/drivers/mods/driver.ts "$WALK" --self-check
   # ---- area: tla ---- end
 
   # ---- area: sdk ---- start
@@ -4772,8 +4675,6 @@ jobs:
       - tla-configured-provider-models
       - tla-configured-provider-labs
       - tla-configured-provider-driver
-      - tla-mods-model
-      - tla-mods-driver
       # ---- area: tla ---- end
       # ---- area: sdk ---- start
       - sdk-wasm

@@ -352,7 +352,7 @@ class ZigCacheTests(unittest.TestCase):
 
     def test_a_key_no_job_saves_fails(self) -> None:
         saver = ON_PUSH + job(SETUP.format(key="ci-build") + SAVE, "build")
-        for key in ("ci-tla-mods", "ci-tla-mcp-host-${{ matrix.part }}", "ci-unit"):
+        for key in ("ci-tla-mcp-call", "ci-tla-mcp-host-${{ matrix.part }}", "ci-unit"):
             with self.subTest(key=key):
                 restorer = ON_PUSH + job(SETUP.format(key=key), "tla")
                 self.assertEqual(

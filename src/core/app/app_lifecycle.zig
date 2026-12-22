@@ -41,15 +41,18 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
 
-/// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
-/// Resets terminal modes and the text color and background a theme may have set,
-/// clears fx's terminal title and program status (plus OSC 9;4 progress when
-/// the terminal supports it), and ends with a newline before the next shell
-/// prompt.
-const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
-const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
-const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
-const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
+/// Compile-time terminal restoration for one async-signal-safe `write(2)` call
+/// (used only when the main event loop cannot run normal exit presentation).
+/// Pops the Kitty keyboard stack BEFORE leaving the alternate screen so split
+/// alt-screen stacks (Ghostty/Kitty) never leak `kitty_alt=[1]`, wraps DECOM
+/// reset (`\x1b[?6l`) in DECSC/DECRC (`\x1b7...\x1b8`) so tmux/shell cursor
+/// position is preserved without homing to row 1, resets terminal modes, colors,
+/// title, and program status, and ends with a newline before the shell prompt.
+const abnormal_exit_restore_head = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>";
+const abnormal_exit_restore_tail = "\x1b[?7h\x1b[4l\x1b7\x1b[?6l\x1b8\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
+const abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[<u\x1b[?1049l" ++ abnormal_exit_restore_tail ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
+const progress_abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[<u\x1b[?1049l" ++ abnormal_exit_restore_tail ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
+const tmux_abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[?1049l" ++ abnormal_exit_restore_tail ++ "\x1b[>4;0m\n";
 const normal_exit_mode_restore = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence;
 const normal_exit_restore_prefix = normal_exit_mode_restore ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
@@ -630,6 +633,15 @@ pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.
     }
 }
 
+/// Formats and writes the resume handoff line once for a close-signal exit
+/// handled by the main event loop (`presentCloseSignalExit`, R1.8, UI-7.1).
+/// Best-effort: a terminal that already hung up (`SIGHUP`) ignores write errors
+/// and never blocks.
+pub fn emitCloseSignalResumeLine(resume_line: ?[]const u8) void {
+    if (resume_line) |line| keepExitResumeLine(line);
+    writeExitLines();
+}
+
 /// Runs after the winning close saved and stopped the children. A signal is
 /// a request to close, even when it interrupted an upgrade.
 fn exitCutFinish(cause: closer.ExitCut) u8 {
@@ -1097,6 +1109,16 @@ fn shutdownInteractiveShellWithOptions(
     uninstall_close_handlers: bool,
 ) void {
     leaveAlternateScreens(terminal, shell, metrics);
+    if (terminal.tty_writer != null) {
+        if (terminal.queryLayout(4)) |live| {
+            const committed = shell.committed_frame_layout;
+            const ref_rows = if (committed.terminal_rows != 0) committed.terminal_rows else shell.layout.rows;
+            const ref_cols = if (committed.terminal_cols != 0) committed.terminal_cols else shell.layout.cols;
+            if (live.rows != ref_rows or live.cols != ref_cols) {
+                shell.terminal_reset_pending = true;
+            }
+        } else |_| {}
+    }
     restoreTerminalModesOnLeave(
         shell,
         metrics,
@@ -2122,8 +2144,19 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
     if (!primaryScreenCleanupAnchorValid(shell)) {
         // The primary screen was resized or queued for a reset that never
         // committed (for example exiting or suspending from a resized full
-        // transcript or approval screen). Erase from the terminal's own
-        // restored primary cursor row instead of row 1 or a stale footer row.
+        // transcript or approval screen, or a signal arriving mid-resize).
+        // `restoreTerminalModesOnLeave` preserved the terminal's restored
+        // primary cursor across DECOM reset (`\x1b7\x1b[?6l\x1b8`), so move
+        // up by the committed transient-row offset above that cursor
+        // (`• Generating`, `• Working`, `• Running`, tool-activity row, or
+        // footer top) before `\r\x1b[J` so stale activity rows are erased
+        // without touching completed conversation lines above (UI-7.1, R1.8).
+        const up_rows = unanchoredCleanupRowsAboveCursor(shell);
+        if (up_rows > 0) {
+            var move_buf: [24]u8 = undefined;
+            const move = std.mem.print(&move_buf, "\x1b[{d}A", .{up_rows}) catch "";
+            if (move.len > 0) _ = writeLifecycleTerminalBytes(shell, metrics, move) catch {};
+        }
         // Best effort: the terminal can close while fx returns it to the shell.
         _ = writeLifecycleTerminalBytes(shell, metrics, "\r\x1b[J\x1b[?25h") catch {};
         return;
@@ -2183,14 +2216,45 @@ pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
     }
 }
 
-fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
-    const row = if (shell.footer_viewport.has_frame)
+fn rawShutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
+    var row = if (shell.footer_viewport.has_frame)
         shell.footer_viewport.geometry.top
     else
         shell.cursor_row;
 
+    if (shell.footer_viewport.has_frame) {
+        // Erase transient activity rows (`• Generating`, `• Running`,
+        // `• Thinking`, `• Working`) and any transient tool-activity row
+        // painted above the footer band, while preserving every conversation
+        // line on screen that `fx --resume` will show (UI-7.1, R1.8, R3.8).
+        if (shell.footer_viewport.geometry.activity_row) |act_row| {
+            if (act_row > 0) row = @min(row, act_row);
+        }
+        if (shell.committed_frame_layout.activity_row) |act_row| {
+            if (act_row > 0) row = @min(row, act_row);
+        }
+        if (shell.committed_frame_layout.tool_activity_row) |tool_row| {
+            if (tool_row > 0) row = @min(row, tool_row);
+        }
+    }
+
+    return @max(@as(u16, 1), row);
+}
+
+/// Number of rows from the last committed primary frame's cursor row up to its
+/// earliest transient row (`activity_row`, `tool_activity_row`, or footer top),
+/// computed strictly in the committed frame's coordinate space (never clamped
+/// to a newly resized `shell.layout.rows`).
+fn unanchoredCleanupRowsAboveCursor(shell: *const TranscriptRuntime) u16 {
+    if (shell.footer_viewport.has_frame and shell.footer_viewport.cursor.row > 0) {
+        return shell.footer_viewport.cursor.row -| rawShutdownCleanupRow(shell);
+    }
+    return shell.last_primary_cursor_to_cleanup_rows;
+}
+
+fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
     const floor = @max(@as(u16, 1), shell.owned_top_row);
-    const clamped = @max(floor, row);
+    const clamped = @max(floor, rawShutdownCleanupRow(shell));
     if (shell.layout.rows == 0) return clamped;
     return @min(clamped, shell.layout.rows);
 }
@@ -2212,6 +2276,71 @@ test "minimal layout is safe for shutdown fallback" {
     try std.testing.expectEqual(@as(u16, 1), layout.rows);
     try std.testing.expectEqual(@as(u16, 1), layout.cols);
     try std.testing.expectEqual(@as(u16, 1), layout.input_row);
+}
+
+test "shutdownCleanupRow erases stale activity rows while preserving streamed conversation lines" {
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 26,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 25,
+        },
+        .owned_top_row = 1,
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    shell.footer_viewport.has_frame = true;
+    shell.footer_viewport.geometry.top = 22;
+
+    // 1. Idle frame with no activity row: erases from footer top (row 22).
+    try std.testing.expectEqual(@as(u16, 22), shutdownCleanupRow(&shell));
+
+    // 2. Active spinner row above footer: erases from activity_row (row 20), preserving streamed text above it.
+    var metrics = Metrics{};
+    _ = try shell.streamAssistantChunk(alloc, &metrics, "complete line 1\nhalf written line");
+    shell.notebook.transcript_release = shell.notebook.transcript_release.with_assistant_tail_writable(true);
+    shell.last_visible_transcript_last_row = 18;
+    shell.footer_viewport.geometry.activity_row = 20;
+    try std.testing.expectEqual(@as(u16, 20), shutdownCleanupRow(&shell));
+
+    // 3. Transient tool-activity row above activity_row: erases from tool row (row 19).
+    shell.committed_frame_layout.tool_activity_row = 19;
+    try std.testing.expectEqual(@as(u16, 19), shutdownCleanupRow(&shell));
+    shell.committed_frame_layout.tool_activity_row = null;
+
+    // 4. Async-signal-safe fallback restore pops Kitty keyboard stack BEFORE
+    //    leaving alternate screen and wraps DECOM reset in DECSC/DECRC.
+    for ([_][]const u8{ abnormal_exit_restore, progress_abnormal_exit_restore }) |seq| {
+        const pop = std.mem.find(u8, seq, "\x1b[<u") orelse return error.TestUnexpectedResult;
+        const leave_alt = std.mem.find(u8, seq, "\x1b[?1049l") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(pop < leave_alt);
+        try std.testing.expect(std.mem.find(u8, seq, "\x1b7\x1b[?6l\x1b8") != null);
+    }
+    try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b7\x1b[?6l\x1b8") != null);
+
+    // 5. After a shrink resize (80x24 -> 54x12) with an active spinner row above
+    //    the committed cursor, unanchored cleanup moves up by the committed
+    //    offset (2 rows), NOT clamped to the new 12-row height and NOT 0 rows.
+    shell.committed_frame_layout.terminal_rows = 24;
+    shell.committed_frame_layout.terminal_cols = 80;
+    shell.layout.rows = 12;
+    shell.layout.cols = 54;
+    shell.footer_viewport.geometry.activity_row = 20;
+    shell.footer_viewport.geometry.top = 22;
+    shell.footer_viewport.setCursor(22, 3);
+    shell.recordCommittedPrimaryCleanupOffset();
+    try std.testing.expect(!primaryScreenCleanupAnchorValid(&shell));
+    try std.testing.expectEqual(@as(u16, 2), unanchoredCleanupRowsAboveCursor(&shell));
+    // Even after a resize invalidates `footer_viewport.has_frame` (e.g. while on alt screen),
+    // the recorded primary cleanup offset survives so stale `• Working` rows still erase.
+    shell.footer_viewport.has_frame = false;
+    shell.committed_frame_layout = .{};
+    try std.testing.expectEqual(@as(u16, 2), unanchoredCleanupRowsAboveCursor(&shell));
 }
 
 test "lifecycle terminal writer updates bytes metrics and shadow" {

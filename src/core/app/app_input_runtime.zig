@@ -1137,6 +1137,7 @@ pub fn Runtime(comptime App: type) type {
                 .orphan_control_string = strictControlStringWindowActive(app, agent),
                 .decision_surface_focused = orphanControlStringSurfaceActive(app, agent),
                 .cpr_fence_active = cprFenceActive(app, agent),
+                .paste_marker_no_idle_timeout = pasteMarkerNoIdleTimeoutActive(app, agent),
             };
         }
 
@@ -1468,6 +1469,9 @@ pub fn Runtime(comptime App: type) type {
                 rt.decision_cpr_fence_committed = false;
                 rt.cpr_fence_hint_active = false;
                 _ = rt.clearOrphanControlString("surface_closed");
+                if (!pasteMarkerNoIdleTimeoutActive(app, agent)) {
+                    rt.clearPasteMarkerNoIdleTimeout();
+                }
             }
             syncOrphanDiscardHint(app);
 
@@ -1509,9 +1513,10 @@ pub fn Runtime(comptime App: type) type {
             max_prompt_history: usize,
         ) !void {
             const timeout_ms = terminalActionTimeoutMs(app, escape_timeout_ms);
-            if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms)) return;
-            if (terminalInputWaiting(app)) return;
             const screen_agent = agents.screenAgentOf(app);
+            const no_idle_paste_marker = pasteMarkerNoIdleTimeoutActive(app, screen_agent);
+            if (!app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms, no_idle_paste_marker)) return;
+            if (terminalInputWaiting(app)) return;
             const ingress = app.terminal_input_runtime.flushTerminalActionWithOrphanCsi(
                 now,
                 timeout_ms,
@@ -1519,6 +1524,7 @@ pub fn Runtime(comptime App: type) type {
                 strictControlStringWindowActive(app, screen_agent),
                 orphanControlStringSurfaceActive(app, screen_agent),
                 cprFenceActive(app, screen_agent),
+                no_idle_paste_marker,
             );
             if (ingress.event != null or ingress.replay_byte_after_routing != null) {
                 app.terminal_input_runtime.noteQuietInputFlushed();
@@ -2683,6 +2689,15 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        /// Whether a decision or auth surface (approval/permission card,
+        /// question prompt, wait card, auth/team picker, MCP host confirm/auth
+        /// screen, fork or picker confirmation, or compact menu) currently owns
+        /// input, so a split bracketed-paste start marker never quiet-expires
+        /// into raw typing (R4.1).
+        pub fn pasteMarkerNoIdleTimeoutActive(app: *App, agent: *AppAgent) bool {
+            return orphanControlStringSurfaceActive(app, agent) or decisionSurfaceActiveForReplayGuard(app, agent);
+        }
+
         fn routeActiveModalInput(
             app: *App,
             agent: *AppAgent,
@@ -3500,10 +3515,23 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }) return true;
 
-            if (agent.session_persistence.session_picker.selectedId(app.input_runtime.edit_state.input.items) == null) return true;
+            const picker = &agent.session_persistence.session_picker;
+            if (picker.selectedId(app.input_runtime.edit_state.input.items) == null) {
+                const still_loading = picker.load_state == .loading or
+                    (picker.load_state == .ready and agent.session_persistence.pickerListingRest());
+                const reason: []const u8 = if (still_loading)
+                    "loading"
+                else if (picker.load_state == .failed)
+                    "failed"
+                else
+                    "no_selection";
+                debug_trace.logf("input", "session picker enter ignored reason={s}", .{reason});
+                if (still_loading) picker.enter_while_loading = true;
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
 
             _ = app.resumeSelectedSession(agent) catch |err| {
-                const picker = &agent.session_persistence.session_picker;
                 debug_trace.logf(
                     "session",
                     "picker resume failed err={s} picker_active={s}",
@@ -15780,6 +15808,65 @@ test "the busy row, the folder question, and /fork's question trace the kind of 
     }
     // One line for each byte: z and the two bytes of é are text.
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "busy row ignored key=text"));
+}
+
+test "session picker enter with no selection traces reason and notifies while loading (R3.8)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "session-picker-enter.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .loading;
+        const notes_before = app.notice_write_count;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+        try std.testing.expect(picker.enter_while_loading);
+        // Derived from picker state, not a fixed status-note timer (R3.8).
+        try std.testing.expectEqual(notes_before, app.notice_write_count);
+        // Esc clears the picker and its loading-enter state immediately.
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
+        try std.testing.expect(!picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .failed;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expect(picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
+    }
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=loading") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=failed") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "session picker enter ignored reason=no_selection") != null);
 }
 
 test "the control keys /fork's question drops still edit the composer when no prompt covers it" {
@@ -30262,6 +30349,61 @@ test "a bracketed paste that starts while a legacy mouse report waits for its by
 
         try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
         try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+}
+
+test "a split paste start marker paused past paste_stall_ms neither approves an approval card nor submits in the composer" {
+    const alloc = std.testing.allocator;
+    const marker = "\x1b[200~";
+    for (1..marker.len) |split| {
+        errdefer std.log.err("split={d}", .{split});
+
+        // 1. Approval card (decision surface): 5 s pause never approves.
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try installRoutingCommandApproval(&app);
+            showRoutingApproval(&app);
+            try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+            for (marker[0..split]) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+            // Simulate a 5 s quiet pause (past paste_stall_ms).
+            app.terminal_input_runtime.terminal_action_decoder.started_ms -= 5_000;
+            try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 30);
+            // On split == 1 (bare Esc), Esc itself dismisses the approval in the safe (deny) direction;
+            // on splits 2..5 (ESC[, ESC[2, ESC[20, ESC[200), the approval stays active and never quiet-expires.
+            if (split >= 2) {
+                try std.testing.expect(app.agent().approval_prompt.isActive());
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+            }
+            try feedRoutingBytes(&app, marker[split..]);
+            try feedRoutingBytes(&app, "1\r\x1b[201~");
+            if (split >= 2) {
+                try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+                try std.testing.expect(app.agent().approval_prompt.isActive());
+            } else {
+                // Split after bare Esc: Esc already denied/closed in the safe direction, and the late paste still never approved or submitted.
+                try std.testing.expect(app.agent().worker.submitted_permission != .once and app.agent().worker.submitted_permission != .always);
+                try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            }
+        }
+
+        // 2. Composer (other surface): 5 s pause moves stage-3 markers to LateMarker, so the late suffix pastes without sending.
+        {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+            for (marker[0..split]) |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+            app.terminal_input_runtime.terminal_action_decoder.started_ms -= 5_000;
+            try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 30);
+            try feedRoutingBytes(&app, marker[split..]);
+            try feedRoutingBytes(&app, "hello\rworld\x1b[201~");
+
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            try std.testing.expect(!app.input_runtime.paste.active());
+            try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
+        }
     }
 }
 

@@ -1308,7 +1308,7 @@ fn appendLocalGrant(arena: Allocator, grants: *std.ArrayList(PermissionGrant), g
     else
         permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path);
     if (covered) return;
-    try grants.append(arena, grant);
+    try types.appendPermissionGrantCopy(arena, grants, grant);
 }
 
 test "an MCP grant is kept beside another whose identity would match it as a pattern" {
@@ -1326,6 +1326,52 @@ test "an MCP grant is kept beside another whose identity would match it as a pat
     try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
     try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
     try std.testing.expectEqual(@as(usize, 4), grants.items.len);
+}
+
+test "appendLocalGrant copies grant strings into arena and skips duplicates" {
+    const scratch = std.testing.allocator;
+    var turn_arena = std.heap.ArenaAllocator.init(scratch);
+    defer turn_arena.deinit();
+    const arena = turn_arena.allocator();
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+
+    {
+        const tool_buf = try scratch.dupe(u8, "write_file");
+        defer scratch.free(tool_buf);
+        const path_buf = try scratch.dupe(u8, "/tmp/a.txt");
+        defer scratch.free(path_buf);
+        try appendLocalGrant(arena, &grants, .{ .tool_name = tool_buf, .target_path = path_buf, .shell_epoch = 2 });
+        try appendLocalGrant(arena, &grants, .{ .tool_name = tool_buf, .target_path = path_buf, .shell_epoch = 2 });
+        @memset(tool_buf, 'X');
+        @memset(path_buf, 'X');
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("write_file", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings("/tmp/a.txt", grants.items[0].target_path);
+    try std.testing.expectEqual(@as(u64, 2), grants.items[0].shell_epoch);
+    try std.testing.expect(permissions.sessionGrantAllowed(grants.items, "write_file", "/tmp/a.txt"));
+
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/a.txt"), .shell_epoch = 2 });
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+
+    {
+        const mcp_tool_buf = try scratch.dupe(u8, "mcp_s__tool");
+        defer scratch.free(mcp_tool_buf);
+        const mcp_path_buf = try scratch.dupe(u8, "1:s4:tool");
+        defer scratch.free(mcp_path_buf);
+        try appendLocalGrant(arena, &grants, .{ .tool_name = mcp_tool_buf, .target_path = mcp_path_buf, .shell_epoch = 3 });
+        try appendLocalGrant(arena, &grants, .{ .tool_name = mcp_tool_buf, .target_path = mcp_path_buf, .shell_epoch = 3 });
+        @memset(mcp_tool_buf, 'X');
+        @memset(mcp_path_buf, 'X');
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), grants.items.len);
+    const matched = permissions.mcpGrantMatch(grants.items, "mcp_s__tool", "1:s4:tool") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 3), matched.shell_epoch);
+
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__tool"), .target_path = @constCast("1:s4:tool"), .shell_epoch = 3 });
+    try std.testing.expectEqual(@as(usize, 2), grants.items.len);
 }
 
 /// The grants keep `shell_epoch`, the epoch the answer was given in, not the

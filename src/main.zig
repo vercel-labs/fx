@@ -153,7 +153,6 @@ const app_skills_install_job_runtime = @import("core/app/app_skills_install_job_
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
-const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
 const skill_commands = @import("core/skills/skill_commands.zig");
 const skill_runtime = @import("core/skills/skill_runtime.zig");
 const cli_surface = @import("core/cli/cli_surface.zig");
@@ -178,6 +177,7 @@ const permission_auto_classifier = @import("core/permissions/auto_classifier.zig
 const agent_runtime = @import("core/agent/agent_runtime.zig");
 const assistant_presentation = @import("core/agent/assistant_presentation.zig");
 const auto_upgrade = @import("core/upgrade/auto_upgrade.zig");
+const upgrade_helpers = @import("core/upgrade/upgrade_helpers.zig");
 const update_target = @import("core/upgrade/update_target.zig");
 
 const compiled_update_channel = update_target.Channel.parse(build_options.update_channel) orelse
@@ -539,7 +539,7 @@ const App = struct {
     }
 
     pub fn slashRegistry(self: *const Self) command_specs.SlashRegistry {
-        var registry = builtin_commands.slashRegistry();
+        var registry = builtin_commands.slash_registry;
         if (!self.monitor_enabled) registry = registry.withoutMonitorInMenu();
         registry.argument_groups = .{ self.mcp.host_completion, self.launch_completion.entries, self.theme_catalog.completions() };
         return registry;
@@ -911,7 +911,6 @@ const App = struct {
     status_note: status_note.Note = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
     hook_gate: app_hook_gate_runtime.State = .{},
-    mods: if (build_options.libfx) struct {} else app_mods_runtime.State = .{},
     theme_source: @import("core/themes/themes.zig").Source = .{},
     /// Every theme `/theme` and live mode flips applied, kept until exit
     /// (app_render_runtime.zig `redrawInTheme`).
@@ -1753,9 +1752,8 @@ const App = struct {
         shutdown_trace.begin("left_tasks_end");
         if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(handover_ms);
         cache_warmer.finishLeftForExit(handover_ms);
-        // The `/mods` jobs' commands and every other child stop here by how
-        // each stops (`process_group.stopEvery`), and the tool images the
-        // terminal drew go (`closer.setRemoveFiles`).
+        // Every child stops here by how each stops (`process_group.stopEvery`),
+        // and the tool images the terminal drew go (`closer.setRemoveFiles`).
         shutdown_trace.begin("save_and_stop");
         _ = closer.finishExit();
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
@@ -1916,12 +1914,6 @@ const App = struct {
         if (comptime experiment_build.included) self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
         self.mcp.deinit();
-        if (comptime host_profile.mods and !build_options.libfx) {
-            // It waits up to 2 s for the `/mods` jobs that run on their own threads, such as a git fetch, to
-            // stop. Mod MCP servers stop in the MCP step above.
-            shutdown_trace.begin("mods_stop");
-            self.mods.deinit();
-        }
         if (comptime !build_options.libfx) self.theme_source.deinit(self.alloc);
         RenderAppRuntime.releaseAppliedThemes(self);
         self.launch_completion.deinit();
@@ -2141,6 +2133,41 @@ const App = struct {
         return AuthAppRuntime.selectCredentialSource(self, source);
     }
 
+    pub fn loopCloseSignalPending() bool {
+        if (comptime host_target.is_wasm) return false;
+        return closer.closeSignalPending();
+    }
+
+    pub fn hasPendingCloseSignal(_: *const App) bool {
+        if (comptime host_target.is_wasm) return false;
+        return closer.closeSignalPending();
+    }
+
+    /// Runs the single normal exit presentation owner on the main thread when a
+    /// close signal (`SIGTERM`, `SIGHUP`, outside `SIGINT`) woke the interactive
+    /// event loop: leaves any alternate screen with Kitty keyboard stack popped,
+    /// erases only transient UI above the footer (preserving completed
+    /// conversation and shell lines above fx), restores terminal modes and
+    /// termios, prints the resume handoff once, and signals `closerMain` to
+    /// re-raise the winning signal (`RULES.md` R1.8, R3.3, R3.8, UI-7.1).
+    pub fn presentCloseSignalExit(self: *App) void {
+        if (comptime host_target.is_wasm) return;
+        defer closer.finishLoopSignalPresentation();
+        SessionAppRuntime.requestResumeHandoff(self.screenAgent());
+        AgentsAppRuntime.liftResumeIntent(self);
+        var resume_line_buffer: [512]u8 = undefined;
+        const resume_line = if (self.exitResumeId()) |id|
+            ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null
+        else
+            null;
+        var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        self.releaseTerminalTraced(&shutdown_trace, .clear_all);
+        app_lifecycle.noteTerminalGivenBack();
+        app_lifecycle.emitCloseSignalResumeLine(resume_line);
+        closer.finishLoopSignalPresentation();
+        closer.holdForCloseSignal();
+    }
+
     pub fn run(self: *App) !void {
         const callbacks = RenderAppRuntime.eventLoopCallbacks(self);
         // A command's `fx mcp call` asks the loop to build its context, so it
@@ -2151,6 +2178,12 @@ const App = struct {
         // An event a worker queues wakes the loop while it sleeps armed
         // (`loopPollTimeoutMs`); none is armed once the loop is gone.
         defer loop_wake.disarm();
+        if (comptime !host_target.is_wasm) {
+            closer.armLoopSignalPresentation(shell_runtime.notifyResizeWakePipe);
+        }
+        defer if (comptime !host_target.is_wasm) {
+            if (!closer.closeSignalPending()) closer.disarmLoopSignalPresentation();
+        };
         while (true) {
             const exit_cause = try event_loop.run(
                 &self.terminal,
@@ -2159,7 +2192,7 @@ const App = struct {
                 callbacks,
             );
             switch (exit_cause) {
-                .requested_exit => return,
+                .requested_exit, .close_signal => return,
                 .input_closed => return error.TerminalInputClosed,
             }
         }
@@ -2191,6 +2224,21 @@ const App = struct {
         return !worker.hasPendingEvents() and worker.interactiveAdmissionSnapshot() == .open;
     }
 
+    fn historyCatchupReadyForPoll(self: *App) bool {
+        if (!self.shell.render_requests.hasPending()) return false;
+        if (self.shell.fullTranscriptActive() or self.shell.full_transcript_open_request != null) return false;
+        if (self.shell.render_requests.attempt_active or self.input_runtime.picker.draft.file_completion.active) return false;
+        if (self.terminal_input_runtime.native_clear_probe.active() or self.shell.sessionScrollbackHandoffPending()) return false;
+        if (self.shell.terminal_dimensions_invalid or self.shell.layout.rows == 0 or self.shell.layout.cols == 0) return false;
+        if (shell_runtime.resizeBlocksFrameCommit(&self.shell) or resize_interlock.resizePending()) return false;
+        if (self.shell.owedOutputHandle() != null or self.shell.hasOwedBytes()) return false;
+        return switch (self.shell.transcript_commit_state) {
+            .stable => |anchor| anchor.history_catchup_pending,
+            .recovering => |receipt| receipt.history_catchup_pending,
+            .invalid => false,
+        };
+    }
+
     fn loopTimeoutFacts(self: *App) loop_timeout.Facts {
         const render_pending = self.shell.render_requests.hasPending();
         const first_frame_pending = self.shell.render_requests.hasReason(.first_frame);
@@ -2206,7 +2254,8 @@ const App = struct {
                 (render_pending and quiet_input_frame_due) or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
                 self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
-                (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
+                (render_pending and !listing_pending and self.replyFrameReadyForPoll()) or
+                (!listing_pending and self.historyCatchupReadyForPoll()),
             .first_frame_pending = first_frame_pending,
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
             .skills_refresh_active = self.skills.refreshActive(),
@@ -2233,6 +2282,7 @@ const App = struct {
             .input_wake_ms = self.terminal_input_runtime.nextTerminalActionWakeMs(
                 io_mod.milliTimestamp(),
                 InputAppRuntime.terminalActionTimeoutMs(self, input_escape_timeout_ms),
+                InputAppRuntime.pasteMarkerNoIdleTimeoutActive(self, agents.screenAgentOf(self)),
             ),
         };
     }
@@ -3072,30 +3122,6 @@ const App = struct {
 
     pub fn takeStartupTrustNotice(self: *App) Allocator.Error!?[]const u8 {
         return self.mcp.takeStartupTrustNotice(self.alloc, self.workspace_root);
-    }
-
-    pub fn runModVerbs(self: *App, rest: []const u8) !void {
-        if (comptime build_options.libfx or !host_profile.mods) return;
-        try self.mods.runVerbs(io_mod.homeDir() orelse "", rest);
-    }
-
-    pub fn takeModNotices(self: *App) if (build_options.libfx) []struct { text: []u8, warning: bool } else []app_mods_runtime.ModNotice {
-        if (comptime build_options.libfx or !host_profile.mods) return &.{};
-        return self.mods.takeNotices();
-    }
-
-    pub fn takeModSkillsRefresh(self: *App) bool {
-        if (comptime build_options.libfx or !host_profile.mods) return false;
-        return self.mods.takeSkillsRefresh();
-    }
-
-    pub fn takeModMcpReload(self: *App) bool {
-        if (comptime build_options.libfx or !host_profile.mods) return false;
-        return self.mods.takeMcpReload();
-    }
-
-    pub fn requestMcpHostReload(self: *App) void {
-        self.mcp.requestHostReload();
     }
 
     pub fn openMcpHostMenu(self: *App) void {
@@ -4781,7 +4807,6 @@ const App = struct {
         if (try app_commands.Handlers(App).collectInfoPanelFacts(self)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
-        if (comptime !build_options.libfx) try app_commands.Handlers(App).collectModFacts(self);
         try app_commands.Handlers(App).collectMcpHostFacts(self, self.screenAgent());
         try app_commands.Handlers(App).collectHookVerbFacts(self);
         try app_commands.Handlers(App).collectFolderTrustFacts(self);
@@ -5686,6 +5711,17 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
     // Before any mode runs, since terminal helpers write under fx's folder too.
     try useFxHomeFromEnv(raw_env);
 
+    if (upgrade_helpers.isCheckModeRaw(raw_args)) {
+        io_mod.setRawEnviron(raw_env);
+        const process_args = argsFromRaw(raw_args);
+        var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
+        io_mod.setIo(threaded.io());
+        debug_trace.configureFromEnv(processAllocator(), ".");
+        const code = upgrade_helpers.runCheckMode(raw_args);
+        threaded.deinit();
+        exitFast(code);
+    }
+
     if (mcp_owner.isModeRaw(raw_args)) {
         io_mod.setRawEnviron(raw_env);
         const process_args = argsFromRaw(raw_args);
@@ -5840,7 +5876,7 @@ fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
     const style = topLevelHelpStyle(raw_env);
     var buffer: [builtin_commands.top_level_help_fast_buffer_bytes]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    // The registry reads the profile to know whether mods are on.
+    // The registry reads the profile to know whether `experimental.child_cooperation` is on.
     io_mod.setRawEnviron(raw_env);
     const text = try command_specs.renderTopLevelHelpWithStyle(
         fixed.allocator(),
@@ -6114,8 +6150,6 @@ fn needsEarlyThreadedIo(args: []const [:0]const u8) bool {
             // `fx hook test` starts the hook commands as child processes.
             return effective_args.len >= 2 and std.mem.eql(u8, effective_args[1], "test");
         }
-        // `add` and `update` run git, and starting a program allocates.
-        if (std.mem.eql(u8, command, "mod") or std.mem.eql(u8, command, "mods")) return true;
     }
     return std.mem.eql(u8, command, "slack") or
         std.mem.eql(u8, command, "login") or
@@ -6145,8 +6179,6 @@ test "auth and upgrade commands use early threaded io without full entry config"
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "teams")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "provider")}));
     try std.testing.expect(needsEarlyThreadedIo(&.{@as([:0]const u8, "usage")}));
-    try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mod"), "add", "https://example.com/glm.git" }));
-    try std.testing.expect(needsEarlyThreadedIo(&.{ @as([:0]const u8, "mods"), "update" }));
 }
 
 test "fx hook test uses early threaded io, and the other hook verbs do not" {
@@ -6525,6 +6557,49 @@ test "a ready frame checks input without waiting, but a blocked frame still slee
     try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
     requests.observeResizeSignal(1_000, 50);
     try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+}
+
+test "long reply burst: loopPollTimeoutMs does not sleep between pending history catch-up slices" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    defer fixture.app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
+    const app = &fixture.app;
+    const requests = &app.shell.render_requests;
+
+    app.shell.transcript_commit_state = .{ .stable = .{
+        .selection = .{
+            .top_row = 1,
+            .bottom_row = 20,
+            .start_line = 20,
+            .partial_skip_rows = 0,
+            .line_count = 40,
+        },
+        .visual_offset = 20,
+        .history_visual_offset = 0,
+        .history_catchup_pending = true,
+        .total_visual_rows = 40,
+        .layout_id = 1,
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .normal_buffer_recovery_pending = false,
+        .flow = &.{},
+    } };
+    // Without a pending render request, the loop must not spin.
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(app, 8));
+
+    // With a pending catch-up frame, poll timeout must be 0 ms (check input without sleeping).
+    requests.request(.transcript);
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
+
+    // If the terminal would block on owed bytes, fall back to active wait.
+    app.shell.terminal_owed.would_block = true;
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+    app.shell.terminal_owed.would_block = false;
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
 }
 
 test "a ready frame skips the wait for the first chunk but batches the rest of a live stream" {
@@ -7733,8 +7808,8 @@ test "app teardown names each step that can wait when it starts" {
         "cache_warmer_close",     "finished_prompts_settle", "background_runtimes_end", "children_close",
         "left_tasks_end",         "session_close",           "transcript_loads_stop",   "persistence_finalize",
         "hook_job_join",          "trace_job_join",          "skills_install_join",     "folder_trust_stop",
-        "mcp_children_terminate", "mods_stop",               "file_index_join",         "hook_runtimes_stop",
-        "credentials_save",       "workspace_stop",
+        "mcp_children_terminate", "file_index_join",         "hook_runtimes_stop",      "credentials_save",
+        "workspace_stop",
     });
 }
 
@@ -8694,8 +8769,27 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
                 try app.handleCursorDeferredInputByte(deferred);
             }
 
-            // 2. Another 30+ ms passes: decoder quiet-expires `ESC[` and enters
-            //    timing-independent `orphan_csi` on the focused decision surface.
+            // 2. Another 30+ ms passes: with `paste_marker_no_idle_timeout`,
+            //    `ESC[` is a valid bracketed-paste start prefix so it stays pending
+            //    on a focused decision surface instead of quiet-expiring into raw
+            //    keys (R4.1). Consequently, late `21;1R` / `201;1R` complete the
+            //    CSI cleanly as `.ignore` with zero approvals or answers.
+            try InputAppRuntime.routeQuietTerminalAction(
+                &app,
+                io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                input_escape_timeout_ms,
+                input_limits,
+                max_prompt_history,
+            );
+            try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+
+            // 3. Late orphaned tail (`21;1R` or `201;1R`) completes the held CSI as `.ignore`.
+            for (tail) |byte| try app.handleAfterLaunchCursorByte(byte);
+
+            // 4. A non-paste incomplete CSI (`ESC[21`) reaching the decoder
+            //    directly (after `.discarding_late` ends) still quiet-expires into
+            //    timing-independent `orphan_csi` and drops `;1R` cleanly.
+            for ("\x1b[21") |byte| try app.handleTerminalInputByte(byte);
             try InputAppRuntime.routeQuietTerminalAction(
                 &app,
                 io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
@@ -8704,9 +8798,7 @@ test "timed-out CPR introducer followed by row 21 or 201 tail through LateMarker
                 max_prompt_history,
             );
             try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.orphan_csi.active);
-
-            // 3. Late orphaned tail (`21;1R` or `201;1R`) is dropped by `orphan_csi`.
-            for (tail) |byte| try app.handleAfterLaunchCursorByte(byte);
+            for (";1R") |byte| try app.handleTerminalInputByte(byte);
 
             const trace = try trace_log.read(alloc);
             defer alloc.free(trace);
@@ -10662,13 +10754,6 @@ test {
     _ = @import("core/auth/command_token.zig");
     _ = @import("core/auth/command_helper.zig");
     _ = @import("core/auth/command_auth.zig");
-    _ = @import("core/mods/manifest.zig");
-    _ = @import("core/mods/mod_pins.zig");
-    _ = @import("core/mods/pins.zig");
-    _ = @import("core/mods/source.zig");
-    _ = @import("core/mods/mods.zig");
-    _ = @import("core/mods/verbs.zig");
-    _ = @import("core/app/app_mods_runtime.zig");
     _ = @import("core/app/provider_picker_runtime.zig");
     _ = @import("core/workspace/context_contract.zig");
     _ = @import("core/workspace/subagent_turn_metrics.zig");
