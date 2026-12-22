@@ -1737,11 +1737,12 @@ fn lookupBridge(
                 error.InvalidToolSchema => return .{ .status = .failed, .bytes = try arena.print("The schema of {f} could not be read.", .{text_utils.terminalSafe(tool)}) },
             };
         },
-        .list, .search => |text| {
+        .list, .list_cached, .search => |text| {
             const runtime = ctx.mcp_ctx orelse return .{ .status = .failed, .bytes = "MCP is not available in this session." };
             const search = ctx.mcp_search_tools orelse return .{ .status = .failed, .bytes = "MCP is not available in this session." };
+            const is_list = question == .list or question == .list_cached;
             const query = try arena.create(lexical_relevance.PreparedQuery);
-            query.* = lexical_relevance.prepare(if (question == .list) "" else text) catch |err| {
+            query.* = lexical_relevance.prepare(if (is_list) "" else text) catch |err| {
                 return .{ .status = .failed, .bytes = try arena.print("fx can't search for that: {s}.", .{@errorName(err)}) };
             };
             var limits = ctx.context_limits;
@@ -1752,10 +1753,12 @@ fn lookupBridge(
                 const request: capability_retrieval.Request = .{
                     .query = query,
                     .kind = .mcp,
-                    .server = if (question == .list) text else null,
+                    .server = if (is_list) text else null,
                     .limit = capability_retrieval.max_limit,
                     .cursor = cursor,
+                    .load_schemas = false,
                     .login_sentence = true,
+                    .refresh = (question != .list_cached) and (cursor == null),
                 };
                 request.validate() catch |err| {
                     return .{ .status = .failed, .bytes = try arena.print("fx can't search for that: {s}.", .{@errorName(err)}) };
@@ -1766,7 +1769,7 @@ fn lookupBridge(
                     error.InvalidSearchPage => return .{ .status = .failed, .bytes = "The MCP search returned a page fx could not read." },
                 };
                 if (page.problem) |problem| if (out.written().len == 0) return .{ .status = .failed, .bytes = problem };
-                if (question == .search) break;
+                if (!is_list) break;
                 const next = page.next_cursor orelse break;
                 // A page that holds no tool would only repeat itself.
                 if (page.tools == 0) break;
@@ -8568,6 +8571,68 @@ const PagingSearch = struct {
         return .{ .model_output = try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_read\",\"server\":\"fs\",\"description\":\"Read\",\"input_schema\":{{\"type\":\"object\"}},\"tags\":[\"fs\",\"read\"]}}],\"count\":1,\"next_cursor\":\"c{d}\"}}", .{self.pages}) };
     }
 };
+
+test "a bridge lookup never loads schemas and refreshes only on fresh first pages" {
+    const Recorder = struct {
+        const Entry = struct { refresh: bool, load_schemas: bool, server: ?[]const u8 };
+        entries: [4]Entry = undefined,
+        len: usize = 0,
+        total_pages: usize = 1,
+
+        fn search(raw_ctx: *anyopaque, arena: Allocator, request: capability_retrieval.Request, _: types.PermissionRuleSet, _: context_limits.Values, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) anyerror!tool_mcp_runtime.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            std.debug.assert(self.len < self.entries.len);
+            self.entries[self.len] = .{ .refresh = request.refresh, .load_schemas = request.load_schemas, .server = request.server };
+            self.len += 1;
+            const has_next = self.len < self.total_pages;
+            const body = if (has_next)
+                try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_t{d}\",\"server\":\"fs\",\"description\":\"Tool\"}}],\"count\":1,\"next_cursor\":\"c{d}\"}}", .{ self.len, self.len })
+            else
+                try arena.print("{{\"tools\":[{{\"name\":\"mcp_fs_t{d}\",\"server\":\"fs\",\"description\":\"Tool\"}}],\"count\":1}}", .{self.len});
+            return .{ .model_output = body };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    // `.list` refreshes page 0 only; continuation pages reuse the snapshot.
+    var rec: Recorder = .{ .total_pages = 3 };
+    var rt = TestRuntime{ .mcp_ctx = @ptrCast(&rec), .mcp_search_tools = Recorder.search };
+    defer rt.deinit(std.testing.allocator);
+    var bridge = McpCallBridgeState{ .runtime = rt.context() };
+    const listed = try lookupBridge(@ptrCast(&bridge), arena, .{ .list = "fs" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, listed.status);
+    try std.testing.expectEqual(@as(usize, 3), rec.len);
+    try std.testing.expect(rec.entries[0].refresh);
+    try std.testing.expect(!rec.entries[1].refresh);
+    try std.testing.expect(!rec.entries[2].refresh);
+    for (rec.entries[0..3]) |e| {
+        try std.testing.expect(!e.load_schemas);
+        try std.testing.expectEqualStrings("fs", e.server.?);
+    }
+
+    // `.list_cached` keeps `refresh = false` on every page including page 0.
+    rec = .{ .total_pages = 2 };
+    const cached = try lookupBridge(@ptrCast(&bridge), arena, .{ .list_cached = "fs" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, cached.status);
+    try std.testing.expectEqual(@as(usize, 2), rec.len);
+    for (rec.entries[0..2]) |e| {
+        try std.testing.expect(!e.refresh);
+        try std.testing.expect(!e.load_schemas);
+        try std.testing.expectEqualStrings("fs", e.server.?);
+    }
+
+    // `.search` refreshes and disables `load_schemas`.
+    rec = .{ .total_pages = 1 };
+    const searched = try lookupBridge(@ptrCast(&bridge), arena, .{ .search = "read" }, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, searched.status);
+    try std.testing.expectEqual(@as(usize, 1), rec.len);
+    try std.testing.expect(rec.entries[0].refresh);
+    try std.testing.expect(!rec.entries[0].load_schemas);
+    try std.testing.expect(rec.entries[0].server == null);
+}
 
 test "a bridge lookup cancelled before it starts reads nothing, and one cancelled between pages reads no more" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

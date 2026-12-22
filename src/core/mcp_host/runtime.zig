@@ -1109,6 +1109,97 @@ pub const Runtime = struct {
         };
     }
 
+    /// The tools of every server in `names`, queued concurrently before
+    /// waiting on any so a fast server's listing resolves its waiter without
+    /// being re-listed while a slower sibling finishes. Pass an arena as
+    /// `alloc` (the same contract as `tools`); the caller must not use `alloc`
+    /// while this call waits. Results are parallel to `names` and owned by
+    /// `alloc`.
+    pub fn toolsBatch(
+        r: *Runtime,
+        alloc: Allocator,
+        names: []const []const u8,
+        cancel: ?*const std.atomic.Value(bool),
+    ) Error![]ToolsResult {
+        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+        if (names.len == 0) return &.{};
+        input_loop_guard.noteBlockingWork(.mcp_owner_request);
+        const results = try alloc.alloc(ToolsResult, names.len);
+        errdefer alloc.free(results);
+        const reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(reqs);
+        const cancel_reqs = try r.gpa.alloc(Request, names.len);
+        defer r.gpa.free(cancel_reqs);
+        const cancel_tried = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_tried);
+        const cancel_sent = try r.gpa.alloc(bool, names.len);
+        defer r.gpa.free(cancel_sent);
+        for (names, reqs, cancel_reqs, cancel_tried, cancel_sent) |server, *req, *creq, *tried, *sent| {
+            req.* = .{ .kind = .{ .tools = server }, .alloc = alloc };
+            creq.* = .{ .kind = .{ .cancel = req }, .alloc = r.gpa };
+            tried.* = false;
+            sent.* = false;
+        }
+        _ = r.active.fetchAdd(1, .acq_rel);
+        defer _ = r.active.fetchSub(1, .acq_rel);
+        const io = r.io;
+        var posted: usize = 0;
+        var post_err: ?Error = null;
+        for (reqs) |*req| {
+            r.post(req) catch |err| {
+                post_err = err;
+                break;
+            };
+            posted += 1;
+        }
+        // Only the owner ends a posted request, so a caller cancel or a
+        // mid-batch `post` failure must still await every posted request and
+        // cancel request before freeing `reqs` and `cancel_reqs` (RULES.md R3.9).
+        var canceled = false;
+        const cancel_poll_ms: u32 = 100;
+        while (true) {
+            const want_cancel = post_err != null or if (cancel) |flag| flag.load(.acquire) else false;
+            if (want_cancel) {
+                for (0..posted) |k| {
+                    if (reqs[k].done.isSet() or cancel_tried[k]) continue;
+                    cancel_tried[k] = true;
+                    // When stopping, the owner ends the request itself.
+                    cancel_sent[k] = if (r.post(&cancel_reqs[k])) |_| true else |err| blk: {
+                        if (err != error.Stopped) debug_trace.logf("mcp", "MCP cancel not sent server={s} reason={s}", .{ reqs[k].kind.starts() orelse "none", dropReason(err) });
+                        break :blk false;
+                    };
+                }
+            }
+            const next_pending: ?usize = for (0..posted) |k| {
+                if (!reqs[k].done.isSet()) break k;
+            } else null;
+            const idx = next_pending orelse break;
+            reqs[idx].done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(cancel_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.Canceled => {
+                    canceled = true;
+                    if (builtin.is_test) noteSubmitCancel();
+                },
+                error.Timeout => {},
+            };
+        }
+        if (canceled) io.recancel();
+        for (0..posted) |k| {
+            if (cancel_sent[k]) cancel_reqs[k].done.waitUncancelable(io);
+        }
+        var first_err: ?Error = post_err;
+        for (0..posted) |k| {
+            switch (reqs[k].result) {
+                .tools => |t| results[k] = t,
+                .failed => |err| if (first_err == null or (post_err == null and err == error.Cancelled)) {
+                    first_err = err;
+                },
+                else => unreachable,
+            }
+        }
+        if (first_err) |err| return err;
+        return results;
+    }
+
     /// Reads, on the owner thread and without waiting, whether each stdio
     /// server's command names a program fx can find, so the status line
     /// names one that would fail before anything starts it
@@ -8552,4 +8643,66 @@ test "a cancel of a task that waits on the owner for its request stays requested
     const still_requested = calling.cancel(testing.io);
     try testing.expect(ending.await(testing.io));
     try testing.expect(still_requested);
+}
+
+test "toolsBatch cancels cleanly mid-flight when one server hangs" {
+    const hang_script =
+        \\#!/bin/sh
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
+        \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"hang","version":"1"}}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*) printf x > "$1" ;;
+        \\  esac
+        \\done
+        \\
+    ;
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "hang", .data = hang_script, .flags = .{ .permissions = .executable_file } });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const hang = try std.Io.Dir.path.join(a, &.{ f.home, "hang" });
+    const seen = try std.Io.Dir.path.join(a, &.{ f.home, "hang.seen" });
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fast1", .command = f.server },
+        .{ .name = "hang", .command = hang, .args = &.{seen} },
+        .{ .name = "fast2", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var cancel = std.atomic.Value(bool).init(true);
+    try testing.expectEqual(@as(usize, 0), (try r.toolsBatch(a, &.{}, null)).len);
+    try testing.expectError(error.Cancelled, r.toolsBatch(a, &.{ "fast1", "hang" }, &cancel));
+
+    cancel.store(false, .release);
+    const Runner = struct {
+        fn run(runtime: *Runtime, flag: *std.atomic.Value(bool)) Error!void {
+            var local: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer local.deinit();
+            _ = try runtime.toolsBatch(local.allocator(), &.{ "fast1", "hang", "fast2" }, flag);
+        }
+    };
+    var task = try testing.io.concurrent(Runner.run, .{ &r, &cancel });
+    errdefer {
+        cancel.store(true, .release);
+        _ = task.cancel(testing.io) catch {};
+    }
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (true) {
+        if (f.tmp.dir.statFile(testing.io, "hang.seen", .{})) |_| break else |_| {}
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() >= deadline) return error.Timeout;
+        var fds = [_]std.posix.pollfd{.{ .fd = pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        _ = std.posix.poll(&fds, 20) catch 0;
+    }
+    cancel.store(true, .release);
+    try testing.expectError(error.Cancelled, task.await(testing.io));
 }

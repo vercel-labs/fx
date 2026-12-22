@@ -756,6 +756,13 @@ pub const Shared = struct {
                 };
                 s.appendPending(.{ .server = s.slots.items[i].name, .kind = .stopped_idle });
             },
+            .tools_stale => |stale| {
+                const i = s.indexByKey(stale.key) orelse {
+                    debug_trace.logf("mcp", "shared server frame dropped kind=tools_stale reason=unknown key", .{});
+                    return;
+                };
+                s.appendPending(.{ .server = s.slots.items[i].name, .kind = .{ .server = .tools_stale } });
+            },
             .refused => |refused| {
                 // One request refused: a call ends as one the server never
                 // got, and a key stops sharing, so the session runs that one
@@ -1497,6 +1504,35 @@ test "a server handed to the session after a failed rejoin ends the heal once no
     try testing.expectEqual(@as(?i64, null), shared.waitMs());
     shared.driveConnect();
     try testing.expect(!shared.client.isConnecting());
+}
+
+test "a tools_stale frame queues a server tools_stale event for its slot and ignores unknown keys" {
+    const alloc = testing.allocator;
+    const home = try shortHome(alloc, "tools-stale");
+    defer {
+        removeTestDir(home);
+        alloc.free(home);
+    }
+    var woken: u8 = 0;
+    var shared = try sharedFor(alloc, home, &woken);
+    defer shared.deinit();
+    const argv = [_][]const u8{"/bin/true"};
+    try shared.add("a", .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } } });
+    const known_key = shared.slots.items[0].key;
+    const unknown_key: share_key.Key = @splat('f');
+
+    const unknown_frame = try wire.encode(alloc, wire.OwnerMessage{ .tools_stale = .{ .key = unknown_key } });
+    defer alloc.free(unknown_frame);
+    shared.frame(unknown_frame[wire.header_bytes..]);
+    try testing.expect(shared.take() == null);
+
+    const known_frame = try wire.encode(alloc, wire.OwnerMessage{ .tools_stale = .{ .key = known_key } });
+    defer alloc.free(known_frame);
+    shared.frame(known_frame[wire.header_bytes..]);
+    const event = shared.take() orelse return error.MissingToolsStaleEvent;
+    try testing.expectEqualStrings("a", event.server);
+    try testing.expect(event.kind == .server and event.kind.server == .tools_stale);
+    try testing.expect(shared.take() == null);
 }
 
 test "an fx home whose socket path is too long cannot share" {
