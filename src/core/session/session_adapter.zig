@@ -4773,6 +4773,20 @@ pub const Session = struct {
         return self.running.contains(call_id);
     }
 
+    fn encodeUnloggedCancelledPendingCalls(self: *const Session, a: Allocator, event: Event) ![][]u8 {
+        const interruption = switch (event) {
+            .interrupted => |value| value,
+            else => return &.{},
+        };
+        if (interruption.cancelled_pending_calls.len == 0) return &.{};
+        var out: std.ArrayList([]u8) = .empty;
+        for (interruption.cancelled_pending_calls) |call| {
+            if (self.isRunning(call.id)) continue;
+            try out.append(a, try encodePiece(a, .{ .tool_call = conversationToolCall(call) }));
+        }
+        return out.toOwnedSlice(a);
+    }
+
     /// A copy of `execution` in which each tool result has what the commit
     /// gives it (`session_log.externalizeConversationTurnResults`): the same
     /// preview, and, without a result file, the same handle and size, so its
@@ -4843,15 +4857,22 @@ pub const Session = struct {
         for (events, reviews) |event, *review| review.* = try encodeFileReview(a, event);
         const displays = try a.alloc(?[]u8, events.len);
         for (events, displays) |event, *display| display.* = try encodeToolDisplayOutput(a, event);
+        const pending_running = try a.alloc([][]u8, events.len);
+        for (events, pending_running) |event, *slot| {
+            slot.* = try self.encodeUnloggedCancelledPendingCalls(a, event);
+        }
         var batch: std.ArrayList(sm.Event) = .empty;
         const opens = !self.turn_open;
         var marked = false;
         if (opens) {
             marked = try self.openingLinesLocked(a, a, &batch, opener);
-            const needs_blob = for (encoded, reviews, displays) |bytes, review, display| {
+            const needs_blob = outer: for (encoded, reviews, displays, pending_running) |bytes, review, display, pending_calls| {
                 if (bytes.len > max_inline_piece_bytes) break true;
                 if (review) |data| if (data.len > max_inline_piece_bytes) break true;
                 if (display) |data| if (data.len > max_inline_piece_bytes) break true;
+                for (pending_calls) |call_bytes| {
+                    if (call_bytes.len > max_inline_piece_bytes) break :outer true;
+                }
             } else false;
             if (needs_blob) {
                 _ = try self.writeHeld(admitted, batch.items);
@@ -4859,8 +4880,11 @@ pub const Session = struct {
                 batch.clearRetainingCapacity();
             }
         }
-        for (events, encoded, reviews, displays) |event, bytes, review, display| {
+        for (events, encoded, reviews, displays, pending_running) |event, bytes, review, display, pending_calls| {
             // Before the interruption, which ends the turn when replay reads it.
+            for (pending_calls) |call_bytes| {
+                try batch.append(a, .{ .item = try self.itemAs(a, running_type, call_bytes) });
+            }
             if (try encodeCancelledCommand(a, event)) |data| {
                 try batch.append(a, .{ .item = try self.itemAs(a, cancelled_command_type, data) });
             }
@@ -8961,6 +8985,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
     types.freeCompletedToolNames(alloc, head.completed_tool_names);
     if (head.cancelled_command) |presentation| types.freeCancelledCommandPresentation(alloc, presentation);
     if (head.cancelled_wait) |presentation| types.freeCancelledWaitPresentation(alloc, presentation);
+    types.freeToolCallSlice(alloc, head.cancelled_pending_calls);
     switch (second) {
         .assistant => |value| {
             types.freeUserTurn(alloc, value.user);
@@ -8981,6 +9006,7 @@ fn mergeContinued(alloc: Allocator, earlier: types.HistoryTurn, later: types.His
                 .execution = execution,
                 .cancelled_command = value.cancelled_command,
                 .cancelled_wait = value.cancelled_wait,
+                .cancelled_pending_calls = value.cancelled_pending_calls,
                 .terminal_reason = value.terminal_reason,
                 .cancellation_origin = value.cancellation_origin,
                 .cancel_question = value.cancel_question,
@@ -9322,6 +9348,15 @@ noinline fn replay(
                                     types.freeHistoryTurn(alloc, turn);
                                     return err;
                                 };
+                                if (!turn.interrupted.steering_handoff and
+                                    !turn.interrupted.yielded and
+                                    turn.interrupted.cancellation_origin == .turn)
+                                {
+                                    collectCancelledPendingCalls(alloc, &turn.interrupted, running.items, represented.items) catch |err| {
+                                        types.freeHistoryTurn(alloc, turn);
+                                        return err;
+                                    };
+                                }
                             }
                             const finished = try presentStoredResults(src, alloc, turn);
                             forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
@@ -9681,6 +9716,54 @@ fn answerRunning(
     if (old.len > 0) alloc.free(old);
     turn.execution.tool_steps = steps;
     return count;
+}
+
+/// Collects unrepresented `tool_running` calls of a user-cancelled turn that
+/// never ran because the turn was cancelled mid-step. Presentation-only:
+/// transcript replay renders their cancelled rows in call order beside
+/// `tool_call` so resume matches live, while model history ignores them so no
+/// fake tool results are sent to a provider. Works on both new sessions and
+/// pre-fix session logs (R3.5).
+fn collectCancelledPendingCalls(
+    alloc: Allocator,
+    turn: *types.InterruptedHistoryTurn,
+    running: []const session_event.ConversationToolCall,
+    represented: []const []const u8,
+) !void {
+    if (running.len == 0) return;
+    var pending: std.ArrayList(types.ToolCall) = .empty;
+    errdefer {
+        for (pending.items) |call| types.freeToolCall(alloc, call);
+        pending.deinit(alloc);
+    }
+    for (running) |call| {
+        if (containsId(represented, call.call_id)) continue;
+        if (hasExecutionToolCall(turn.execution, call.call_id)) continue;
+        if (turn.tool_call) |active| if (std.mem.eql(u8, active.id, call.call_id)) continue;
+        if (containsToolCallId(pending.items, call.call_id)) continue;
+        try pending.append(alloc, try types.dupeToolCall(alloc, historyToolCall(call)));
+    }
+    if (pending.items.len == 0) {
+        pending.deinit(alloc);
+        return;
+    }
+    turn.cancelled_pending_calls = try pending.toOwnedSlice(alloc);
+}
+
+fn hasExecutionToolCall(execution: types.ExecutionMemory, call_id: []const u8) bool {
+    for (execution.tool_steps) |step| {
+        for (step.tool_calls) |call| {
+            if (std.mem.eql(u8, call.id, call_id)) return true;
+        }
+    }
+    return false;
+}
+
+fn containsToolCallId(calls: []const types.ToolCall, call_id: []const u8) bool {
+    for (calls) |call| {
+        if (std.mem.eql(u8, call.id, call_id)) return true;
+    }
+    return false;
 }
 
 fn containsId(ids: []const []const u8, id: []const u8) bool {
@@ -23232,6 +23315,106 @@ test "a command cancelled before it printed anything keeps its row on resume (D1
     try testing.expectEqualStrings("call-silent", restored.history[0].interrupted.tool_call.?.id);
     try testing.expectEqualStrings("fx-command-printed.log", restored.history[1].interrupted.cancelled_command.?.command_artifact_handle.?);
     try testing.expect(restored.history[2].interrupted.cancelled_command == null);
+}
+
+test "mid-step cancel restores queued sibling calls on resume and fork without adding fake model tool results (R3.5)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    var s_open = true;
+    defer if (s_open) s.close();
+    const lang = types.ConversationLanguage.default();
+
+    const c1: types.ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 8\"}" };
+    const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
+    const c3: types.ToolCall = .{ .id = "c3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 10\"}" };
+    const p1_user: types.UserTurn = .{ .text = @constCast("cancel before any call finishes") };
+    try s.appendProgress(p1_user, .{}, .{ .calls = &.{ c1, c2, c3 }, .assistant = "step one prose" });
+    try s.commitTurn(.{ .interrupted = .{
+        .user = p1_user,
+        .assistant = @constCast("step one prose"),
+        .tool_call = c1,
+        .cancelled_command = .{},
+        .cancelled_pending_calls = @constCast(&[_]types.ToolCall{ c2, c3 }),
+        .terminal_reason = .cancelled,
+    } }, lang);
+
+    // Second turn: one sibling completed, second cancelled, third never ran (P2),
+    // committed without `cancelled_command` to exercise pre-fix R3.5 log replay.
+    const d1: types.ToolCall = .{ .id = "d1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok\"}" };
+    const d2: types.ToolCall = .{ .id = "d2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 8\"}" };
+    const d3: types.ToolCall = .{ .id = "d3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 9\"}" };
+    var d1_result = [_]types.PersistedToolResult{.{ .tool_call_id = @constCast("d1"), .tool_name = @constCast("shell"), .output = @constCast("ok\n"), .output_bytes = 3, .stored_output_bytes = 3, .status = .success }};
+    var d1_calls = [_]types.ToolCall{d1};
+    var d1_step = [_]types.ToolExecutionStep{.{ .assistant = @constCast("step two prose"), .tool_calls = &d1_calls, .tool_results = &d1_result }};
+    const p2_user: types.UserTurn = .{ .text = @constCast("cancel mid-group") };
+    try s.appendProgress(p2_user, .{ .tool_steps = &d1_step }, .{ .calls = &.{ d1, d2, d3 }, .assistant = "step two prose" });
+    var p2_turn: types.HistoryTurn = .{ .interrupted = .{
+        .user = p2_user,
+        .tool_call = d2,
+        .execution = .{ .tool_steps = &d1_step },
+        .terminal_reason = .cancelled,
+    } };
+    try s.prepareTurn(&p2_turn);
+    defer if (d1_result[0].output_handle) |h| testing.allocator.free(h);
+    defer if (d1_result[0].preview) |p| testing.allocator.free(p);
+    try s.commitTurn(p2_turn, lang);
+
+    // Non-user cancellation (failed) must not populate `cancelled_pending_calls`.
+    const f1: types.ToolCall = .{ .id = "f1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo a\"}" };
+    const f2: types.ToolCall = .{ .id = "f2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo b\"}" };
+    const fail_user: types.UserTurn = .{ .text = @constCast("failed turn") };
+    try s.appendProgress(fail_user, .{}, .{ .calls = &.{ f1, f2 } });
+    try s.commitTurn(.{ .interrupted = .{
+        .user = fail_user,
+        .tool_call = f1,
+        .terminal_reason = .failed,
+    } }, lang);
+
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+    s_open = false;
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 3), restored.history.len);
+
+    // Turn 0 (P1/P5): active c1 + pending [c2, c3].
+    const t0 = restored.history[0].interrupted;
+    try testing.expectEqualStrings("c1", t0.tool_call.?.id);
+    try testing.expect(t0.cancelled_command != null);
+    try testing.expectEqual(@as(usize, 2), t0.cancelled_pending_calls.len);
+    try testing.expectEqualStrings("c2", t0.cancelled_pending_calls[0].id);
+    try testing.expectEqualStrings("c3", t0.cancelled_pending_calls[1].id);
+
+    // Turn 1 (P2 pre-fix R3.5): completed d1, active d2, pending [d3].
+    const t1 = restored.history[1].interrupted;
+    try testing.expectEqual(@as(usize, 1), t1.execution.tool_steps.len);
+    try testing.expectEqualStrings("d1", t1.execution.tool_steps[0].tool_calls[0].id);
+    try testing.expectEqualStrings("d2", t1.tool_call.?.id);
+    try testing.expectEqual(@as(usize, 1), t1.cancelled_pending_calls.len);
+    try testing.expectEqualStrings("d3", t1.cancelled_pending_calls[0].id);
+
+    // Turn 2 (failed): no cancelled pending calls.
+    try testing.expectEqual(@as(usize, 0), restored.history[2].interrupted.cancelled_pending_calls.len);
+
+    // Forking the session preserves `cancelled_pending_calls` even without `appendProgress`.
+    const points = try r.forkPoints(testing.allocator);
+    defer Session.freeForkPoints(testing.allocator, points);
+    const copy = try r.fork(testing.allocator, .{ .at = .{ .before_turn = points[2].turn }, .workspace = "/w", .host = .app });
+    defer copy.close();
+    var forked = try copy.restore(testing.allocator);
+    defer forked.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), forked.history[0].interrupted.cancelled_pending_calls.len);
+    try testing.expectEqualStrings("c2", forked.history[0].interrupted.cancelled_pending_calls[0].id);
+    try testing.expectEqualStrings("c3", forked.history[0].interrupted.cancelled_pending_calls[1].id);
+    try testing.expectEqual(@as(usize, 1), forked.history[1].interrupted.cancelled_pending_calls.len);
+    try testing.expectEqualStrings("d3", forked.history[1].interrupted.cancelled_pending_calls[0].id);
 }
 
 test "replay reads a cancelled command item a newer fx wrote and leaves out one it can't read (D100)" {

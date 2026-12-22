@@ -499,10 +499,11 @@ class Llvm:
         self.SetFunctionCallConv = f("LLVMSetFunctionCallConv", None, P, C.c_uint)
         self.SetInstructionCallConv = f("LLVMSetInstructionCallConv", None, P, C.c_uint)
         self.BuildRetVoid = f("LLVMBuildRetVoid", P, P)
+        self.TailCallKind = f("LLVMGetTailCallKind", C.c_uint, P)
+        self.SetTailCallKind = f("LLVMSetTailCallKind", None, P, C.c_uint)
 
     def bind_zeroext_i16(self) -> None:
         # Missing optional-pass symbols must not prevent earlier passes from running.
-        self.TailCallKind = self._fn("LLVMGetTailCallKind", C.c_uint, P)
         self.NumOperandBundles = self._fn("LLVMGetNumOperandBundles", C.c_uint, P)
         self.CalledFunctionType = self._fn("LLVMGetCalledFunctionType", P, P)
         self.InstructionCallConv = self._fn("LLVMGetInstructionCallConv", C.c_uint, P)
@@ -1680,6 +1681,14 @@ def zero_fill_globals(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
 ERROR_NAME_TABLE = b"__zig_error_name_table"
 ERROR_NAME_ENTRY_BYTES = 16
 ZEXT = 31
+TAIL_CALL_NONE = 0
+TAIL_CALL_TAIL = 1
+MUST_TAIL = 2
+
+
+def _clear_tail_call(llvm: Llvm, call) -> None:
+    if llvm.TailCallKind(call) == TAIL_CALL_TAIL:
+        llvm.SetTailCallKind(call, TAIL_CALL_NONE)
 
 
 def _users(llvm: Llvm, value) -> list:
@@ -1757,6 +1766,8 @@ def _length_reads(llvm: Llvm, pointer) -> None:
 def _passes_to_length_reader(llvm: Llvm, call, field) -> bool:
     """Whether `call` passes `field` only as arguments of a function defined in
     the module that only loads a 64-bit length from them."""
+    if llvm.TailCallKind(call) == MUST_TAIL:
+        return False
     callee = llvm.IsAFunction(llvm.CalledValue(call))
     if not callee or llvm.IsDeclaration(callee):
         return False
@@ -1778,6 +1789,8 @@ def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
     """Whether `call` passes `entry` only as arguments of a function defined in
     the module that only reads them, like the pair copies the IR outliner
     makes. The callee is left unchanged."""
+    if llvm.TailCallKind(call) == MUST_TAIL:
+        return False
     callee = llvm.IsAFunction(llvm.CalledValue(call))
     if not callee or llvm.IsDeclaration(callee):
         return False
@@ -2316,6 +2329,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             plans.append((user, index, reads, sel_plan))
             for phi in reads[3]:
                 phis.setdefault(phi, []).append(user)
+        phi_calls: list = []
         for phi, sources in phis.items():
             # The merged pointer must itself be read only as an entry, and no
             # spilled GEP feeding it may overwrite its stack slot before a read.
@@ -2330,6 +2344,8 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 for src_gep in sources:
                     if _slot_clobbered_before_read(llvm, src_gep, phi, readers):
                         raise _Skip("error name entry used other than by reading it")
+                phi_calls.extend(phi_reads[4])
+                phi_calls.extend(call for call, _ in phi_reads[8])
             except _Skip as reason:
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
                 raise reason
@@ -2424,16 +2440,20 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 for k in range(llvm.NumOperands(passing) - 1):
                     if llvm.GetOperand(passing, k) == gep:
                         llvm.SetOperand(passing, k, spill_slot)
+                _clear_tail_call(llvm, passing)
             for passing, lf in gep_length_calls:
                 for k in range(llvm.NumOperands(passing) - 1):
                     if llvm.GetOperand(passing, k) == lf:
                         llvm.SetOperand(passing, k, length_at)
+                _clear_tail_call(llvm, passing)
             summary["spilled_reads"] += 1
         for field in length_fields:
             llvm.Erase(field)
         if name_loads or length_loads:
             summary["rewritten_reads"] += 1
         llvm.Erase(gep)
+    for passing in phi_calls:
+        _clear_tail_call(llvm, passing)
     summary["names"] = len(names)
     llvm.save(mod, output)
     return summary
@@ -2947,7 +2967,6 @@ def cold_arm64_scheduling(
 
 
 FAST_CALL_CONV = 8
-MUST_TAIL = 2
 RETURN_INDEX = 0
 
 

@@ -521,6 +521,8 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
       duringFill: async (terminal, trace, steps) => {
         await terminal.waitForComposer(TIMEOUT);
         if (historyWritten(trace())) throw new Error("The history was written before the key could land in it.");
+        // Release the test hold right before typing so the key interrupts an
+        // actively draining fill (`KeyBeforeSlices` / `fill_yields_to_input`).
         steps.releaseFill();
         await terminal.sendLiteral(key);
         await terminal.waitForPane((pane) => composerContains(pane, key), TIMEOUT);
