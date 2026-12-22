@@ -20917,3 +20917,97 @@ test "mid-drain wide resize does not duplicate headings or drop rows after settl
     try std.testing.expectEqual(line_count, found);
     try std.testing.expectEqual(@as(usize, 1), tail_count);
 }
+
+test "job-control suspend and resume during scrollback drain and idle keeps every row once in order" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    h.shell.inline_burst_defer_bytes = 512;
+    h.shell.history_slice_bytes = 1024;
+    try screen.feed("SHELL_BEFORE_1\r\n");
+    try h.shell.initViewport(&h.metrics, 2);
+
+    const line_count: usize = 120;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..line_count) |i| {
+        try reply.print(alloc, "[D{d:03}] Drained scrollback row {d:03} content ok.\n", .{ i, i });
+    }
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, reply.items);
+
+    // Frame 1 paints the live bottom viewport with catch-up pending; drain 2 slices
+    // so committed scrollback history > 0 while more slices remain owed.
+    try fillFrame(&h, &screen, &input, &approval);
+    try fillFrame(&h, &screen, &input, &approval);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state == .stable);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_catchup_pending);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_visual_offset >= 10);
+
+    // Simulate Ctrl+Z (erase uncommitted primary screen, shell runs, then fg).
+    var terminal = shell_runtime.TerminalState{};
+    _ = app_lifecycle.suspendTerminalForJobControl(&terminal, &h.shell, &h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("SHELL_DURING_SUSPEND\r\n");
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+
+    // Resume and drain remaining slices to completion.
+    try fillFrame(&h, &screen, &input, &approval);
+    var drain_frames: usize = 0;
+    while (h.shell.transcript_commit_state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        drain_frames < 64) : (drain_frames += 1)
+    {
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    // Now simulate a second Ctrl+Z + fg while idle (all 120 lines already committed)
+    // WITH a terminal resize while stopped (80x24 -> 100x30).
+    _ = app_lifecycle.suspendTerminalForJobControl(&terminal, &h.shell, &h.metrics);
+    try capturePhysicalFrameInto(&h, &screen);
+    try screen.feed("SHELL_IDLE_SUSPEND\r\n");
+    const wide = layoutFor(100, 30, 4);
+    h.shell.layout = wide;
+    try h.vt.resize(100, 30);
+    try screen.grid.resize(100, 30);
+    try h.shell.reanchorAfterJobControlResume(&h.metrics, screen.grid.cursor_row);
+    try fillFrame(&h, &screen, &input, &approval);
+    var idle_frames: usize = 0;
+    while (h.shell.transcript_commit_state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        idle_frames < 64) : (idle_frames += 1)
+    {
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    var all = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &all);
+    var found: usize = 0;
+    var has_shell_before = false;
+    var has_shell_drain = false;
+    var has_shell_idle = false;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "SHELL_BEFORE_1") != null) has_shell_before = true;
+        if (std.mem.find(u8, row, "SHELL_DURING_SUSPEND") != null) has_shell_drain = true;
+        if (std.mem.find(u8, row, "SHELL_IDLE_SUSPEND") != null) has_shell_idle = true;
+        if (std.mem.find(u8, row, "[D") == null) continue;
+        var want_buf: [16]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "[D{d:03}]", .{found});
+        try std.testing.expect(std.mem.find(u8, row, want) != null);
+        found += 1;
+    }
+    try std.testing.expect(has_shell_before);
+    try std.testing.expect(has_shell_drain);
+    try std.testing.expect(has_shell_idle);
+    try std.testing.expectEqual(line_count, found);
+}

@@ -7086,6 +7086,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "transcript_band_dirty",
     "has_painted_transcript",
     "flow_unwritten",
+    "resume_committed_history",
     "last_visible_transcript_top_row",
     "last_visible_transcript_start_line",
     "last_visible_transcript_partial_skip_rows",
@@ -7263,6 +7264,12 @@ pub const StagedAssistantTail = struct {
         if (self.prefix_delta.len > 0) self.alloc.free(self.prefix_delta);
         assistant_presentation.freeEventSlice(self.alloc, self.events);
     }
+};
+
+const ResumeCommittedHistory = struct {
+    visual_offset: u32,
+    source_cols: u16,
+    flow_offset: usize,
 };
 
 pub const TranscriptRuntime = struct {
@@ -7517,6 +7524,10 @@ pub const TranscriptRuntime = struct {
     /// (`tests/tla/flow_ledger/FlowLedger.tla` Init: `ledger = 0`;
     /// SessionSwitch).
     flow_unwritten: bool = false,
+    /// Scrollback prefix already written to the terminal before a job-control
+    /// suspend (`Ctrl+Z`), so `fg` does not re-write those rows when reanchoring
+    /// without `ESC[3J]` (`RULES.md` R1.8).
+    resume_committed_history: ?ResumeCommittedHistory = null,
     /// The most history bytes one frame writes while rows are owed. Null uses
     /// `FX_TEST_HISTORY_SLICE_BYTES` (resolved once on viewport init) or
     /// `history_bytes_per_frame`. Tests may assign it directly so a short
@@ -8643,6 +8654,7 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn clearTranscript(self: *TranscriptRuntime, alloc: Allocator) void {
+        self.resume_committed_history = null;
         if (self.pending_session_scrollback_handoff) |pending| {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
             self.pending_session_scrollback_handoff = null;
@@ -12052,6 +12064,44 @@ pub const TranscriptRuntime = struct {
         self.has_committed_frame = true;
     }
 
+    /// Records the scrollback prefix already committed to the terminal before a
+    /// job-control suspend (`Ctrl+Z`) so `fg` resumes draining from that point
+    /// without duplicating rows already in native scrollback (`RULES.md` R1.8).
+    pub fn captureResumeCommittedHistory(self: *TranscriptRuntime) bool {
+        if (self.owedOutputHandle() != null) return false;
+        if (self.resume_committed_history != null) return true;
+        switch (self.transcript_commit_state) {
+            .stable => |anchor| {
+                const cols = self.committed_frame_layout.terminal_cols;
+                if (anchor.history_visual_offset == 0 or cols == 0) return false;
+                self.resume_committed_history = .{
+                    .visual_offset = anchor.history_visual_offset,
+                    .source_cols = cols,
+                    .flow_offset = transcript_painter.flowOffsetForVisualOffsetInBytes(
+                        anchor.flow,
+                        cols,
+                        anchor.history_visual_offset,
+                    ),
+                };
+                return true;
+            },
+            .recovering => |receipt| {
+                if (receipt.accepted_history_visual_offset == 0 or receipt.attempt_cols == 0) return false;
+                self.resume_committed_history = .{
+                    .visual_offset = receipt.accepted_history_visual_offset,
+                    .source_cols = receipt.attempt_cols,
+                    .flow_offset = transcript_painter.flowOffsetForVisualOffsetInBytes(
+                        receipt.flow,
+                        receipt.attempt_cols,
+                        receipt.accepted_history_visual_offset,
+                    ),
+                };
+                return true;
+            },
+            .invalid => return false,
+        }
+    }
+
     /// Reanchors the inline primary viewport below the shell cursor after a
     /// job-control continue (`fg`), without clearing row 1 or scrollback.
     pub fn reanchorAfterJobControlResume(
@@ -12065,6 +12115,7 @@ pub const TranscriptRuntime = struct {
             "resume state={s} view={d} history={d} terminal={d}x{d} owned_top={d} start_row={d}",
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, requested_start_row },
         );
+        _ = self.captureResumeCommittedHistory();
         self.forgetScreenPaintCut(.terminal_reset);
         self.provisional_launch = null;
         self.terminal_reset_pending = false;
@@ -12116,6 +12167,7 @@ pub const TranscriptRuntime = struct {
             .{ @tagName(before.state), before.visual_offset, before.history_visual_offset, self.layout.cols, self.layout.rows, self.owned_top_row, self.cursor_row, self.cursor_col },
         );
         self.forgetScreenPaintCut(.terminal_reset);
+        self.resume_committed_history = null;
         self.terminal_reset_pending = true;
         try self.anchorViewportForReset(metrics);
     }
@@ -14471,9 +14523,37 @@ pub const TranscriptRuntime = struct {
             },
         };
         if (self.flowStartsUnwritten()) {
-            target.history_visual_offset = 0;
-            target.history_catchup_pending = target.visual_offset > 0;
-            target.normal_buffer_recovery_pending = false;
+            const resume_floor: u32 = if (!self.terminal_reset_pending) blk: {
+                const saved = self.resume_committed_history orelse break :blk 0;
+                if (saved.flow_offset > prepared.bytes.len) break :blk 0;
+                if (self.layout.cols == saved.source_cols) {
+                    break :blk @min(saved.visual_offset, target.total_visual_rows);
+                }
+                const mapped = transcript_painter.visualOffsetForFlowOffsetFloor(
+                    prepared,
+                    self.layout.cols,
+                    saved.flow_offset,
+                ) orelse break :blk 0;
+                break :blk @min(mapped, target.total_visual_rows);
+            } else 0;
+            if (resume_floor > 0) {
+                if (target.visual_offset < resume_floor and !projection_area.isEmpty()) {
+                    try target.stagePreparedProjection(
+                        alloc,
+                        self.layout,
+                        prepared,
+                        projection_area,
+                        resume_floor,
+                    );
+                }
+                target.history_visual_offset = @min(resume_floor, target.visual_offset);
+                target.history_catchup_pending = target.visual_offset > target.history_visual_offset;
+                target.normal_buffer_recovery_pending = false;
+            } else {
+                target.history_visual_offset = 0;
+                target.history_catchup_pending = target.visual_offset > 0;
+                target.normal_buffer_recovery_pending = false;
+            }
         }
         if (scroll_facts.publication_hold != .none) {
             if (target.history_catchup_pending) {
@@ -16637,6 +16717,7 @@ pub const TranscriptRuntime = struct {
                 self.flow_unwritten = true;
             } else if (self.flow_unwritten) {
                 self.flow_unwritten = false;
+                self.resume_committed_history = null;
                 if (comptime @import("builtin").is_test) {
                     if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
                 }

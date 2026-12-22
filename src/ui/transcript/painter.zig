@@ -957,6 +957,46 @@ const FlowOffsetProjection = struct {
     exact: bool,
 };
 
+pub fn visualOffsetForFlowOffsetFloor(
+    prepared: *const PreparedTranscriptSurfacePaint,
+    cols: u16,
+    flow_offset: usize,
+) ?u32 {
+    const projection = visualProjectionForFlowOffset(
+        prepared.batch(),
+        prepared.sourceVisualRows(),
+        cols,
+        flow_offset,
+    ) orelse return null;
+    return projection.visual_offset;
+}
+
+/// Returns the byte offset in `bytes` where visual row `target_visual_offset`
+/// starts at width `cols`, using the same wrapping measurement as the painter
+/// (`RULES.md` R1.8).
+pub fn flowOffsetForVisualOffsetInBytes(
+    bytes: []const u8,
+    cols: u16,
+    target_visual_offset: u32,
+) usize {
+    if (target_visual_offset == 0 or cols == 0 or bytes.len == 0) return 0;
+    var remaining = target_visual_offset;
+    var line_start: usize = 0;
+    while (line_start < bytes.len) {
+        const nl = std.mem.findScalarPos(u8, bytes, line_start, '\n');
+        const line_end = nl orelse bytes.len;
+        const line = bytes[line_start..line_end];
+        const rows = visualRowsForLine(line, cols);
+        if (remaining < rows) {
+            return line_start + skipVisualRowsInLine(line, cols, @intCast(remaining));
+        }
+        remaining -= rows;
+        line_start = if (nl) |pos| pos + 1 else bytes.len;
+        if (remaining == 0) return line_start;
+    }
+    return bytes.len;
+}
+
 fn visualProjectionForFlowOffset(
     batch: VisibleTranscriptBatch,
     line_visual_rows: []const u16,
