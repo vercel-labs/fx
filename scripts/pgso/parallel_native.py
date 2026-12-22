@@ -26,7 +26,7 @@ from scripts.pgso.model import (
     resolved,
     write_text_replacing,
 )
-from scripts.pgso.runner import PipelineCancelled, emit_progress, error_with_notes
+from scripts.pgso.runner import PipelineCancelled, await_future, cancellation_epoch, emit_progress, error_with_notes
 from scripts.pgso.toolchain import Toolchain
 
 LINUX_TARGET = "x86_64-linux"
@@ -626,9 +626,13 @@ def run_native_tests(
             return peak_tracker.track() if peak_tracker is not None else contextlib.nullcontext()
 
         cancel_event = threading.Event()
+        start_epoch = cancellation_epoch()
+
+        def is_cancelled() -> bool:
+            return cancel_event.is_set() or cancellation_epoch() != start_epoch
 
         def run_driver_task() -> pathlib.Path:
-            if cancel_event.is_set():
+            if is_cancelled():
                 raise PipelineCancelled("native driver cancelled")
             try:
                 with tracked():
@@ -638,7 +642,7 @@ def run_native_tests(
                 raise
 
         def run_shard_task(index: int) -> pathlib.Path:
-            if cancel_event.is_set():
+            if is_cancelled():
                 raise PipelineCancelled(f"native unit-shard {index}/{LINUX_UNIT_SHARD_COUNT} cancelled")
             try:
                 with tracked():
@@ -664,14 +668,14 @@ def run_native_tests(
                 for index in unit_indices
             }
             try:
-                driver_manifest = driver_future.result()
+                driver_manifest = await_future(driver_future)
             except PipelineCancelled:
                 raise
             except (OSError, PgsoError) as error:
                 errors.append(f"driver: {error_with_notes(error)}")
             for index, future in unit_futures.items():
                 try:
-                    unit_manifests[index] = future.result()
+                    unit_manifests[index] = await_future(future)
                 except PipelineCancelled:
                     raise
                 except (OSError, PgsoError) as error:

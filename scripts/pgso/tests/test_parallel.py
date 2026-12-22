@@ -8,9 +8,12 @@ import io
 import json
 import os
 import pathlib
+import select
+import signal
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -18,6 +21,7 @@ from unittest import mock
 from scripts import child_process
 from scripts.pgso import distributed, parallel, parallel_native
 from scripts.pgso.model import PgsoError
+from scripts.pgso.runner import PipelineCancelled, cancellation_guard
 
 FAKE_SHA = "a" * 40
 OTHER_SHA = "b" * 40
@@ -2031,6 +2035,169 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                 )
             release_shard1.set()
             self.assertEqual(["unit-tests-1of5"], started_units)
+
+    def test_run_native_tests_sigterm_to_worker_thread_cancels_promptly_without_starting_queued_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ctx = parallel_native.NativeContext(
+                repo_root=root,
+                output_dir=root / "native-tests",
+                target="x86_64-linux",
+                source_sha=FAKE_SHA,
+                toolchain=_fake_toolchain("x86_64-linux"),
+                zig="zig",
+                llvm_bin=root / "llvm",
+            )
+            fifo_driver = root / "driver.pid"
+            fifo_shard1 = root / "shard1.pid"
+            os.mkfifo(fifo_driver)
+            os.mkfifo(fifo_shard1)
+            fd_driver = os.open(fifo_driver, os.O_RDWR | os.O_NONBLOCK)
+            fd_shard1 = os.open(fifo_shard1, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, fd_driver)
+            self.addCleanup(os.close, fd_shard1)
+
+            started_units: list[str] = []
+            worker_tids: list[int] = []
+            lock = threading.Lock()
+            tids_ready = threading.Event()
+            signalled_at: list[float] = []
+
+            def real_child_worker(
+                *,
+                worker_name: str,
+                commands: list[tuple[str, ...] | parallel_native.UnitTestCommand],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                tid = threading.get_ident()
+                with lock:
+                    worker_tids.append(tid)
+                    if worker_name != "native-driver":
+                        started_units.append(worker_name)
+                    if len(worker_tids) >= 2:
+                        tids_ready.set()
+                fifo = fifo_driver if worker_name == "native-driver" else fifo_shard1
+                if worker_name in ("native-driver", "unit-tests-1of5"):
+                    return parallel._run_to_log(
+                        ("sh", "-c", 'echo $$ > "$1"; exec sleep 6', "sh", str(fifo)),
+                        cwd=root,
+                        env=os.environ.copy(),
+                        log_path=log_path,
+                        timeout_s=30,
+                    )
+                _write_unit_summary(commands[-1], 10)
+                return 0
+
+            def trigger_worker_sigterm() -> None:
+                self.assertTrue(tids_ready.wait(timeout=10.0))
+                for fd in (fd_driver, fd_shard1):
+                    ready, _, _ = select.select([fd], [], [], 10.0)
+                    if ready:
+                        os.read(fd, 64)
+                with lock:
+                    target_tid = worker_tids[0]
+                signalled_at.append(time.monotonic())
+                signal.pthread_kill(target_tid, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_worker_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    parallel_native.run_native_tests(
+                        ctx,
+                        workers=2,
+                        only="all",
+                        worker_runner=real_child_worker,
+                        python_exe=sys.executable,
+                        logs_dir=root / "logs",
+                    )
+            finished_at = time.monotonic()
+            killer.join(timeout=5)
+            self.assertEqual(len(signalled_at), 1)
+            self.assertLess(finished_at - signalled_at[0], 2.0)
+            self.assertEqual(["unit-tests-1of5"], started_units)
+
+    def test_run_parallel_shards_sigterm_to_worker_thread_cancels_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fifos = [root / f"shard-{index}.pid" for index in range(2)]
+            fds = []
+            for fifo in fifos:
+                os.mkfifo(fifo)
+                fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+                fds.append(fd)
+                self.addCleanup(os.close, fd)
+
+            started: list[str] = []
+            worker_tids: list[int] = []
+            lock = threading.Lock()
+            two_started = threading.Event()
+            signalled_at: list[float] = []
+
+            def worker_runner(
+                *,
+                worker_name: str,
+                commands: Sequence[tuple[str, ...]],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                with lock:
+                    slot = len(started)
+                    started.append(worker_name)
+                    worker_tids.append(threading.get_ident())
+                    if len(started) >= 2:
+                        two_started.set()
+                if slot < 2:
+                    return parallel._run_to_log(
+                        ("sh", "-c", 'echo $$ > "$1"; exec sleep 6', "sh", str(fifos[slot])),
+                        cwd=root,
+                        env=os.environ.copy(),
+                        log_path=log_path,
+                        timeout_s=30,
+                    )
+                return 0
+
+            def trigger_worker_sigterm() -> None:
+                self.assertTrue(two_started.wait(timeout=10.0))
+                for fd in fds:
+                    ready, _, _ = select.select([fd], [], [], 10.0)
+                    if ready:
+                        os.read(fd, 64)
+                with lock:
+                    target_tid = worker_tids[0]
+                signalled_at.append(time.monotonic())
+                signal.pthread_kill(target_tid, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_worker_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            plan = [{"id": f"train-{index}", "scenarios": "direct-help"} for index in range(1, 5)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    parallel._run_parallel_shards(
+                        phase="training",
+                        plan=plan,
+                        phase_dir=root / "training",
+                        output_dir=root,
+                        logs_dir=root / "logs",
+                        checkpoints=parallel.CheckpointStore(root / "checkpoints"),
+                        configured_workers=2,
+                        source_sha=FAKE_SHA,
+                        target="x86_64-linux",
+                        artifact_key="instrumented_sha256",
+                        expected_artifact_sha256="1" * 64,
+                        retry=False,
+                        peak_tracker=parallel.PeakTracker(),
+                        worker_runner=worker_runner,
+                        command_for_row=lambda row, _out: (str(row["id"]),),
+                    )
+            finished_at = time.monotonic()
+            killer.join(timeout=5)
+            self.assertEqual(len(signalled_at), 1)
+            self.assertLess(finished_at - signalled_at[0], 2.0)
+            self.assertEqual(len(started), 2)
 
 
 if __name__ == "__main__":

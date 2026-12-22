@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, TextIO, TypeVar
 
 from scripts import child_process
@@ -29,6 +29,7 @@ MAX_BUILD_WORKER_DIGITS = 9
 WORKER_CANCEL_RECHECK_SECONDS = 0.05
 _SHOW_LOCK = threading.Lock()
 _worker_state = threading.local()
+_cancellation_epoch = 0
 
 
 COMMAND_HEARTBEAT_SECONDS = 30.0
@@ -259,6 +260,51 @@ class PipelineCancelled(BaseException):
     so retry, fallback, and checkpoint-verification handlers never swallow it."""
 
 
+def cancellation_epoch() -> int:
+    """Monotonic counter incremented each time `cancellation_guard` handles a signal."""
+    return _cancellation_epoch
+
+
+def await_future(
+    future: concurrent.futures.Future[T],
+    *,
+    poll_seconds: float = WORKER_CANCEL_RECHECK_SECONDS,
+) -> T:
+    """Wait for `future` with short timeouts so main-thread signal handlers run
+    promptly even when Linux delivers SIGTERM/SIGINT to a worker thread."""
+    while True:
+        try:
+            return future.result(timeout=poll_seconds)
+        except concurrent.futures.TimeoutError:
+            pass
+
+
+def wait_futures(
+    futures: Iterable[concurrent.futures.Future[Any]],
+    *,
+    return_when: str = concurrent.futures.ALL_COMPLETED,
+    poll_seconds: float = WORKER_CANCEL_RECHECK_SECONDS,
+) -> tuple[set[concurrent.futures.Future[Any]], set[concurrent.futures.Future[Any]]]:
+    """Wait on `futures` with short timeouts so main-thread signal handlers run
+    promptly even when Linux delivers SIGTERM/SIGINT to a worker thread."""
+    pending = set(futures)
+    done: set[concurrent.futures.Future[Any]] = set()
+    while pending:
+        finished, pending = concurrent.futures.wait(
+            pending,
+            timeout=poll_seconds,
+            return_when=return_when,
+        )
+        done |= finished
+        if return_when == concurrent.futures.FIRST_COMPLETED and done:
+            break
+        if return_when == concurrent.futures.FIRST_EXCEPTION and any(
+            not item.cancelled() and item.exception() is not None for item in finished
+        ):
+            break
+    return done, pending
+
+
 @contextlib.contextmanager
 def cancellation_guard() -> Iterator[None]:
     """Turns SIGINT and SIGTERM on the main thread into PipelineCancelled, a
@@ -269,6 +315,8 @@ def cancellation_guard() -> Iterator[None]:
     handler. Off the main thread it changes nothing."""
 
     def cancel(signum: int, _frame: object) -> None:
+        global _cancellation_epoch
+        _cancellation_epoch += 1
         child_process.pass_on(signum)
         handlers.restore()
         raise PipelineCancelled(f"pipeline cancelled by {signal.Signals(signum).name}")
@@ -416,9 +464,13 @@ def run_build_steps(
         return [step() for step in steps]
 
     cancel_event = threading.Event()
+    start_epoch = cancellation_epoch()
+
+    def is_cancelled() -> bool:
+        return cancel_event.is_set() or cancellation_epoch() != start_epoch
 
     def run_one(step: Callable[[], T]) -> T:
-        if cancel_event.is_set():
+        if is_cancelled():
             raise PipelineCancelled("build step cancelled")
         try:
             with _worker_cancel_scope(cancel_event):
@@ -427,15 +479,18 @@ def run_build_steps(
             cancel_event.set()
             raise
 
-    with concurrent.futures.ThreadPoolExecutor(
+    pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=min(worker_limit, len(steps)), thread_name_prefix="pgso-build"
-    ) as pool:
-        try:
-            futures = [pool.submit(run_one, step) for step in steps]
-            concurrent.futures.wait(futures)
-        except BaseException:
-            cancel_event.set()
-            raise
+    )
+    try:
+        futures = [pool.submit(run_one, step) for step in steps]
+        wait_futures(futures)
+    except BaseException:
+        cancel_event.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
 
     # An earlier step may have stopped in response to a later step's error.
     # Report the build error, not the cancellation it caused.
