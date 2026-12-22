@@ -1938,6 +1938,100 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertEqual(1, addon.main(["build", "--llvm-bin", "/tmp/llvm", "--output-dir", "/tmp/out"]))
         self.assertIn("pipeline cancelled by SIGTERM", err.getvalue())
 
+        from scripts import compare_signed_macos
+        from scripts.pgso import corpus as pgso_corpus, ir_cold_pre_minsize, ir_merge_similar
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(pgso_corpus, "load_corpus", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, pgso_corpus.main(["--manifest", "scripts/pgso/corpus.json", "--list"]))
+        self.assertIn("PGSO corpus failed: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(ir_merge_similar, "merge_similar_cold", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(
+                1,
+                ir_merge_similar.main(["--libllvm", "/tmp/libLLVM.so", "/tmp/in.bc", "/tmp/out.bc"]),
+            )
+        self.assertIn("ir_merge_similar: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(ir_cold_pre_minsize, "_cmd_inspect", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(
+                1,
+                ir_cold_pre_minsize.main(["--libllvm", "/tmp/libLLVM.so", "inspect", "/tmp/in.bc"]),
+            )
+        self.assertIn("ir_cold_pre_minsize: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(compare_signed_macos, "main", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, compare_signed_macos._run_cli())
+        self.assertIn("compare_signed_macos: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_linux_native_cancellation_cancels_queued_unit_shards(self) -> None:
+        from scripts.pgso.runner import PipelineCancelled
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-cancel-") as tmp:
+            root = pathlib.Path(tmp)
+            ctx = parallel_native.NativeContext(
+                repo_root=root,
+                output_dir=root / "native-tests",
+                target="x86_64-linux",
+                source_sha=FAKE_SHA,
+                toolchain=_fake_toolchain("x86_64-linux"),
+                zig="zig",
+                llvm_bin=root / "llvm",
+            )
+            shard1_started = threading.Event()
+            release_shard1 = threading.Event()
+            started_units: list[str] = []
+            lock = threading.Lock()
+
+            def fake_worker(
+                *,
+                worker_name: str,
+                commands: list[tuple[str, ...] | parallel_native.UnitTestCommand],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                if worker_name == "native-driver":
+                    shard1_started.wait(timeout=5.0)
+                    raise PipelineCancelled("pipeline cancelled by SIGTERM")
+                with lock:
+                    started_units.append(worker_name)
+                if worker_name == "unit-tests-1of5":
+                    shard1_started.set()
+                    release_shard1.wait(timeout=0.3)
+                _write_unit_summary(commands[-1], 10)
+                return 0
+
+            with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"):
+                parallel_native.run_native_tests(
+                    ctx,
+                    workers=2,
+                    only="all",
+                    worker_runner=fake_worker,
+                    python_exe=sys.executable,
+                    logs_dir=root / "logs",
+                )
+            release_shard1.set()
+            self.assertEqual(["unit-tests-1of5"], started_units)
+
 
 if __name__ == "__main__":
     unittest.main()

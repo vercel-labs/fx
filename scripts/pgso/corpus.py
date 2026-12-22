@@ -1477,7 +1477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         lines.append("intentional exclusions:")
         lines += [_list_line(test_file, reason) for test_file, reason in corpus.intentional_exclusions]
         show_result("".join(f"{line}\n" for line in lines))
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped entry, not a traceback.
