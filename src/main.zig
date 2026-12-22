@@ -4733,6 +4733,9 @@ const App = struct {
             deferred_len += 1;
         }
         const on_decision = InputAppRuntime.pasteMarkerNoIdleTimeoutActive(self, self.screenAgent());
+        if (on_decision) {
+            self.terminal_input_runtime.terminal_theme_monitor.armCprFenceIfDecisionPending();
+        }
         const mark_untrusted = on_decision or !(deferred_len == 1 and deferred_buf[0] == 0x1b);
         for (deferred_buf[0..deferred_len], 0..) |deferred, idx| {
             try self.handleAfterLaunchCursorByteWithReplay(deferred, mark_untrusted);
@@ -10250,6 +10253,135 @@ test "launch cursor fence draining held CPR bytes on an open approval or questio
                 .question => {
                     try std.testing.expect(app.main_agent.question_prompt.isActive());
                 },
+            }
+        }
+    }
+}
+
+test "launch split ESC[ before DA1 then quiet 0-250ms then 21;1R never approves or answers on any decision surface" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const da1_payloads = [_][]const u8{ "\x1b[?62;22c", "\x1b[?62;22;52c" };
+    const quiet_pauses = [_]i64{ 0, 50, 250 };
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for (da1_payloads) |da1| {
+            for (quiet_pauses) |quiet_ms| {
+                errdefer std.debug.print(
+                    "launch split k=2 fail surface={} da1={s} quiet_ms={d}\n",
+                    .{ surface, da1, quiet_ms },
+                );
+                var trace_log = try ExitDropTrace.start(alloc, "input,permission,theme");
+                defer trace_log.deinit(alloc);
+
+                var app = nativeClearProbeExitTestApp(alloc, written_file);
+                defer app.deinit();
+                app.terminal.stdin_fd = idle_stdin[0];
+                app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+                try app.shell.initBacking(alloc);
+                try app.shell.enableShadowVt(alloc);
+                app.shell.has_committed_frame = true;
+                app.shell.footer_viewport.has_frame = true;
+                app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+                app.terminal_input_runtime.paste_events_enabled = true;
+                app.terminal_input_runtime.terminal_theme_monitor.start();
+                app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+                app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+                switch (surface) {
+                    .command_approval => {
+                        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                            .label = "shell.run echo hi",
+                        }));
+                    },
+                    .file_approval => {
+                        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                            .label = "edit src/main.zig",
+                            .file = .{
+                                .kind = .edit,
+                                .intent = .mutation,
+                                .preview = .{
+                                    .path = "note.txt",
+                                    .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                    .additions = 1,
+                                    .deletions = 0,
+                                    .truncated = false,
+                                },
+                                .scope = .workspace_files,
+                            },
+                        }));
+                    },
+                    .question => {
+                        const options = [_]types.QuestionOption{
+                            .{ .label = "Yes", .description = "" },
+                            .{ .label = "No", .description = "" },
+                        };
+                        const entries = [_]types.QuestionBatchEntry{
+                            .{ .question = "Proceed?", .options = &options },
+                        };
+                        try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                    },
+                }
+                InputAppRuntime.syncDecisionPasteEvents(&app);
+                app.shell.render_requests.request(.modal);
+                try flushFrameForTest(&app);
+                if (app.terminal_input_runtime.terminal_theme_monitor.decision_fence_target == null) {
+                    app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+                }
+
+                // 1. Send "\x1b[" (first 2 bytes of "\x1b[21;1R"), then DA1 reply,
+                //    then optional quiet pause, then "21;1R".
+                for ("\x1b[") |byte| try App.loopHandleByte(&app, byte);
+                for (da1) |byte| try App.loopHandleByte(&app, byte);
+                while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+                if (quiet_ms > 0) {
+                    try InputAppRuntime.routeQuietTerminalAction(
+                        &app,
+                        io_mod.milliTimestamp() + quiet_ms,
+                        input_escape_timeout_ms,
+                        input_limits,
+                        max_prompt_history,
+                    );
+                }
+                for ("21;1R") |byte| try App.loopHandleByte(&app, byte);
+
+                const trace = try trace_log.read(alloc);
+                defer alloc.free(trace);
+                try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+                try std.testing.expectEqual(@as(u64, 1), app.terminal_input_runtime.terminal_theme_monitor.da1_received);
+                switch (surface) {
+                    .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                    .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                }
+
+                // 2. Also verify an aborted CSI introducer (`ESC [` followed by
+                //    an ignored CSI `ESC [ ? 1 ; 2 c`) directly inside the
+                //    decoder leaves following `21;1R` untrusted/orphaned, while
+                //    after the decision DA1 reply clears the fence, a real user
+                //    key works cleanly.
+                for ("\x1b[\x1b[?1;2c21;1R") |byte| try app.handleTerminalInputByte(byte);
+                switch (surface) {
+                    .command_approval, .file_approval => try std.testing.expect(app.main_agent.approval_prompt.isActive()),
+                    .question => try std.testing.expect(app.main_agent.question_prompt.isActive()),
+                }
             }
         }
     }

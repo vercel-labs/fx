@@ -496,6 +496,23 @@ pub const Monitor = struct {
         );
     }
 
+    /// Arms the CPR drain fence at the active decision surface's in-flight DA1
+    /// target when the launch cursor probe ends at an earlier DA1 reply while a
+    /// decision/auth surface is already focused (`RULES.md` R4.1). Because the
+    /// terminal just answered a DA1 query, silent non-DA1 direct PTYs never hit
+    /// this path.
+    pub fn armCprFenceIfDecisionPending(self: *Monitor) void {
+        const target = self.decision_fence_target orelse return;
+        if (!self.da1_ledger_unknown and self.da1_received >= target) return;
+        self.cpr_fence_target = target;
+        self.cpr_fence_armed = true;
+        debug_trace.logf(
+            "theme",
+            "cpr_fence_started target={d} received={d} unknown={} source=launch_fence",
+            .{ target, self.da1_received, self.da1_ledger_unknown },
+        );
+    }
+
     /// Marks that a decision/auth surface committed a standalone DA1 (`CSI c`)
     /// CPR drain fence (used under tmux or when DEC mode 5522 is not enabled
     /// and a cursor probe was issued prior to the decision surface, R4.1).
@@ -742,6 +759,9 @@ pub const Monitor = struct {
             }
         }
         self.decision_fence_decrpm_confirmed = false;
+        if (self.candidate_len >= 2 and byte == 0x1b) {
+            return self.forwardCandidateRetainingEscape(now_ms);
+        }
         return self.forwardCandidate();
     }
 
@@ -1043,6 +1063,22 @@ pub const Monitor = struct {
         forwarded.len = self.candidate_len;
         self.candidate_len = 0;
         self.candidate_deadline_ms = 0;
+        return .{ .forward = forwarded };
+    }
+
+    /// Forwards an invalid candidate prefix while keeping its trailing `0x1b`
+    /// as the start of the next escape sequence so a truncated prefix (such as
+    /// `ESC [` from a split CPR) cannot blind the monitor to a following DA1
+    /// or OSC 11 reply (`RULES.md` R4.1).
+    fn forwardCandidateRetainingEscape(self: *Monitor, now_ms: i64) FeedResult {
+        const prefix_len = self.candidate_len - 1;
+        var forwarded = ForwardBytes{};
+        @memcpy(forwarded.storage[0..prefix_len], self.candidate[0..prefix_len]);
+        forwarded.len = prefix_len;
+        self.candidate[0] = 0x1b;
+        self.candidate_len = 1;
+        self.candidate_holds_clipboard = false;
+        self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
         return .{ .forward = forwarded };
     }
 

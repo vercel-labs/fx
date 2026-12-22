@@ -38,6 +38,12 @@ pub const Decoder = struct {
     /// Latched while the pending sequence began or advanced on a decision/auth
     /// surface so a partial bracketed-paste start marker never quiet-expires.
     paste_marker_no_idle_timeout: bool = false,
+    /// Set when an incomplete CSI (`ESC [` + optional params) was aborted by a
+    /// fresh `0x1b` on a focused decision/auth surface (`RULES.md` R4.1): if
+    /// the interrupting escape sequence resolves to `.ignore` or quiet-expires,
+    /// transitions into timing-independent `orphan_csi` so following CPR tail
+    /// bytes (`21;1R`) cannot act as trusted keys.
+    aborted_csi_pending: bool = false,
     late_marker: LateMarker = .{},
     alt_string_replay: AltStringReplay = .{},
     /// A legacy mouse report whose column or row byte was an Esc, which the
@@ -535,6 +541,9 @@ pub const Decoder = struct {
                 self.cancel_pending = context.cancel_pending;
                 self.pending_untrusted = untrusted;
                 self.second_escape_untrusted = false;
+                if (context.decision_surface_focused and escape_parser.isIncompleteCsiStage(prior_stage)) {
+                    self.aborted_csi_pending = true;
+                }
                 ingress.discarded = .before_byte;
                 return ingress;
             }
@@ -562,7 +571,12 @@ pub const Decoder = struct {
 
             if (action) |resolved| {
                 const was_cancel_pending = self.takeCancelPending();
+                const was_aborted_csi = self.aborted_csi_pending;
                 if (self.stage == 0) self.finishEscape();
+                if (was_aborted_csi and self.stage == 0 and context.decision_surface_focused and resolved == .ignore) {
+                    self.orphan_csi = .{ .active = true, .paste_next = null };
+                    debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
+                }
                 appendAction(&ingress, resolved, was_cancel_pending, if (seq_untrusted) null else chord, seq_untrusted);
                 return ingress;
             }
@@ -570,7 +584,12 @@ pub const Decoder = struct {
             if (self.stage != 0 or prior_stage != 0) {
                 if (self.stage == 0) {
                     _ = self.takeCancelPending();
+                    const was_aborted_csi = self.aborted_csi_pending;
                     self.finishEscape();
+                    if (was_aborted_csi and context.decision_surface_focused) {
+                        self.orphan_csi = .{ .active = true, .paste_next = null };
+                        debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
+                    }
                     appendAction(&ingress, .ignore, false, null, seq_untrusted);
                 }
                 return ingress;
@@ -1031,8 +1050,9 @@ pub const Decoder = struct {
 
         const was_cancel_pending = self.cancel_pending;
         const was_double = escape_parser.isDoubleBareEscapeStage(self.stage);
-        const first_untrusted = self.pending_untrusted or cpr_fence_active;
-        const second_untrusted = self.second_escape_untrusted or cpr_fence_active;
+        const was_aborted_csi = self.aborted_csi_pending;
+        const first_untrusted = self.pending_untrusted or cpr_fence_active or (was_aborted_csi and enter_orphan_csi);
+        const second_untrusted = self.second_escape_untrusted or cpr_fence_active or (was_aborted_csi and enter_orphan_csi);
         const no_idle = self.paste_marker_no_idle_timeout or paste_marker_no_idle_timeout;
         if (self.orphan_control_string.active and self.orphan_control_string.saw_escape) {
             debug_trace.logf(
@@ -1042,6 +1062,10 @@ pub const Decoder = struct {
             );
         }
         self.reset();
+        if (was_aborted_csi and enter_orphan_csi) {
+            self.orphan_csi = .{ .active = true, .paste_next = null };
+            debug_trace.logf("input", "orphan csi entered aborted_csi=true", .{});
+        }
         self.late_marker = LateMarker.open(0, now_ms, no_idle);
         self.late_marker.origin_untrusted = first_untrusted and no_idle;
         appendAction(&ingress, .escape, was_cancel_pending, null, first_untrusted);
@@ -1254,6 +1278,7 @@ pub const Decoder = struct {
         self.second_escape_untrusted = false;
         self.control_string_escape_untrusted = false;
         self.paste_marker_no_idle_timeout = false;
+        self.aborted_csi_pending = false;
     }
 
     fn takeCancelPending(self: *Decoder) bool {
