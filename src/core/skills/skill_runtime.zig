@@ -7993,16 +7993,10 @@ test "loadVisibleSkills still rejects external symlinks without an authority" {
     try std.testing.expectEqual(SkillDiagnosticCause.linked_candidate_unavailable, discovery.diagnostics[0].cause);
 }
 
-fn dirMode000Enforced(path: []const u8) bool {
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), path, .{ .iterate = true }) catch |err| {
-        return err == error.AccessDenied;
-    };
-    dir.close(io_mod.getIo());
-    return false;
-}
-
 test "skill catalog refresh skips an unreadable root, loads other roots, and stays current" {
     if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -8030,7 +8024,6 @@ test "skill catalog refresh skips an unreadable root, loads other roots, and sta
     defer managed_dir.close(io);
     try managed_dir.setPermissions(io, .fromMode(0o000));
     defer managed_dir.setPermissions(io, .fromMode(0o700)) catch {};
-    if (!dirMode000Enforced(managed)) return error.SkipZigTest;
 
     var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
     defer runtime.deinit(alloc);
@@ -8107,9 +8100,10 @@ test "skill catalog refresh skips a root whose parent directory is unreadable" {
 
     var agents_dir = try tmp.dir.openDir(io, "home/workspace/.agents", .{ .iterate = true });
     defer agents_dir.close(io);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     try agents_dir.setPermissions(io, .fromMode(0o000));
     defer agents_dir.setPermissions(io, .fromMode(0o700)) catch {};
-    if (!dirMode000Enforced(project_skills)) return error.SkipZigTest;
 
     var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
     defer runtime.deinit(alloc);
@@ -8159,9 +8153,10 @@ test "skill catalog refresh skips broken roots (file, ENOTDIR ancestor, broken s
 
     var locked_dir = try tmp.dir.openDir(io, "home/.fx/skills/locked-skill", .{ .iterate = true });
     defer locked_dir.close(io);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     try locked_dir.setPermissions(io, .fromMode(0o000));
     defer locked_dir.setPermissions(io, .fromMode(0o700)) catch {};
-    if (!dirMode000Enforced(locked)) return error.SkipZigTest;
 
     var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
     defer runtime.deinit(alloc);

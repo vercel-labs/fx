@@ -19530,11 +19530,20 @@ async function resumeLongHistory(options: DrainCase) {
     expect(code).toBe(0);
     seeding = false;
     const sessionId = JSON.parse(out).session_id;
+    const holdHistoryFill = (options.send === "typed" || options.send === "pasted") && !options.typeDuringFinish;
+    const historyFillReleasePath = join(root, "history-fill.release");
+    let fillReleased = !holdHistoryFill;
+    const releaseFill = () => {
+      if (fillReleased) return;
+      fillReleased = true;
+      writeFileSync(historyFillReleasePath, "1");
+    };
     const terminalEnv = {
       ...env,
       FX_TRACE_LOG: tracePath,
       FX_TRACE_SCOPES: "scroll,input,session",
       ...(options.sliceBytes !== undefined ? { FX_TEST_HISTORY_SLICE_BYTES: String(options.sliceBytes) } : {}),
+      ...(holdHistoryFill ? { FX_TEST_HISTORY_FILL_RELEASE: historyFillReleasePath } : {}),
     };
     const prompt = options.send === "launch" ? ` ${shellQuote(DRAIN_PROMPT)}` : "";
     const command = `/usr/bin/env -i ${Object.entries(terminalEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} --resume ${shellQuote(sessionId)}${prompt}`;
@@ -19558,10 +19567,14 @@ async function resumeLongHistory(options: DrainCase) {
         // so the prompt lands in the middle of it.
         expect(committed()).toBe(options.drainEndsBeforeSend === true);
         await terminal.sendText(DRAIN_PROMPT);
+        await waitForCondition(() => trace().includes("event=pending_prompt_adopted"), "the typed prompt to land while history is owed");
+        releaseFill();
       } else if (options.send === "pasted") {
         // The history is still owed when the taller composer shows.
         expect(committed()).toBe(false);
         await terminal.sendHexBytes(pastedHex(`${DRAIN_PROMPT}\nThen answer.`));
+        await terminal.waitForPane((text) => text.includes("Then answer."), TIMEOUT);
+        releaseFill();
         await waitForCondition(committed, "the history after the paste");
         await terminal.waitForPane((text) => text.includes("history line 06000") && text.includes("Then answer."), TIMEOUT);
         expect(steps).toBe(0);

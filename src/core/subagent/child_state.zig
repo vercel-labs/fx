@@ -2859,6 +2859,32 @@ pub fn isDiscoveredManagedChildSession(
     };
 }
 
+/// `isDiscoveredManagedChildSession` reusing an already-opened session dir.
+/// When `check_subagent_dir` is false, the caller already observed `subagent`
+/// is absent in this directory snapshot.
+pub fn isDiscoveredManagedChildSessionInDir(
+    sessions: session_store.Store,
+    alloc: Allocator,
+    session_dir: *io_mod.VerifiedDir,
+    session_id: []const u8,
+    subagent_child: ?bool,
+    check_subagent_dir: bool,
+) !bool {
+    if (subagent_child == true) return true;
+    if (check_subagent_dir) {
+        var capability = try sessions.openListedSubagentControlReadOnlyInDir(alloc, session_dir, session_id);
+        defer if (capability) |*value| value.deinit();
+        if (capability) |*value| {
+            if (try capabilityHasManagedChildMarker(alloc, value)) return true;
+        }
+    }
+    if (subagent_child) |identity| return identity;
+    return session_store.Store.loadListedLegacyChildIdentityInDir(session_dir, alloc) catch |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+}
+
 pub fn capabilityHasManagedChildMarker(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
