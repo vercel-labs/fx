@@ -7077,6 +7077,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "assistant_tail",
     "assistant_tail_revision",
     "tail_block_previews",
+    "held_block_buffer",
     "notebook",
     "cursor_row",
     "cursor_col",
@@ -7272,6 +7273,7 @@ pub const TranscriptRuntime = struct {
     staged_tail_prefix: StagedTailPrefixState = .{},
     /// The unfinished assistant text and blocks, drawn after the committed rows.
     assistant_tail: std.ArrayList(render_engine.transcript_blocks.TranscriptEntry) = .empty,
+    held_block_buffer: HeldBlockBuffer = .{},
     /// Monotonic counter bumped on every mutation to `assistant_tail` or its
     /// preview state, so `CompactTranscriptSourceCache` reuses and shares the
     /// prepared source across unchanged frames while a reply streams.
@@ -7690,6 +7692,7 @@ pub const TranscriptRuntime = struct {
             self.staged_assistant_tails.deinit(list_alloc);
             self.staged_assistant_tails_alloc = null;
         }
+        self.held_block_buffer.deinit(alloc);
         transcript_store.freeAssistantTail(self, alloc);
     }
 
@@ -7932,6 +7935,58 @@ pub const TranscriptRuntime = struct {
         transcript_store.clearAssistantTail(self, alloc);
     }
 
+    /// Non-rendered buffer of the currently held streaming code block or table,
+    /// fed by O(new bytes) `turn_held_block_update` deltas so `Ctrl+C` / `Esc Esc`
+    /// freezes the received block synchronously before `Cancelled`.
+    pub const HeldBlockBuffer = struct {
+        kind: ?types.HeldBlockProgress.Kind = null,
+        language: std.ArrayList(u8) = .empty,
+        committed: std.ArrayList(u8) = .empty,
+        open_line: std.ArrayList(u8) = .empty,
+
+        pub fn deinit(self: *HeldBlockBuffer, alloc: Allocator) void {
+            self.language.deinit(alloc);
+            self.committed.deinit(alloc);
+            self.open_line.deinit(alloc);
+        }
+
+        pub fn clear(self: *HeldBlockBuffer) void {
+            self.kind = null;
+            self.language.clearRetainingCapacity();
+            self.committed.clearRetainingCapacity();
+            self.open_line.clearRetainingCapacity();
+        }
+
+        pub fn hasContent(self: *const HeldBlockBuffer) bool {
+            return self.kind != null and (self.committed.items.len > 0 or self.open_line.items.len > 0);
+        }
+    };
+
+    pub fn clearHeldBlockBuffer(self: *TranscriptRuntime) void {
+        self.held_block_buffer.clear();
+    }
+
+    pub fn applyHeldBlockUpdate(self: *TranscriptRuntime, alloc: Allocator, update: types.HeldBlockUpdate) !void {
+        const progress = update.progress orelse {
+            self.held_block_buffer.clear();
+            return;
+        };
+        if (update.reset or self.held_block_buffer.kind != progress.kind) {
+            self.held_block_buffer.clear();
+            self.held_block_buffer.kind = progress.kind;
+            if (update.language.len > 0) {
+                try self.held_block_buffer.language.appendSlice(alloc, update.language);
+            }
+        }
+        if (update.committed_delta.len > 0) {
+            try self.held_block_buffer.committed.appendSlice(alloc, update.committed_delta);
+        }
+        self.held_block_buffer.open_line.clearRetainingCapacity();
+        if (update.open_line.len > 0) {
+            try self.held_block_buffer.open_line.appendSlice(alloc, update.open_line);
+        }
+    }
+
     /// A cancelled turn keeps the text and received block rows, as committed entries.
     pub fn freezeAssistantTail(self: *TranscriptRuntime, alloc: Allocator, reason: []const u8) !void {
         if (self.tail_block_previews.pausedBlock()) |paused| {
@@ -7959,8 +8014,47 @@ pub const TranscriptRuntime = struct {
                 }
             }
         }
+        try self.appendHeldBlockToTailForFreeze(alloc);
         try transcript_store.freezeAssistantTail(self, alloc, reason);
         self.discardStagedAssistantTail();
+        self.held_block_buffer.clear();
+    }
+
+    fn appendHeldBlockToTailForFreeze(self: *TranscriptRuntime, alloc: Allocator) !void {
+        const kind = self.held_block_buffer.kind orelse return;
+        if (!self.held_block_buffer.hasContent()) return;
+        var combined: std.ArrayList(u8) = .empty;
+        defer combined.deinit(alloc);
+        try combined.ensureTotalCapacity(alloc, self.held_block_buffer.committed.items.len + self.held_block_buffer.open_line.items.len);
+        combined.appendSliceAssumeCapacity(self.held_block_buffer.committed.items);
+        combined.appendSliceAssumeCapacity(self.held_block_buffer.open_line.items);
+        switch (kind) {
+            .code => {
+                const lang = try alloc.dupe(u8, self.held_block_buffer.language.items);
+                errdefer alloc.free(lang);
+                const code = try alloc.dupe(u8, combined.items);
+                errdefer alloc.free(code);
+                const last_line_has_lf = combined.items.len > 0 and combined.items[combined.items.len - 1] == '\n';
+                try self.assistant_tail.append(alloc, .{ .assistant_code_block = .{
+                    .id = std.math.maxInt(u32),
+                    .created_at_ms = 0,
+                    .block = .{
+                        .language = lang,
+                        .code = code,
+                        .last_line_has_lf = last_line_has_lf,
+                    },
+                } });
+            },
+            .table => {
+                var table = (try assistant_presentation.MarkdownProcessor.parseHeldTableForFreeze(alloc, combined.items)) orelse return;
+                errdefer table.deinit(alloc);
+                try self.assistant_tail.append(alloc, .{ .assistant_table = .{
+                    .id = std.math.maxInt(u32),
+                    .created_at_ms = 0,
+                    .table = table,
+                } });
+            },
+        }
     }
 
     fn stagedMatchesPausedTail(

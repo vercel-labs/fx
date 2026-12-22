@@ -212,6 +212,8 @@ pub const StreamChunkContext = struct {
     response_started: bool = false,
     published_phase: ?types.TurnPhase = null,
     published_held_block: ?types.HeldBlockProgress = null,
+    held_block_sent_bytes: usize = 0,
+    held_block_open_line_len: usize = 0,
     /// This attempt published Running, which keeps steering waiting for the
     /// step's tool calls until a Working ends it (`endToolsPhase`).
     holds_tools_phase: bool = false,
@@ -493,12 +495,54 @@ pub fn onStreamReasoningStart(ctx: *anyopaque) void {
 }
 
 fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBlockProgress) void {
-    if (std.meta.eql(stream_ctx.published_held_block, next)) return;
-    stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = next }) catch |err| {
+    if (next == null) {
+        if (stream_ctx.published_held_block == null and stream_ctx.held_block_sent_bytes == 0 and stream_ctx.held_block_open_line_len == 0) return;
+        const boxed = worker_runtime.box(std.heap.c_allocator, types.HeldBlockUpdate{}) catch |err| {
+            debug_trace.logf("agent", "held block progress allocation failed err={s}", .{@errorName(err)});
+            return;
+        };
+        stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = boxed }) catch |err| {
+            debug_trace.logf("agent", "held block progress publication failed err={s}", .{@errorName(err)});
+            return;
+        };
+        stream_ctx.published_held_block = null;
+        stream_ctx.held_block_sent_bytes = 0;
+        stream_ctx.held_block_open_line_len = 0;
+        return;
+    }
+    const processor = if (stream_ctx.response_language_staging()) &stream_ctx.staged_markdown else &stream_ctx.markdown;
+    const raw = processor.heldBlockRaw();
+    const progress_changed = !std.meta.eql(stream_ctx.published_held_block, next);
+    const kind_changed = if (stream_ctx.published_held_block) |prev| prev.kind != next.?.kind else true;
+    const committed_body = if (raw) |r| r.committed else "";
+    const reset = kind_changed or committed_body.len < stream_ctx.held_block_sent_bytes;
+    const delta_start = if (reset) 0 else stream_ctx.held_block_sent_bytes;
+    const committed_delta = committed_body[delta_start..];
+    const open_line = if (raw) |r| r.open_line else "";
+    const open_changed = open_line.len != stream_ctx.held_block_open_line_len or open_line.len > 0;
+    if (!progress_changed and !reset and committed_delta.len == 0 and !open_changed) return;
+    const update = worker_runtime.dupeHeldBlockUpdate(std.heap.c_allocator, .{
+        .progress = next,
+        .reset = reset,
+        .language = if (reset and raw != null) raw.?.language else "",
+        .committed_delta = committed_delta,
+        .open_line = open_line,
+    }) catch |err| {
+        debug_trace.logf("agent", "held block progress allocation failed err={s}", .{@errorName(err)});
+        return;
+    };
+    const boxed = worker_runtime.box(std.heap.c_allocator, update) catch |err| {
+        worker_runtime.freeHeldBlockUpdate(std.heap.c_allocator, update);
+        debug_trace.logf("agent", "held block progress box allocation failed err={s}", .{@errorName(err)});
+        return;
+    };
+    stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = boxed }) catch |err| {
         debug_trace.logf("agent", "held block progress publication failed err={s}", .{@errorName(err)});
         return;
     };
     stream_ctx.published_held_block = next;
+    stream_ctx.held_block_sent_bytes = committed_body.len;
+    stream_ctx.held_block_open_line_len = open_line.len;
 }
 
 fn syncHeldBlockProgress(stream_ctx: *StreamChunkContext) void {
@@ -984,6 +1028,7 @@ fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList
                             .{ .events = try tail.toOwnedSlice(alloc) },
                         );
                         out.clearRetainingCapacity();
+                        syncHeldBlockProgress(stream_ctx);
                         return;
                     }
                     try stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .{ .assistant_rendered = out.items });
@@ -992,6 +1037,7 @@ fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList
                     if (sink.assistant_tail != null and !tailAlreadyShown(stream_ctx, tail.items)) {
                         try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
                     }
+                    syncHeldBlockProgress(stream_ctx);
                     return;
                 }
             }
@@ -1720,6 +1766,7 @@ const StreamCapture = struct {
     }
 
     fn captureEvent(raw: *anyopaque, event: WorkerEvent) !void {
+        defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
         const self: *StreamCapture = @ptrCast(@alignCast(raw));
         self.event_calls += 1;
         if (self.event_error) |err| return err;
@@ -4059,5 +4106,27 @@ test "streaming a code block publishes held block progress, keeps tail clear, an
         try flushAssistantStream(&stream_ctx);
         try std.testing.expectEqual(@as(usize, 1), capture.code_blocks.items.len);
         try std.testing.expectEqualStrings("const fresh = 2;\n", capture.code_blocks.items[0].code);
+    }
+
+    // 3. Table immediately before a tool call: beforeToolRow flushes the held table and clears progress.
+    {
+        var capture = StreamCapture{};
+        defer capture.deinit(alloc);
+        var hook_set = capture.hooks();
+        var stream_ctx = StreamChunkContext{
+            .hooks = &hook_set,
+            .semantic_presentation = capture.semanticPresentationSink(),
+            .turn_id = 1,
+            .alloc = alloc,
+        };
+        defer stream_ctx.deinit();
+
+        try streamAssistantChunk(&stream_ctx, "| k | v |\n|---|---|\n| a | 1 |\n");
+        try std.testing.expectEqual(@as(usize, 0), capture.tables.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .table, .lines = 3 }), stream_ctx.published_held_block);
+
+        beforeToolRow(&stream_ctx, true);
+        try std.testing.expectEqual(@as(usize, 1), capture.tables.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), stream_ctx.published_held_block);
     }
 }

@@ -591,7 +591,7 @@ pub const MarkdownProcessor = struct {
             const has_open_line = partial.len > 0 and !couldBeClosingFencePrefix(partial, self.code_fence);
             return .{ .kind = .code, .lines = committed_lines + @intFromBool(has_open_line) };
         }
-        if (self.in_pipe_block) {
+        if (self.in_pipe_block and bp.isValidTable(self.pipe_buf.items)) {
             const committed_rows = std.mem.count(u8, self.pipe_buf.items, "\n");
             const partial = self.line_buf.items;
             const has_open_row = partial.len > 0 and bp.isPipeLine(partial);
@@ -602,6 +602,78 @@ pub const MarkdownProcessor = struct {
 
     /// Discards an unclosed, undrawn held code block or table on a recovery
     /// retry (`beginRecoveryAttempt`), leaving any earlier committed prose
+    /// Raw slice snapshot of the currently held code block or confirmed table,
+    /// used to ship O(new bytes) cancel-freeze deltas without re-parsing.
+    pub const HeldBlockRaw = struct {
+        kind: types.HeldBlockProgress.Kind,
+        language: []const u8,
+        committed: []const u8,
+        open_line: []const u8,
+    };
+
+    pub fn heldBlockRaw(self: *const MarkdownProcessor) ?HeldBlockRaw {
+        if (self.in_code_block) {
+            const partial = withoutIncompleteUtf8(self.line_buf.items);
+            const open_line = if (self.isPartialClosingFence(partial)) "" else partial;
+            return .{
+                .kind = .code,
+                .language = self.code_language.items,
+                .committed = self.code_buf.items,
+                .open_line = open_line,
+            };
+        }
+        if (self.in_pipe_block and bp.isValidTable(self.pipe_buf.items)) {
+            const partial = withoutIncompleteUtf8(self.line_buf.items);
+            const open_line = if (bp.isPipeLine(partial)) partial else "";
+            return .{
+                .kind = .table,
+                .language = "",
+                .committed = self.pipe_buf.items,
+                .open_line = open_line,
+            };
+        }
+        return null;
+    }
+
+    fn isPartialClosingFence(self: *const MarkdownProcessor, line: []const u8) bool {
+        const fence = self.code_fence orelse return false;
+        const trimmed = std.mem.trimStart(u8, line, " ");
+        if (trimmed.len == 0 or trimmed.len > fence.run + 8) return false;
+        if (line.len - trimmed.len > fence.indent + 3) return false;
+        var count: usize = 0;
+        while (count < trimmed.len and trimmed[count] == fence.marker) : (count += 1) {}
+        if (count == 0) return false;
+        return std.mem.trim(u8, trimmed[count..], " \t\r").len == 0;
+    }
+
+    /// Finalizes buffered held table markdown into a semantic `TablePayload`
+    /// for synchronous cancel-freeze on the UI thread (`freezeAssistantTail`).
+    pub fn parseHeldTableForFreeze(alloc: Allocator, raw_table: []const u8) !?TablePayload {
+        if (raw_table.len == 0) return null;
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        const Capture = struct {
+            alloc: Allocator,
+            table: ?TablePayload = null,
+            fn deliver(ctx: *anyopaque, table_payload: TablePayload, _: *std.ArrayList(u8)) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.table) |*prev| prev.deinit(self.alloc);
+                self.table = try table_payload.clone(self.alloc);
+            }
+        };
+        var capture = Capture{ .alloc = alloc };
+        errdefer if (capture.table) |*prev| prev.deinit(alloc);
+        const table_completion = TableCompletion{
+            .ctx = &capture,
+            .deliver = Capture.deliver,
+        };
+        try processor.pushWithCompletions(alloc, raw_table, &out, .{ .table = &table_completion });
+        try processor.flushWithCompletions(alloc, &out, .{ .table = &table_completion });
+        return capture.table;
+    }
+
     /// untouched.
     pub fn discardHeldBlock(self: *MarkdownProcessor) void {
         if (self.in_code_block) {
@@ -661,10 +733,13 @@ pub const MarkdownProcessor = struct {
             const table_row = try opensTableRowSafe(alloc, &preview);
             if (held_pipe_rows) {
                 // Only one unconfirmed pipe line is buffered so far (no
-                // delimiter row yet). Keep holding while the open line is empty
-                // or could still be a delimiter row; once a non-pipe line
-                // arrives, it is proven to be plain prose, not a table.
-                if (preview.line_buf.items.len == 0 or table_row) {
+                // delimiter row yet). Keep holding a pipe-starting header only
+                // while the open line is empty or still looks like a delimiter
+                // row; any prose line (or a line that does not start with `|`)
+                // releases as plain prose immediately.
+                const header_starts_with_pipe = isSingleHeaderLine(preview.pipe_buf.items) and
+                    startsWithPipe(std.mem.trimEnd(u8, preview.pipe_buf.items, "\n"));
+                if (header_starts_with_pipe and (preview.line_buf.items.len == 0 or table_row)) {
                     return .{ .open_end_applied = true };
                 }
                 try preview.finalizePipeBlock(alloc, &out, completions.table);
@@ -7033,5 +7108,63 @@ test "open code blocks and tables stay held off provisional tail across edge cas
         try commitCollect(alloc, &processor, null, &committed);
         try std.testing.expectEqual(@as(usize, 4), saw_table_rows);
         try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .table));
+    }
+
+    // 5. C29 shapes (unfinished link-label `[docs]` and entity `R&amp` inside a table cell),
+    //    table as the very last thing in the reply (EOF flush), and unconfirmed pipe lines.
+    for ([_][2][]const u8{
+        .{ "[docs]", "[docs](https://example.com/docs)" },
+        .{ "R&amp", "R&amp;D" },
+    }) |pair| {
+        const prefix = "| Area | File | Function | Notes | Link |\n|---|---|---|---|---|\n| render | transcript_blocks.zig | renderTableForTranscript | draws the boxed grid when every word fits | ";
+        const part1 = try std.mem.concat(alloc, u8, &.{ prefix, pair[0] });
+        defer alloc.free(part1);
+        const part2 = try std.mem.concat(alloc, u8, &.{ pair[1][pair[0].len..], " |\n\nDone.\n" });
+        defer alloc.free(part2);
+
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, part1, &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .table, .lines = 3 }), processor.heldBlockProgress());
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+        try std.testing.expectEqual(@as(usize, 0), tail.items.len);
+
+        try commitCollect(alloc, &processor, part2, &committed);
+        try commitCollect(alloc, &processor, null, &committed);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), processor.heldBlockProgress());
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .table));
+    }
+    // Table as the very last thing in the reply (no trailing newline or prose): EOF commits once.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "| k | v |\n|---|---|\n| a | 1 |", &committed);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, .{ .kind = .table, .lines = 3 }), processor.heldBlockProgress());
+        try commitCollect(alloc, &processor, null, &committed);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), processor.heldBlockProgress());
+        try std.testing.expectEqual(@as(usize, 1), countTag(committed.items, .table));
+    }
+    // Unconfirmed single pipe line never reports held table progress until a delimiter row confirms it.
+    {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        try commitCollect(alloc, &processor, "Use `a | b` for OR.\n", &committed);
+        try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), processor.heldBlockProgress());
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+        const shown = try displayOf(alloc, tail.items);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.find(u8, shown, "for OR.") != null);
     }
 }

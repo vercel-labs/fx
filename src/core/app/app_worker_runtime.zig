@@ -2355,7 +2355,7 @@ pub fn Runtime(comptime App: type) type {
                         applyTurnPhase(app, agent, update);
                     },
                     .turn_held_block_update => |held| {
-                        applyTurnHeldBlock(app, agent, held);
+                        applyTurnHeldBlock(app, agent, held.*);
                     },
                     .diff_block => |payload| {
                         // The handler takes the payload; the box is the drain's.
@@ -2750,6 +2750,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
             agent.stream = .{};
+            if (comptime @hasDecl(@TypeOf(app.shell), "clearHeldBlockBuffer")) {
+                if (!isSubagent(app, agent)) app.shell.clearHeldBlockBuffer();
+            }
             if (clear_route_recovery) {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
                 if (app.shell.worker_status_state().clear()) {
@@ -2810,10 +2813,15 @@ pub fn Runtime(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn applyTurnHeldBlock(app: *App, agent: *AppAgent, held: ?types.HeldBlockProgress) void {
+        fn applyTurnHeldBlock(app: *App, agent: *AppAgent, held: types.HeldBlockUpdate) void {
             if (!agent.stream.active) return;
-            const changed = !std.meta.eql(agent.stream.held_block, held);
-            agent.stream.held_block = held;
+            const changed = !std.meta.eql(agent.stream.held_block, held.progress);
+            agent.stream.held_block = held.progress;
+            if (comptime @hasDecl(@TypeOf(app.shell), "applyHeldBlockUpdate")) {
+                if (!isSubagent(app, agent)) {
+                    app.shell.applyHeldBlockUpdate(app.alloc, held) catch {};
+                }
+            }
             if (changed) app.shell.render_requests.request(.footer);
         }
     };

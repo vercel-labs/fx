@@ -14925,13 +14925,13 @@ test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows o
   try {
     await session.waitForStableComposer(TIMEOUT);
 
-    // Turn 1: unclosed fence ends at EOF -> all 30 received lines appear once in order.
+    // Turn 1 (hold blocks until closed): unclosed fence stays held while streaming, then commits all 30 lines at EOF.
     await session.sendText("stream unclosed code block");
-    await session.waitForText("UEND05", TIMEOUT);
+    await session.waitForText("Writing code… 5 lines", TIMEOUT);
     eofOverflowGate.release();
-    await waitForFileState(tracePath, (text) => (text ?? "").includes("tail block preview paused"), TIMEOUT);
+    await session.waitForText("Writing code… 30 lines", TIMEOUT);
     const eofPaused = await session.capturePane();
-    expect(eofPaused).toContain("UEND01");
+    expect(eofPaused).not.toContain("UEND01");
     expect(eofPaused).not.toContain("UEND30");
     eofEndGate.release();
     await session.waitForPane(
@@ -14940,14 +14940,13 @@ test.skipIf(!tmuxAvailable())("oversized paused code block shows received rows o
     );
     expect(extractIds(await session.captureFullScrollback(), "UEND")).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
 
-    // Turn 2: stream failure mid-block -> all 28 received lines appear once in order with error notice.
-    const beforeFail = readFileSync(tracePath, "utf8").length;
+    // Turn 2 (hold blocks until closed): stream failure mid-block commits all 28 received lines once before the error notice.
     await session.sendText("TURN2_FAIL_PROMPT");
-    await session.waitForText("FEND05", TIMEOUT);
+    await session.waitForText("Writing code… 5 lines", TIMEOUT);
     failOverflowGate.release();
-    await waitForFileState(tracePath, (text) => (text ?? "").slice(beforeFail).includes("tail block preview paused"), TIMEOUT);
+    await session.waitForText("Writing code… 28 lines", TIMEOUT);
     const failPaused = await session.capturePane();
-    expect(failPaused).toContain("FEND01");
+    expect(failPaused).not.toContain("FEND01");
     expect(failPaused).not.toContain("FEND28");
     failEndGate.release();
     await session.waitForPane(

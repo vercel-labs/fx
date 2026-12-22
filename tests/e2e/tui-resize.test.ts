@@ -7381,24 +7381,32 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
               const active = session;
               await active.sendText("Stream the 95-row block.");
 
-              // Phase 1: initial fitting preview updates live.
-              await active.waitForText(`${prefix}04`, TIMEOUT);
+              // Hold blocks until closed: while open rows stream, nothing of the
+              // block is drawn on screen, the footer shows live progress, and
+              // typing into the composer stays responsive.
+              const statusLabel = kind === "table" ? "Writing table" : "Writing code";
+              await active.waitForText("Intro prose.", TIMEOUT);
+              await active.waitForText(statusLabel, TIMEOUT);
+              const phase1Pane = await active.capturePane();
+              expect(phase1Pane).not.toContain(`${prefix}01`);
+              expect(phase1Pane).not.toContain(`${prefix}04`);
 
-              // Phase 2: overflow freezes preview while keeping saved fitting preview visible.
+              // Phase 2: send rows 5..75 and confirm block stays held with growing progress.
               overflowGate.release();
-              await waitForFileState(tracePath, (text) => text.includes("tail block preview paused"), TIMEOUT);
+              const midProgress = kind === "table" ? "Writing table… 77 rows" : "Writing code… 75 lines";
+              await active.waitForText(midProgress, TIMEOUT);
               const pausedFirst = await active.capturePane();
-              expect(pausedFirst).toContain(`${prefix}01`);
-              expect(pausedFirst).toContain(`${prefix}04`);
+              expect(pausedFirst).not.toContain(`${prefix}01`);
               expect(pausedFirst).not.toContain(`${prefix}75`);
 
-              // Send more overflow rows while paused and confirm the saved preview remains visible and frozen.
+              // Send rows 76..85 while held and confirm composer input stays responsive.
               moreOverflowGate.release();
+              const moreProgress = kind === "table" ? "Writing table… 87 rows" : "Writing code… 85 lines";
+              await active.waitForText(moreProgress, TIMEOUT);
               await active.sendLiteral("draft-ok");
               await active.waitForText("draft-ok", TIMEOUT);
               const pausedSecond = await active.capturePane();
-              expect(pausedSecond).toContain(`${prefix}01`);
-              expect(pausedSecond).toContain(`${prefix}04`);
+              expect(pausedSecond).not.toContain(`${prefix}01`);
               expect(pausedSecond).not.toContain(`${prefix}85`);
               await active.sendKeys("C-u");
 
@@ -7562,14 +7570,10 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
         const active = session;
         await active.waitForComposer(TIMEOUT);
 
-        // Turn 1: first update already too tall preserves prior text.
+        // Turn 1 (hold blocks until closed): 30-row open table preserves prior prose and stays held until closed.
         await active.sendText("turn 1");
         await active.waitForText("PRIOR_TEXT_KEPT", TIMEOUT);
-        await waitForFileState(
-          tracePath,
-          (text) => /tail block preview paused .*has_preview=false/.test(text),
-          TIMEOUT,
-        );
+        await active.waitForText("Writing table… 32 rows", TIMEOUT);
         const t1Paused = await active.capturePane();
         expect(t1Paused).toContain("PRIOR_TEXT_KEPT");
         expect(t1Paused).not.toContain("FOBL01");
@@ -7578,41 +7582,31 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
         await active.waitForReplyAndTurnEnd("TURN1_DONE", TIMEOUT);
         expectExactlyOnceInOrder(await active.captureFullScrollback(), "FOBL", 30);
 
-        // Turn 2: paused code block stays paused across resize 80x24 -> 155x79.
-        const beforeT2 = readFileSync(tracePath, "utf8").length;
+        // Turn 2 (hold blocks until closed): held code block stays held across resize 80x24 -> 155x79 and renders at final width.
         await active.sendText("turn 2");
-        await active.waitForText("RCOB05", TIMEOUT);
+        await active.waitForText("Writing code… 5 lines", TIMEOUT);
         t2OverflowGate.release();
-        await waitForFileState(
-          tracePath,
-          (text) => text.slice(beforeT2).includes("tail block preview paused"),
-          TIMEOUT,
-        );
+        await active.waitForText("Writing code… 30 lines", TIMEOUT);
         const t2BeforeResize = await active.capturePane();
-        expect(t2BeforeResize).toContain("RCOB05");
+        expect(t2BeforeResize).not.toContain("RCOB05");
         expect(t2BeforeResize).not.toContain("RCOB30");
 
         await active.resizeWindow(155, 79, 0);
         resizeMoreGate.release();
-        await active.waitForPane(
-          (text) => text.includes("RCOB05") && !text.includes("RCOB45"),
-          TIMEOUT,
-        );
+        await active.waitForText("Writing code… 45 lines", TIMEOUT);
+        const t2AfterResize = await active.capturePane();
+        expect(t2AfterResize).not.toContain("RCOB05");
+        expect(t2AfterResize).not.toContain("RCOB45");
         resizeCloseGate.release();
         await active.waitForReplyAndTurnEnd("TURN2_AFTER_RESIZE", TIMEOUT);
         expectExactlyOnceInOrder(await active.captureFullScrollback(), "RCOB", 45);
 
-        // Turn 3: resize back to 80x24, cancel mid-paused block via Esc.
+        // Turn 3 (hold blocks until closed): resize back to 80x24, cancel mid-held block via Esc Esc -> commits all 35 received lines once before Cancelled.
         await active.resizeWindow(80, 24, 0);
-        const beforeT3 = readFileSync(tracePath, "utf8").length;
         await active.sendText("turn 3");
-        await active.waitForText("CCOD05", TIMEOUT);
+        await active.waitForText("Writing code… 5 lines", TIMEOUT);
         t3OverflowGate.release();
-        await waitForFileState(
-          tracePath,
-          (text) => text.slice(beforeT3).includes("tail block preview paused"),
-          TIMEOUT,
-        );
+        await active.waitForText("Writing code… 35 lines", TIMEOUT);
         expect(await active.capturePane()).not.toContain("CCOD35");
         await active.sendInterruptEscapePair(TIMEOUT);
         await active.waitForText("Cancelled", TIMEOUT);
@@ -7712,18 +7706,12 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
           await active.sendText("stream 95 rows");
           await active.waitForText("INTRO_LINE", TIMEOUT);
 
-          // Deliver rows 1..80 individually, waiting for each tail update to apply.
+          // Deliver rows 1..80 individually while held (hold blocks until closed).
           for (let i = 1; i <= 80; i++) {
-            const before = appliedCount();
             rowGates[i - 1]!.release();
-            await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
           }
-
-          await waitForFileState(
-            tracePath,
-            (text) => /tail block preview paused .*has_preview=true/.test(text),
-            TIMEOUT,
-          );
+          const progressAt80 = kind === "table" ? "Writing table… 82 rows" : "Writing code… 80 lines";
+          await active.waitForText(progressAt80, TIMEOUT);
           const beforeShrinkLen = readFileSync(tracePath, "utf8").length;
 
           await active.resizeWindow(80, 24, 0);
@@ -7733,23 +7721,20 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
             TIMEOUT,
           );
           const shrunkPane = await active.capturePane();
-          expect(shrunkPane).toContain(`${prefix}01`);
+          expect(shrunkPane).toContain("INTRO_LINE");
+          expect(shrunkPane).not.toContain(`${prefix}01`);
           expect(shrunkPane).not.toContain(`${prefix}80`);
 
-          const shrunkIds = extractOrderedMarkers(shrunkPane, prefix);
-          expect(shrunkIds.length).toBeGreaterThan(0);
-          expect(shrunkIds).toEqual(Array.from({ length: shrunkIds.length }, (_, i) => i + 1));
-
-          // Deliver rows 81..94 individually while paused at 80x24: preview stays visible and frozen on every step.
+          // Deliver rows 81..94 while held at 80x24: block stays held until close and intro stays visible.
           for (let i = 81; i <= 94; i++) {
-            const before = appliedCount();
             rowGates[i - 1]!.release();
-            await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
-            const stepPane = await active.capturePane();
-            expect(stepPane).toContain(`${prefix}01`);
-            expect(stepPane).not.toContain(`${prefix}${String(i).padStart(2, "0")}`);
-            expect(extractOrderedMarkers(stepPane, prefix)).toEqual(shrunkIds);
           }
+          const progressAt94 = kind === "table" ? "Writing table… 96 rows" : "Writing code… 94 lines";
+          await active.waitForText(progressAt94, TIMEOUT);
+          const stepPane = await active.capturePane();
+          expect(stepPane).toContain("INTRO_LINE");
+          expect(stepPane).not.toContain(`${prefix}01`);
+          expect(stepPane).not.toContain(`${prefix}94`);
 
           rowGates[94]!.release();
           rowGates[95]!.release();
@@ -7877,23 +7862,28 @@ describe.skipIf(SKIP)("oversized table and code block preview freeze", () => {
             await active.sendText("Stream the block.");
             await active.waitForText("Intro prose.", TIMEOUT);
 
+            // Hold blocks until closed: wait for all rows to reach the held-block progress,
+            // then cancel via Esc Esc and assert all received rows commit once before Cancelled.
             for (let i = 1; i <= cfg.rows; i++) {
-              const before = appliedCount();
               rowGates[i - 1]!.release();
-              await waitForFileState(tracePath, (text) => (text.match(/assistant tail applied/g) ?? []).length > before, TIMEOUT);
             }
-            await waitForFileState(
-              tracePath,
-              (text) => /tail block preview paused .*has_preview=true/.test(text),
-              TIMEOUT,
-            );
+            const progressAtRows = cfg.kind === "table"
+              ? `Writing table… ${cfg.rows + 2} rows`
+              : `Writing code… ${cfg.rows} lines`;
+            await active.waitForText(progressAtRows, TIMEOUT);
+            expect(await active.capturePane()).not.toContain(`${prefix}01`);
 
             await active.sendInterruptEscapePair(TIMEOUT);
             await active.waitForText("Cancelled", TIMEOUT);
             await active.waitForStableComposer(TIMEOUT);
             for (const gate of rowGates) gate.release();
 
-            expectExactlyOnceInOrder(await active.captureFullScrollback(), prefix, cfg.rows);
+            const full = await active.captureFullScrollback();
+            expectExactlyOnceInOrder(full, prefix, cfg.rows);
+            const lastRowIdx = full.lastIndexOf(`${prefix}${String(cfg.rows).padStart(2, "0")}`);
+            const cancelIdx = full.lastIndexOf("Cancelled");
+            expect(lastRowIdx).toBeGreaterThan(-1);
+            expect(cancelIdx).toBeGreaterThan(lastRowIdx);
             expect(readFileSync(stderrPath, "utf8")).toBe("");
             expect(active.isAlive()).toBe(true);
             await active.kill();

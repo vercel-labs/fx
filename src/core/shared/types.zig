@@ -566,6 +566,18 @@ pub const HeldBlockProgress = struct {
     }
 };
 
+/// Incremental update published while a code block or table is held off screen.
+/// `progress` drives the transient footer status; `language`, `committed_delta`,
+/// and `open_line` keep a non-rendered cancel buffer in O(new bytes) so
+/// `Ctrl+C` / `Esc Esc` freezes the received block once before `Cancelled`.
+pub const HeldBlockUpdate = struct {
+    progress: ?HeldBlockProgress = null,
+    reset: bool = false,
+    language: []const u8 = "",
+    committed_delta: []const u8 = "",
+    open_line: []const u8 = "",
+};
+
 pub const StreamState = struct {
     active: bool = false,
     phase: TurnPhase = .working,
