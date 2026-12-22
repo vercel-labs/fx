@@ -6126,16 +6126,29 @@ test "command output stores terminal-safe text for live consolidated and full tr
     try std.testing.expectEqualStrings(safe, runtime.notebook.command_output_blocks.items[0].lines.items[0].text);
     try std.testing.expectEqualStrings("unterminated-final", runtime.notebook.command_output_blocks.items[0].lines.items[1].text);
 
-    const live = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, 80);
-    defer alloc.free(live);
-    try std.testing.expect(std.mem.find(u8, live, safe) != null);
-    try std.testing.expect(std.mem.find(u8, live, "\x1b[2JCSI_CLEAR_TOKEN") == null);
+    // Compact view never renders command_output; verify stored raw entry bytes stay terminal-safe.
+    const live_compact = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, 80);
+    defer alloc.free(live_compact);
+    try std.testing.expectEqualStrings("", live_compact);
+    var live_raw: std.ArrayList(u8) = .empty;
+    defer live_raw.deinit(alloc);
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes) try live_raw.appendSlice(alloc, entry.raw_bytes.bytes);
+    }
+    try std.testing.expect(std.mem.find(u8, live_raw.items, safe) != null);
+    try std.testing.expect(std.mem.find(u8, live_raw.items, "\x1b[2JCSI_CLEAR_TOKEN") == null);
 
     try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
-    const consolidated = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, 80);
-    defer alloc.free(consolidated);
-    try std.testing.expect(std.mem.find(u8, consolidated, safe) != null);
-    try std.testing.expect(std.mem.find(u8, consolidated, "\x1b[2JCSI_CLEAR_TOKEN") == null);
+    const consolidated_compact = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, 80);
+    defer alloc.free(consolidated_compact);
+    try std.testing.expectEqualStrings("", consolidated_compact);
+    var consolidated_raw: std.ArrayList(u8) = .empty;
+    defer consolidated_raw.deinit(alloc);
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes) try consolidated_raw.appendSlice(alloc, entry.raw_bytes.bytes);
+    }
+    try std.testing.expect(std.mem.find(u8, consolidated_raw.items, safe) != null);
+    try std.testing.expect(std.mem.find(u8, consolidated_raw.items, "\x1b[2JCSI_CLEAR_TOKEN") == null);
 
     runtime.has_committed_frame = true;
     runtime.owned_top_row = 5;
@@ -6665,18 +6678,24 @@ test "pre-flush live command output chunks match consolidated row geometry" {
     try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, "one\n", true);
     try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stderr, "two\n", true);
 
-    const live = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, 80);
-    defer alloc.free(live);
+    var live: std.ArrayList(u8) = .empty;
+    defer live.deinit(alloc);
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes) try live.appendSlice(alloc, entry.raw_bytes.bytes);
+    }
 
-    try std.testing.expect(std.mem.find(u8, live, "\x1b[2m│ one\x1b[0m") != null);
-    try std.testing.expect(std.mem.find(u8, live, "\x1b[2m│ two\x1b[0m") != null);
-    try std.testing.expect(std.mem.find(u8, live, "\x1b[31m") == null);
+    try std.testing.expect(std.mem.find(u8, live.items, "\x1b[2m│ one\x1b[0m") != null);
+    try std.testing.expect(std.mem.find(u8, live.items, "\x1b[2m│ two\x1b[0m") != null);
+    try std.testing.expect(std.mem.find(u8, live.items, "\x1b[31m") == null);
 
     try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
-    const consolidated = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, 80);
-    defer alloc.free(consolidated);
+    var consolidated: std.ArrayList(u8) = .empty;
+    defer consolidated.deinit(alloc);
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes) try consolidated.appendSlice(alloc, entry.raw_bytes.bytes);
+    }
 
-    try std.testing.expectEqualStrings(live, consolidated);
+    try std.testing.expectEqualStrings(live.items, consolidated.items);
 }
 
 test "concurrent command output lifecycles remain isolated" {
@@ -15537,7 +15556,9 @@ test "retint rewrites custom theme colors on a variant flip" {
     const muted = runtime.notebook.transcript.items;
     try std.testing.expect(std.mem.find(u8, muted, "\x1b[38;5;89mMuted row") != null);
     try std.testing.expect(std.mem.find(u8, muted, "\x1b[38;5;90mKeyword row") != null);
-    try std.testing.expect(std.mem.find(u8, muted, "\x1b[38;5;201muser output") != null);
+    // Compact transcript hides command_output, and the stored entry itself is never retinted.
+    try std.testing.expect(std.mem.find(u8, muted, "user output") == null);
+    try std.testing.expect(std.mem.find(u8, runtime.notebook.entries.items[2].raw_bytes.bytes, "\x1b[38;5;201muser output") != null);
 }
 
 test "retint rewrites inline code and links inside table cells" {

@@ -11728,19 +11728,31 @@ test "shrink preserves wrapped line content across visual rows" {
     try std.testing.expect(found_tail);
 }
 
-test "compact file diffs retain their gutter and color after resize" {
+test "file diffs stay hidden in normal view and retain their gutter and color in Ctrl+O after resize" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 86, 22, 4);
     defer h.deinit();
+    var terminal = shell_runtime.TerminalState{};
 
     const source =
         "\x1b]9050;23\x07" ++
         "\x1b[38;5;252m  │ 3 + MUTATION_NEW_MARKER with a deliberately long replacement value that must wrap correctly in the diff preview\x1b[0m\n" ++
         "\x1b]9051;23\x07";
     try h.shell.initViewport(&h.metrics, 1);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "● Edited notes.md +1\n", .tool_status);
     _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, source, .diff_block);
     try h.renderTranscriptFrame();
     try h.flush();
+
+    // Normal (compact) view never draws diff_block bodies (UI-4.5).
+    try std.testing.expectError(error.TestExpectedGridText, findRowContaining(&h, "MUTATION_NEW_MARKER"));
+
+    // Ctrl+O shows the full diff and keeps its gutter and color across resize (UI-5.4).
+    try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try std.testing.expect(h.shell.fullTranscriptActive());
 
     try h.driveResize(64, 22, 4, true);
 
@@ -11750,6 +11762,7 @@ test "compact file diffs retain their gutter and color after resize" {
     try expectGridContains(&h, "diff preview");
     const continuation = h.vt.cellAt(addition_row + 1, 9) orelse return error.TestMissingDiffContinuation;
     try std.testing.expect(continuation.style.fg.eql(.{ .indexed = 252 }));
+    try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
 }
 
 test "replay_viewport wipes content below the viewport band" {
