@@ -804,10 +804,10 @@ pub fn Runtime(comptime App: type) type {
         /// which a failed redraw puts back with the prior theme. A `switching`
         /// redraw, as `/theme` and the `theme` setting make, finds the theme's
         /// source again, so a file added, fixed, or removed since the last
-        /// switch applies, and a switch away from a named theme lets its mod
-        /// pin go. The new source replaces the app's only once the redraw
-        /// holds, so a failed switch keeps the prior theme's files and mod pin.
-        /// The terminal's light and dark flips keep the source.
+        /// switch applies, and a switch away from a named theme lets its source
+        /// go. The new source replaces the app's only once the redraw holds, so
+        /// a failed switch keeps the prior theme's files. The terminal's light
+        /// and dark flips keep the source.
         fn redrawInThemeFrom(app: *App, light: bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source, switching: bool) !bool {
             return redrawInThemeFromWithOrigin(app, light, rgb, prior_source, switching, false);
         }
@@ -836,8 +836,8 @@ pub fn Runtime(comptime App: type) type {
             // even when FX_THEME names one.
             if (shared_theme.sourceName()) |name| {
                 // Custom themes re-resolve on live flips: sibling swap or
-                // builtin fallback, same rule as startup, keeping the mod pin
-                // taken at startup so mid-session updates never mix versions.
+                // builtin fallback, same rule as startup, keeping the source
+                // recorded at startup.
                 // The theme resolves into a scratch arena, and the session
                 // keeps one copy of each theme it applies. An app without
                 // that store keeps the theme in its own allocator.
@@ -3686,7 +3686,7 @@ fn SourceTestApp(comptime retint_fails: bool) type {
 }
 
 /// A home, set as HOME, whose `~/.fx/themes` holds the person's `mytheme`
-/// and `other`, and whose mods folder holds mod `alpha` with `modtheme`.
+/// and `other`.
 const ThemeTestHome = struct {
     tmp: std.testing.TmpDir,
     path: []u8,
@@ -3700,19 +3700,8 @@ const ThemeTestHome = struct {
         try self.tmp.dir.createDirPath(io, ".fx/themes");
         try self.tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/mytheme.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#00FF00\"}}" });
         try self.tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/other.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#0000FF\"}}" });
-        try self.tmp.dir.createDirPath(io, ".fx/mods");
-        try self.tmp.dir.createDirPath(io, "src-alpha/themes");
-        try self.tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/mod.json", .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\"}" });
-        try self.tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/themes/modtheme.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#FF0000\"}}" });
         self.path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
         errdefer alloc.free(self.path);
-        {
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            defer arena.deinit();
-            const mods_dir = try @import("../shared/profile_paths.zig").modsDir(arena.allocator(), self.path);
-            const source_dir = try io_mod.dirRealpathAlloc(arena.allocator(), self.tmp.dir, "src-alpha");
-            try std.testing.expect((try @import("../mods/mods.zig").add(arena.allocator(), mods_dir, "alpha", source_dir)) == .ok);
-        }
         self.env = std.process.Environ.Map.init(alloc);
         errdefer self.env.deinit();
         try self.env.put("HOME", self.path);
@@ -3796,33 +3785,30 @@ test "a pick of another named theme watches its files once it shows" {
     try std.testing.expectEqual(stamp, app.theme_sync.files_stamp);
 }
 
-test "a switch from a theme file or a mod's theme to colors fx draws lets its source and pin go" {
+test "a switch from a theme file to colors fx draws lets its source go" {
     var home: ThemeTestHome = undefined;
     try home.setUp();
     defer home.tearDown();
     defer ui_render.initTheme(false, null);
     const App = SourceTestApp(false);
+    const name = "mytheme";
     for ([_][]const u8{ "fx", "off", "light", "dark" }) |value| {
-        for ([_][]const u8{ "mytheme", "modtheme" }) |name| {
-            var app: App = .{};
-            defer app.deinit();
-            try app.show(name);
-            try std.testing.expect(app.theme_source.filesStamp(name) != null);
-            try std.testing.expectEqual(std.mem.eql(u8, name, "modtheme"), app.theme_source.pin != null);
-            try std.testing.expectEqualStrings(name, app.theme_sync.files_for_buf[0..app.theme_sync.files_for_len]);
-            try std.testing.expectEqual(app.theme_source.filesStamp(name), app.theme_sync.files_stamp);
+        var app: App = .{};
+        defer app.deinit();
+        try app.show(name);
+        try std.testing.expect(app.theme_source.filesStamp(name) != null);
+        try std.testing.expectEqualStrings(name, app.theme_sync.files_for_buf[0..app.theme_sync.files_for_len]);
+        try std.testing.expectEqual(app.theme_source.filesStamp(name), app.theme_sync.files_stamp);
 
-            // The switch stops watching the file it left.
-            _ = try Runtime(App).applyThemeSetting(&app, value);
-            try std.testing.expect(app.theme_source.filesStamp(name) == null);
-            try std.testing.expect(app.theme_source.pin == null);
-            try std.testing.expectEqual(@as(usize, 0), app.theme_sync.files_for_len);
-            try std.testing.expect(app.theme_sync.files_stamp == null);
-        }
+        // The switch stops watching the file it left.
+        _ = try Runtime(App).applyThemeSetting(&app, value);
+        try std.testing.expect(app.theme_source.filesStamp(name) == null);
+        try std.testing.expectEqual(@as(usize, 0), app.theme_sync.files_for_len);
+        try std.testing.expect(app.theme_sync.files_stamp == null);
     }
 }
 
-test "a failed switch from a mod's theme to fx's own keeps its source and pin" {
+test "a failed switch from a theme file to fx's own keeps its source" {
     var home: ThemeTestHome = undefined;
     try home.setUp();
     defer home.tearDown();
@@ -3830,14 +3816,12 @@ test "a failed switch from a mod's theme to fx's own keeps its source and pin" {
     const App = SourceTestApp(true);
     var app: App = .{};
     defer app.deinit();
-    try app.show("modtheme");
-    const stamp = app.theme_source.filesStamp("modtheme");
-    try std.testing.expect(app.theme_source.pin != null);
+    try app.show("mytheme");
+    const stamp = app.theme_source.filesStamp("mytheme");
 
     _ = try Runtime(App).applyThemeSetting(&app, "fx");
-    try std.testing.expectEqualStrings("modtheme", shared_theme.sourceName().?);
-    try std.testing.expect(app.theme_source.pin != null);
-    try std.testing.expectEqual(stamp, app.theme_source.filesStamp("modtheme"));
+    try std.testing.expectEqualStrings("mytheme", shared_theme.sourceName().?);
+    try std.testing.expectEqual(stamp, app.theme_source.filesStamp("mytheme"));
 }
 
 test "a theme switch whose redraw fails puts the theme and its source back" {

@@ -40,7 +40,6 @@ pub const resolveNamedFound = source.resolveNamedFound;
 pub const Catalog = catalog.Snapshot;
 pub const Entry = catalog.Entry;
 pub const EntryKind = catalog.Kind;
-pub const Clash = catalog.Clash;
 pub const Dirs = catalog.Dirs;
 pub const Live = catalog.Live;
 pub const describe = catalog.describe;
@@ -277,10 +276,9 @@ pub fn writeFallbackNotice(writer: *std.Io.Writer, origin: Origin, name: []const
             try writer.writeAll(", so ");
             try writeOutcome(writer, kept);
             try writer.writeAll(" · ");
-            const fix_file = broken.problem != .in_two_mods;
             try writer.writeAll(switch (origin) {
-                .settings => if (fix_file) "fix the file, or pick another with /theme" else "pick another with /theme",
-                .env => if (fix_file) "fix the file, or unset FX_THEME" else "unset FX_THEME, or set it to a theme /theme lists",
+                .settings => "fix the file, or pick another with /theme",
+                .env => "fix the file, or unset FX_THEME",
             });
         },
     }
@@ -296,12 +294,7 @@ pub fn writeOutcome(writer: *std.Io.Writer, kept: ?[]const u8) std.Io.Writer.Err
 /// Writes where a broken theme is and what is wrong with it, as
 /// "~/.fx/themes/mine.json is not valid JSON".
 pub fn writeBroken(writer: *std.Io.Writer, broken: *const Broken) std.Io.Writer.Error!void {
-    if (broken.problem == .in_two_mods) return writer.writeAll("more than one mod has it");
-    if (broken.mod()) |mod| {
-        try writer.print("mod {f}'s {f}.json", .{ text_utils.terminalSafe(mod), text_utils.terminalSafe(broken.file()) });
-    } else {
-        try writer.print("{s}/themes/{f}.json", .{ profile_paths.displayRoot(), text_utils.terminalSafe(broken.file()) });
-    }
+    try writer.print("{s}/themes/{f}.json", .{ profile_paths.displayRoot(), text_utils.terminalSafe(broken.file()) });
     try fmt_rt.print(writer, " {s}", .{broken.problem.text()});
     if (broken.detail.text()) |detail| {
         // Escapes can make a detail four times its length; a notice keeps
@@ -321,7 +314,7 @@ const max_detail_columns = 160;
 /// The broken file a catalog entry lists, or null for a theme that loads.
 pub fn brokenOf(entry: *const Entry) ?Broken {
     const problem = entry.problem orelse return null;
-    return Broken.init(problem, entry.name, entry.mod).withDetail(.fromText(entry.detail));
+    return Broken.init(problem, entry.name).withDetail(.fromText(entry.detail));
 }
 
 /// `writeFallbackNotice` into memory the caller owns, or null when there is
@@ -354,10 +347,8 @@ test "a theme fx cannot show says why and how to fix it, by where its name came 
     const cases = [_]Case{
         .{ .origin = .settings, .name = "geist", .resolved = .missing, .want = "settings.json names geist, which this fx doesn't have, so fx uses its own colors · pick one with /theme, or run fx config set theme fx" },
         .{ .origin = .env, .name = "typo", .resolved = .missing, .want = "FX_THEME names typo, which this fx doesn't have, so fx uses its own colors · unset FX_THEME, or set it to a theme /theme lists" },
-        .{ .origin = .settings, .name = "mine", .resolved = .{ .broken = .init(.not_json, "mine", null) }, .want = "settings.json names mine, but ~/.fx/themes/mine.json is not valid JSON, so fx uses its own colors · fix the file, or pick another with /theme" },
-        .{ .origin = .settings, .name = "cursor-dark", .resolved = .{ .broken = .init(.too_large, "cursor-light", null) }, .want = "settings.json names cursor-dark, but ~/.fx/themes/cursor-light.json is over 1 MB, so fx uses its own colors · fix the file, or pick another with /theme" },
-        .{ .origin = .env, .name = "ocean", .resolved = .{ .broken = .init(.not_a_theme, "ocean", "oceanpack") }, .want = "FX_THEME names ocean, but mod oceanpack's ocean.json is not a theme fx can read, so fx uses its own colors · fix the file, or unset FX_THEME" },
-        .{ .origin = .settings, .name = "clash", .resolved = .{ .broken = .init(.in_two_mods, "clash", null) }, .want = "settings.json names clash, but more than one mod has it, so fx uses its own colors · pick another with /theme" },
+        .{ .origin = .settings, .name = "mine", .resolved = .{ .broken = .init(.not_json, "mine") }, .want = "settings.json names mine, but ~/.fx/themes/mine.json is not valid JSON, so fx uses its own colors · fix the file, or pick another with /theme" },
+        .{ .origin = .settings, .name = "cursor-dark", .resolved = .{ .broken = .init(.too_large, "cursor-light") }, .want = "settings.json names cursor-dark, but ~/.fx/themes/cursor-light.json is over 1 MB, so fx uses its own colors · fix the file, or pick another with /theme" },
         // An escape in a hand-edited name is shown, not run.
         .{ .origin = .settings, .name = "\x1b]0;x\x07", .resolved = .missing, .want = "settings.json names \\x1b]0;x\\x07, which this fx doesn't have, so fx uses its own colors · pick one with /theme, or run fx config set theme fx" },
         .{ .origin = .settings, .name = "geist", .resolved = .other_mode, .want = null },

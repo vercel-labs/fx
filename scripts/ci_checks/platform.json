@@ -34,7 +34,6 @@
         "src/core/mcp_host/mcp_call_client.zig",
         "src/core/mcp_host/owner.zig",
         "src/core/mcp_host/verbs.zig",
-        "src/core/mods/store.zig",
         "src/core/notifications/sound.zig",
         "src/core/permissions/direct_command.zig",
         "src/core/permissions/session_permission_state.zig",
@@ -110,7 +109,6 @@
         "tests/e2e/macos-shard-weights.json",
         "tests/e2e/mcp-auth.test.ts",
         "tests/e2e/mcp-shared.test.ts",
-        "tests/e2e/mods.test.ts",
         "tests/e2e/oauth-keychain-migration.test.ts",
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
@@ -283,8 +281,6 @@
         "src/core/mcp_host/saved_tool_names.zig",
         "src/core/mcp_host/wire_tests.zig",
         "src/core/model_catalog_cache/model_catalog_cache.zig",
-        "src/core/mods/manifest.zig",
-        "src/core/mods/source.zig",
         "src/core/monitor/saved.zig",
         "src/core/monitor/schedule.zig",
         "src/core/output/diff.zig",
@@ -2105,32 +2101,6 @@
         "zig-test": "mcp_wire"
       },
       "why": "Fuzz target mcp_wire covering src/core/mcp_host/wire_tests.zig."
-    },
-    "fuzz:mod_json": {
-      "covers": [
-        "src/core/mods/manifest.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/mod_json/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "mod_json"
-      },
-      "why": "Fuzz target mod_json covering src/core/mods/manifest.zig."
-    },
-    "fuzz:mod_source_record": {
-      "covers": [
-        "src/core/mods/source.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/mod_source_record/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "mod_source_record"
-      },
-      "why": "Fuzz target mod_source_record covering src/core/mods/source.zig."
     },
     "fuzz:model_catalog_copy": {
       "covers": [

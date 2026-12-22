@@ -12430,10 +12430,9 @@ test "in auto mode a change to a startup, git config, MCP config, or agent guida
         .{ .root = workspace, .relative = ".mcp.json", .reviewed = true },
         .{ .root = workspace, .relative = ".fx/mcp.json", .reviewed = true },
         .{ .root = workspace, .relative = ".fx/agents/helper/profile.json", .reviewed = true },
-        // fx's own guidance for every session: the person's rules, skills, and mods.
+        // fx's own guidance for every session: the person's rules and skills.
         .{ .root = home, .relative = ".fx/AGENTS.md", .reviewed = true },
         .{ .root = home, .relative = ".fx/skills/release/SKILL.md", .reviewed = true },
-        .{ .root = home, .relative = ".fx/mods/.store/tools-0123456789abcdef/notes.md", .reviewed = true },
         // Normal work keeps its path: a new file anywhere else needs no review.
         .{ .root = home, .relative = "notes.txt", .reviewed = false },
         .{ .root = home, .relative = ".config/tool/settings.toml", .reviewed = false },

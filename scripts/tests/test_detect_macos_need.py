@@ -1677,7 +1677,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         _, problems = self._problems_with("pr.yml", text)
         self.assertIn("pr.yml model: push must run", problems)
         for event in ("push", "workflow_dispatch"):
-            case = _label_event_cases("ci:tla-mods")[event]
+            case = _label_event_cases("ci:tla-mcp-call")[event]
             with self.subTest(event=event):
                 self.assertIsNone(case["state"])
                 self.assertIsNone(case["head_repo"])
@@ -1850,8 +1850,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         texts = self._label_workflow_texts()
         with self.assertRaises(AssertionError):
             _job_if("    if: a\n    runs-on: x\n    if: b\n", "j")
-        without_mods = {name: text for name, text in texts.items() if name != "pr.yml"}
-        _, problems = self._label_guard_problems(without_mods)
+        without_pr = {name: text for name, text in texts.items() if name != "pr.yml"}
+        _, problems = self._label_guard_problems(without_pr)
         self.assertEqual(["pr.yml is in LABEL_WORKFLOW_LABELS but has no label trigger"], problems)
 
     def test_f2_label_guard_reads_explicit_indent_block_ifs(self) -> None:
