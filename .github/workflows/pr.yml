@@ -50,6 +50,7 @@ jobs:
       e2e: ${{ steps.plan.outputs.e2e }}
       e2e_count: ${{ steps.plan.outputs.e2e_count }}
       groups: ${{ steps.plan.outputs.groups }}
+      macos_skip: ${{ steps.plan.outputs.macos_skip }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -119,7 +120,7 @@ jobs:
               base="$(scripts/ci-diff-base.sh)"
               head="HEAD"
             fi
-            python3 -m scripts.select_checks "$base" "$head" --map "$RUNNER_TEMP/map/coverage-map.json" --labels "$PR_LABELS" > "$RUNNER_TEMP/plan.json"
+            python3 -m scripts.select_checks "$base" "$head" --event "$EVENT_NAME" --map "$RUNNER_TEMP/map/coverage-map.json" --labels "$PR_LABELS" > "$RUNNER_TEMP/plan.json"
           fi
           python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_OUTPUT"
           import json, sys
@@ -129,11 +130,12 @@ jobs:
           print("e2e=" + json.dumps(jobs))
           print(f"e2e_count={len(jobs)}")
           print("groups=" + json.dumps(sorted(plan["groups"])))
+          print("macos_skip=" + ("true" if plan.get("macos_skip") else "false"))
           EOF
           python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_STEP_SUMMARY"
           import json, sys
           plan = json.load(open(sys.argv[1]))
-          print(f"## Plan\n\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}.\n")
+          print(f"## Plan\n\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}. macOS allow-list skip: {bool(plan.get('macos_skip'))}.\n")
           if plan["groups"]:
               for name, reasons in sorted(plan["groups"].items()):
                   print(f"- group `{name}`: {'; '.join(reasons)}")
@@ -4079,9 +4081,11 @@ jobs:
           version: "0.17.1"
           cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}
 
+      # Linux script-tests runs the full test_macos_signing and test_signed_macos
+      # suites; macOS runs the bash 3.2 signing script tests once on shard 0.
       - name: Test signing and release routing
         if: matrix.shard == 0
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q
+        run: python3 -m unittest scripts.tests.test_macos_signing.MacosSigningScriptTests -q
 
       - name: Run unit tests
         shell: bash

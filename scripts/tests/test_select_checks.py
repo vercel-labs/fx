@@ -435,6 +435,188 @@ class GroupTests(unittest.TestCase):
         self.assertNotIn("sdk-napi", all_group_jobs)
 
 
+class MacosAllowlistSkipTests(unittest.TestCase):
+    """Tests for the explicit macOS skip allow list in scripts/select_checks.py."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        tracked = [line for line in select_checks.git("ls-files", "-z").split("\0") if line]
+        cls.own_files = select_checks.group_own_files(select_checks.REPO_ROOT, cls.groups, tracked)
+        cls.group_map = {
+            "group:macos": {"src/main.zig", "src/core/shared/io.zig"},
+            "group:macos-sdk-native": {"src/napi_core_main.zig", "src/acp/server.zig"},
+        }
+
+    def chosen(
+        self,
+        changed: list[str],
+        *,
+        labels: list[str] = (),
+        event: str = "pull_request",
+        coverage: dict[str, set[str]] | None = None,
+    ) -> dict[str, list[str]]:
+        return select_checks.select_groups(
+            changed,
+            self.groups,
+            self.own_files,
+            self.group_map if coverage is None else coverage,
+            labels,
+            event=event,
+        )
+
+    def test_only_allowed_files_skip_macos(self) -> None:
+        cases = (
+            ["scripts/pgso/ir_size.py", "scripts/pgso/tests/test_ir_size.py"],
+            ["scripts/pgso/outliner_suffix.py", "scripts/pgso/pipeline.py", "scripts/pgso/runner.py"],
+            ["scripts/compare_signed_macos.py", "scripts/pgso/macos.py", "scripts/tests/test_child_process.py"],
+            [".github/workflows/pgso-macos-arm64.yml", ".github/release-draft/release.yml", "scripts/pgso/stale.py"],
+            [".github/workflows/release.yml", "scripts/release_guard.py", "scripts/tests/test_release_guard.py"],
+            ["docs/architecture.md", "README.md", "CONTRIBUTING.md", "src/core/AGENTS.md", "src/core/recovery/LAWS.md"],
+            ["benchmarks/check_budgets.py", "benchmarks/check_budgets_test.py", "benchmarks/agent-capacity.md"],
+            ["scripts/check-public-surface.sh", "ci/arch-v2/run.py", "tests/tla/README.md"],
+        )
+        for changed in cases:
+            with self.subTest(changed=changed):
+                self.assertTrue(select_checks.macos_skip_allowed(changed))
+                result = self.chosen(changed)
+                self.assertNotIn("macos", result)
+                self.assertNotIn("macos-sdk-native", result)
+
+    def test_one_non_allowed_file_runs_macos(self) -> None:
+        cases = (
+            (["scripts/pgso/ir_size.py", "src/main.zig"], "macos"),
+            (["scripts/pgso/ir_size.py", "src/napi_core_main.zig"], "macos-sdk-native"),
+            (["docs/architecture.md", "build.zig"], "macos"),
+            (["docs/architecture.md", "build.zig.zon"], "macos"),
+            (["scripts/pgso/ir_size.py", "scripts/smoke-binary.sh"], "macos"),
+            (["scripts/pgso/ir_size.py", "scripts/tests/test_macos_signing.py"], "macos"),
+            (["scripts/pgso/ir_size.py", "scripts/sign-and-notarize-macos.sh"], "macos"),
+            (["benchmarks/check_budgets.py", "benchmarks/activity_progress.zig"], "macos"),
+            (["docs/architecture.md", "sdk/node.js"], "macos-sdk-native"),
+            (["docs/architecture.md", "tests/e2e/cli.test.ts"], "macos"),
+            (["docs/architecture.md", "tests/e2e/tmux-helpers.test.ts"], "macos"),
+            (["docs/architecture.md", "scripts/tmux_scan_cases.json"], "macos"),
+        )
+        for changed, expected_group in cases:
+            with self.subTest(changed=changed):
+                self.assertFalse(select_checks.macos_skip_allowed(changed))
+                result = self.chosen(changed)
+                self.assertIn(expected_group, result)
+
+    def test_unknown_path_not_on_allowlist_is_rejected_by_allowlist(self) -> None:
+        for path in ("unlisted-top-level.txt", "scripts/new_unknown_helper.py", "sdk/README.md", "src/builtins/system_prompt.md", ".github/workflows/new-workflow.yml"):
+            with self.subTest(path=path):
+                self.assertFalse(select_checks.is_macos_skip_allowed(path))
+                self.assertFalse(select_checks.macos_skip_allowed([path]))
+
+    def test_rename_from_allowed_to_non_allowed_runs_macos(self) -> None:
+        import subprocess
+        from scripts.tests.git_env import run_git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            run_git(root, "init", "-q")
+            (root / "scripts/pgso").mkdir(parents=True)
+            (root / "scripts/pgso/note.py").write_text("x = 1\n", encoding="utf-8")
+            run_git(root, "add", "-A")
+            run_git(root, "commit", "-q", "-m", "base")
+            base = run_git(root, "rev-parse", "HEAD").strip()
+
+            (root / "src").mkdir()
+            run_git(root, "mv", "scripts/pgso/note.py", "src/main.zig")
+            run_git(root, "commit", "-q", "-m", "rename")
+            head = run_git(root, "rev-parse", "HEAD").strip()
+
+            listing = subprocess.run(
+                ["git", "-C", str(root), "diff", "--name-status", "-z", "--no-renames", f"{base}...{head}"],
+                check=True,
+                capture_output=True,
+            ).stdout.decode("utf-8", "surrogateescape")
+            parts = [part for part in listing.split("\0") if part]
+            changed = sorted(set(parts[1::2]))
+            self.assertEqual(changed, ["scripts/pgso/note.py", "src/main.zig"])
+            self.assertFalse(select_checks.macos_skip_allowed(changed))
+            self.assertIn("macos", self.chosen(changed))
+
+    def test_deleted_non_allowed_file_runs_macos(self) -> None:
+        changed = ["scripts/smoke-binary.sh"]
+        self.assertFalse(select_checks.macos_skip_allowed(changed))
+        self.assertIn("macos", self.chosen(changed))
+
+    def test_empty_diff_does_not_skip_macos(self) -> None:
+        self.assertFalse(select_checks.macos_skip_allowed([]))
+        result = self.chosen([])
+        self.assertIn("macos", result)
+        self.assertIn("macos-sdk-native", result)
+
+    def test_workflow_and_action_changes_run_macos(self) -> None:
+        for path in (
+            ".github/workflows/pr.yml",
+            ".github/actions/setup-zig/action.yml",
+            ".github/actions/save-zig-cache/action.yml",
+            ".github/actions/binary-size-report/action.yml",
+            "scripts/select_checks.py",
+            "scripts/ci_gate.py",
+            "scripts/ci_checks/platform.json",
+        ):
+            with self.subTest(path=path):
+                self.assertFalse(select_checks.is_macos_skip_allowed(path))
+                result = self.chosen([path])
+                self.assertIn("macos", result)
+                self.assertIn("macos-sdk-native", result)
+
+    def test_non_pull_request_events_always_run_macos(self) -> None:
+        for event in ("push", "merge_group", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertFalse(select_checks.event_allows_macos_skip(event))
+                result = self.chosen(["scripts/pgso/ir_size.py"], event=event)
+                self.assertIn("macos", result)
+                self.assertIn("macos-sdk-native", result)
+
+    def test_label_overrides_allowlist_skip(self) -> None:
+        result = self.chosen(["scripts/pgso/ir_size.py"], labels=["ci:macos"])
+        self.assertIn("macos", result)
+        self.assertIn("macos-sdk-native", result)
+
+    def test_no_file_read_by_any_pr_yml_macos_job_is_on_the_allowlist(self) -> None:
+        """Evidence guard: every file run or loaded by any macos-15 job in
+        pr.yml, plus every file in the macOS groups' own/covers lists and build
+        inputs, must be rejected by is_macos_skip_allowed."""
+        from scripts.tests.job_files import files_job_runs
+        from scripts.tests.workflow_text import workflow_jobs
+
+        pr_yml = (select_checks.REPO_ROOT / ".github/workflows/pr.yml").read_text(encoding="utf-8")
+        jobs = workflow_jobs(pr_yml)
+        macos_jobs = [name for name, body in jobs.items() if "runs-on: macos-" in body]
+        self.assertEqual(
+            sorted(macos_jobs),
+            ["macos-build", "macos-e2e", "macos-sdk-native", "macos-store-lock", "macos-unit"],
+        )
+
+        job_inputs: set[str] = {
+            ".github/workflows/pr.yml",
+            ".github/actions/setup-zig/action.yml",
+            ".github/actions/binary-size-report/action.yml",
+            "build.zig",
+            "build.zig.zon",
+            "build_cold_blobs.zig",
+            "build_test_env.zig",
+            "scripts/sign-and-notarize-macos.sh",
+            "tests/fuzz/targets.json",
+        }
+        for job_name in macos_jobs:
+            job_inputs |= files_job_runs(select_checks.REPO_ROOT, jobs[job_name])
+        for group in self.groups:
+            if group.name in select_checks.MACOS_GROUPS:
+                job_inputs |= set(group.covers)
+                job_inputs |= set(group.own)
+                job_inputs |= self.own_files.get(group.name, set())
+
+        leaked = sorted(path for path in job_inputs if select_checks.is_macos_skip_allowed(path))
+        self.assertEqual(leaked, [], f"macOS job inputs matched MACOS_SKIP_ALLOWLIST: {leaked}")
+
+
 class CliAllTests(unittest.TestCase):
     def test_all_flag_chooses_every_check_and_every_group(self) -> None:
         import io
@@ -447,9 +629,12 @@ class CliAllTests(unittest.TestCase):
         self.assertEqual(code, 0)
         plan = json.loads(buf.getvalue())
         self.assertTrue(plan["all"])
+        self.assertFalse(plan["macos_skip"])
         self.assertGreater(len(plan["checks"]), 0)
         self.assertGreater(len(plan["shards"]), 0)
         self.assertIn("e2e", plan["groups"])
+        self.assertIn("macos", plan["groups"])
+        self.assertIn("macos-sdk-native", plan["groups"])
 
 
 if __name__ == "__main__":

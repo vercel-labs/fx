@@ -216,7 +216,7 @@ class MergeGroupBaseTests(unittest.TestCase):
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertIn(expected, result.stdout)
 
-    def test_a_docs_only_queue_entry_starts_nothing(self) -> None:
+    def test_a_docs_only_queue_entry_runs_only_macos_groups(self) -> None:
         self.branch_with("docs", ("docs/guide.md",))
         queue = "gh-readonly-queue/main/pr-4-docs"
         self.git(self.origin, "checkout", "-q", "-B", queue, "main")
@@ -225,7 +225,8 @@ class MergeGroupBaseTests(unittest.TestCase):
             with self.subTest(detector):
                 result = self.detect(detector, queue)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn("groups=[]", result.stdout.splitlines())
+                self.assertIn('groups=["macos", "macos-sdk-native"]', result.stdout.splitlines())
+                self.assertIn("macos_skip=false", result.stdout.splitlines())
                 self.assertNotIn(expected, result.stdout)
 
     def test_a_queue_event_without_a_base_fails_the_step(self) -> None:

@@ -148,6 +148,61 @@ class GateEvaluationTests(unittest.TestCase):
         self.assertFalse(verdict.passed)
         self.assertIn("needs has no jobs", verdict.problems)
 
+    def test_skipped_macos_jobs_pass_only_when_plan_skipped_macos_groups(self) -> None:
+        macos_groups = [
+            select_checks.Group(
+                name="macos",
+                covers=("src/core/hosts/native_keychain.zig",),
+                own=(),
+                jobs=("macos-unit", "macos-build", "macos-e2e", "macos-store-lock"),
+            ),
+            select_checks.Group(
+                name="macos-sdk-native",
+                covers=("src/napi_core_main.zig",),
+                own=(),
+                jobs=("macos-sdk-native",),
+            ),
+        ]
+        all_skipped = needs_of(
+            plan="success",
+            build="success",
+            **{
+                "macos-unit": "skipped",
+                "macos-build": "skipped",
+                "macos-e2e": "skipped",
+                "macos-store-lock": "skipped",
+                "macos-sdk-native": "skipped",
+            },
+        )
+        # When plan skipped macOS (not in chosen_groups), skipped macOS jobs pass.
+        self.assertTrue(ci_gate.evaluate(all_skipped, [], macos_groups).passed)
+
+        # When plan chose macos, any skipped macOS job fails the gate.
+        for skipped_job in ("macos-unit", "macos-build", "macos-e2e", "macos-store-lock"):
+            with self.subTest(skipped_job=skipped_job):
+                needs = {
+                    **all_skipped,
+                    "macos-unit": {"result": "success"},
+                    "macos-build": {"result": "success"},
+                    "macos-e2e": {"result": "success"},
+                    "macos-store-lock": {"result": "success"},
+                    skipped_job: {"result": "skipped"},
+                }
+                verdict = ci_gate.evaluate(needs, ["macos"], macos_groups)
+                self.assertFalse(verdict.passed)
+                self.assertTrue(any(f"{skipped_job}: skipped" in p for p in verdict.problems), verdict.problems)
+
+        # When plan chose macos-sdk-native, a skipped macos-sdk-native fails.
+        verdict = ci_gate.evaluate(all_skipped, ["macos-sdk-native"], macos_groups)
+        self.assertFalse(verdict.passed)
+        self.assertTrue(any("macos-sdk-native: skipped" in p for p in verdict.problems), verdict.problems)
+
+        # When plan failed, skipped macOS jobs fail the gate.
+        plan_failed = {**all_skipped, "plan": {"result": "failure"}}
+        verdict = ci_gate.evaluate(plan_failed, [], macos_groups)
+        self.assertFalse(verdict.passed)
+        self.assertTrue(any("plan: failure" in p for p in verdict.problems), verdict.problems)
+
 
 class WorkflowAgreementTests(unittest.TestCase):
     SAMPLE = (

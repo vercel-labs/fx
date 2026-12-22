@@ -118,6 +118,167 @@ ALWAYS_GUIDE_NAMES = ("AGENTS.md", "LAWS.md")
 # Under these, a changed file no check owns could still change a check.
 GUARDED = ("src/", "tests/")
 
+# Groups whose jobs run on macos-15 runners.
+MACOS_GROUPS = ("macos", "macos-sdk-native")
+
+# Explicit allow list of paths that no macOS job in .github/workflows/pr.yml
+# reads (macos-unit, macos-build, macos-e2e, macos-store-lock,
+# macos-sdk-native) and that cannot change the macOS binary, native SDK addon,
+# or macOS tests. Folder entries end with "/". Any changed file not on this
+# list leaves macOS selection unchanged.
+MACOS_SKIP_ALLOWLIST = (
+    # Documentation, skills, and root prose/legal files.
+    "docs/",
+    ".fx/skills/",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "README.md",
+    "RULES.md",
+    "THIRD_PARTY_NOTICES.md",
+    # GitHub metadata and non-pr.yml workflows/actions that no pr.yml macOS job
+    # reads (pr.yml, setup-zig, save-zig-cache, and binary-size-report stay off
+    # this list).
+    ".github/CODEOWNERS",
+    ".github/ISSUE_TEMPLATE/",
+    ".github/pull_request_template.md",
+    ".github/release-draft/",
+    ".github/actions/pgso-bisect-plan/",
+    ".github/actions/pgso-bisect-probe/",
+    ".github/actions/setup-llvm/",
+    ".github/actions/setup-pgso/",
+    ".github/workflows/cdn-backfill.yml",
+    ".github/workflows/dev.yml",
+    ".github/workflows/maintenance.yml",
+    ".github/workflows/nightly.yml",
+    ".github/workflows/pgso-bisect.yml",
+    ".github/workflows/pgso-bisect-round.yml",
+    ".github/workflows/pgso-linux-arm64.yml",
+    ".github/workflows/pgso-linux-x86_64.yml",
+    ".github/workflows/pgso-macos-arm64.yml",
+    ".github/workflows/publish-libfx.yml",
+    ".github/workflows/receive-pgso.yml",
+    ".github/workflows/receive-release-pgso.yml",
+    ".github/workflows/release.yml",
+    ".github/workflows/release-dry-run.yml",
+    ".github/workflows/sign-macos-arm64-from-run.yml",
+    # PGSO pipeline and signed-macOS comparison tooling (none read by pr.yml
+    # macOS jobs; macos-unit runs only MacosSigningScriptTests).
+    "scripts/pgso/",
+    "scripts/pgso_size_estimate.py",
+    "scripts/compare_signed_macos.py",
+    # Release, cache, and maintenance scripts not read by any macOS job.
+    "scripts/release_artifact.py",
+    "scripts/release_dry_run.py",
+    "scripts/release_guard.py",
+    "scripts/release_handoff.py",
+    "scripts/release_inbox.py",
+    "scripts/dev-channel-forward.sh",
+    "scripts/green_main.py",
+    "scripts/macos_e2e.py",
+    "scripts/delete-older-caches.sh",
+    "scripts/delete_stale_caches.py",
+    "scripts/e2e_shard_weights.py",
+    "scripts/fuzz_nightly.py",
+    "scripts/gen_acp_types.py",
+    "scripts/sdk-model-check.sh",
+    "scripts/sdk-package-size-base.sh",
+    # Linux-only static check scripts, baselines, and arch-v2 specs.
+    "ci/arch-v2/",
+    "scripts/alloc_literal_baseline.json",
+    "scripts/arch-move.py",
+    "scripts/arch_move_ci.py",
+    "scripts/architecture_move_map.txt",
+    "scripts/architecture_ratchet_baseline.json",
+    "scripts/binary-size-ceilings.json",
+    "scripts/check_alloc_literals.py",
+    "scripts/check_architecture_lane.py",
+    "scripts/check_architecture_ratchet.py",
+    "scripts/check_boundaries.py",
+    "scripts/check_cli_shape.py",
+    "scripts/check_declaration_use.py",
+    "scripts/check_libfx_boundary.py",
+    "scripts/check_stable.py",
+    "scripts/check_static_tls.py",
+    "scripts/check_test_sleeps.py",
+    "scripts/check_unused_imports.py",
+    "scripts/ci_check_inventory.json",
+    "scripts/ci_check_inventory.py",
+    "scripts/cli_shape_registry.json",
+    "scripts/count_baseline.py",
+    "scripts/test_sleep_baseline.json",
+    # Script tests run only on Linux (omits __init__.py, workflow_text.py,
+    # test_macos_signing.py, test_binary_size.py, and selector/gate tests).
+    "scripts/tests/ci_modules.txt",
+    "scripts/tests/test_arch_move.py",
+    "scripts/tests/test_build_fuzz_extra_input.py",
+    "scripts/tests/test_cdn_backfill.py",
+    "scripts/tests/test_check_alloc_literals.py",
+    "scripts/tests/test_check_architecture_lane.py",
+    "scripts/tests/test_check_architecture_ratchet.py",
+    "scripts/tests/test_check_boundaries.py",
+    "scripts/tests/test_check_cli_shape.py",
+    "scripts/tests/test_check_declaration_use.py",
+    "scripts/tests/test_check_libfx_boundary.py",
+    "scripts/tests/test_check_provider_versions.py",
+    "scripts/tests/test_check_public_surface.py",
+    "scripts/tests/test_check_static_tls.py",
+    "scripts/tests/test_check_test_sleeps.py",
+    "scripts/tests/test_check_unused_imports.py",
+    "scripts/tests/test_child_process.py",
+    "scripts/tests/test_ci_job_limits.py",
+    "scripts/tests/test_ci_modules.py",
+    "scripts/tests/test_clean_git.py",
+    "scripts/tests/test_coverage_map.py",
+    "scripts/tests/test_delete_older_caches.py",
+    "scripts/tests/test_delete_stale_caches.py",
+    "scripts/tests/test_detect_ci_need.py",
+    "scripts/tests/test_detect_macos_need.py",
+    "scripts/tests/test_detect_session_compat_need.py",
+    "scripts/tests/test_dev_channel_forward.py",
+    "scripts/tests/test_dev_release.py",
+    "scripts/tests/test_download_verified.py",
+    "scripts/tests/test_e2e_apt_install.py",
+    "scripts/tests/test_e2e_shard_weights.py",
+    "scripts/tests/test_fuzz_nightly.py",
+    "scripts/tests/test_green_main.py",
+    "scripts/tests/test_job_files.py",
+    "scripts/tests/test_macos_e2e.py",
+    "scripts/tests/test_pgso_concurrency.py",
+    "scripts/tests/test_pgso_size_estimate.py",
+    "scripts/tests/test_process_state.py",
+    "scripts/tests/test_publish_libfx.py",
+    "scripts/tests/test_release_dry_run.py",
+    "scripts/tests/test_release_guard.py",
+    "scripts/tests/test_release_handoff.py",
+    "scripts/tests/test_release_inbox.py",
+    "scripts/tests/test_release_production_inbox.py",
+    "scripts/tests/test_sdk_model_check.py",
+    "scripts/tests/test_sdk_package_sizes.py",
+    "scripts/tests/test_shell_paths.py",
+    "scripts/tests/test_shellcheck_list.py",
+    "scripts/tests/test_signed_macos.py",
+    "scripts/tests/test_themes.py",
+    "scripts/tests/test_tla_auth_check.py",
+    "scripts/tests/test_tla_verdict_tables.py",
+    "scripts/tests/test_unit_test_shards.py",
+    "scripts/tests/test_version_file.py",
+    "scripts/tests/test_workflow_temp_paths.py",
+    "scripts/tests/test_workflow_text.py",
+    "scripts/tests/test_zig_cache.py",
+    "scripts/tests/test_zig_cache_prune.py",
+    "scripts/tests/test_zig_imports.py",
+    "scripts/tests/test_zig_verbose.py",
+    # Non-code TLA+ index (omits mcp_host/, drivers/, and .sh/.ts files scanned
+    # by tests/e2e/tmux-helpers.test.ts).
+    "tests/tla/README.md",
+)
+
+# Events that may skip macOS via MACOS_SKIP_ALLOWLIST. push, merge_group,
+# schedule, workflow_dispatch, and any other event always run macOS.
+MACOS_SKIP_EVENTS = ("pull_request",)
+
 TS_SOURCE_SUFFIXES = (".ts", ".mts", ".tsx", ".js", ".mjs", ".cjs", ".jsx")
 TS_IMPORT = re.compile(r"""(?:^|[\s;])(?:import|export)\b[^'"]*?\bfrom\s*['"](\.{1,2}/[^'"]+)['"]|\bimport\s*\(\s*['"](\.{1,2}/[^'"]+)['"]\s*\)|^\s*import\s+['"](\.{1,2}/[^'"]+)['"]""", re.M)
 TS_EXTENSIONS = ("", ".ts", ".mts", ".js", ".mjs", ".cjs", "/index.ts", "/index.js", "/index.mjs")
@@ -144,6 +305,38 @@ class Selection:
 
 def starts_with(path: str, prefixes: Iterable[str]) -> bool:
     return any(path == prefix or (prefix.endswith("/") and path.startswith(prefix)) for prefix in prefixes)
+
+
+def is_macos_skip_allowed(path: str) -> bool:
+    """Whether `path` is on the explicit macOS skip allow list. Pure allow list:
+    any path not matched here leaves macOS selection unchanged."""
+    if not path:
+        return False
+    if starts_with(path, MACOS_SKIP_ALLOWLIST):
+        return True
+    if posixpath.basename(path) in ALWAYS_GUIDE_NAMES:
+        return True
+    # Benchmarks Python/Markdown files are never compiled by build.zig (`test`
+    # compiles benchmarks/*.zig) and never scanned by tests/e2e/tmux-helpers.test.ts
+    # (which scans .js/.ts/.sh).
+    if path.startswith("benchmarks/") and path.endswith((".py", ".md")):
+        return True
+    # Boundary and static check shell scripts run only in Linux static/shellcheck.
+    if path.startswith("scripts/check-") and "/" not in path[len("scripts/") :] and path.endswith(".sh"):
+        return True
+    return False
+
+
+def macos_skip_allowed(changed: Iterable[str]) -> bool:
+    """Whether a pull request changing `changed` touches only paths on the
+    explicit macOS skip allow list. An empty diff never qualifies."""
+    paths = sorted(set(changed))
+    return bool(paths) and all(is_macos_skip_allowed(path) for path in paths)
+
+
+def event_allows_macos_skip(event: str) -> bool:
+    """Only pull_request events may apply the macOS allow-list skip."""
+    return event in MACOS_SKIP_EVENTS
 
 
 def select(
@@ -345,6 +538,8 @@ def select_groups(
     own_files: dict[str, set[str]],
     coverage: dict[str, set[str]] | None = None,
     labels: Iterable[str] = (),
+    *,
+    event: str = "pull_request",
 ) -> dict[str, list[str]]:
     """The groups that the changed files and labels run, each with its
     reasons. `own_files` gives each group's own files with what they import;
@@ -352,6 +547,7 @@ def select_groups(
     src/ files they ran (or None without a map). Groups never follow Zig
     imports. This function reads nothing itself."""
     chosen: dict[str, list[str]] = {}
+    label_chosen: set[str] = set()
 
     def add(name: str, reason: str) -> None:
         reasons = chosen.setdefault(name, [])
@@ -363,7 +559,9 @@ def select_groups(
         for label in group.labels:
             if label in label_set:
                 add(group.name, f"the pull request has the label {label}")
-    for path in sorted(set(changed)):
+                label_chosen.add(group.name)
+    paths = sorted(set(changed))
+    for path in paths:
         if starts_with(path, EVERYTHING):
             for group in groups:
                 add(group.name, f"{path} changes how everything runs")
@@ -393,6 +591,21 @@ def select_groups(
     if "fuzz" in group_names and any(name.startswith("fuzz:") for name in chosen):
         if "fuzz" not in chosen:
             add("fuzz", "a fuzz target group was chosen")
+
+    # macOS allow-list skip: non-PR events and empty diffs always run macOS;
+    # PR diffs touching only MACOS_SKIP_ALLOWLIST skip macOS unless requested
+    # by a PR label.
+    macos_groups_present = [name for name in MACOS_GROUPS if name in group_names]
+    if not event_allows_macos_skip(event):
+        for name in macos_groups_present:
+            add(name, f"{event} always runs macOS")
+    elif not paths:
+        for name in macos_groups_present:
+            add(name, "empty diff runs macOS")
+    elif macos_skip_allowed(paths):
+        for name in macos_groups_present:
+            if name not in label_chosen:
+                chosen.pop(name, None)
 
     return chosen
 
@@ -561,6 +774,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--map", type=pathlib.Path)
     parser.add_argument("--shard-seconds", type=int, default=SHARD_SECONDS)
     parser.add_argument("--labels", default="")
+    parser.add_argument("--event", default="pull_request")
     parser.add_argument("--all", action="store_true", help="Choose every check and every group.")
     parser.add_argument("--groups-dir", type=pathlib.Path, default=REPO_ROOT / GROUPS)
     options = parser.parse_args(argv[1:])
@@ -569,6 +783,7 @@ def main(argv: list[str]) -> int:
     try:
         checks = checks_in(REPO_ROOT)
         groups = read_groups_dir(options.groups_dir)
+        macos_skip = False
         if options.all:
             selection = Selection(all=True)
             output = selection.as_json(checks)
@@ -586,6 +801,12 @@ def main(argv: list[str]) -> int:
                 group_own_files(REPO_ROOT, groups, tracked),
                 group_map,
                 [label for label in options.labels.split(",") if label],
+                event=options.event,
+            )
+            macos_skip = (
+                event_allows_macos_skip(options.event)
+                and macos_skip_allowed(changed)
+                and not any(name in chosen_groups for name in MACOS_GROUPS)
             )
         manifest = json.loads((REPO_ROOT / WEIGHTS).read_text(encoding="utf-8"))
         files = [checks[name].rsplit("/", 1)[1] for name in output["checks"]]
@@ -598,6 +819,7 @@ def main(argv: list[str]) -> int:
         else:
             chosen_groups.pop(E2E_GROUP, None)
         output["groups"] = dict(sorted(chosen_groups.items()))
+        output["macos_skip"] = macos_skip
     except (SelectError, zig_facts.FactsError, OSError, ValueError, KeyError) as error:
         print(display(f"select_checks: {error}"), file=sys.stderr)
         return 1

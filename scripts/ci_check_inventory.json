@@ -31,7 +31,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "if [ \"$EVENT_NAME\" = \"push\" ]; then\n  python3 -m scripts.select_checks --all > \"$RUNNER_TEMP/plan.json\"\nelse\n  base=\"$BASE_SHA\"\n  head=\"$HEAD_SHA\"\n  if [ \"$EVENT_NAME\" = \"merge_group\" ]; then\n    base=\"$(scripts/ci-diff-base.sh)\"\n    head=\"HEAD\"\n  fi\n  python3 -m scripts.select_checks \"$base\" \"$head\" --map \"$RUNNER_TEMP/map/coverage-map.json\" --labels \"$PR_LABELS\" > \"$RUNNER_TEMP/plan.json\"\nfi\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_OUTPUT\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nshards = plan[\"shards\"]\njobs = [{\"index\": i, \"label\": f\"{i + 1}/{len(shards)}\", \"units\": \" \".join(units)} for i, units in enumerate(shards)]\nprint(\"e2e=\" + json.dumps(jobs))\nprint(f\"e2e_count={len(jobs)}\")\nprint(\"groups=\" + json.dumps(sorted(plan[\"groups\"])))\nEOF\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_STEP_SUMMARY\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nprint(f\"## Plan\\n\\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}.\\n\")\nif plan[\"groups\"]:\n    for name, reasons in sorted(plan[\"groups\"].items()):\n        print(f\"- group `{name}`: {'; '.join(reasons)}\")\n    print()\nif not plan[\"all\"]:\n    for check in plan[\"checks\"]:\n        print(f\"- `{check}`: {'; '.join(plan['reasons'][check])}\")\nEOF"
+      "run": "if [ \"$EVENT_NAME\" = \"push\" ]; then\n  python3 -m scripts.select_checks --all > \"$RUNNER_TEMP/plan.json\"\nelse\n  base=\"$BASE_SHA\"\n  head=\"$HEAD_SHA\"\n  if [ \"$EVENT_NAME\" = \"merge_group\" ]; then\n    base=\"$(scripts/ci-diff-base.sh)\"\n    head=\"HEAD\"\n  fi\n  python3 -m scripts.select_checks \"$base\" \"$head\" --event \"$EVENT_NAME\" --map \"$RUNNER_TEMP/map/coverage-map.json\" --labels \"$PR_LABELS\" > \"$RUNNER_TEMP/plan.json\"\nfi\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_OUTPUT\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nshards = plan[\"shards\"]\njobs = [{\"index\": i, \"label\": f\"{i + 1}/{len(shards)}\", \"units\": \" \".join(units)} for i, units in enumerate(shards)]\nprint(\"e2e=\" + json.dumps(jobs))\nprint(f\"e2e_count={len(jobs)}\")\nprint(\"groups=\" + json.dumps(sorted(plan[\"groups\"])))\nprint(\"macos_skip=\" + (\"true\" if plan.get(\"macos_skip\") else \"false\"))\nEOF\npython3 - \"$RUNNER_TEMP/plan.json\" <<'EOF' >> \"$GITHUB_STEP_SUMMARY\"\nimport json, sys\nplan = json.load(open(sys.argv[1]))\nprint(f\"## Plan\\n\\nEvery end-to-end file: {plan['all']}. Chosen files: {len(plan['checks'])}, in {len(plan['shards'])} jobs. Chosen groups: {len(plan['groups'])}. macOS allow-list skip: {bool(plan.get('macos_skip'))}.\\n\")\nif plan[\"groups\"]:\n    for name, reasons in sorted(plan[\"groups\"].items()):\n        print(f\"- group `{name}`: {'; '.join(reasons)}\")\n    print()\nif not plan[\"all\"]:\n    for check in plan[\"checks\"]:\n        print(f\"- `{check}`: {'; '.join(plan['reasons'][check])}\")\nEOF"
     },
     {
       "job": "shellcheck",
@@ -3651,7 +3651,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos -q"
+      "run": "python3 -m unittest scripts.tests.test_macos_signing.MacosSigningScriptTests -q"
     },
     {
       "job": "macos-unit",
