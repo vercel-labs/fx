@@ -1319,6 +1319,12 @@ fn ownerLoop(owner: *Owner) void {
         // `idle_wait_ms` engine wait when a `.gone` and its task-exit wake
         // coalesced with the wake that resumed this iteration.
         owner.reapConnections();
+        // Only shell events mutate `engine_configs` (`.register_slot` and
+        // `.disconnect`); publish the count before entering `engine_value.next`
+        // so a watcher sees changes without waiting up to `idle_wait_ms`.
+        if (comptime builtin.is_test) {
+            if (owner_test_controls.held_configs) |watch| watch.store(owner.engine_configs.items.len, .release);
+        }
         owner.mutex.lockUncancelable(io);
         const open_before = owner.open;
         const last_before = owner.last_open_ms;
@@ -1347,11 +1353,6 @@ fn ownerLoop(owner: *Owner) void {
             debug_trace.logf("mcp-owner", "owner engine step failed err={s}", .{@errorName(err)});
         }
         owner.reapConnections();
-        // A test that watches the list reads it between iterations, after the
-        // step that changed it.
-        if (comptime builtin.is_test) {
-            if (owner_test_controls.held_configs) |watch| watch.store(owner.engine_configs.items.len, .release);
-        }
         owner.mutex.lockUncancelable(io);
         const open = owner.open;
         const last = owner.last_open_ms;
@@ -3922,4 +3923,56 @@ test "ownerLoop reaps a gone connection with exited tasks without waiting on idl
     var data = [_][]u8{buffer[0..]};
     const read = try pair.peer.readWithControl(io, &data, &.{});
     try testing.expectEqual(@as(usize, 0), read.data_len);
+}
+
+test "ownerLoop publishes held_configs before sleeping on idle_wait_ms" {
+    const alloc = testing.allocator;
+    const io = testing.io;
+    const Waiter = struct {
+        fn until(watch: *const std.atomic.Value(usize), want: usize, clock_io: std.Io) !void {
+            const deadline = std.Io.Clock.awake.now(clock_io).toMilliseconds() + 5_000;
+            while (watch.load(.acquire) != want) {
+                if (std.Io.Clock.awake.now(clock_io).toMilliseconds() >= deadline) return error.Timeout;
+                std.Thread.yield() catch {};
+            }
+        }
+    };
+    var held = std.atomic.Value(usize).init(std.math.maxInt(usize));
+    owner_test_controls.held_configs = &held;
+    defer owner_test_controls.held_configs = null;
+
+    var stop = std.atomic.Value(bool).init(false);
+    var owner: Owner = .{
+        .io = io,
+        .gpa = alloc,
+        .wiping = .init(alloc),
+        .stop = &stop,
+        .client_version = test_client_version,
+        // Keep `open` nonzero so `ownerLoop` waits `idle_wait_ms` (60 s) rather
+        // than `exit_grace_ms`.
+        .open = 1,
+    };
+    defer owner.deinit();
+
+    const thread = try std.Thread.spawn(.{}, ownerLoop, .{&owner});
+    defer {
+        owner.requestStop();
+        thread.join();
+    }
+
+    // `poll_ms_override` is intentionally unset: with no events pushed yet,
+    // `held_configs` must be published before `engine_value.next(idle_wait_ms)`.
+    try Waiter.until(&held, 0, io);
+
+    const client: core.ClientId = @fromBackingInt(1);
+    const config = try ownConfig(alloc, .{ .argv = &.{"true"} });
+    owner.push(.{ .core = .{ .hello = client } });
+    owner.push(.{ .register = .{
+        .registered = .{ .client = client, .key = test_key, .ask_form = true, .ask_url = true },
+        .config = config,
+    } });
+    try Waiter.until(&held, 1, io);
+
+    owner.push(.{ .core = .{ .unregister = .{ .client = client, .key = test_key } } });
+    try Waiter.until(&held, 0, io);
 }
