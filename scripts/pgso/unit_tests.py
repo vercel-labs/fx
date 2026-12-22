@@ -17,6 +17,7 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process, unit_test_shards
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso import linux, macos, platforms
 from scripts.pgso.model import (
     PgsoError,
@@ -641,7 +642,8 @@ def _unit_test_source_sha(repo_root: pathlib.Path) -> str:
     env_sha = os.environ.get("GITHUB_SHA", "").strip()
     try:
         completed = child_process.run(
-            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            git_command(repo_root, "rev-parse", "HEAD"),
+            env=clean_git_environment(),
             timeout_s=15,
             text=True,
             check=True,

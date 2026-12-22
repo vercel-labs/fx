@@ -350,11 +350,15 @@ class DifferentialTests(unittest.TestCase):
         self.assertNotEqual(snap1["bin.dat"]["sha256"], snap2["bin.dat"]["sha256"])
 
         # Unreadable .fx folder raises PgsoError instead of silently returning {}.
+        from scripts.pgso.tests.test_unreadable_paths import mode_holds
+
         h_bad = self.root / "home_unreadable"
         (h_bad / ".fx").mkdir(parents=True)
         (h_bad / ".fx" / "secret").write_text("x", encoding="utf-8")
         (h_bad / ".fx").chmod(0o000)
         try:
+            if not mode_holds(lambda: list((h_bad / ".fx").iterdir())):
+                self.skipTest("this user reads a mode 000 folder")
             with self.assertRaises(PgsoError):
                 differential._snapshot_direct_home(h_bad, roots=[str(h_bad)], id_map={})
         finally:
