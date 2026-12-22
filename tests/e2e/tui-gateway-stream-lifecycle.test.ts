@@ -2189,15 +2189,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT * 2);
 
-  // The text before a cut tool start keeps a row of its own, and the
-  // output-limit notice starts the next row with text.
-  for (const { name, prompt, text, row, toolName } of [
+  // The text before a cut tool start keeps a row of its own ahead of any cut
+  // tool row, and the output-limit notice starts its own row after them.
+  for (const { name, prompt, text, row, toolName, hasToolRow } of [
     {
       name: "a short preamble that waited for the language check",
       prompt: "Please write a short note about the weather today in plain English.",
       text: "OK.",
       row: "OK.",
       toolName: "write_file",
+      hasToolRow: true,
     },
     {
       name: "a short line that waited for the language check and could start a heading",
@@ -2205,6 +2206,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       text: "Plan:\n",
       row: "Plan:",
       toolName: "write_file",
+      hasToolRow: true,
+    },
+    {
+      name: "a short preamble that waited for the language check before an unknown tool",
+      prompt: "Please write a short note about the weather today in plain English.",
+      text: "OK.",
+      row: "OK.",
+      toolName: "echo_from_server",
+      hasToolRow: false,
     },
     {
       name: "text before the start of a tool fx does not know",
@@ -2212,6 +2222,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       text: "Calling the echo tool now.",
       row: "Calling the echo tool now.",
       toolName: "echo_from_server",
+      hasToolRow: false,
     },
   ]) {
     test(`${name} shows on its own row before the notice of a cut tool start`, async () => {
@@ -2234,8 +2245,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const rows = (await session!.captureFullScrollback()).split("\n").map((row) => row.trim());
       const textRow = rows.indexOf(row);
       expect(textRow).toBeGreaterThanOrEqual(0);
-      const nextRow = rows.slice(textRow + 1).find((row) => row.length > 0);
-      expect(nextRow?.startsWith("The reply reached")).toBe(true);
+      const afterText = rows.slice(textRow + 1).filter((r) => r.length > 0);
+      if (hasToolRow) {
+        expect(afterText[0]?.startsWith("● Cut off at the output limit")).toBe(true);
+        expect(afterText[1]?.startsWith("The reply reached")).toBe(true);
+      } else {
+        expect(afterText[0]?.startsWith("The reply reached")).toBe(true);
+      }
       await session!.sendText("/quit");
       expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3637,7 +3653,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "staged language preview past 4 KiB shows held eligible chunk before finish and commits full reply once",
+    "held language gate past 4 KiB withholds undecided code block while Generating and commits full reply once",
     async () => {
       const held = heldFakeGatewayFinalText();
       try {
@@ -3668,7 +3684,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         send("HELD_AFTER_4K_READY ");
 
-        await session!.waitForText("HELD_AFTER_4K_READY", TIMEOUT);
+        // While held past 4 KiB, live Generating status shows and zero
+        // unaccepted lines are painted on screen (UI-3.6).
+        await session!.waitForText("Generating", TIMEOUT);
+        await Bun.sleep(150);
+        const heldPane = await session!.capturePane();
+        expect(heldPane).not.toContain("row-001");
+        expect(heldPane).not.toContain("HELD_AFTER_4K_READY");
 
         held.release("DONE_AFTER_4K.");
         await session!.waitForReplyAndTurnEnd("DONE_AFTER_4K.", TIMEOUT);
@@ -3695,7 +3717,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "staged language preview at 155x79 keeps all 45x105 visible lines past 4 KiB together and retains partial rows once on cancel",
+    "held language gate at 155x79 draws no unaccepted 45x105 lines past 4 KiB and leaves zero stale state on cancel",
     async () => {
       const held = heldFakeGatewayFinalText();
       const nextReply = "NEXT_TURN_CLEAN_45X105.";
@@ -3731,10 +3753,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         send("EXTRA_VISIBLE_45X105");
 
-        const pane = await session!.waitForText("EXTRA_VISIBLE_45X105", TIMEOUT);
-        for (let i = 1; i <= 45; i++) {
-          expect(pane).toContain(`vis-${String(i).padStart(3, "0")}`);
-        }
+        await session!.waitForText("Generating", TIMEOUT);
+        await Bun.sleep(150);
+        const heldPane = await session!.capturePane();
+        expect(heldPane).not.toContain("vis-001");
+        expect(heldPane).not.toContain("vis-045");
+        expect(heldPane).not.toContain("EXTRA_VISIBLE_45X105");
 
         await session!.sendInterruptEscapePair(TIMEOUT);
         await session!.waitForText("Cancelled", TIMEOUT);
@@ -3746,9 +3770,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session!.waitForComposer(TIMEOUT);
 
         const scrollback = await session!.captureFullScrollback();
-        expect(scrollback.split("vis-001").length - 1).toBe(1);
-        expect(scrollback.split("vis-045").length - 1).toBe(1);
-        expect(scrollback.split("EXTRA_VISIBLE_45X105").length - 1).toBe(1);
+        expect(scrollback).not.toContain("vis-001");
+        expect(scrollback).not.toContain("vis-045");
+        expect(scrollback).not.toContain("EXTRA_VISIBLE_45X105");
         expect(scrollback.split(nextReply).length - 1).toBe(1);
         expect(session!.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3765,7 +3789,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
-    "staged language preview past 4 KiB shows held chunk before rejection retry and never commits rejected text",
+    "held language gate past 4 KiB never draws rejected CJK text before retry and commits only the English retry",
     async () => {
       const held = heldFakeGatewayFinalText();
       const accepted = "RETRY_ENGLISH_ACCEPTED_4K.";
@@ -3794,7 +3818,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(sentBytes).toBeGreaterThan(4096);
         held.send("末尾待检行继续检查锁文件。\n");
 
-        await session!.waitForText("末尾待检行继续检查锁文件", TIMEOUT);
+        // Live Generating status shows while held, and ZERO CJK text is ever
+        // painted on screen before rejection (UI-3.6).
+        await session!.waitForText("Generating", TIMEOUT);
+        await Bun.sleep(150);
+        const heldPane = await session!.capturePane();
+        expect(heldPane).not.toContain("末尾待检行继续检查锁文件");
+        expect(heldPane).not.toContain("第001行");
+        expect(heldPane).not.toContain("第085行");
 
         held.release("");
         await session!.waitForReplyAndTurnEnd(accepted, TIMEOUT);
