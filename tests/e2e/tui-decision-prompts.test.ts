@@ -2058,7 +2058,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         FX_RECORD: tapePath,
       });
       await ctx.session.sendLiteralText("1");
-      await ctx.session.waitForText("program status approval handled", TIMEOUT);
+      await ctx.session.waitForReplyAndTurnEnd("program status approval handled", TIMEOUT);
       await ctx.session.sendText("/quit");
       expect(await ctx.session.waitForSessionEnd(TIMEOUT)).toBe(true);
       expect(readFileSync(ctx.stderrPath, "utf8")).toBe("");
