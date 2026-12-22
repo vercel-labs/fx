@@ -55,7 +55,6 @@ export const allowlist: AllowRule[] = [
   rule("src/core/app/app_entry_runtime.zig", "(?:writeRealStdout|writeRealStderr)", /stdio_acquisition_write/, "noninteractive_output", "post-terminal handoff or failure output"),
   rule("src/core/runner/runner_main.zig", "runBuiltin", /stdio_acquisition/, "noninteractive_output", "built-in runner output: its stdout and stderr are pipes the calling fx reads"),
   rule("src/core/upgrade/upgrade_runtime.zig", "progressWait", /stdio_(?:acquisition|write)/, "noninteractive_output", "upgrade progress output"),
-  rule("src/core/upgrade/upgrade_helpers.zig", "runCheckMode", /stdio_acquisition_write/, "subprocess_protocol_transport", "isolated release-check child stdout payload"),
   rule("src/core/cli/cli_ask.zig", "(?:writeRealStdout|writeRealStderr)", /(?:stdio_acquisition_write|fixed_descriptor)/, "noninteractive_output", "workflow CLI output"),
   rule("src/core/cli/cli_ask.zig", "realStdoutIsTty", /stdio_acquisition/, "terminal_probe", "ask presentation TTY capability probe"),
   rule("src/core/cli/cli_ask.zig", "realStderrIsTty", /stdio_acquisition/, "terminal_probe", "notification fallback TTY capability probe"),
