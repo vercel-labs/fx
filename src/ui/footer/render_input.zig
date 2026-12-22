@@ -126,6 +126,8 @@ pub const SessionMenuProjection = struct {
     selection_failure: ?session_catalog.ResumeFailure = null,
     /// The rows are a listing's first part; the rest still loads.
     rest_loading: bool = false,
+    /// Enter was ignored while sessions were still loading (R3.8).
+    enter_while_loading: bool = false,
     /// The session the picker opens, whose row shows it opening.
     opening_id: ?[]const u8 = null,
     /// The picker asks where the session it opens works (D112).
@@ -145,6 +147,14 @@ pub const SessionMenuProjection = struct {
     /// its open failed, or the folder question.
     pub fn hasFeedback(self: SessionMenuProjection) bool {
         return self.selection_failure != null or self.folder_question != null;
+    }
+
+    /// Whether the hint row explains why Enter was ignored while the session
+    /// list was still loading: derived from loading state so it clears as soon
+    /// as the list is ready, fails, or closes (R3.8).
+    pub fn showsLoadingEnterHint(self: SessionMenuProjection) bool {
+        return self.enter_while_loading and
+            (self.load_state == .loading or (self.load_state == .ready and self.rest_loading and self.filteredItemCount() == 0));
     }
 
     pub fn filteredItemCount(self: SessionMenuProjection) usize {

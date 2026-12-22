@@ -4692,6 +4692,7 @@ pub fn Runtime(comptime App: type) type {
                 );
             } else if (task.failure) |err| {
                 if (picker.load_state != .ready) picker.load_state = .failed;
+                picker.enter_while_loading = false;
                 // A Load more that waited on this listing ends with it, so
                 // the person can ask again.
                 picker.loading_more = false;
