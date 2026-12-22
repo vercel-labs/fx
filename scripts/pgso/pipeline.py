@@ -1511,7 +1511,13 @@ def exempt_cold_startup_functions(
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "startup-probe-profile-use.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(probe_result, "stderr_truncated", False):
+        raise PgsoError(
+            f"startup probe profile use stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({probe_result.stderr_total_chars} characters)"
+        )
     check_profile_use_stderr(probe_result.stderr)
     _require_bitcode_header(probe)
     attributes_path = paths.logs / "startup-probe-attributes.json"
@@ -2445,7 +2451,13 @@ def _run_cold_pre_minsize_round(
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / f"cold-pre-minsize-use-{attempt}.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(use_result, "stderr_truncated", False):
+        raise PgsoError(
+            f"cold pre-minsize profile use stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({use_result.stderr_total_chars} characters)"
+        )
     return use_result.stderr
 
 
