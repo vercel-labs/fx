@@ -831,7 +831,7 @@ fn streamAgentCompletion(
             .agent => .agent,
         },
         .conversation = .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
-        .shared_pool = shared_pool,
+        .shared_pool = if (request.purpose == .title) null else shared_pool,
         .stopped_receipt = &request.attempt_evidence.stopped_receipt,
     };
     const result = (if (request.deadline) |deadline|
@@ -1158,6 +1158,77 @@ test "a Gateway reply's detail cut inside the key it quotes shows none of the ke
     defer result.deinit(alloc);
     const detail = result.completed.completion.provider_failure_detail.?;
     try std.testing.expectEqualStrings("*********...", detail[cut - before_cut ..]);
+}
+
+test "streamAgentCompletion bypasses shared pool for title requests" {
+    const alloc = std.testing.allocator;
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const wire =
+        "data: {\"type\":\"text-delta\",\"id\":\"t\",\"delta\":\"ok\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\",\"raw\":\"stop\"}}\n\ndata: [DONE]\n\n";
+    const answer = try alloc.print(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: keep-alive\r\n\r\n{s}",
+        .{ wire.len, wire },
+    );
+    defer alloc.free(answer);
+
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(alloc);
+    defer _ = pool.deinit();
+
+    const cases = .{
+        .{ .purpose = .title, .expect_pooled = false },
+        .{ .purpose = .agent, .expect_pooled = true },
+    };
+    inline for (cases) |case| {
+        const server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = server.url(alloc, "/chat") catch |err| {
+            server.abandon();
+            return err;
+        };
+        defer alloc.free(url);
+        const env = raw_answer_testing.Env.install(alloc, &.{.{ chat_url_env, url }}) catch |err| {
+            server.abandon();
+            return err;
+        };
+        defer env.deinit();
+
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+        var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+        const streamed = streamAgentCompletion(&pool, alloc, .{
+            .purpose = case.purpose,
+            .credential = .{ .direct = .{ .secret_bytes = "fixture-key", .source = .ai_gateway_api_key } },
+            .model = "test/model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        defer result.deinit(alloc);
+        try std.testing.expect(result == .completed);
+
+        if (case.expect_pooled) {
+            try std.testing.expect(pool.last_activity_ms.load(.acquire) > 0);
+            try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+        } else {
+            try std.testing.expectEqual(@as(i64, 0), pool.last_activity_ms.load(.acquire));
+            try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+        }
+    }
 }
 
 fn fetchCredits(
