@@ -166,6 +166,19 @@ var exit_began: std.atomic.Value(bool) = .init(false);
 /// start. The closer thread gets its own copies when it spawns.
 var wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1);
 var host_finish: std.atomic.Value(?Finish) = .init(null);
+/// Async-signal-safe callback that wakes the interactive event loop when a
+/// close signal arrives so the loop can run the single normal exit presentation
+/// owner (leave alt screen with Kitty pop, erase transient UI only, print
+/// resume hint) before `closerMain` re-raises the signal (R1.8, UI-7.1).
+var loop_wake_fn: std.atomic.Value(?*const fn () void) = .init(null);
+const pres_none: u32 = 0;
+const pres_armed: u32 = 1;
+const pres_done: u32 = 2;
+var presentation_state: std.atomic.Value(u32) = .init(pres_none);
+/// Short bounded wait for the main event loop's exit presentation after
+/// `saveAndStop()`, clamped by the exit budget so a hung main thread falls back
+/// to the minimal async-signal-safe restore within `ExitWithinBudget` (R2.5).
+const signal_presentation_wait_ms: i64 = 250;
 
 /// Set by `start` on the host's main thread, and read only there.
 var started = false;
@@ -187,6 +200,7 @@ pub fn handler(sig: std.posix.SIG) callconv(.c) void {
     while (true) {
         const claimed = end_claim.cmpxchgStrong(expected, number, .seq_cst, .seq_cst) orelse {
             wakeCloser();
+            if (loop_wake_fn.load(.acquire)) |wake| wake();
             return;
         };
         // The host's exit runs: the signal cuts it, and the closer saves
@@ -219,6 +233,57 @@ fn wakeCloser() void {
 /// signal changes nothing (`tests/tla/recovery/HeadlessClose.tla` Signal).
 pub fn closeTaken() bool {
     return end_claim.load(.seq_cst) > open;
+}
+
+/// Whether a close signal (`SIGTERM`, `SIGHUP`, or outside `SIGINT`) has
+/// claimed the end of fx. Async-signal-safe and lock-free so the interactive
+/// event loop can check it on wake and run normal exit presentation (R1.8).
+pub fn closeSignalPending() bool {
+    const claim = end_claim.load(.seq_cst);
+    return claim > open and claim != deadline_cut and claim != close_taken;
+}
+
+/// Arms the main-thread exit-presentation handoff while the interactive event
+/// loop runs. If a close signal already arrived before arming, wakes the loop
+/// immediately.
+pub fn armLoopSignalPresentation(wake: *const fn () void) void {
+    loop_wake_fn.store(wake, .release);
+    _ = presentation_state.cmpxchgStrong(pres_none, pres_armed, .seq_cst, .seq_cst);
+    if (closeSignalPending()) wake();
+}
+
+/// Disarms the main-thread exit-presentation handoff once the event loop exits
+/// cleanly (without a pending close signal).
+pub fn disarmLoopSignalPresentation() void {
+    if (presentation_state.cmpxchgStrong(pres_armed, pres_none, .seq_cst, .seq_cst) == null) {
+        loop_wake_fn.store(null, .release);
+    }
+}
+
+/// Signals `closerMain` that the main thread has finished normal exit
+/// presentation (left alt screen, erased transient UI, restored modes, printed
+/// resume hint) and `closerMain` may immediately re-raise the signal.
+pub fn finishLoopSignalPresentation() void {
+    loop_wake_fn.store(null, .release);
+    presentation_state.store(pres_done, .release);
+}
+
+/// Waits on the main thread after signal exit presentation until `closerMain`
+/// re-raises the winning signal and ends fx with status `128 + sig`.
+pub fn holdForCloseSignal() void {
+    const claimed = end_claim.load(.seq_cst);
+    holdUntilEnd(exit_claimed, claimed);
+}
+
+fn waitForLoopPresentation() void {
+    if (presentation_state.load(.acquire) != pres_armed) return;
+    const within: i64 = @intCast(close_latch.waitWithin(@intCast(signal_presentation_wait_ms)));
+    const wait_ms: i64 = @max(@as(i64, 50), within);
+    const deadline_ms = io_mod.awakeMilliTimestamp() + wait_ms;
+    while (presentation_state.load(.acquire) == pres_armed) {
+        if (io_mod.awakeMilliTimestamp() >= deadline_ms) break;
+        io_mod.sleep(2 * std.time.ns_per_ms);
+    }
 }
 
 /// A host calls this when its run ended, before it gives the close signals
@@ -547,6 +612,13 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     // said, then the signal ends fx.
     if (exit_began.load(.acquire)) {
         if (exit_finish.load(.acquire)) |exit| _ = exit(.signal);
+    } else {
+        // Give the live interactive event loop a short bounded window to run
+        // the single normal exit presentation owner (leave alt screen with
+        // Kitty pop, erase transient UI only, print resume hint) before
+        // re-raising `sig`. If the loop is hung or absent, falls back to
+        // `finish(sig)` cleanly within `ExitWithinBudget` (R1.8, R2.5).
+        waitForLoopPresentation();
     }
     finish(sig);
     // `finish` does not return outside tests. If it ever did, fx would still
@@ -631,6 +703,8 @@ pub fn resetForTest() void {
         thread.join();
     }
     host_finish.store(null, .seq_cst);
+    loop_wake_fn.store(null, .seq_cst);
+    presentation_state.store(pres_none, .seq_cst);
     exit_finish.store(null, .seq_cst);
     exit_began.store(false, .seq_cst);
     signal_children.store(null, .seq_cst);
@@ -1109,4 +1183,60 @@ test "every close and the exit's own end remove the host's files, after the chil
     setRemoveFiles(Steps.remove);
     _ = finishExit();
     try std.testing.expectEqual(@as(u32, 1), Steps.removed_at.load(.seq_cst));
+}
+
+test "armed loop signal presentation wakes on signal, unblocks closer on finish, and bounds a hung loop" {
+    // 1. Happy path: handler wakes armed loop; finishLoopSignalPresentation unblocks closerMain.
+    {
+        resetAll();
+        defer resetAll();
+        const Hook = struct {
+            var woke: std.atomic.Value(bool) = .init(false);
+            var finished: std.atomic.Value(bool) = .init(false);
+            fn wake() void {
+                woke.store(true, .seq_cst);
+                finishLoopSignalPresentation();
+            }
+            fn finish(_: std.posix.SIG) callconv(.c) void {
+                finished.store(true, .seq_cst);
+            }
+        };
+        Hook.woke.store(false, .seq_cst);
+        Hook.finished.store(false, .seq_cst);
+        try std.testing.expect(start(Hook.finish));
+        armLoopSignalPresentation(Hook.wake);
+        handler(.TERM);
+        try std.testing.expect(closeSignalPending());
+        try std.testing.expect(Hook.woke.load(.seq_cst));
+        const deadline = io_mod.awakeMilliTimestamp() + 2_000;
+        while (!Hook.finished.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline) {
+            io_mod.sleep(5 * std.time.ns_per_ms);
+        }
+        try std.testing.expect(Hook.finished.load(.seq_cst));
+        try std.testing.expectEqual(pres_done, presentation_state.load(.acquire));
+    }
+
+    // 2. Hung loop: never calls finishLoopSignalPresentation; closerMain still finishes within budget.
+    {
+        resetAll();
+        defer resetAll();
+        const Hook = struct {
+            var finished: std.atomic.Value(bool) = .init(false);
+            fn wake() void {}
+            fn finish(_: std.posix.SIG) callconv(.c) void {
+                finished.store(true, .seq_cst);
+            }
+        };
+        Hook.finished.store(false, .seq_cst);
+        try std.testing.expect(start(Hook.finish));
+        armLoopSignalPresentation(Hook.wake);
+        const start_ms = io_mod.awakeMilliTimestamp();
+        handler(.TERM);
+        const deadline = start_ms + 2_000;
+        while (!Hook.finished.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline) {
+            io_mod.sleep(5 * std.time.ns_per_ms);
+        }
+        try std.testing.expect(Hook.finished.load(.seq_cst));
+        try std.testing.expect(io_mod.awakeMilliTimestamp() - start_ms < 1_000);
+    }
 }

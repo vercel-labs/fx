@@ -2132,6 +2132,41 @@ const App = struct {
         return AuthAppRuntime.selectCredentialSource(self, source);
     }
 
+    pub fn loopCloseSignalPending() bool {
+        if (comptime host_target.is_wasm) return false;
+        return closer.closeSignalPending();
+    }
+
+    pub fn hasPendingCloseSignal(_: *const App) bool {
+        if (comptime host_target.is_wasm) return false;
+        return closer.closeSignalPending();
+    }
+
+    /// Runs the single normal exit presentation owner on the main thread when a
+    /// close signal (`SIGTERM`, `SIGHUP`, outside `SIGINT`) woke the interactive
+    /// event loop: leaves any alternate screen with Kitty keyboard stack popped,
+    /// erases only transient UI above the footer (preserving completed
+    /// conversation and shell lines above fx), restores terminal modes and
+    /// termios, prints the resume handoff once, and signals `closerMain` to
+    /// re-raise the winning signal (`RULES.md` R1.8, R3.3, R3.8, UI-7.1).
+    pub fn presentCloseSignalExit(self: *App) void {
+        if (comptime host_target.is_wasm) return;
+        defer closer.finishLoopSignalPresentation();
+        SessionAppRuntime.requestResumeHandoff(self.screenAgent());
+        AgentsAppRuntime.liftResumeIntent(self);
+        var resume_line_buffer: [512]u8 = undefined;
+        const resume_line = if (self.exitResumeId()) |id|
+            ui_render.formatOwnResumeHandoff(&resume_line_buffer, id) catch null
+        else
+            null;
+        var shutdown_trace = app_lifecycle.ShutdownStageTrace.init();
+        self.releaseTerminalTraced(&shutdown_trace, .clear_all);
+        app_lifecycle.noteTerminalGivenBack();
+        app_lifecycle.emitCloseSignalResumeLine(resume_line);
+        closer.finishLoopSignalPresentation();
+        closer.holdForCloseSignal();
+    }
+
     pub fn run(self: *App) !void {
         const callbacks = RenderAppRuntime.eventLoopCallbacks(self);
         // A command's `fx mcp call` asks the loop to build its context, so it
@@ -2142,6 +2177,12 @@ const App = struct {
         // An event a worker queues wakes the loop while it sleeps armed
         // (`loopPollTimeoutMs`); none is armed once the loop is gone.
         defer loop_wake.disarm();
+        if (comptime !host_target.is_wasm) {
+            closer.armLoopSignalPresentation(shell_runtime.notifyResizeWakePipe);
+        }
+        defer if (comptime !host_target.is_wasm) {
+            if (!closer.closeSignalPending()) closer.disarmLoopSignalPresentation();
+        };
         while (true) {
             const exit_cause = try event_loop.run(
                 &self.terminal,
@@ -2150,7 +2191,7 @@ const App = struct {
                 callbacks,
             );
             switch (exit_cause) {
-                .requested_exit => return,
+                .requested_exit, .close_signal => return,
                 .input_closed => return error.TerminalInputClosed,
             }
         }

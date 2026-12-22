@@ -25,6 +25,7 @@ import {
   HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
   startDynamicFakeGateway,
@@ -2693,7 +2694,7 @@ describe.skipIf(SKIP_TMUX)("tui: exit cleanup", () => {
   );
 
   test(
-    "idle SIGTERM preserves the completed conversation on screen",
+    "idle SIGTERM preserves conversation and shell lines, clears footer, and prints resume hint",
     async () => {
       const home = createIsolatedTestHome();
       const gateway = startDynamicFakeGateway(() =>
@@ -2701,6 +2702,7 @@ describe.skipIf(SKIP_TMUX)("tui: exit cleanup", () => {
       );
       try {
         session = await TmuxSession.create({
+          cmd: `/bin/sh -c 'printf "SHELL-ABOVE-SIGNAL\\n"; exec "$1"' _ ${shellQuote(FX_BIN)}`,
           width: 90,
           height: 26,
           remainOnExit: true,
@@ -2726,8 +2728,12 @@ describe.skipIf(SKIP_TMUX)("tui: exit cleanup", () => {
         expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
         expect(session.paneStatus().status).toBe(143);
         const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("SHELL-ABOVE-SIGNAL");
         expect(finalPane).toContain("keep this turn");
         expect(finalPane).toContain("completed reply stays on screen");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).toMatch(/fx --resume \S+/);
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
       } finally {
         if (session) {
           await session.kill();
@@ -2735,6 +2741,115 @@ describe.skipIf(SKIP_TMUX)("tui: exit cleanup", () => {
         }
         gateway.stop();
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+O SIGTERM leaves alternate screen, clears stale footer, and prints resume hint",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayFinalText("reply before full transcript"),
+      );
+      try {
+        session = await TmuxSession.create({
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "ctrlo-sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("show full transcript");
+        await session.waitForReplyAndTurnEnd("reply before full transcript", 10_000);
+        await session.sendKeys("C-o");
+        await session.waitForText("esc close", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("reply before full transcript");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full-screen file approval SIGTERM clears stale Working row and footer and prints resume hint",
+    async () => {
+      const home = createIsolatedTestHome();
+      const ws = mkdtempSync(join(tmpdir(), "fx-sig-edit-"));
+      writeFileSync(join(ws, "notes.txt"), "alpha\nbeta\ngamma\n");
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayToolCall("call_sig_edit_1", "edit_file", {
+          path: "notes.txt",
+          old_string: "beta",
+          new_string: "BETA",
+        }),
+      );
+      try {
+        session = await TmuxSession.create({
+          cwd: ws,
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "fileappr-sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("edit notes.txt");
+        await session.waitForText("Apply this change", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("edit notes.txt");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).not.toContain("Working");
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+        rmSync(ws, { recursive: true, force: true });
       }
     },
     TIMEOUT,

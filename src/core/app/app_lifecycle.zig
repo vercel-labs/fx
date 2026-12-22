@@ -41,15 +41,18 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 pub const ResizeHandler = shell_runtime.ResizeHandler;
 pub const default_permission_mode = config_runtime.default_permission_mode;
 
-/// Compile-time terminal restoration for one async-signal-safe `write(2)` call.
-/// Resets terminal modes and the text color and background a theme may have set,
-/// clears fx's terminal title and program status (plus OSC 9;4 progress when
-/// the terminal supports it), and ends with a newline before the next shell
-/// prompt.
-const abnormal_exit_restore_prefix = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[?1049l\x1b[?7h\x1b[4l\x1b[?6l\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
-const abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
-const progress_abnormal_exit_restore = abnormal_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
-const tmux_abnormal_exit_restore = abnormal_exit_restore_prefix ++ "\x1b[>4;0m\n";
+/// Compile-time terminal restoration for one async-signal-safe `write(2)` call
+/// (used only when the main event loop cannot run normal exit presentation).
+/// Pops the Kitty keyboard stack BEFORE leaving the alternate screen so split
+/// alt-screen stacks (Ghostty/Kitty) never leak `kitty_alt=[1]`, wraps DECOM
+/// reset (`\x1b[?6l`) in DECSC/DECRC (`\x1b7...\x1b8`) so tmux/shell cursor
+/// position is preserved without homing to row 1, resets terminal modes, colors,
+/// title, and program status, and ends with a newline before the shell prompt.
+const abnormal_exit_restore_head = "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>";
+const abnormal_exit_restore_tail = "\x1b[?7h\x1b[4l\x1b7\x1b[?6l\x1b8\x1b[0m\x1b[?25h\x1b[?2031l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence ++ ui_render.terminal_title_clear_sequence ++ program_status.clear_sequence;
+const abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[<u\x1b[?1049l" ++ abnormal_exit_restore_tail ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
+const progress_abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[<u\x1b[?1049l" ++ abnormal_exit_restore_tail ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m\n";
+const tmux_abnormal_exit_restore = abnormal_exit_restore_head ++ "\x1b[?1049l" ++ abnormal_exit_restore_tail ++ "\x1b[>4;0m\n";
 const normal_exit_mode_restore = ui_terminal.theme_notification_disable_sequence ++ "\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1004l\x1b[?1006l\x1b[?1l\x1b>\x1b[4l\x1b[?6l\x1b[?2004l" ++ ui_terminal.foreground_reset_sequence ++ ui_terminal.background_reset_sequence;
 const normal_exit_restore_prefix = normal_exit_mode_restore ++ program_status.clear_sequence;
 const normal_exit_restore = normal_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
@@ -628,6 +631,15 @@ pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.
     } else {
         try w.print("{d} subagent prompts may not have reached the model.", .{count});
     }
+}
+
+/// Formats and writes the resume handoff line once for a close-signal exit
+/// handled by the main event loop (`presentCloseSignalExit`, R1.8, UI-7.1).
+/// Best-effort: a terminal that already hung up (`SIGHUP`) ignores write errors
+/// and never blocks.
+pub fn emitCloseSignalResumeLine(resume_line: ?[]const u8) void {
+    if (resume_line) |line| keepExitResumeLine(line);
+    writeExitLines();
 }
 
 /// Runs after the winning close saved and stopped the children. A signal is
@@ -2264,6 +2276,16 @@ test "shutdownCleanupRow erases stale activity rows while preserving streamed co
     shell.committed_frame_layout.tool_activity_row = 19;
     try std.testing.expectEqual(@as(u16, 19), shutdownCleanupRow(&shell));
     shell.committed_frame_layout.tool_activity_row = null;
+
+    // 4. Async-signal-safe fallback restore pops Kitty keyboard stack BEFORE
+    //    leaving alternate screen and wraps DECOM reset in DECSC/DECRC.
+    for ([_][]const u8{ abnormal_exit_restore, progress_abnormal_exit_restore }) |seq| {
+        const pop = std.mem.find(u8, seq, "\x1b[<u") orelse return error.TestUnexpectedResult;
+        const leave_alt = std.mem.find(u8, seq, "\x1b[?1049l") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(pop < leave_alt);
+        try std.testing.expect(std.mem.find(u8, seq, "\x1b7\x1b[?6l\x1b8") != null);
+    }
+    try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b7\x1b[?6l\x1b8") != null);
 }
 
 test "lifecycle terminal writer updates bytes metrics and shadow" {

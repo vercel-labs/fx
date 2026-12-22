@@ -423,6 +423,13 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
         reportCrashReport(deps, report);
         return err;
     };
+    if (comptime !cooperative and @hasDecl(App, "hasPendingCloseSignal") and @hasDecl(App, "presentCloseSignalExit")) {
+        if (app.hasPendingCloseSignal()) {
+            app_needs_deinit = false;
+            app.presentCloseSignalExit();
+            return .returned;
+        }
+    }
     var relaunch_request: ?auto_upgrade.RelaunchRequest = if (comptime cooperative)
         null
     else if (comptime @hasDecl(App, "takeUpgradeRelaunchRequest"))
