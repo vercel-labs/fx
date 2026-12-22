@@ -58,6 +58,12 @@ pub fn build(b: *std.Build) void {
         "strip",
         "Strip the fx executable's symbols (default: on outside Debug and ThreadSanitizer builds)",
     ) orelse (optimize != .debug and !sanitize_thread);
+    // The nightly coverage map's build (src/coverage_runtime.zig).
+    const coverage_dir = b.option(
+        []const u8,
+        "coverage",
+        "Record which code each fx process or libfx addon runs, into this folder",
+    );
 
     const git_commit = readGitCommit(b);
     const build_number = readBuildNumber(b);
@@ -129,6 +135,9 @@ pub fn build(b: *std.Build) void {
 
     attachColdBlobs(b, exe.root_module);
     attachProtocol(b, exe.root_module);
+    if (coverage_dir) |dir| {
+        attachCoverage(b, exe, target, optimize, dir, null);
+    }
     b.installArtifact(exe);
 
     // A single-threaded build that reaches the gateway's cancel watcher must
@@ -273,29 +282,42 @@ pub fn build(b: *std.Build) void {
         "fuzz",
         "Replay the fuzz targets' saved inputs; add --fuzz=N to search N new inputs",
     );
-    const fuzz_root = b.createModule(.{
-        .root_source_file = b.path("src/fuzz_targets.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    attachColdBlobs(b, fuzz_root);
-    attachProtocol(b, fuzz_root);
-    fuzz_root.addImport("build_options", build_options.createModule());
-    fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
-    fuzz_root.addImport("fuzz_seed", fuzz_seed);
-    fuzz_root.addImport("session_manager", session_manager);
-    fuzz_root.addImport("test_paths", test_paths_module);
+    const build_options_module = build_options.createModule();
+    const fuzz_root = createFuzzFxRoot(b, target, optimize, build_options_module, fuzz_corpus, fuzz_seed, session_manager, test_paths_module);
     addFuzzStep(b, fuzz_step, fuzz_corpora, fuzz_target, .{
         .fx = fuzz_root,
         .session_manager = session_manager,
     });
 
+    // Nightly coverage measurement builds one test executable per fuzz module
+    // (fx and session_manager) with the coverage recorder linked in and a
+    // runtime `--test-filter` runner, so every fuzz target replays its saved
+    // corpus in normal test mode without recompiling or linking libfuzzer.
+    const fuzz_coverage_step = b.step(
+        "install-fuzz-coverage",
+        "Install the coverage-instrumented fuzz replay test binaries",
+    );
+    const fuzz_coverage_session_manager = sessionManagerModule(b, target, optimize, null, false, fuzz_corpora);
+    const fuzz_coverage_fx_root = createFuzzFxRoot(
+        b,
+        target,
+        optimize,
+        build_options_module,
+        fuzz_corpus,
+        fuzz_seed,
+        session_manager,
+        test_paths_module,
+    );
+    addFuzzCoverageStep(b, fuzz_coverage_step, fuzz_corpora, .{
+        .fx = fuzz_coverage_fx_root,
+        .session_manager = fuzz_coverage_session_manager,
+    }, target, optimize, coverage_dir);
+
     if (wasm_surface != .none) {
         addWasmArtifact(b, wasm_surface, git_commit, app_version, update_channel, libfx_symbols);
     }
     if (napi_surface != .none) {
-        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel, libfx_symbols);
+        addNapiArtifact(b, napi_surface, target, git_commit, app_version, update_channel, libfx_symbols, coverage_dir);
     }
 
     // --- file_index search benchmark ---
@@ -654,6 +676,28 @@ fn addWasmArtifact(
 /// scripts/pgso/addon.py makes it smaller with a profile, not with ReleaseSmall.
 const napi_optimize: std.lang.Optimize = .safe;
 
+fn attachCoverage(
+    b: *std.Build,
+    compile: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    coverage_dir: []const u8,
+    pic: ?bool,
+) void {
+    const coverage_options = b.addOptions();
+    coverage_options.addOption([]const u8, "dir", coverage_dir);
+    const coverage_runtime = b.createModule(.{
+        .root_source_file = b.path("src/coverage_runtime.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .pic = pic,
+    });
+    coverage_runtime.addImport("coverage_options", coverage_options.createModule());
+    compile.sanitize_coverage_trace_pc_guard = true;
+    compile.root_module.addObject(b.addObject(.{ .name = "coverage_runtime", .root_module = coverage_runtime }));
+}
+
 fn addNapiArtifact(
     b: *std.Build,
     surface: NapiSurface,
@@ -662,6 +706,7 @@ fn addNapiArtifact(
     app_version: []const u8,
     update_channel: UpdateChannel,
     keep_symbols: bool,
+    coverage_dir: ?[]const u8,
 ) void {
     const napi_options = b.addOptions();
     napi_options.addOption([]const u8, "git_commit", git_commit);
@@ -677,6 +722,7 @@ fn addNapiArtifact(
     // libfx agents run only the host's tools, so the addon leaves fx's out.
     napi_options.addOption(bool, "builtin_tools", false);
     napi_options.addOption(bool, "libfx_kernel", true);
+    napi_options.addOption(bool, "coverage", coverage_dir != null);
     napi_options.addOption([]const u8, "google_oauth_client_secret", "");
 
     const root = switch (surface) {
@@ -702,7 +748,7 @@ fn addNapiArtifact(
             .omit_frame_pointer = false,
             .unwind_tables = .none,
             .error_tracing = false,
-            .strip = !keep_symbols,
+            .strip = !keep_symbols and coverage_dir == null,
         }),
     });
     lib.root_module.addImport("build_options", napi_options.createModule());
@@ -722,6 +768,9 @@ fn addNapiArtifact(
     lib.linker_allow_shlib_undefined = true;
     attachColdBlobs(b, lib.root_module);
     attachProtocol(b, lib.root_module);
+    if (coverage_dir) |dir| {
+        attachCoverage(b, lib, target, napi_optimize, dir, true);
+    }
 
     const install = b.addInstallArtifact(lib, .{ .dest_sub_path = "libfx.node" });
     const step = b.step("libfx-napi", "Build the libfx Node-API core addon");
@@ -1088,6 +1137,81 @@ fn addFuzzStep(
             .use_llvm = true,
         });
         step.dependOn(&runTests(b, tests).step);
+    }
+}
+
+fn createFuzzFxRoot(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    build_options_module: *std.Build.Module,
+    fuzz_corpus: *std.Build.Module,
+    fuzz_seed: *std.Build.Module,
+    session_manager: *std.Build.Module,
+    test_paths_module: *std.Build.Module,
+) *std.Build.Module {
+    const fuzz_root = b.createModule(.{
+        .root_source_file = b.path("src/fuzz_targets.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    attachColdBlobs(b, fuzz_root);
+    attachProtocol(b, fuzz_root);
+    fuzz_root.addImport("build_options", build_options_module);
+    fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
+    fuzz_root.addImport("fuzz_seed", fuzz_seed);
+    fuzz_root.addImport("session_manager", session_manager);
+    fuzz_root.addImport("test_paths", test_paths_module);
+    return fuzz_root;
+}
+
+/// Installs one coverage-instrumented test binary per fuzz module
+/// (`fuzz-coverage-fx` and `fuzz-coverage-session-manager`) with
+/// `src/coverage_test_runner.zig` so `scripts/coverage_map.py` can replay each
+/// fuzz target's saved corpus individually via `--test-filter`.
+fn addFuzzCoverageStep(
+    b: *std.Build,
+    step: *std.Build.Step,
+    corpora: []const FuzzCorpus,
+    roots: FuzzRoots,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    coverage_dir: ?[]const u8,
+) void {
+    var fx_filters: std.ArrayList([]const u8) = .empty;
+    var session_manager_filters: std.ArrayList([]const u8) = .empty;
+    for (corpora) |corpus| {
+        const filters = switch (corpus.target.module) {
+            .fx => &fx_filters,
+            .session_manager => &session_manager_filters,
+        };
+        filters.append(b.allocator, corpus.target.@"test") catch |err|
+            std.process.fatal("could not collect the fuzz coverage tests: {t}", .{err});
+    }
+
+    const binaries = [_]struct {
+        name: []const u8,
+        root: *std.Build.Module,
+        filters: []const []const u8,
+    }{
+        .{ .name = "fuzz-coverage-fx", .root = roots.fx, .filters = fx_filters.items },
+        .{ .name = "fuzz-coverage-session-manager", .root = roots.session_manager, .filters = session_manager_filters.items },
+    };
+    for (binaries) |binary| {
+        if (binary.filters.len == 0) continue;
+        const tests = b.addTest(.{
+            .name = binary.name,
+            .root_module = binary.root,
+            .filters = binary.filters,
+            .test_runner = .{ .path = b.path("src/coverage_test_runner.zig"), .mode = .simple },
+            .use_llvm = true,
+        });
+        if (coverage_dir) |dir| {
+            attachCoverage(b, tests, target, optimize, dir, null);
+        }
+        const install = b.addInstallArtifact(tests, .{ .dest_sub_path = binary.name });
+        step.dependOn(&install.step);
     }
 }
 

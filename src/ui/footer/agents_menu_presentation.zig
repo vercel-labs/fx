@@ -64,7 +64,8 @@ fn parentRow(rows: []const AgentsMenuRow, index: usize) usize {
 }
 const column_gap: usize = 2;
 const branch_width: usize = 2;
-/// The widest state, "needs approval".
+/// Contested column caps while competing for room with the title; visible
+/// columns expand past these into leftover width in `Columns.of`.
 const max_state_width: usize = 14;
 const max_name_width: usize = 22;
 const max_profile_width: usize = 16;
@@ -144,42 +145,58 @@ const Columns = struct {
     model: usize,
 
     /// Every column as wide as its widest value in `projection`, in `width`
-    /// columns after `indent`. A title too long for its room is cut, and a
-    /// narrow terminal leaves out the profile, then the model, so the name,
-    /// title, and state always fit.
+    /// columns after `indent`. When columns compete for room with the title,
+    /// the non-title columns stay within `max_*_width`, and a narrow terminal
+    /// leaves out the profile, then the model, so the name, title, and state
+    /// always fit. Any room left after the title expands visible capped columns
+    /// back toward their natural width in state, name, model, profile order.
     fn of(projection: AgentsMenuProjection, width: usize, indent: usize) Columns {
-        var name: usize = 0;
-        var title: usize = 0;
-        var state: usize = 0;
-        var profile: usize = 0;
-        var model: usize = 0;
+        var full_name: usize = 0;
+        var full_title: usize = 0;
+        var full_state: usize = 0;
+        var full_profile: usize = 0;
+        var full_model: usize = 0;
         for (projection.rows) |row| {
             const branch = branchWidth(row);
-            name = @max(name, branch + row_text.terminalSafeSingleLineWidth(row.name));
-            title = @max(title, row_text.terminalSafeSingleLineWidth(titleOf(row)));
-            state = @max(state, row_text.terminalSafeSingleLineWidth(row.state));
-            profile = @max(profile, row_text.terminalSafeSingleLineWidth(row.profile));
+            full_name = @max(full_name, branch + row_text.terminalSafeSingleLineWidth(row.name));
+            full_title = @max(full_title, row_text.terminalSafeSingleLineWidth(titleOf(row)));
+            full_state = @max(full_state, row_text.terminalSafeSingleLineWidth(row.state));
+            full_profile = @max(full_profile, row_text.terminalSafeSingleLineWidth(row.profile));
             var model_buf: [model_label_bytes]u8 = undefined;
-            model = @max(model, row_text.terminalSafeSingleLineWidth(detailColumnLabel(row, &model_buf)));
+            full_model = @max(full_model, row_text.terminalSafeSingleLineWidth(detailColumnLabel(row, &model_buf)));
         }
-        name = @min(name, max_name_width);
-        state = @min(state, max_state_width);
-        profile = @min(profile, max_profile_width);
-        model = @min(model, max_model_width);
+        var name: usize = @min(full_name, max_name_width);
+        var state: usize = @min(full_state, max_state_width);
+        var profile: usize = @min(full_profile, max_profile_width);
+        var model: usize = @min(full_model, max_model_width);
 
         // One column stays free at the right edge, as in the session list.
         const fixed = indent + name + column_gap + column_gap + state;
         const room = (width -| 1) -| fixed;
-        const title_floor = @min(title, min_title_width);
+        const title_floor = @min(full_title, min_title_width);
         if (room < title_floor + columnRoom(profile) + columnRoom(model)) profile = 0;
         if (room < title_floor + columnRoom(profile) + columnRoom(model)) model = 0;
+        const extras = columnRoom(profile) + columnRoom(model);
+        const title = @min(full_title, room -| extras);
+        var slack = room -| (title + extras);
+        grow(&state, full_state, &slack);
+        grow(&name, full_name, &slack);
+        grow(&model, full_model, &slack);
+        grow(&profile, full_profile, &slack);
         return .{
             .name = name,
-            .title = @min(title, room -| (columnRoom(profile) + columnRoom(model))),
+            .title = title,
             .state = state,
             .profile = profile,
             .model = model,
         };
+    }
+
+    fn grow(current: *usize, natural: usize, slack: *usize) void {
+        if (current.* == 0 or slack.* == 0) return;
+        const extra = @min(natural -| current.*, slack.*);
+        current.* += extra;
+        slack.* -= extra;
     }
 
     /// A column `width` wide and the gap before it.
@@ -965,4 +982,56 @@ test "monitor switcher: presentation renders combined heading, aligned monitor r
     try std.testing.expect(std.mem.find(u8, mon_hints[0], "enter switch") == null);
     const mon_search_hints = hintVariants(only_mon);
     try std.testing.expect(std.mem.find(u8, mon_search_hints[0], "esc clear") != null);
+}
+
+test "the agent list expands capped columns into leftover width while keeping a one-column right margin" {
+    const team = [_]AgentsMenuRow{
+        .{ .name = "main", .title = "Fix the login bug", .state = "idle", .model = "example/model-alpha-beta-0123", .effort = "high" },
+        .{ .name = "worker-integration-audit", .subagent = true, .title = "Audit the parser rules", .state = "working 1h12m34s", .state_tone = .active, .model = "example/model-alpha-beta-0123", .effort = "high", .profile = "security-reviewer" },
+    };
+    for ([_]u16{ 118, 140 }) |width| {
+        try expectRows(.{ .rows = &team }, width, max_inline_rows, &.{
+            "  Agents 2",
+            "",
+            "  main                        Fix the login bug       idle              model-alpha-beta-0123 high",
+            "  └ worker-integration-audit  Audit the parser rules  working 1h12m34s  model-alpha-beta-0123 high  security-reviewer",
+        });
+    }
+
+    const with_monitor = [_]AgentsMenuRow{
+        .{ .name = "main", .title = "Fix auth", .state = "idle", .model = "example/model-alpha-beta-0123", .effort = "high" },
+        .{ .kind = .monitor, .name = "mon-1", .title = "CI check", .state = "watch", .state_tone = .active, .monitor_summary = "every 5m · until done · 4/100" },
+    };
+    try expectRows(.{ .rows = &with_monitor }, 80, max_inline_rows, &.{
+        "  Agents 1 · Monitors 1",
+        "",
+        "  main   Fix auth  idle   model-alpha-beta-0123 high",
+        "  mon-1  CI check  watch  every 5m · until done · 4/100",
+    });
+
+    const single = [_]AgentsMenuRow{
+        .{ .name = "main", .title = "Fix a bug!", .state = "idle", .model = "example/model-alpha-beta-0123", .effort = "high" },
+    };
+    try expectRows(.{ .rows = &single }, 53, 1, &.{"  main  Fix a bug!  idle  model-alpha-beta-0123 high"});
+    try expectRows(.{ .rows = &single }, 52, 1, &.{"  main  Fix a bug!  idle  model-alpha-beta-0123 hi…"});
+    try expectRows(.{ .rows = &single }, 51, 1, &.{"  main  Fix a bug!  idle  model-alpha-beta-0123 h…"});
+    try expectRows(.{ .rows = &single }, 50, 1, &.{"  main  Fix a bug!  idle"});
+}
+
+test "the agent list keeps caps while the title is cut, fills partial slack in priority order, and skips dropped columns" {
+    const crowded = [_]AgentsMenuRow{
+        .{ .name = "worker-integration-audit", .subagent = true, .title = "Audit the parser rules", .state = "working 1h12m34s", .state_tone = .active, .model = "example/model-alpha-beta-0123", .effort = "high", .profile = "security-reviewer" },
+    };
+    // Title is still cut (18 of 22), so capped columns do not take its room.
+    try expectRows(.{ .rows = &crowded }, 105, 1, &.{"  └ worker-integration-…  Audit the parser …  working 1h12m…  model-alpha-beta-0123 h…  security-review…"});
+    // Four leftover columns go to state (+2), then name (+2).
+    try expectRows(.{ .rows = &crowded }, 113, 1, &.{"  └ worker-integration-au…  Audit the parser rules  working 1h12m34s  model-alpha-beta-0123 h…  security-review…"});
+    // Seven leftover columns finish state (+2) and name (+4), then give one to model (+1).
+    try expectRows(.{ .rows = &crowded }, 116, 1, &.{"  └ worker-integration-audit  Audit the parser rules  working 1h12m34s  model-alpha-beta-0123 hi…  security-review…"});
+
+    // Dropping profile leaves room to finish the model without bringing back a truncated profile.
+    const dropped_profile = [_]AgentsMenuRow{
+        .{ .name = "main", .title = "Fix a bug!", .state = "idle", .model = "example/model-alpha-beta-0123", .effort = "high", .profile = "security-reviewer" },
+    };
+    try expectRows(.{ .rows = &dropped_profile }, 60, 1, &.{"  main  Fix a bug!  idle  model-alpha-beta-0123 high"});
 }

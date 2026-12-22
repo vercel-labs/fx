@@ -1867,15 +1867,15 @@ fn surfaceTestShell(rows: u16, cols: u16) TranscriptRuntime {
         .layout = .{
             .rows = rows,
             .cols = cols,
-            .content_bottom = rows -| 4,
-            .divider_top_row = rows -| 3,
-            .input_row = rows -| 2,
-            .divider_bottom_row = rows -| 1,
+            .content_bottom = @max(rows -| 4, 1),
+            .divider_top_row = @max(rows -| 3, 1),
+            .input_row = @max(rows -| 2, 1),
+            .divider_bottom_row = @max(rows -| 1, 1),
             .hint_row = rows,
         },
         .owned_top_row = 1,
         .viewport_top_row = 1,
-        .cursor_row = 10,
+        .cursor_row = @min(@as(u16, 10), rows),
         .cursor_col = 1,
     };
 }
@@ -2825,8 +2825,7 @@ test "surface footer parks the hidden cursor on the hint row under a prompt" {
         .{.{ .question = "Which way?", .options = &short_options, .markdown = true }},
         .{.{ .question = tall_question, .options = &tall_options, .markdown = true }},
     };
-    // fx refuses to start below 5 rows (`error.TerminalTooSmall`).
-    const sizes = [_][2]u16{ .{ 24, 80 }, .{ 12, 60 }, .{ 40, 120 }, .{ 7, 80 }, .{ 6, 60 }, .{ 5, 40 } };
+    const sizes = [_][2]u16{ .{ 24, 80 }, .{ 12, 60 }, .{ 40, 120 }, .{ 7, 80 }, .{ 6, 60 }, .{ 5, 40 }, .{ 4, 80 }, .{ 3, 60 }, .{ 2, 40 }, .{ 1, 20 } };
 
     for (&batches) |*batch| {
         var prompt = question_prompt.QuestionPrompt{};
@@ -2851,6 +2850,117 @@ test "surface footer parks the hidden cursor on the hint row under a prompt" {
     try std.testing.expect(try approval.syncRequest(alloc, .{ .label = "shell.run echo hidden cursor" }));
     for (sizes) |size| {
         try expectHiddenCursorOnLastFooterRow(alloc, size[0], size[1], approval.projection(), surfaceTestContext(&input));
+    }
+}
+
+test "surface footer keeps the Vercel team query and cursor in bounds at 1 to 4 rows" {
+    const auth_runtime = @import("../../core/auth/auth_runtime.zig");
+    const alloc = std.testing.allocator;
+    var approval = ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+
+    for ([_]u16{ 1, 2, 3, 4 }) |rows| {
+        var shell = surfaceTestShell(rows, 80);
+        defer shell.deinit(alloc);
+        shell.layout.content_bottom = 1;
+        shell.layout.divider_top_row = 1;
+        shell.layout.input_row = @min(rows, 2);
+        shell.layout.divider_bottom_row = @min(rows, 3);
+        shell.layout.hint_row = rows;
+        shell.cursor_row = 1;
+        var ctx = surfaceTestContext(&input);
+        ctx.auth_picker = auth_runtime.PickerView{
+            .active = true,
+            .available_sources = .empty,
+            .selected_choice = null,
+            .active_source = .fx_login,
+            .include_skip = false,
+            .stage = .change_team,
+            .fx_login_session_available = true,
+            .team_query = "play",
+        };
+        var metrics = Metrics{};
+        var force_redraw = false;
+        const reservation = try resolveSurfaceFooterReservation(
+            alloc,
+            &shell,
+            &force_redraw,
+            approval.projection(),
+            ctx,
+            currentSurfaceFooterTranscriptState(&shell),
+        );
+        var frame = try prepareSurfaceFooterFrameWithReservation(
+            alloc,
+            &shell,
+            &metrics,
+            &force_redraw,
+            approval.projection(),
+            ctx,
+            reservation,
+            FrameInvalidationSet.empty(),
+        );
+        defer frame.deinit(alloc);
+        try std.testing.expect(frame.composed.cursor.row >= 1 and frame.composed.cursor.row <= rows);
+        try std.testing.expect(frame.composed.cursor.col >= 1 and frame.composed.cursor.col <= 80);
+        if (rows >= 3) {
+            try std.testing.expectEqual(frame.paint.footer.picker_start, frame.composed.cursor.row);
+        }
+    }
+}
+
+test "surface footer renders menus and viewers at 1 to 4 rows with cursor in bounds" {
+    const wait_card = @import("../../core/agent/wait_card.zig");
+    const alloc = std.testing.allocator;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var card: wait_card.WaitCardPrompt = .{};
+    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
+    const reason = "Out of credits";
+    @memcpy(status.text.bytes[0..reason.len], reason);
+    status.text.len = reason.len;
+    _ = card.sync(1, status, "payer");
+
+    const Surface = enum { composer, slash, help, settings, statusline, wait_card, full_transcript };
+    for ([_]u16{ 1, 2, 3, 4 }) |rows| {
+        for ([_]Surface{ .composer, .slash, .help, .settings, .statusline, .wait_card, .full_transcript }) |surface| {
+            var shell = surfaceTestShell(rows, 80);
+            defer shell.deinit(alloc);
+            var ctx = surfaceTestContext(&input);
+            try input.textReplacementState().replace(alloc, if (surface == .slash) "/he" else "");
+            switch (surface) {
+                .composer, .slash => {},
+                .help => ctx.help_menu.active = true,
+                .settings => ctx.settings_menu.active = true,
+                .statusline => ctx.statusline_menu.active = true,
+                .wait_card => ctx.wait_card = &card,
+                .full_transcript => ctx.transcript_depth = .full,
+            }
+            var metrics = Metrics{};
+            var force_redraw = false;
+            const reservation = try resolveSurfaceFooterReservation(
+                alloc,
+                &shell,
+                &force_redraw,
+                null,
+                ctx,
+                currentSurfaceFooterTranscriptState(&shell),
+            );
+            var frame = try prepareSurfaceFooterFrameWithReservation(
+                alloc,
+                &shell,
+                &metrics,
+                &force_redraw,
+                null,
+                ctx,
+                reservation,
+                FrameInvalidationSet.empty(),
+            );
+            defer frame.deinit(alloc);
+            try std.testing.expect(frame.composed.cursor.row >= 1 and frame.composed.cursor.row <= rows);
+            try std.testing.expect(frame.composed.cursor.col >= 1 and frame.composed.cursor.col <= 80);
+        }
     }
 }
 

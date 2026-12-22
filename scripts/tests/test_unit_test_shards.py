@@ -1883,5 +1883,81 @@ class NamedModuleTestsTest(unittest.TestCase):
         self.assertFalse(set(tests) & set(shards.test_names()))
 
 
+class SplitGroupShardTests(unittest.TestCase):
+    def test_overlapping_test_names_stay_in_one_sub_shard_with_no_duplication(self) -> None:
+        names = {
+            "ui/resize_tests": [
+                "a dropped prefix preserves physical rows",
+                "a dropped prefix preserves physical rows control",
+                "case alpha",
+                "case beta",
+                "case gamma",
+                "case delta",
+            ],
+            "core/cli/surface": ["cli help", "cli version"],
+            "core/auth/store": ["saves token"],
+        }
+        files = {ns: len(ts) for ns, ts in names.items()}
+        self.assertEqual([], shards.problems(files, 5, names, {}, splits={"ui/resize_tests": 3}))
+        plan_filters = shards.filter_plan(names, 5, {}, {"ui/resize_tests": 3})
+        self.assertEqual(5, len(plan_filters))
+        # The shorter name matches both overlapping tests, so the redundant longer
+        # filter is omitted and both tests run in the same sub-shard.
+        resize_shards = plan_filters[2:]
+        matching = [
+            idx
+            for idx, flt in enumerate(resize_shards)
+            if any(f in "ui.resize_tests.test.a dropped prefix preserves physical rows control" for f in flt)
+        ]
+        self.assertEqual(1, len(matching))
+
+    def test_invalid_split_arguments_fail_with_usage_error(self) -> None:
+        for bad in (
+            ["unit_test_shards", "filters", "0", "4", "--split"],
+            ["unit_test_shards", "filters", "0", "4", "--split", "ui/resize_tests"],
+            ["unit_test_shards", "filters", "0", "4", "--split", "ui/resize_tests:1"],
+            ["unit_test_shards", "filters", "0", "4", "--split", "ui/resize_tests:4"],
+            ["unit_test_shards", "filters", "0", "6", "--split", "ui/resize_tests:2", "--split", "ui/resize_tests:2"],
+        ):
+            with self.subTest(bad=bad), redirect_stderr(io.StringIO()):
+                self.assertEqual(2, shards.main(bad))
+
+    def test_the_real_tsan_split_runs_the_exact_same_tests_as_unsplit_shards(self) -> None:
+        names = shards.test_names()
+        files = {ns: len(ts) for ns, ts in names.items()}
+        weights = shards.read_weights()
+        splits = {"ui/resize_tests": 4}
+        self.assertEqual([], shards.problems(files, 13, names, weights, splits=splits))
+
+        all_tests = {shards.test_name_prefix(ns) + desc for ns, ts in names.items() for desc in ts}
+        unsplit = shards.filter_plan(names, 8, weights)
+        split = shards.filter_plan(names, 13, weights, splits)
+
+        def collect(shard_filters: list[list[str]]) -> list[str]:
+            found = []
+            for flt in shard_filters:
+                found.extend(t for t in all_tests if any(f in t for f in flt))
+            return found
+
+        before = collect(unsplit)
+        after = collect(split)
+        self.assertEqual(len(all_tests), len(before))
+        self.assertEqual(len(all_tests), len(after))
+        self.assertEqual(set(before), set(after))
+
+    def test_pr_and_nightly_tsan_jobs_match_the_13_shard_resize_split(self) -> None:
+        for rel in (".github/workflows/pr.yml", ".github/workflows/nightly.yml"):
+            with self.subTest(rel=rel):
+                job = workflow_job(without_yaml_comments((REPO_ROOT / rel).read_text(encoding="utf-8")), "tsan")
+                self.assertIn("UNIT_SHARD_COUNT: 13", job)
+                self.assertIn(
+                    'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" --split ui/resize_tests:4 > "$filters_file"',
+                    job,
+                )
+                for idx in range(13):
+                    self.assertIn(f'"{idx + 1}/13"', job)
+                self.assertIn('"other builds"', job)
+
+
 if __name__ == "__main__":
     unittest.main()

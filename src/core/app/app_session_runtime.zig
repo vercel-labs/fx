@@ -6391,12 +6391,18 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal_input_runtime.paste_events_enabled
             else
                 true;
+            const resume_cursor = if (comptime @hasField(App, "terminal_input_runtime") and
+                @hasField(@FieldType(App, "terminal_input_runtime"), "terminal_launch_cursor"))
+                &app.terminal_input_runtime.terminal_launch_cursor
+            else
+                null;
             return app_lifecycle.suspendToJobControl(
                 &app.terminal,
                 &app.shell,
                 &app.metrics,
                 footer_rows,
                 paste_events_enabled,
+                resume_cursor,
             );
         }
 

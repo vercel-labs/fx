@@ -941,38 +941,98 @@ fn fileMutationAuthorizationMayUseAutoReview(
         !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets);
 }
 
+/// Out of memory is returned: a check lost to it would let a guidance file skip the review.
 fn fileMutationAuthorizationMayBypassAutoReview(
+    arena: Allocator,
     input: Input,
     authorization: file_mutation_contract.FileExecutionAuthorization,
-) bool {
+) !bool {
     const prepared = authorization.prepared orelse return false;
     const intent = authorization.approval_intent orelse return false;
     const target_path = authorization.policy_targets.canonical_target_path;
     const target_is_reversible = accessScope(input).contains(target_path) or
         std.meta.activeTag(prepared.preimage) == .absent;
-    return intent == .mutation and
-        !authorization.read_disclosure_required and
-        target_is_reversible and
-        !sensitiveAutoWriteTarget(target_path) and
-        !fileMutationTargetsContainConfiguredAsk(authorization.policy_targets);
+    // The path as written can name a sensitive place that a symlinked parent folder hides from the canonical path.
+    var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const written = pathing.fileTargetWrittenPath(input.workspace_root, authorization.input.path(), &written_path_scratch) catch null;
+    if (intent != .mutation or
+        authorization.read_disclosure_required or
+        !target_is_reversible or
+        sensitiveAutoWriteTarget(target_path) or
+        (if (written) |path| sensitiveAutoWriteTarget(path) else false) or
+        fileMutationTargetsContainConfiguredAsk(authorization.policy_targets))
+    {
+        return false;
+    }
+    return !try control_file_targets.guidesAgent(arena, written, target_path);
 }
 
-/// Whether a new file at `path` needs the reviewer even inside the workspace. Names compare without case, because on
+/// Whether a change at `path` needs the reviewer even when the file is new or inside the workspace: a file a shell,
+/// git, sshd, fx, or the OS at login reads at a later start or exit and acts on, such as a startup or logout file, a
+/// git config or hook, or a project's MCP servers or agent profiles. Names compare without ASCII case, because on
 /// macOS a name that differs only in case can be the same file.
 fn sensitiveAutoWriteTarget(path: []const u8) bool {
-    return pathContainsComponentSequence(path, &.{ ".git", "hooks" }) or
-        pathContainsComponentSequence(path, &.{ ".git", "config" }) or
-        pathContainsComponentSequence(path, &.{ ".git", "config.worktree" }) or
-        pathContainsComponentSequence(path, &.{ ".ssh", "authorized_keys" }) or
-        pathContainsComponentSequence(path, &.{ ".ssh", "config" }) or
+    return gitPrivateTarget(path) or
+        pathContainsComponentSequence(path, &.{".gitconfig"}) or
+        pathContainsComponentSequence(path, &.{ ".config", "git" }) or
+        pathContainsComponentSequence(path, &.{".ssh"}) or
         pathContainsComponentSequence(path, &.{ "Library", "LaunchAgents" }) or
         pathContainsComponentSequence(path, &.{ "Library", "LaunchDaemons" }) or
         pathContainsComponentSequence(path, &.{ ".config", "autostart" }) or
-        pathContainsComponentSequence(path, &.{ ".config", "fish", "config.fish" }) or
-        pathContainsComponentSequence(path, &.{".zshrc"}) or
-        pathContainsComponentSequence(path, &.{".bashrc"}) or
-        pathContainsComponentSequence(path, &.{".bash_profile"}) or
-        pathContainsComponentSequence(path, &.{".profile"});
+        pathContainsComponentSequence(path, &.{ ".config", "fish" }) or
+        pathContainsComponentSequence(path, &.{ ".fx", "mcp.json" }) or
+        pathContainsComponentSequence(path, &.{ ".fx", "agents" }) or
+        std.ascii.eqlIgnoreCase(std.Io.Dir.path.basename(path), ".mcp.json") or
+        pathHasShellStartOrExitFileComponent(path);
+}
+
+/// Whether `path` is inside a git folder and is a hook there or a config git reads: `hooks/...`, `config`, or
+/// `config.worktree`, also for submodules and linked worktrees. A bare repository's `<name>.git` folder counts only
+/// when the next component is one of git's own entries (`hooks`, `config`, `config.worktree`, `worktrees`, `modules`),
+/// so a normal clone named `<name>.git` keeps nested source files such as `src/hooks/` off this path.
+fn gitPrivateTarget(path: []const u8) bool {
+    var inside_git = false;
+    var after_bare_name = false;
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |component| {
+        if (after_bare_name) {
+            after_bare_name = false;
+            for ([_][]const u8{ "hooks", "config", "config.worktree", "worktrees", "modules" }) |entry| {
+                if (std.ascii.eqlIgnoreCase(component, entry)) inside_git = true;
+            }
+        }
+        if (inside_git and std.ascii.eqlIgnoreCase(component, "hooks")) return true;
+        if (std.ascii.eqlIgnoreCase(component, ".git")) {
+            inside_git = true;
+        } else if (!inside_git and endsWithIgnoreCase(component, ".git")) {
+            after_bare_name = true;
+        }
+    }
+    if (!inside_git) return false;
+    const name = std.Io.Dir.path.basename(path);
+    return std.ascii.eqlIgnoreCase(name, "config") or std.ascii.eqlIgnoreCase(name, "config.worktree");
+}
+
+fn endsWithIgnoreCase(text: []const u8, suffix: []const u8) bool {
+    return text.len >= suffix.len and std.ascii.eqlIgnoreCase(text[text.len - suffix.len ..], suffix);
+}
+
+/// Files a login shell runs when it exits: the person's own terminals, and zsh's also after a command fx runs without
+/// the shell snapshot (`zsh -l -i -c`). They stay out of `shell_snapshot.zig`'s startup lists, so changing one does
+/// not change the snapshot fingerprint.
+const shell_exit_file_names = [_][]const u8{ ".zlogout", ".bash_logout" };
+
+/// Whether any component of `path` names a bash or zsh user startup file (`shell_snapshot.zig` owns those names) or
+/// a logout file.
+fn pathHasShellStartOrExitFileComponent(path: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |component| {
+        if (shell_snapshot.isUserStartupFileName(component)) return true;
+        for (shell_exit_file_names) |name| {
+            if (std.ascii.eqlIgnoreCase(component, name)) return true;
+        }
+    }
+    return false;
 }
 
 fn pathContainsComponentSequence(
@@ -1908,7 +1968,7 @@ fn resolveFileMutationPreflightAdmission(
                 break :blk .{ .resolved = try exactOnceFileMutationOutcome(arena, call.name, authorization) };
             }
             if (permission_mode == .auto and
-                fileMutationAuthorizationMayBypassAutoReview(input, authorization))
+                try fileMutationAuthorizationMayBypassAutoReview(arena, input, authorization))
             {
                 break :blk .{ .resolved = try exactOnceFileMutationOutcome(arena, call.name, authorization) };
             }
@@ -2505,22 +2565,11 @@ fn requestPermissionOutcomeResolved(
                 else => null,
             };
             if (cmd_ctx) |resolved_cmd| {
-                if (resolved_cmd.monitor_kind != .none) {
-                    var base_cmd = resolved_cmd;
-                    base_cmd.monitor_kind = .none;
-                    base_cmd.monitor_every = null;
-                    const base_key = commandStateKeyForContext(arena, base_cmd) catch |err| switch (err) {
-                        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-                        else => null,
+                if (try savedRunDeny(arena, state.*, resolved_cmd)) {
+                    return .{
+                        .decision = .policy_denied,
+                        .denial_reason = .policy_denied,
                     };
-                    if (base_key) |resolved_base| {
-                        if (session_permission_state.decide(state.*, resolved_base) == .deny) {
-                            return .{
-                                .decision = .policy_denied,
-                                .denial_reason = .policy_denied,
-                            };
-                        }
-                    }
                 }
             }
         }
@@ -2549,8 +2598,10 @@ fn requestPermissionOutcomeResolved(
                 .denial_reason = .policy_denied,
             },
             .allow => {
-                // A hook that asks for a person overrides a saved approval.
-                if (hook_permission != .ask) return bindVisionPathExecutionAuthority(
+                // A hook that asks for a person overrides a saved approval,
+                // and a reload reads startup files the approval did not see,
+                // as for a grant (`grants_apply`).
+                if (hook_permission != .ask and grants_apply) return bindVisionPathExecutionAuthority(
                     try permissionOutcomeForDecision(
                         input,
                         arena,
@@ -3164,6 +3215,44 @@ fn requestFileMutationPermissionOutcome(
 }
 
 pub fn requestPreparedFileMutationPermissionOutcome(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    prepared: *PreparedFileMutationCall,
+    permission_mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+) !command_admission.PermissionOutcome {
+    // A root passes the session's saved rules as a provider: they are read
+    // here, as `requestPermissionOutcomeWithName` reads them, so a saved deny
+    // or allow decides a prepared change as it decides any other call.
+    if (input.session_permission_state == null) {
+        if (input.session_permission_state_provider) |provider| {
+            var snapshot = try provider.snapshot(arena);
+            defer snapshot.deinit(arena);
+            var resolved = input;
+            resolved.session_permission_state = &snapshot;
+            resolved.session_permission_state_provider = null;
+            return requestPreparedFileMutationPermissionOutcomeResolved(
+                resolved,
+                arena,
+                call,
+                prepared,
+                permission_mode,
+                local_grants,
+            );
+        }
+    }
+    return requestPreparedFileMutationPermissionOutcomeResolved(
+        input,
+        arena,
+        call,
+        prepared,
+        permission_mode,
+        local_grants,
+    );
+}
+
+fn requestPreparedFileMutationPermissionOutcomeResolved(
     input: Input,
     arena: Allocator,
     call: ToolCall,
@@ -4111,8 +4200,14 @@ fn commandStateIdentity(
     arena: Allocator,
     command: command_admission.CommandContext,
 ) ![]const u8 {
+    // Both modes name the shell profile, so a rule saved for one profile
+    // never covers a run whose startup files differ.
     const identity = switch (command.execution_mode) {
-        .captured => command.command,
+        .captured => try command_environment.permissionCommandIdentity(
+            arena,
+            command.environment,
+            command.command,
+        ),
         .tty => try command_environment.ttyPermissionCommandIdentity(
             arena,
             command.environment,
@@ -4170,6 +4265,71 @@ pub fn commandStateKeyForContext(
         mode,
         @tagName(command.target_os),
     );
+}
+
+/// `command` keyed by the command text alone, with no profile: how fx keyed a
+/// captured run in a clean or user profile before saved rules named the
+/// profile, and the key a remembered deny saves under now, so it refuses the
+/// command in every profile (`PreparedPermissionStateAction.deny_key`). Null
+/// when the run's key never named a profile. A rule under this key cannot tell
+/// which profile it was given for, so only its deny decides (`RULES.md` R3.5).
+fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_admission.CommandContext {
+    if (command.execution_mode != .captured) return null;
+    return switch (command.environment) {
+        .clean, .user => blk: {
+            var unprofiled = command;
+            unprofiled.environment = .legacy;
+            break :blk unprofiled;
+        },
+        .legacy, .workspace_clean => null,
+    };
+}
+
+/// Whether `state` holds a saved deny for `command`, under its key or under
+/// its key with no profile, which rules saved before keys named the shell
+/// profile and remembered denies have (`unprofiledCommandContext`). A command
+/// with no key, such as one too long to name, has no saved rule, as in
+/// admission.
+fn savedCommandDeny(
+    arena: Allocator,
+    state: session_permission_state.State,
+    command: command_admission.CommandContext,
+) Allocator.Error!bool {
+    if (try savedDenyUnder(arena, state, command)) return true;
+    const unprofiled = unprofiledCommandContext(command) orelse return false;
+    return savedDenyUnder(arena, state, unprofiled);
+}
+
+/// Whether `state` holds a saved deny for the run `command`. A monitor's run is
+/// checked under its plain-run key first, so a saved deny on the underlying
+/// shell command stops it, then under its own key; each key also as a rule
+/// saved before keys named the shell profile has it, and as a remembered deny,
+/// which names no profile (`PreparedPermissionStateAction.keyFor`). Admission
+/// and a scheduled monitor's recheck both decide with it, so deny wins on both.
+pub fn savedRunDeny(
+    arena: Allocator,
+    state: session_permission_state.State,
+    command: command_admission.CommandContext,
+) Allocator.Error!bool {
+    if (command.monitor_kind != .none) {
+        var plain = command;
+        plain.monitor_kind = .none;
+        plain.monitor_every = null;
+        if (try savedCommandDeny(arena, state, plain)) return true;
+    }
+    return savedCommandDeny(arena, state, command);
+}
+
+fn savedDenyUnder(
+    arena: Allocator,
+    state: session_permission_state.State,
+    command: command_admission.CommandContext,
+) Allocator.Error!bool {
+    const key = commandStateKeyForContext(arena, command) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        else => return false,
+    };
+    return session_permission_state.decide(state, key) == .deny;
 }
 
 fn structuredToolStateKey(
@@ -4378,7 +4538,16 @@ fn commandPermissionIdentityForContext(
 
 pub const PreparedPermissionStateAction = struct {
     key: session_permission_state.RuleKey,
+    /// The key a remembered deny saves under. For a captured command run in a
+    /// clean or user profile it names no profile, so the deny refuses the
+    /// command in every profile and with any login shell (`savedCommandDeny`);
+    /// an allow stays bound to the profile it was given for.
+    deny_key: session_permission_state.RuleKey,
     display_identity: []const u8,
+
+    pub fn keyFor(self: PreparedPermissionStateAction, decision: session_permission_state.Decision) session_permission_state.RuleKey {
+        return if (decision == .deny) self.deny_key else self.key;
+    }
 };
 
 pub fn preparePermissionStateAction(
@@ -4388,8 +4557,15 @@ pub fn preparePermissionStateAction(
 ) !PreparedPermissionStateAction {
     if (!file_mutation_contract.isToolName(call.name)) {
         const request = try interactivePermissionRequest(input, arena, call, null);
+        const key = try permissionStateKeyForCall(input, arena, call);
+        const deny_key = if (builtin_tools_built and try isRunCommandCall(input, arena, call)) deny: {
+            const command = try runCommandContext(input, arena, call);
+            const unprofiled = unprofiledCommandContext(command) orelse break :deny key;
+            break :deny try commandStateKeyForContext(arena, unprofiled);
+        } else key;
         return .{
-            .key = try permissionStateKeyForCall(input, arena, call),
+            .key = key,
+            .deny_key = deny_key,
             .display_identity = try arena.dupe(u8, request.label),
         };
     }
@@ -4422,8 +4598,10 @@ pub fn preparePermissionStateAction(
     };
     const prepared = authorization.prepared orelse
         return error.PermissionStatePreparationFailed;
+    const key = try permissionStateKeyForPreparedFileMutation(arena, prepared);
     return .{
-        .key = try permissionStateKeyForPreparedFileMutation(arena, prepared),
+        .key = key,
+        .deny_key = key,
         .display_identity = try filePermissionStateDisplay(arena, prepared),
     };
 }
@@ -4522,7 +4700,8 @@ fn interactivePermissionRequest(
                 .amendment_allowed = true,
             };
         }
-        const label = switch (if (experiment_build.included) context.monitor_kind else command_environment.MonitorKind.none) {
+        const monitor_kind = if (experiment_build.included) context.monitor_kind else command_environment.MonitorKind.none;
+        const label = switch (monitor_kind) {
             .none => try tool_presentation.formatRunCommandPermissionLabel(
                 arena,
                 context.command,
@@ -4540,6 +4719,11 @@ fn interactivePermissionRequest(
                 context.command,
             ),
             .amendment_allowed = true,
+            // Only a plain run's label ends with fx's risk note.
+            .risk_note = if (monitor_kind == .none)
+                try tool_presentation.commandApprovalRiskNote(arena, "shell", context.command)
+            else
+                null,
         };
     }
     if (experiment_build.included and builtin_tools_built and label_override == null and try isMonitorReminderStart(arena, call)) {
@@ -4566,12 +4750,13 @@ fn interactivePermissionRequest(
         break :blk encoded.bytes;
     } else null;
     const named = try tool_mcp_runtime.withToolName(input.mcp_runtime, arena, call);
+    const label: tool_presentation.PermissionLabel = if (label_override) |text|
+        .{ .text = text }
+    else
+        try tool_presentation.formatPermissionLabelWithRiskNote(arena, input.tool_registry, named);
     return .{
-        .label = label_override orelse try tool_presentation.formatPermissionLabel(
-            arena,
-            input.tool_registry,
-            named,
-        ),
+        .label = label.text,
+        .risk_note = label.risk_note,
         .tool_arguments_preview = tool_arguments_preview,
         .mcp_tool = permission_request.boundedMcpToolName(named.mcp_tool),
     };
@@ -4890,10 +5075,7 @@ fn commandPermissionTarget(
         arena,
         context,
     );
-    return arena.print(
-        "{s}::{s}",
-        .{ context.resolved_cwd, identity },
-    );
+    return permissions.commandTarget(arena, context.resolved_cwd, identity);
 }
 
 /// The shell epoch of the first target's grant, when every target has one;
@@ -10376,6 +10558,200 @@ test "session deny narrows configured command allow" {
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
 }
 
+test "a working folder whose name holds the target separator never changes the command a configured rule sees" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/x::npm test");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.prompter();
+
+    const odd_folder = ToolCall{
+        .id = "odd-folder",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch build.log\",\"cwd\":\"x::npm test\"}",
+    };
+    const workspace_folder = ToolCall{
+        .id = "workspace-folder",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch build.log\"}",
+    };
+
+    // An allow for another command does not cover this one because of the folder's name: the person is asked.
+    var allow_other = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("npm test*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_other };
+    _ = try requestPermissionOutcome(input, arena, odd_folder, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+
+    // A deny for the command holds in that folder as it does in the workspace.
+    var deny_touch = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("touch *"), .action = .deny }};
+    input.permission_rules = .{ .rules = &deny_touch };
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, odd_folder, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, workspace_folder, .ask, &.{})).decision);
+
+    // An allow for the command itself still runs it with no prompt, in that folder and in the workspace.
+    var allow_touch = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("touch *"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_touch };
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, odd_folder, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, workspace_folder, .ask, &.{})).decision);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+}
+
+test "a saved command allow covers only the shell profile and startup files it was saved for" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.prompter();
+    const clean_call = ToolCall{
+        .id = "saved-clean",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch saved.txt\",\"profile\":\"clean\"}",
+    };
+    const user_call = ToolCall{
+        .id = "saved-user",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch saved.txt\",\"profile\":\"user\"}",
+    };
+    const reload_call = ToolCall{
+        .id = "saved-reload",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch saved.txt\",\"profile\":\"clean\",\"reload\":true}",
+    };
+    const user_context = runCommandContext(input, arena, user_call) catch |err| switch (err) {
+        error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+        else => return err,
+    };
+
+    const Case = struct { call: ToolCall, prompts: bool };
+    const saved = struct {
+        fn state(state_alloc: Allocator, key: session_permission_state.RuleKey, decision: session_permission_state.Decision) !session_permission_state.State {
+            var empty: session_permission_state.State = .{};
+            defer empty.deinit(state_alloc);
+            var applied = try session_permission_state.apply(state_alloc, empty, .{ .set = .{
+                .key = key,
+                .display_identity = "touch saved.txt",
+                .decision = decision,
+                .expected_generation = null,
+            } });
+            return applied.takeApplied() orelse error.TestExpectedAppliedState;
+        }
+    };
+
+    // An allow saved for the clean profile approves only that run. The user
+    // profile loads startup files that can change what the command does, and
+    // a reload reads them again, so neither is the action the person allowed.
+    {
+        var state = try saved.state(alloc, try permissionStateKeyForCall(input, arena, clean_call), .allow);
+        defer state.deinit(alloc);
+        input.session_permission_state = &state;
+        for ([_]Case{
+            .{ .call = clean_call, .prompts = false },
+            .{ .call = user_call, .prompts = true },
+            .{ .call = reload_call, .prompts = true },
+        }) |case| {
+            const before = recording.calls;
+            _ = try requestPermissionOutcome(input, arena, case.call, .ask, &.{});
+            try std.testing.expectEqual(case.prompts, recording.calls != before);
+        }
+    }
+
+    // A rule saved before keys named the profile is keyed by the command text
+    // alone. Its allow no longer approves a profiled run, which asks again;
+    // its deny still refuses one.
+    var legacy_context = user_context;
+    legacy_context.environment = .legacy;
+    const legacy_key = try commandStateKeyForContext(arena, legacy_context);
+    {
+        var state = try saved.state(alloc, legacy_key, .allow);
+        defer state.deinit(alloc);
+        input.session_permission_state = &state;
+        const before = recording.calls;
+        _ = try requestPermissionOutcome(input, arena, user_call, .ask, &.{});
+        try std.testing.expect(recording.calls != before);
+    }
+    {
+        var state = try saved.state(alloc, legacy_key, .deny);
+        defer state.deinit(alloc);
+        input.session_permission_state = &state;
+        const before = recording.calls;
+        const denied = try requestPermissionOutcome(input, arena, user_call, .ask, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
+        try std.testing.expectEqual(before, recording.calls);
+    }
+}
+
+test "a remembered command deny refuses the command in every shell profile" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.prompter();
+    const user_call = ToolCall{
+        .id = "deny-user",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"profile\":\"user\"}",
+    };
+    const clean_call = ToolCall{
+        .id = "deny-clean",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"profile\":\"clean\"}",
+    };
+    const default_call = ToolCall{
+        .id = "deny-default",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch denied.txt\"}",
+    };
+    _ = runCommandContext(input, arena, user_call) catch |err| switch (err) {
+        error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+        else => return err,
+    };
+
+    // `/permissions remember deny shell ...` saves the key this action prepares for a deny.
+    const prepared = try preparePermissionStateAction(input, arena, user_call);
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = prepared.keyFor(.deny),
+        .display_identity = prepared.display_identity,
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+    defer state.deinit(alloc);
+    input.session_permission_state = &state;
+
+    // A deny wins in every profile, so the same command with another profile is refused too.
+    for ([_]ToolCall{ user_call, clean_call, default_call }) |call| {
+        const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+        std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision) catch |err| {
+            std.debug.print("call {s}\n", .{call.id});
+            return err;
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+}
+
 test "hook allow approves a shell call once with no prompt" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -11447,6 +11823,81 @@ test "hook ask prompts over a saved-session allow for a file change" {
     try std.testing.expect(authorization.prepared != null);
 }
 
+test "a prepared file change follows the saved session rules a root reads through its provider" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.disabled(),
+    );
+    input.workspace_root = workspace;
+    input.permission_prompter = recording.prompter();
+    const target_path = try std.Io.Dir.path.join(arena, &.{ workspace, "note.txt" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"content\":\"hello\\n\"}}",
+        .{target_path},
+    );
+    const call = ToolCall{
+        .id = "root-prepared-session-write",
+        .name = "write_file",
+        .arguments_json = arguments_json,
+    };
+    const identity = try preparePermissionStateAction(input, arena, call);
+
+    // A root's tool context passes the session's saved rules as a provider
+    // that admission reads when it decides, not as a loaded state
+    // (`tool_runtime.Context.admissionInput`).
+    const Saved = struct {
+        fn snapshot(raw: *anyopaque, snapshot_alloc: Allocator) anyerror!session_permission_state.State {
+            const saved: *const session_permission_state.State = @ptrCast(@alignCast(raw));
+            return session_permission_state.dupe(snapshot_alloc, saved.*);
+        }
+    };
+    for ([_]session_permission_state.Decision{ .deny, .allow }) |decision| {
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(alloc);
+        var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+            .key = identity.key,
+            .display_identity = identity.display_identity,
+            .decision = decision,
+            .expected_generation = null,
+        } });
+        var state = applied.takeApplied() orelse return error.TestExpectedAppliedState;
+        defer state.deinit(alloc);
+        var root_input = input;
+        root_input.session_permission_state = null;
+        root_input.session_permission_state_provider = .{ .context = &state, .snapshot_fn = Saved.snapshot };
+
+        var prepared = switch (try prepareFileMutationCall(arena, call, .{
+            .tool_registry = root_input.tool_registry,
+            .workspace_root = workspace,
+        })) {
+            .prepared => |value| value,
+            .tool_failure, .not_file_mutation => return error.TestExpectedPreparedFileMutation,
+        };
+        const prompts_before = recording.calls;
+        const outcome = try requestPreparedFileMutationPermissionOutcome(root_input, arena, call, &prepared, .ask, &.{});
+        // The saved rule decides the exact change, with no prompt, as it
+        // does for a subagent's prepared change and for an unprepared one.
+        try std.testing.expectEqual(prompts_before, recording.calls);
+        try std.testing.expectEqual(
+            if (decision == .deny) ToolPermissionDecision.policy_denied else ToolPermissionDecision.once,
+            outcome.decision,
+        );
+    }
+}
+
 test "hook allow approves a file change with no prompt" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -11638,6 +12089,150 @@ test "a new file at a sensitive target named in other case goes to the reviewer,
     const before_plain = fake.calls;
     _ = try requestPermissionOutcome(input, arena, .{ .id = "plain", .name = "write_file", .arguments_json = plain_args }, .auto, &.{});
     try std.testing.expectEqual(before_plain, fake.calls);
+}
+
+test "in auto mode a change to a startup, git config, MCP config, or agent guidance file goes to the reviewer, and other new files outside the workspace still do not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "workspace/.git/modules/sub", "workspace/.git/worktrees/side", "workspace/mirror.git", "home/.fx", "home/.config" }) |dir| {
+        try tmp.dir.createDirPath(io_mod.getIo(), dir);
+    }
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = workspace;
+
+    const Case = struct { root: []const u8, relative: []const u8, reviewed: bool };
+    const cases = [_]Case{
+        // Files a shell or git reads at its next start, new and outside the workspace.
+        .{ .root = home, .relative = ".zshenv", .reviewed = true },
+        .{ .root = home, .relative = ".zprofile", .reviewed = true },
+        .{ .root = home, .relative = ".ZLOGIN", .reviewed = true },
+        .{ .root = home, .relative = ".bash_login", .reviewed = true },
+        .{ .root = home, .relative = ".gitconfig", .reviewed = true },
+        .{ .root = home, .relative = ".config/git/config", .reviewed = true },
+        .{ .root = home, .relative = ".config/fish/conf.d/env.fish", .reviewed = true },
+        .{ .root = home, .relative = ".config/fish/functions/ls.fish", .reviewed = true },
+        .{ .root = home, .relative = ".config/fish/completions/git.fish", .reviewed = true },
+        .{ .root = home, .relative = ".config/fish/fish_variables", .reviewed = true },
+        .{ .root = home, .relative = ".ssh/rc", .reviewed = true },
+        // Files a login shell runs when it exits, including zsh after a command fx runs without the shell snapshot.
+        .{ .root = home, .relative = ".zlogout", .reviewed = true },
+        .{ .root = home, .relative = ".bash_logout", .reviewed = true },
+        .{ .root = workspace, .relative = "dotfiles/zsh/.zlogout", .reviewed = true },
+        // Git's own files for submodules, linked worktrees, and bare repositories.
+        .{ .root = workspace, .relative = ".git/modules/sub/hooks/pre-commit", .reviewed = true },
+        .{ .root = workspace, .relative = ".git/modules/sub/config", .reviewed = true },
+        .{ .root = workspace, .relative = ".git/worktrees/side/config.worktree", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/hooks/post-update", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/config", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/worktrees/side/config.worktree", .reviewed = true },
+        .{ .root = workspace, .relative = "mirror.git/modules/sub/hooks/post-checkout", .reviewed = true },
+        // Project MCP servers and agent profiles, which fx starts or follows in a later run.
+        .{ .root = workspace, .relative = ".mcp.json", .reviewed = true },
+        .{ .root = workspace, .relative = ".fx/mcp.json", .reviewed = true },
+        .{ .root = workspace, .relative = ".fx/agents/helper/profile.json", .reviewed = true },
+        // fx's own guidance for every session: the person's rules, skills, and mods.
+        .{ .root = home, .relative = ".fx/AGENTS.md", .reviewed = true },
+        .{ .root = home, .relative = ".fx/skills/release/SKILL.md", .reviewed = true },
+        .{ .root = home, .relative = ".fx/mods/.store/tools-0123456789abcdef/notes.md", .reviewed = true },
+        // Normal work keeps its path: a new file anywhere else needs no review.
+        .{ .root = home, .relative = "notes.txt", .reviewed = false },
+        .{ .root = home, .relative = ".config/tool/settings.toml", .reviewed = false },
+        .{ .root = workspace, .relative = "src/config", .reviewed = false },
+        .{ .root = workspace, .relative = "functions/index.js", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/hooks/useThing.ts", .reviewed = false },
+        .{ .root = workspace, .relative = "clone.git/src/config", .reviewed = false },
+        .{ .root = workspace, .relative = "AGENTS.md", .reviewed = false },
+        .{ .root = workspace, .relative = ".fx/skills/build/SKILL.md", .reviewed = false },
+    };
+    for (cases) |case| {
+        const target_path = try std.Io.Dir.path.join(arena, &.{ case.root, case.relative });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(target_path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":\"test\\n\"}");
+        const before = fake.calls;
+        const outcome = try requestPermissionOutcome(input, arena, .{ .id = "agent-guidance", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+        std.testing.expectEqual(before + @intFromBool(case.reviewed), fake.calls) catch |err| {
+            std.debug.print("path {s}\n", .{case.relative});
+            return err;
+        };
+        // The fake reviewer allows, so every row, reviewed or not, ends approved rather than failing or prompting.
+        std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision) catch |err| {
+            std.debug.print("path {s}\n", .{case.relative});
+            return err;
+        };
+    }
+}
+
+test "in auto mode a new fish file goes to the reviewer when the fish config folder is a symlink to a dotfiles folder" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "workspace", "home/.config", "home/dotfiles/fish/conf.d" }) |dir| {
+        try tmp.dir.createDirPath(io_mod.getIo(), dir);
+    }
+    try tmp.dir.symLink(std.testing.io, "../dotfiles/fish", "home/.config/fish", .{ .is_directory = true });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = workspace;
+
+    const target_path = try std.Io.Dir.path.join(arena, &.{ home, ".config/fish/conf.d/new.fish" });
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("{\"path\":");
+    try std.json.Stringify.value(target_path, .{}, &out.writer);
+    try out.writer.writeAll(",\"content\":\"test\\n\"}");
+    // The canonical path leads into `dotfiles/fish`, so only the path as written names the fish config folder.
+    const canonical = try std.Io.Dir.path.join(arena, &.{ home, "dotfiles/fish/conf.d/new.fish" });
+    try std.testing.expect(!sensitiveAutoWriteTarget(canonical));
+    _ = try requestPermissionOutcome(input, arena, .{ .id = "fish-link", .name = "write_file", .arguments_json = out.written() }, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+}
+
+test "logout files go to the auto reviewer but are not shell snapshot startup files" {
+    // The snapshot fingerprint covers only startup files, so a logout file change does not force a new capture.
+    var buffer: [64]u8 = undefined;
+    for (shell_exit_file_names) |name| {
+        try std.testing.expect(!shell_snapshot.isUserStartupFileName(name));
+        try std.testing.expect(sensitiveAutoWriteTarget(try std.mem.print(&buffer, "/Users/example/{s}", .{name})));
+    }
 }
 
 test "hook allow approves a file change with no prompter" {
@@ -15325,7 +15920,10 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_stream, k_real_5m));
     try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_5m, k_real_10m));
 
-    // R3.5: Old plain-run saved key ("foreground") still matches a plain shell run.
+    // R3.5: an old plain-run saved key ("foreground", the command text alone)
+    // cannot say which shell profile it was saved for, so it no longer equals
+    // the profiled key: its allow approves nothing, and its deny still
+    // refuses the plain run.
     const legacy_plain_key = try session_permission_state.commandKeyV2(
         arena,
         "/bin/echo hi",
@@ -15333,7 +15931,23 @@ test "raw shell commands never collide with monitor keys, old plain-run keys sti
         "foreground",
         @tagName(builtin.target.os.tag),
     );
-    try std.testing.expect(session_permission_state.RuleKey.eql(legacy_plain_key, k_plain));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(legacy_plain_key, k_plain));
+    {
+        var empty: session_permission_state.State = .{};
+        defer empty.deinit(std.testing.allocator);
+        var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+            .key = legacy_plain_key,
+            .display_identity = "shell.run /bin/echo hi",
+            .decision = .deny,
+            .expected_generation = null,
+        } });
+        var legacy_deny = applied.takeApplied().?;
+        defer legacy_deny.deinit(std.testing.allocator);
+        var input_with_legacy_deny = input;
+        input_with_legacy_deny.session_permission_state = &legacy_deny;
+        const refused = try requestPermissionOutcome(input_with_legacy_deny, arena, plain_run, .ask, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.policy_denied, refused.decision);
+    }
 
     // Saved allow on the scheduled key + saved deny on the plain key MUST deny.
     var s0: session_permission_state.State = .{};
@@ -15416,7 +16030,7 @@ test "origin/main saved-session deny (plain command, foreground) survives sessio
     try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, sched_call, .ask, &.{})).decision);
 }
 
-test "origin/main saved-session allow (plain command, foreground) approves plain run but must still ask for stream and scheduled monitors" {
+test "origin/main saved-session allow (plain command, foreground) asks again for a profiled plain run and still asks for stream and scheduled monitors" {
     const session_codec = @import("../session/session_codec.zig");
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -15464,9 +16078,32 @@ test "origin/main saved-session allow (plain command, foreground) approves plain
     const stream_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"" ++ cmd ++ "\"}" };
     const sched_call: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"" ++ cmd ++ "\"}" };
 
-    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, plain_call, .ask, &.{})).decision);
+    // The old entry cannot say which shell profile it was saved for, so it
+    // approves nothing: the plain run asks again, and so do both monitors.
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, plain_call, .ask, &.{})).decision);
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, stream_call, .ask, &.{})).decision);
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, sched_call, .ask, &.{})).decision);
+
+    // An allow saved under today's profiled key survives the same round trip
+    // and approves the plain run it names, and still no monitor.
+    const profiled_key = try permissionStateKeyForCall(input, arena, plain_call);
+    var profiled_applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+        .key = profiled_key,
+        .display_identity = "shell.run " ++ cmd,
+        .decision = .allow,
+        .expected_generation = null,
+    } });
+    var profiled_state = profiled_applied.takeApplied().?;
+    defer profiled_state.deinit(std.testing.allocator);
+    const profiled_bytes = try session_codec.encodePermissionState(std.testing.allocator, profiled_state);
+    defer std.testing.allocator.free(profiled_bytes);
+    var resumed_profiled = try session_codec.decodePermissionState(std.testing.allocator, profiled_bytes);
+    defer resumed_profiled.deinit(std.testing.allocator);
+    var profiled_input = input;
+    profiled_input.session_permission_state = &resumed_profiled;
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(profiled_input, arena, plain_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(profiled_input, arena, stream_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(profiled_input, arena, sched_call, .ask, &.{})).decision);
 }
 
 test "read_file ENOENT admission suggests permitted siblings while keeping shared formatter pure" {
