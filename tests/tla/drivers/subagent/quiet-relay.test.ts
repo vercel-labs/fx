@@ -217,7 +217,7 @@ async function runWalk(walk: Walk, dir: string): Promise<Result> {
       if (!session) errors.push(`${sub}: run started no session`);
       return send("wait-1", "shell", { action: "interact", session_id: session, yield_time_ms: LONG_WAIT_MS });
     }
-    return send("run", "shell", { action: "run", command: commandFor(plan), yield_time_ms: 300 });
+    return send("run", "shell", { action: "run", command: commandFor(plan), yield_time_ms: 0 });
   };
 
   const mainStep = async (body: string): Promise<Response> => {

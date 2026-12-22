@@ -1658,7 +1658,7 @@ test "a yielded command that prints after its subagent's run returns never reach
         .{gate},
     );
     var arguments: std.Io.Writer.Allocating = .init(arena);
-    try arguments.writer.writeAll("{\"action\":\"run\",\"yield_time_ms\":100,\"timeout_ms\":30000,\"command\":");
+    try arguments.writer.writeAll("{\"action\":\"run\",\"yield_time_ms\":0,\"timeout_ms\":30000,\"command\":");
     try std.json.Stringify.value(command, .{}, &arguments.writer);
     try arguments.writer.writeAll("}");
     const call: types.ToolCall = .{

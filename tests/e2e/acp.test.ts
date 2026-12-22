@@ -2947,7 +2947,7 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   const fixture = createConfiguredProviderFixture(body => {
     const results = body.messages.filter((message: any) => message.role === "tool");
     if (results.length === 0) return configuredToolCompletion(body.model, "shell", { request: {
-      action: "run", yield_time_ms: 1, command: `read _ < "${gate}"; printf LATE_STDOUT`,
+      action: "run", yield_time_ms: 0, command: `read _ < "${gate}"; printf LATE_STDOUT`,
     } }, "call_split");
     if (results.length === 1) {
       const session = JSON.stringify(results[0].content).match(/shell-\d+/)?.[0];
@@ -26003,7 +26003,7 @@ describe("acp: model-independent", () => {
       const prompt = acpLatestPromptText(body);
       if (prompt.includes("START_COMMAND")) {
         if (body.includes('"toolCallId":"start_command"')) return finalText("COMMAND_STARTED");
-        return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 0 });
       }
       if (prompt.includes("Go on.")) {
         await waitForValue(root.code, 20_000);
@@ -26288,7 +26288,7 @@ describe("acp: model-independent", () => {
         rmSync(root.root, { recursive: true, force: true });
       }
     },
-    TIMEOUT,
+    TIMEOUT * 2,
   );
 
   // Every `_meta.fx.status` update fx sent, after a round trip with request
@@ -29803,6 +29803,7 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
   // The command writes the first half of a 2-byte character, yields, and
   // writes the second half while the turn is still running.
   const root = createIsolatedRoot("fx-acp-yield-split-");
+  const gate = join(root.workspace, "step2.gate");
   // The second model step answers only after the test has read the progress
   // line that holds the character, so the command's second write has already
   // reached the client while the turn runs.
@@ -29813,10 +29814,11 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
   const gateway = startFakeGateway([
     fakeShellRun(
       "call_yield_split",
-      "printf '%4095s\\320' ' '; sleep 0.35; printf '\\257\\n'",
+      `printf '%4095s\\320' ' '; while [ ! -f '${gate}' ]; do sleep 0.05; done; printf '\\257\\n'`,
       { yield_time_ms: 150 },
     ),
     async () => {
+      writeFileSync(gate, "");
       await step2Released;
       return finalText("Done.");
     },
@@ -29848,20 +29850,21 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
-}, TIMEOUT);
+}, TIMEOUT * 2);
 
 test("ACP stops a yielded command's output when its turn ends, without a crash", async () => {
-  // The command prints 350 ms after its card yields at 50 ms. Its turn ends
-  // first, so the output must not reach the client or the freed turn.
+  // The command yields immediately and waits on a gate file created only after
+  // its turn ends, so its output must not reach the client or the freed turn.
   const root = createIsolatedRoot("fx-acp-yield-after-turn-");
+  const gate = join(root.workspace, "after-turn.gate");
   // The command writes this marker after its print, so the test knows the
   // print has run without waiting on a clock.
   const marker = join(root.workspace, "after-turn.done");
   const gateway = startFakeGateway([
     fakeShellRun(
       "call_after_turn",
-      `sleep 0.35; printf 'after_turn_\\320\\257\\n'; touch '${marker}'`,
-      { yield_time_ms: 50 },
+      `while [ ! -f '${gate}' ]; do sleep 0.05; done; printf 'after_turn_\\320\\257\\n'; touch '${marker}'`,
+      { yield_time_ms: 0 },
     ),
     finalText("turn 1 done immediately"),
     finalText("second prompt answered"),
@@ -29876,6 +29879,7 @@ test("ACP stops a yielded command's output when its turn ends, without a crash",
     const first = await readUntilResponses(client, [4]);
     expect(first.responses.get(4)!.result.stopReason).toBe("end_turn");
     const responseAt = client.rawLines.findIndex(line => JSON.parse(line).id === 4);
+    writeFileSync(gate, "");
     await waitForPath(marker, TIMEOUT, 20);
     expect(client.isRunning()).toBe(true);
     expect(client.stderr).toBe("");

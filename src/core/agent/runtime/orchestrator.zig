@@ -3083,6 +3083,93 @@ test "shell write retains one internal finalization lease safety edge" {
     )) == null);
 }
 
+/// Whether another ready call later in the same assistant batch is still slated
+/// to execute (excluding pre-classified terminal failures and context-deferred
+/// calls), so a preceding `shell` run does not stall it behind its solo floor.
+/// `null` preparation slots remain eligible because `deps.context_enabled == false`
+/// leaves slots unpopulated.
+fn hasTrailingReadyCall(
+    prepared_calls: []const PreparedToolCall,
+    preparations: []const ?tool_preparation.Result,
+    context_deferred_calls: []const bool,
+    current_index: usize,
+) bool {
+    std.debug.assert(preparations.len == prepared_calls.len);
+    std.debug.assert(context_deferred_calls.len == prepared_calls.len);
+    if (current_index + 1 >= prepared_calls.len) return false;
+    const start = current_index + 1;
+    for (
+        prepared_calls[start..],
+        preparations[start..],
+        context_deferred_calls[start..],
+    ) |prepared, maybe_preparation, context_deferred| {
+        const ready_call = switch (prepared) {
+            .ready => |call| call,
+            .blocked, .provider_executed => continue,
+        };
+        if (ready_call.provenance == .provider_executed) continue;
+        if (context_deferred) continue;
+        if (maybe_preparation) |preparation| {
+            if (preparation == .terminal) continue;
+        }
+        return true;
+    }
+    return false;
+}
+
+test "hasTrailingReadyCall detects later executable ready calls in the batch" {
+    const run_a: ToolCall = .{ .id = "a", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 5\",\"yield_time_ms\":1000}" };
+    const run_b: ToolCall = .{ .id = "b", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 5\",\"yield_time_ms\":1000}" };
+    const interact: ToolCall = .{ .id = "i", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
+    const stop: ToolCall = .{ .id = "s", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\"}" };
+    const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = "{\"path\":\"a.zig\"}" };
+    const invalid_run: ToolCall = .{ .id = "m", .name = "shell", .arguments_json = "{\"action\":\"run\"}" };
+    const provider_ready: ToolCall = .{ .id = "p", .name = "web_search", .arguments_json = "{}", .provenance = .provider_executed };
+
+    const none1 = [_]?tool_preparation.Result{null};
+    const none2 = [_]?tool_preparation.Result{ null, null };
+    const none3 = [_]?tool_preparation.Result{ null, null, null };
+    const candidate: ?tool_preparation.Result = .{ .candidate = .{ .kind = .registered } };
+    const terminal_validation: ?tool_preparation.Result = .{ .terminal = .{ .kind = .validation_failure } };
+    const terminal_unsupported: ?tool_preparation.Result = .{ .terminal = .{ .kind = .unsupported } };
+    const no_defer1 = [_]bool{false};
+    const no_defer2 = [_]bool{ false, false };
+    const no_defer3 = [_]bool{ false, false, false };
+    const defer_second = [_]bool{ false, true };
+    const defer_middle = [_]bool{ false, true, false };
+
+    // Single call and pair boundaries (null preparations remain eligible when context is disabled).
+    try std.testing.expect(!hasTrailingReadyCall(&.{.{ .ready = run_a }}, &none1, &no_defer1, 0));
+    const pair = [_]PreparedToolCall{ .{ .ready = run_a }, .{ .ready = run_b } };
+    try std.testing.expect(hasTrailingReadyCall(&pair, &none2, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&pair, &none2, &no_defer2, 1));
+    try std.testing.expect(hasTrailingReadyCall(&pair, &.{ candidate, candidate }, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&pair, &.{ candidate, candidate }, &no_defer2, 1));
+
+    // Any later executable ready call counts, not only another shell run.
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = interact } }, &none2, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = stop } }, &none2, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read } }, &none2, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = read }, .{ .ready = run_b } }, &none2, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = read }, .{ .ready = run_b } }, &none2, &no_defer2, 1));
+
+    // Pre-classified terminal preparations do not count; a later ready call still does.
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = invalid_run } }, &.{ candidate, terminal_validation }, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read } }, &.{ candidate, terminal_unsupported }, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = invalid_run }, .{ .ready = read } }, &.{ candidate, terminal_validation, candidate }, &no_defer3, 0));
+
+    // Context-deferred calls do not count; a later non-deferred ready call still does.
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read } }, &.{ candidate, candidate }, &defer_second, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read } }, &none2, &defer_second, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = read }, .{ .ready = run_b } }, &none3, &defer_middle, 0));
+
+    // Blocked and provider-executed calls (by tag or provenance) do not count.
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .blocked = .{ .call = run_b, .model_output = null, .kind = .lifecycle_block } } }, &none2, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .provider_executed = run_b } }, &none2, &no_defer2, 0));
+    try std.testing.expect(!hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .ready = provider_ready } }, &none2, &no_defer2, 0));
+    try std.testing.expect(hasTrailingReadyCall(&.{ .{ .ready = run_a }, .{ .blocked = .{ .call = run_b, .model_output = null, .kind = .lifecycle_block } }, .{ .ready = read } }, &none3, &no_defer3, 0));
+}
+
 fn normalize_terminal_request_tool_calls(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
@@ -19745,6 +19832,12 @@ fn processQueuedPromptLoop(
                 .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
                 .trace_turn_id = step_ctx.turn_id,
                 .trace_step_id = step_ctx.step_id,
+                .has_trailing_ready_call = hasTrailingReadyCall(
+                    prepared_tool_calls,
+                    preparation_batch.preparations,
+                    context_deferred_calls,
+                    tool_call_index,
+                ),
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;

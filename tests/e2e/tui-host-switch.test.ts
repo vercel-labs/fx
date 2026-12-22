@@ -7158,7 +7158,7 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           // The child's first request waits until the list has shown its turn's time.
           childAsked = true;
           await firstChildRequest.promise;
-          return toolCall("child_run", "shell", { request: { action: "run", command, yield_time_ms: 300 } });
+          return toolCall("child_run", "shell", { request: { action: "run", command, yield_time_ms: 0 } });
         }
         if (body.includes('"main_wait"')) {
           const relayed = userTexts(body).some((text) =>
