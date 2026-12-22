@@ -3249,7 +3249,7 @@ test "a deny or ask path rule matches the path in another case or a spelling a f
         .{ .rules = &.{pathRule("read", "?*", .deny)}, .target = "\u{200B}", .expected = .deny },
     };
     for (cases) |case| {
-        const target = try std.fmt.allocPrint(std.testing.allocator, "/tmp/workspace/{s}", .{case.target});
+        const target = try std.testing.allocator.print("/tmp/workspace/{s}", .{case.target});
         defer std.testing.allocator.free(target);
         const decision = try ruleDecisionFor(std.testing.allocator, .{ .rules = @constCast(case.rules) }, "/tmp/workspace", "read_file", target, .path_existing);
         std.testing.expectEqual(case.expected, decision) catch |err| {
