@@ -25,7 +25,10 @@
 # mktemp -d makes under TMPDIR for each run, so another user cannot plant a
 # file or link where a log will be written.
 #
-# TLC_WORKERS sets TLC's worker count for every check; it defaults to auto.
+# TLC_WORKERS sets TLC's worker count for every check. When unset, passing (-)
+# and simulation checks default to auto, and expected-violation checks default
+# to 1 so TLC explores states in a fixed order and always reports the same
+# violated property when a config breaks more than one.
 
 tlc_find() {
     tlc_jar="${TLA2TOOLS_JAR:-$HOME/.local/share/tla/tla2tools.jar}"
@@ -68,12 +71,19 @@ tlc_verdicts() {
         tlc_ran="$tlc_ran $config"
         log="$tlc_work/$config.log"
         mkdir -p "$tlc_work/$config.tmp"
+        workers="${TLC_WORKERS:-}"
+        if [ -z "$workers" ]; then
+            case "$expect" in
+            - | simulate) workers=auto ;;
+            *) workers=1 ;;
+            esac
+        fi
         # $flags is split on purpose: it holds zero or more TLC flags.
         # shellcheck disable=SC2086
         # A private java.io.tmpdir per run: TLC unpacks its standard modules
         # there, and concurrent runs sharing one folder can lose them.
         if "$tlc_java" -XX:+UseParallelGC -Xss4m "-Djava.io.tmpdir=$tlc_work/$config.tmp" -cp "$tlc_jar" tlc2.TLC \
-            -workers "${TLC_WORKERS:-auto}" -cleanup -metadir "$tlc_work/$config.states" \
+            -workers "$workers" -cleanup -metadir "$tlc_work/$config.states" \
             $flags -config "$config.cfg" "$spec.tla" >"$log" 2>&1; then
             code=0
         else
