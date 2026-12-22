@@ -1569,17 +1569,20 @@ def _ensure_profile_prep_bitcode(
     prep_bc = paths.candidate / f"{paths.binary_name}.profile-prep.bc"
     prep_sha = paths.candidate / f"{paths.binary_name}.profile-prep.sha256"
     try:
-        if (
-            checked_is_file(prep_bc)
-            and checked_is_file(prep_sha)
-            and read_text(prep_sha, "profile prep bitcode digest").strip() == expected_bitcode_sha256
-        ):
-            _require_bitcode_header(prep_bc)
-            return prep_bc
-    except (OSError, PgsoError):
+        if checked_is_file(prep_bc) and checked_is_file(prep_sha):
+            recorded = json.loads(read_text(prep_sha, "profile prep bitcode digest"))
+            if (
+                isinstance(recorded, dict)
+                and recorded.get("seed_sha256") == expected_bitcode_sha256
+                and isinstance(recorded.get("prep_sha256"), str)
+                and recorded.get("prep_sha256") == read_sha256(prep_bc, "profile prep bitcode")
+            ):
+                _require_bitcode_header(prep_bc)
+                return prep_bc
+    except (OSError, PgsoError, ValueError):
         pass
 
-    prep_sha.unlink(missing_ok=True)
+    remove_file(prep_sha, "profile prep bitcode digest", missing_ok=True)
     run_checked(
         (str(toolchain.opt), f"-passes={PROFILE_PREPARATION_PASSES}", str(seed_input), "-o", str(prep_bc)),
         cwd=paths.root,
@@ -1589,7 +1592,12 @@ def _ensure_profile_prep_bitcode(
         require_empty_stderr=True,
     )
     _require_bitcode_header(prep_bc)
-    write_text(prep_sha, f"{expected_bitcode_sha256}\n", "profile prep bitcode digest")
+    prep_bc_sha256 = read_sha256(prep_bc, "profile prep bitcode")
+    write_text(
+        prep_sha,
+        json.dumps({"seed_sha256": expected_bitcode_sha256, "prep_sha256": prep_bc_sha256}) + "\n",
+        "profile prep bitcode digest",
+    )
     return prep_bc
 
 
@@ -2454,11 +2462,11 @@ def _prepare_cold_pre_minsize_context(
             require_empty_stderr=True,
         )
     elif after_prep != stage_after_prep:
-        stage_after_prep.unlink(missing_ok=True)
+        remove_file(stage_after_prep, "cold pre-minsize after-prep bitcode", missing_ok=True)
         try:
             os.link(after_prep, stage_after_prep)
         except OSError:
-            shutil.copyfile(after_prep, stage_after_prep)
+            copy_file(after_prep, stage_after_prep, "profile prep bitcode", "cold pre-minsize after-prep bitcode")
     after_prep = stage_after_prep
     _require_bitcode_header(after_prep)
     prep_info = _inspect_bitcode_functions(

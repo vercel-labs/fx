@@ -3839,6 +3839,38 @@ elif cmd == "rename-profile":
         ]
         self.assertEqual(2, len(prep_calls_after))
 
+    def test_profile_prep_cache_regenerates_on_truncated_or_tampered_valid_header_bitcode(self) -> None:
+        from scripts.pgso.pipeline import PROFILE_PREPARATION_PASSES, _ensure_profile_prep_bitcode
+
+        tc, opt_calls, _ = self._build_probe_test_toolchain(probe_warns_round_1=False)
+        paths = PipelinePaths.create(self.root / "prep-tamper", selector="file_index")
+        paths.bitcode.write_bytes(b"BC\xc0\xde" + b"seed-v1")
+        seed_sha = sha256_file(paths.bitcode)
+
+        def prep_call_count() -> int:
+            calls = [json.loads(line) for line in opt_calls.read_text().splitlines()]
+            return sum(1 for c in calls if any(PROFILE_PREPARATION_PASSES in a for a in c["argv"]))
+
+        prep_bc = _ensure_profile_prep_bitcode(tc, paths, paths.bitcode, seed_sha)
+        original_bytes = prep_bc.read_bytes()
+        self.assertEqual(1, prep_call_count())
+
+        # Unmodified cache with matching seed + prep digests is reused.
+        self.assertEqual(prep_bc, _ensure_profile_prep_bitcode(tc, paths, paths.bitcode, seed_sha))
+        self.assertEqual(1, prep_call_count())
+
+        # Truncated file that still starts with valid BC\xc0\xde magic must regenerate.
+        prep_bc.write_bytes(b"BC\xc0\xde")
+        self.assertEqual(prep_bc, _ensure_profile_prep_bitcode(tc, paths, paths.bitcode, seed_sha))
+        self.assertEqual(2, prep_call_count())
+        self.assertEqual(original_bytes, prep_bc.read_bytes())
+
+        # Overwriting with a different valid-header bitcode must also regenerate.
+        prep_bc.write_bytes(b"BC\xc0\xde" + b"different-valid-bitcode")
+        self.assertEqual(prep_bc, _ensure_profile_prep_bitcode(tc, paths, paths.bitcode, seed_sha))
+        self.assertEqual(3, prep_call_count())
+        self.assertEqual(original_bytes, prep_bc.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()
