@@ -71,7 +71,8 @@ pub fn providerCompaction(model: []const u8) ?ProviderCompaction {
 /// route wrote, so every route's stream asks this for every form a route
 /// names a model in: with or without the `anthropic/` or `openai/` prefix,
 /// and in Anthropic's own `claude-opus-4-6` form, with a date or another
-/// suffix after it or not. fx's own summary keeps no such reply after it.
+/// suffix after it or not. fx's own summary keeps such a reply without its
+/// reasoning.
 pub fn bindsReasoningAnyForm(model: []const u8) bool {
     const bare = withoutVendor(model);
     if (std.mem.startsWith(u8, bare, "claude-")) {

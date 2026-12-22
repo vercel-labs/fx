@@ -4129,6 +4129,14 @@ pub const CompactedSummaryHistoryTurn = struct {
     /// log held them before it. The compaction sets it in the session that
     /// ran it, and a restore from the log counts it again; it is never saved.
     kept_turns: usize = 0,
+    /// The kept turns go without their reasoning, as another model's turns
+    /// do: fx's own summary replaced a provider's block or kept a turn whose
+    /// reasoning a provider binds, and that reasoning would follow a summary
+    /// its model never read (`compactor.withoutReasoning`). Set in the
+    /// session that ran the compaction and never saved: a restore gets the
+    /// turns with their reasoning, and fx summarizes them again
+    /// (`compactor.keptReasoningToRefold`).
+    kept_without_reasoning: bool = false,
 };
 
 pub const HistoryTurn = union(enum) {
@@ -4548,6 +4556,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .permission_feedback = permission_feedback,
                 .permission_feedback_complete = entry.permission_feedback_complete,
                 .kept_turns = entry.kept_turns,
+                .kept_without_reasoning = entry.kept_without_reasoning,
             } };
         },
         .assistant => |entry| blk: {

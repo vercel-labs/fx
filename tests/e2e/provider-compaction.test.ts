@@ -446,7 +446,9 @@ describe("provider compaction", () => {
   }, 240_000);
 
   // Every way the provider can fail to give a block, each family in turn: fx
-  // writes its own summary, keeps no turn after it, and says why in its trace.
+  // writes its own summary, keeps the latest turns after it without their
+  // reasoning, which would follow a summary the model never read, and says
+  // why in its trace.
   const failures = [
     { kind: "status", status: 400 },
     { kind: "status", status: 429 },
@@ -460,16 +462,17 @@ describe("provider compaction", () => {
   failures.forEach((failure, index) => {
     const family = index % 2 === 0 ? FAMILIES.anthropic : FAMILIES.openai;
     const name = failure.kind === "status" ? `a ${failure.status}` : failure.kind === "answer" ? "an answer" : `a ${failure.kind.replace("_", " ")} reply`;
-    test(`${name} from the ${family.name} compaction ends with fx's summary and no kept turns`, async () => {
+    test(`${name} from the ${family.name} compaction ends with fx's summary and the kept turns without their reasoning`, async () => {
       await withSession(family.model, { compaction: () => failure }, async (session, { observed, counts, edits }) => {
         const { root, cwd, env, sessionId, before } = session;
         const seventh = await ask({ ...env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId], "TURN 7 Continue.");
         expect(seventh.code).toBe(0);
         expect(counts.provider).toBeGreaterThanOrEqual(1);
         const conversation = conversationOf(agentRequestFor(observed, before, 7)!);
-        expect(conversation.length).toBe(2);
         expect(isFxSummary(conversation[0]!)).toBe(true);
-        expect(JSON.stringify(conversation[1]!.content)).toContain("TURN 7");
+        expect(conversation.length).toBeGreaterThan(2);
+        expect(JSON.stringify(conversation.slice(1))).not.toMatch(/SIG_/);
+        expect(JSON.stringify(conversation.at(-1)!.content)).toContain("TURN 7");
         expect(trace(root)).toContain("event=provider_block_failed");
         const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Thanks.");
         expect(eighth.code).toBe(0);
@@ -498,8 +501,9 @@ describe("provider compaction", () => {
         expect(seventh.code).toBe(0);
         expect(counts.provider).toBe(1);
         const conversation = conversationOf(agentRequestFor(observed, before, 7)!);
-        expect(conversation.map(blockKeyOf)).toEqual([null, null]);
+        expect(conversation.map(blockKeyOf).filter((key) => key !== null)).toEqual([]);
         expect(isFxSummary(conversation[0]!)).toBe(true);
+        expect(JSON.stringify(conversation.slice(1))).not.toMatch(/SIG_/);
         expect(trace(root)).toContain("event=provider_block_failed");
         expect(existsSync(compactionRecordPath(home, sessionId, "compacted-M1.txt") ?? "")).toBe(true);
         const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Thanks.");
@@ -974,9 +978,11 @@ describe("provider compaction", () => {
       const { root, cwd, env, sessionId, before } = session;
       const claude = FAMILIES.anthropic.model;
       // The GPT-6 turns saved the turn context with GPT's model line. Claude's
-      // compaction fails, so fx writes its own summary inside turn 7: the rest
-      // of that turn sends Claude's model line, and turn 8 must send the same
-      // bytes before turn 7's signed reasoning.
+      // compaction fails, so fx writes its own summary inside turn 7, which
+      // sends Claude's model line and keeps the latest turns without their
+      // reasoning. Turn 8 resumes the session, which reads those turns from
+      // the log with their reasoning, so it summarizes them again first and
+      // sends no reasoning written before that summary.
       const seventh = await ask({ ...env, FX_MODEL: claude, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--model", claude], "TURN 7 Continue.");
       expect(seventh.code).toBe(0);
       const eighth = await ask({ ...env, FX_MODEL: claude }, cwd, root, "t8", ["--resume", sessionId, "--model", claude], "TURN 8 Thanks.");
@@ -988,7 +994,10 @@ describe("provider compaction", () => {
       const seventhRequest = agentRequestFor(observed, before, 7)!;
       const eighthRequest = agentRequestFor(observed, before, 8)!;
       expect(isFxSummary(conversationOf(seventhRequest)[0]!)).toBe(true);
-      expect(eighthRequest.prompt.slice(0, seventhRequest.prompt.length).map(withoutCacheMarkers)).toEqual(seventhRequest.prompt.map(withoutCacheMarkers));
+      expect(JSON.stringify(conversationOf(seventhRequest).slice(1))).not.toMatch(/SIG_/);
+      expect(trace(root)).toContain("fx compacts them first");
+      expect(isFxSummary(conversationOf(eighthRequest)[0]!)).toBe(true);
+      expect(JSON.stringify(conversationOf(eighthRequest))).not.toMatch(/SIG_/);
       expect(observed.slice(before).filter((request) => request.model === claude && request.kind === "agent").length).toBeGreaterThanOrEqual(2);
       const instructions = JSON.stringify(seventhRequest.prompt.slice(0, leadingSystem(seventhRequest.prompt)));
       expect(instructions).toContain(`model: ${claude}`);
@@ -1108,7 +1117,9 @@ describe("provider compaction", () => {
     // Claude turns 1 to 6, then Gemini, which has no provider compaction,
     // writes fx's own summary. Back on Claude, no reasoning Claude signed
     // before the summary may follow it: the summary replaced what that
-    // reasoning was written after.
+    // reasoning was written after. The summary keeps the latest Claude turns
+    // without it; a resume reads them from the log with it, so the next
+    // Claude turn summarizes them again first.
     const claude = FAMILIES.anthropic.model, gemini = "google/gemini-3-flash";
     const models = [claude, gemini].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     await withSession(claude, { models }, async (session, { observed, counts, edits }) => {
@@ -1118,16 +1129,17 @@ describe("provider compaction", () => {
       expect(counts.provider).toBe(0);
       const seventhRequest = agentRequestFor(observed, before, 7)!;
       expect(isFxSummary(conversationOf(seventhRequest)[0]!)).toBe(true);
-      // The summary keeps none of the Claude turns raw. Without this, turn 8
-      // hides the fault: it summarizes the kept turns again before Claude
-      // gets them, and Claude accepts that.
-      expect(gatewayKeptAfterSummary(seventhRequest)).toEqual([]);
-      const fxSummaries = counts.fx;
+      // The summary keeps the latest Claude turns, none of them with the
+      // reasoning Claude signed.
+      expect(gatewayKeptAfterSummary(seventhRequest).length).toBeGreaterThan(0);
+      expect(JSON.stringify(conversationOf(seventhRequest).slice(1))).not.toMatch(/SIG_/);
+      expect(trace(root)).not.toContain("fx compacts them first");
       const eighth = await ask({ ...env, FX_MODEL: claude }, cwd, root, "t8", ["--resume", sessionId, "--model", claude], "TURN 8 Continue.");
       expect(edits).toEqual([]);
       expect(eighth.code).toBe(0);
-      // No new fx summary: nothing kept needs one.
-      expect(counts.fx).toBe(fxSummaries);
+      // The resumed session reads the kept turns with their reasoning, so
+      // Claude's turn summarizes them again before it sends them.
+      expect(trace(root)).toContain("fx compacts them first");
     });
   }, 240_000);
 
@@ -1135,8 +1147,10 @@ describe("provider compaction", () => {
     test(`a Gateway Claude turn after fx's summary on the direct ${route} route sends the kept Claude turns as Claude accepts them`, async () => {
       // Gateway Claude turns 1 to 6, then the direct route, whose stream says
       // which replies bind their reasoning for every model id it may hold.
-      // Its fx summary must keep none of the Claude turns, or Gateway Claude
-      // refuses their signatures after it.
+      // Its fx summary keeps the latest Claude turns without their reasoning;
+      // a resume reads them from the log with it, so the Gateway Claude turn
+      // summarizes them again first, or Gateway Claude refuses their
+      // signatures after it.
       const claude = "anthropic/claude-opus-4.6";
       const models = [{ id: claude, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }];
       const direct = startDirectRoute(route);
@@ -1147,16 +1161,15 @@ describe("provider compaction", () => {
           const seventh = await ask({ ...env, ...direct.env, FX_AUTO_COMPACT_PERCENT: "10" }, cwd, root, "t7", ["--resume", sessionId, "--provider", route, "--model", direct.model], "TURN 7 Continue.");
           expect(seventh.code, seventh.stderr).toBe(0);
           expect(direct.sentSummary()).toBe(true);
-          // The summary keeps none of the Claude turns raw. Without this,
-          // turn 8 hides the fault: it summarizes the kept turns again
-          // before Claude gets them, and Claude accepts that.
-          expect(direct.keptAfterSummary()).toEqual([]);
+          // The summary keeps the latest Claude turns.
+          expect(direct.keptAfterSummary().length).toBeGreaterThan(0);
           const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId, "--provider", "gateway", "--model", claude], "TURN 8 Continue.");
           expect(edits).toEqual([]);
           expect(eighth.code, eighth.stderr).toBe(0);
-          // No Gateway fx summary: nothing kept needs one.
-          expect(counts.fx).toBe(0);
-          expect(isFxSummary(conversationOf(agentRequestFor(observed, 0, 8)!)[0]!)).toBe(true);
+          expect(trace(root)).toContain("fx compacts them first");
+          const eighthConversation = conversationOf(agentRequestFor(observed, 0, 8)!);
+          expect(isFxSummary(eighthConversation[0]!)).toBe(true);
+          expect(JSON.stringify(eighthConversation)).not.toMatch(/SIG_/);
         });
       } finally {
         direct.stop();
@@ -1743,10 +1756,11 @@ describe("provider compaction", () => {
       expect(counts.provider).toBe(0);
       const seventhRequest = agentRequestFor(observed, before, 7)!;
       expect(isFxSummary(conversationOf(seventhRequest)[0]!)).toBe(true);
-      expect(gatewayKeptAfterSummary(seventhRequest)).toEqual([]);
-      // The /compact summary kept none of the Claude turns raw. Without
-      // this, turn 7 hides the fault: it summarizes the kept turns again
-      // before Claude gets them, and Claude accepts that.
+      // The /compact summary kept the latest Claude turns without the
+      // reasoning Claude signed, so turn 7 sends them as they are, with no
+      // summary of them again in the same session.
+      expect(gatewayKeptAfterSummary(seventhRequest).length).toBeGreaterThan(0);
+      expect(JSON.stringify(conversationOf(seventhRequest).slice(1))).not.toMatch(/SIG_/);
       expect(counts.fx).toBe(fxSummaries);
       expect(edits).toEqual([]);
       expect(pane).toContain("Turn 7 done.");
@@ -1881,30 +1895,38 @@ describe("provider compaction", () => {
 
   test.skipIf(!tmuxAvailable())("on GPT-6, a compaction the provider refuses says so on screen before fx writes its own summary", async () => {
     const gpt = FAMILIES.openai.model;
-    await withTerminal(gpt, { compaction: () => ({ kind: "status", status: 500 }) }, async (terminal, { counts, edits }) => {
+    await withTerminal(gpt, { compaction: () => ({ kind: "status", status: 500 }) }, async (terminal, { observed, counts, edits }) => {
       await runTurns(terminal, 1, 6);
       await terminal.sendText("/compact");
       await terminal.waitForText("Context will be compacted before your next message.", 15_000);
       await terminal.waitForStableComposer(10_000);
       await runTurns(terminal, 7, 7);
       expect(counts.provider).toBeGreaterThanOrEqual(1);
-      expect(counts.fx).toBeGreaterThanOrEqual(1);
-      expect(flat(await terminal.captureFullScrollback())).toContain("The provider wrote no compaction block, so fx is writing its own summary of every turn. This can take a few minutes.");
+      // fx's summary leads turn 7: the latest turns stay after it, so the
+      // turns it covers may be written out without a summary request.
+      const seventh = conversationOf(agentRequestFor(observed, 0, 7)!);
+      expect(isFxSummary(seventh[0]!)).toBe(true);
+      expect(JSON.stringify(seventh.slice(1))).not.toMatch(/SIG_/);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The provider wrote no compaction block, so fx is writing its own summary. This can take a few minutes.");
       expect(edits).toEqual([]);
     });
   }, 240_000);
 
   test.skipIf(!tmuxAvailable())("on GPT-6, a compaction the provider refuses as too long says the conversation is too long", async () => {
     const gpt = FAMILIES.openai.model;
-    await withTerminal(gpt, { compaction: () => ({ kind: "overflow" }) }, async (terminal, { counts, edits }) => {
+    await withTerminal(gpt, { compaction: () => ({ kind: "overflow" }) }, async (terminal, { observed, counts, edits }) => {
       await runTurns(terminal, 1, 6);
       await terminal.sendText("/compact");
       await terminal.waitForText("Context will be compacted before your next message.", 15_000);
       await terminal.waitForStableComposer(10_000);
       await runTurns(terminal, 7, 7);
       expect(counts.provider).toBeGreaterThanOrEqual(1);
-      expect(counts.fx).toBeGreaterThanOrEqual(1);
-      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
+      // fx's summary leads turn 7: the latest turns stay after it, so the
+      // turns it covers may be written out without a summary request.
+      const seventh = conversationOf(agentRequestFor(observed, 0, 7)!);
+      expect(isFxSummary(seventh[0]!)).toBe(true);
+      expect(JSON.stringify(seventh.slice(1))).not.toMatch(/SIG_/);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary. This can take a few minutes.");
       expect(edits).toEqual([]);
     });
   }, 240_000);
@@ -1927,7 +1949,7 @@ describe("provider compaction", () => {
       expect(refused).toBe(true);
       expect(counts.provider).toBe(0);
       expect(counts.fx).toBeGreaterThanOrEqual(1);
-      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary. This can take a few minutes.");
       expect(edits).toEqual([]);
     });
   }, 240_000);
@@ -2211,7 +2233,9 @@ describe("provider compaction", () => {
       const resent = observed.slice(before).map((request) => request.body).filter((body) => !isCompactionRequest(body) && !isFxSummaryRequest(body) && lastUserText(body).includes("TURN 7")).at(-1)!;
       const conversation = conversationOf(resent);
       expect(isFxSummary(conversation[0]!)).toBe(true);
-      expect(conversation.length).toBe(2);
+      // The latest turns stay after it, without the reasoning Claude signed.
+      expect(conversation.length).toBeGreaterThan(2);
+      expect(JSON.stringify(conversation.slice(1))).not.toMatch(/SIG_/);
       const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Thanks.");
       expect(eighth.code).toBe(0);
       expect(edits).toEqual([]);

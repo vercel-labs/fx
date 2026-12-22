@@ -2031,7 +2031,10 @@ pub fn prepareCompactedHistory(
 ) ![]HistoryTurn {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const retained = try history_range.contextHistoryRange(arena_state.allocator(), history, cut, null);
+    const kept = try history_range.contextHistoryRange(arena_state.allocator(), history, cut, null);
+    // The same turns the compaction kept, and without their reasoning when
+    // it says so, as every later request sends them.
+    const retained = if (summary.kept_without_reasoning) try compactor.withoutReasoning(arena_state.allocator(), kept) else kept;
     var next: std.ArrayList(HistoryTurn) = .empty;
     errdefer {
         for (next.items) |turn| freeHistoryTurn(alloc, turn);
@@ -2041,6 +2044,39 @@ pub fn prepareCompactedHistory(
     next.appendAssumeCapacity(try dupeHistoryTurn(alloc, .{ .compacted_summary = summary }));
     for (retained) |turn| next.appendAssumeCapacity(try dupeHistoryTurn(alloc, turn));
     return next.toOwnedSlice(alloc);
+}
+
+test "the session's history after fx's own summary drops the kept turns' reasoning only when the summary says so" {
+    const alloc = std.testing.allocator;
+    const replay = core_types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-5" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"signed\"}]" };
+    var steps = [_]core_types.ToolExecutionStep{.{ .assistant = @constCast("reading"), .provider_replay = replay }};
+    const source = [_]HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("older request") }, .assistant = @constCast("older reply"), .provider_replay = replay } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("recent request") }, .assistant = @constCast("recent reply"), .provider_replay = replay, .execution = .{ .tool_steps = &steps } } },
+    };
+    for ([_]bool{ true, false }) |drop| {
+        const prepared = try prepareCompactedHistory(alloc, &source, .{
+            .summary = @constCast("summary"),
+            .removed_turn_count = 1,
+            .compaction_count = 1,
+            .kept_turns = 1,
+            .kept_without_reasoning = drop,
+        }, .{ .turns = 1 });
+        defer freeHistoryTurnSlice(alloc, prepared);
+        try std.testing.expectEqual(@as(usize, 2), prepared.len);
+        const kept = prepared[1].assistant;
+        try std.testing.expectEqualStrings("recent reply", kept.assistant);
+        try std.testing.expectEqualStrings("reading", kept.execution.tool_steps[0].assistant.?);
+        try std.testing.expectEqual(drop, kept.provider_replay == null);
+        try std.testing.expectEqual(drop, kept.execution.tool_steps[0].provider_replay == null);
+    }
+    // The history it was built from keeps its reasoning.
+    try std.testing.expect(source[1].assistant.provider_replay != null);
+    // A copy of the summary keeps saying so, as the worker's copy of a
+    // compaction it hands the main thread does.
+    const copy = try core_types.dupeHistoryTurn(alloc, .{ .compacted_summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 1, .kept_without_reasoning = true } });
+    defer freeHistoryTurn(alloc, copy);
+    try std.testing.expect(copy.compacted_summary.kept_without_reasoning);
 }
 
 test "retained context history replacement is allocation-failure atomic" {

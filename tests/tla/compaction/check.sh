@@ -6,10 +6,12 @@
 # the provider writes the summary block, the newest turns stay unchanged
 # after it or, when the running turn alone does not fit, its first message
 # follows a block over everything; a failed provider compaction falls back
-# to fx's summary with nothing but that message after it. They must pass.
+# to fx's summary with the same turns after it, each step whose reasoning
+# a provider binds as text (AsText). They must pass.
 #
-#   today                          fx's summary with turns kept after it         NoDroppedReasoning
-#   mutation-fallback-keeps        the fallback keeps turns or steps after it    NoDroppedReasoning
+#   today                          fx's summary with bound turns kept raw         NoDroppedReasoning
+#   mutation-fallback-keeps        the fallback keeps turns or steps with their
+#                                  reasoning                                     NoDroppedReasoning
 #   mutation-switch-sends-block    a switched-to model gets the old block        Readable
 #   mutation-whole-forgets-task    the whole-turn compaction drops its message   TaskKept
 #   mutation-keeps-foreign-reasoning  another model's steps keep their reasoning
@@ -35,7 +37,7 @@
 # step of its turn, which decides again (PickBeforeReply).
 #
 # provider-compaction-unbound.cfg adds such a model, u1, to the design: its
-# summaries keep the newest turns only when none holds m1's reasoning. It
+# summaries keep the newest turns, m1's steps among them as text. It
 # must pass.
 #
 # provider-compaction-refold.cfg resumes sessions an older fx saved with m1's

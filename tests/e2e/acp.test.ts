@@ -7582,14 +7582,15 @@ describe("acp: model-independent", () => {
       `ACP /compact on GPT-6 ${notices ? "with" : "without"} client notices says the provider compacts only right before a request`,
       async () => {
         const model = "openai/gpt-6.1-sol";
-        const warning = "The provider compacts only right before a request, so fx is writing its own summary of every turn. This can take a few minutes.";
+        const warning = "The provider compacts only right before a request, so fx is writing its own summary. This can take a few minutes.";
         const root = createIsolatedRoot("fx-acp-manual-compact-own-summary-");
         writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_OWN_SUMMARY_LINE\n".repeat(3_500));
         const gateway = startFakeGateway([
           fakeGatewayToolCall("compact_own_summary_read", "read_file", { path: "notes.txt" }),
           finalText("Read notes.txt."),
           finalText("Second reply."),
-          finalText("Condensed notes from reading notes.txt."),
+          // fx's own summary covers the first turn; the short second turn
+          // stays after it without its reasoning, so one summary is asked for.
           finalText("Condensed notes from reading notes.txt."),
           finalText("ACP_AFTER_COMPACT_OWN_SUMMARY"),
         ], {
