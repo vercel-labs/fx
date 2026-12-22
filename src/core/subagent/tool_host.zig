@@ -596,6 +596,11 @@ pub const Runtime = struct {
     /// What each child that worked used since `trackUsage`, for a run that
     /// reports it (`fx ask --json`). Off for every other host. Guards itself.
     usage_ledger: usage_ledger.Ledger = .{},
+    /// Set by ACP `reloadActiveSession` while cancelling the active prompt so
+    /// `askUnansweredApprovals` and `answerApproval` leave waiting approvals
+    /// unresolved for `interruptApprovalWaits` instead of waking children with
+    /// a cancel denial (`tests/tla/subagent/ParentApproval.tla` `ReloadCancel`).
+    interrupting_approval_waits: std.atomic.Value(bool) = .init(false),
 
     /// A host over a parent whose children live in its log (D22), returned
     /// only after abandoned child work has been recovered. Borrows
@@ -721,6 +726,20 @@ pub const Runtime = struct {
     /// to the copy.
     pub fn usageSnapshot(self: *Runtime, alloc: Allocator) Allocator.Error![]usage_ledger.Entry {
         return self.usage_ledger.snapshot(alloc);
+    }
+
+    /// Marks the start of a reload interrupt sequence before cancelling the
+    /// active prompt, so cancelled client permission checks leave waiting
+    /// subagents unresolved for `interruptApprovalWaits` instead of waking
+    /// them with a denial (`tests/tla/subagent/ParentApproval.tla` `ReloadCancel`).
+    pub fn beginInterruptingApprovalWaits(self: *Runtime) void {
+        self.interrupting_approval_waits.store(true, .seq_cst);
+    }
+
+    /// Clears the flag set by `beginInterruptingApprovalWaits` once reload
+    /// interruption finishes.
+    pub fn endInterruptingApprovalWaits(self: *Runtime) void {
+        self.interrupting_approval_waits.store(false, .seq_cst);
     }
 
     /// Ends the turns of the children that wait on an approval, as a quit
@@ -1608,6 +1627,13 @@ pub const Runtime = struct {
         var gone: usize = 0;
         var cancelled = if (cancel) |flag| flag.load(.seq_cst) else false;
         for (request_ids) |request_id| {
+            if (cancel) |flag| if (flag.load(.seq_cst)) {
+                cancelled = true;
+            };
+            if (cancelled and self.interrupting_approval_waits.load(.seq_cst)) {
+                debug_trace.eventf("mailbox", "approvals_left_for_interrupt", .{}, "owner={s} reason=reload_interrupt", .{self.ownerName()});
+                break;
+            }
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -1623,6 +1649,10 @@ pub const Runtime = struct {
             };
 
             const outcome = decideUnansweredApproval(cancel, &cancelled, check, a, agent, pending.call);
+            if (cancelled and self.interrupting_approval_waits.load(.seq_cst)) {
+                debug_trace.eventf("mailbox", "approvals_left_for_interrupt", .{}, "owner={s} agent={s} reason=reload_interrupt", .{ self.ownerName(), agent });
+                break;
+            }
 
             const resolution = self.approvals.resolve(
                 pending.request_id,
@@ -3449,6 +3479,13 @@ pub const Runtime = struct {
             }
         }
         if (decision != .deny and (unchecked or denial != null)) {
+            if (self.interrupting_approval_waits.load(.seq_cst)) {
+                debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=reload_interrupt", .{agent});
+                return self.encodeManaged(alloc, .{
+                    .ok = true,
+                    .result = try a.print("{s}'s request: {s} is no longer waiting.", .{ agent, label }),
+                });
+            }
             const reason = denial orelse unchecked_approval_feedback;
             const resolution = self.approvals.resolve(
                 pending.request_id,
@@ -16438,6 +16475,66 @@ test "askUnansweredApprovals resolves each noted approval through the check and 
     try std.testing.expectEqual(@as(usize, 2), check.calls);
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker3.decision);
     try expectAnswerHas(worker3.feedbackText(), "The prompt was cancelled before this request was answered.");
+}
+
+test "askUnansweredApprovals leaves waiting requests unresolved when reload interrupts approvals" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    const Check = struct {
+        cancel: *std.atomic.Value(bool),
+        runtime: *Runtime,
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            // Simulate ACP `reloadActiveSession` setting the reload flag and
+            // cancelling the outbound `session/request_permission` while the
+            // check is blocked waiting on the client.
+            self.runtime.beginInterruptingApprovalWaits();
+            self.cancel.store(true, .seq_cst);
+            return "User denied permission.";
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var check = Check{ .cancel = &cancel, .runtime = t.runtime };
+
+    // Cancelled during client check under reload: request stays pending for
+    // `interruptApprovalWaits` instead of waking the child with `.deny`.
+    const resolved_mid = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 0), resolved_mid);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expect(t.worker.decision == null);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-1")) != null);
+
+    // Pre-cancelled under reload: still leaves the request pending without
+    // calling the check again.
+    const resolved_pre = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 0), resolved_pre);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expect(t.worker.decision == null);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-1")) != null);
+
+    // Once reload ends, a normal `session/cancel` still denies the pending request.
+    t.runtime.endInterruptingApprovalWaits();
+    const resolved_cancel = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 1), resolved_cancel);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), t.worker.decision);
+    try expectAnswerHas(t.worker.feedbackText(), "The prompt was cancelled before this request was answered.");
 }
 
 test "askUnansweredApprovals stops on non-RequestNotFound resolve error without looping" {

@@ -26567,6 +26567,101 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  // When main's note turn has already ended and ACP has forwarded the
+  // subagent's `session/request_permission` to the client, `session/load`
+  // must still stop that waiting subagent (`interrupted`) instead of letting
+  // the prompt cancel wake it with a denial, while `session/cancel` keeps
+  // denying the active client permission request.
+  test(
+    "ACP session/load stops a subagent whose session/request_permission is already pending, which session/cancel denies",
+    async () => {
+      for (const via of ["session/load", "session/cancel"] as const) {
+        const root = createIsolatedRoot("fx-acp-reload-pending-perm-");
+        const target = join(root.external, "child-write.txt");
+        const tracePath = join(root.root, "trace.log");
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ permission: { edit: { [`${root.external}/**`]: "ask" } } }),
+        );
+        const gateway = startDynamicFakeGateway((body) => {
+          if (!body.includes('"name":"subagent"')) {
+            if (body.includes("child_write")) return finalText("WRITER_SAW_DENIAL");
+            return fileToolCall("child_write", target, "blocked\n");
+          }
+          if (acpLatestUserIsReport(body)) return finalText("ACP_RELOAD_PENDING_REPORT_SEEN");
+          if (acpLatestPromptText(body).includes("I wait for your approval to run")) return finalText("ACP_RELOAD_PENDING_NOTE");
+          if (acpLatestPromptText(body).includes("Report the writer's state")) return finalText("ACP_RELOAD_PENDING_FOLLOWUP");
+          if (body.includes("reload_pending_call")) return finalText("ACP_RELOAD_PENDING_PARENT_DONE");
+          return fakeGatewayToolCall("reload_pending_call", "subagent", {
+            request: { action: "message", agent: "writer", message: "Write the file." },
+          });
+        });
+        let acp: AcpClient | null = null;
+        try {
+          acp = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp,subagent,mailbox" },
+          });
+          const sessionId = await startAutoSession(acp, true);
+          acp.setHoldPermissionRequests(true);
+          sendPrompt(acp, 7511, "Start the writing subagent.");
+          const turns = () => gateway.requests.filter((request) => !isTitleCall(request.body));
+          const writerTurns = () => turns().filter((request) => !request.body.includes('"name":"subagent"'));
+
+          let sawPermission = false;
+          const deadline = Date.now() + TIMEOUT;
+          while (Date.now() < deadline) {
+            const msg = await acp.readLine(Math.max(100, deadline - Date.now())) as any;
+            if (msg.method === "session/request_permission") {
+              sawPermission = true;
+              break;
+            }
+          }
+          expect(sawPermission).toBe(true);
+          expect(writerTurns().length).toBe(1);
+
+          acp.send(via === "session/cancel"
+            ? { jsonrpc: "2.0", id: 7512, method: "session/cancel", params: {} }
+            : { jsonrpc: "2.0", id: 7512, method: "session/load", params: { sessionId, mcpServers: [] } });
+          const stopped = await readUntilResponses(acp, [7511, 7512], TIMEOUT);
+          expect(stopped.responses.get(7511).result.stopReason).toBe("cancelled");
+          expect(stopped.responses.get(7512).error).toBeUndefined();
+
+          if (via === "session/load") {
+            expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["interrupted"]);
+            expect(writerTurns().length).toBe(1);
+            const trace = readFileSync(tracePath, "utf8");
+            expect(trace).toContain("event=reload_interrupted_approval_waits");
+            expect(trace).toContain("count=1");
+
+            const base = turns().length;
+            sendPrompt(acp, 7513, "Report the writer's state.");
+            const ended = await readUntilResponses(acp, [7513], TIMEOUT);
+            expect(ended.responses.get(7513).result.stopReason).toBe("end_turn");
+            expect(turns().length - base).toBe(2);
+            const reportTurn = turns()[base + 1]!.body;
+            expect(acpLatestUserIsReport(reportTurn)).toBe(true);
+            expect(reportTurn).toContain("fx stopped before it finished");
+          } else {
+            // `session/cancel` keeps denying the active client permission so the
+            // subagent receives the cancellation denial and completes its turn.
+            await waitForCondition("writer receives cancel denial", () => writerTurns().length === 2, TIMEOUT);
+            expect(writerTurns()[1]!.body).toContain("The prompt was cancelled before this request was answered.");
+            await waitForCondition("writer finishes after denial", () => reloadChildOutcomes(root.home, sessionId).length === 1, TIMEOUT);
+            expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["ok"]);
+          }
+          expect(existsSync(target)).toBe(false);
+          expect(acp.stderr).toBe("");
+        } finally {
+          await acp?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   test(
     "ACP session/load stops only the subagent that waits for an approval, and another one goes on and reports",
     async () => {
