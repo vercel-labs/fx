@@ -992,7 +992,13 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
         if (generation.environ.get("PATH")) |captured| {
             if (try shell_resolver.restoredPathForReset(scratch, inherited, captured)) |restored| {
                 defer scratch.free(restored);
+                const captured_bytes = captured.len;
                 try generation.environ.put("PATH", restored);
+                debug_trace.logf(
+                    "core",
+                    "shell snapshot path restored inherited_bytes={d} captured_bytes={d} restored_bytes={d}",
+                    .{ inherited.len, captured_bytes, restored.len },
+                );
             }
         }
     }
@@ -1787,6 +1793,21 @@ test "snapshot capture restores inherited PATH only on exact system reset" {
         const unset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = "unset PATH\n" }});
         defer unset_gen.destroy();
         try testing.expectEqual(@as(?[]const u8, null), unset_gen.environ.get("PATH"));
+    }
+}
+
+test "snapshot capture restores inherited PATH on user default reset without re-injecting sbin" {
+    if (comptime !isSupported()) return error.SkipZigTest;
+    const inherited = "/opt/fx-venv/bin:/usr/local/sbin://sbin:/usr/bin/../sbin:/proc//self/cwd:/usr/local/bin:/usr/bin:/bin";
+    const reset_script = "export PATH=\"" ++ shell_resolver.system_user_default_path ++ "\"\n";
+    for ([_][]const u8{ "/bin/bash", "/bin/zsh" }) |shell_path| {
+        const rc = if (std.mem.endsWith(u8, shell_path, "bash")) ".bash_profile" else ".zshrc";
+        const reset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = reset_script }});
+        defer reset_gen.destroy();
+        try testing.expectEqualStrings(
+            "/opt/fx-venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games",
+            reset_gen.environ.get("PATH").?,
+        );
     }
 }
 

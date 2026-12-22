@@ -1033,10 +1033,21 @@ pub fn executeCommandInEnvironment(
         },
         else => {},
     }
+    var path_restore_bytes: usize = 0;
     const effective_command = switch (environment) {
         .user => blk: {
             const inherited = io_mod.getenv("PATH") orelse break :blk command;
+            if (command.len > shell_resolver.max_path_restore_arg_bytes) {
+                debug_trace.logf("core", "command runner path restore bytes={d} skipped={}", .{ @as(usize, 0), true });
+                break :blk command;
+            }
             const prelude = try shell_resolver.formatPathResetRestore(scratch, inherited) orelse break :blk command;
+            if (prelude.len > shell_resolver.max_path_restore_arg_bytes - command.len) {
+                debug_trace.logf("core", "command runner path restore bytes={d} skipped={}", .{ prelude.len, true });
+                break :blk command;
+            }
+            path_restore_bytes = prelude.len;
+            debug_trace.logf("core", "command runner path restore bytes={d} skipped={}", .{ prelude.len, false });
             break :blk try std.mem.concat(scratch, u8, &.{ prelude, command });
         },
         else => command,
@@ -1044,8 +1055,8 @@ pub fn executeCommandInEnvironment(
     const invocation = try shell_resolver.capturedInvocation(scratch, environment, effective_command);
     debug_trace.logf(
         "core",
-        "command runner explicit environment={s} shell={s}",
-        .{ @tagName(std.meta.activeTag(environment)), invocation.path },
+        "command runner explicit environment={s} shell={s} path_restore_bytes={d}",
+        .{ @tagName(std.meta.activeTag(environment)), invocation.path, path_restore_bytes },
     );
     return executeRawInvocation(
         arena,

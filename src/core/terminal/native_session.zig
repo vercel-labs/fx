@@ -1915,9 +1915,10 @@ const Session = struct {
         else
             null;
         defer if (path_restore) |snippet| self.alloc.free(snippet);
-        const bootstrap = try shell_resolver.buildBootstrapWithPathRestore(
+        const shell_kind = shell_resolver.shellKind(invocation.path) orelse return error.UnsupportedShell;
+        var bootstrap = try shell_resolver.buildBootstrapWithPathRestore(
             self.alloc,
-            shell_resolver.shellKind(invocation.path) orelse return error.UnsupportedShell,
+            shell_kind,
             executable,
             control_path,
             &nonce,
@@ -1980,7 +1981,7 @@ const Session = struct {
 
         var config_output: std.Io.Writer.Allocating = .init(self.alloc);
         defer config_output.deinit();
-        try std.json.Stringify.value(LauncherConfig{
+        var config = LauncherConfig{
             .argv = invocation.argv(),
             .cwd = request.cwd,
             .dimensions = self.dimensions,
@@ -1990,7 +1991,34 @@ const Session = struct {
             .bootstrap = bootstrap,
             .command_path = command_path,
             .command = request.command,
-        }, .{}, &config_output.writer);
+        };
+        try std.json.Stringify.value(config, .{}, &config_output.writer);
+        if (config_output.written().len > launcher_config_bytes) {
+            if (path_restore) |snippet| {
+                debug_trace.logf(
+                    "terminal_host",
+                    "native session dropped path restore bytes={d} config_bytes={d}",
+                    .{ snippet.len, config_output.written().len },
+                );
+                // Allocate before freeing `bootstrap` so OOM never double-frees in `defer`.
+                const plain = try shell_resolver.buildBootstrapWithPathRestore(
+                    self.alloc,
+                    shell_kind,
+                    executable,
+                    control_path,
+                    &nonce,
+                    command_path,
+                    request.identity,
+                    request.environment,
+                    null,
+                );
+                self.alloc.free(bootstrap);
+                bootstrap = plain;
+                config.bootstrap = bootstrap;
+                config_output.clearRetainingCapacity();
+                try std.json.Stringify.value(config, .{}, &config_output.writer);
+            }
+        }
         if (config_output.written().len > launcher_config_bytes) {
             return error.LauncherConfigTooLarge;
         }

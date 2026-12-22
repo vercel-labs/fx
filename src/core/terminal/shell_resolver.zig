@@ -1,10 +1,13 @@
 const std = @import("std");
 const cold_blob = @import("../shared/cold_blob.zig");
+const collections = @import("../shared/collections.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiments = @import("../config/experiments.zig");
 
@@ -461,10 +464,32 @@ fn removeInteractiveFlag(invocation: *Invocation) void {
 /// Exact `PATH` values assigned by Debian and Alpine `/etc/profile`, replacing
 /// any inherited `PATH` when a login shell starts.
 pub const system_root_default_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-const system_user_default_path = "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games";
+pub const system_user_default_path = "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games";
 /// Cap restored `PATH` below Linux's 128 KiB `MAX_ARG_STRLEN` on 4 KiB pages
 /// so merging cannot push `execve` past `E2BIG` (R3.7).
 const max_restored_path_bytes: usize = 64 * 1024;
+/// Cap the combined formatted restore snippet so two branches plus single-quote
+/// expansion stay below `MAX_ARG_STRLEN` and `LauncherConfig` limits (R3.7).
+const max_path_restore_snippet_bytes: usize = 32 * 1024;
+/// Cap combined `prelude + command` bytes for a single `-c` argument, leaving
+/// 1 KiB headroom below Linux's 128 KiB `MAX_ARG_STRLEN` for the captured zsh
+/// prelude and trailing NUL (R3.7).
+pub const max_path_restore_arg_bytes: usize = 128 * 1024 - 1024;
+
+const user_excluded_paths = [_][]const u8{
+    "/usr/local/sbin",
+    "/usr/sbin",
+    "/sbin",
+};
+
+const path_restore_prefix = "\\builtin \\test \"${PATH-}\" \\= ";
+const path_restore_mid = " && (PATH=) 2>/dev/null && PATH=";
+const path_restore_suffix = " || \\:; ";
+
+const NormalizedPosixPath = struct {
+    path: []const u8,
+    entered_proc: bool,
+};
 
 /// When `captured` matches an unmodified system `/etc/profile` reset default,
 /// returns an owned `PATH` preserving `inherited`'s valid POSIX absolute
@@ -483,14 +508,13 @@ pub fn restoredPathForReset(
     const is_root_default = std.mem.eql(u8, captured, system_root_default_path);
     if (!is_root_default and !is_user_default) return null;
 
-    var captured_set: std.StringHashMapUnmanaged(void) = .empty;
-    defer captured_set.deinit(alloc);
-    var cap_iter = std.mem.splitScalar(u8, captured, std.Io.Dir.path.delimiter_posix);
-    while (cap_iter.next()) |entry| {
-        try captured_set.put(alloc, trimTrailingPosixSlash(entry), {});
-    }
+    // One flat buffer keeps normalized keys pinned for `seen`'s lifetime;
+    // rejected and duplicate entries overwrite `norm_buf[norm_used..]`.
+    const norm_buf = try alloc.alloc(u8, inherited.len);
+    defer alloc.free(norm_buf);
+    var norm_used: usize = 0;
 
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     defer seen.deinit(alloc);
     var merged: std.ArrayList(u8) = .empty;
     errdefer merged.deinit(alloc);
@@ -498,16 +522,16 @@ pub fn restoredPathForReset(
     var has_extra = false;
     var inh_iter = std.mem.splitScalar(u8, inherited, std.Io.Dir.path.delimiter_posix);
     while (inh_iter.next()) |entry| {
-        if (!isRestorablePosixPathEntry(entry, is_user_default)) continue;
-        const key = trimTrailingPosixSlash(entry);
-        if ((try seen.getOrPut(alloc, key)).found_existing) continue;
-        if (!captured_set.contains(key)) has_extra = true;
+        if (entry.len == 0 or !std.Io.Dir.path.isAbsolutePosix(entry)) continue;
+        if (std.mem.findScalar(u8, entry, 0) != null) continue;
+        const norm = normalizePosixPath(norm_buf[norm_used..], entry);
+        if (norm.entered_proc) continue;
+        if (is_user_default and isOneOf(norm.path, &user_excluded_paths)) continue;
+        if ((try seen.getOrPut(alloc, norm.path)).found_existing) continue;
+        norm_used += norm.path.len;
+        if (!pathListContains(captured, norm.path)) has_extra = true;
         if (merged.items.len != 0) try merged.append(alloc, std.Io.Dir.path.delimiter_posix);
         try merged.appendSlice(alloc, entry);
-        if (merged.items.len > max_restored_path_bytes) {
-            merged.deinit(alloc);
-            return null;
-        }
     }
     if (!has_extra) {
         merged.deinit(alloc);
@@ -516,8 +540,7 @@ pub fn restoredPathForReset(
 
     var tail_iter = std.mem.splitScalar(u8, captured, std.Io.Dir.path.delimiter_posix);
     while (tail_iter.next()) |entry| {
-        const key = trimTrailingPosixSlash(entry);
-        if ((try seen.getOrPut(alloc, key)).found_existing) continue;
+        if ((try seen.getOrPut(alloc, entry)).found_existing) continue;
         if (merged.items.len != 0) try merged.append(alloc, std.Io.Dir.path.delimiter_posix);
         try merged.appendSlice(alloc, entry);
         if (merged.items.len > max_restored_path_bytes) {
@@ -528,9 +551,10 @@ pub fn restoredPathForReset(
     return try merged.toOwnedSlice(alloc);
 }
 
-/// Formats a quoted POSIX shell snippet that restores `inherited` `PATH` entries
-/// only if startup files left `PATH` equal to `system_root_default_path` or
-/// `system_user_default_path`. Returns `null` when neither branch changes `PATH`.
+/// Formats a quoted bash/zsh shell snippet that restores `inherited` `PATH`
+/// entries only if startup files left `PATH` equal to `system_root_default_path`
+/// or `system_user_default_path`. Returns `null` when neither branch changes
+/// `PATH` or when the combined snippet exceeds `max_path_restore_snippet_bytes`.
 pub fn formatPathResetRestore(
     alloc: Allocator,
     inherited: []const u8,
@@ -541,41 +565,97 @@ pub fn formatPathResetRestore(
     defer if (user_restored) |value| alloc.free(value);
     if (root_restored == null and user_restored == null) return null;
 
+    var total_len: usize = 0;
+    if (root_restored) |value| total_len += pathRestoreArmLen(system_root_default_path, value);
+    if (user_restored) |value| total_len += pathRestoreArmLen(system_user_default_path, value);
+    if (total_len > max_path_restore_snippet_bytes) {
+        debug_trace.logf(
+            "core",
+            "shell path restore skipped reason=snippet_too_large bytes={d} limit={d}",
+            .{ total_len, max_path_restore_snippet_bytes },
+        );
+        return null;
+    }
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.appendSlice(alloc, "case \"${PATH-}\" in ");
+    try out.ensureTotalCapacityPrecise(alloc, total_len);
+    // `root_restored` always keeps the `sbin` entries, so it can never equal
+    // `system_user_default_path`; the second arm cannot overwrite the first.
     if (root_restored) |value| {
-        try appendShellWord(&out, alloc, system_root_default_path);
-        try out.appendSlice(alloc, ") PATH=");
-        try appendShellWord(&out, alloc, value);
-        try out.appendSlice(alloc, ";; ");
+        try appendPathRestoreArm(&out, alloc, system_root_default_path, value);
     }
     if (user_restored) |value| {
-        try appendShellWord(&out, alloc, system_user_default_path);
-        try out.appendSlice(alloc, ") PATH=");
-        try appendShellWord(&out, alloc, value);
-        try out.appendSlice(alloc, ";; ");
+        try appendPathRestoreArm(&out, alloc, system_user_default_path, value);
     }
-    try out.appendSlice(alloc, "esac; ");
+    std.debug.assert(out.items.len == total_len);
     return try out.toOwnedSlice(alloc);
 }
 
-fn isRestorablePosixPathEntry(entry: []const u8, is_user_default: bool) bool {
-    if (entry.len == 0 or !std.Io.Dir.path.isAbsolutePosix(entry)) return false;
-    if (std.mem.findScalar(u8, entry, 0) != null) return false;
-    const key = trimTrailingPosixSlash(entry);
-    // Reject Linux procfs links that resolve to the child's current directory.
-    if (std.mem.eql(u8, key, "/proc/self/cwd") or std.mem.eql(u8, key, "/proc/thread-self/cwd")) return false;
-    if (is_user_default and (std.mem.eql(u8, key, "/usr/local/sbin") or
-        std.mem.eql(u8, key, "/usr/sbin") or
-        std.mem.eql(u8, key, "/sbin"))) return false;
-    return true;
+fn pathRestoreArmLen(default_path: []const u8, restored: []const u8) usize {
+    return path_restore_prefix.len +
+        shellWordLen(default_path) +
+        path_restore_mid.len +
+        shellWordLen(restored) +
+        path_restore_suffix.len;
 }
 
-fn trimTrailingPosixSlash(entry: []const u8) []const u8 {
-    var end = entry.len;
-    while (end > 1 and entry[end - 1] == '/') end -= 1;
-    return entry[0..end];
+fn appendPathRestoreArm(
+    out: *std.ArrayList(u8),
+    alloc: Allocator,
+    default_path: []const u8,
+    restored: []const u8,
+) Allocator.Error!void {
+    try out.appendSlice(alloc, path_restore_prefix);
+    try appendShellWord(out, alloc, default_path);
+    try out.appendSlice(alloc, path_restore_mid);
+    try appendShellWord(out, alloc, restored);
+    try out.appendSlice(alloc, path_restore_suffix);
+}
+
+fn shellWordLen(word: []const u8) usize {
+    var len: usize = 2;
+    for (word) |byte| {
+        len += if (byte == '\'') 5 else 1;
+    }
+    return len;
+}
+
+/// Lexically normalizes an absolute POSIX `entry` into `dst` (at least
+/// `entry.len` bytes): collapses consecutive slashes including leading `//`,
+/// skips `.`, resolves `..` clamped at `/`, and sets `entered_proc` whenever
+/// pushing `proc` at root (catching `/proc/self/cwd/../../../../bin`, where
+/// Linux follows the `cwd` symlink before resolving `..`).
+fn normalizePosixPath(dst: []u8, entry: []const u8) NormalizedPosixPath {
+    std.debug.assert(entry.len > 0 and entry[0] == '/' and dst.len >= entry.len);
+    var len: usize = 0;
+    var entered_proc = false;
+    var it = std.mem.tokenizeScalar(u8, entry, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, ".")) continue;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (len > 0) len = std.mem.findScalarLast(u8, dst[0..len], '/') orelse 0;
+            continue;
+        }
+        if (len == 0 and std.mem.eql(u8, seg, "proc")) entered_proc = true;
+        dst[len] = '/';
+        len += 1;
+        @memcpy(dst[len .. len + seg.len], seg);
+        len += seg.len;
+    }
+    if (len == 0) {
+        dst[0] = '/';
+        len = 1;
+    }
+    return .{ .path = dst[0..len], .entered_proc = entered_proc };
+}
+
+fn pathListContains(list: []const u8, needle: []const u8) bool {
+    var it = std.mem.splitScalar(u8, list, std.Io.Dir.path.delimiter_posix);
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry, needle)) return true;
+    }
+    return false;
 }
 
 fn buildBootstrap(
@@ -634,8 +714,8 @@ pub fn buildBootstrapWithPathRestore(
             try output.appendSlice(alloc, "; ");
         }
     }
-    for (variables) |variable| try appendExport(&output, alloc, variable.name, variable.value);
     if (path_restore) |snippet| try output.appendSlice(alloc, snippet);
+    for (variables) |variable| try appendExport(&output, alloc, variable.name, variable.value);
     if (command_path) |path| {
         try output.appendSlice(alloc, "fx_terminal_command=$(< ");
         try appendShellWord(&output, alloc, path);
@@ -1398,9 +1478,158 @@ test "formatPathResetRestore quotes special characters and skips no-ops" {
 
     const snippet = (try formatPathResetRestore(alloc, "/opt/my's $bin:/usr/bin")).?;
     defer alloc.free(snippet);
-    try std.testing.expect(std.mem.startsWith(u8, snippet, "case \"${PATH-}\" in "));
-    try std.testing.expect(std.mem.find(u8, snippet, "'/opt/my'\"'\"'s $bin:") != null);
-    try std.testing.expect(std.mem.endsWith(u8, snippet, "esac; "));
+    try std.testing.expect(std.mem.startsWith(u8, snippet, "\\builtin \\test \"${PATH-}\" \\= "));
+    try std.testing.expect(std.mem.find(u8, snippet, " && (PATH=) 2>/dev/null && PATH='/opt/my'\"'\"'s $bin:") != null);
+    try std.testing.expect(std.mem.endsWith(u8, snippet, " || \\:; "));
+}
+
+test "restoredPathForReset normalizes POSIX paths for proc, sbin, and dedup" {
+    const alloc = std.testing.allocator;
+    const proc_entries =
+        "/proc:/proc/:/proc//self/cwd://proc/self/cwd:/proc/./self/cwd:/proc/self/cwd/.:/proc/123/cwd:/proc/self/cwd/../../../../bin:/usr/../proc/bin";
+    try std.testing.expectEqual(@as(?[]u8, null), try restoredPathForReset(alloc, proc_entries, system_root_default_path));
+    try std.testing.expectEqual(@as(?[]u8, null), try restoredPathForReset(alloc, proc_entries, system_user_default_path));
+
+    const sbin_entries = "/usr//sbin://sbin:/usr/./sbin:/usr/local/sbin/.:/usr/bin/../sbin";
+    try std.testing.expectEqual(@as(?[]u8, null), try restoredPathForReset(alloc, sbin_entries, system_user_default_path));
+    try std.testing.expectEqual(@as(?[]u8, null), try restoredPathForReset(alloc, "/usr//bin:/usr/./bin", system_root_default_path));
+
+    const mixed_user = (try restoredPathForReset(
+        alloc,
+        proc_entries ++ ":" ++ sbin_entries ++ ":/proc2/bin:/process/bin:/opt/proc/bin:/sbin2:/opt/sbin:/usr/sbin/sub",
+        system_user_default_path,
+    )).?;
+    defer alloc.free(mixed_user);
+    try std.testing.expectEqualStrings(
+        "/proc2/bin:/process/bin:/opt/proc/bin:/sbin2:/opt/sbin:/usr/sbin/sub:" ++ system_user_default_path,
+        mixed_user,
+    );
+
+    const deduped = (try restoredPathForReset(alloc, "/opt/x/../bin:/opt/bin:/..:/", system_root_default_path)).?;
+    defer alloc.free(deduped);
+    try std.testing.expectEqualStrings("/opt/x/../bin:/..:" ++ system_root_default_path, deduped);
+}
+
+test "formatPathResetRestore enforces combined snippet byte cap" {
+    const alloc = std.testing.allocator;
+    const ascii_65k = try alloc.alloc(u8, 65 * 1024);
+    defer alloc.free(ascii_65k);
+    @memset(ascii_65k, 'a');
+    ascii_65k[0] = '/';
+    try std.testing.expectEqual(@as(?[]u8, null), try formatPathResetRestore(alloc, ascii_65k));
+    try std.testing.expectEqual(@as(?[]u8, null), try formatPathResetRestore(alloc, ascii_65k[0 .. 20 * 1024]));
+
+    const quotes_14k = try alloc.alloc(u8, 14 * 1024);
+    defer alloc.free(quotes_14k);
+    @memset(quotes_14k, '\'');
+    quotes_14k[0] = '/';
+    try std.testing.expectEqual(@as(?[]u8, null), try formatPathResetRestore(alloc, quotes_14k));
+
+    const fixed_overhead = pathRestoreArmLen(system_root_default_path, ":" ++ system_root_default_path) +
+        pathRestoreArmLen(system_user_default_path, ":" ++ system_user_default_path);
+    const max_entry_len = (max_path_restore_snippet_bytes - fixed_overhead) / 2;
+    const fit = (try formatPathResetRestore(alloc, ascii_65k[0..max_entry_len])).?;
+    defer alloc.free(fit);
+    try std.testing.expect(fit.len <= max_path_restore_snippet_bytes);
+    try std.testing.expectEqual(@as(?[]u8, null), try formatPathResetRestore(alloc, ascii_65k[0 .. max_entry_len + 1]));
+
+    const non_utf8 = (try formatPathResetRestore(alloc, "/opt/x\xff/bin:/usr/bin")).?;
+    defer alloc.free(non_utf8);
+    try std.testing.expect(std.mem.find(u8, non_utf8, "/opt/x\xff/bin") != null);
+}
+
+test "buildBootstrapWithPathRestore places path restore before start variables" {
+    const snippet = (try formatPathResetRestore(std.testing.allocator, "/opt/fx-tools/bin")).?;
+    defer std.testing.allocator.free(snippet);
+    const bootstrap = try buildBootstrapWithPathRestore(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{},
+        &.{.{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" }},
+        snippet,
+    );
+    defer std.testing.allocator.free(bootstrap);
+    const restore_pos = std.mem.find(u8, bootstrap, snippet) orelse return error.TestUnexpectedResult;
+    const export_pos = std.mem.find(u8, bootstrap, "export FX_MCP_CALL_TOKEN='00ff'; ") orelse return error.TestUnexpectedResult;
+    const ready_pos = std.mem.find(u8, bootstrap, "'shell-ready'") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, bootstrap, "set +x +v\n"));
+    try std.testing.expect(restore_pos < export_pos);
+    try std.testing.expect(export_pos < ready_pos);
+}
+
+test "formatPathResetRestore snippet runs safely in real bash and zsh" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const snippet = (try formatPathResetRestore(alloc, "/opt/fx-tools/bin:/usr/sbin")).?;
+    defer alloc.free(snippet);
+
+    const root_expected = "/opt/fx-tools/bin:/usr/sbin:/usr/local/sbin:/usr/local/bin:/usr/bin:/sbin:/bin";
+    const user_expected = "/opt/fx-tools/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games";
+    const upper_root = "/USR/LOCAL/SBIN:/USR/LOCAL/BIN:/USR/SBIN:/USR/BIN:/SBIN:/BIN";
+
+    const Case = struct {
+        setup: []const u8,
+        expected: []const u8,
+        bash_only: bool = false,
+    };
+    const cases = [_]Case{
+        .{ .setup = "set -euo pipefail\nPATH='" ++ system_root_default_path ++ "'\n", .expected = root_expected },
+        .{ .setup = "set -euo pipefail\nPATH='" ++ system_user_default_path ++ "'\n", .expected = user_expected },
+        .{ .setup = "set -euo pipefail\nPATH='/opt/custom/bin:/usr/bin'\n", .expected = "/opt/custom/bin:/usr/bin" },
+        .{ .setup = "set -euo pipefail\nPATH='" ++ upper_root ++ "'\n", .expected = upper_root },
+        .{ .setup = "set -euo pipefail\nshopt -s nocasematch\nPATH='" ++ upper_root ++ "'\n", .expected = upper_root, .bash_only = true },
+        .{ .setup = "set -euo pipefail\nPATH='" ++ system_root_default_path ++ "'\nreadonly PATH\n", .expected = system_root_default_path },
+        .{ .setup = "set -euo pipefail\nPATH='" ++ system_user_default_path ++ "'\nreadonly PATH\n", .expected = system_user_default_path },
+        .{
+            .setup = "set -euo pipefail\nalias case='echo HIJ #'\nalias if='echo HIJ #'\n" ++
+                "alias test='echo HIJ #'\nalias :='echo HIJ #'\nPATH='" ++ system_root_default_path ++ "'\n",
+            .expected = root_expected,
+        },
+    };
+    const ShellSpec = struct {
+        path: []const u8,
+        flags: []const []const u8,
+        is_bash: bool,
+    };
+    const shells = [_]ShellSpec{
+        .{ .path = "/bin/bash", .flags = &.{ "--noprofile", "--norc", "-O", "expand_aliases" }, .is_bash = true },
+        .{ .path = "/bin/zsh", .flags = &.{"-f"}, .is_bash = false },
+    };
+
+    var ran_any = false;
+    for (shells) |shell| {
+        std.Io.Dir.accessAbsolute(std.testing.io, shell.path, .{}) catch continue;
+        ran_any = true;
+        for (cases) |case| {
+            if (case.bash_only and !shell.is_bash) continue;
+            const script = try alloc.print("{s}{s}printf '%s' \"$PATH\"\n", .{ case.setup, snippet });
+            defer alloc.free(script);
+            var argv_buf: [8][]const u8 = undefined;
+            var argv_len: usize = 0;
+            argv_buf[argv_len] = shell.path;
+            argv_len += 1;
+            for (shell.flags) |flag| {
+                argv_buf[argv_len] = flag;
+                argv_len += 1;
+            }
+            argv_buf[argv_len] = "-c";
+            argv_len += 1;
+            argv_buf[argv_len] = script;
+            argv_len += 1;
+
+            const result = try process_group.run(alloc, std.testing.io, .{ .argv = argv_buf[0..argv_len] });
+            defer alloc.free(result.stdout);
+            defer alloc.free(result.stderr);
+            try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+            try std.testing.expectEqualStrings("", result.stderr);
+            try std.testing.expectEqualStrings(case.expected, result.stdout);
+        }
+    }
+    if (!ran_any) return error.SkipZigTest;
 }
 
 fn checkRestoredPathOom(alloc: Allocator) !void {
@@ -1411,4 +1640,14 @@ fn checkRestoredPathOom(alloc: Allocator) !void {
 
 test "restoredPathForReset handles allocation failures cleanly" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkRestoredPathOom, .{});
+}
+
+fn checkFormatPathResetOom(alloc: Allocator) !void {
+    if (try formatPathResetRestore(alloc, "/opt/my's bin:/usr//bin:/opt/x/../tools")) |value| {
+        alloc.free(value);
+    }
+}
+
+test "formatPathResetRestore handles allocation failures cleanly" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkFormatPathResetOom, .{});
 }
