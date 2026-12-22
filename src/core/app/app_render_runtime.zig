@@ -1323,6 +1323,7 @@ pub fn Runtime(comptime App: type) type {
                         .refused = question.refused,
                     } else null,
                     .rest_loading = agent.session_persistence.pickerListingRest(),
+                    .enter_while_loading = agent.session_persistence.session_picker.enter_while_loading,
                     .marker_phase = shimmer_pos,
                 } else .{},
                 .fork_menu = if (comptime agents.hasAgentField(App, "session_persistence"))

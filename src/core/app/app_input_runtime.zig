@@ -3403,13 +3403,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     "no_selection";
                 debug_trace.logf("input", "session picker enter ignored reason={s}", .{reason});
-                if (still_loading) {
-                    try status_note.showOn(app, .{
-                        .topic = "session",
-                        .tone = .neutral,
-                        .body = "sessions are still loading; press enter once listed",
-                    });
-                }
+                if (still_loading) picker.enter_while_loading = true;
                 app.shell.render_requests.request(.footer);
                 return true;
             }
@@ -15715,8 +15709,13 @@ test "session picker enter with no selection traces reason and notifies while lo
         const notes_before = app.notice_write_count;
         try feedRoutingBytes(&app, "\r");
         try std.testing.expect(picker.active);
-        try std.testing.expectEqual(notes_before + 1, app.notice_write_count);
-        try std.testing.expectEqualStrings("sessions are still loading; press enter once listed", app.notice_body.items);
+        try std.testing.expect(picker.enter_while_loading);
+        // Derived from picker state, not a fixed status-note timer (R3.8).
+        try std.testing.expectEqual(notes_before, app.notice_write_count);
+        // Esc clears the picker and its loading-enter state immediately.
+        try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
+        try std.testing.expect(!picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
     }
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -15726,6 +15725,7 @@ test "session picker enter with no selection traces reason and notifies while lo
         picker.load_state = .failed;
         try feedRoutingBytes(&app, "\r");
         try std.testing.expect(picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
     }
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -15735,6 +15735,7 @@ test "session picker enter with no selection traces reason and notifies while lo
         picker.load_state = .ready;
         try feedRoutingBytes(&app, "\r");
         try std.testing.expect(picker.active);
+        try std.testing.expect(!picker.enter_while_loading);
     }
     debug_trace.shutdown();
 
