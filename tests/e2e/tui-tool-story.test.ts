@@ -2264,7 +2264,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane, tape } = await runStory(
       [
-        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 0 } }] },
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 120`, yield_time_ms: 0 } }] },
         { at: 1, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 } }] },
         { at: 2, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 } }] },
         { at: 3, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1", command: "null" } }] },

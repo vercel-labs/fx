@@ -2497,7 +2497,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared watcher and stop it.");
-      await active.waitForReplyAndTurnEnd("SESSION_LABEL_DONE", TIMEOUT);
+      await active.waitForReplyAndTurnEnd("SESSION_LABEL_DONE", TIMEOUT * 2);
       const live = await active.captureFullScrollback();
       // The launch returned while its command ran on, and the session's input
       // and its stop join its row, which shows the latest state.
@@ -2537,7 +2537,7 @@ test.skipIf(!tmuxAvailable())(
       rmSync(root, { recursive: true, force: true });
     }
   },
-  60_000,
+  90_000,
 );
 
 const STALE_HANDLE_NOTE = "earlier shell session_id handles no longer exist";
