@@ -604,6 +604,7 @@ test {
     _ = @import("core/shared/message.zig");
     _ = @import("core/shared/mod_program.zig");
     _ = @import("core/shared/model_context_encoding.zig");
+    _ = @import("core/shared/name_fold.zig");
     _ = @import("core/shared/net_connect.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/open_job.zig");

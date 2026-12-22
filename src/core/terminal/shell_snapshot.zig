@@ -21,6 +21,7 @@ const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const name_fold = @import("../shared/name_fold.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
@@ -117,11 +118,12 @@ const bash_user_files_src = [_][]const u8{ ".bash_profile", ".bash_login", ".pro
 const bash_system_files_src = [_][]const u8{ "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc" };
 
 /// Whether `name`, one path component, names a startup file that bash or zsh reads from a user's home folder or
-/// ZDOTDIR. Names compare without case, because on macOS a name that differs only in case is the same file. File
-/// tools use it to keep changes to these files on the automatic review path (`tool_admission.zig`).
+/// ZDOTDIR. Names compare as `name_fold.eql` compares them, because on macOS a name that differs in case, or in a
+/// letter APFS reads as an ASCII one, is the same file. File tools use it to keep changes to these files on the
+/// automatic review path (`tool_admission.zig`).
 pub fn isUserStartupFileName(name: []const u8) bool {
     for (zsh_user_files_src ++ bash_user_files_src) |file| {
-        if (std.ascii.eqlIgnoreCase(name, file)) return true;
+        if (name_fold.eql(name, file)) return true;
     }
     return false;
 }

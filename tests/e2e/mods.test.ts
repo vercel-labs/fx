@@ -2473,10 +2473,15 @@ describe("mods change a running fx", () => {
       const draft = scans()[before];
 
       await session.sendKeys("Enter");
-      // Every frame until the request goes out.
+      // Every frame until the request goes out. Yield a macrotask per capture
+      // because `capturePane()` runs `execFileSync` and returns a resolved
+      // promise, which otherwise starves the in-process fake gateway server.
       const panes: string[] = [];
       const deadline = Date.now() + TIMEOUT_MS;
-      while (chatMessagesSince(f, first).length === 0 && Date.now() < deadline) panes.push(await session.capturePane());
+      while (chatMessagesSince(f, first).length === 0 && Date.now() < deadline) {
+        panes.push(await session.capturePane());
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
       expect(chatMessagesSince(f, first).length).toBe(1);
       await session.waitForReplyAndTurnEnd("draft reply 1", TIMEOUT_MS);
 
