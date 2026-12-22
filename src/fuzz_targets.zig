@@ -137,6 +137,7 @@ test {
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/workspace/capture_retention.zig");
     _ = @import("core/workspace/file_index.zig");
+    _ = @import("core/workspace/glob_pattern.zig");
     _ = @import("core/workspace/tool_call_metrics.zig");
     _ = @import("core/workspace/tool_files.zig");
     _ = @import("gateway/chat_completions_protocol.zig");
@@ -155,6 +156,7 @@ test {
     _ = @import("main.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/capabilities/toolbox.zig");
+    _ = @import("tools/filesystem/grep_files.zig");
     _ = @import("tools/session/read_tool_result.zig");
     _ = @import("tools/web/http_fetch.zig");
     _ = @import("tools/web/url_policy.zig");

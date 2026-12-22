@@ -1844,7 +1844,7 @@ describe("filesystem path handling", () => {
             name: "grep_files",
             input: scenario.input,
             expectedResultRequest: [],
-            expectedResultOutput: ["big.txt:3001", "LARGE_FILE_NEEDLE"],
+            expectedResultOutput: ["src/big.txt\n  3001: LARGE_FILE_NEEDLE"],
           });
         }
       } finally {

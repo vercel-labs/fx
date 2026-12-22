@@ -14372,7 +14372,7 @@ async function startLateCommandLiveReplySession(options: {
   const held = heldFakeGatewayFinalText();
   held.send(options.heldText);
   const host = startFakeGateway([
-    fakeShellRun("bg_cmd_1", bgCmd, { profile: "clean", yield_time_ms: 100 }),
+    fakeShellRun("bg_cmd_1", bgCmd, { profile: "clean", yield_time_ms: 0 }),
     held.response,
     ...(options.extraResponses ?? []),
   ]);

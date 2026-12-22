@@ -2947,7 +2947,7 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   const fixture = createConfiguredProviderFixture(body => {
     const results = body.messages.filter((message: any) => message.role === "tool");
     if (results.length === 0) return configuredToolCompletion(body.model, "shell", { request: {
-      action: "run", yield_time_ms: 1, command: `read _ < "${gate}"; printf LATE_STDOUT`,
+      action: "run", yield_time_ms: 0, command: `read _ < "${gate}"; printf LATE_STDOUT`,
     } }, "call_split");
     if (results.length === 1) {
       const session = JSON.stringify(results[0].content).match(/shell-\d+/)?.[0];
@@ -26003,7 +26003,7 @@ describe("acp: model-independent", () => {
       const prompt = acpLatestPromptText(body);
       if (prompt.includes("START_COMMAND")) {
         if (body.includes('"toolCallId":"start_command"')) return finalText("COMMAND_STARTED");
-        return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 0 });
       }
       if (prompt.includes("Go on.")) {
         await waitForValue(root.code, 20_000);
@@ -26288,7 +26288,7 @@ describe("acp: model-independent", () => {
         rmSync(root.root, { recursive: true, force: true });
       }
     },
-    TIMEOUT,
+    TIMEOUT * 2,
   );
 
   // Every `_meta.fx.status` update fx sent, after a round trip with request
@@ -26503,8 +26503,11 @@ describe("acp: model-independent", () => {
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
-          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
+          // Hold main's note turn until fx answers the cancel or load so the
+          // note turn cannot finish before fx processes 7502 and move writer's
+          // pending approval to the client early.
           const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
+          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           expect(stopped.responses.get(7501).result.stopReason).toBe("cancelled");
           expect(stopped.responses.get(7502).error).toBeUndefined();
           expect(stopped.messages.some((message: any) => message.method === "session/request_permission")).toBe(false);
@@ -26560,6 +26563,101 @@ describe("acp: model-independent", () => {
       expect(seen["session/load"]!.outcomesBefore).toEqual(["interrupted"]);
       expect(seen["session/load"]!.stopReason).toBe("end_turn");
       expect(seen["session/load"]!.requests).toBe(2);
+    },
+    TIMEOUT * 2,
+  );
+
+  // When main's note turn has already ended and ACP has forwarded the
+  // subagent's `session/request_permission` to the client, `session/load`
+  // must still stop that waiting subagent (`interrupted`) instead of letting
+  // the prompt cancel wake it with a denial, while `session/cancel` keeps
+  // denying the active client permission request.
+  test(
+    "ACP session/load stops a subagent whose session/request_permission is already pending, which session/cancel denies",
+    async () => {
+      for (const via of ["session/load", "session/cancel"] as const) {
+        const root = createIsolatedRoot("fx-acp-reload-pending-perm-");
+        const target = join(root.external, "child-write.txt");
+        const tracePath = join(root.root, "trace.log");
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ permission: { edit: { [`${root.external}/**`]: "ask" } } }),
+        );
+        const gateway = startDynamicFakeGateway((body) => {
+          if (!body.includes('"name":"subagent"')) {
+            if (body.includes("child_write")) return finalText("WRITER_SAW_DENIAL");
+            return fileToolCall("child_write", target, "blocked\n");
+          }
+          if (acpLatestUserIsReport(body)) return finalText("ACP_RELOAD_PENDING_REPORT_SEEN");
+          if (acpLatestPromptText(body).includes("I wait for your approval to run")) return finalText("ACP_RELOAD_PENDING_NOTE");
+          if (acpLatestPromptText(body).includes("Report the writer's state")) return finalText("ACP_RELOAD_PENDING_FOLLOWUP");
+          if (body.includes("reload_pending_call")) return finalText("ACP_RELOAD_PENDING_PARENT_DONE");
+          return fakeGatewayToolCall("reload_pending_call", "subagent", {
+            request: { action: "message", agent: "writer", message: "Write the file." },
+          });
+        });
+        let acp: AcpClient | null = null;
+        try {
+          acp = await AcpClient.create({
+            cwd: root.workspace,
+            env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp,subagent,mailbox" },
+          });
+          const sessionId = await startAutoSession(acp, true);
+          acp.setHoldPermissionRequests(true);
+          sendPrompt(acp, 7511, "Start the writing subagent.");
+          const turns = () => gateway.requests.filter((request) => !isTitleCall(request.body));
+          const writerTurns = () => turns().filter((request) => !request.body.includes('"name":"subagent"'));
+
+          let sawPermission = false;
+          const deadline = Date.now() + TIMEOUT;
+          while (Date.now() < deadline) {
+            const msg = await acp.readLine(Math.max(100, deadline - Date.now())) as any;
+            if (msg.method === "session/request_permission") {
+              sawPermission = true;
+              break;
+            }
+          }
+          expect(sawPermission).toBe(true);
+          expect(writerTurns().length).toBe(1);
+
+          acp.send(via === "session/cancel"
+            ? { jsonrpc: "2.0", id: 7512, method: "session/cancel", params: {} }
+            : { jsonrpc: "2.0", id: 7512, method: "session/load", params: { sessionId, mcpServers: [] } });
+          const stopped = await readUntilResponses(acp, [7511, 7512], TIMEOUT);
+          expect(stopped.responses.get(7511).result.stopReason).toBe("cancelled");
+          expect(stopped.responses.get(7512).error).toBeUndefined();
+
+          if (via === "session/load") {
+            expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["interrupted"]);
+            expect(writerTurns().length).toBe(1);
+            const trace = readFileSync(tracePath, "utf8");
+            expect(trace).toContain("event=reload_interrupted_approval_waits");
+            expect(trace).toContain("count=1");
+
+            const base = turns().length;
+            sendPrompt(acp, 7513, "Report the writer's state.");
+            const ended = await readUntilResponses(acp, [7513], TIMEOUT);
+            expect(ended.responses.get(7513).result.stopReason).toBe("end_turn");
+            expect(turns().length - base).toBe(2);
+            const reportTurn = turns()[base + 1]!.body;
+            expect(acpLatestUserIsReport(reportTurn)).toBe(true);
+            expect(reportTurn).toContain("fx stopped before it finished");
+          } else {
+            // `session/cancel` keeps denying the active client permission so the
+            // subagent receives the cancellation denial and completes its turn.
+            await waitForCondition("writer receives cancel denial", () => writerTurns().length === 2, TIMEOUT);
+            expect(writerTurns()[1]!.body).toContain("The prompt was cancelled before this request was answered.");
+            await waitForCondition("writer finishes after denial", () => reloadChildOutcomes(root.home, sessionId).length === 1, TIMEOUT);
+            expect(reloadChildOutcomes(root.home, sessionId)).toEqual(["ok"]);
+          }
+          expect(existsSync(target)).toBe(false);
+          expect(acp.stderr).toBe("");
+        } finally {
+          await acp?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
     },
     TIMEOUT * 2,
   );
@@ -29800,6 +29898,7 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
   // The command writes the first half of a 2-byte character, yields, and
   // writes the second half while the turn is still running.
   const root = createIsolatedRoot("fx-acp-yield-split-");
+  const gate = join(root.workspace, "step2.gate");
   // The second model step answers only after the test has read the progress
   // line that holds the character, so the command's second write has already
   // reached the client while the turn runs.
@@ -29810,10 +29909,11 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
   const gateway = startFakeGateway([
     fakeShellRun(
       "call_yield_split",
-      "printf '%4095s\\320' ' '; sleep 0.35; printf '\\257\\n'",
+      `printf '%4095s\\320' ' '; while [ ! -f '${gate}' ]; do sleep 0.05; done; printf '\\257\\n'`,
       { yield_time_ms: 150 },
     ),
     async () => {
+      writeFileSync(gate, "");
       await step2Released;
       return finalText("Done.");
     },
@@ -29845,20 +29945,21 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
-}, TIMEOUT);
+}, TIMEOUT * 2);
 
 test("ACP stops a yielded command's output when its turn ends, without a crash", async () => {
-  // The command prints 350 ms after its card yields at 50 ms. Its turn ends
-  // first, so the output must not reach the client or the freed turn.
+  // The command yields immediately and waits on a gate file created only after
+  // its turn ends, so its output must not reach the client or the freed turn.
   const root = createIsolatedRoot("fx-acp-yield-after-turn-");
+  const gate = join(root.workspace, "after-turn.gate");
   // The command writes this marker after its print, so the test knows the
   // print has run without waiting on a clock.
   const marker = join(root.workspace, "after-turn.done");
   const gateway = startFakeGateway([
     fakeShellRun(
       "call_after_turn",
-      `sleep 0.35; printf 'after_turn_\\320\\257\\n'; touch '${marker}'`,
-      { yield_time_ms: 50 },
+      `while [ ! -f '${gate}' ]; do sleep 0.05; done; printf 'after_turn_\\320\\257\\n'; touch '${marker}'`,
+      { yield_time_ms: 0 },
     ),
     finalText("turn 1 done immediately"),
     finalText("second prompt answered"),
@@ -29873,6 +29974,7 @@ test("ACP stops a yielded command's output when its turn ends, without a crash",
     const first = await readUntilResponses(client, [4]);
     expect(first.responses.get(4)!.result.stopReason).toBe("end_turn");
     const responseAt = client.rawLines.findIndex(line => JSON.parse(line).id === 4);
+    writeFileSync(gate, "");
     await waitForPath(marker, TIMEOUT, 20);
     expect(client.isRunning()).toBe(true);
     expect(client.stderr).toBe("");

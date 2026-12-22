@@ -1253,8 +1253,9 @@ fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8
 ///
 /// A child that waits on an approval is stopped, as the reload always did,
 /// since in ACP an approval reaches no client and the wait would last until
-/// the child's turn ends. Its work ends interrupted and
-/// owes its report. The other children go on.
+/// the child's turn ends. Its work ends interrupted and owes its report
+/// (`tests/tla/subagent/ParentApproval.tla` `ReloadStopsWaiting`). The other
+/// children go on.
 ///
 /// What the reload may not do to a working child is destroy the MCP host its
 /// tool context holds. So a session with no working subagent swaps its host
@@ -1276,13 +1277,16 @@ fn reloadActiveSession(
 ) !void {
     const active = &state.active_session.?;
     const session_id = active.session_id;
+    const subagents_for_reload = if (state.cfg.allowsNativeTools()) state.subagent_host else null;
+    if (subagents_for_reload) |subagents| subagents.beginInterruptingApprovalWaits();
+    defer if (subagents_for_reload) |subagents| subagents.endInterruptingApprovalWaits();
     server.cancelAndReapActivePrompt(state);
-    if (state.cfg.allowsNativeTools()) if (state.subagent_host) |subagents| {
+    if (subagents_for_reload) |subagents| {
         const interrupted = subagents.interruptApprovalWaits();
         if (interrupted > 0) {
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session_id, interrupted });
         }
-    };
+    }
     const previous_host = active.mcp_host;
     const subagents_working = state.cfg.allowsNativeTools() and if (state.subagent_host) |subagents| !subagents.quiet() else false;
     const in_place = state.cfg.allowsAcpMcp() and subagents_working and previous_host != null;

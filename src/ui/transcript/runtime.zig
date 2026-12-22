@@ -7913,6 +7913,20 @@ pub const TranscriptRuntime = struct {
                     stagedMatchesPausedTail(self.assistant_tail.items[prefix..], latest.events, paused.index - prefix, paused.kind))
                 {
                     self.applyStagedAssistantTail(alloc, latest.id);
+                } else if (debug_trace.isScopeEnabled("transcript")) {
+                    const skip_reason: []const u8 = if (latest.mode == .staged_start)
+                        "staged_start"
+                    else if (latest.prefix_delta.len != 0)
+                        "prefix_delta"
+                    else if (paused.index < prefix)
+                        "prefix_index"
+                    else
+                        "tail_mismatch";
+                    debug_trace.logf(
+                        "transcript",
+                        "freeze assistant tail skipped staged reason={s} staged_len={d}",
+                        .{ skip_reason, self.staged_assistant_tails.items.len },
+                    );
                 }
             }
         }
@@ -7939,7 +7953,9 @@ pub const TranscriptRuntime = struct {
                     else => return false,
                 },
                 .assistant_code_block => |cb| switch (rhs) {
-                    .code_block => |cand_cb| if (!std.mem.eql(u8, cb.block.language, cand_cb.language) or !std.mem.eql(u8, cb.block.code, cand_cb.code)) return false,
+                    .code_block => |cand_cb| if (!std.mem.eql(u8, cb.block.language, cand_cb.language) or
+                        !std.mem.eql(u8, cb.block.code, cand_cb.code) or
+                        cb.block.last_line_has_lf != cand_cb.last_line_has_lf) return false,
                     else => return false,
                 },
                 else => return false,
@@ -13293,7 +13309,6 @@ pub const TranscriptRuntime = struct {
         const releasable_advance = releasable_offset -| anchor.history_visual_offset;
         const replay_end = @min(releasable_offset, owed_slice_end);
         const replay_advance = replay_end -| anchor.history_visual_offset;
-        const history_beyond_screen = releasable_offset > anchor.total_visual_rows;
         const geometry_catchup_replay = geometry_rebase and
             history_behind_viewport and
             anchor.history_catchup_pending and
@@ -13304,19 +13319,32 @@ pub const TranscriptRuntime = struct {
                 replay_end,
             ) != null;
         const geometry_history_rows: u32 = if (geometry_rebase and
-            ((source_compatible and source_visual_growth and
-                (!empty_view_replay or self.compatibleCommittedHistoryReplayRange(
-                    prepared,
-                    anchor,
-                    prepared.bytes,
-                    geometry_history_end,
-                ) != null)) or
-                displaced_history_replay != null))
+            ((source_compatible and source_visual_growth) or
+                displaced_history_replay != null) and
+            (!empty_view_replay or self.compatibleCommittedHistoryReplayRange(
+                prepared,
+                anchor,
+                prepared.bytes,
+                geometry_history_end,
+            ) != null))
             geometry_history_end -| anchor.history_visual_offset
         else if (geometry_catchup_replay)
             replay_advance
         else
             0;
+        const normal_growth_rows: u32 = if (!geometry_rebase and
+            !recovery_rebase and
+            !anchor.normal_buffer_recovery_pending and
+            !anchor.history_catchup_pending and
+            !empty_view_replay)
+            releasable_offset -| anchor.visual_offset
+        else
+            0;
+        const normal_growth_can_materialize = normal_growth_rows == 0 or
+            self.stableHistoryReplayWanted(anchor, false, releasable_offset) or
+            self.stableViewShown(prepared, anchor) or
+            self.screenAlreadyMatchesTargetPrefix(prepared, anchor, releasable_offset);
+        const unshown_view_hold = normal_growth_rows > 0 and !normal_growth_can_materialize;
         // Geometry displacement (footer growth over transcript rows) keeps
         // its pre-existing semantics: displaced rows are preserved into
         // history even when mutable, because inline rendering has nowhere
@@ -13328,18 +13356,30 @@ pub const TranscriptRuntime = struct {
             // Normal-buffer recovery restores rows the takeover already
             // displaced into scrollback; that restore is display repair,
             // not a content release, so the finality clamp does not apply.
-            if (anchor.normal_buffer_recovery_pending)
-                @min(target_offset, owed_slice_end) -| anchor.history_visual_offset
-            else if (anchor.history_catchup_pending)
-                // The owed rows sit above the viewport; without a replay
-                // range nothing can write them, so they stay owed.
-                if (!history_behind_viewport or
+            if (anchor.normal_buffer_recovery_pending) blk: {
+                const restore_end = @min(target_offset, owed_slice_end);
+                break :blk if (!empty_view_replay or
                     self.compatibleCommittedHistoryReplayRange(
                         prepared,
                         anchor,
                         prepared.bytes,
-                        replay_end,
+                        restore_end,
                     ) != null)
+                    restore_end -| anchor.history_visual_offset
+                else
+                    0;
+            } else if (anchor.history_catchup_pending)
+                // The owed rows sit above the viewport; without a replay
+                // range nothing can write them, so they stay owed.
+                if (self.compatibleCommittedHistoryReplayRange(
+                    prepared,
+                    anchor,
+                    prepared.bytes,
+                    replay_end,
+                ) != null or
+                    (!history_behind_viewport and !empty_view_replay and
+                        (self.stableViewShown(prepared, anchor) or
+                            self.screenAlreadyMatchesTargetPrefix(prepared, anchor, replay_end))))
                     replay_advance
                 else
                     0
@@ -13356,30 +13396,33 @@ pub const TranscriptRuntime = struct {
                     replay_advance
                 else
                     0
-            else
+            else if (normal_growth_can_materialize)
                 // Rows leaving the screen top are [visual..visual+scroll);
                 // the floor clamps that range, so the budget is measured
                 // from the committed viewport, not from history.
-                releasable_offset -| anchor.visual_offset
-        else if (((!history_behind_viewport and !history_beyond_screen) or
-            self.stableHistoryReplayWanted(anchor, false, releasable_offset)) and
+                normal_growth_rows
+            else
+                0
+        else if ((self.stableHistoryReplayWanted(anchor, false, releasable_offset) and
             self.compatibleCommittedHistoryReplayRange(
                 prepared,
                 anchor,
                 prepared.bytes,
                 replay_end,
-            ) != null)
+            ) != null) or
+            self.screenAlreadyMatchesTargetPrefix(prepared, anchor, replay_end))
             replay_advance
         else
             0;
         // A finality hold is either the floor sitting below the viewport
-        // (mutable rows above the top) or a same-geometry incompatible frame
-        // that had permission to release but no ability to materialize;
-        // geometry-driven recovery (resize, reflow) owns its own debt.
+        // (mutable rows above the top) or an incompatible, empty-view, or
+        // unshown-view frame (same-geometry, or empty-view across a same-width
+        // terminal_rows change) that had permission to release but no ability to
+        // materialize; geometry-driven recovery (reflow, width change) owns its own debt.
         const finality_hold = releasable_offset < target_offset or
-            ((recovery_rebase or empty_view_replay) and
+            ((recovery_rebase or empty_view_replay or unshown_view_hold) and
                 width_stable and
-                self.committed_frame_layout.terminal_rows == self.layout.rows and
+                (empty_view_replay or self.committed_frame_layout.terminal_rows == self.layout.rows) and
                 self.resize_history_row_delta == null and
                 releasable_offset > anchor.history_visual_offset +| semantic_rows);
         const resize_reflow_candidate =
@@ -13416,8 +13459,11 @@ pub const TranscriptRuntime = struct {
             !geometry_rebase and
             resize_reflow_rows == 0 and
             semantic_rows > 0;
+        // An empty-view anchor has no rows on screen even when the footer
+        // changes height on the release frame, so its replay still writes
+        // behind the live view (`tests/tla/flow_ledger/FlowLedger.tla`
+        // FramePartial).
         const empty_view_replay_behind_live_view = empty_view_replay and
-            !geometry_rebase and
             resize_reflow_rows == 0 and
             semantic_rows > 0;
         const writes_behind_live_view = replay_behind_live_view or
@@ -13444,13 +13490,16 @@ pub const TranscriptRuntime = struct {
                 semantic_rows,
                 semantic_rows,
             );
-        if ((history_behind_viewport or history_beyond_screen) and !geometry_rebase and
-            semantic_rows == 0 and releasable_advance > 0 and
-            (recovery_rebase or anchor.history_catchup_pending))
+        const debt_held_empty_view = empty_view_replay and !fill_paused_for_open and !fill_yields_to_input;
+        const debt_held_non_geometry = !geometry_rebase and
+            (recovery_rebase or anchor.history_catchup_pending or unshown_view_hold);
+        if (semantic_rows == 0 and releasable_advance > 0 and
+            (debt_held_non_geometry or debt_held_empty_view) and
+            debug_trace.isScopeEnabled("scroll"))
         {
             debug_trace.logf(
                 "scroll",
-                "transcript_history_debt_held owed_rows={d} history={d} viewport={d} source_compatible={s} catchup={s} restore={s} reason=no_history_replay",
+                "transcript_history_debt_held owed_rows={d} history={d} viewport={d} source_compatible={s} catchup={s} restore={s} geometry={s} empty_view={s} reason={s}",
                 .{
                     releasable_advance,
                     anchor.history_visual_offset,
@@ -13458,6 +13507,9 @@ pub const TranscriptRuntime = struct {
                     if (source_compatible) "true" else "false",
                     if (anchor.history_catchup_pending) "true" else "false",
                     if (anchor.normal_buffer_recovery_pending) "true" else "false",
+                    if (geometry_rebase) "true" else "false",
+                    if (empty_view_replay) "true" else "false",
+                    if (unshown_view_hold) "unshown_view_hold" else "no_history_replay",
                 },
             );
         }
@@ -13984,6 +14036,14 @@ pub const TranscriptRuntime = struct {
                         ),
                     );
                 }
+                if (target.normal_buffer_recovery_pending and
+                    ((scroll_facts.geometry_rebase and target.history_visual_offset >= target.visual_offset) or
+                        (target.body_disposition == .paint and
+                            (target.history_visual_offset >= target.visual_offset or
+                                (anchor.history_visual_offset >= anchor.visual_offset and scroll_facts.finality_hold)))))
+                {
+                    target.normal_buffer_recovery_pending = false;
+                }
                 if (target.body_disposition == .paint and
                     target.normal_buffer_recovery_pending and
                     scroll_facts.source_compatible and
@@ -13995,14 +14055,6 @@ pub const TranscriptRuntime = struct {
                         prepared,
                         projection_area,
                     );
-                }
-                if (target.normal_buffer_recovery_pending and
-                    ((scroll_facts.geometry_rebase and target.history_visual_offset >= target.visual_offset) or
-                        (target.body_disposition == .paint and
-                            (target.history_visual_offset >= target.visual_offset or
-                                (anchor.history_visual_offset >= anchor.visual_offset and scroll_facts.finality_hold)))))
-                {
-                    target.normal_buffer_recovery_pending = false;
                 }
                 if (!target.projection_staged and
                     target.body_disposition == .paint and
@@ -14240,6 +14292,37 @@ pub const TranscriptRuntime = struct {
             self.committed_frame_layout.terminal_rows == self.layout.rows;
     }
 
+    fn committedReplayEndMatches(
+        committed_len: usize,
+        flow_start: usize,
+        target_flow: []const u8,
+    ) bool {
+        return flow_start <= committed_len or
+            (flow_start == committed_len + 1 and
+                committed_len < target_flow.len and
+                target_flow[committed_len] == '\n');
+    }
+
+    fn committedTailPrefixUnblocked(
+        self: *const TranscriptRuntime,
+        prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+        anchor: CommittedTranscriptAnchor,
+        target_flow: []const u8,
+        target_lines: []const transcript_blocks.LineProvenance,
+        target_history_visual_offset: u32,
+    ) bool {
+        const anchor_prefix_len = flowPrefixBeforeTail(anchor.flow, anchor.retention_identity.lines).len;
+        if (anchor_prefix_len >= anchor.flow.len) return false;
+        const flow_start = transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(
+            prepared,
+            self.layout.cols,
+            target_history_visual_offset,
+        ) orelse return false;
+        if (committedReplayEndMatches(anchor_prefix_len, flow_start, target_flow)) return false;
+        const target_prefix_len = flowPrefixBeforeTail(target_flow, target_lines).len;
+        return committedReplayEndMatches(target_prefix_len, flow_start, target_flow);
+    }
+
     fn compatibleHistoryReplayRange(
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
         cols: u16,
@@ -14259,10 +14342,11 @@ pub const TranscriptRuntime = struct {
             cols,
             target_history_visual_offset,
         ) orelse return null;
-        const committed_end_matches = flow_start <= committed_flow.len or
-            (flow_start == committed_flow.len + 1 and
-                committed_flow.len < target_flow.len and
-                target_flow[committed_flow.len] == '\n');
+        const committed_end_matches = committedReplayEndMatches(
+            committed_flow.len,
+            flow_start,
+            target_flow,
+        );
         if (flow_end <= flow_start or !committed_end_matches) return null;
         const overlap_end = @min(flow_end, committed_flow.len);
         if (overlap_end > target_flow.len or
@@ -14617,6 +14701,56 @@ pub const TranscriptRuntime = struct {
         }
     }
 
+    /// Whether the terminal screen already holds every visual row in
+    /// `[anchor.history_visual_offset .. target_end_row)` with the exact bytes
+    /// of `prepared.bytes` (not a partial or mutated tail) and the shadow proves
+    /// them cell for cell. Only then may a stable frame scroll those rows into
+    /// native scrollback without a `document_append` (`RULES.md` R1.8, R6.6).
+    fn screenAlreadyMatchesTargetPrefix(
+        self: *const TranscriptRuntime,
+        prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
+        anchor: CommittedTranscriptAnchor,
+        target_end_row: u32,
+    ) bool {
+        if (target_end_row <= anchor.history_visual_offset) return false;
+        if (committedProjectionVisualOffset(anchor) != anchor.history_visual_offset) return false;
+        if (target_end_row > anchor.total_visual_rows) return false;
+        if (!self.committedLayoutMatches(anchor) or self.resize_history_row_delta != null) return false;
+        const rows_to_scroll = std.math.cast(u16, target_end_row - anchor.history_visual_offset) orelse return false;
+        const area = self.committed_frame_layout.transcript_area;
+        if (area.isEmpty() or rows_to_scroll > area.height()) return false;
+        const flow_end = transcript_painter.preparedTranscriptFlowOffsetForVisualOffset(
+            prepared,
+            self.layout.cols,
+            target_end_row,
+        ) orelse return false;
+        const exact_bytes = (flow_end <= anchor.flow.len and
+            flowBytesEqlPrefix(prepared.bytes, prepared.flow_prefix, anchor.flow, anchor.flow_prefix, flow_end)) or
+            (flow_end == anchor.flow.len + 1 and
+                anchor.flow.len < prepared.bytes.len and
+                prepared.bytes[anchor.flow.len] == '\n' and
+                flowBytesEqlPrefix(prepared.bytes, prepared.flow_prefix, anchor.flow, anchor.flow_prefix, anchor.flow.len));
+        if (!exact_bytes) return false;
+        const alloc = self.shadow_vt_alloc orelse return false;
+        const extends = flowStartsWith(prepared.bytes, prepared.flow_prefix, anchor.flow, anchor.flow_prefix);
+        const flow = if (extends) anchor.flow else prepared.bytes;
+        const flow_prefix = if (extends) anchor.flow_prefix else prepared.flow_prefix;
+        const total = if (extends) anchor.total_visual_rows else prepared.sourceTotalVisualRows();
+        const run = self.screenProofRun(
+            alloc,
+            prepared,
+            flow,
+            flow_prefix,
+            total,
+            anchor.history_visual_offset,
+            area.top,
+            rows_to_scroll,
+            anchorKeptStates(&anchor),
+            null,
+        ) catch return false;
+        return run >= rows_to_scroll;
+    }
+
     /// Whether the shadow, when the frame starts, shows every row of
     /// `anchor`'s view, as the flow the anchor committed lays them out, in the
     /// area of the frame that committed it. While `prepared` extends the
@@ -14664,7 +14798,10 @@ pub const TranscriptRuntime = struct {
     ) !u16 {
         const cell = prepared.frame_proof orelse
             return self.measureScreenProofRun(alloc, prepared, flow, flow_prefix, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
-        if (!cell.measured) try self.measureFrameProof(prepared, cell);
+        if (!cell.measured) self.measureFrameProof(prepared, cell) catch |err| {
+            if (err == error.OutOfMemory) cell.oom = true;
+            return err;
+        };
         const measured = cell.proof orelse
             return self.measureScreenProofRun(alloc, prepared, flow, flow_prefix, total_visual_rows, first_row, area_top, max_rows, kept, save, self.frame_checkpoint);
         const kept_run = measured.runFor(flow, first_row, area_top, max_rows, self.layout.cols) orelse
@@ -14683,8 +14820,8 @@ pub const TranscriptRuntime = struct {
             // again on every read. It checks the screen alone, so a key that
             // waits does not stop it as it stops the frame's own feed.
             var again_state: ?FlowBoundary = null;
-            defer if (again_state) |*state| state.deinit(alloc);
-            const again = try self.measureScreenProofRun(alloc, prepared, flow, flow_prefix, total_visual_rows, first_row, area_top, max_rows, kept, &again_state, null);
+            defer if (again_state) |*state| state.deinit(std.testing.allocator);
+            const again = try self.measureScreenProofRun(std.testing.allocator, prepared, flow, flow_prefix, total_visual_rows, first_row, area_top, max_rows, kept, &again_state, null);
             if (again != run) return error.FrameProofKeptStale;
             if (save) |slot| if (again_state) |state| {
                 const kept_state = slot.* orelse return error.FrameProofKeptStale;
@@ -15340,11 +15477,13 @@ pub const TranscriptRuntime = struct {
             .invalid, .recovering => {},
         }
         if (prepared.frame_proof) |cell| cell.clear() else prepared.frame_proof = try transcript_painter.FrameProofCell.create(alloc);
-        return self.planTranscriptScrollForFrame(
+        const facts = self.planTranscriptScrollForFrame(
             prepared,
             footer_reservation_changed,
             replay_displaced_footer_history,
         );
+        if (prepared.frame_proof) |cell| if (cell.oom) return error.OutOfMemory;
+        return facts;
     }
 
     pub fn resolveTranscriptTransitionTargetForFrame(
@@ -15961,29 +16100,70 @@ pub const TranscriptRuntime = struct {
                 .{ before.visual_offset, target.visual_offset, before.history_visual_offset, target.history_visual_offset, before.stable_start_line orelse 0, target.selection.start_line, before.total_visual_rows, target.total_visual_rows, before.source_bytes, target_flow.len, scroll_facts.source_compatible, scroll_facts.geometry_rebase, scroll_facts.recovery_rebase, target.hold_staged, target.normal_buffer_recovery_pending, target.history_catchup_pending, document_append.bytes.len, document_append.start_row, document_append.start_col, scroll_plan.terminal_scroll_rows, plan.reset_terminal, target_layout.transcript_area.top, target_layout.transcript_area.bottom, target_layout.footer_area.top, target_layout.footer_area.bottom },
             );
         }
+        // `tests/tla/flow_ledger/FlowLedger.tla` (`NoBusyFrames`, `Completes`) does not yet
+        // model empty-view replay, layout_id mismatch, or same-width height changes.
+        const history_settle_reason: ?[]const u8 = settle: {
+            if (self.fullTranscriptActive()) break :settle null;
+            const catchup_unpaused = target.history_catchup_pending and
+                self.full_transcript_open_request == null;
+            if (catchup_unpaused) {
+                // Rows are still owed above the live view: the next frame
+                // writes the next slice. Only a frame that moved history,
+                // or one that recovers from a frame the terminal took
+                // part of, asks, so a debt no frame can move waits for a
+                // change (`tests/tla/flow_ledger/FlowLedger.tla`
+                // NoBusyFrames, Completes).
+                // A frame that held them back for input asks too, so the
+                // fill goes on without another key (KeyBeforeSlices).
+                if (scroll_facts.semantic_rows > 0) break :settle "slice_progress";
+                if (self.transcript_commit_state == .recovering) break :settle "recovering";
+                if (self.render_requests.input_awaits_frame) break :settle "input_yield";
+            }
+            if (!scroll_facts.recovery_rebase and !catchup_unpaused) {
+                break :settle null;
+            }
+            if (self.finalityReleasableOffset(
+                prepared,
+                target.history_visual_offset,
+                scroll_facts.target_visual_offset,
+            ) <= target.history_visual_offset) {
+                break :settle null;
+            }
+            if (scroll_facts.recovery_rebase) break :settle "recovery_rebase";
+            if (scroll_facts.geometry_rebase) break :settle "geometry_rebase";
+            if (self.committed_frame_layout.terminal_rows == 0) break :settle null;
+            break :settle switch (self.transcript_commit_state) {
+                .stable => |anchor| if (!self.committedLayoutMatches(anchor))
+                    "layout_mismatch"
+                else if (!anchor.history_catchup_pending and !self.anchorHasEmptyView(anchor))
+                    "newly_owed_catchup"
+                else if (self.committedTailPrefixUnblocked(
+                    prepared,
+                    anchor,
+                    target_flow,
+                    retention_identity.lines,
+                    target.history_visual_offset,
+                ))
+                    "tail_prefix_unblocked"
+                else
+                    null,
+                .invalid, .recovering => null,
+            };
+        };
+        if (history_settle_reason) |reason| {
+            if (debug_trace.isScopeEnabled("scroll")) {
+                debug_trace.logf(
+                    "scroll",
+                    "transcript_history_settle_pending reason={s} history={d} viewport={d} semantic={d}",
+                    .{ reason, target.history_visual_offset, target.visual_offset, scroll_facts.semantic_rows },
+                );
+            }
+        }
         return .{
             .scroll_plan = scroll_plan,
             .document_append = document_append,
             .document_append_bytes = document_append_bytes,
-            .history_settle_pending = !self.fullTranscriptActive() and
-                ((scroll_facts.recovery_rebase and
-                    self.finalityReleasableOffset(
-                        prepared,
-                        target.history_visual_offset,
-                        scroll_facts.target_visual_offset,
-                    ) > target.history_visual_offset) or
-                    // Rows are still owed above the live view: the next frame
-                    // writes the next slice. Only a frame that moved history,
-                    // or one that recovers from a frame the terminal took
-                    // part of, asks, so a debt no frame can move waits for a
-                    // change (`tests/tla/flow_ledger/FlowLedger.tla`
-                    // NoBusyFrames, Completes).
-                    // A frame that held them back for input asks too, so the
-                    // fill goes on without another key (KeyBeforeSlices).
-                    (target.history_catchup_pending and
-                        (scroll_facts.semantic_rows > 0 or
-                            self.transcript_commit_state == .recovering or
-                            self.render_requests.input_awaits_frame))),
+            .history_settle_pending = history_settle_reason != null,
             .resize_reflow_rows = scroll_facts.resize_reflow_rows,
             .semantic_rows = scroll_facts.semantic_rows,
             .semantic_progress_rows = scroll_facts.semantic_progress_rows,
@@ -19757,6 +19937,7 @@ fn commitResumeHandoff(
         &transition,
         testFrameCommitResult(0, .committed),
     );
+    try paintCommittedViewIntoShadowForTest(runtime, null);
 }
 
 fn planAfterResumeHandoff(

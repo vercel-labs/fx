@@ -905,7 +905,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 r'"(?:[^"\s]*/)?(?:env|exec|nice|nohup|setsid|stdbuf|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
                 # tmux as any word of an argv before one of its options or
                 # commands, whatever wrapper comes before it.
-                r'"(?:[^"\s]*/)*tmux"' + tmux_argv_next(),
+                r'"(?:[^"\s/]*/)*tmux"' + tmux_argv_next(),
                 r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
                 r'^\s*\w+\s*=\s*"tmux"\s*;',
                 r'\]\s*=\s*"tmux"\s*;',
