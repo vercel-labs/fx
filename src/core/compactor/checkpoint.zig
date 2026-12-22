@@ -177,6 +177,11 @@ pub const Payload = struct {
     /// changes (D94). Empty when the copy is kept elsewhere: in `provider`'s
     /// block, or with the turn that captured it.
     runtime_context: []const []const u8 = &.{},
+    /// "dropped" when the raw turns kept after this checkpoint go without
+    /// their reasoning, as another model's turns do, also after a resume
+    /// (D125). Null when they keep it, and in checkpoints written before the
+    /// field; an older fx ignores it and summarizes them again.
+    kept_reasoning: ?[]const u8 = null,
     /// The toolbox menu the conversation sent before this compaction, which
     /// every later request sends unchanged (D103,
     /// `tests/tla/toolbox/Toolbox.tla` MenuFixed). Null in checkpoints written
@@ -184,6 +189,10 @@ pub const Payload = struct {
     /// it.
     toolbox_menu: ?ToolboxMenu = null,
 };
+
+/// `Payload.kept_reasoning` of a checkpoint whose kept turns go without
+/// their reasoning.
+pub const kept_reasoning_dropped = "dropped";
 
 /// A conversation's toolbox menu as a checkpoint keeps it.
 pub const ToolboxMenu = struct {
@@ -943,6 +952,23 @@ test "the saved line names only what can be opened" {
     const one = try render(alloc, .{ .turn_count = 1 }, null);
     defer alloc.free(one);
     try testing.expect(std.mem.find(u8, one, "Saved word for word: turn M1. Search them by text, or open one by its ID (like M1)") != null);
+}
+
+test "a checkpoint says when its kept turns go without their reasoning, and one written before the field reads as keeping it (D125)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dropped: Payload = .{ .turn_count = 1 };
+    dropped.kept_reasoning = kept_reasoning_dropped;
+    try testing.expectEqualStrings("dropped", (try parse(arena, try encode(arena, dropped))).?.kept_reasoning.?);
+    // An fx from before the field wrote the same bytes without it.
+    const new_bytes = try encode(arena, .{ .turn_count = 1 });
+    const null_field = ",\"kept_reasoning\":null";
+    const at = std.mem.find(u8, new_bytes, null_field).?;
+    const older = try std.mem.concat(arena, u8, &.{ new_bytes[0..at], new_bytes[at + null_field.len ..] });
+    const read = (try parse(arena, older)).?;
+    try testing.expect(read.kept_reasoning == null);
+    try testing.expectEqualStrings(new_bytes, try encode(arena, read));
 }
 
 test "a checkpoint keeps the conversation's toolbox menu, and one written before it reads as before (D103)" {

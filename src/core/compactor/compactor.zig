@@ -362,17 +362,23 @@ fn finished(
     kept_without_reasoning: bool,
 ) !Result {
     const out = arena.allocator();
+    var saved = payload;
+    // The log says so too, so a resume sends the kept turns the same way.
+    if (kept_without_reasoning) saved.kept_reasoning = checkpoint.kept_reasoning_dropped;
+    const summary = try checkpoint.encode(out, saved);
+    const text = try out.dupe(u8, model_text);
+    const retained = if (kept_without_reasoning) try withoutReasoning(out, chosen.retained_history) else chosen.retained_history;
     return .{
         .arena = arena,
         .checkpoint = .{
-            .summary = try checkpoint.encode(out, payload),
+            .summary = summary,
             .removed_turn_count = chosen.cut.turns,
             .compaction_count = latestCompactionCount(history) + 1,
             .kept_turns = chosen.retained_history.len,
             .kept_without_reasoning = kept_without_reasoning,
         },
-        .model_text = try out.dupe(u8, model_text),
-        .retained_history = if (kept_without_reasoning) try withoutReasoning(out, chosen.retained_history) else chosen.retained_history,
+        .model_text = text,
+        .retained_history = retained,
         .cut = chosen.cut,
         .tool_count = payload.tool_count,
     };
@@ -399,6 +405,49 @@ fn stepsWithoutReasoning(arena: Allocator, steps: []types.ToolExecutionStep) ![]
     const copies = try arena.dupe(types.ToolExecutionStep, steps);
     for (copies) |*step| step.provider_replay = null;
     return copies;
+}
+
+/// After a restore from the log, which reads every turn with its reasoning:
+/// when the newest checkpoint that replaces the context before it says its
+/// kept turns go without their reasoning (`checkpoint.Payload.kept_reasoning`,
+/// D125), marks it so and drops the reasoning of the raw turns it kept, the
+/// turn running then among them, as `withoutReasoning` does. `alloc` owns
+/// `history` and frees each dropped replay.
+pub fn dropKeptReasoning(alloc: Allocator, history: []types.HistoryTurn) Allocator.Error!void {
+    var index = history.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = switch (history[index]) {
+            .compacted_summary => |*entry| entry,
+            .assistant, .interrupted => continue,
+        };
+        if (!checkpoint.replacesPriorContext(entry.summary)) continue;
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const payload = try checkpoint.parse(arena_state.allocator(), entry.summary) orelse return;
+        const kept = payload.kept_reasoning orelse return;
+        if (!std.mem.eql(u8, kept, checkpoint.kept_reasoning_dropped)) return;
+        entry.kept_without_reasoning = true;
+        var raw: usize = 0;
+        for (history[index + 1 ..]) |*turn| {
+            if (raw >= entry.kept_turns) break;
+            const execution = switch (turn.*) {
+                .assistant => |*kept_turn| blk: {
+                    if (kept_turn.provider_replay) |replay| types.freeProviderReplay(alloc, replay);
+                    kept_turn.provider_replay = null;
+                    break :blk &kept_turn.execution;
+                },
+                .interrupted => |*kept_turn| &kept_turn.execution,
+                .compacted_summary => continue,
+            };
+            for (execution.tool_steps) |*step| {
+                if (step.provider_replay) |replay| types.freeProviderReplay(alloc, replay);
+                step.provider_replay = null;
+            }
+            raw += 1;
+        }
+        return;
+    }
 }
 
 /// The model whose reasoning a raw turn kept right after fx's own summary
@@ -993,6 +1042,34 @@ test "fx's own summary on a model that binds its reasoning keeps the 4 latest tu
     try std.testing.expectEqual(@as(usize, 4), unbound.retained_history.len);
     try std.testing.expect(!unbound.checkpoint.kept_without_reasoning);
     for (unbound.retained_history) |turn| try std.testing.expect(turn.assistant.provider_replay != null);
+}
+
+test "a restore drops the kept turns' reasoning only when the checkpoint says they go without it" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |dropped| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        var payload: checkpoint.Payload = .{ .turn_count = 1 };
+        if (dropped) payload.kept_reasoning = checkpoint.kept_reasoning_dropped;
+        const summary = try checkpoint.encode(arena_state.allocator(), payload);
+        // The saved marker reads back; an older payload has none.
+        try std.testing.expectEqual(dropped, (try checkpoint.parse(arena_state.allocator(), summary)).?.kept_reasoning != null);
+        const replay: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-5" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"signed\"}]" };
+        const steps = try alloc.alloc(types.ToolExecutionStep, 1);
+        defer alloc.free(steps);
+        steps[0] = .{ .provider_replay = try types.dupeProviderReplay(alloc, replay) };
+        var history = [_]types.HistoryTurn{
+            .{ .compacted_summary = .{ .summary = summary, .removed_turn_count = 1, .compaction_count = 1, .kept_turns = 1 } },
+            .{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("kept answer"), .provider_replay = try types.dupeProviderReplay(alloc, replay), .execution = .{ .tool_steps = steps } } },
+        };
+        try dropKeptReasoning(alloc, &history);
+        try std.testing.expectEqual(dropped, history[0].compacted_summary.kept_without_reasoning);
+        try std.testing.expectEqual(dropped, history[1].assistant.provider_replay == null);
+        try std.testing.expectEqual(dropped, steps[0].provider_replay == null);
+        try std.testing.expectEqualStrings("kept answer", history[1].assistant.assistant);
+        if (history[1].assistant.provider_replay) |left| types.freeProviderReplay(alloc, left);
+        if (steps[0].provider_replay) |left| types.freeProviderReplay(alloc, left);
+    }
 }
 
 test "a provider's block counts the raw turns it keeps, as fx's own summary does" {
