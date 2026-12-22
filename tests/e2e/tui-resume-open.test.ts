@@ -2439,7 +2439,10 @@ test.skipIf(!tmuxAvailable())(
       });
       await session.waitForComposer(LARGE_OPEN_TIMEOUT_MS);
       await session.sendText("/resume");
-      await session.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), LARGE_OPEN_TIMEOUT_MS);
+      await session.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes("Sessions 1") && text.includes("enter resume");
+      }, LARGE_OPEN_TIMEOUT_MS);
       await session.sendKeys("Enter");
 
       // The screen shows the newest turns first; fx then writes the loaded

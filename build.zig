@@ -564,7 +564,7 @@ pub fn build(b: *std.Build) void {
 /// together, unless `test-fx` runs a build that `test` does not, which fails
 /// the build here. Linux CI runs `test-other` in its own unit job, beside the
 /// shards that each run `test-fx` with their filters
-/// (.github/workflows/ci.yml, scripts/unit_test_shards.py).
+/// (.github/workflows/pr.yml, scripts/unit_test_shards.py).
 fn addTestOtherStep(test_step: *std.Build.Step, test_fx_step: *std.Build.Step, test_other_step: *std.Build.Step) void {
     for (test_step.dependencies.items) |dependency| {
         if (std.mem.findScalar(*std.Build.Step, test_fx_step.dependencies.items, dependency) == null) test_other_step.dependOn(dependency);
@@ -581,7 +581,7 @@ fn addTestOtherStep(test_step: *std.Build.Step, test_fx_step: *std.Build.Step, t
 /// with the same root module and filters that nothing runs or installs, so
 /// Zig analyzes it with -fno-emit-bin: an error in code for that target fails
 /// the step, and no LLVM pass or link runs. Linux CI runs it for the macOS
-/// targets (.github/workflows/ci.yml), since a Run step of a macOS binary
+/// targets (.github/workflows/pr.yml), since a Run step of a macOS binary
 /// fails on Linux.
 fn addTestCompileStep(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
     const step = b.step("test-compile", "Compile fx and every unit test binary that `test` runs, without running or linking them");
@@ -1264,8 +1264,6 @@ const StagedLab = struct {
 };
 
 const staged_labs = [_]StagedLab{
-    // The `serve-walk` lab of `tests/tla/drivers/mods/driver.ts`.
-    .{ .step = "mods-serve-lab", .root_option = "mods-serve-lab-root", .exe = "lab_serve", .description = "the mod store serve-walk lab" },
     // The lab of `tests/tla/drivers/talker/driver.ts`.
     .{ .step = "talker-lab", .root_option = "talker-lab-root", .exe = "talker_lab", .description = "the Fast Talker attempts lab" },
     // The lab of `tests/tla/drivers/gateway_charge/walk.ts`.

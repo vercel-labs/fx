@@ -8,6 +8,7 @@ pub const max_yield_time_ms: u32 = 30_000;
 pub const min_captured_run_yield_time_ms: u32 = 10_000;
 pub const default_wait_ceiling_ms: u32 = 5_000;
 pub const max_wait_ceiling_ms: u32 = 300_000;
+pub const min_captured_interact_yield_time_ms: u32 = 30_000;
 
 pub const Backend = enum {
     captured,

@@ -1057,4 +1057,59 @@ describe("Ctrl+O full detail", () => {
       env.cleanup();
     }
   }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("Ctrl+O draws an unknown tool call in call order beside valid and malformed calls, live and after a resume", async () => {
+    const tcEvents = (id: string, name: string, input: object) => {
+      const json = JSON.stringify(input);
+      return [
+        { type: "tool-input-start", id, toolName: name },
+        { type: "tool-input-delta", id, delta: json },
+        { type: "tool-input-end", id },
+        { type: "tool-call", toolCallId: id, toolName: name, input: json },
+      ];
+    };
+    const step = fakeGatewaySse([
+      ...tcEvents("u1", "shell", { action: "run" }),
+      ...tcEvents("u2", "no_such_tool", { x: 1 }),
+      ...tcEvents("u3", "shell", { action: "run", command: "echo VALID-1; exit 1", yield_time_ms: 15_000 }),
+      ...tcEvents("u4", "edit_file", { path: "a.txt" }),
+      ...tcEvents("u5", "edit_file", { path: "a.txt", old_string: "hello", new_string: "hi" }),
+      ...tcEvents("u6", "shell", { action: "run", command: "echo VALID-2; exit 3", yield_time_ms: 15_000 }),
+      finish("tool-calls", 40, 12, genId(70)),
+    ]);
+    const env = setup([step, textReply("UNKNOWN_ORDER_DONE", 60, 4, genId(71))]);
+    writeFileSync(join(env.workspace, "a.txt"), "hello world\n");
+    const assertOrder = (rows: string[]) => {
+      expectInOrder(rows, [
+        ["● Failed command"],
+        ["● Couldn't run no_such_tool"],
+        ["Unsupported tool: no_such_tool"],
+        ["● Exited 1 echo VALID-1; exit 1"],
+        ["VALID-1"],
+        ["exit code 1"],
+        ["● Couldn't edit a.txt"],
+        ["● Edited a.txt +1 / -1"],
+        ["● Exited 3 echo VALID-2; exit 3"],
+        ["VALID-2"],
+        ["exit code 3"],
+        ["UNKNOWN_ORDER_DONE"],
+      ]);
+    };
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, { ...env.env, FX_PERMISSION_MODE: "yolo" });
+      await ask(session, "Run mixed tools", "UNKNOWN_ORDER_DONE");
+      const compact = await session.captureFullScrollback();
+      expect(compact.indexOf("Couldn't run shell")).toBeLessThan(compact.indexOf("Couldn't run no_such_tool"));
+      expect(compact.indexOf("Couldn't run no_such_tool")).toBeLessThan(compact.indexOf("Exited 1 echo"));
+      assertOrder(await fullDetail(session));
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, { ...env.env, FX_PERMISSION_MODE: "yolo" });
+      await session.waitForText("UNKNOWN_ORDER_DONE", TIMEOUT);
+      assertOrder(await fullDetail(session));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
 });

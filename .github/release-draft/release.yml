@@ -308,7 +308,7 @@ jobs:
           FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
         run: python3 -m unittest discover -s scripts/pgso/tests -v
 
-      # As in ci.yml: the zsh user profile tests need zsh, and Ubuntu's global
+      # As in pr.yml: the zsh user profile tests need zsh, and Ubuntu's global
       # zshrc runs compinit, which fails without a terminal.
       - name: Install zsh
         run: |
@@ -870,7 +870,7 @@ jobs:
           FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}
         run: python3 -m unittest discover -s scripts/pgso/tests -v
 
-      # As in ci.yml: the zsh user profile tests need zsh, and Ubuntu's global
+      # As in pr.yml: the zsh user profile tests need zsh, and Ubuntu's global
       # zshrc runs compinit, which fails without a terminal.
       - name: Install zsh
         run: |

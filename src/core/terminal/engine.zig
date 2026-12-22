@@ -2954,11 +2954,11 @@ pub const Grid = struct {
                 }
                 const suffix = next.combiningSuffix(cell.combining_suffix_id);
                 const guard_margin_suffix = !prev.autowrap and
-                    cell.width == 2 and
-                    col + 1 == next.cols and
-                    suffix != null;
-                // With DECAWM disabled, terminals can drop suffix codepoints
-                // from a display unit whose base ends at the right margin.
+                    suffix != null and
+                    col + cell.width - 1 == next.cols;
+                // With DECAWM disabled, terminals (including tmux) can drop
+                // suffix codepoints or attach them to col - 1 when a base cell
+                // ends at the right margin without setting pending wrap.
                 if (guard_margin_suffix) try out.writeAll("\x1b[?7h");
                 const disputed_width = suffix != null and hasVariationSelector(suffix.?);
                 // A terminal that draws this glyph one cell narrow never writes
@@ -2998,6 +2998,75 @@ pub const Grid = struct {
         if (cur_hyperlink != 0) {
             try out.writeAll("\x1b]8;;\x1b\\");
         }
+    }
+
+    /// Returns true if `row` (1-based) contains any non-blank cell.
+    pub fn rowHasContent(self: Grid, row: u16) bool {
+        if (row == 0 or row > self.rows) return false;
+        return lastWrittenColumn(self, row) > 0;
+    }
+
+    /// Writes a single row from column 1 to its last non-blank column without
+    /// emitting any absolute cursor row address (`CUP`), for provisional
+    /// launch frames rendered relative to the shell's cursor.
+    pub fn writeRowRelative(self: Grid, row: u16, out: *std.Io.Writer) !void {
+        try out.writeAll("\r\x1b[0m\x1b[K");
+        if (row == 0 or row > self.rows) return;
+        const last = lastWrittenColumn(self, row);
+        if (last == 0) return;
+
+        const base = self.rowBase(row);
+        var cur_style: Style = .{};
+        var cur_hyperlink: u32 = 0;
+        var col: u16 = 1;
+        var after_regional_indicator = false;
+        while (col <= last) {
+            const cell = self.cells[base + col - 1];
+            if (cell.width == 0) {
+                col += 1;
+                continue;
+            }
+            if (!cell.style.eql(cur_style)) {
+                try emitSgrTransition(out, cell.style);
+                cur_style = cell.style;
+            }
+            if (cell.style.hyperlink_id != cur_hyperlink) {
+                try emitHyperlinkTransition(out, self, cur_hyperlink, cell.style.hyperlink_id);
+                cur_hyperlink = cell.style.hyperlink_id;
+            }
+            if (cell.codepoint == '│') try out.print("\x1b[{d}G", .{col});
+            if (after_regional_indicator and display_width.isRegionalIndicator(cell.codepoint)) {
+                try out.print("\x1b[{d}G", .{col});
+            }
+            const suffix = self.combiningSuffix(cell.combining_suffix_id);
+            const guard_margin_suffix = !self.autowrap and
+                suffix != null and
+                col + cell.width - 1 == self.cols;
+            if (guard_margin_suffix) try out.writeAll("\x1b[?7h");
+            const disputed_width = suffix != null and hasVariationSelector(suffix.?);
+            if (disputed_width and cell.width == 2) try out.writeAll("\x1b[2X");
+            try emitCodepoint(out, cell.codepoint);
+            after_regional_indicator = display_width.isRegionalIndicator(cell.codepoint);
+            if (suffix) |bytes| {
+                try out.writeAll(bytes);
+            }
+            if (guard_margin_suffix) try out.writeAll("\x1b[?7l");
+            col += cell.width;
+            if (col <= last and disputed_width) {
+                try out.print("\x1b[{d}G", .{col});
+            }
+        }
+        if (!cur_style.eql(.{})) try out.writeAll("\x1b[0m");
+        if (cur_hyperlink != 0) try out.writeAll("\x1b]8;;\x1b\\");
+    }
+
+    /// Shifts every row down by `shift` rows, clearing the top `shift` rows,
+    /// and shifts the cursor row by the same amount. Used when a provisional
+    /// launch settles onto its true physical `owned_top_row`.
+    pub fn shiftRowsDown(self: *Grid, shift: u16) void {
+        if (shift == 0 or self.rows == 0) return;
+        self.scrollDown(1, self.rows, shift);
+        self.cursor_row = @min(self.rows, self.cursor_row +| shift);
     }
 
     /// Dump the full grid as `| row |\n` lines for golden assertions.
@@ -6879,4 +6948,31 @@ test "rowsMatchAt and sameVisibleState match identical OSC 8 hyperlinks across g
     try other.feed("\x1b[1;1H\x1b[2K\x1b]8;id=fx-2;https://example.com/2\x1b\\link 2\x1b]8;;\x1b\\");
     try testing.expect(other.cellAt(1, 1).?.style.hyperlink_id != expected.cellAt(1, 1).?.style.hyperlink_id);
     try testing.expect(expected.sameVisibleState(other));
+}
+
+test "long reply burst: diffBand and writeRowRelative guard single-width combining mark at right margin with DECAWM" {
+    const alloc = testing.allocator;
+    var prev = try Grid.init(alloc, 10, 2);
+    defer prev.deinit();
+    prev.autowrap = false;
+
+    var next = try Grid.init(alloc, 10, 2);
+    defer next.deinit();
+    try next.feed("12345678 a\u{0308}");
+
+    var diff: std.Io.Writer.Allocating = .init(alloc);
+    defer diff.deinit();
+    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[?7ha\u{0308}\x1b[?7l") != null);
+
+    try prev.feed(diff.written());
+    try testing.expectEqual(@as(u21, 'a'), prev.cellAt(1, 10).?.codepoint);
+    try testing.expectEqualStrings("\u{0308}", prev.combiningSuffix(prev.cellAt(1, 10).?.combining_suffix_id).?);
+    try testing.expectEqual(@as(u32, 0), prev.cellAt(1, 9).?.combining_suffix_id);
+
+    next.autowrap = false;
+    var rel: std.Io.Writer.Allocating = .init(alloc);
+    defer rel.deinit();
+    try next.writeRowRelative(1, &rel.writer);
+    try testing.expect(std.mem.find(u8, rel.written(), "\x1b[?7ha\u{0308}\x1b[?7l") != null);
 }

@@ -621,13 +621,13 @@ describe("configured providers", () => {
       expect(selection.code).toBe(2);
       expect(selection.stdout).toBe("");
       expect(selection.stderr).toBe(
-        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json' + (process.env.FX_E2E_BUILD_CHANNEL === "dev" ? " or an installed mod" : "") + "\n",
+        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
-        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json' + (process.env.FX_E2E_BUILD_CHANNEL === "dev" ? " or an installed mod" : "") + "\n",
+        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -2176,12 +2176,12 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, FX_PROBE_ORG: undefined, FX_PROBE_TEAM: "" }, timeoutMs: 10000 });
       expect(result.code).toBe(1);
-      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json or its mod\n");
+      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json\n");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
 
-  const changed = "fx ask: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.\n";
+  const changed = "fx ask: This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.\n";
   test.each([
     ["its protocol", (f: ReturnType<typeof fixture>) => { connection(f).protocol = "anthropic-messages"; }],
     ["its base_url", (f: ReturnType<typeof fixture>) => { connection(f).base_url = connection(f).base_url.replace("127.0.0.1", "localhost"); }],
@@ -2212,7 +2212,7 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const resumed = await runFx(["ask", "--resume", session, "second turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       expect(resumed.code).toBe(1);
-      expect(resumed.stderr).toBe("fx ask: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session.\n");
+      expect(resumed.stderr).toBe("fx ask: This session's custom connection is no longer in ~/.fx/settings.json. Add it back, or start a new session.\n");
       expect(f.requests).toHaveLength(1);
     } finally { f.close(); }
   }, 30000);
@@ -4052,7 +4052,7 @@ describe("a custom connection as a run's choice", () => {
       await tui.waitForText("local-model", 10000);
       // This launch saved no turn yet, so the picker lists the local session only.
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15000);
       await tui.sendKeys("Enter");
       await tui.waitForText("session resumed", 15000);
       await tui.waitForComposer(10000);
@@ -4068,7 +4068,7 @@ describe("a custom connection as a run's choice", () => {
       await tui.sendText("/provider local");
       await tui.waitForText("Switched to local", 10000);
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15000);
       await tui.sendKeys("Enter");
       await tui.waitForText("session resumed", 15000);
       await tui.waitForComposer(10000);
@@ -4222,6 +4222,17 @@ describe("a custom connection as a run's choice", () => {
       expect(saved()).toEqual({ provider: "remote", model: "(no model selected)" });
       expect(f.requests.filter((request) => request.body?.model === "local-model")).toEqual([]);
       expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+    } finally { f.close(); }
+  }, 60_000);
+
+  test("fx models ls labels a settings.json connection (settings) and leaves out the active one", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const text = await runFx(["models", "ls"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(text.code, text.stdout + text.stderr).toBe(0);
+      expect(text.stdout).toContain("[models] remote (settings): 1 declared\n - remote-model\n");
+      expect(text.stdout).not.toContain("[models] local (");
+      expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 60_000);
 });

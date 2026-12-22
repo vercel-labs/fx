@@ -3408,6 +3408,10 @@ const StoryRow = struct {
     shown: bool = false,
     detail: ?*const ToolDetailRecord,
     identity: StoryIdentity,
+    /// When a call was painted before project-instruction deferral, the
+    /// identity it had while pending so its reissued call can replace the row
+    /// in place without shrinking the live group or counting the hold as a run.
+    deferred_identity: StoryIdentity = .{},
     /// How many calls share the row.
     count: usize = 1,
     /// Calls the model is still writing, included in count but not in the diff.
@@ -7052,6 +7056,7 @@ fn collectStoryRows(
     unshown: *std.AutoHashMapUnmanaged(u32, void),
 ) !std.ArrayList(StoryRow) {
     var rows: std.ArrayList(StoryRow) = .empty;
+    var deferred_rows: usize = 0;
     calls: for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
@@ -7125,7 +7130,59 @@ fn collectStoryRows(
                 } else run_row.identity = identity;
                 break :new run_row;
             };
-            try rows.append(scratch, .{ .entry = entry, .entry_id = entry_id, .detail = detail, .identity = identity, .shown = shown, .count = 0, .status_index = status_index });
+            // A painted deferred row keeps its slot while the group waits for
+            // project instructions (`ToolRows.tla` LinesNeverShrink). When the
+            // model reissues the matching call, replace that placeholder row in
+            // place so live output matches resume and the hold does not count.
+            // Failed/denied/cancelled reissues keep their real `.single` row
+            // identity after replacement so later calls never merge onto them.
+            const is_deferred = if (detail) |record| record.outcome == .deferred else false;
+            if (!is_deferred and deferred_rows > 0) {
+                const match_identity: StoryIdentity = if (identity.kind != .single)
+                    identity
+                else if (detail) |record|
+                    try pendingMatchIdentity(scratch, entry, record, details, output_sources)
+                else
+                    .{};
+                if (match_identity.kind != .single) {
+                    for (rows.items) |*row| {
+                        const row_detail = row.detail orelse continue;
+                        if (row_detail.outcome != .deferred or row.deferred_identity.kind == .single) continue;
+                        const matches_deferred = sharesStoryRow(row.deferred_identity, match_identity) or
+                            (match_identity.kind == .edit and row.deferred_identity.kind == .edit and
+                                match_identity.alias.len > 0 and std.mem.eql(u8, row.deferred_identity.alias, match_identity.alias)) or
+                            (match_identity.kind == .session and row.deferred_identity.kind == .session and
+                                std.mem.eql(u8, row.deferred_identity.key, match_identity.key));
+                        if (!matches_deferred) continue;
+                        row.* = .{
+                            .entry = entry,
+                            .entry_id = entry_id,
+                            .detail = detail,
+                            .identity = identity,
+                            .shown = row.shown,
+                            .count = 0,
+                            .status_index = status_index,
+                        };
+                        deferred_rows -= 1;
+                        break :new row;
+                    }
+                }
+            }
+            const deferred_identity: StoryIdentity = if (is_deferred)
+                try pendingMatchIdentity(scratch, entry, detail.?, details, output_sources)
+            else
+                .{};
+            if (is_deferred and deferred_identity.kind != .single) deferred_rows += 1;
+            try rows.append(scratch, .{
+                .entry = entry,
+                .entry_id = entry_id,
+                .detail = detail,
+                .identity = identity,
+                .deferred_identity = deferred_identity,
+                .shown = shown,
+                .count = 0,
+                .status_index = status_index,
+            });
             break :new &rows.items[rows.items.len - 1];
         };
         target.count += 1;
@@ -7215,6 +7272,19 @@ fn liveSkillName(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[
     if (record.toolbox_entry != .skill) return null;
     if (toolboxArgs(scratch, record)) |args| if (args.get("resource") != null) return null;
     return record.live_target orelse storyArgString(scratch, record, "open");
+}
+
+fn pendingMatchIdentity(
+    scratch: std.mem.Allocator,
+    entry: TranscriptEntry,
+    record: *const ToolDetailRecord,
+    details: []const ToolDetailRecord,
+    output_sources: *const OutputSources,
+) !StoryIdentity {
+    var as_pending = record.*;
+    as_pending.outcome = null;
+    as_pending.command_process_presentation = null;
+    return liveIdentity(scratch, entry, &as_pending, details, output_sources);
 }
 
 fn liveIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*const ToolDetailRecord, details: []const ToolDetailRecord, sources: *const OutputSources) !StoryIdentity {
@@ -15288,6 +15358,256 @@ test "a deferred call gets no row and does not count as a run" {
     var held = try build(alloc, entries[0..1], details[0..1], 100);
     defer held.deinit(alloc);
     try std.testing.expectEqualStrings("● Reading project instructions before continuing", std.mem.trimEnd(u8, held.entry_actions.items[0].override.bytes, "\n"));
+}
+
+test "a reissued call replaces a painted deferred row in place without counting it as a run" {
+    const alloc = std.testing.allocator;
+    const read_args = "{\"path\":\"nested/input.txt\"}";
+    const cmd_args = "{\"request\":{\"action\":\"run\",\"command\":\"printf 'payload\\\\n' > output.txt\",\"cwd\":\"nested\"}}";
+    const fail_args = "{\"request\":{\"action\":\"run\",\"command\":\"printf 'ordinary-failure-control\\\\n'; exit 7\"}}";
+
+    // Frame 1: read ran while the effectful shell call was painted pending,
+    // marking compact_row_shown = true on both rows before deferral arrived.
+    const f1_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Read nested/input.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing to run printf 'payload\\n' > output.txt\n", .class = .tool_status } },
+    };
+    const f1_details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .completed, .compact_row_shown = true },
+        .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_args), .outcome = null, .compact_row_shown = true },
+    };
+    const f1 = try groupTextForTest(alloc, &f1_entries, &f1_details);
+    defer alloc.free(f1);
+    const f1_lines = std.mem.count(u8, f1, "\n") + 1;
+
+    // Frame 2: the pending shell call is deferred for project instructions.
+    // Because its row was already painted, it stays in place (no line shrink).
+    const f2_entries = [_]TranscriptEntry{
+        f1_entries[0],
+        .{ .raw_bytes = .{ .id = 2, .bytes = "↻ Reading project instructions before continuing: printf 'payload\\n' > output.txt\n", .class = .tool_status } },
+    };
+    const f2_details = [_]ToolDetailRecord{
+        f1_details[0],
+        .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_args), .outcome = .deferred, .compact_row_shown = true },
+    };
+    const f2 = try groupTextForTest(alloc, &f2_entries, &f2_details);
+    defer alloc.free(f2);
+    const f2_lines = std.mem.count(u8, f2, "\n") + 1;
+    try std.testing.expect(f2_lines >= f1_lines);
+
+    // Frame 3: step 2 reissues the read and the command, plus a failing command.
+    // The reissued command replaces the painted deferred row in place so live
+    // output matches resume: no deferral row, no ×2, and no line shrink.
+    const f3_entries = [_]TranscriptEntry{
+        f2_entries[0],
+        f2_entries[1],
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Read nested/input.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "● Ran printf 'payload\\n' > output.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 5, .bytes = "● Exited 7 printf 'ordinary-failure-control\\n'; exit 7\n", .class = .tool_status } },
+    };
+    const f3_details = [_]ToolDetailRecord{
+        f2_details[0],
+        f2_details[1],
+        .{ .entry_id = 3, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .completed },
+        .{ .entry_id = 4, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_args), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
+        .{ .entry_id = 5, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(fail_args), .outcome = .failed, .command_process_presentation = .{ .exit_code = 7 } },
+    };
+    const f3 = try groupTextForTest(alloc, &f3_entries, &f3_details);
+    defer alloc.free(f3);
+    const f3_lines = std.mem.count(u8, f3, "\n") + 1;
+    try std.testing.expect(f3_lines >= f2_lines);
+    try std.testing.expect(std.mem.find(u8, f3, "Reading project instructions before continuing") == null);
+    try std.testing.expect(std.mem.find(u8, f3, "×2") == null);
+    try std.testing.expect(std.mem.find(u8, f3, "Ran printf 'payload\\n' > output.txt") != null);
+
+    // Live output with compact_row_shown=true matches resumed output (compact_row_shown=false).
+    var resumed_details = f3_details;
+    for (&resumed_details) |*d| d.compact_row_shown = false;
+    const resumed = try groupTextForTest(alloc, &f3_entries, &resumed_details);
+    defer alloc.free(resumed);
+    try std.testing.expectEqualStrings(resumed, f3);
+}
+
+test "reissued failing, denied, or cancelled calls replace painted deferred rows in place and keep live/resume parity" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        tool_name: []const u8,
+        kind: types.ToolActivityKind,
+        args: []const u8,
+        pending_line: []const u8,
+        deferred_line: []const u8,
+        reissued_line: []const u8,
+        reissued_outcome: types.ToolOutcomeKind,
+        expect_present: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .tool_name = "edit_file",
+            .kind = .edit,
+            .args = "{\"path\":\"app.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+            .pending_line = "● Editing app.zig\n",
+            .deferred_line = "↻ Reading project instructions before continuing: Editing app.zig\n",
+            .reissued_line = "● Couldn't edit app.zig\n",
+            .reissued_outcome = .failed,
+            .expect_present = "Couldn't edit app.zig",
+        },
+        .{
+            .tool_name = "write_file",
+            .kind = .write,
+            .args = "{\"path\":\"out.zig\",\"content\":\"const x = 1;\\n\"}",
+            .pending_line = "● Writing out.zig\n",
+            .deferred_line = "↻ Reading project instructions before continuing: Writing out.zig\n",
+            .reissued_line = "● Couldn't write out.zig\n",
+            .reissued_outcome = .failed,
+            .expect_present = "Couldn't write out.zig",
+        },
+        .{
+            .tool_name = "read_file",
+            .kind = .read,
+            .args = "{\"path\":\"nested/missing.txt\"}",
+            .pending_line = "● Reading nested/missing.txt\n",
+            .deferred_line = "↻ Reading project instructions before continuing: Reading nested/missing.txt\n",
+            .reissued_line = "● Couldn't read nested/missing.txt\n",
+            .reissued_outcome = .failed,
+            .expect_present = "Couldn't read",
+        },
+        .{
+            .tool_name = "mcp__docs__fetch",
+            .kind = .mcp,
+            .args = "{\"id\":\"guide\"}",
+            .pending_line = "● Running mcp__docs__fetch\n",
+            .deferred_line = "↻ Reading project instructions before continuing: mcp__docs__fetch\n",
+            .reissued_line = "● Failed mcp__docs__fetch\n",
+            .reissued_outcome = .failed,
+            .expect_present = "Couldn't run mcp__docs__fetch",
+        },
+        .{
+            .tool_name = "shell",
+            .kind = .command,
+            .args = "{\"request\":{\"action\":\"run\",\"command\":\"rm -rf build\"}}",
+            .pending_line = "● Preparing to run rm -rf build\n",
+            .deferred_line = "↻ Reading project instructions before continuing: rm -rf build\n",
+            .reissued_line = "⊘ Denied rm -rf build\n",
+            .reissued_outcome = .denied,
+            .expect_present = "Denied",
+        },
+        .{
+            .tool_name = "shell",
+            .kind = .command,
+            .args = "{\"request\":{\"action\":\"run\",\"command\":\"sleep 30\"}}",
+            .pending_line = "● Preparing to run sleep 30\n",
+            .deferred_line = "↻ Reading project instructions before continuing: sleep 30\n",
+            .reissued_line = "⊘ Cancelled sleep 30\n",
+            .reissued_outcome = .cancelled,
+            .expect_present = "Cancelled",
+        },
+    };
+
+    for (cases) |c| {
+        const f1_entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = c.pending_line, .class = .tool_status } },
+        };
+        const f1_details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast(c.tool_name), .activity_kind = c.kind, .arguments_json = @constCast(c.args), .outcome = null, .compact_row_shown = true },
+        };
+        const f1 = try groupTextForTest(alloc, &f1_entries, &f1_details);
+        defer alloc.free(f1);
+        const f1_lines = std.mem.count(u8, f1, "\n") + 1;
+
+        const f2_entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = c.deferred_line, .class = .tool_status } },
+        };
+        const f2_details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast(c.tool_name), .activity_kind = c.kind, .arguments_json = @constCast(c.args), .outcome = .deferred, .compact_row_shown = true },
+        };
+        const f2 = try groupTextForTest(alloc, &f2_entries, &f2_details);
+        defer alloc.free(f2);
+        const f2_lines = std.mem.count(u8, f2, "\n") + 1;
+        try std.testing.expect(f2_lines >= f1_lines);
+
+        const f3_entries = [_]TranscriptEntry{
+            f2_entries[0],
+            .{ .raw_bytes = .{ .id = 2, .bytes = c.reissued_line, .class = .tool_status } },
+        };
+        const f3_details = [_]ToolDetailRecord{
+            f2_details[0],
+            .{ .entry_id = 2, .tool_name = @constCast(c.tool_name), .activity_kind = c.kind, .arguments_json = @constCast(c.args), .outcome = c.reissued_outcome },
+        };
+        const f3 = try groupTextForTest(alloc, &f3_entries, &f3_details);
+        defer alloc.free(f3);
+        const f3_lines = std.mem.count(u8, f3, "\n") + 1;
+        try std.testing.expect(f3_lines >= f2_lines);
+        try std.testing.expect(std.mem.find(u8, f3, "Reading project instructions before continuing") == null);
+        try std.testing.expect(std.mem.find(u8, f3, c.expect_present) != null);
+
+        var resumed_details = f3_details;
+        for (&resumed_details) |*d| d.compact_row_shown = false;
+        const resumed = try groupTextForTest(alloc, &f3_entries, &resumed_details);
+        defer alloc.free(resumed);
+        try std.testing.expectEqualStrings(resumed, f3);
+    }
+
+    // A later successful call does not merge onto a replaced failed row
+    // (row.identity stayed `.single`), while live still matches resume.
+    {
+        const read_args = "{\"path\":\"nested/missing.txt\"}";
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "↻ Reading project instructions before continuing: Reading nested/missing.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Couldn't read nested/missing.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Read nested/missing.txt\n", .class = .tool_status } },
+        };
+        const live_details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .deferred, .compact_row_shown = true },
+            .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .failed, .compact_row_shown = true },
+            .{ .entry_id = 3, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .completed },
+        };
+        const live = try groupTextForTest(alloc, &entries, &live_details);
+        defer alloc.free(live);
+        try std.testing.expect(std.mem.find(u8, live, "Reading project instructions before continuing") == null);
+        try std.testing.expect(std.mem.find(u8, live, "Couldn't read") != null);
+        try std.testing.expect(std.mem.find(u8, live, "Read missing.txt") != null);
+        try std.testing.expect(std.mem.find(u8, live, "2 parts") == null);
+    }
+
+    // Edge cases: never reissued, different args, two deferred with one reissued, never painted.
+    {
+        const cmd_a = "{\"request\":{\"action\":\"run\",\"command\":\"echo a\"}}";
+        const cmd_b = "{\"request\":{\"action\":\"run\",\"command\":\"echo b\"}}";
+        // Different args does not replace the painted deferred row.
+        const diff_entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "↻ Reading project instructions before continuing: echo a\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran echo b\n", .class = .tool_status } },
+        };
+        const diff_details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_a), .outcome = .deferred, .compact_row_shown = true },
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_b), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
+        };
+        const diff_text = try groupTextForTest(alloc, &diff_entries, &diff_details);
+        defer alloc.free(diff_text);
+        try std.testing.expect(std.mem.find(u8, diff_text, "Reading project instructions before continuing: echo a") != null);
+        try std.testing.expect(std.mem.find(u8, diff_text, "Ran echo b") != null);
+
+        // Two painted deferred rows with only one reissued: replaces only the
+        // matching row and keeps the other without shrinking lines.
+        const two_entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "↻ Reading project instructions before continuing: echo a\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "↻ Reading project instructions before continuing: echo b\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran echo a\n", .class = .tool_status } },
+        };
+        const two_details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_a), .outcome = .deferred, .compact_row_shown = true },
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_b), .outcome = .deferred, .compact_row_shown = true },
+            .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_a), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
+        };
+        const two_before = try groupTextForTest(alloc, two_entries[0..2], two_details[0..2]);
+        defer alloc.free(two_before);
+        const two_after = try groupTextForTest(alloc, &two_entries, &two_details);
+        defer alloc.free(two_after);
+        try std.testing.expect(std.mem.count(u8, two_after, "\n") >= std.mem.count(u8, two_before, "\n"));
+        try std.testing.expect(std.mem.find(u8, two_after, "Ran echo a") != null);
+        try std.testing.expect(std.mem.find(u8, two_after, "Reading project instructions before continuing: echo b") != null);
+        try std.testing.expect(std.mem.find(u8, two_after, "Reading project instructions before continuing: echo a") == null);
+    }
 }
 
 test "commands one after the other share a row, and reads show the file by name" {

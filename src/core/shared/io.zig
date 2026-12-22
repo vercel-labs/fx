@@ -2620,6 +2620,50 @@ pub fn realpathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     return alloc.dupe(u8, resolved);
 }
 
+/// `path`, an existing place with no symlink on it such as a `realpathAlloc`
+/// result, with its folder written as the file system stores it. On macOS one
+/// folder opens by more than one spelling: through a firmlink, such as
+/// `/System/Volumes/Data/Users` for `/Users`, and with a non-ASCII name in
+/// another Unicode form. libc `realpath` keeps the firmlinked spelling; an open
+/// folder's handle names the one path the file system stores, so two paths to
+/// one place compare equal. Only a folder is opened, for events alone, so the
+/// open needs no read access and cannot wait on or act on a file, FIFO, or
+/// device: the nearest folder on the path that opens gives its stored path,
+/// and the rest of the path stays as given below it. A path with no such
+/// folder, and any path on another system, comes back as given. The caller
+/// owns the result.
+pub fn onDiskPathAlloc(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    if (comptime builtin.target.os.tag == .macos) {
+        // The nearest folder on the path that opens, with the rest of the path as given below it.
+        var folder = path;
+        while (true) {
+            if (try storedFolderPathAlloc(alloc, folder)) |stored| {
+                if (folder.len == path.len) return stored;
+                defer alloc.free(stored);
+                const rest = std.mem.trimStart(u8, path[folder.len..], "/");
+                return std.mem.concat(alloc, u8, &.{ std.mem.trimEnd(u8, stored, "/"), "/", rest });
+            }
+            const parent = std.Io.Dir.path.dirname(folder) orelse break;
+            if (parent.len >= folder.len) break;
+            folder = parent;
+        }
+    }
+    return alloc.dupe(u8, path);
+}
+
+/// The stored path of the folder at `path`, or null when it is not a folder fx can open.
+fn storedFolderPathAlloc(alloc: std.mem.Allocator, path: []const u8) !?[]u8 {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path_z = std.mem.printSentinel(&buf, "{s}", .{path}, 0) catch return null;
+    const fd = std.c.open(path_z, .{ .EVTONLY = true, .DIRECTORY = true, .NOFOLLOW = true, .NONBLOCK = true, .NOCTTY = true, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
+    return handlePathAlloc(alloc, fd) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
 fn handlePathAlloc(alloc: std.mem.Allocator, handle: std.Io.File.Handle) ![]u8 {
     if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .ios) {
         // F_GETPATH (macOS fcntl command 50): resolve filesystem path for an fd.

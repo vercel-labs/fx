@@ -191,7 +191,7 @@ fn commandConnection(definition: *const definitions.Definition) command_auth.Con
     return .{
         .identity = definition.binding_identity(),
         .argv = definition.auth.command,
-        .cwd = definition.working_dir orelse io.homeDir(),
+        .cwd = io.homeDir(),
     };
 }
 
@@ -1492,7 +1492,7 @@ test "a configured model list request wipes the error body it reads" {
     try scan.expectWiped();
 }
 
-test "commandConnection uses definition working_dir when set and falls back to homeDir" {
+test "commandConnection uses homeDir as its working directory" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1505,8 +1505,4 @@ test "commandConnection uses definition working_dir when set and falls back to h
     defer reg.deinit(alloc);
     const s = reg.get("s").?;
     try std.testing.expectEqualStrings(home, commandConnection(s).cwd.?);
-
-    var mod_def = s.*;
-    mod_def.working_dir = "/tmp/mods/glm";
-    try std.testing.expectEqualStrings("/tmp/mods/glm", commandConnection(&mod_def).cwd.?);
 }

@@ -6,7 +6,6 @@
     "file-wait-helpers.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
     "hooks-ask.test.ts": "The suite exercises the dev-only experimental.hooks feature that stable builds omit.",
     "hooks-cli.test.ts": "The suite exercises dev-only fx hook commands that stable builds omit.",
-    "mods.test.ts": "The suite exercises the dev-only experimental.mods feature that stable builds omit.",
     "notifications.test.ts": "Sound-related tests are prohibited on the production training host.",
     "preloaded-libraries.test.ts": "The suite validates an E2E harness helper rather than fx runtime behavior.",
     "process-alive.test.ts": "The suite validates E2E harness helpers rather than fx runtime behavior.",
