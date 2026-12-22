@@ -112,6 +112,10 @@ pub const Monitor = struct {
     /// `poll` dropped the start of a clipboard reply that stalled; the
     /// clipboard reader must drop its rest (`takeDroppedClipboardStart`).
     dropped_clipboard_start: ?clipboard_protocol.DroppedStart = null,
+    /// Set when `poll` drops a stalled OSC 11 prefix (`\x1b]11;rgb:`) on idle
+    /// timeout so a focused decision/auth surface can enter orphan OSC discard
+    /// and prevent late RGB hex digits from acting as decision keys (R4.1).
+    dropped_osc11_start: bool = false,
     /// A clipboard request is open, so more reply starts are held
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
@@ -496,6 +500,7 @@ pub const Monitor = struct {
                     "theme osc11 candidate dropped bytes={d} reason=osc11_idle_timeout",
                     .{self.candidate_len},
                 );
+                self.dropped_osc11_start = true;
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
             } else if (self.candidate_holds_clipboard) {
@@ -564,6 +569,12 @@ pub const Monitor = struct {
     pub fn takeDroppedClipboardStart(self: *Monitor) ?clipboard_protocol.DroppedStart {
         const dropped = self.dropped_clipboard_start;
         self.dropped_clipboard_start = null;
+        return dropped;
+    }
+
+    pub fn takeDroppedOsc11Start(self: *Monitor) bool {
+        const dropped = self.dropped_osc11_start;
+        self.dropped_osc11_start = false;
         return dropped;
     }
 

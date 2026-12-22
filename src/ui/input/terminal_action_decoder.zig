@@ -483,6 +483,21 @@ pub const Decoder = struct {
         return ingress;
     }
 
+    /// Enters orphan OSC discard directly after an upstream monitor (such as
+    /// `theme_monitor`'s `osc11_idle_timeout`) dropped a stalled OSC prefix so
+    /// its late tail cannot become decision input (R4.1).
+    pub fn enterOrphanOsc(self: *Decoder, now_ms: i64) void {
+        self.reset();
+        self.orphan_control_string = .{
+            .active = true,
+            .allow_bel = true,
+            .saw_escape = false,
+            .dropped_bytes = 0,
+            .last_byte_ms = now_ms,
+        };
+        debug_trace.logf("input", "orphan control string entered osc=true buffered_bytes=0", .{});
+    }
+
     fn enterOrphanControlString(
         self: *Decoder,
         now_ms: i64,

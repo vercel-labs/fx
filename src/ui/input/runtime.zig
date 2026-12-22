@@ -798,6 +798,10 @@ pub const Runtime = struct {
             self.terminal_clipboard_reader.pending();
     }
 
+    pub fn enterOrphanOsc(self: *Runtime, now_ms: i64) void {
+        self.terminal_action_decoder.enterOrphanOsc(now_ms);
+    }
+
     pub fn flushPendingControlString(
         self: *Runtime,
         now_ms: i64,

@@ -1282,6 +1282,11 @@ pub fn Runtime(comptime App: type) type {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             if (monitor.due(now) and terminalInputWaiting(app)) return;
             monitor.poll(now);
+            if (monitor.takeDroppedOsc11Start() and
+                orphanControlStringSurfaceActive(app, agents.screenAgentOf(app)))
+            {
+                app.terminal_input_runtime.enterOrphanOsc(now);
+            }
         }
 
         /// Applies the cursor probe's reply deadlines, with the same rule.
@@ -30343,5 +30348,23 @@ test "fragmented OSC 5522 control-string replay cannot approve command or file a
         try std.testing.expect(!app.agent().approval_prompt.isActive());
         try std.testing.expect(app.agent().worker.cancel_requested);
         try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+
+    // 7. Stalled OSC 11 prefix (`\x1b]11;rgb:`) timing out in theme_monitor while
+    //    a command approval is rendered must enter orphan OSC discard so late
+    //    `1234/5678/9abc\x1b\\` digits cannot approve.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]11;rgb:") |byte| _ = monitor.feed(byte, now - 100);
+        Runtime(RoutingFakeApp).pollThemeMonitor(&app, now);
+        try feedRoutingBytes(&app, "2345/5678/9abc\x1b\\");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
     }
 }
