@@ -174,7 +174,7 @@ class StaleTarget:
     report_job: str
     issue_title: str
     refresh_job: str
-    refresh_artifact_prefix: str
+    refresh_artifact_name: str
     stale_issue_title: str
 
 
@@ -187,7 +187,7 @@ TARGETS = {
         report_job="Report stale-profile PGSO result (Linux arm64)",
         issue_title="Stale-profile PGSO check failed",
         refresh_job="Refresh stale PGSO profile (Linux arm64)",
-        refresh_artifact_prefix="pgso-stale-profile-linux-arm64-",
+        refresh_artifact_name="pgso-stale-profile-linux-arm64",
         stale_issue_title="Stale-profile PGSO profile too old",
     ),
     "aarch64-macos": StaleTarget(
@@ -198,12 +198,13 @@ TARGETS = {
         report_job="Report stale-profile PGSO result (macOS arm64)",
         issue_title="Stale-profile PGSO check failed on macOS arm64",
         refresh_job="Refresh stale PGSO profile (macOS arm64)",
-        refresh_artifact_prefix="pgso-stale-profile-macos-arm64-",
+        refresh_artifact_name="pgso-stale-profile-macos-arm64",
         stale_issue_title="Stale-profile PGSO profile too old on macOS arm64",
     ),
 }
 NIGHTLY_WORKFLOW = "release-dry-run.yml"
 NIGHTLY_RUNS_SEARCHED = 20
+REFRESH_ARTIFACTS_SEARCHED = 20
 STALE_REPORT_JOB = "Report stale-profile PGSO result (Linux arm64)"
 
 # The lists the night's candidate build wrote, which its profile goes with. A
@@ -772,7 +773,7 @@ def run_refresh(arguments: argparse.Namespace) -> pathlib.Path:
     """
     paths = PipelinePaths.create(arguments.output_dir)
     toolchain = Toolchain.discover(arguments.zig, arguments.llvm_bin, arguments.target)
-    bun = resolve_executable(arguments.bun, "bun")
+    bun = resolve_executable(arguments.bun, "runtime executable", "Bun")
     corpus = load_corpus(arguments.corpus)
     spec = ArtifactSpec(repo_root=REPO_ROOT, target=arguments.target, update_channel="stable")
 
@@ -1020,6 +1021,45 @@ def find_night_profile(repo: str, target: str, api: GhApi = _gh_api) -> dict[str
     raise PgsoError(f"no qualified nightly profile for {target} in the last {NIGHTLY_RUNS_SEARCHED} release dry runs")
 
 
+def _newest_refresh_artifact(
+    repo: str,
+    check: StaleTarget,
+    api: GhApi,
+) -> dict[str, object] | None:
+    """Newest non-expired stale-only refreshed profile artifact from a passed
+    `check.refresh_job` run on main. Queries repository artifacts by exact
+    artifact name so refreshes stay visible across their full retention window
+    (> 36h) in one listing call instead of fanning out over `nightly.yml` runs."""
+    artifacts = api(
+        f"repos/{repo}/actions/artifacts?name={check.refresh_artifact_name}&per_page={REFRESH_ARTIFACTS_SEARCHED}"
+    ).get("artifacts", [])
+    candidates = sorted(
+        (
+            artifact
+            for artifact in artifacts
+            if artifact.get("name") == check.refresh_artifact_name
+            and not artifact.get("expired")
+            and isinstance(artifact.get("workflow_run"), Mapping)
+            and artifact["workflow_run"].get("head_branch") == "main"
+            and artifact["workflow_run"].get("id") is not None
+        ),
+        key=lambda artifact: str(artifact.get("created_at", "")),
+        reverse=True,
+    )
+    for artifact in candidates:
+        workflow_run = artifact["workflow_run"]
+        run_id = workflow_run["id"]
+        jobs = api(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
+        if any(job.get("name") == check.refresh_job and job.get("conclusion") == "success" for job in jobs):
+            return {
+                "run_id": run_id,
+                "head_sha": workflow_run.get("head_sha", ""),
+                "artifact": artifact["name"],
+                "created_at": artifact.get("created_at", ""),
+            }
+    return None
+
+
 def find_stale_profile(
     repo: str,
     target: str,
@@ -1046,16 +1086,7 @@ def find_stale_profile(
         record_failing=True,
     )
 
-    refresh_runs = api(
-        f"repos/{repo}/actions/workflows/{check.workflow}/runs?branch=main&status=completed&per_page={NIGHTLY_RUNS_SEARCHED}"
-    )["workflow_runs"]
-    refresh_found, _ = _newest_artifact(
-        refresh_runs,
-        repo=repo,
-        job_name=check.refresh_job,
-        artifact_prefix=check.refresh_artifact_prefix,
-        api=api,
-    )
+    refresh_found = _newest_refresh_artifact(repo, check, api)
 
     chosen: dict[str, object] | None = None
     source = "none"
@@ -1121,7 +1152,7 @@ def already_checked(repo: str, sha: str, run_id: int, target: str, api: GhApi = 
             if run["id"] == run_id:
                 continue
             jobs = {job["name"]: job["conclusion"] for job in api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs")["jobs"]}
-            if jobs.get(check.refresh_job) == "success":
+            if jobs.get(check.refresh_job) not in (None, "skipped"):
                 continue
             if jobs.get(check.candidate_job) in ("success", "failure") and jobs.get(check.report_job) == "success":
                 return True
@@ -1162,7 +1193,12 @@ def report(
     gh: release_dry_run.GhRunner = release_dry_run.run_gh,
 ) -> str:
     """Opens or comments on the target's issue after a failure or profile-stale
-    outcome on main, and closes open stale issues after a pass."""
+    outcome on main, and closes open stale issues after a pass.
+
+    Marker deduplication for `profile_stale` (`<!-- pgso-stale-night:<sha> -->`)
+    is best-effort at the CLI level because GitHub Issues has no compare-and-swap;
+    `nightly.yml` serializes `report` jobs per target with a concurrency group.
+    """
     check = stale_target(target)
     if result == PROFILE_STALE_STATUS:
         stale_numbers = release_dry_run.open_issue_numbers(repo, gh, title=check.stale_issue_title)

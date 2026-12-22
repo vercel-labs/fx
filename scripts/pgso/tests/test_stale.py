@@ -1117,22 +1117,27 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         def make_api(
             *,
             nightly_runs: list[dict],
-            refresh_runs: list[dict],
+            refresh_artifacts: list[dict],
             active_runs: list[dict],
             jobs_by_run: dict[int, list[dict]],
             artifacts_by_run: dict[int, list[dict]],
         ):
+            calls: list[str] = []
+
             def api(path: str, key: str | None = None) -> object:
+                calls.append(path)
                 if f"/workflows/{stale.NIGHTLY_WORKFLOW}/runs" in path:
                     return {"workflow_runs": nightly_runs}
                 if f"/workflows/{target.workflow}/runs" in path:
                     if "status=completed" in path:
-                        return {"workflow_runs": refresh_runs}
+                        raise AssertionError(f"must not scan completed {target.workflow} runs: {path}")
                     if "status=in_progress" in path:
                         return {"workflow_runs": [r for r in active_runs if r.get("status") == "in_progress"]}
                     if "status=queued" in path:
                         return {"workflow_runs": [r for r in active_runs if r.get("status") == "queued"]}
                     return {"workflow_runs": []}
+                if f"/actions/artifacts?name={target.refresh_artifact_name}" in path:
+                    return {"artifacts": refresh_artifacts}
                 run_id = int(path.split("/runs/")[1].split("/")[0])
                 if "/jobs" in path:
                     return {"jobs": jobs_by_run.get(run_id, [])}
@@ -1140,6 +1145,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                     return {"artifacts": artifacts_by_run.get(run_id, [])}
                 raise AssertionError(f"unexpected path: {path}")
 
+            api.calls = calls  # type: ignore[attr-defined]
             return api
 
         # Case 1: nightly passed 38h ago (> 36h), newer nightly failed, no refresh yet -> needs_refresh=True.
@@ -1148,7 +1154,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                 {"id": 20, "head_sha": "f" * 40, "html_url": "https://github.com/o/r/actions/runs/20"},
                 {"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"},
             ],
-            refresh_runs=[],
+            refresh_artifacts=[],
             active_runs=[],
             jobs_by_run={
                 20: [{"name": target.aggregate_job, "conclusion": "failure"}],
@@ -1169,7 +1175,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         # Case 2: same 38h-old nightly, but another run (500) already has refresh_job in_progress -> dedup skips second refresh.
         api_active = make_api(
             nightly_runs=[{"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"}],
-            refresh_runs=[],
+            refresh_artifacts=[],
             active_runs=[{"id": 500, "status": "in_progress"}, {"id": 999, "status": "in_progress"}],
             jobs_by_run={
                 10: [{"name": target.aggregate_job, "conclusion": "success"}],
@@ -1184,29 +1190,68 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         self.assertFalse(found_active["needs_refresh"])
         self.assertTrue(found_active["refresh_in_progress"])
 
-        # Case 3: refreshed artifact created 4h ago beats 38h-old nightly -> picks refresh, needs_refresh=False.
+        # Case 3: refreshed artifact created 30h ago (well past 20 nightly.yml ticks, still < 36h)
+        # beats 38h-old nightly via direct artifact listing with no per-run fan-out; ignores expired,
+        # non-main, and failed-refresh artifacts.
         api_refreshed = make_api(
             nightly_runs=[{"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"}],
-            refresh_runs=[{"id": 30, "head_sha": "3" * 40, "html_url": "https://github.com/o/r/actions/runs/30"}],
+            refresh_artifacts=[
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T16:00:00Z",
+                    "workflow_run": {"id": 33, "head_branch": "feature/branch", "head_sha": "b" * 40},
+                },
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": True,
+                    "created_at": "2026-12-22T15:00:00Z",
+                    "workflow_run": {"id": 32, "head_branch": "main", "head_sha": "c" * 40},
+                },
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T14:00:00Z",
+                    "workflow_run": {"id": 31, "head_branch": "main", "head_sha": "d" * 40},
+                },
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-21T12:00:00Z",
+                    "workflow_run": {"id": 30, "head_branch": "main", "head_sha": "3" * 40},
+                },
+            ],
             active_runs=[],
             jobs_by_run={
                 10: [{"name": target.aggregate_job, "conclusion": "success"}],
+                31: [{"name": target.refresh_job, "conclusion": "failure"}],
                 30: [{"name": target.refresh_job, "conclusion": "success"}],
             },
             artifacts_by_run={
                 10: [{"name": f"{target.artifact_prefix}1-attempt-1", "expired": False, "created_at": "2026-12-21T04:00:00Z"}],
-                30: [{"name": f"{target.refresh_artifact_prefix}3-attempt-1", "expired": False, "created_at": "2026-12-22T14:00:00Z"}],
             },
         )
         found_ref = stale.find_stale_profile("o/r", "aarch64-linux", api_refreshed, now=now, current_run_id=999)
         self.assertEqual("refresh", found_ref["source"])
         self.assertEqual(30, found_ref["run_id"])
+        self.assertEqual("3" * 40, found_ref["head_sha"])
+        self.assertEqual(target.refresh_artifact_name, found_ref["artifact"])
+        self.assertEqual(30.0, found_ref["age_hours"])
         self.assertFalse(found_ref["needs_refresh"])
+        # No fan-out over completed nightly.yml runs.
+        self.assertLessEqual(len(api_refreshed.calls), 8)
 
         # Case 4: newer nightly (1h ago) automatically supersedes earlier refresh (4h ago).
         api_recovered = make_api(
             nightly_runs=[{"id": 40, "head_sha": "4" * 40, "html_url": "https://github.com/o/r/actions/runs/40"}],
-            refresh_runs=[{"id": 30, "head_sha": "3" * 40, "html_url": "https://github.com/o/r/actions/runs/30"}],
+            refresh_artifacts=[
+                {
+                    "name": target.refresh_artifact_name,
+                    "expired": False,
+                    "created_at": "2026-12-22T14:00:00Z",
+                    "workflow_run": {"id": 30, "head_branch": "main", "head_sha": "3" * 40},
+                }
+            ],
             active_runs=[],
             jobs_by_run={
                 40: [{"name": target.aggregate_job, "conclusion": "success"}],
@@ -1214,7 +1259,6 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
             },
             artifacts_by_run={
                 40: [{"name": f"{target.artifact_prefix}4-attempt-1", "expired": False, "created_at": "2026-12-22T17:00:00Z"}],
-                30: [{"name": f"{target.refresh_artifact_prefix}3-attempt-1", "expired": False, "created_at": "2026-12-22T14:00:00Z"}],
             },
         )
         found_rec = stale.find_stale_profile("o/r", "aarch64-linux", api_recovered, now=now, current_run_id=999)
@@ -1225,7 +1269,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         # Case 5: no profile anywhere -> CLI exits 75 with JSON status=profile_stale and needs_refresh=True.
         api_none = make_api(
             nightly_runs=[{"id": 20, "head_sha": "f" * 40, "html_url": "https://github.com/o/r/actions/runs/20"}],
-            refresh_runs=[],
+            refresh_artifacts=[],
             active_runs=[],
             jobs_by_run={20: [{"name": target.aggregate_job, "conclusion": "failure"}]},
             artifacts_by_run={},
@@ -1248,6 +1292,9 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
                 out_dir = root / "refresh-out"
+                fake_bun = root / "bun"
+                fake_bun.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                fake_bun.chmod(0o755)
                 startup_scenarios = ("direct-help",) if target == "aarch64-linux" else ()
                 startup_exclude = ("direct-help", "direct-version", "direct-status", "direct-sessions")
                 tc = types.SimpleNamespace(
@@ -1286,7 +1333,9 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                 )
                 with contextlib.ExitStack() as stack:
                     stack.enter_context(mock.patch.object(stale.Toolchain, "discover", return_value=tc))
-                    stack.enter_context(mock.patch.object(stale, "resolve_executable", return_value=root / "bun"))
+                    resolve_mock = stack.enter_context(
+                        mock.patch.object(stale, "resolve_executable", autospec=True, wraps=stale.resolve_executable)
+                    )
                     stack.enter_context(mock.patch.object(stale, "load_corpus", return_value=object()))
                     stack.enter_context(mock.patch.object(stale, "build_control", return_value=root / "fx"))
                     stack.enter_context(mock.patch.object(stale, "emit_bitcode", return_value="b" * 64))
@@ -1302,11 +1351,13 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                         llvm_bin=str(root / "llvm"),
                         target=target,
                         zig="zig",
-                        bun="bun",
+                        bun=str(fake_bun),
                         corpus=stale.DEFAULT_CORPUS,
                     )
                     manifest_path = stale.run_refresh(args)
 
+                resolve_mock.assert_called_once_with(str(fake_bun), "runtime executable", "Bun")
+                self.assertEqual(fake_bun.resolve(), run_corpus_mock.call_args.kwargs["bun"])
                 self.assertTrue(run_corpus_mock.called)
                 self.assertEqual(target == "aarch64-linux", exempt_mock.called)
                 payload = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1412,21 +1463,41 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         self.assertEqual("closed #50, #51", action4)
         self.assertEqual({}, open_issues)
 
-    def test_already_checked_does_not_count_refresh_only_runs(self) -> None:
+    def test_already_checked_does_not_count_runs_where_refresh_ran(self) -> None:
         check = stale.TARGETS["aarch64-linux"]
+        for refresh_conclusion in ("success", "failure", "cancelled", "timed_out"):
+            with self.subTest(refresh_conclusion=refresh_conclusion):
+                def api(path: str, key: str | None = None, conclusion: str = refresh_conclusion) -> object:
+                    if "/workflows/" in path:
+                        return {"workflow_runs": [{"id": 77}]}
+                    return {
+                        "jobs": [
+                            {"name": check.candidate_job, "conclusion": "success"},
+                            {"name": check.refresh_job, "conclusion": conclusion},
+                            {"name": check.report_job, "conclusion": "success"},
+                        ]
+                    }
 
-        def api(path: str, key: str | None = None) -> object:
-            if "/workflows/" in path:
-                return {"workflow_runs": [{"id": 77}]}
-            return {
-                "jobs": [
-                    {"name": check.candidate_job, "conclusion": "success"},
-                    {"name": check.refresh_job, "conclusion": "success"},
-                    {"name": check.report_job, "conclusion": "success"},
-                ]
-            }
+                self.assertFalse(stale.already_checked("o/r", "abc", 99, "aarch64-linux", api=api))
 
-        self.assertFalse(stale.already_checked("o/r", "abc", 99, "aarch64-linux", api=api))
+        # A run where refresh was skipped (or absent) and candidate + report succeeded still counts.
+        for jobs in (
+            [
+                {"name": check.candidate_job, "conclusion": "success"},
+                {"name": check.refresh_job, "conclusion": "skipped"},
+                {"name": check.report_job, "conclusion": "success"},
+            ],
+            [
+                {"name": check.candidate_job, "conclusion": "success"},
+                {"name": check.report_job, "conclusion": "success"},
+            ],
+        ):
+            def ok_api(path: str, key: str | None = None, items=jobs) -> object:
+                if "/workflows/" in path:
+                    return {"workflow_runs": [{"id": 77}]}
+                return {"jobs": items}
+
+            self.assertTrue(stale.already_checked("o/r", "abc", 99, "aarch64-linux", api=ok_api))
 
     def test_workflows_require_exit_75_plus_profile_stale_status_and_isolate_releases(self) -> None:
         pr_text = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
@@ -1438,15 +1509,185 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         nightly_text = (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8")
         nightly_jobs = workflow_jobs(nightly_text)
         for slug in ("linux-arm64", "macos-arm64"):
-            self.assertIn(f"pgso-stale-{slug}-refresh", nightly_jobs)
-            self.assertIn('-eq 75', nightly_jobs[f"pgso-stale-{slug}"])
-            self.assertIn('profile_stale', nightly_jobs[f"pgso-stale-{slug}"])
-            self.assertIn(f"pgso-stale-profile-{slug}-", nightly_jobs[f"pgso-stale-{slug}-refresh"])
+            decide = nightly_jobs[f"pgso-stale-{slug}-decide"]
+            cand = nightly_jobs[f"pgso-stale-{slug}"]
+            ref = nightly_jobs[f"pgso-stale-{slug}-refresh"]
+            rep = nightly_jobs[f"pgso-stale-{slug}-report"]
+
+            # Finding 3: decide exports refresh-in-progress; candidate and refresh gate on it;
+            # refresh has per-target concurrency (cancel-in-progress: false) and pre-build re-check.
+            self.assertIn("refresh-in-progress:", decide)
+            self.assertIn(f"needs.pgso-stale-{slug}-decide.outputs.refresh-in-progress != 'true'", cand)
+            self.assertIn(f"needs.pgso-stale-{slug}-decide.outputs.refresh-in-progress != 'true'", ref)
+            self.assertIn(f"group: pgso-stale-refresh-{slug}", ref)
+            self.assertIn("cancel-in-progress: false", ref)
+            self.assertIn("scripts.pgso.stale find-profile", ref)
+
+            # Finding 2: refresh jobs install bun, E2E deps, pass --bun, and Linux sets up zsh.
+            self.assertIn('bun: "true"', ref)
+            self.assertIn('--bun "${{ steps.setup.outputs.bun-bin }}"', ref)
+            self.assertIn("bun install --frozen-lockfile", ref)
+            if slug == "linux-arm64":
+                self.assertIn("skip_global_compinit=1", ref)
+
+            # Finding 5 & 9: report checks refresh result and serializes per target.
+            self.assertIn(f"REFRESH_RESULT: ${{{{ needs.pgso-stale-{slug}-refresh.result }}}}", rep)
+            self.assertIn(f"REFRESH_IN_PROGRESS: ${{{{ needs.pgso-stale-{slug}-decide.outputs.refresh-in-progress }}}}", rep)
+            self.assertIn('"$REFRESH_RESULT" = failure', rep)
+            self.assertIn('"$REFRESH_RESULT" = cancelled', rep)
+            self.assertIn(f"group: pgso-stale-report-{slug}", rep)
+            self.assertIn("cancel-in-progress: false", rep)
+
+            # Exact artifact name (Finding 7) and exit-75 + profile_stale contract.
+            self.assertIn('-eq 75', cand)
+            self.assertIn('profile_stale', cand)
+            self.assertIn(f"name: pgso-stale-profile-{slug}\n", ref)
+
+        # Finding 8: bisect find-profile steps in both release-draft and pgso-bisect.yml handle exit 75 under set +e.
+        for path in (
+            PGSO.parents[1] / ".github" / "release-draft" / "release.yml",
+            WORKFLOWS / "pgso-bisect.yml",
+        ):
+            bisect_text = path.read_text(encoding="utf-8")
+            marker = "- name: Find the newest qualified night's profile"
+            self.assertIn(marker, bisect_text, str(path))
+            step = bisect_text.split(marker, 1)[1].split("\n      - name:", 1)[0]
+            self.assertIn("set +e", step, str(path))
+            self.assertIn('-eq 75', step, str(path))
+            self.assertIn('printf \'%s\\n\' "$night"', step, str(path))
+
+        # Finding 9: scripts/pgso/README.md documents exit 75, stale refresh, and the profile-too-old issue.
+        readme = (PGSO / "README.md").read_text(encoding="utf-8")
+        self.assertIn("75", readme)
+        self.assertIn("scripts.pgso.stale refresh", readme)
+        self.assertIn("profile too old", readme)
 
         for rel_name in ("release.yml", "release-dry-run.yml"):
             rel_text = (WORKFLOWS / rel_name).read_text(encoding="utf-8")
             self.assertNotIn("scripts.pgso.stale", rel_text)
             self.assertNotIn("pgso-stale-profile-", rel_text)
+
+    def test_nightly_report_and_recheck_and_bisect_shell_scripts(self) -> None:
+        import os
+        import subprocess
+
+        nightly_jobs = workflow_jobs((WORKFLOWS / "nightly.yml").read_text(encoding="utf-8"))
+
+        def extract_run(job_body: str, step_name: str) -> str:
+            part = job_body.split(f"- name: {step_name}\n", 1)[1]
+            part = part.split("\n      - ", 1)[0]
+            script = part.split("run: |\n", 1)[1]
+            return "\n".join(line[10:] if line.startswith(" " * 10) else line for line in script.splitlines()) + "\n"
+
+        # 1. Execute the report result-mapping snippet against a stubbed python3.
+        report_script = extract_run(
+            nightly_jobs["pgso-stale-linux-arm64-report"],
+            "Open, update, or close the stale-profile issue",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            (stub_bin / "python3").write_text(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\"\n",
+                encoding="utf-8",
+            )
+            (stub_bin / "python3").chmod(0o755)
+            base_env = {
+                "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+                "GITHUB_REPOSITORY": "o/r",
+                "GITHUB_SHA": "abcd",
+                "RUN_URL": "https://example/run/1",
+                "NIGHT_SHA": "1111",
+                "FAILING_NIGHTLY_URL": "",
+                "DRIFT_SUMMARY": "",
+            }
+            report_cases = (
+                ({"CANDIDATE_RESULT": "success", "CANDIDATE_OUTCOME": "profile_stale", "REFRESH_RESULT": "failure", "REFRESH_IN_PROGRESS": "false", "NEEDS_REFRESH": "false", "PROFILE_STATUS": "ok"}, "--result failure"),
+                ({"CANDIDATE_RESULT": "skipped", "CANDIDATE_OUTCOME": "", "REFRESH_RESULT": "cancelled", "REFRESH_IN_PROGRESS": "false", "NEEDS_REFRESH": "true", "PROFILE_STATUS": "ok"}, "--result failure"),
+                ({"CANDIDATE_RESULT": "skipped", "CANDIDATE_OUTCOME": "", "REFRESH_RESULT": "skipped", "REFRESH_IN_PROGRESS": "true", "NEEDS_REFRESH": "false", "PROFILE_STATUS": "ok"}, "--result profile_stale"),
+                ({"CANDIDATE_RESULT": "success", "CANDIDATE_OUTCOME": "profile_stale", "REFRESH_RESULT": "success", "REFRESH_IN_PROGRESS": "false", "NEEDS_REFRESH": "false", "PROFILE_STATUS": "ok"}, "--result profile_stale"),
+                ({"CANDIDATE_RESULT": "success", "CANDIDATE_OUTCOME": "success", "REFRESH_RESULT": "skipped", "REFRESH_IN_PROGRESS": "false", "NEEDS_REFRESH": "false", "PROFILE_STATUS": "ok"}, "--result success"),
+            )
+            for overrides, expected_flag in report_cases:
+                res = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", report_script],
+                    env={**base_env, **overrides},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn(expected_flag, res.stdout, overrides)
+
+            # 2. Execute the refresh pre-build recheck snippet.
+            recheck_script = extract_run(
+                nightly_jobs["pgso-stale-linux-arm64-refresh"],
+                "Re-check whether a newer profile landed or another refresh is active",
+            )
+            recheck_cases = (
+                # Newer fresh profile landed (run_id 500 != old 10) -> skip=true.
+                (0, '{"status":"ok","needs_refresh":false,"refresh_in_progress":false,"run_id":500}', "10", 0, "skip=true"),
+                # Same drifted profile still newest (run_id 10 == old 10) -> skip=false.
+                (0, '{"status":"ok","needs_refresh":false,"refresh_in_progress":false,"run_id":10}', "10", 0, "skip=false"),
+                # Active refresh detected -> skip=true.
+                (75, '{"status":"profile_stale","refresh_in_progress":true}', "", 0, "skip=true"),
+                # Missing profile and no active refresh -> skip=false.
+                (75, '{"status":"profile_stale","refresh_in_progress":false}', "", 0, "skip=false"),
+                # Exit 75 without status=profile_stale -> fail closed (exit 75).
+                (75, '{"status":"error"}', "", 75, None),
+            )
+            for py_rc, payload, old_id, expected_rc, expected_out in recheck_cases:
+                (stub_bin / "python3").write_text(
+                    f"#!/bin/sh\nprintf '%s\\n' '{payload}'\nexit {py_rc}\n",
+                    encoding="utf-8",
+                )
+                (stub_bin / "python3").chmod(0o755)
+                gh_out = root / "gh_out"
+                gh_out.write_text("", encoding="utf-8")
+                res = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", recheck_script],
+                    env={
+                        "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+                        "GITHUB_REPOSITORY": "o/r",
+                        "GITHUB_RUN_ID": "999",
+                        "GITHUB_OUTPUT": str(gh_out),
+                        "OLD_RUN_ID": old_id,
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(expected_rc, res.returncode, (py_rc, payload, res.stdout, res.stderr))
+                if expected_out is not None:
+                    self.assertIn(expected_out, gh_out.read_text(encoding="utf-8"))
+
+            # 3. Execute the release-draft bisect find-profile snippet on exit 75: prints $night and exits 75.
+            draft_text = (PGSO.parents[1] / ".github" / "release-draft" / "release.yml").read_text(encoding="utf-8")
+            bisect_step = draft_text.split("- name: Find the newest qualified night's profile\n", 1)[1].split("\n      - name:", 1)[0]
+            bisect_script = "\n".join(
+                line[10:] if line.startswith(" " * 10) else line
+                for line in bisect_step.split("run: |\n", 1)[1].splitlines()
+            ) + "\n"
+            (stub_bin / "python3").write_text(
+                '#!/bin/sh\nprintf \'{"status":"profile_stale","failing_nightly_url":"https://example/fail"}\\n\'\nexit 75\n',
+                encoding="utf-8",
+            )
+            (stub_bin / "python3").chmod(0o755)
+            gh_out = root / "bisect_out"
+            gh_out.write_text("", encoding="utf-8")
+            res = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", bisect_script],
+                env={
+                    "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
+                    "GITHUB_REPOSITORY": "o/r",
+                    "TARGET": "aarch64-linux",
+                    "GITHUB_OUTPUT": str(gh_out),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(75, res.returncode)
+            self.assertIn('"status":"profile_stale"', res.stdout)
+            self.assertIn("No fresh PGSO stale profile is available", res.stdout)
 
 
 if __name__ == "__main__":

@@ -4595,10 +4595,12 @@ jobs:
           elif [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi
-          printf 'outcome=ok\n' >> "$GITHUB_OUTPUT"
-          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
-          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
-          printf 'head-sha=%s\n' "$(jq -r .head_sha <<<"$night")" >> "$GITHUB_OUTPUT"
+          {
+            printf 'outcome=ok\n'
+            printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")"
+            printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")"
+            printf 'head-sha=%s\n' "$(jq -r .head_sha <<<"$night")"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download the night's candidate artifact
         if: steps.night.outputs.outcome == 'ok'
