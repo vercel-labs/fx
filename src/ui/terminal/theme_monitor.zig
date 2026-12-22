@@ -311,6 +311,12 @@ pub const Monitor = struct {
         };
     }
 
+    /// Whether an OSC 11 background query is currently in flight whose reply
+    /// arrives as a control string (`ESC ] 11 ; ...`).
+    pub fn expectsControlStringReply(self: *const Monitor) bool {
+        return self.enabled and self.query_state == .awaiting_background;
+    }
+
     /// The image query went out (`image_protocol.query`): its answer is
     /// taken until it comes.
     pub fn expectImageReply(self: *Monitor) void {
@@ -411,6 +417,20 @@ pub const Monitor = struct {
         // samples bracketed by response fences; discard every other reply.
         if (std.mem.startsWith(u8, osc11_prefix, candidate)) return .pending;
         if (std.mem.startsWith(u8, candidate, osc11_prefix)) {
+            if (candidate.len >= osc11_prefix.len + 2 and
+                candidate[candidate.len - 2] == 0x1b and
+                byte != '\\')
+            {
+                debug_trace.logf(
+                    "theme",
+                    "theme osc11 candidate dropped bytes={d} reason=escape_inside_reply",
+                    .{candidate.len - 2},
+                );
+                self.candidate[0] = 0x1b;
+                self.candidate_len = 1;
+                self.candidate_deadline_ms = io_mod.addMillis(now_ms, response_idle_timeout_ms);
+                return self.feed(byte, now_ms);
+            }
             if (!std.mem.endsWith(u8, candidate, "\x07") and
                 !std.mem.endsWith(u8, candidate, "\x1b\\"))
             {
@@ -1965,4 +1985,43 @@ test "theme monitor still reads device attributes while a clipboard request is o
     for (rest[0 .. rest.len - 1]) |byte| try std.testing.expect(monitor.feed(byte, 500) == .pending);
     try std.testing.expect(monitor.feed(rest[rest.len - 1], 500) == .consumed);
     try std.testing.expect(monitor.takeDroppedClipboardStart() == null);
+}
+
+test "theme monitor recovers an arrow key immediately after a cut OSC 11 reply" {
+    var monitor = Monitor{};
+    monitor.start();
+    for ("\x1b]11;rgb:1234\x1b") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+    try std.testing.expect(monitor.feed('[', 1) == .pending);
+    const forwarded = switch (monitor.feed('A', 1)) {
+        .forward => |bytes| bytes,
+        else => return error.TestExpectedForward,
+    };
+    try std.testing.expectEqualStrings("\x1b[A", forwarded.slice());
+}
+
+test "theme monitor never eats user typing at 100ms or later after an unterminated OSC 11" {
+    for ([_]i64{ 100, 200, 600 }) |wait_ms| {
+        for ([_][]const u8{ "hello", "abc", "/exit", "deadline 123: ok", "Z" }) |typed| {
+            errdefer std.log.err("wait_ms={d} typed={s}", .{ wait_ms, typed });
+            var monitor = Monitor{};
+            monitor.start();
+            for ("\x1b]11;rgb:1234") |byte| try std.testing.expect(monitor.feed(byte, 0) == .pending);
+            monitor.poll(wait_ms);
+            try std.testing.expect(monitor.takeDeferredByte() == null);
+            try std.testing.expect(!monitor.hasPendingInput());
+
+            var out: [32]u8 = undefined;
+            var out_len: usize = 0;
+            for (typed) |byte| {
+                switch (monitor.feed(byte, wait_ms + 10)) {
+                    .forward => |forwarded| {
+                        @memcpy(out[out_len..][0..forwarded.len], forwarded.slice());
+                        out_len += forwarded.len;
+                    },
+                    else => return error.TestExpectedForward,
+                }
+            }
+            try std.testing.expectEqualStrings(typed, out[0..out_len]);
+        }
+    }
 }

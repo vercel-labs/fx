@@ -12,9 +12,11 @@ scripts.tests.test_check_static_tls
 scripts.tests.test_check_test_sleeps
 scripts.tests.test_child_process
 scripts.tests.test_ci_check_inventory
+scripts.tests.test_ci_gate
 scripts.tests.test_ci_job_limits
 scripts.tests.test_ci_modules
 scripts.tests.test_clean_git
+scripts.tests.test_coverage_map
 scripts.tests.test_delete_older_caches
 scripts.tests.test_delete_stale_caches
 scripts.tests.test_detect_ci_need
@@ -39,6 +41,7 @@ scripts.tests.test_release_production_inbox
 scripts.tests.test_release_recovery
 scripts.tests.test_sdk_model_check
 scripts.tests.test_sdk_package_sizes
+scripts.tests.test_select_checks
 scripts.tests.test_shell_paths
 scripts.tests.test_shellcheck_list
 scripts.tests.test_signed_macos
