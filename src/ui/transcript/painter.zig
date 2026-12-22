@@ -2665,12 +2665,103 @@ fn prepareControlBoundaryInterruptible(
 
     var state = try transcriptStateGrid(alloc, cols);
     defer state.deinit();
-    try feedStateInterruptible(&state, bytes[0..raw_offset], checkpoint);
+    if (!try tryFeedControlOnlyPrefix(&state, bytes[0..raw_offset], checkpoint)) {
+        try feedStateInterruptible(&state, bytes[0..raw_offset], checkpoint);
+    }
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
     }
 
     return captureControlBoundary(alloc, &state);
+}
+
+fn prepareControlBoundaryFullForOracle(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    raw_offset: usize,
+) !PreparedControlBoundary {
+    if (raw_offset > bytes.len) return error.InvalidTranscriptTransition;
+    var state = try transcriptStateGrid(alloc, cols);
+    defer state.deinit();
+    try state.feed(bytes[0..raw_offset]);
+    if (!state.atControlSequenceBoundary()) {
+        return error.InvalidTranscriptTransition;
+    }
+    return captureControlBoundary(alloc, &state);
+}
+
+/// Fast path for computing the presentation boundary (SGR + OSC-8 + cursor
+/// column/pending_wrap) at the end of `slice` when `state` starts at a control
+/// sequence boundary. Everything before the last `\n` only affects the final
+/// presentation state through SGR (`CSI ... m`) and OSC (`ESC ] ... BEL/ST`)
+/// sequences because `\n` resets `cursor_col = 1` and `pending_wrap = false`
+/// on a one-row `transcriptStateGrid`. Returns `false` if any other escape
+/// sequence appears before the last `\n`, letting the caller fall back to a
+/// full VT feed.
+fn tryFeedControlOnlyPrefix(
+    state: *vt_emulator.Grid,
+    slice: []const u8,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !bool {
+    if (!state.atControlSequenceBoundary()) return false;
+    const last_nl = std.mem.findScalarLast(u8, slice, '\n') orelse return false;
+    const prefix = slice[0..last_nl];
+    if (prefix.len < 512) return false;
+
+    // Validate all ESC sequences in `prefix` before mutating `state`, so a
+    // fallback never sees a partially mutated state.
+    var pos: usize = 0;
+    while (std.mem.findScalarPos(u8, prefix, pos, 0x1b)) |esc| {
+        const seq_end = controlOnlySequenceEnd(prefix, esc) orelse return false;
+        pos = seq_end;
+    }
+
+    pos = 0;
+    while (std.mem.findScalarPos(u8, prefix, pos, 0x1b)) |esc| {
+        const seq_end = controlOnlySequenceEnd(prefix, esc).?;
+        try build_checkpoint.consume(checkpoint, seq_end - pos);
+        try state.feed(prefix[esc..seq_end]);
+        pos = seq_end;
+    }
+    try build_checkpoint.consume(checkpoint, last_nl - pos + 1);
+    try state.feed("\n");
+    try feedStateInterruptible(state, slice[last_nl + 1 ..], checkpoint);
+    return true;
+}
+
+/// If `bytes[esc..]` starts a complete SGR (`ESC [ ... m`) or OSC (`ESC ] ...
+/// BEL` / `ESC ] ... ESC \`) sequence that neither reads nor depends on cursor
+/// position or cell contents, returns the index right after it.
+fn controlOnlySequenceEnd(bytes: []const u8, esc: usize) ?usize {
+    if (esc + 1 >= bytes.len) return null;
+    switch (bytes[esc + 1]) {
+        '[' => {
+            var i = esc + 2;
+            while (i < bytes.len) : (i += 1) {
+                const b = bytes[i];
+                if (b >= 0x40 and b <= 0x7e) {
+                    return if (b == 'm') i + 1 else null;
+                }
+                if (b < 0x20 or b > 0x3f) return null;
+            }
+            return null;
+        },
+        ']' => {
+            var i = esc + 2;
+            while (i < bytes.len) : (i += 1) {
+                const b = bytes[i];
+                if (b == 0x07) return i + 1;
+                if (b == 0x18 or b == 0x1a) return null;
+                if (b == 0x1b) {
+                    if (i + 1 < bytes.len and bytes[i + 1] == '\\') return i + 2;
+                    return null;
+                }
+            }
+            return null;
+        },
+        else => return null,
+    }
 }
 
 /// The bytes a state grid reads between two polls for input.
@@ -2752,7 +2843,9 @@ fn advanceControlBoundary(
         known.boundary.cursor_col,
         known.boundary.pending_wrap,
     );
-    try feedStateInterruptible(&state, bytes[known.offset..raw_offset], checkpoint);
+    if (!try tryFeedControlOnlyPrefix(&state, bytes[known.offset..raw_offset], checkpoint)) {
+        try feedStateInterruptible(&state, bytes[known.offset..raw_offset], checkpoint);
+    }
     if (!state.atControlSequenceBoundary()) {
         return error.InvalidTranscriptTransition;
     }
@@ -2812,7 +2905,7 @@ fn oracleFullFeed(bytes: []const u8, cols: u16, raw_offset: usize) !OracleFeed {
     defer scratch.deinit();
     const counted = vt_emulator.test_fed_bytes;
     defer vt_emulator.test_fed_bytes = counted;
-    const full = try prepareControlBoundary(scratch.allocator(), bytes, cols, raw_offset);
+    const full = try prepareControlBoundaryFullForOracle(scratch.allocator(), bytes, cols, raw_offset);
     const arena = oracle_feed_arena.allocator();
     const feed: OracleFeed = .{
         .resume_bytes = try arena.dupe(u8, full.resume_bytes),
@@ -2842,24 +2935,6 @@ fn checkControlBoundaryAgainstFull(
         "control boundary oracle mismatch offset={d} full_resume={d} advanced_resume={d} full_col={d} advanced_col={d}",
         .{ raw_offset, full.resume_bytes.len, advanced.resume_bytes.len, full.cursor_col, advanced.cursor_col },
     );
-    return error.TranscriptOracleMismatch;
-}
-
-/// The oracle for a projection resume advanced from `base_offset`: feeds the
-/// whole prefix up to `offset` and compares the endpoint. A mismatch fails a
-/// test.
-fn checkResumeEndpointAgainstFull(
-    bytes: []const u8,
-    cols: u16,
-    base_offset: usize,
-    offset: usize,
-    advanced: *const PreparedResumeDocumentAppend,
-) !void {
-    const full = try oracleFullFeed(bytes, cols, offset);
-    if (std.mem.eql(u8, full.resume_bytes, advanced.endpoint_resume_bytes) and
-        full.cursor_col == advanced.endpoint_cursor_col and
-        full.pending_wrap == advanced.endpoint_pending_wrap) return;
-    debug_trace.logf("render", "projection resume oracle mismatch offset={d} base={d}", .{ offset, base_offset });
     return error.TranscriptOracleMismatch;
 }
 
@@ -3024,28 +3099,26 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
             if (resolved_offset == offset) return;
         }
         if (projectionResumeBase(prepared, offset)) |base| {
-            var advanced = try prepareResumeDocumentAppend(
+            var advanced = try advanceControlBoundary(
                 alloc,
                 prepared.bytes,
                 cols,
-                base.offset,
+                base,
                 offset,
-                false,
-                base.boundary,
-                false,
+                null,
             );
             defer advanced.deinit(alloc);
             if (source_preparation.prefix_oracle) {
-                try checkResumeEndpointAgainstFull(prepared.bytes, cols, base.offset, offset, &advanced);
+                try checkControlBoundaryAgainstFull(prepared.bytes, cols, offset, &advanced);
             }
             if (prepared.projection_resume_bytes.len > 0) {
                 alloc.free(prepared.projection_resume_bytes);
             }
-            prepared.projection_resume_bytes = advanced.endpoint_resume_bytes;
-            advanced.endpoint_resume_bytes = &.{};
+            prepared.projection_resume_bytes = advanced.resume_bytes;
+            advanced.resume_bytes = &.{};
             prepared.projection_resume_flow_offset = offset;
-            prepared.projection_resume_cursor_col = advanced.endpoint_cursor_col;
-            prepared.projection_resume_pending_wrap = advanced.endpoint_pending_wrap;
+            prepared.projection_resume_cursor_col = advanced.cursor_col;
+            prepared.projection_resume_pending_wrap = advanced.pending_wrap;
             return;
         }
     }
