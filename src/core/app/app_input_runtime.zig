@@ -30275,4 +30275,73 @@ test "fragmented OSC 5522 control-string replay cannot approve command or file a
         try feedRoutingBytes(&app, "hello");
         try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
     }
+
+    // 5. vuln-311 / vuln-312: orphan state followed by >4 KiB and >64 KiB bracketed paste
+    //    containing approval digits ('2') — in one read, split `ESC | [200~`, or split
+    //    mid-marker — enters paste capture and NEVER approves.
+    for ([_]usize{ 5_000, 70_000 }) |paste_len| {
+        for ([_][]const []const u8{
+            &.{"\x1b[200~"},
+            &.{ "\x1b", "[200~" },
+            &.{ "\x1b[20", "0~" },
+        }) |marker_chunks| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            try installRoutingCommandApproval(&app);
+            showRoutingApproval(&app);
+
+            try feedRoutingBytes(&app, "\x1b]");
+            try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+            try feedRoutingBytes(&app, "5522;");
+            for (marker_chunks) |chunk| try feedRoutingBytes(&app, chunk);
+            const digits = try alloc.alloc(u8, paste_len);
+            defer alloc.free(digits);
+            @memset(digits, '2');
+            try feedRoutingBytes(&app, digits);
+            try feedRoutingBytes(&app, "\x1b[201~");
+            try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+            try std.testing.expect(app.agent().approval_prompt.isActive());
+        }
+    }
+
+    // 6. Orphan followed by Down,Down + Enter denies; Kitty Esc denies; bare Esc denies.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "\x1b[B\x1b[B");
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "\r");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, .deny), app.agent().worker.submitted_permission);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "\x1b[27u");
+        try std.testing.expect(!app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        try feedRoutingBytes(&app, "\x1b]");
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+        try feedRoutingBytes(&app, "\x1b");
+        try Runtime(RoutingFakeApp).flushPendingEscape(&app, app.agent(), 0);
+        try std.testing.expect(!app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.agent().worker.cancel_requested);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
 }

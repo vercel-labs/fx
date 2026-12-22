@@ -12,8 +12,6 @@ const mouse_report_escape_timeout_ms: i64 = 250;
 /// across multiple reads while still letting a user who pressed Alt+] recover
 /// after a short pause.
 const orphan_control_string_idle_timeout_ms: i64 = 1_500;
-/// Hard byte cap for an orphan control string before returning to ground state.
-const orphan_control_string_max_bytes: u16 = 4096;
 
 pub fn pasteByteIngress(byte: u8) input_action.TerminalInputIngress {
     return .{ .event = .{ .paste_byte = byte } };
@@ -47,7 +45,8 @@ pub const Decoder = struct {
         active: bool = false,
         allow_bel: bool = false,
         saw_escape: bool = false,
-        dropped_bytes: u16 = 0,
+        /// Saturating drop counter for trace logs only (no byte-cap release).
+        dropped_bytes: u32 = 0,
         last_byte_ms: i64 = 0,
     };
 
@@ -161,7 +160,26 @@ pub const Decoder = struct {
         }
 
         if (self.orphan_control_string.active) {
-            if (context.now_ms - self.orphan_control_string.last_byte_ms >= orphan_control_string_idle_timeout_ms) {
+            if (self.orphan_control_string.saw_escape) {
+                if (byte == '\\') {
+                    const total = self.orphan_control_string.dropped_bytes +| 2;
+                    debug_trace.logf("input", "orphan control string ended bytes={d} reason=st", .{total});
+                    self.reset();
+                    ingress.discarded = .all;
+                    appendAction(&ingress, .ignore, false, null);
+                    return ingress;
+                }
+                // VT500 model: ESC ended the orphan control string; clear
+                // orphan state and fall through with `stage == 1` already set
+                // so `ESC + byte` decodes normally (e.g. `ESC [ 200 ~`,
+                // `ESC [ B`, Kitty CSI-u, or Alt chords).
+                debug_trace.logf(
+                    "input",
+                    "orphan control string ended bytes={d} reason=escape_interrupt",
+                    .{self.orphan_control_string.dropped_bytes},
+                );
+                self.orphan_control_string = .{};
+            } else if (context.now_ms - self.orphan_control_string.last_byte_ms >= orphan_control_string_idle_timeout_ms) {
                 debug_trace.logf(
                     "input",
                     "orphan control string ended bytes={d} reason=idle_timeout",
@@ -169,7 +187,7 @@ pub const Decoder = struct {
                 );
                 self.orphan_control_string = .{};
             } else {
-                self.consumeOrphanControlStringByte(byte, context.now_ms, &ingress);
+                self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, &ingress);
                 return ingress;
             }
         }
@@ -266,6 +284,17 @@ pub const Decoder = struct {
                     if (byte == '\\') {
                         // Complete ST (`ESC \`) terminates the control string cleanly.
                         self.alt_string_replay = .{};
+                    } else if (context.orphan_control_string) {
+                        // VT500 model on decision/auth surfaces: discard the
+                        // incomplete control string and decode `ESC + byte`
+                        // normally (so `ESC [ 200 ~` or arrow/Kitty keys work).
+                        debug_trace.logf(
+                            "input",
+                            "orphan control string ended bytes={d} reason=escape_interrupt",
+                            .{self.alt_string_replay.len},
+                        );
+                        self.reset();
+                        self.beginEscape(context.now_ms, context.cancel_pending);
                     } else {
                         // Non-ST `ESC` + `byte`: replay the Alt chord, buffered bytes, `ESC`, and `byte`.
                         self.alt_string_replay.buf[self.alt_string_replay.len] = 0x1b;
@@ -277,15 +306,35 @@ pub const Decoder = struct {
                     if (hasOscNumericPrefix(self.alt_string_replay.buf[0..self.alt_string_replay.len])) {
                         // Complete BEL-terminated OSC sequence.
                         self.alt_string_replay = .{};
+                    } else if (context.orphan_control_string) {
+                        debug_trace.logf(
+                            "input",
+                            "orphan control string ended bytes={d} reason=bel",
+                            .{@as(u32, self.alt_string_replay.len) +| 1},
+                        );
+                        self.reset();
+                        ingress.discarded = .all;
+                        appendAction(&ingress, .ignore, false, null);
+                        return ingress;
                     } else {
                         self.beginAltStringGiveBack(&ingress, byte);
                         return ingress;
                     }
+                } else if ((byte == 0x18 or byte == 0x1a) and context.orphan_control_string) {
+                    debug_trace.logf(
+                        "input",
+                        "orphan control string ended bytes={d} reason=cancel",
+                        .{@as(u32, self.alt_string_replay.len) +| 1},
+                    );
+                    self.reset();
+                    ingress.discarded = .all;
+                    appendAction(&ingress, .ignore, false, null);
+                    return ingress;
                 } else if (byte != 0x1b) {
                     if (self.alt_string_replay.len == AltStringReplay.capacity) {
                         if (context.orphan_control_string) {
                             self.enterOrphanControlString(context.now_ms, &ingress);
-                            self.consumeOrphanControlStringByte(byte, context.now_ms, &ingress);
+                            self.consumeOrphanControlStringByte(byte, context.now_ms, context.cancel_pending, &ingress);
                             return ingress;
                         }
                         self.beginAltStringGiveBack(&ingress, byte);
@@ -441,7 +490,8 @@ pub const Decoder = struct {
     ) void {
         const allow_bel = escape_parser.isOscStringStage(self.stage) or self.param == ']';
         const saw_escape = escape_parser.isControlStringEscapeStage(self.stage);
-        const buffered: u16 = self.alt_string_replay.len;
+        const was_cancel_pending = self.cancel_pending;
+        const buffered: u32 = self.alt_string_replay.len;
         self.reset();
         self.orphan_control_string = .{
             .active = true,
@@ -450,62 +500,54 @@ pub const Decoder = struct {
             .dropped_bytes = buffered,
             .last_byte_ms = now_ms,
         };
+        if (saw_escape) {
+            // Preserve the trailing ESC across reads so `\` completes ST,
+            // `[200~` starts paste, and a quiet timeout emits bare Esc.
+            self.beginEscape(now_ms, was_cancel_pending);
+        }
         debug_trace.logf(
             "input",
             "orphan control string entered osc={} buffered_bytes={d}",
             .{ allow_bel, buffered },
         );
         ingress.discarded = .all;
-        appendAction(ingress, .ignore, false, null);
+        if (!saw_escape) appendAction(ingress, .ignore, false, null);
     }
 
     fn consumeOrphanControlStringByte(
         self: *Decoder,
         byte: u8,
         now_ms: i64,
+        cancel_pending: bool,
         ingress: *input_action.TerminalInputIngress,
     ) void {
         var orphan = &self.orphan_control_string;
         orphan.last_byte_ms = now_ms;
+        if (byte == 0x1b) {
+            // VT500 model: ESC always transitions out of the control-string
+            // body; the next byte decides ST (`\`) vs a normal escape sequence
+            // (`[200~`, arrows, Kitty CSI-u), or timeout emits bare Esc.
+            orphan.saw_escape = true;
+            self.beginEscape(now_ms, cancel_pending);
+            return;
+        }
         ingress.discarded = .all;
-        if (orphan.saw_escape) {
-            if (byte == '\\') {
-                orphan.dropped_bytes = std.math.add(u16, orphan.dropped_bytes, 2) catch std.math.maxInt(u16);
-                debug_trace.logf("input", "orphan control string ended bytes={d} reason=st", .{orphan.dropped_bytes});
-                self.orphan_control_string = .{};
-                if (ingress.event == null) appendAction(ingress, .ignore, false, null);
-                return;
-            }
-            orphan.dropped_bytes = std.math.add(u16, orphan.dropped_bytes, 1) catch std.math.maxInt(u16);
-            debug_trace.logf("input", "orphan control string dropped byte total_bytes={d}", .{orphan.dropped_bytes});
-            if (byte == 0x1b) {
-                if (orphan.dropped_bytes >= orphan_control_string_max_bytes) {
-                    debug_trace.logf("input", "orphan control string ended bytes={d} reason=cap", .{orphan.dropped_bytes});
-                    self.orphan_control_string = .{};
-                }
-                if (ingress.event == null) appendAction(ingress, .ignore, false, null);
-                return;
-            }
-            orphan.saw_escape = false;
+        if (byte == 0x18 or byte == 0x1a) {
+            orphan.dropped_bytes = orphan.dropped_bytes +| 1;
+            debug_trace.logf("input", "orphan control string ended bytes={d} reason=cancel", .{orphan.dropped_bytes});
+            self.orphan_control_string = .{};
+            if (ingress.event == null) appendAction(ingress, .ignore, false, null);
+            return;
         }
         if (orphan.allow_bel and byte == 0x07) {
-            orphan.dropped_bytes = std.math.add(u16, orphan.dropped_bytes, 1) catch std.math.maxInt(u16);
+            orphan.dropped_bytes = orphan.dropped_bytes +| 1;
             debug_trace.logf("input", "orphan control string ended bytes={d} reason=bel", .{orphan.dropped_bytes});
             self.orphan_control_string = .{};
             if (ingress.event == null) appendAction(ingress, .ignore, false, null);
             return;
         }
-        if (byte == 0x1b) {
-            orphan.saw_escape = true;
-            if (ingress.event == null) appendAction(ingress, .ignore, false, null);
-            return;
-        }
-        orphan.dropped_bytes = std.math.add(u16, orphan.dropped_bytes, 1) catch std.math.maxInt(u16);
+        orphan.dropped_bytes = orphan.dropped_bytes +| 1;
         debug_trace.logf("input", "orphan control string dropped byte total_bytes={d}", .{orphan.dropped_bytes});
-        if (orphan.dropped_bytes >= orphan_control_string_max_bytes) {
-            debug_trace.logf("input", "orphan control string ended bytes={d} reason=cap", .{orphan.dropped_bytes});
-            self.orphan_control_string = .{};
-        }
         if (ingress.event == null) appendAction(ingress, .ignore, false, null);
     }
 
@@ -617,6 +659,13 @@ pub const Decoder = struct {
 
         const was_cancel_pending = self.cancel_pending;
         const was_double = escape_parser.isDoubleBareEscapeStage(self.stage);
+        if (self.orphan_control_string.active and self.orphan_control_string.saw_escape) {
+            debug_trace.logf(
+                "input",
+                "orphan control string ended bytes={d} reason=escape_timeout",
+                .{self.orphan_control_string.dropped_bytes},
+            );
+        }
         self.reset();
         self.late_marker = LateMarker.open(0, now_ms);
         appendAction(&ingress, .escape, was_cancel_pending, null);
@@ -1793,71 +1842,154 @@ test "bare Escape reports exact wake deadline, keeps 30 ms timeout for split cho
     try std.testing.expectEqual(input_action.MoveKind.word_left, opt_left.event.?.action.action.composer_shortcut.move.kind);
 }
 
-test "orphan control string absorbs stalled OSC/DCS/APC tails across reads until BEL, ST, cap, or idle timeout" {
+test "orphan control string follows VT500 model: ST/BEL/CAN/SUB/ESC/idle, no 4 KiB cap release, preserves paste and keys" {
     const idle_gap = orphan_control_string_idle_timeout_ms;
+    const orphan_ctx = struct {
+        fn at(now_ms: i64) input_action.TerminalDecodeContext {
+            return .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false, .orphan_control_string = true };
+        }
+    }.at;
 
     // 1. Slow-split OSC 5522 after `ESC ]` at 80 ms, 200 ms, 900 ms, and split mid-header.
     for ([_]i64{ 80, 200, 900 }) |gap_ms| {
         var decoder = Decoder{};
-        _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
-        _ = decoder.feed(']', .{ .now_ms = 105, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        _ = decoder.feed(0x1b, orphan_ctx(100));
+        _ = decoder.feed(']', orphan_ctx(105));
         const entered = decoder.flushPendingControlString(180, true);
         try std.testing.expectEqual(input_action.Action.ignore, entered.event.?.action.action);
         try std.testing.expect(entered.chord == null);
 
-        // Tail arrives across multiple stalled reads; every byte is discarded until ST.
         var now_ms: i64 = 180 + gap_ms;
-        for ([_][]const u8{ "5522;", "type=read", ":pw=abc", "\x1b\\" }) |chunk| {
+        for ([_][]const u8{ "5522;", "type=read", ":pw=abc" }) |chunk| {
             for (chunk) |byte| {
-                const res = decoder.feed(byte, .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+                const res = decoder.feed(byte, orphan_ctx(now_ms));
                 try std.testing.expectEqual(input_action.Action.ignore, res.event.?.action.action);
             }
             now_ms += 400;
         }
+        // ST (`ESC \`) terminates cleanly (ESC pending, `\` finishes ST with .ignore).
+        const st_esc = decoder.feed(0x1b, orphan_ctx(now_ms));
+        try std.testing.expect(st_esc.event == null);
+        const st_end = decoder.feed('\\', orphan_ctx(now_ms));
+        try std.testing.expectEqual(input_action.Action.ignore, st_end.event.?.action.action);
+        try std.testing.expect(!decoder.hasPending());
+
         // Real key immediately after ST works normally.
-        const after = decoder.feed('2', .{ .now_ms = now_ms, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        const after = decoder.feed('2', orphan_ctx(now_ms));
         try std.testing.expectEqual(@as(u8, '2'), after.event.?.raw.byte);
     }
 
-    // 2. DCS (`ESC P`) and APC (`ESC _`): BEL does NOT terminate; ST does.
+    // 2. DCS (`ESC P`) and APC (`ESC _`) / PM / SOS: BEL does NOT terminate; ST does.
     for ([_]u8{ 'P', '_', '^', 'X' }) |intro| {
         var decoder = Decoder{};
-        _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
-        _ = decoder.feed(intro, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        _ = decoder.feed(0x1b, orphan_ctx(100));
+        _ = decoder.feed(intro, orphan_ctx(100));
         _ = decoder.flushPendingControlString(100, true);
 
-        // BEL inside DCS/APC must NOT exit orphan state.
-        for ("5522\x072;still-payload\x1b\\") |byte| {
-            const res = decoder.feed(byte, .{ .now_ms = 300, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        for ("5522\x072;still-payload") |byte| {
+            const res = decoder.feed(byte, orphan_ctx(300));
             try std.testing.expectEqual(input_action.Action.ignore, res.event.?.action.action);
         }
-        const after = decoder.feed('1', .{ .now_ms = 305, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        try std.testing.expect(decoder.feed(0x1b, orphan_ctx(300)).event == null);
+        try std.testing.expectEqual(input_action.Action.ignore, decoder.feed('\\', orphan_ctx(300)).event.?.action.action);
+
+        const after = decoder.feed('1', orphan_ctx(305));
         try std.testing.expectEqual(@as(u8, '1'), after.event.?.raw.byte);
     }
 
-    // 3. Alt+] followed by a real key after >= orphan_control_string_idle_timeout_ms works.
+    // 3. CAN (0x18) and SUB (0x1a) end orphan state and are dropped.
+    for ([_]u8{ 0x18, 0x1a }) |cancel_byte| {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, orphan_ctx(100));
+        _ = decoder.feed(']', orphan_ctx(100));
+        _ = decoder.flushPendingControlString(100, true);
+        try std.testing.expectEqual(input_action.Action.ignore, decoder.feed(cancel_byte, orphan_ctx(110)).event.?.action.action);
+        const after = decoder.feed('3', orphan_ctx(110));
+        try std.testing.expectEqual(@as(u8, '3'), after.event.?.raw.byte);
+    }
+
+    // 4. Alt+] followed by a real key after >= idle_gap works.
     {
         var decoder = Decoder{};
-        _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
-        _ = decoder.feed(']', .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        _ = decoder.feed(0x1b, orphan_ctx(100));
+        _ = decoder.feed(']', orphan_ctx(100));
         _ = decoder.flushPendingControlString(100, true);
-
-        const after_pause = decoder.feed('2', .{ .now_ms = 100 + idle_gap, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        const after_pause = decoder.feed('2', orphan_ctx(100 + idle_gap));
         try std.testing.expectEqual(@as(u8, '2'), after_pause.event.?.raw.byte);
     }
 
-    // 4. Hard 4 KiB cap exits orphan state cleanly so subsequent input is not wedged forever.
+    // 5. No 4 KiB cap release: >64 KiB payload stays discarded until ST.
     {
         var decoder = Decoder{};
-        _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
-        _ = decoder.feed(']', .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        _ = decoder.feed(0x1b, orphan_ctx(100));
+        _ = decoder.feed(']', orphan_ctx(100));
         _ = decoder.flushPendingControlString(100, true);
-
-        for (0..orphan_control_string_max_bytes) |_| {
-            const res = decoder.feed('a', .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
+        for (0..70_000) |_| {
+            const res = decoder.feed('2', orphan_ctx(100));
             try std.testing.expectEqual(input_action.Action.ignore, res.event.?.action.action);
         }
-        const after_cap = decoder.feed('3', .{ .now_ms = 100, .paste_active = false, .cancel_pending = false, .orphan_control_string = true });
-        try std.testing.expectEqual(@as(u8, '3'), after_cap.event.?.raw.byte);
+        try std.testing.expect(decoder.feed(0x1b, orphan_ctx(100)).event == null);
+        try std.testing.expectEqual(input_action.Action.ignore, decoder.feed('\\', orphan_ctx(100)).event.?.action.action);
+        try std.testing.expectEqual(@as(u8, '3'), decoder.feed('3', orphan_ctx(100)).event.?.raw.byte);
+    }
+
+    // 6. VT500 ESC recovery from orphan state: bracketed paste start (`\x1b[200~`),
+    //    split `ESC | [200~`, split mid-marker `\x1b[20 | 0~`, Down arrow, Kitty CSI-u,
+    //    and bare Esc (30 ms timeout).
+    for ([_][]const []const u8{
+        &.{"\x1b[200~"},
+        &.{ "\x1b", "[200~" },
+        &.{ "\x1b[20", "0~" },
+    }) |marker_chunks| {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, orphan_ctx(100));
+        _ = decoder.feed(']', orphan_ctx(100));
+        _ = decoder.flushPendingControlString(100, true);
+        _ = decoder.feed('5', orphan_ctx(120));
+
+        var saw_paste_start = false;
+        var now_ms: i64 = 130;
+        for (marker_chunks) |chunk| {
+            for (chunk) |byte| {
+                const res = decoder.feed(byte, orphan_ctx(now_ms));
+                if (res.event) |ev| {
+                    if (ev == .action and ev.action.action == .paste_start) saw_paste_start = true;
+                }
+            }
+            now_ms += 5;
+        }
+        try std.testing.expect(saw_paste_start);
+    }
+    {
+        var decoder = Decoder{};
+        _ = decoder.feed(0x1b, orphan_ctx(100));
+        _ = decoder.feed(']', orphan_ctx(100));
+        _ = decoder.flushPendingControlString(100, true);
+        // Orphan -> Down arrow -> Kitty CSI-u Esc -> bare Esc
+        var down_ok = false;
+        for ("\x1b[B") |byte| {
+            if (decoder.feed(byte, orphan_ctx(120)).event) |ev| {
+                if (ev == .action and ev.action.action == .cursor_down) down_ok = true;
+            }
+        }
+        try std.testing.expect(down_ok);
+
+        _ = decoder.feed(0x1b, orphan_ctx(200));
+        _ = decoder.feed(']', orphan_ctx(200));
+        _ = decoder.flushPendingControlString(200, true);
+        var kitty_esc_ok = false;
+        for ("\x1b[27u") |byte| {
+            if (decoder.feed(byte, orphan_ctx(220)).event) |ev| {
+                if (ev == .action and ev.action.action == .escape) kitty_esc_ok = true;
+            }
+        }
+        try std.testing.expect(kitty_esc_ok);
+
+        _ = decoder.feed(0x1b, orphan_ctx(300));
+        _ = decoder.feed(']', orphan_ctx(300));
+        _ = decoder.flushPendingControlString(300, true);
+        try std.testing.expect(decoder.feed(0x1b, orphan_ctx(320)).event == null);
+        const bare_esc = decoder.flushWithOrphan(350, 30, false, true);
+        try std.testing.expectEqual(input_action.Action.escape, bare_esc.event.?.action.action);
     }
 }
