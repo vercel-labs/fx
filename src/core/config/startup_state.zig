@@ -2407,7 +2407,7 @@ test "loadSavedPermissionMode drops yolo when global or workspace permission is 
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = bad_plural });
     try std.testing.expect((try loadSavedPermissionMode(alloc, home, ws)) != .yolo);
 
-    const bad_ws = try std.fmt.allocPrint(alloc, "{{\"permission_mode\":\"yolo\",\"workspaces\":{{\"{s}\":{{\"permission\":\"bad\"}}}}}}", .{ws});
+    const bad_ws = try alloc.print("{{\"permission_mode\":\"yolo\",\"workspaces\":{{\"{s}\":{{\"permission\":\"bad\"}}}}}}", .{ws});
     defer alloc.free(bad_ws);
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = bad_ws });
     try std.testing.expect((try loadSavedPermissionMode(alloc, home, ws)) != .yolo);
