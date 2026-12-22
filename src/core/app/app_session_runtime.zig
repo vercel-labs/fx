@@ -9289,6 +9289,10 @@ pub fn Runtime(comptime App: type) type {
             if (envProviderMovesResume(agent)) return null;
             var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
             defer settings.deinit(app.alloc);
+            // A connection that went away or changed fails here, before the
+            // model it would have served, so the refusal names the connection
+            // and not the model (R4.7).
+            _ = try preferences.provider.bind(settings.providers orelse .{});
             const default_model = if (comptime @hasDecl(App, "default_gateway_model")) App.default_gateway_model else "";
             return try app.alloc.dupe(u8, try config_runtime.settingsModelFor(default_model, &settings.models, preferences.provider, null));
         }

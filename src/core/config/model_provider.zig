@@ -54,6 +54,9 @@ test "a route key tells providers that name the same model apart" {
     try std.testing.expectEqual(max_route_key_bytes, widest.len);
 }
 
+/// What `ProviderId.bind` refuses a provider with.
+pub const BindError = error{ UnknownConfiguredProvider, ConfiguredProviderChanged, ConfiguredProviderRemoved };
+
 pub const ProviderId = union(enum) {
     gateway,
     codex,
@@ -105,7 +108,7 @@ pub const ProviderId = union(enum) {
 
     /// A name from a flag or settings that has no definition is unknown; a
     /// saved session's bound name whose definition is gone was removed.
-    pub fn bind(self: ProviderId, registry: configured_provider.Registry) error{ UnknownConfiguredProvider, ConfiguredProviderChanged, ConfiguredProviderRemoved }!ProviderId {
+    pub fn bind(self: ProviderId, registry: configured_provider.Registry) BindError!ProviderId {
         if (self != .configured) return self;
         const definition = registry.get(self.label()) orelse
             return if (self.configured.binding != null) error.ConfiguredProviderRemoved else error.UnknownConfiguredProvider;

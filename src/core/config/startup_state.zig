@@ -220,8 +220,12 @@ pub const StartupState = struct {
     /// The model this run takes for `provider` when no flag or environment
     /// value names one, as a new run does (`config_runtime.settingsModelFor`):
     /// the settings' model for it, else fx's own default, else the
-    /// not-selected error. Borrows the state's lists.
-    pub fn settingsModelFor(self: *const StartupState, provider: model_provider.ProviderId) config_runtime.ModelSelectionError![]const u8 {
+    /// not-selected error. The connection that serves `provider` is checked
+    /// first, so one a saved session names and that went away or changed fails
+    /// as that, not as a missing model (`RULES.md` R4.7). Borrows the state's
+    /// lists.
+    pub fn settingsModelFor(self: *const StartupState, provider: model_provider.ProviderId) (config_runtime.ModelSelectionError || model_provider.BindError)![]const u8 {
+        _ = try provider.bind(self.configured_providers);
         return config_runtime.settingsModelFor(self.default_model, &self.settings_models, provider, null);
     }
 
