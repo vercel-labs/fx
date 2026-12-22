@@ -9585,6 +9585,136 @@ test "child live authority revalidates after permission before effect" {
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
 }
 
+test "child live authority keeps the person's note with an allow across a revalidation" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall(
+        "approval-note",
+        "read_file",
+        "{\"path\":\"notes.md\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    // The person allows with a note; the check again after the parent's authority changes allows with none.
+    hooks.permission_decisions = &.{ .once, .once };
+    hooks.permission_feedback = &.{ "NOTE-MARKER-42 read only the top section", "" };
+
+    const Provider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"read_file"};
+        var ask_rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast("*"),
+            .action = .ask,
+        }};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{ .rules = &ask_rules },
+                    .grants = &.{},
+                    .permission_mode = .auto,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var provider = Provider{};
+    hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expect(provider.calls >= 2);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{"NOTE-MARKER-42 read only the top section"});
+}
+
+test "child live authority refusal after revalidation does not pass the person's note on" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall(
+        "approval-note-refused",
+        "read_file",
+        "{\"path\":\"notes.md\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{ .once, .policy_denied };
+    hooks.permission_feedback = &.{ "NOTE-MARKER-77 read only the top section", "" };
+
+    const Provider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"read_file"};
+        var ask_rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast("*"),
+            .action = .ask,
+        }};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{ .rules = &ask_rules },
+                    .grants = &.{},
+                    .permission_mode = .auto,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var provider = Provider{};
+    hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "NOTE-MARKER-77") == null);
+}
+
 test "child live authority allow to ask requires current approval before effect" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall(

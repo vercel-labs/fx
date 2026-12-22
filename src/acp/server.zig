@@ -5434,7 +5434,7 @@ fn awaitSkills(state: *ServerState) !void {
     var loaded = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
     errdefer loaded.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_skills", loaded.diagnostics);
-    try state.skills.replaceLoadedWithMods(alloc, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
+    try state.skills.replaceLoaded(alloc, loaded.dir, loaded.skills, loaded.diagnostics);
     loaded = .{};
     state.skills_load_failed = false;
 }

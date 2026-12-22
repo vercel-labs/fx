@@ -203,7 +203,6 @@ fn postCommitResolutionError(
             .manual_backup_available,
             .private_state_permissions_tightened,
             .reserved_provider_id,
-            .mod_provider_problem,
             .unsupported_proxy,
             .refused_gateway_base_url,
             => {},
@@ -350,7 +349,7 @@ pub fn Commands(comptime App: type) type {
         fn statusSnapshot(app: *App, agent: *AppAgent, preferred: ?types.CredentialSource, settings_error: ?[]const u8) !info_panel.Snapshot {
             const provider = provider_runtime.providerOf(app, agent);
             const auth = app.auth.statusSnapshot(provider, preferred);
-            const auth_help = try auth.missingHelpFor(app.alloc, .interactive, provider_runtime.configuredDefinition(app, provider));
+            const auth_help = try auth.missingHelpFor(app.alloc, .interactive);
             defer if (auth_help) |text| app.alloc.free(text);
             const fx_home = try profile_paths.activeRoot(app.alloc, io_mod.homeDir());
             defer if (fx_home) |path| app.alloc.free(path);

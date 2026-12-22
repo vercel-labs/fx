@@ -365,9 +365,9 @@ describe("macOS platform E2E list", () => {
   // On macOS CI the steps before the tests took 51 to 105 s and the native SDK
   // addon step 232 to 303 s. The pull request run plans the platform list;
   // the scheduled full run plans every root file.
-  for (const { workflowFile, onlyList } of [
-    { workflowFile: "macos.yml", onlyList: ["--only", "macos-platform-tests.json"] },
-    { workflowFile: "macos-e2e.yml", onlyList: [] as string[] },
+  for (const { workflowFile, jobName, onlyList } of [
+    { workflowFile: "pr.yml", jobName: "macos-e2e", onlyList: ["--only", "macos-platform-tests.json"] },
+    { workflowFile: "nightly.yml", jobName: "macos-e2e", onlyList: [] as string[] },
   ]) {
     test(`every macOS shard in ${workflowFile} fits its time limit with one retry of its biggest file`, () => {
       const setupSeconds = 150;
@@ -376,16 +376,14 @@ describe("macOS platform E2E list", () => {
       const workflow = Bun.YAML.parse(
         readFileSync(join(import.meta.dir, "..", "..", ".github", "workflows", workflowFile), "utf8"),
       ) as {
-        jobs: {
-          e2e: {
-            "runs-on": string;
-            "timeout-minutes": number;
-            steps: Array<{ name?: string; run?: string }>;
-            strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
-          };
-        };
+        jobs: Record<string, {
+          "runs-on": string;
+          "timeout-minutes": number;
+          steps: Array<{ name?: string; run?: string }>;
+          strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
+        }>;
       };
-      const job = workflow.jobs.e2e;
+      const job = workflow.jobs[jobName]!;
       expect(job["runs-on"]).toBe("macos-15");
       const shards = job.strategy.matrix.shard;
       expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));

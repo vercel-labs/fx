@@ -74,7 +74,7 @@ def selecting_shards(filters_by_shard: list[list[str]], namespace: str) -> list[
 
 NON_HOOK_BUILD = "zig build test-session-manager"
 HOOK_BUILD = "zig build test-session-manager (hooks)"
-CI_MESSAGE = ".github/workflows/ci.yml does not run `zig build test-other` on the unit job's other builds"
+CI_MESSAGE = ".github/workflows/pr.yml does not run `zig build test-other` on the unit job's other builds"
 BUILD_MESSAGE = "build.zig does not make `test-other` from every build of `test` that `test-fx` lacks"
 # The unit job's matrix entry for the other builds, which every fixture
 # ci.yml that should pass holds.
@@ -127,7 +127,7 @@ SHARD_BUILD = 'zig build "$step"'
 SHARD_FILTERS = '"${filters[@]}"'
 # The unit test job. Other jobs, such as the macOS compile, write the imports
 # file too, so the checks read only this one.
-UNIT_JOB = "zig_mode"
+UNIT_JOB = "unit"
 UNIT_TEST_STEP = "      - name: Test\n"
 LIVE_JOB = "e2e_acp_live"
 SHARD_CHECK = "python3 -m scripts.unit_test_shards check"
@@ -215,13 +215,16 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
         # matrix of only the other builds would match and run none of them.
         found.append(f"UNIT_SHARD_COUNT is {count}, not at least 1")
     else:
-        indexes = re.findall(r"^          - shard: (\d+)$", ci, re.MULTILINE)
-        if indexes != [str(i) for i in range(count)]:
-            found.append(f"runs shards {indexes}, not every one of {count}")
+        unit_body = workflow_job(ci, UNIT_JOB)
+        indexes = re.findall(r"^          - (?:shard: (\d+)|\{shard: (\d+),)", unit_body, re.MULTILINE)
+        found_indexes = [a or b for a, b in indexes]
+        if found_indexes != [str(i) for i in range(count)]:
+            found.append(f"runs shards {found_indexes}, not every one of {count}")
     return found
 
 
-MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
+MACOS_YML = REPO_ROOT / ".github" / "workflows" / "pr.yml"
+MACOS_UNIT_JOB = "macos-unit"
 MACOS_FILTERS = 'python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"'
 MACOS_SIGNING = "python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos"
 MACOS_RUN_STEP = "      - name: Run unit tests\n"
@@ -231,7 +234,7 @@ MACOS_SIGNING_GATE = "        if: matrix.shard == 0\n"
 
 def macos_unit_shards(workflow: str) -> list[tuple[int, str]]:
     """Each (index, label) of the macOS unit job's matrix, in order."""
-    job = workflow_job(without_yaml_comments(workflow), "unit")
+    job = workflow_job(without_yaml_comments(workflow), MACOS_UNIT_JOB)
     return [(int(index), label) for index, label in re.findall(r'(?m)^          - shard: (\d+)\n            label: "([^"]*)"$', job)]
 
 
@@ -246,7 +249,7 @@ def macos_unit_problems(workflow: str) -> list[str]:
     """What the macOS workflow lacks to run fx's unit tests in shards by the
     rules Linux follows, with `#` comments removed. An empty list means it has
     all of them."""
-    job = workflow_job(without_yaml_comments(workflow), "unit")
+    job = workflow_job(without_yaml_comments(workflow), MACOS_UNIT_JOB)
     found = []
     entries = macos_unit_shards(workflow)
     count = len(entries)
@@ -287,19 +290,20 @@ TSAN_OTHER_ENTRY = ("other", "other builds")
 
 
 def tsan_shard_count(workflow: str) -> int | None:
-    """The UNIT_SHARD_COUNT that the ThreadSanitizer workflow's top-level `env`
-    sets, with `#` comments removed, or None when it sets none."""
-    text = without_yaml_comments(workflow)
-    if header_line("", "env").search(text) is None:
-        return None
-    count = re.search(r"(?m)^  UNIT_SHARD_COUNT: (\d+)$", top_level_block(text, "env"))
+    """The UNIT_SHARD_COUNT that the ThreadSanitizer job's `env` sets,
+    with `#` comments removed, or None when it sets none."""
+    job = workflow_job(without_yaml_comments(workflow), TSAN_JOB)
+    count = re.search(r"(?m)^      UNIT_SHARD_COUNT: (\d+)$", job)
     return int(count.group(1)) if count else None
 
 
 def tsan_matrix(workflow: str) -> list[tuple[str, str]]:
     """Each (shard, label) of the ThreadSanitizer job's matrix, in order."""
     job = workflow_job(without_yaml_comments(workflow), TSAN_JOB)
-    return re.findall(r'(?m)^          - shard: (\S+)\n            label: "([^"]*)"$', job)
+    flow = re.findall(r'(?m)^          - \{shard: (\S+), label: "([^"]*)"\}$', job)
+    if flow:
+        return flow
+    return re.findall(r'(?m)^          - (?:shard|id): (\S+)\n            label: "([^"]*)"$', job)
 
 
 def tsan_unit_problems(workflow: str) -> list[str]:
@@ -706,21 +710,21 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("outside its list (line 3): ", found[0])
 
     def test_each_unit_shard_writes_the_imports_file_before_it_builds(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         write, build = write_and_build_offsets(ci)
         self.assertNotEqual(-1, write)
         self.assertNotEqual(-1, build)
         self.assertLess(write, build)
 
     def test_a_commented_out_write_or_build_line_does_not_count(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         for line in (IMPORTS_WRITE, SHARD_BUILD):
             with self.subTest(line=line):
                 write, build = write_and_build_offsets(with_unit_job_line_commented(ci, line))
                 self.assertEqual(-1, write if line == IMPORTS_WRITE else build)
 
     def test_another_job_that_writes_the_imports_file_does_not_count(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         self.assertGreater(ci.count(IMPORTS_WRITE), 1)
         write, _ = write_and_build_offsets(with_unit_job_line_commented(ci, IMPORTS_WRITE))
         self.assertEqual(-1, write)
@@ -734,7 +738,7 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual(-1, build)
 
     def test_a_trailing_comment_after_a_test_step_anchor_still_counts(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         for anchor in (f"  {UNIT_JOB}:\n", UNIT_TEST_STEP):
             with self.subTest(anchor=anchor):
                 write, build = write_and_build_offsets(ci.replace(anchor, anchor[:-1] + "  # note\n", 1))
@@ -774,18 +778,15 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertEqual(0, check.returncode, check.stderr)
 
     def test_every_unit_cache_key_names_a_shard_main_saves(self) -> None:
-        # On main, setup-zig restores only its exact key, and main saves only
-        # the shard keys, so a bare ci-unit-ReleaseSafe key always misses there.
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         count = int(re.search(r"UNIT_SHARD_COUNT: (\d+)", without_yaml_comments(ci)).group(1))
-        saved = {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
+        saved = {f"pr-unit-ReleaseSafe-{i}" for i in range(count)} | {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
         self.assertEqual([], unsaved_unit_cache_keys(REPO_ROOT / ".github" / "workflows", saved))
         # Quotes or a trailing comment must not hide a key.
         for written in ('"ci-unit-ReleaseSafe"', "'ci-unit-ReleaseSafe'", "ci-unit-ReleaseSafe  # old"):
             with self.subTest(written=written):
                 self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(f"        with:\n          cache-key: {written}\n"))
         self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
-        self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
 
     def test_reading_unit_cache_keys_is_linear_on_blank_lines(self) -> None:
         # An indent that may cross lines retries every later blank line from
@@ -835,15 +836,19 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertIn(f"{namespace}.zig, which has no named tests", found[0])
 
     def test_ci_runs_each_shard_and_the_check(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         self.assertEqual([], shard_run_problems(ci, LIST.read_text(encoding="utf-8")))
 
     def test_a_commented_out_ci_line_does_not_run_the_shards_or_the_check(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
-        for needle in ("< scripts/tests/ci_modules.txt", SHARD_CHECK, "- shard: 1"):
+        for needle in ("'NR % 4 == part % 4' scripts/tests/ci_modules.txt", SHARD_CHECK):
             with self.subTest(needle=needle):
-                self.assertNotEqual([], shard_run_problems(with_line_commented(ci, needle), listed))
+                broken = with_line_commented(ci, needle)
+                self.assertNotEqual([], shard_run_problems(broken, listed))
+        with self.subTest(needle='- {shard: 1, label: "2/8"}'):
+            broken = with_unit_job_line_commented(ci, '- {shard: 1, label: "2/8"}')
+            self.assertNotEqual([], shard_run_problems(broken, listed))
         # This module's line in the list, commented out.
         self.assertNotEqual([], shard_run_problems(ci, with_line_commented(listed, "scripts.tests.test_unit_test_shards")))
         with self.subTest(dropped=SHARD_FILTERS):
@@ -853,7 +858,7 @@ class UnitTestShardTests(unittest.TestCase):
             self.assertNotEqual([], shard_run_problems(unfiltered, listed))
 
     def test_a_unit_job_without_its_test_step_is_a_problem(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
         start, end = workflow_job_span(ci, UNIT_JOB)
         renamed = ci[:start] + ci[start:end].replace(UNIT_TEST_STEP, "      - name: Unit tests\n", 1) + ci[end:]
@@ -863,9 +868,7 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertIn(f"the {UNIT_JOB} job has no Test step", shard_run_problems(broken, listed))
 
     def test_a_deeper_test_step_line_does_not_stand_for_a_renamed_test_step(self) -> None:
-        # With the real step renamed, a deeper `- name: Test` line, as in a
-        # block scalar, does not match and hide it.
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
         start, end = workflow_job_span(ci, UNIT_JOB)
         for decoy in ("  " + UNIT_TEST_STEP, "    " + UNIT_TEST_STEP):
@@ -876,22 +879,22 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertIn(f"the {UNIT_JOB} job has no Test step", shard_run_problems(broken, listed))
 
     def test_a_trailing_comment_on_a_shard_line_still_counts(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
-        self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1), listed))
+        self.assertEqual([], shard_run_problems(ci.replace('          - {shard: 0, label: "1/8"}\n', '          - {shard: 0, label: "1/8"} # first\n', 1), listed))
 
     def test_a_zero_ci_shard_count_is_a_problem(self) -> None:
-        # With no shards, a matrix of only the other builds must not match,
-        # or fx's own tests would run nowhere.
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci = shards.PR_YML.read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
-        self.assertEqual(1, ci.count("UNIT_SHARD_COUNT: 3"))
-        zero = ci.replace("UNIT_SHARD_COUNT: 3", "UNIT_SHARD_COUNT: 0")
-        only_other = zero
-        for index in range(3):
-            shard = f'          - shard: {index}\n            label: "{index + 1}/3"\n'
-            self.assertEqual(1, only_other.count(shard), shard)
-            only_other = only_other.replace(shard, "")
+        self.assertEqual(1, ci.count("  UNIT_SHARD_COUNT: 8\n"))
+        zero = ci.replace("  UNIT_SHARD_COUNT: 8\n", "  UNIT_SHARD_COUNT: 0\n", 1)
+        start, end = workflow_job_span(zero, UNIT_JOB)
+        unit_body = zero[start:end]
+        for index in range(8):
+            shard = f'          - {{shard: {index}, label: "{index + 1}/8"}}\n'
+            self.assertEqual(1, unit_body.count(shard), shard)
+            unit_body = unit_body.replace(shard, "")
+        only_other = zero[:start] + unit_body + zero[end:]
         for name, broken in (("only the other builds", only_other), ("beside the real matrix", zero)):
             with self.subTest(name):
                 self.assertEqual(["UNIT_SHARD_COUNT is 0, not at least 1"], shard_run_problems(broken, listed))
@@ -919,6 +922,8 @@ class UnitTestShardTests(unittest.TestCase):
 
     def test_a_broken_macos_shard_line_is_found(self) -> None:
         workflow = MACOS_YML.read_text(encoding="utf-8")
+        start, end = workflow_job_span(workflow, MACOS_UNIT_JOB)
+        job = workflow[start:end]
         for needle in (
             "- shard: 1\n",
             IMPORTS_WRITE,
@@ -928,18 +933,19 @@ class UnitTestShardTests(unittest.TestCase):
             "if: matrix.shard == 0",
         ):
             with self.subTest(needle=needle):
-                self.assertNotEqual([], macos_unit_problems(with_line_commented(workflow, needle)))
+                broken = workflow[:start] + with_line_commented(job, needle) + workflow[end:]
+                self.assertNotEqual([], macos_unit_problems(broken))
         with self.subTest(dropped=SHARD_FILTERS):
-            unfiltered = workflow.replace(f" {SHARD_FILTERS}", "", 1)
+            unfiltered = workflow[:start] + job.replace(f" {SHARD_FILTERS}", "", 1) + workflow[end:]
             self.assertNotEqual(workflow, unfiltered)
             self.assertNotEqual([], macos_unit_problems(unfiltered))
-        relabeled = workflow.replace('label: "2/4"', 'label: "2/3"', 1)
+        relabeled = workflow[:start] + job.replace('label: "2/4"', 'label: "2/3"', 1) + workflow[end:]
         self.assertNotEqual(workflow, relabeled)
         self.assertNotEqual([], macos_unit_problems(relabeled))
 
     def test_a_deeper_run_step_line_does_not_stand_for_a_renamed_macos_run_step(self) -> None:
         workflow = MACOS_YML.read_text(encoding="utf-8")
-        start, end = workflow_job_span(workflow, "unit")
+        start, end = workflow_job_span(workflow, MACOS_UNIT_JOB)
         for decoy in ("  " + MACOS_RUN_STEP, "    " + MACOS_RUN_STEP):
             with self.subTest(decoy=decoy):
                 job = workflow[start:end].replace(MACOS_RUN_STEP, decoy + "      - name: Unit tests\n", 1)
@@ -948,11 +954,8 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertIn("does not write the imports file before the shard build", macos_unit_problems(broken))
 
     def test_a_deeper_signing_step_line_does_not_stand_for_a_signing_step_on_every_shard(self) -> None:
-        # The signing step's pattern is anchored, so a deeper copy, as in a
-        # block scalar, does not hide a real signing step that runs on every
-        # shard.
         workflow = MACOS_YML.read_text(encoding="utf-8")
-        start, end = workflow_job_span(workflow, "unit")
+        start, end = workflow_job_span(workflow, MACOS_UNIT_JOB)
         decoy = "  " + MACOS_SIGNING_STEP + MACOS_SIGNING_GATE + "        run: echo\n"
         job = workflow[start:end].replace(MACOS_SIGNING_STEP + MACOS_SIGNING_GATE, decoy + MACOS_SIGNING_STEP, 1)
         broken = workflow[:start] + job + workflow[end:]
@@ -960,24 +963,18 @@ class UnitTestShardTests(unittest.TestCase):
         self.assertIn("does not run the signing tests once, on shard 0", macos_unit_problems(broken))
 
     def test_the_macos_check_requires_every_unit_shard(self) -> None:
-        # A matrix job's result is success only when every shard succeeds.
-        summary = workflow_job(without_yaml_comments(MACOS_YML.read_text(encoding="utf-8")), "macos")
-        needs = re.search(r"(?m)^    needs: \[([^\]]*)\]$", summary)
-        self.assertIsNotNone(needs)
-        assert needs is not None
-        self.assertIn("unit", [name.strip() for name in needs.group(1).split(",")])
-        self.assertIn("UNIT_RESULT: ${{ needs.unit.result }}\n", summary)
-        self.assertIn('test "$UNIT_RESULT" = success\n', summary)
+        summary = workflow_job(without_yaml_comments(MACOS_YML.read_text(encoding="utf-8")), "ci")
+        self.assertIn("      - macos-unit\n", summary)
+        self.assertIn("python3 -m scripts.ci_gate", summary)
 
     def test_a_commented_out_live_cache_key_does_not_count(self) -> None:
-        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        start, end = workflow_job_span(ci, LIVE_JOB)
-        commented = ci[:start] + ci[start:end].replace(
-            "          cache-key: ci-build-ReleaseSafe\n", "          # cache-key: ci-build-ReleaseSafe\n", 1
-        ) + ci[end:]
-        self.assertNotEqual(ci, commented)
-        self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
-        self.assertNotIn("cache-key: ci-build-ReleaseSafe\n", live_section(commented))
+        ci = (
+            f"jobs:\n  {LIVE_JOB}:\n    steps:\n      - uses: ./.github/actions/setup-zig\n"
+            "        with:\n          cache-key: pr-build-ReleaseSafe\n      - run: zig build\n"
+        )
+        commented = ci.replace("          cache-key: pr-build-ReleaseSafe\n", "          # cache-key: pr-build-ReleaseSafe\n", 1)
+        self.assertIn("cache-key: pr-build-ReleaseSafe\n", live_section(ci))
+        self.assertNotIn("cache-key: pr-build-ReleaseSafe\n", live_section(commented))
 
     def test_the_live_section_is_read_only_from_the_live_job(self) -> None:
         job = (
@@ -1032,7 +1029,7 @@ class UnitTestShardTests(unittest.TestCase):
             root = pathlib.Path(tmp)
             src = fake_src(root, {"core/mcp/mcp_json": 3})
             build_zig = zig_text.read(REPO_ROOT / "build.zig")
-            ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            ci_yml = shards.PR_YML.read_text(encoding="utf-8")
             found = shards.outside_problems(
                 {"core/mcp/mcp_json": "nothing: no file imports it"},
                 src=src,
@@ -1542,8 +1539,9 @@ class UnitTestTimeoutTests(unittest.TestCase):
 
     def test_the_workflows_pass_one_timeout_to_every_unit_test_command(self) -> None:
         self.assertEqual([], shards.timeout_problems())
-        ci = shards._without_comments(shards.CI_YML.read_text(encoding="utf-8"), shards._YAML_COMMENT)
-        self.assertEqual(['"$step"', "test-other"], sorted(step for step, _ in shards.unit_test_commands(ci)))
+        ci = shards._without_comments(shards.PR_YML.read_text(encoding="utf-8"), shards._YAML_COMMENT)
+        self.assertIn('"$step"', {step for step, _ in shards.unit_test_commands(ci)})
+        self.assertIn("test-other", {step for step, _ in shards.unit_test_commands(ci)})
 
     def test_the_other_builds_without_a_timeout_fail(self) -> None:
         other = self.OTHER.replace(" --test-timeout 300s", "")
@@ -1553,18 +1551,18 @@ class UnitTestTimeoutTests(unittest.TestCase):
         self.assertIn("passes no --test-timeout", found[0])
 
     def test_the_real_ci_yml_without_the_other_builds_timeout_fails(self) -> None:
-        text = shards.CI_YML.read_text(encoding="utf-8")
+        text = shards.PR_YML.read_text(encoding="utf-8")
         line = next(line for line in text.splitlines() if "zig build test-other" in line and "--test-timeout" in line)
-        found = shards.timeout_problems({"ci.yml": text.replace(line, line.replace(" --test-timeout 300s", ""))})
+        found = shards.timeout_problems({"pr.yml": text.replace(line, line.replace(" --test-timeout 300s", ""), 1)})
         self.assertEqual(1, len(found))
         self.assertIn("zig build test-other", found[0])
 
     def test_the_real_tsan_yml_runs_both_steps_and_fails_without_a_shard_timeout(self) -> None:
-        text = shards.TSAN_YML.read_text(encoding="utf-8")
+        text = shards.NIGHTLY_YML.read_text(encoding="utf-8")
         tsan = shards._without_comments(text, shards._YAML_COMMENT)
         self.assertEqual(['"$step"', "test-other"], sorted(step for step, _ in shards.unit_test_commands(tsan)))
         line = next(line for line in text.splitlines() if 'zig build "$step"' in line and "--test-timeout" in line)
-        found = shards.timeout_problems({"tsan.yml": text.replace(line, line.replace(" --test-timeout 300s", ""))})
+        found = shards.timeout_problems({"nightly.yml": text.replace(line, line.replace(" --test-timeout 300s", ""), 1)})
         self.assertEqual(1, len(found))
         self.assertIn('zig build "$step"', found[0])
 
@@ -1598,12 +1596,12 @@ class UnitTestTimeoutTests(unittest.TestCase):
 
 
 class OtherBuildsCiTests(unittest.TestCase):
-    """ci.yml must run `zig build test-other` itself, in the `other` branch of
+    """pr.yml must run `zig build test-other` itself, in the `other` branch of
     the unit job, whose matrix keeps the `other` entry."""
 
-    CI = shards.CI_YML.read_text(encoding="utf-8")
+    CI = shards.PR_YML.read_text(encoding="utf-8")
     OTHER_LINE = next(line for line in CI.splitlines() if "zig build test-other " in line and "timeout" in line)
-    MATRIX_MESSAGE = '.github/workflows/ci.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix'
+    MATRIX_MESSAGE = '.github/workflows/pr.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix'
 
     def outside(self, ci_yml: str) -> list[str]:
         return shards.outside_problems({}, ci_yml_text=ci_yml)
@@ -1631,15 +1629,18 @@ class OtherBuildsCiTests(unittest.TestCase):
         self.assertEqual([], self.outside(ci_yml))
 
     def test_removing_the_other_matrix_entry_fails(self) -> None:
-        entry = '          - shard: other\n            label: "other builds"\n'
-        self.assertIn(entry, self.CI)
-        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI.replace(entry, "")))
-        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI.replace(entry, entry.replace("other builds", "other"))))
-        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI.replace(entry, "          # - shard: other\n          #   label: \"other builds\"\n")))
+        entry = '          - {shard: other, label: "other builds"}\n'
+        start, end = workflow_job_span(self.CI, UNIT_JOB)
+        unit_body = self.CI[start:end]
+        self.assertIn(entry, unit_body)
+        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI[:start] + unit_body.replace(entry, "", 1) + self.CI[end:]))
+        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI[:start] + unit_body.replace(entry, entry.replace("other builds", "other"), 1) + self.CI[end:]))
+        self.assertEqual([self.MATRIX_MESSAGE], self.outside(self.CI[:start] + unit_body.replace(entry, "          # - {shard: other, label: \"other builds\"}\n", 1) + self.CI[end:]))
 
     def test_the_other_entry_must_be_in_the_unit_job(self) -> None:
-        entry = '          - shard: other\n            label: "other builds"\n'
-        moved = self.CI.replace(entry, "") + "  elsewhere:\n    strategy:\n      matrix:\n        include:\n" + entry
+        entry = '          - {shard: other, label: "other builds"}\n'
+        start, end = workflow_job_span(self.CI, UNIT_JOB)
+        moved = self.CI[:start] + self.CI[start:end].replace(entry, "", 1) + self.CI[end:] + "  elsewhere:\n    strategy:\n      matrix:\n        include:\n" + entry
         self.assertEqual([self.MATRIX_MESSAGE], self.outside(moved))
 
     def test_the_timeout_guard_reads_the_step_after_options(self) -> None:
@@ -1659,42 +1660,34 @@ class OtherBuildsCiTests(unittest.TestCase):
 
 
 class TsanWorkflowTests(unittest.TestCase):
-    """The nightly ThreadSanitizer workflow runs every unit test once, in the
-    shards the CI unit shards' plan makes and in the other builds, and its
-    Summarize races step writes the whole summary whatever the log holds."""
+    """The ThreadSanitizer job in pr.yml runs every unit test once, in 13
+    shards (splitting ui/resize_tests across 4) and in the other builds, and
+    its Summarize races step writes the whole summary whatever the log holds."""
 
-    TSAN = shards.TSAN_YML.read_text(encoding="utf-8")
-    # A step with no `shell:` runs as `bash -e {0}`. With `shell: bash` it runs
-    # as `bash --noprofile --norc -eo pipefail {0}`, where a command that fails
-    # inside a pipeline fails the step too.
+    TSAN = "jobs:\n  tsan:\n" + workflow_job(shards.PR_YML.read_text(encoding="utf-8"), TSAN_JOB)
     SHELLS = (("bash", "-e"), ("bash", "--noprofile", "--norc", "-eo", "pipefail"))
-    # A report that the step's time limit cut off before its SUMMARY line.
     CUT_REPORT = "==================\nWARNING: ThreadSanitizer: data race (pid=7)\n  Write of size 8 at 0x7b0400000010 by thread T1:\n"
 
     def test_the_real_tsan_yml_runs_every_shard_and_the_other_builds(self) -> None:
         self.assertEqual([], tsan_unit_problems(self.TSAN))
-        self.assertEqual(4, tsan_shard_count(self.TSAN))
+        self.assertEqual(13, tsan_shard_count(self.TSAN))
 
     def test_every_test_is_in_exactly_one_tsan_shard(self) -> None:
-        # The name-level proof that `unit_test_shards check` gives Linux's
-        # count, for the count of the ThreadSanitizer shards, in the plan that
-        # the weights make, as `filters` deals it.
         count = tsan_shard_count(self.TSAN)
         assert count is not None
         names = shards.test_names()
         files = {namespace: len(found) for namespace, found in names.items()}
-        self.assertEqual([], shards.problems(files, count, names, shards.read_weights()))
-        # A count the matrix could still match, but too large for the groups,
-        # leaves a shard with no tests.
+        splits = shards.parse_splits(["ui/resize_tests:4"])
+        self.assertEqual([], shards.problems(files, count, names, shards.read_weights(), splits))
         groups = len({shards.group_of(namespace) for namespace in files})
         found = shards.problems(files, groups + 1, names, shards.read_weights())
         self.assertIn(f"shard {groups} has no tests", found)
 
     def test_a_missing_tsan_shard_line_is_found(self) -> None:
         cases = {
-            "- shard: 1\n": "the matrix is",
-            "- shard: other\n": "the matrix is",
-            "UNIT_SHARD_COUNT: 4": "does not set UNIT_SHARD_COUNT",
+            '{shard: 1, label: "2/13"}': "the matrix is",
+            '{shard: other, label: "other builds"}': "the matrix is",
+            "UNIT_SHARD_COUNT: 13": "does not set UNIT_SHARD_COUNT",
             "UNIT_SHARD: ${{ matrix.shard }}": "does not take UNIT_SHARD from the matrix",
             "zig build test-other -Doptimize": "does not run `zig build test-other`",
             TSAN_FILTERS: f"does not run {TSAN_FILTERS!r}",
@@ -1713,10 +1706,10 @@ class TsanWorkflowTests(unittest.TestCase):
         return text.replace(old, new)
 
     def without_tsan_shards(self, text: str) -> str:
-        """`text` with the four numbered shards removed from the matrix, so
+        """`text` with the numbered shards removed from the matrix, so
         only the other builds stay."""
-        for index in range(4):
-            text = self.replaced(text, f'          - shard: {index}\n            label: "{index + 1}/4"\n', "")
+        for index in range(13):
+            text = self.replaced(text, f'          - {{shard: {index}, label: "{index + 1}/13"}}\n', "")
         self.assertEqual([TSAN_OTHER_ENTRY], tsan_matrix(text))
         return text
 
@@ -1724,15 +1717,13 @@ class TsanWorkflowTests(unittest.TestCase):
         build = next(line for line in self.TSAN.splitlines(keepends=True) if SHARD_BUILD in line)
         write = next(line for line in self.TSAN.splitlines(keepends=True) if IMPORTS_WRITE in line)
         cases = {
-            "a count the matrix does not match": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 5"), "the matrix is"),
-            # No shards and a matrix of only the other builds must not match,
-            # or fx's own tests would run nowhere.
+            "a count the matrix does not match": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 13", "UNIT_SHARD_COUNT: 14"), "the matrix is"),
             "no shards and only the other builds": (
-                self.replaced(self.without_tsan_shards(self.TSAN), "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 0"),
+                self.replaced(self.without_tsan_shards(self.TSAN), "UNIT_SHARD_COUNT: 13", "UNIT_SHARD_COUNT: 0"),
                 "UNIT_SHARD_COUNT is 0, not at least 1",
             ),
-            "no shards beside the real matrix": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 0"), "UNIT_SHARD_COUNT is 0, not at least 1"),
-            "a label for another count": (self.replaced(self.TSAN, 'label: "2/4"', 'label: "2/3"'), "the matrix is"),
+            "no shards beside the real matrix": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 13", "UNIT_SHARD_COUNT: 0"), "UNIT_SHARD_COUNT is 0, not at least 1"),
+            "a label for another count": (self.replaced(self.TSAN, 'label: "2/13"', 'label: "2/12"'), "the matrix is"),
             "the other builds labeled another way": (self.replaced(self.TSAN, 'label: "other builds"', 'label: "other"'), "the matrix is"),
             "another step in the other builds' branch": (
                 self.replaced(self.TSAN, "zig build test-other -Doptimize", "zig build test-fx -Doptimize"),

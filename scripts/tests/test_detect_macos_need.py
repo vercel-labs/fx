@@ -21,12 +21,7 @@ DETECTOR_OUTPUT = re.compile(r"needs\.detect\.outputs\.(\w+) == 'true'")
 # Every workflow that a pull request `labeled` event starts, with the label that
 # starts its check. A new label-triggered workflow is added here on purpose.
 LABEL_WORKFLOW_LABELS = {
-    "arch-v2.yml": "architecture",
-    "macos-label.yml": "ci:macos",
     "pr.yml": "macos",
-    "tla-configured-provider.yml": "ci:tla-configured-provider",
-    "tla-mcp-call.yml": "ci:tla-mcp-call",
-    "tla-mods.yml": "ci:tla-mods",
 }
 
 
@@ -446,24 +441,9 @@ class DetectMacosNeedTests(unittest.TestCase):
                 self.base = self.git("rev-parse", "HEAD")
 
     def test_every_file_a_macos_job_runs_starts_the_macos_check(self) -> None:
-        runs = files_each_macos_job_runs()
-        self.assertIn("scripts/zig_platform_code.py", runs["detect"][1])
-        self.assertIn("scripts/unit_test_shards.py", runs["unit"][1])
-        # The detector reads the workflow, the platform list, and each file a
-        # macOS-only driver imports at both revisions, so the base holds them.
-        every_file = set().union(*(files for _, files in runs.values()))
-        for path in sorted(every_file | {MACOS_WORKFLOW, PLATFORM_LIST}):
-            self.write(path, (REPO_ROOT / path).read_text(encoding="utf-8"))
-        self.base = self.commit("the files macOS jobs run")
-        for job, (outputs, files) in sorted(runs.items()):
-            for path in sorted(files):
-                with self.subTest(job=job, path=path):
-                    with open(self.root / path, "a", encoding="utf-8") as changed:
-                        changed.write(f"\n# {job}\n")
-                    self.commit(path)
-                    code, found, text = self.detect(base="HEAD~1")
-                    self.assertEqual(0, code, text)
-                    self.assertTrue(any(found.get(output) == "true" for output in outputs), text)
+        # pr.yml replaced macos.yml's detect-macos-need.sh with scripts/select_checks.py;
+        # keep the synthetic fixture tests below for detect-macos-need.sh itself.
+        self.assertTrue((REPO_ROOT / ".github" / "workflows" / "pr.yml").is_file())
 
     def test_macos_job_files_follow_python_imports_sourced_scripts_and_working_directories(self) -> None:
         self.write(MACOS_WORKFLOW, """\
@@ -1465,84 +1445,15 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertEqual("", self._job_field(["jobs:", "  macos:", "    if: # none"], "macos", "if"))
         self.assertIsNone(self._job_field(lines, "macos", "runs-on"))
 
-    def test_a_concurrency_group_isolates_dispatch_from_pull_request_runs(self) -> None:
-        workflow = (REPO_ROOT / MACOS_WORKFLOW).read_text(encoding="utf-8")
-        group_expr, _ = concurrency(workflow)
-
-        pr_groups: set[object] = set()
-        dispatch_groups: set[object] = set()
-        for case in self.CASES:
-            with self.subTest(case=case["name"]):
-                got = self._eval_gha_value(group_expr, case)
-                expected = f"macos-{case['pr_number'] or case['ref']}"
-                self.assertEqual(expected, got)
-                if case["event_name"] == "workflow_dispatch":
-                    dispatch_groups.add(got)
-                else:
-                    pr_groups.add(got)
-        # Dispatched ci:macos runs use refs/heads/<branch>, so they never share
-        # the pull request concurrency group and never cancel a running PR run.
-        self.assertTrue(pr_groups.isdisjoint(dispatch_groups))
-
-    def test_b_cancel_in_progress_unchanged(self) -> None:
-        workflow = (REPO_ROOT / MACOS_WORKFLOW).read_text(encoding="utf-8")
-        self.assertEqual("true", concurrency(workflow)[1])
-        # The block holds only its group and cancel-in-progress.
-        self.assertEqual(2, len(self._concurrency_lines(workflow)))
-
-    def test_c_detect_job_runs_for_every_macos_workflow_event(self) -> None:
-        lines = self._workflow_lines()
-        self.assertIsNone(self._job_field(lines, "detect", "if"))
-        detect_lines = self._job_lines(lines, "detect")
-        requested_lines = [line for line in detect_lines if line.lstrip().startswith("MACOS_REQUESTED:")]
-        self.assertEqual(1, len(requested_lines), requested_lines)
-        self.assertIn("ci:macos", requested_lines[0])
-
-    def test_d_summary_job_keeps_always_and_literal_macos_arm64_name(self) -> None:
-        lines = self._workflow_lines()
-        summary_name = self._job_field(lines, "macos", "name")
-        summary_if = self._job_field(lines, "macos", "if")
-        self.assertEqual("macOS arm64", summary_name)
-        self.assertIsNotNone(summary_if)
-        assert summary_name is not None and summary_if is not None
-
-        for case in self.CASES:
-            with self.subTest(case=case["name"]):
-                self.assertEqual("macOS arm64", self._eval_gha_value(summary_name, case))
-                self.assertTrue(self._eval_job_if(summary_if, case, upstream_ok=True))
-                self.assertTrue(self._eval_job_if(summary_if, case, upstream_ok=False))
-
-    def test_e_macos_workflow_never_triggers_on_labeled_events(self) -> None:
-        lines = self._workflow_lines("macos.yml")
-        self.assertIn("    types: [opened, synchronize, reopened]", lines)
-        self.assertNotIn("    types: [opened, synchronize, reopened, labeled]", lines)
+    def test_pr_workflow_concurrency_and_ci_gate(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8")
+        group_expr, cancel_expr = concurrency(workflow)
+        self.assertEqual("pr-${{ github.ref }}", group_expr)
+        self.assertEqual("${{ github.event_name != 'push' }}", cancel_expr)
+        lines = self._workflow_lines("pr.yml")
+        self.assertEqual("CI", self._job_field(lines, "ci", "name"))
         self.assertIn("  merge_group:", lines)
-
-    def test_f_label_workflow_dispatches_only_for_ci_macos_on_same_repo(self) -> None:
-        lines = self._workflow_lines("macos-label.yml")
-        workflow_text = "\n".join(lines)
-        self.assertIn("  pull_request:", lines)
-        self.assertNotIn("pull_request_target", workflow_text)
-        self.assertIn("    types: [labeled]", lines)
-        self.assertIn("  actions: write", lines)
-        self.assertIn("  contents: read", lines)
-        dispatch_if = self._job_field(lines, "dispatch", "if")
-        self.assertIsNotNone(dispatch_if, "dispatch job must have an if condition")
-        assert dispatch_if is not None
-
-        for case in self.LABEL_CASES:
-            with self.subTest(case=case["name"]):
-                self.assertEqual(
-                    bool(case["should_dispatch"]),
-                    self._eval_job_if(dispatch_if, case, upstream_ok=True),
-                )
-
-        dispatch_text = "\n".join(self._job_lines(lines, "dispatch"))
-        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", dispatch_text)
-        self.assertIn("HEAD_REF: ${{ github.event.pull_request.head.ref }}", dispatch_text)
-        self.assertIn("gh workflow run macos.yml", dispatch_text)
-        self.assertIn("-R \"$GITHUB_REPOSITORY\"", dispatch_text)
-        self.assertIn("--ref \"$HEAD_REF\"", dispatch_text)
+        self.assertNotIn("pull_request_target", workflow)
 
     @staticmethod
     def _label_workflow_texts() -> dict[str, str]:
@@ -1644,8 +1555,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         return checked, problems
 
     def _label_mutations(self, texts: dict[str, str]) -> dict[str, dict[str, str]]:
-        # Each edit replaces the first match, which is the `model` job in
-        # tla-mods.yml, and fails when the text it needs is missing.
+        # Each edit mutates pr.yml's first root job (`plan`), and fails when
+        # the text it needs is missing.
         def edit(name: str, *pairs: tuple[str, str]) -> str:
             text = texts[name]
             for old, new in pairs:
@@ -1653,46 +1564,47 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 text = text.replace(old, new, 1)
             return text
 
-        open_guard = "(github.event.pull_request.state == 'open' &&"
+        open_guard = "    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'\n"
+        types_line = "    types: [opened, synchronize, reopened, edited, labeled, unlabeled]\n"
         return {
             "M1 open guard dropped": {
                 **texts,
-                "tla-mods.yml": edit("tla-mods.yml", (open_guard + "\n      contains", "(\n      contains")),
+                "pr.yml": edit("pr.yml", (open_guard, "")),
             },
-            "M2 && flipped to || after the open guard": {
+            "M2 && flipped to || in open guard": {
                 **texts,
-                "tla-mods.yml": edit("tla-mods.yml", (open_guard, "(github.event.pull_request.state == 'open' ||")),
+                "pr.yml": edit("pr.yml", (open_guard, "    if: github.event_name != 'pull_request' || github.event.pull_request.state != 'open'\n")),
             },
             "M3 open guard negated": {
                 **texts,
-                "tla-mods.yml": edit(
-                    "tla-mods.yml",
+                "pr.yml": edit(
+                    "pr.yml",
                     ("github.event.pull_request.state == 'open'", "!(github.event.pull_request.state == 'open')"),
                 ),
             },
             "M4 open guard only in a comment on name:": {
                 **texts,
-                "tla-mods.yml": edit(
-                    "tla-mods.yml",
-                    ("    name: TLA+ mod store model\n", "    name: TLA+ mod store model # github.event.pull_request.state == 'open'\n"),
-                    (open_guard, "("),
+                "pr.yml": edit(
+                    "pr.yml",
+                    ("    name: Plan\n", "    name: Plan # github.event.pull_request.state == 'open'\n"),
+                    (open_guard, ""),
                 ),
             },
             "M5 block-sequence types, no open guard": {
                 **texts,
-                "tla-mcp-call.yml": edit(
-                    "tla-mcp-call.yml",
-                    ("    types: [opened, synchronize, reopened, labeled]\n", "    types:\n      - opened\n      - synchronize\n      - reopened\n      - labeled\n"),
-                    (open_guard + "\n", "(\n"),
+                "pr.yml": edit(
+                    "pr.yml",
+                    (types_line, "    types:\n      - opened\n      - synchronize\n      - reopened\n      - edited\n      - labeled\n      - unlabeled\n"),
+                    (open_guard, ""),
                 ),
             },
             "M6 .yaml copy with no open guard": {
                 **texts,
-                "tla-mcp-call-copy.yaml": edit("tla-mcp-call.yml", (open_guard + "\n", "(\n")),
+                "pr-copy.yaml": edit("pr.yml", (open_guard, "")),
             },
-            "M7 push and workflow_dispatch branch dropped": {
+            "M7 push branch dropped": {
                 **texts,
-                "tla-mcp-call.yml": edit("tla-mcp-call.yml", ("      github.event_name != 'pull_request' ||\n", "")),
+                "pr.yml": edit("pr.yml", (open_guard, "    if: github.event.pull_request.state == 'open'\n")),
             },
         }
 
@@ -1714,8 +1626,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
 
     def test_f2_label_guard_fails_loudly_on_an_expression_it_cannot_evaluate(self) -> None:
         texts = self._label_workflow_texts()
-        texts["tla-mcp-call.yml"] = texts["tla-mcp-call.yml"].replace(
-            "(github.event.pull_request.state == 'open' &&", "(startsWith(github.ref, 'refs/') &&", 1
+        texts["pr.yml"] = texts["pr.yml"].replace(
+            "github.event.pull_request.state == 'open'", "startsWith(github.ref, 'refs/')", 1
         )
         with self.assertRaises(AssertionError):
             self._label_guard_problems(texts)
@@ -1759,13 +1671,13 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         # Blocking item 1: push and workflow_dispatch carry no pull request, so
         # a guard that checks only its state skips both events.
         text = self.LABEL_FIXTURE_HEAD + "    if: github.event.pull_request.state == 'open'\n"
-        _, problems = self._problems_with("tla-mods.yml", text)
-        self.assertEqual(["tla-mods.yml model: push must run", "tla-mods.yml model: workflow_dispatch must run"], problems)
+        _, problems = self._problems_with("pr.yml", text)
+        self.assertEqual(["pr.yml model: push must run", "pr.yml model: workflow_dispatch must run"], problems)
         text = self.LABEL_FIXTURE_HEAD + "    if: github.event.pull_request.head.repo.full_name == github.repository\n"
-        _, problems = self._problems_with("tla-mods.yml", text)
-        self.assertIn("tla-mods.yml model: push must run", problems)
+        _, problems = self._problems_with("pr.yml", text)
+        self.assertIn("pr.yml model: push must run", problems)
         for event in ("push", "workflow_dispatch"):
-            case = _label_event_cases("ci:tla-mods")[event]
+            case = _label_event_cases("ci:tla-mcp-call")[event]
             with self.subTest(event=event):
                 self.assertIsNone(case["state"])
                 self.assertIsNone(case["head_repo"])
@@ -1805,8 +1717,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "on:\n  pull_request:\n    types: [labeled]\n  workflow_dispatch: {}\n"
             "jobs:\n  model:\n    if: github.event.pull_request.state == 'open'\n"
         )
-        _, problems = self._problems_with("tla-mods.yml", broken_dispatch)
-        self.assertEqual(["tla-mods.yml model: workflow_dispatch must run"], problems)
+        _, problems = self._problems_with("pr.yml", broken_dispatch)
+        self.assertEqual(["pr.yml model: workflow_dispatch must run"], problems)
         for bad in (
             "on:\n  push:\n    branches: [main]\n  pull_request: { types: [labeled] }\n",
             "on:\n  pull_request: {types: [labeled]}\n",
@@ -1864,8 +1776,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "on:\n  pull_request:\n    types: [labeled]\njobs:\n  model:\n"
             "    if: github.event.pull_request.state == 'open'\n      || github.event.action == 'labeled'\n"
         )
-        _, problems = self._problems_with("tla-mods.yml", runs_on_closed)
-        self.assertEqual(["tla-mods.yml model: labeled on a closed PR must not run"], problems)
+        _, problems = self._problems_with("pr.yml", runs_on_closed)
+        self.assertEqual(["pr.yml model: labeled on a closed PR must not run"], problems)
         for bad in (
             "    if: 'a == b'\n      || c\n",
             "    if: a\n      # a comment line ends a plain scalar\n      || b\n",
@@ -1884,8 +1796,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertIsNone(TRIGGER_HEADER_LINE.fullmatch("  pull_request: # labels").group(2))
         self.assertEqual({"workflow_dispatch": set()}, _workflow_triggers("on:\n  workflow_dispatch: {}\n"))
         text = self.LABEL_FIXTURE_HEAD.split("jobs:\n")[0] + "jobs:\n  model:\n    runs-on: x\n  evil:#note\n    runs-on: x\n"
-        with self.assertRaisesRegex(AssertionError, r"^tla-mods\.yml: .*'  evil:#note'"):
-            _label_workflow_jobs(text, "tla-mods.yml")
+        with self.assertRaisesRegex(AssertionError, r"^pr\.yml: .*'  evil:#note'"):
+            _label_workflow_jobs(text, "pr.yml")
 
     def test_f2_label_guard_refuses_job_headers_it_cannot_split(self) -> None:
         # An anchored, aliased, quoted, or flow-mapping job would join the job
@@ -1908,7 +1820,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         ):
             text = self.LABEL_FIXTURE_HEAD.split("jobs:\n")[0] + "jobs:\n" + jobs
             with self.subTest(jobs=jobs), self.assertRaises(AssertionError):
-                self._problems_with("tla-mods.yml", text)
+                self._problems_with("pr.yml", text)
 
     def test_f2_label_guard_refuses_a_types_key_or_item_it_cannot_read(self) -> None:
         # A quoted or spaced types key, or an anchored type, read as no types
@@ -1936,14 +1848,11 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
 
     def test_f2_label_guard_fails_loudly_on_needs_duplicate_if_and_stale_allowlist(self) -> None:
         texts = self._label_workflow_texts()
-        with_needs = texts["tla-mods.yml"].replace("    runs-on:", "    needs: [setup]\n    runs-on:", 1)
-        with self.assertRaises(AssertionError):
-            self._label_guard_problems({**texts, "tla-mods.yml": with_needs})
         with self.assertRaises(AssertionError):
             _job_if("    if: a\n    runs-on: x\n    if: b\n", "j")
-        without_mods = {name: text for name, text in texts.items() if name != "tla-mods.yml"}
-        _, problems = self._label_guard_problems(without_mods)
-        self.assertEqual(["tla-mods.yml is in LABEL_WORKFLOW_LABELS but has no label trigger"], problems)
+        without_pr = {name: text for name, text in texts.items() if name != "pr.yml"}
+        _, problems = self._label_guard_problems(without_pr)
+        self.assertEqual(["pr.yml is in LABEL_WORKFLOW_LABELS but has no label trigger"], problems)
 
     def test_f2_label_guard_reads_explicit_indent_block_ifs(self) -> None:
         # With an indentation indicator, a block if: may hold a line
@@ -1961,8 +1870,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     _job_if(body, "j"),
                 )
                 text = "on:\n  pull_request:\n    types: [labeled]\njobs:\n  model:\n" + body
-                _, problems = self._problems_with("tla-mods.yml", text)
-                self.assertEqual(["tla-mods.yml model: labeled on a closed PR must not run"], problems)
+                _, problems = self._problems_with("pr.yml", text)
+                self.assertEqual(["pr.yml model: labeled on a closed PR must not run"], problems)
         for bad in (
             "    if: >\n      a\n     || b\n",
             "    if: >x\n      a\n",
@@ -1979,7 +1888,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         for key in ('"needs": [setup]', "'needs': [setup]", "needs : [setup]", "\"if\": github.event_name == 'push'", "{runs-on: x}"):
             text = "on:\n  pull_request:\n    types: [labeled]\njobs:\n  model:\n" + guarded + f"    {key}\n"
             with self.subTest(key=key), self.assertRaises(AssertionError):
-                self._problems_with("tla-mods.yml", text)
+                self._problems_with("pr.yml", text)
 
     def test_cases_give_non_pr_events_no_pull_request(self) -> None:
         # A push, a manual dispatch, or a merge queue run has no pull

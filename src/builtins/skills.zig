@@ -40,7 +40,7 @@ pub fn loadVisibleSkillsForTool(
     skills_dir: []const u8,
 ) !skill_runtime.SkillDiscovery {
     const home = io_mod.homeDir() orelse homeFromSkillsDir(skills_dir);
-    return skill_runtime.loadDiscoveryWithMods(
+    return skill_runtime.loadVisibleSkills(
         alloc,
         workspace_root,
         home,
@@ -1261,7 +1261,7 @@ test "fx loads skills only from its own folders and the .agents folders" {
     const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx/skills" });
     defer alloc.free(managed);
 
-    var discovery = try skill_runtime.loadDiscoveryWithMods(alloc, workspace, home, managed, root_policy);
+    var discovery = try skill_runtime.loadVisibleSkills(alloc, workspace, home, managed, root_policy);
     defer discovery.deinit(alloc);
 
     for (folders) |folder| {
@@ -2394,10 +2394,6 @@ test "built-in skills command refuses to remove compatibility roots" {
         },
         else => return error.TestExpectedEqual,
     }
-}
-
-test "a mod skill root is not a workspace root" {
-    for (workspace_roots) |root| try std.testing.expect(root.source != .mod);
 }
 
 const copy_race_threads = 8;

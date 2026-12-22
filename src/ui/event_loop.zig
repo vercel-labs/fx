@@ -23,6 +23,10 @@ pub const EventLoopCallbacks = struct {
     /// loop wakes to drain them (`transcript_io.owedOutputHandle`); null
     /// while nothing is owed.
     owed_output_handle: ?*const fn (*anyopaque) ?std.posix.fd_t = null,
+    /// Returns true once a close signal (`SIGTERM`, `SIGHUP`, outside `SIGINT`)
+    /// has claimed the end of fx so the loop exits immediately to run normal
+    /// exit presentation before the closer re-raises the signal (R1.8).
+    close_signal_pending: ?*const fn () bool = null,
 };
 
 /// Waits for input, and for room on the terminal while it is owed bytes.
@@ -118,7 +122,13 @@ fn commitFrame(callbacks: EventLoopCallbacks) !void {
 const ExitCause = enum {
     requested_exit,
     input_closed,
+    close_signal,
 };
+
+fn closeSignalPending(callbacks: EventLoopCallbacks) bool {
+    const check = callbacks.close_signal_pending orelse return false;
+    return check();
+}
 
 pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventLoopCallbacks) !?ExitCause {
     // As `run` checks after its facts: an exit a step before the pump asked
@@ -176,12 +186,14 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
     var buf: [input_read_buffer_bytes]u8 = undefined;
 
     while (!should_exit.*) {
+        if (closeSignalPending(callbacks)) return .close_signal;
         loop_trace.beginPass();
         defer loop_trace.endPass();
 
         const collect = loop_trace.span(.collect);
         try callbacks.collect_facts(callbacks.ctx);
         collect.end();
+        if (closeSignalPending(callbacks)) return .close_signal;
         if (should_exit.*) return .requested_exit;
 
         if (try drainCollectedBytes(callbacks, should_exit, true, null)) return .requested_exit;
@@ -193,6 +205,7 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
         const wait = loop_trace.span(.wait);
         var poll_result = try pollLoop(terminal, callbacks, timeout_ms);
         wait.end();
+        if (closeSignalPending(callbacks)) return .close_signal;
         var input_reads: usize = 0;
         while (poll_result.readable and input_reads < max_input_reads_per_fact_collection) : (input_reads += 1) {
             const read_len = try terminal.read(&buf);

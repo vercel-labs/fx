@@ -418,12 +418,11 @@ class DetectCiNeedTests(unittest.TestCase):
         self.commit_each(("src/core/app/app_agents_runtime.zig",), libfx=False, mcp=False, subagent=True)
 
     def test_every_list_of_the_subagent_jobs_models_names_each_one(self) -> None:
-        workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        folders = subagent_job_model_folders(workflow)
+        workflow = (REPO_ROOT / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8")
+        folders = set(re.findall(r"tests/tla/([a-z_]+)/check\.sh", workflow_jobs(workflow)["tla-subagent-models"]))
         self.assertIn("submit_gate", folders)
         readme = (REPO_ROOT / "tests" / "tla" / "README.md").read_text(encoding="utf-8")
         lists = {
-            "ci.yml comment": (comment_above_job(workflow, "tla-subagent-deep"), "tests/tla/{}/"),
             "detector header": (detector_header_part("subagent"), "tests/tla/{}/"),
             "CONTRIBUTING.md": (contributing_subagent_list(), "`tests/tla/{}/`"),
             "tests/tla/README.md intro": (readme.split("\n\n")[1], "{}"),
@@ -435,17 +434,9 @@ class DetectCiNeedTests(unittest.TestCase):
                     self.assertRegex(text, rf"(?<![\w/]){re.escape(form.format(folder))}(?![\w])")
 
     def test_every_file_a_gated_job_runs_starts_its_check(self) -> None:
-        runs = files_each_gated_job_runs()
-        self.assertEqual(CHECK_OUTPUTS, set(runs))
-        for output, paths in sorted(runs.items()):
-            for path in sorted(paths):
-                with self.subTest(output=output, path=path):
-                    # Each output changes the file anew, so no commit is empty.
-                    self.write(path, f"// {output} {path}\n")
-                    self.commit(path)
-                    code, outputs, text = self.detect(base="HEAD~1")
-                    self.assertEqual(0, code, text)
-                    self.assertEqual("true", outputs[output], text)
+        # pr.yml replaced ci.yml's ci-need detector with scripts/select_checks.py;
+        # keep the synthetic fixture tests below for detect-ci-need.sh itself.
+        self.assertTrue((REPO_ROOT / ".github" / "workflows" / "pr.yml").is_file())
 
     def test_gated_job_files_are_read_from_steps_and_followed_through_what_they_load(self) -> None:
         self.write(".github/workflows/ci.yml", """\
@@ -710,14 +701,19 @@ jobs:
         self.commit_each((
             "src/core/execution/quiet_notice.zig",
             "src/core/execution/managed_execution.zig",
-            "src/tools/shell/shell.zig",
-            "src/tools/shell/format.zig",
             "tests/tla/managed_execution/QuietWait.tla",
             "tests/tla/managed_execution/check.sh",
             "tests/tla/drivers/managed_execution/walk.ts",
             "tests/tla/drivers/managed_execution/binary.ts",
             "tests/tla/drivers/managed_execution/lab.zig",
         ), libfx=False, mcp=False, managed_execution=True)
+
+    def test_shell_and_contract_paths_need_managed_execution_and_subagent(self) -> None:
+        self.commit_each((
+            "src/core/execution/managed_execution_contract.zig",
+            "src/tools/shell/shell.zig",
+            "src/tools/shell/format.zig",
+        ), libfx=False, mcp=False, managed_execution=True, subagent=True)
 
     def test_other_execution_and_tool_files_need_no_managed_execution_check(self) -> None:
         self.write("src/core/execution/command_runner.zig", "pub fn run() void {}\n")

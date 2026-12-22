@@ -151,8 +151,7 @@
         "src/core/shared/terminal_hangup.zig",
         "src/ui/ask_presentation.zig",
         "src/core/cli/",
-        "src/core/app/app_entry_runtime.zig",
-        "src/core/mods/verbs.zig"
+        "src/core/app/app_entry_runtime.zig"
       ],
       "own": [
         "tests/tla/cli_hangup/",
@@ -426,33 +425,6 @@
         "tla-mcp-call-code-mutations"
       ],
       "why": "fx mcp call bridge model, bidirectional core driver, and planted mutations (also runnable via ci:tla-mcp-call)."
-    },
-    "tla-mods": {
-      "covers": [
-        "src/core/mods/store.zig",
-        "src/core/mods/pins.zig",
-        "src/core/mods/manifest.zig",
-        "src/core/mods/mod_pins.zig",
-        "src/core/mods/registry.zig",
-        "src/core/mods/source.zig"
-      ],
-      "own": [
-        "tests/tla/mods/",
-        "tests/tla/drivers/mods/",
-        "tests/tla/drivers/lib/",
-        "tests/tla/drivers/graph.mjs",
-        "tests/tla/lib/",
-        "scripts/download-tla2tools.sh",
-        "scripts/download-verified.sh"
-      ],
-      "labels": [
-        "ci:tla-mods"
-      ],
-      "jobs": [
-        "tla-mods-model",
-        "tla-mods-driver"
-      ],
-      "why": "ModStore, ModUse, and ModServe models and Zig lab walks (also runnable via ci:tla-mods)."
     },
     "tla-recovery": {
       "covers": [

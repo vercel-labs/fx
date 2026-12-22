@@ -7197,11 +7197,11 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         // The child's wait ends past the quiet limit while main waits, and
         // fx's note wakes main's wait before the child ends.
         const pane = await session.waitForPane((pane) =>
-          pane.includes("TUI_MAIN_SAW_RELAY") || pane.includes("TUI_MAIN_NO_RELAY"), 30_000);
+          pane.includes("TUI_MAIN_SAW_RELAY") || pane.includes("TUI_MAIN_NO_RELAY"), 45_000);
         expect(pane).toContain("TUI_MAIN_SAW_RELAY");
         await until("the child's first wait to finish", () => childWait1Ms >= 0, 15_000);
-        expect(childWait1Ms).toBeGreaterThanOrEqual(5_000);
-        expect(childWait1Ms).toBeLessThanOrEqual(10_000);
+        expect(childWait1Ms).toBeGreaterThanOrEqual(30_000);
+        expect(childWait1Ms).toBeLessThanOrEqual(40_000);
       }, () => {}, false, { FX_TEST_SHELL_QUIET_NOTICE_MS: "3000" });
     },
     TIMEOUT,

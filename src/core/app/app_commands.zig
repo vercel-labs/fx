@@ -2,7 +2,6 @@ const std = @import("std");
 const experiment_build = @import("../config/experiment_build.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const composer_menu = @import("composer_menu.zig");
 const composer_clipboard = @import("composer_clipboard.zig");
@@ -479,7 +478,6 @@ pub fn Handlers(comptime App: type) type {
                 .handle_mcp = commandHandleMcp,
                 .handle_hook = if (comptime experiment_build.included) commandHandleHook else commandUnknown,
                 .trust = commandTrustFolder,
-                .handle_mods = if (comptime experiment_build.included) commandHandleMods else commandUnknown,
                 .handle_skills = commandHandleSkills,
                 .copy_last = commandCopyLast,
                 .submit_feedback = commandSubmitFeedback,
@@ -558,28 +556,6 @@ pub fn Handlers(comptime App: type) type {
             }
             for (notices) |n| try app.writeDomainNotice(.{ .topic = "mcp", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
             app.refreshMcpHostViews();
-        }
-
-        pub fn collectModFacts(app: *App) !void {
-            if (comptime !experiment_build.included or !@hasDecl(App, "takeModNotices")) return;
-            const notices = app.takeModNotices();
-            defer {
-                for (notices) |n| std.heap.c_allocator.free(n.text);
-                std.heap.c_allocator.free(notices);
-            }
-            for (notices) |n| try app.writeDomainNotice(.{ .topic = "mods", .tone = if (n.warning) .warning else .neutral, .body = n.text }, true);
-            if (comptime @hasDecl(App, "takeModSkillsRefresh") and @hasDecl(App, "requestSkillsRefresh")) {
-                if (app.takeModSkillsRefresh()) {
-                    _ = app.requestSkillsRefresh() catch |err| {
-                        debug_trace.logf("mods", "skills_refresh_failed err={s}", .{@errorName(err)});
-                    };
-                }
-            }
-            if (comptime @hasDecl(App, "takeModMcpReload") and @hasDecl(App, "requestMcpHostReload")) {
-                if (app.takeModMcpReload()) {
-                    app.requestMcpHostReload();
-                }
-            }
         }
 
         pub fn collectShellSnapshotFacts(app: *App) !void {
@@ -991,6 +967,12 @@ pub fn Handlers(comptime App: type) type {
                     };
                     debug_trace.logf("permission", "event=rule_management_prepare_done kind={s}", .{@tagName(prepared.key.kind)});
                     const key = prepared.keyFor(decision);
+                    if (decision == .allow) {
+                        if (try overridingDenyNotice(arena_state.allocator(), snapshot, prepared, key)) |notice| {
+                            try writePermissionManagementNotice(app, .warning, notice);
+                            return true;
+                        }
+                    }
                     const existing = session_permission_state.ruleForKey(
                         snapshot,
                         key,
@@ -1100,6 +1082,45 @@ pub fn Handlers(comptime App: type) type {
                 .tone = .@"error",
                 .body = "usage: /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>",
             }, true);
+        }
+
+        /// Why fx refuses to remember an allow for `prepared`, or null: a saved
+        /// deny under another key it is checked under (`deny_keys`), such as
+        /// a deny remembered for every shell, refuses it first, so the allow
+        /// would never apply, and would apply with no new question once the
+        /// deny is revoked. A deny under the allow's own `key` is replaced as
+        /// any rule under that key is, after its own confirmation.
+        fn overridingDenyNotice(
+            arena: std.mem.Allocator,
+            snapshot: session_permission_state.State,
+            prepared: anytype,
+            key: session_permission_state.RuleKey,
+        ) !?[]const u8 {
+            var ids: std.ArrayList(u64) = .empty;
+            for (prepared.deny_keys) |deny_key| {
+                if (deny_key.eql(key)) continue;
+                const rule = session_permission_state.ruleForKey(snapshot, deny_key) orelse continue;
+                if (rule.decision != .deny) continue;
+                if (std.mem.findScalar(u64, ids.items, rule.id.value) != null) continue;
+                try ids.append(arena, rule.id.value);
+            }
+            if (ids.items.len == 0) return null;
+            var text: std.Io.Writer.Allocating = .init(arena);
+            const out = &text.writer;
+            try out.writeAll("fx did not save this allow. Saved ");
+            try out.writeAll(if (ids.items.len == 1) "rule " else "rules ");
+            for (ids.items, 0..) |id, index| {
+                if (index > 0) try out.writeAll(" and ");
+                try out.print("{d}", .{id});
+            }
+            try out.writeAll(if (ids.items.len == 1) " denies" else " deny");
+            try out.writeAll(" this action, and a saved deny wins over a saved allow. To allow it, run ");
+            for (ids.items, 0..) |id, index| {
+                if (index > 0) try out.writeAll(" and ");
+                try out.print("/permissions revoke {d}", .{id});
+            }
+            try out.writeAll(", then remember the allow again.");
+            return text.written();
         }
 
         fn writePermissionManagementNotice(
@@ -1425,20 +1446,6 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        fn commandHandleMods(ctx: *anyopaque, rest: []const u8) !void {
-            if (comptime !@hasDecl(App, "runModVerbs")) return;
-            const app: *App = @ptrCast(@alignCast(ctx));
-            if (comptime !runtime_profile.allows(App, .mods)) {
-                try app.writeDomainNotice(.{
-                    .topic = "mods",
-                    .tone = .warning,
-                    .body = "Mods are unavailable in this host because filesystem access is not provided.",
-                }, true);
-                return;
-            }
-            return app.runModVerbs(rest);
-        }
-
         noinline fn commandHandleSkills(ctx: *anyopaque, rest: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
             if (comptime !runtime_profile.allows(App, .skills)) {
@@ -1625,7 +1632,7 @@ pub fn Handlers(comptime App: type) type {
         fn skillInfoForProvider(skill: skill_runtime.Skill) skill_commands.SkillInfo {
             return .{
                 .path = skill.path,
-                .source_label = skill.mod_label orelse skill_runtime.skillSourceLabel(skill.source),
+                .source_label = skill_runtime.skillSourceLabel(skill.source),
                 .managed_install = skill_runtime.isManagedInstallSkill(skill),
             };
         }
@@ -4999,32 +5006,4 @@ test "/theme says fx shows its own colors while the active name does not load" {
     try std.testing.expect(std.mem.find(u8, app.notices.items, "~/.fx/themes/half.json is not valid JSON, so fx uses its own colors · fix the file") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "nope does not load, so fx uses its own colors · choose") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items, "fx keeps nope") == null);
-}
-
-test "/theme accepts a theme from an enabled mod" {
-    if (comptime build_options.libfx) return error.SkipZigTest;
-    const mods = @import("../mods/mods.zig");
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-    try tmp.dir.createDirPath(io, "src-ocean/themes");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/mod.json", .data = "{\"name\":\"oceanpack\",\"version\":\"1.0.0\"}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "src-ocean/themes/modocean.json", .data = "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}" });
-    const mods_dir = try profile_paths.modsDir(arena, home);
-    try std.testing.expect((try mods.add(arena, mods_dir, "oceanpack", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-ocean"))) == .ok);
-    var env = std.process.Environ.Map.init(alloc);
-    defer env.deinit();
-    try env.put("HOME", home);
-    io_mod.setEnvironMap(&env);
-    defer io_mod.resetEnvironForTest();
-    defer shared_theme.setSource(null, .none);
-    var app = ThemeCommandTestApp{ .alloc = alloc };
-    defer app.deinit();
-    try handleThemeCommand(&app, "modocean");
-    try std.testing.expect(std.mem.find(u8, app.notices.items, "no theme named") == null);
 }
