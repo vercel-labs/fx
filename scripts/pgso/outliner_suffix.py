@@ -85,6 +85,7 @@ _IR_CPU_RE = re.compile(r'"target-cpu"="([^"]+)"')
 _IR_ATTR_GROUP_RE = re.compile(r"^attributes #(\d+) = \{([^}]*)\}", re.MULTILINE)
 _IR_TOKEN_RE = re.compile(r'"(?:[^"\\]|\\.)*"|[^\s"]+')
 _ASM_ESCAPE_RE = re.compile(r"\\(.)")
+_WS_RUN_RE = re.compile(r"\s+")
 
 
 class OutlinerSuffixError(PgsoError):
@@ -246,6 +247,21 @@ def _split_comment(line: str, *, is_macos: bool) -> tuple[str, str, bool]:
 
     Returns `(code, comment, has_unclosed_quote)`.
     """
+    if '"' not in line:
+        slash = line.find("//")
+        if is_macos:
+            semi = line.find(";")
+            if slash == -1:
+                if semi == -1:
+                    return line.strip(), "", False
+                return line[:semi].strip(), line[semi:], False
+            if semi != -1 and semi < slash:
+                return line[:semi].strip(), line[semi:], False
+            return line[:slash].strip(), line[slash:], False
+        if slash == -1:
+            return line.strip(), "", False
+        return line[:slash].strip(), line[slash:], False
+
     in_quotes = False
     index = 0
     length = len(line)
@@ -268,16 +284,38 @@ def _split_comment(line: str, *, is_macos: bool) -> tuple[str, str, bool]:
     return line.strip(), "", in_quotes
 
 
+def _strip_comment_checked(line: str, *, is_macos: bool) -> tuple[str, bool]:
+    """Return `(code, has_unclosed_quote)` without allocating the comment tail."""
+    if '"' not in line:
+        slash = line.find("//")
+        if is_macos:
+            semi = line.find(";")
+            if slash == -1:
+                return (line.strip() if semi == -1 else line[:semi].strip()), False
+            if semi != -1 and semi < slash:
+                return line[:semi].strip(), False
+            return line[:slash].strip(), False
+        return (line.strip() if slash == -1 else line[:slash].strip()), False
+    code, _, unclosed = _split_comment(line, is_macos=is_macos)
+    return code, unclosed
+
+
 def _strip_comment(line: str, *, is_macos: bool) -> str:
-    return _split_comment(line, is_macos=is_macos)[0]
+    return _strip_comment_checked(line, is_macos=is_macos)[0]
 
 
 def _contains_outside_quotes(text: str, needle: str) -> bool:
+    if needle not in text:
+        return False
+    if '"' not in text:
+        return True
     return _split_outside_quotes(text, needle) is not None
 
 
 def _normalize_ws_outside_quotes(text: str) -> str:
     """Collapse whitespace runs outside quoted symbols while preserving quoted text verbatim."""
+    if '"' not in text:
+        return _WS_RUN_RE.sub(" ", text)
     out: list[str] = []
     in_quotes = False
     prev_space = False
@@ -315,17 +353,22 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
     inner_labels: set[str] = set()
     eligible = True
     for idx in range(start + 1, end):
-        code, _, unclosed = _split_comment(lines[idx], is_macos=is_macos)
+        code, unclosed = _strip_comment_checked(lines[idx], is_macos=is_macos)
         if unclosed:
             eligible = False
             continue
         if not code:
             continue
-        if (
-            (not is_macos and _contains_outside_quotes(code, ";"))
-            or _contains_outside_quotes(code, "/*")
-            or _contains_outside_quotes(code, "*/")
-        ):
+        has_quote = '"' in code
+        if has_quote:
+            if (
+                (not is_macos and _contains_outside_quotes(code, ";"))
+                or _contains_outside_quotes(code, "/*")
+                or _contains_outside_quotes(code, "*/")
+            ):
+                eligible = False
+                continue
+        elif (not is_macos and ";" in code) or "/*" in code or "*/" in code:
             eligible = False
             continue
         if code.endswith(":"):
@@ -341,7 +384,11 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
             eligible = False
             continue
         parts = code.split(None, 1)
-        op, rest = parts[0], (_normalize_ws_outside_quotes(parts[1]) if len(parts) > 1 else "")
+        if len(parts) > 1:
+            op = parts[0]
+            rest = _normalize_ws_outside_quotes(parts[1]) if has_quote else " ".join(parts[1].split())
+        else:
+            op, rest = parts[0], ""
         if _LOCAL_LABEL_RE.search(rest) or "@GOT" in rest or ":got:" in rest or "GOTPAGE" in rest:
             eligible = False
             continue
@@ -349,7 +396,7 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
             (op == "ret" and not rest)
             or (op == "b" and rest and _PLAIN_ASM_SYM_RE.fullmatch(rest))
             or (op == "adrp" and rest)
-            or (op in _MEM_OPS and _contains_outside_quotes(rest, "["))
+            or (op in _MEM_OPS and (_contains_outside_quotes(rest, "[") if has_quote else "[" in rest))
             or op in _PURE_ALU_OPS
         ):
             seq.append(f"{op} {rest}" if rest else op)
@@ -373,6 +420,11 @@ class _Definitions:
 
 def _split_outside_quotes(text: str, separator: str) -> tuple[str, str] | None:
     """`text` split at the first `separator` outside a quoted symbol, or None."""
+    if separator not in text:
+        return None
+    if '"' not in text:
+        left, right = text.split(separator, 1)
+        return left.strip(), right.strip()
     in_quotes = False
     index = 0
     while index < len(text):
@@ -391,6 +443,8 @@ def _split_outside_quotes(text: str, separator: str) -> tuple[str, str] | None:
 def _parse_alias(line: str) -> tuple[str, str] | None:
     """`(alias, target)` from a Mach-O `.set alias, target` or top-level
     `alias = target` line, or None."""
+    if ".set" not in line and "=" not in line:
+        return None
     code, _, unclosed = _split_comment(line, is_macos=True)
     if unclosed:
         return None
@@ -435,8 +489,9 @@ def _index_definitions(lines: list[str], *, is_macos: bool, helper_pattern: re.P
             found.aliases.append(alias)
         if current is not None:
             stripped = line.lstrip()
-            _, comment, _ = _split_comment(line, is_macos=is_macos)
-            if stripped.startswith((".size", ".cfi_endproc")) or "-- End function" in comment:
+            if stripped.startswith((".size", ".cfi_endproc")) or (
+                "-- End function" in line and "-- End function" in _split_comment(line, is_macos=is_macos)[1]
+            ):
                 found.helper_ranges[current] = (current_start, index + 1)
                 current = None
     if current is not None:
@@ -485,17 +540,21 @@ def _index_references(
             found.loh_labels.update(_LOH_LABEL_RE.findall(stripped))
         if "OUTLINED_FUNCTION_" not in line:
             continue
-        code, _, unclosed = _split_comment(line, is_macos=is_macos)
+        code, unclosed = _strip_comment_checked(line, is_macos=is_macos)
         if unclosed:
             found.refused.update(_OUTLINED_TOKEN_RE.findall(line))
             continue
         if not code:
             continue
-        if (
-            (not is_macos and _contains_outside_quotes(code, ";"))
-            or _contains_outside_quotes(code, "/*")
-            or _contains_outside_quotes(code, "*/")
-        ):
+        if '"' in code:
+            if (
+                (not is_macos and _contains_outside_quotes(code, ";"))
+                or _contains_outside_quotes(code, "/*")
+                or _contains_outside_quotes(code, "*/")
+            ):
+                found.refused.update(_OUTLINED_TOKEN_RE.findall(code))
+                continue
+        elif (not is_macos and ";" in code) or "/*" in code or "*/" in code:
             found.refused.update(_OUTLINED_TOKEN_RE.findall(code))
             continue
         if code.startswith(_DEF_METADATA_DIRECTIVES):

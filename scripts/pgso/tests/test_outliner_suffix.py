@@ -1497,6 +1497,32 @@ _OUTLINED_FUNCTION_1:
                 self.assertEqual(11, result.returncode)
                 self.assertEqual(0, summary["rewritten_helpers"])
 
+    def test_quote_free_fast_paths_match_quoted_scanner_edge_cases(self) -> None:
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 // c1 ; c2", is_macos=True),
+            ("add x0, x0, #1", "// c1 ; c2", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 ; c1 // c2", is_macos=True),
+            ("add x0, x0, #1", "; c1 // c2", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  add x0, x0, #1 ; ret // c", is_macos=False),
+            ("add x0, x0, #1 ; ret", "// c", False),
+        )
+        self.assertEqual(
+            outliner_suffix._split_comment("  mov x0, #0\n", is_macos=True),
+            ("mov x0, #0", "", False),
+        )
+        self.assertTrue(outliner_suffix._contains_outside_quotes("ldr x0, [x1]", "["))
+        self.assertFalse(outliner_suffix._contains_outside_quotes("add x0, x1, #1", "["))
+        self.assertEqual(outliner_suffix._split_outside_quotes("  a , b  ", ","), ("a", "b"))
+        self.assertIsNone(outliner_suffix._split_outside_quotes("no separator", ","))
+        self.assertEqual(outliner_suffix._normalize_ws_outside_quotes("x0,\t  x1,   #4"), "x0, x1, #4")
+        self.assertIsNone(outliner_suffix._parse_alias("\tadd\tx0, x0, #1\n"))
+        self.assertEqual(outliner_suffix._parse_alias("\t.set\t_a, _b ; comment\n"), ("_a", "_b"))
+        self.assertEqual(outliner_suffix._parse_alias("_a = _b // comment\n"), ("_a", "_b"))
+
 
 if __name__ == "__main__":
     unittest.main()
