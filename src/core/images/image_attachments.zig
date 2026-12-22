@@ -1243,7 +1243,7 @@ fn writeWithheldAttachmentNotice(
         try image_data.writeHostImageRecoveryNotice(writer, source_ref, max_dimension);
         return;
     }
-    if (savedImagePath(attachment)) |path| {
+    if (attachment.savedPath()) |path| {
         try writer.print("The original is saved at {s}. Use an available image tool to save a smaller copy to a new file", .{path});
         // Saved files are named .bin or by their hash, which hides the type
         // from tools that choose a decoder by file name.
@@ -1274,8 +1274,8 @@ const AttachmentProjection = struct {
 };
 
 /// Leaves unsafe attachments out of the request and gives the model the
-/// path of each one's saved copy (`savedImagePath`) when it has one.
-/// History is not modified. `cache` and its keys use `cache_alloc` and
+/// path of each one's saved copy (`types.ImageAttachment.savedPath`) when
+/// it has one. History is not modified. `cache` and its keys use `cache_alloc` and
 /// should outlive the requests of one turn.
 pub fn withholdOversizedAttachments(
     arena: std.mem.Allocator,
@@ -1312,29 +1312,19 @@ pub fn withholdOversizedAttachments(
     return .{ .messages = result orelse messages };
 }
 
-/// The file the model may open for `image`, or null: a session's blob
-/// (D89), otherwise the snapshot of an image not held inline. Inline bytes
-/// without a blob own the image, and a snapshot beside them lasts only as
-/// long as the process.
-pub fn savedImagePath(image: types.ImageAttachment) ?[]const u8 {
-    if (image.blob_path) |path| return path;
-    if (image.inline_data != null) return null;
-    return image.snapshot_path;
-}
-
 /// Names the saved file behind each image a request sends, so the model can
 /// open the image it sees with tools instead of searching the disk for it.
 /// Only the session's own copy is named, never the path the user attached
 /// from: that file can change after it was attached, and the copy holds
-/// the bytes the model sees (`savedImagePath`). Returns `messages` itself
-/// when no image has a saved file, otherwise a copy allocated in `arena`.
-/// History is not modified.
+/// the bytes the model sees (`types.ImageAttachment.savedPath`). Returns
+/// `messages` itself when no image has a saved file, otherwise a copy
+/// allocated in `arena`. History is not modified.
 pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types.ChatMessage) ![]const types.ChatMessage {
     var result: ?[]types.ChatMessage = null;
     for (messages, 0..) |message, index| {
         var notes: std.Io.Writer.Allocating = .init(arena);
         for (message.images) |image| {
-            const path = savedImagePath(image) orelse continue;
+            const path = image.savedPath() orelse continue;
             writeSavedImageNote(&notes.writer, image, path) catch return error.OutOfMemory;
             notes.writer.writeAll("\n") catch return error.OutOfMemory;
         }
@@ -1389,7 +1379,7 @@ test "a catalog takes the saved file of each prompt image, by id, and keeps the 
     try std.testing.expect(named.ptr != &catalog);
     try std.testing.expectEqualStrings("/s/blobs/old", named[0].blob_path.?);
     try std.testing.expectEqualStrings("/s/blobs/new", named[1].blob_path.?);
-    try std.testing.expectEqualStrings("/s/blobs/new", savedImagePath(named[1]).?);
+    try std.testing.expectEqualStrings("/s/blobs/new", named[1].savedPath().?);
     try std.testing.expect(catalog[1].blob_path == null);
     // Nothing saved, or nothing new: the catalog itself comes back.
     try std.testing.expectEqual(@as([*]types.ImageAttachment, &catalog), (try withSavedFiles(arena, &catalog, &.{})).ptr);
@@ -1416,7 +1406,7 @@ pub fn nameSavedImages(arena: std.mem.Allocator, text: []const u8, catalog: []co
         if (end == digits_start or end >= text.len or text[end] != ']') continue;
         const id = std.fmt.parseInt(usize, text[digits_start..end], 10) catch continue;
         const image = findById(catalog, id) orelse continue;
-        const path = savedImagePath(image) orelse continue;
+        const path = image.savedPath() orelse continue;
         out.writer.writeAll(text[copied..start]) catch return error.OutOfMemory;
         writeSavedImageNote(&out.writer, image, path) catch return error.OutOfMemory;
         copied = end + 1;
