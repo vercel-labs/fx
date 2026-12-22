@@ -22,6 +22,7 @@ const runtime_tool_admission = @import("tool_admission.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const types = @import("../../shared/types.zig");
 
+const preflight_enabled = permission_auto_classifier.preflight_enabled;
 const Allocator = std.mem.Allocator;
 const CapturedPacket = permission_auto_classifier.CapturedPacket;
 const CapturedReview = permission_auto_classifier.CapturedReview;
@@ -53,7 +54,7 @@ const Slot = struct {
 
 /// Owned pool of pre-step speculative review tasks. Default-initializes to an
 /// inactive, closed pool so single-call and non-auto steps pay zero allocation.
-pub const StepReviewPool = struct {
+pub const StepReviewPool = if (preflight_enabled) struct {
     io: ?std.Io = null,
     backing_alloc: ?Allocator = null,
     cache: ?*runtime_tool_admission.TurnReviewCache = null,
@@ -295,6 +296,8 @@ pub const StepReviewPool = struct {
         self.cond.broadcast(io);
         self.mutex.unlock(io);
     }
+} else struct {
+    pub fn cancelAndJoin(_: *@This()) void {}
 };
 
 const TestPacket = struct {

@@ -24,6 +24,7 @@ const testing_allocator = @import("../../shared/testing_allocator.zig");
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
 
+const preflight_enabled = permission_auto_classifier.preflight_enabled;
 const Allocator = std.mem.Allocator;
 const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
@@ -55,7 +56,7 @@ pub const TurnReviewCache = struct {
     holds: std.ArrayList(CachedReviewHold) = .empty,
     /// Guards `unavailable_reviews` and `reserved_reviews` shared with
     /// `StepReviewPool` workers. `holds` stays turn-thread-only.
-    budget_mutex: std.Io.Mutex = .init,
+    budget_mutex: if (preflight_enabled) std.Io.Mutex else void = if (preflight_enabled) .init else {},
     /// Unavailable reviews this turn. An unavailable review is no security
     /// judgment, and a reviewer that was down can be back, so the same
     /// action may be reviewed again later in the turn. Each one spent I/O,
@@ -65,10 +66,10 @@ pub const TurnReviewCache = struct {
     /// Slots currently reserved by in-flight `StepReviewPool` workers
     /// (`tests/tla/auto_classifier/ParallelReview.tla` TurnBounded,
     /// TurnThreadSlotReserved).
-    reserved_reviews: usize = 0,
+    reserved_reviews: if (preflight_enabled) usize else void = if (preflight_enabled) 0 else {},
 
     pub fn deinit(self: *TurnReviewCache, alloc: Allocator) void {
-        std.debug.assert(self.reserved_reviews == 0);
+        if (comptime preflight_enabled) std.debug.assert(self.reserved_reviews == 0);
         for (self.holds.items) |entry| switch (entry.detail) {
             .caution => |caution| alloc.free(caution.rationale),
             .evidence_incomplete => {},
@@ -87,10 +88,15 @@ pub const TurnReviewCache = struct {
         switch (denial_reason) {
             .review_caution, .review_evidence_incomplete => {},
             .review_unavailable => {
-                if (outcome.auto_review_failure == null or outcome.auto_review_budget_counted) return;
-                const io = io_mod.getIo();
-                self.budget_mutex.lockUncancelable(io);
-                defer self.budget_mutex.unlock(io);
+                if (outcome.auto_review_failure == null) return;
+                if (comptime preflight_enabled) {
+                    if (outcome.auto_review_budget_counted) return;
+                    const io = io_mod.getIo();
+                    self.budget_mutex.lockUncancelable(io);
+                    defer self.budget_mutex.unlock(io);
+                    if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
+                    return;
+                }
                 if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
@@ -154,6 +160,7 @@ pub const TurnReviewCache = struct {
 
     /// Whether the turn may still send an action to the reviewer.
     pub fn reviewAttemptAvailable(self: *TurnReviewCache) bool {
+        if (comptime !preflight_enabled) return self.unavailable_reviews < max_turn_unavailable_reviews;
         const io = io_mod.getIo();
         self.budget_mutex.lockUncancelable(io);
         defer self.budget_mutex.unlock(io);
@@ -1224,7 +1231,7 @@ pub fn requestToolPermissionTraced(
     workspace_root: []const u8,
     ctx: TraceContext,
 ) !command_admission.PermissionOutcome {
-    const capturing = review_turn.preflight == .capture_packet;
+    const capturing = if (comptime preflight_enabled) review_turn.preflight == .capture_packet else false;
     const target_class = if (capturing) "" else classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
     if (!capturing) tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
     const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);

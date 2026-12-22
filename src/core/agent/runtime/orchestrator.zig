@@ -11,6 +11,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
+const preflight_enabled = permission_auto_classifier.preflight_enabled;
 const agent_steps = @import("../../config/agent_steps.zig");
 const config_runtime = @import("../../config/config_runtime.zig");
 const context_limits = @import("../../config/context_limits.zig");
@@ -4464,6 +4465,7 @@ fn reclaimStepReviewBudget(arena: Allocator, pool: *runtime_step_review_pool.Ste
 }
 
 fn outcomeInvalidatesPreflight(outcome: command_admission.PermissionOutcome, denial_reason: ?types.ToolPermissionDenialReason, hook_retry: bool) bool {
+    if (comptime !preflight_enabled) return false;
     if (hook_retry or outcome.feedback != null or outcome.decision == .always) return true;
     if (outcome.decision == .once and outcome.human_approval.kind != .none) return true;
     return if (denial_reason) |reason| (reason == .user_denied or reason == .parent_denied) else false;
@@ -17783,7 +17785,7 @@ fn processQueuedPromptLoop(
         var step_policy_epoch: u64 = 0;
         var step_review_pool: runtime_step_review_pool.StepReviewPool = .{};
         defer step_review_pool.cancelAndJoin();
-        if (comptime !builtin.single_threaded and !host_target.is_wasm) {
+        if (comptime preflight_enabled) {
             const cap_root_mode = snapshotRootPermissionMode(deps);
             const cap_yielded = if (config.yield_flag) |flag| flag.load(.seq_cst) else false;
             // Skip subagent/live-authority calls and omit validation/availability
@@ -18025,22 +18027,25 @@ fn processQueuedPromptLoop(
                         null;
                     var parallel_call_mode = root_action_permission_mode;
                     var parallel_wait_cancelled = false;
-                    const parallel_guard: StepReviewWaitGuard = .{ .deps = deps, .job_mode = job.permission_mode, .child_mode = null, .epoch = &step_policy_epoch, .expected_epoch = captured_policy_epoch };
-                    var parallel_captured: ?*const permission_auto_classifier.CapturedReview = if (parallel_preserved_review_hold == null and parallel_call_mode == .auto and step_policy_epoch == captured_policy_epoch)
-                        step_review_pool.waitSlot(tool_call_index + group_index, config.cancel_flag, config.yield_flag, deps.cooperative_transport_pulse, .{ .ctx = &parallel_guard, .still_valid_fn = StepReviewWaitGuard.check }) catch |err| blk: {
-                            if (err != error.Cancelled) return err;
-                            parallel_wait_cancelled = true;
-                            break :blk null;
+                    var parallel_captured: if (preflight_enabled) ?*const permission_auto_classifier.CapturedReview else void = if (preflight_enabled) null else {};
+                    var parallel_copied_captured: if (preflight_enabled) ?permission_auto_classifier.CapturedReview else void = if (preflight_enabled) null else {};
+                    const parallel_review_attempt_available = if (comptime preflight_enabled) blk: {
+                        const parallel_guard: StepReviewWaitGuard = .{ .deps = deps, .job_mode = job.permission_mode, .child_mode = null, .epoch = &step_policy_epoch, .expected_epoch = captured_policy_epoch };
+                        parallel_captured = if (parallel_preserved_review_hold == null and parallel_call_mode == .auto and step_policy_epoch == captured_policy_epoch)
+                            step_review_pool.waitSlot(tool_call_index + group_index, config.cancel_flag, config.yield_flag, deps.cooperative_transport_pulse, .{ .ctx = &parallel_guard, .still_valid_fn = StepReviewWaitGuard.check }) catch |err| wait: {
+                                if (err != error.Cancelled) return err;
+                                parallel_wait_cancelled = true;
+                                break :wait null;
+                            }
+                        else wait: {
+                            if (parallel_call_mode != .auto or step_policy_epoch != captured_policy_epoch) step_review_pool.cancelAndJoin() else step_review_pool.cancelSlot(tool_call_index + group_index);
+                            break :wait null;
+                        };
+                        if (parallel_captured == null and !parallel_wait_cancelled and deps.snapshot_root_permission_mode != null) {
+                            parallel_call_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
                         }
-                    else blk: {
-                        if (parallel_call_mode != .auto or step_policy_epoch != captured_policy_epoch) step_review_pool.cancelAndJoin() else step_review_pool.cancelSlot(tool_call_index + group_index);
-                        break :blk null;
-                    };
-                    if (parallel_captured == null and !parallel_wait_cancelled and deps.snapshot_root_permission_mode != null) {
-                        parallel_call_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null);
-                    }
-                    var parallel_copied_captured: ?permission_auto_classifier.CapturedReview = null;
-                    const parallel_review_attempt_available = try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, parallel_call_mode, &parallel_captured, &parallel_copied_captured);
+                        break :blk try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, parallel_call_mode, &parallel_captured, &parallel_copied_captured);
+                    } else parallel_call_mode != .auto or turn_review_cache.reviewAttemptAvailable();
                     var parallel_review_context = buildReviewTurnContext(
                         config,
                         successful_gateway_model,
@@ -18063,7 +18068,9 @@ fn processQueuedPromptLoop(
                         .trace_ctx = step_ctx,
                     };
                     parallel_review_context.credential_refresher = parallel_review_refresher.asCallback();
-                    if (parallel_captured) |captured| parallel_review_context.preflight = .{ .use_captured = .{ .policy_epoch = step_policy_epoch, .captured = captured } };
+                    if (comptime preflight_enabled) if (parallel_captured) |captured| {
+                        parallel_review_context.preflight = .{ .use_captured = .{ .policy_epoch = step_policy_epoch, .captured = captured } };
+                    };
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -19216,25 +19223,27 @@ fn processQueuedPromptLoop(
                 if (preserved_review_hold) |hold| tooling_tool_admission.recordReusedReviewHold(execution_call, hold, config.origin == .subagent, config.trace_chat);
             }
             var review_wait_cancelled = false;
-            const child_live_mode = if (live_authority) |resolved| resolved.authority.permission_mode else null;
-            const serial_guard: StepReviewWaitGuard = .{ .deps = deps, .job_mode = job.permission_mode, .child_mode = child_live_mode, .epoch = &step_policy_epoch, .expected_epoch = captured_policy_epoch };
-            var serial_captured: ?*const permission_auto_classifier.CapturedReview = if (!live_cancelled and live_target_failure == null and effective_preserved_denial == null and prepared_file_mutation.* == null and action_permission_mode == .auto and step_policy_epoch == captured_policy_epoch)
-                step_review_pool.waitSlot(tool_call_index, config.cancel_flag, config.yield_flag, deps.cooperative_transport_pulse, .{ .ctx = &serial_guard, .still_valid_fn = StepReviewWaitGuard.check }) catch |err| blk: {
-                    if (err != error.Cancelled) return err;
-                    review_wait_cancelled = true;
+            var serial_copied_captured: if (preflight_enabled) ?permission_auto_classifier.CapturedReview else void = if (preflight_enabled) null else {};
+            if (comptime preflight_enabled) {
+                const child_live_mode = if (live_authority) |resolved| resolved.authority.permission_mode else null;
+                const serial_guard: StepReviewWaitGuard = .{ .deps = deps, .job_mode = job.permission_mode, .child_mode = child_live_mode, .epoch = &step_policy_epoch, .expected_epoch = captured_policy_epoch };
+                var serial_captured: ?*const permission_auto_classifier.CapturedReview = if (!live_cancelled and live_target_failure == null and effective_preserved_denial == null and prepared_file_mutation.* == null and action_permission_mode == .auto and step_policy_epoch == captured_policy_epoch)
+                    step_review_pool.waitSlot(tool_call_index, config.cancel_flag, config.yield_flag, deps.cooperative_transport_pulse, .{ .ctx = &serial_guard, .still_valid_fn = StepReviewWaitGuard.check }) catch |err| blk: {
+                        if (err != error.Cancelled) return err;
+                        review_wait_cancelled = true;
+                        break :blk null;
+                    }
+                else blk: {
+                    if (step_policy_epoch != captured_policy_epoch or (deps.live_tool_authority == null and action_permission_mode != .auto)) step_review_pool.cancelAndJoin() else step_review_pool.cancelSlot(tool_call_index);
                     break :blk null;
+                };
+                if (serial_captured == null and !review_wait_cancelled and deps.snapshot_root_permission_mode != null) {
+                    action_permission_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), child_live_mode);
                 }
-            else blk: {
-                if (step_policy_epoch != captured_policy_epoch or (deps.live_tool_authority == null and action_permission_mode != .auto)) step_review_pool.cancelAndJoin() else step_review_pool.cancelSlot(tool_call_index);
-                break :blk null;
-            };
-            if (serial_captured == null and !review_wait_cancelled and deps.snapshot_root_permission_mode != null) {
-                action_permission_mode = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), child_live_mode);
-            }
-            var serial_copied_captured: ?permission_auto_classifier.CapturedReview = null;
-            if (!live_cancelled and !review_wait_cancelled and live_target_failure == null and effective_preserved_denial == null) {
-                review_context.review_attempt_available = try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, action_permission_mode, &serial_captured, &serial_copied_captured);
-                if (serial_captured) |captured| review_context.preflight = .{ .use_captured = .{ .policy_epoch = step_policy_epoch, .live_authority_generation = permission_authority_generation, .captured = captured } };
+                if (!live_cancelled and !review_wait_cancelled and live_target_failure == null and effective_preserved_denial == null) {
+                    review_context.review_attempt_available = try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, action_permission_mode, &serial_captured, &serial_copied_captured);
+                    if (serial_captured) |captured| review_context.preflight = .{ .use_captured = .{ .policy_epoch = step_policy_epoch, .live_authority_generation = permission_authority_generation, .captured = captured } };
+                }
             }
             const maybe_permission: ?command_admission.PermissionOutcome = if (live_cancelled or review_wait_cancelled)
                 null
@@ -19328,9 +19337,11 @@ fn processQueuedPromptLoop(
                         return error.MissingToolExecutionAuthority;
                     review_context.credential = activeCredentialLease(active_api_key, job);
                     review_context.preflight = .normal;
-                    var no_cap: ?*const permission_auto_classifier.CapturedReview = null;
-                    var no_copy: ?permission_auto_classifier.CapturedReview = null;
-                    review_context.review_attempt_available = try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, refreshed.authority.permission_mode, &no_cap, &no_copy);
+                    if (comptime preflight_enabled) {
+                        var no_cap: ?*const permission_auto_classifier.CapturedReview = null;
+                        var no_copy: ?permission_auto_classifier.CapturedReview = null;
+                        review_context.review_attempt_available = try reclaimStepReviewBudget(arena, &step_review_pool, &turn_review_cache, refreshed.authority.permission_mode, &no_cap, &no_copy);
+                    }
                     const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
                         deps,
                         call_allocator,

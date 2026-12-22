@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+const host_target = @import("../hosts/target.zig");
 const observation = @import("../agent/runtime/observation.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -493,14 +495,19 @@ pub const ReviewTurnContext = struct {
     preflight: ReviewPreflight = .normal,
 };
 
+/// Whether parallel pre-step safety review preflight is compiled in.
+/// Single-threaded and WebAssembly builds cannot spawn concurrent workers, and
+/// `libfx_kernel` never wires a `.permission_reviewer` outside tests.
+pub const preflight_enabled = !builtin.single_threaded and !host_target.is_wasm and !build_options.libfx_kernel;
+
 pub const ReviewDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
 /// Controls when a proven caution runs its confirming second review (`confirmCaution`).
-const CautionConfirmation = union(enum) {
+const CautionConfirmation = if (preflight_enabled) union(enum) {
     inline_confirm,
     defer_confirm: *bool,
     confirm_only: Result,
-};
+} else enum { inline_confirm };
 
 pub const OwnedCapability = struct {
     ptr: *anyopaque,
@@ -548,11 +555,11 @@ pub const CapturedReview = struct {
     result: CapturedReviewOutcome,
 };
 
-const ReviewPreflight = union(enum) {
+const ReviewPreflight = if (preflight_enabled) union(enum) {
     normal,
     capture_packet: struct { backing_alloc: std.mem.Allocator, policy_epoch: u64, live_authority_generation: u64 = 0, out: *?CapturedPacket },
     use_captured: struct { policy_epoch: u64, live_authority_generation: u64 = 0, captured: *const CapturedReview },
-};
+} else enum { normal };
 
 pub fn isAuthenticationRejected(review: ParseOutcome, log: ?*const AttemptLog) bool {
     if (review != .invalid or review.invalid != .transport_permanent) return false;
@@ -1115,7 +1122,7 @@ pub const Reviewer = struct {
         };
         var retries = Retries.init(review_turn.wait_status);
         defer retries.clear();
-        switch (request.caution_confirmation) {
+        if (comptime preflight_enabled) switch (request.caution_confirmation) {
             .confirm_only => |held| {
                 const rationale = try alloc.dupe(u8, held.rationale);
                 return self.confirmCaution(alloc, .{ .valid = .{
@@ -1125,17 +1132,18 @@ pub const Reviewer = struct {
                 } }, prompt, &retries);
             },
             .inline_confirm, .defer_confirm => {},
-        }
+        };
         const decision = try self.decide(alloc, prompt, deadline, .checked, &retries);
         if (!self.require_caution_proof or decision != .valid or decision.valid.decision != .caution) return decision;
-        switch (request.caution_confirmation) {
+        if (comptime preflight_enabled) switch (request.caution_confirmation) {
             .defer_confirm => |deferred| {
                 deferred.* = true;
                 return decision;
             },
-            .inline_confirm => return self.confirmCaution(alloc, decision, prompt, &retries),
+            .inline_confirm => {},
             .confirm_only => unreachable,
-        }
+        };
+        return self.confirmCaution(alloc, decision, prompt, &retries);
     }
 
     /// One composed review request and the evidence its proof check reads.

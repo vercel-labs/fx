@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
+const preflight_enabled = permission_auto_classifier.preflight_enabled;
 const experiment_build = @import("../config/experiment_build.zig");
 const host_target = @import("../hosts/target.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1607,7 +1608,8 @@ fn nonAllowAutoReviewOutcome(
     };
 }
 
-fn isCapturingPreflight(input: Input) bool {
+inline fn isCapturingPreflight(input: Input) bool {
+    if (comptime !preflight_enabled) return false;
     return if (input.permission_review_turn) |turn| turn.preflight == .capture_packet else false;
 }
 
@@ -1833,14 +1835,14 @@ fn automaticReviewOutcome(
     permission_mode: PermissionMode,
     local_grants_len: usize,
 ) !command_admission.PermissionOutcome {
-    const capturing = isCapturingPreflight(input);
+    const capturing = if (comptime preflight_enabled) isCapturingPreflight(input) else false;
     if (!input.auto_classifier.enabled()) {
         if (capturing) return .{ .decision = .deny };
         return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
     }
     const review_turn = input.permission_review_turn orelse
         return if (capturing) .{ .decision = .deny } else reviewerUnavailableOutcome(input, arena, call, .invalid_context);
-    if (capturing) {
+    if (comptime preflight_enabled) if (capturing) {
         if (!review_turn.review_attempt_available or file_authorization != null) return .{ .decision = .deny };
         if (builtin_tools_built and try isShellInputCall(input, arena, call)) return .{ .decision = .deny };
         const capture = review_turn.preflight.capture_packet;
@@ -1854,7 +1856,7 @@ fn automaticReviewOutcome(
             capture.out.* = packet;
         }
         return .{ .decision = .deny };
-    }
+    };
     if (review_turn.preflight == .normal and !review_turn.review_attempt_available) return budgetExhaustedOutcome(input, arena, call);
 
     var request = reviewRequestForCall(
@@ -1872,22 +1874,27 @@ fn automaticReviewOutcome(
     };
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     request.attempt_log = &attempt_log;
-    const preflight = review_turn.preflight;
-    request.review_turn.preflight = .normal;
-    const matched_captured: ?*const permission_auto_classifier.CapturedReview = if (file_authorization == null and preflight == .use_captured) blk: {
-        const used = preflight.use_captured;
-        const digest = computeEvidenceDigest(input, request, permission_mode, used.live_authority_generation, local_grants_len, used.policy_epoch);
-        break :blk if (std.mem.eql(u8, &digest, &used.captured.evidence_digest)) used.captured else null;
-    } else null;
-    const resolved: ResolvedAutoReview = if (matched_captured) |captured| blk: {
-        if (captured.result == .needs_auth_refresh and !review_turn.review_attempt_available) return budgetExhaustedOutcome(input, arena, call);
-        attempt_log = captured.attempt_log;
-        break :blk try finishCapturedReview(input, arena, call, request, captured);
+    const resolved: ResolvedAutoReview = if (comptime preflight_enabled) blk: {
+        const preflight = review_turn.preflight;
+        request.review_turn.preflight = .normal;
+        const matched_captured: ?*const permission_auto_classifier.CapturedReview = if (file_authorization == null and preflight == .use_captured) match: {
+            const used = preflight.use_captured;
+            const digest = computeEvidenceDigest(input, request, permission_mode, used.live_authority_generation, local_grants_len, used.policy_epoch);
+            break :match if (std.mem.eql(u8, &digest, &used.captured.evidence_digest)) used.captured else null;
+        } else null;
+        if (matched_captured) |captured| {
+            if (captured.result == .needs_auth_refresh and !review_turn.review_attempt_available) return budgetExhaustedOutcome(input, arena, call);
+            attempt_log = captured.attempt_log;
+            break :blk try finishCapturedReview(input, arena, call, request, captured);
+        }
+        if (!review_turn.review_attempt_available) return budgetExhaustedOutcome(input, arena, call);
+        break :blk .{ .review = try runAutomaticReview(input, arena, call, request) };
     } else blk: {
         if (!review_turn.review_attempt_available) return budgetExhaustedOutcome(input, arena, call);
         break :blk .{ .review = try runAutomaticReview(input, arena, call, request) };
     };
     if (try nonAllowAutoReviewOutcome(arena, resolved.review, &attempt_log)) |blocked| {
+        if (comptime !preflight_enabled) return blocked;
         var out = blocked;
         if (resolved.budget_counted and out.denial_reason == .review_unavailable) out.auto_review_budget_counted = true;
         return out;
