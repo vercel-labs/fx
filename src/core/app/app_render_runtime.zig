@@ -2560,6 +2560,11 @@ pub fn Runtime(comptime App: type) type {
                     render_engine.frame_layout.CommittedLayoutSnapshot.fromLayout(committed_layout);
                 // The full transcript commits here, not in `commitSurfaceFooterFrame`.
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                        app.terminal_input_runtime.native_clear_probe.invalidateVerification();
+                    }
+                }
             }
             if (result.is_committed()) {
                 switch (render_reconciliation.terminal_transition) {
@@ -2573,6 +2578,19 @@ pub fn Runtime(comptime App: type) type {
             if (result.is_committed() and presentation_commits_transcript) {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                        if (footer_frame.paint.reset_terminal or
+                            render_reconciliation.terminal_transition != .none or
+                            result.terminal_scroll_rows_committed > 0 or
+                            snapshot.reasons.contains(.transcript) or
+                            snapshot.reasons.contains(.resize) or
+                            snapshot.reasons.contains(.external_damage))
+                        {
+                            app.terminal_input_runtime.native_clear_probe.invalidateVerification();
+                        }
+                    }
+                }
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
                 // The transcript this frame committed, the screen agent's, holds every notice written to it before.
                 if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
@@ -4093,7 +4111,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
         const probe = &app.terminal_input_runtime.native_clear_probe;
         switch (hold) {
             .paste => app.input_runtime.paste.on = true,
-            .probe => try probe.begin(alloc, 1, 'x'),
+            .probe => probe.begin(1),
         }
 
         try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
@@ -4103,7 +4121,7 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
 
         switch (hold) {
             .paste => app.input_runtime.paste.on = false,
-            .probe => _ = probe.settle(),
+            .probe => probe.settle(),
         }
         // The loop's pass after the hold (`main.zig` `collectThemeFacts`):
         // what the switch held first, and then the read.
