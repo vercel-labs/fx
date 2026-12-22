@@ -6388,7 +6388,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn suspendToJobControl(app: *App, footer_rows: u16) !void {
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
-                app.terminal_input_runtime.paste_events_enabled
+                app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
                 true;
             const resume_cursor = if (comptime @hasField(App, "terminal_input_runtime") and

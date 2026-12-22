@@ -100,6 +100,13 @@ pub const LaunchCursor = struct {
     delivery_ends: std.bit_set.Static(held_capacity) = .empty,
     /// Whether the held byte the input loop took last ended a delivery.
     taken_ends_delivery: bool = false,
+    /// True when startup's theme probe wrote `theme_background_query_with_fence`
+    /// and returned before consuming its DA1 reply, so the interactive DA1
+    /// ledger starts with 1 outstanding DA1 (R1.8, R4.1).
+    startup_da1_outstanding: bool = false,
+    /// True when startup's theme probe failed/partially wrote its DA1 query so
+    /// the interactive DA1 ledger must start in the unknown (fail-closed) state.
+    startup_da1_write_uncertain: bool = false,
     /// The last launch read stopped at the end of its buffer while the
     /// terminal still had bytes ready, so the last held delivery goes on in
     /// the terminal (`continuesInTerminal`). Any byte fed after clears it.

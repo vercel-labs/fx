@@ -61,7 +61,6 @@ const restart_exit_restore_prefix = normal_exit_mode_restore ++ program_status.s
 const restart_exit_restore = restart_exit_restore_prefix ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const progress_restart_exit_restore = restart_exit_restore_prefix ++ terminal_progress.clear_sequence ++ "\x1b[?5522l\x1b[<u\x1b[>4;0m";
 const tmux_restart_exit_restore = restart_exit_restore_prefix ++ "\x1b[>4;0m";
-const alternate_screen_enter = "\x1b[?1049h";
 const alternate_mouse_tracking_enter = "\x1b[?1000h\x1b[?1006h";
 
 /// Original handlers, written at bootstrap and restored at shutdown. Null
@@ -802,6 +801,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
             const probe = ui_render.beginLaunchThemeDetection(cfg.terminal);
             const detected = probe.detection;
             state.theme_background_probe_asked = probe.probe_asked;
+            state.theme_background_probe_write_uncertain = probe.probe_write_uncertain;
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
                 debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
@@ -820,6 +820,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
             const probe = ui_render.beginLaunchThemeDetection(cfg.terminal);
             const detected = probe.detection;
             state.theme_background_probe_asked = probe.probe_asked;
+            state.theme_background_probe_write_uncertain = probe.probe_write_uncertain;
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             ui_render.initTheme(detected.light, detected.rgb);
         },
@@ -1850,12 +1851,14 @@ pub fn approvalInlineRestoreTransition(
     if (!terminal.fileApprovalScreenActive()) return .none;
     return .{ .restore_normal_screen = .{
         .mouse_tracking_active = terminal.alternate_mouse_tracking_active,
+        .kitty_keyboard_active = terminal.alternate_kitty_keyboard_active,
     } };
 }
 
 pub fn commitApprovalInlineRestore(terminal: *TerminalState, shell: *TranscriptRuntime) void {
     if (!terminal.fileApprovalScreenActive()) return;
     terminal.alternate_mouse_tracking_active = false;
+    terminal.alternate_kitty_keyboard_active = false;
     setAlternateScreenOwner(terminal, shell, .none);
     shell.adoptPendingLaunchCursor();
 }
@@ -1980,9 +1983,11 @@ fn enterAlternateScreen(
 ) !void {
     if (terminal.alternate_screen_owner == owner) return;
     if (terminal.alternate_screen_owner != .none) return error.AlternateScreenAlreadyOwned;
-    // Keep the flag set if the write fails so shutdown still attempts a restore.
+    const kitty_keyboard = io_mod.getenv("TMUX") == null;
+    // Keep the flags set if the write fails so shutdown still attempts a restore.
     setAlternateScreenOwner(terminal, shell, owner);
-    try writeLifecycleTerminalBytes(shell, metrics, alternate_screen_enter);
+    terminal.alternate_kitty_keyboard_active = kitty_keyboard;
+    try writeLifecycleTerminalBytes(shell, metrics, ui_terminal.alternateScreenEnterSequence(kitty_keyboard));
 }
 
 fn leaveAlternateScreen(
@@ -1994,9 +1999,11 @@ fn leaveAlternateScreen(
     if (terminal.alternate_screen_owner != owner) return;
     const restore = ui_terminal.alternateScreenLeaveSequence(
         terminal.alternate_mouse_tracking_active,
+        terminal.alternate_kitty_keyboard_active,
     );
     try writeLifecycleTerminalBytes(shell, metrics, restore);
     terminal.alternate_mouse_tracking_active = false;
+    terminal.alternate_kitty_keyboard_active = false;
     setAlternateScreenOwner(terminal, shell, .none);
     shell.adoptPendingLaunchCursor();
 }
@@ -2292,6 +2299,32 @@ test "approval alternate screen lifecycle restores the shadow terminal once" {
     try std.testing.expect(!terminal.fileApprovalScreenActive());
     try std.testing.expect(!terminal.alternate_mouse_tracking_active);
     try std.testing.expectEqual(@as(u21, 'n'), shell.shadow_vt.?.cellAt(1, 1).?.codepoint);
+}
+
+test "alternate screen pushes kitty keyboard flags on enter and pops before leave outside tmux" {
+    if (io_mod.getenv("TMUX") != null) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const out_path = "alt-kitty.out";
+    const out_file = try tmp.dir.createFile(io_mod.getIo(), out_path, .{ .truncate = true });
+    var shell = TranscriptRuntime{ .stdout_file = out_file };
+    defer shell.deinit(alloc);
+    var metrics = Metrics{};
+    var terminal = TerminalState{};
+
+    try enterFullTranscriptScreen(&terminal, &shell, &metrics);
+    try leaveFullTranscriptScreen(&terminal, &shell, &metrics);
+    shell.stdout_file.close(io_mod.getIo());
+
+    var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
+    defer read_file.close(io_mod.getIo());
+    const bytes = try io_mod.readFileToEnd(alloc, &read_file, 256);
+    defer alloc.free(bytes);
+
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[?1049h\x1b[>1u") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\x1b[<u\x1b[?1049l") != null);
 }
 
 test "approval inline restore keeps ownership armed until frame commit" {
