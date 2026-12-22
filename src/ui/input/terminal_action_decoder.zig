@@ -376,14 +376,6 @@ pub const Decoder = struct {
         return now_ms - self.started_ms >= effective_timeout_ms;
     }
 
-    /// Immediately flushes a bare Escape (`stage == 1`) whose disambiguation
-    /// window was already spent upstream (for example a lone `0x1b` deferred
-    /// after `theme_monitor`'s 75 ms idle timeout).
-    pub fn flushPendingBareEscape(self: *Decoder, now_ms: i64) input_action.TerminalInputIngress {
-        if (!escape_parser.isBareEscapeStage(self.stage)) return .{};
-        return self.flush(now_ms, 0, false);
-    }
-
     /// Immediately flushes an unclosed control-string candidate at the end of a
     /// read delivery when no terminal query that answers with a control string
     /// is outstanding, leaving bare Esc and CSI sequences untouched.
@@ -1634,14 +1626,6 @@ test "bare Escape reports exact wake deadline, keeps 30 ms timeout for split cho
     try std.testing.expect(up.event != null);
     try std.testing.expectEqual(input_action.Action.cursor_up, up.event.?.action.action);
     try std.testing.expect(decoder.nextFlushWakeMs(125, 30) == null);
-
-    // A bare Escape that already waited upstream (e.g. theme_monitor idle timeout)
-    // flushes immediately via `flushPendingBareEscape` without colliding with a second Esc.
-    _ = decoder.feed(0x1b, .{ .now_ms = 200, .paste_active = false, .cancel_pending = false });
-    const immediate = decoder.flushPendingBareEscape(200);
-    try std.testing.expect(immediate.event != null);
-    try std.testing.expectEqual(input_action.Action.escape, immediate.event.?.action.action);
-    try std.testing.expect(!decoder.isBareEscapePending());
 
     // F-T7224-01: rapid double-Esc (`\x1b\x1b`) emits BOTH Escape actions on flush
     // while `\x1b\x1b[D` still decodes as Option+Left (word_left).

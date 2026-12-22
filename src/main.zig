@@ -5479,6 +5479,11 @@ const App = struct {
         }
     }
 
+    pub fn loopBeginInputDelivery(ctx: *anyopaque, bytes: []const u8) void {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        InputAppRuntime.beginInputDelivery(self, bytes);
+    }
+
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
         const self: *App = @ptrCast(@alignCast(ctx));
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
@@ -5489,24 +5494,10 @@ const App = struct {
                 .cursor_probe => {
                     if (try self.routeActivePasteTransportByte(byte)) return;
                     try self.handleCursorDeferredInputByte(byte);
-                    if (!self.terminal_input_runtime.terminal_cursor_probe.hasPendingInput()) {
-                        try InputAppRuntime.settleTimedOutBareEscape(
-                            self,
-                            io_mod.milliTimestamp(),
-                            input_limits,
-                            max_prompt_history,
-                        );
-                    }
                 },
                 .theme_monitor => {
                     try self.handleAfterThemeMonitorByte(byte);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
-                        try InputAppRuntime.settleTimedOutBareEscape(
-                            self,
-                            io_mod.milliTimestamp(),
-                            input_limits,
-                            max_prompt_history,
-                        );
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
                             self,
                             input_limits,
