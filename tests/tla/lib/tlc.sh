@@ -63,7 +63,8 @@ tlc_default_workers() {
         }
         {
             line = $0
-            # Strip (* ... *) block comments, including multi-line ones.
+            # Strip (* ... *) block comments and \* line comments in order:
+            # outside a block comment, whichever marker comes first wins.
             while (1) {
                 if (in_comment) {
                     end_pos = index(line, "*)")
@@ -71,7 +72,12 @@ tlc_default_workers() {
                     line = substr(line, end_pos + 2)
                     in_comment = 0
                 }
+                line_pos = index(line, "\\*")
                 start_pos = index(line, "(*")
+                if (line_pos > 0 && (start_pos == 0 || line_pos < start_pos)) {
+                    line = substr(line, 1, line_pos - 1)
+                    break
+                }
                 if (start_pos == 0) break
                 before = substr(line, 1, start_pos - 1)
                 after = substr(line, start_pos + 2)
@@ -83,7 +89,6 @@ tlc_default_workers() {
                 }
                 line = before " " substr(after, end_pos + 2)
             }
-            sub(/\\\*.*/, "", line)
             n = split(line, toks, /[ \t\r]+/)
             for (i = 1; i <= n; i++) {
                 tok = toks[i]
