@@ -602,13 +602,41 @@ class LoadNightProfileTests(unittest.TestCase):
             stale.load_night_profile(self.root, "aarch64-linux")
 
 
+def _trusted_run(
+    run_id: int,
+    *,
+    workflow: str,
+    repo: str = "o/r",
+    event: str = "schedule",
+    head_branch: str = "main",
+    head_sha: str | None = None,
+    **extra: object,
+) -> dict[str, object]:
+    item: dict[str, object] = {
+        "id": run_id,
+        "path": f".github/workflows/{workflow}",
+        "event": event,
+        "head_branch": head_branch,
+        "head_repository": {"full_name": repo},
+    }
+    if head_sha is not None:
+        item["head_sha"] = head_sha
+    item.update(extra)
+    return item
+
+
 class FindNightProfileTests(unittest.TestCase):
     def api(self, aggregate: dict[int, str], artifacts: dict[int, list[dict]]):
         def answer(path: str, key: str | None = None) -> object:
             if "/workflows/" in path:
                 # The run list is bounded by per_page, so one page is read.
                 self.assertIsNone(key)
-                return {"workflow_runs": [{"id": run, "head_sha": f"{run}" * 4} for run in aggregate]}
+                return {
+                    "workflow_runs": [
+                        _trusted_run(run, workflow=stale.NIGHTLY_WORKFLOW, head_sha=f"{run}" * 4)
+                        for run in aggregate
+                    ]
+                }
             run = int(path.split("/runs/")[1].split("/")[0])
             # A release dry run's jobs and artifacts are read page by page.
             self.assertEqual("jobs" if "/jobs" in path else "artifacts", key)
@@ -639,7 +667,12 @@ class FindNightProfileTests(unittest.TestCase):
     def nights(self, conclusions: dict[int, dict[str, str]]):
         def answer(path: str, key: str | None = None) -> object:
             if "/workflows/" in path:
-                return {"workflow_runs": [{"id": run, "head_sha": f"{run}" * 4} for run in conclusions]}
+                return {
+                    "workflow_runs": [
+                        _trusted_run(run, workflow=stale.NIGHTLY_WORKFLOW, head_sha=f"{run}" * 4)
+                        for run in conclusions
+                    ]
+                }
             run = int(path.split("/runs/")[1].split("/")[0])
             if "/jobs" in path:
                 return {"jobs": [{"name": stale.TARGETS[target].aggregate_job, "conclusion": conclusion}
@@ -677,7 +710,12 @@ class AlreadyCheckedTests(unittest.TestCase):
         def answer(path: str, key: str | None = None) -> object:
             if "/workflows/" in path:
                 self.assertIn("event=schedule&head_sha=abc&status=completed", path)
-                return {"workflow_runs": [{"id": run} for run in runs]}
+                return {
+                    "workflow_runs": [
+                        _trusted_run(run, workflow="nightly.yml")
+                        for run in runs
+                    ]
+                }
             self.assertEqual("jobs", key)
             run = int(path.split("/runs/")[1].split("/")[0])
             return {"jobs": [{"name": name, "conclusion": conclusion} for name, conclusion in runs[run].items()]}
@@ -709,7 +747,7 @@ class AlreadyCheckedTests(unittest.TestCase):
         def answer(path: str, key: str | None = None) -> object:
             paths.append(path)
             if "/workflows/" in path:
-                return {"workflow_runs": [{"id": 1}]}
+                return {"workflow_runs": [_trusted_run(1, workflow=macos.workflow)]}
             return {"jobs": [{"name": macos.candidate_job, "conclusion": "success"}, {"name": macos.report_job, "conclusion": "success"}]}
 
         self.assertTrue(stale.already_checked("o/r", "abc", 99, "aarch64-macos", api=answer))
@@ -1155,8 +1193,8 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         # Case 1: nightly passed 38h ago (> 36h), newer nightly failed, no refresh yet -> needs_refresh=True.
         api_old = make_api(
             nightly_runs=[
-                {"id": 20, "head_sha": "f" * 40, "html_url": "https://github.com/o/r/actions/runs/20"},
-                {"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"},
+                _trusted_run(20, workflow=stale.NIGHTLY_WORKFLOW, head_sha="f" * 40, html_url="https://github.com/o/r/actions/runs/20"),
+                _trusted_run(10, workflow=stale.NIGHTLY_WORKFLOW, head_sha="1" * 40, html_url="https://github.com/o/r/actions/runs/10"),
             ],
             refresh_artifacts=[],
             active_runs=[],
@@ -1178,9 +1216,12 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
 
         # Case 2: same 38h-old nightly, but another run (500) already has refresh_job in_progress -> dedup skips second refresh.
         api_active = make_api(
-            nightly_runs=[{"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"}],
+            nightly_runs=[_trusted_run(10, workflow=stale.NIGHTLY_WORKFLOW, head_sha="1" * 40, html_url="https://github.com/o/r/actions/runs/10")],
             refresh_artifacts=[],
-            active_runs=[{"id": 500, "status": "in_progress"}, {"id": 999, "status": "in_progress"}],
+            active_runs=[
+                _trusted_run(500, workflow=target.workflow, status="in_progress"),
+                _trusted_run(999, workflow=target.workflow, status="in_progress"),
+            ],
             jobs_by_run={
                 10: [{"name": target.aggregate_job, "conclusion": "success"}],
                 500: [{"name": target.refresh_job, "status": "in_progress", "conclusion": None}],
@@ -1198,7 +1239,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         # beats 38h-old nightly via direct artifact listing with no per-run fan-out; ignores expired,
         # non-main, and failed-refresh artifacts.
         api_refreshed = make_api(
-            nightly_runs=[{"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"}],
+            nightly_runs=[_trusted_run(10, workflow=stale.NIGHTLY_WORKFLOW, head_sha="1" * 40, html_url="https://github.com/o/r/actions/runs/10")],
             refresh_artifacts=[
                 {
                     "name": target.refresh_artifact_name,
@@ -1251,7 +1292,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
 
         # Case 4: newer nightly (1h ago) automatically supersedes earlier refresh (4h ago).
         api_recovered = make_api(
-            nightly_runs=[{"id": 40, "head_sha": "4" * 40, "html_url": "https://github.com/o/r/actions/runs/40"}],
+            nightly_runs=[_trusted_run(40, workflow=stale.NIGHTLY_WORKFLOW, head_sha="4" * 40, html_url="https://github.com/o/r/actions/runs/40")],
             refresh_artifacts=[
                 {
                     "name": target.refresh_artifact_name,
@@ -1279,7 +1320,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
 
         # Case 5: no profile anywhere -> CLI exits 75 with JSON status=profile_stale and needs_refresh=True.
         api_none = make_api(
-            nightly_runs=[{"id": 20, "head_sha": "f" * 40, "html_url": "https://github.com/o/r/actions/runs/20"}],
+            nightly_runs=[_trusted_run(20, workflow=stale.NIGHTLY_WORKFLOW, head_sha="f" * 40, html_url="https://github.com/o/r/actions/runs/20")],
             refresh_artifacts=[],
             active_runs=[],
             jobs_by_run={20: [{"name": target.aggregate_job, "conclusion": "failure"}]},
@@ -1515,6 +1556,82 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                 )
                 self.assertIsNone(only_forged)
 
+    def test_active_refresh_exists_rejects_fork_main_pull_request_push_and_wrong_workflow(self) -> None:
+        target = stale.TARGETS["aarch64-linux"]
+        untrusted_runs = (
+            ("fork main PR", {"id": 301, "path": ".github/workflows/nightly.yml", "event": "pull_request", "head_branch": "main", "head_repository": {"full_name": "attacker/r"}}),
+            ("fork main workflow_dispatch", {"id": 302, "path": ".github/workflows/nightly.yml", "event": "workflow_dispatch", "head_branch": "main", "head_repository": {"full_name": "attacker/r"}}),
+            ("same-repo pull_request", {"id": 303, "path": ".github/workflows/nightly.yml", "event": "pull_request", "head_branch": "main", "head_repository": {"full_name": "o/r"}}),
+            ("same-repo push", {"id": 304, "path": ".github/workflows/nightly.yml", "event": "push", "head_branch": "main", "head_repository": {"full_name": "o/r"}}),
+            ("wrong workflow path", {"id": 305, "path": ".github/workflows/pr.yml", "event": "workflow_dispatch", "head_branch": "main", "head_repository": {"full_name": "o/r"}}),
+            ("non-main head_branch", {"id": 306, "path": ".github/workflows/nightly.yml", "event": "workflow_dispatch", "head_branch": "feature/evil", "head_repository": {"full_name": "o/r"}}),
+            ("missing head_repository", {"id": 307, "path": ".github/workflows/nightly.yml", "event": "schedule", "head_branch": "main"}),
+        )
+        for label, bad_run in untrusted_runs:
+            with self.subTest(case=label):
+                job_fetches: list[str] = []
+
+                def api(path: str, key: str | None = None, run=bad_run, fetched=job_fetches) -> object:
+                    if "/workflows/" in path:
+                        return {"workflow_runs": [run] if "status=in_progress" in path else []}
+                    fetched.append(path)
+                    return {"jobs": [{"name": target.refresh_job, "status": "in_progress"}]}
+
+                self.assertFalse(stale._active_refresh_exists("o/r", target, api, current_run_id=999))
+                self.assertEqual([], job_fetches)
+
+        # Trusted schedule and workflow_dispatch runs on main from the same repo ARE recognized.
+        for event in ("schedule", "workflow_dispatch"):
+            with self.subTest(trusted_event=event):
+                good_run = _trusted_run(400, workflow=target.workflow, event=event)
+
+                def ok_api(path: str, key: str | None = None, run=good_run) -> object:
+                    if "/workflows/" in path:
+                        return {"workflow_runs": [run] if "status=queued" in path else []}
+                    return {"jobs": [{"name": target.refresh_job, "status": "queued"}]}
+
+                self.assertTrue(stale._active_refresh_exists("o/r", target, ok_api, current_run_id=999))
+
+    def test_find_night_profile_and_already_checked_reject_untrusted_runs(self) -> None:
+        target = stale.TARGETS["aarch64-linux"]
+
+        # Fork PR editing release-dry-run.yml from a branch named main must not supersede trusted nightly runs.
+        forged_dry_run = {
+            "id": 501,
+            "head_sha": "f" * 40,
+            "path": f".github/workflows/{stale.NIGHTLY_WORKFLOW}",
+            "event": "pull_request",
+            "head_branch": "main",
+            "head_repository": {"full_name": "attacker/r"},
+        }
+        trusted_dry_run = _trusted_run(500, workflow=stale.NIGHTLY_WORKFLOW, head_sha="a" * 40)
+
+        def dry_api(path: str, key: str | None = None) -> object:
+            if "/workflows/" in path:
+                return {"workflow_runs": [forged_dry_run, trusted_dry_run]}
+            run_id = int(path.split("/runs/")[1].split("/")[0])
+            if run_id == 501:
+                raise AssertionError("must not inspect jobs/artifacts of an untrusted fork dry run")
+            if "/jobs" in path:
+                return {"jobs": [{"name": target.aggregate_job, "conclusion": "success"}]}
+            return {"artifacts": [{"name": f"{target.artifact_prefix}a-attempt-1", "expired": False, "created_at": "2026-12-22T04:00:00Z"}]}
+
+        found = stale.find_night_profile("o/r", "aarch64-linux", dry_api)
+        self.assertEqual(500, found["run_id"])
+
+        # Untrusted run in already_checked (wrong repo / pull_request / wrong workflow) must not suppress main checks.
+        for bad_run in (
+            {"id": 601, "path": ".github/workflows/nightly.yml", "event": "schedule", "head_branch": "main", "head_repository": {"full_name": "attacker/r"}},
+            {"id": 602, "path": ".github/workflows/pr.yml", "event": "schedule", "head_branch": "main", "head_repository": {"full_name": "o/r"}},
+            {"id": 603, "path": ".github/workflows/nightly.yml", "event": "pull_request", "head_branch": "main", "head_repository": {"full_name": "o/r"}},
+        ):
+            def checked_api(path: str, key: str | None = None, run=bad_run) -> object:
+                if "/workflows/" in path:
+                    return {"workflow_runs": [run]}
+                raise AssertionError("must not inspect jobs of an untrusted run in already_checked")
+
+            self.assertFalse(stale.already_checked("o/r", "abc", 99, "aarch64-linux", api=checked_api))
+
     def test_refresh_builds_workloads_only_profile_lists_and_ineligible_manifest(self) -> None:
         for target in ("aarch64-linux", "aarch64-macos"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
@@ -1697,7 +1814,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
             with self.subTest(refresh_conclusion=refresh_conclusion):
                 def api(path: str, key: str | None = None, conclusion: str = refresh_conclusion) -> object:
                     if "/workflows/" in path:
-                        return {"workflow_runs": [{"id": 77}]}
+                        return {"workflow_runs": [_trusted_run(77, workflow=check.workflow)]}
                     return {
                         "jobs": [
                             {"name": check.candidate_job, "conclusion": "success"},
@@ -1722,7 +1839,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
         ):
             def ok_api(path: str, key: str | None = None, items=jobs) -> object:
                 if "/workflows/" in path:
-                    return {"workflow_runs": [{"id": 77}]}
+                    return {"workflow_runs": [_trusted_run(77, workflow=check.workflow)]}
                 return {"jobs": items}
 
             self.assertTrue(stale.already_checked("o/r", "abc", 99, "aarch64-linux", api=ok_api))

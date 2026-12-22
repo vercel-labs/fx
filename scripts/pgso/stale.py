@@ -939,6 +939,36 @@ def _parse_iso_utc(timestamp: str) -> datetime.datetime | None:
     return parsed.astimezone(datetime.timezone.utc)
 
 
+TRUSTED_WORKFLOW_EVENTS = ("schedule", "workflow_dispatch")
+
+
+def _is_trusted_workflow_run(
+    run: object,
+    repo: str,
+    workflow: str,
+    *,
+    events: Sequence[str] = TRUSTED_WORKFLOW_EVENTS,
+) -> bool:
+    """Whether a GitHub Actions workflow-run object is an authentic run of
+    `.github/workflows/<workflow>` on `main` from `repo` itself triggered by
+    one of `events`, never a fork or pull_request run from a branch named
+    `main`."""
+    if not isinstance(run, Mapping):
+        return False
+    head_repo = run.get("head_repository")
+    return (
+        run.get("path") == f".github/workflows/{workflow}"
+        and run.get("event") in events
+        and run.get("head_branch") == "main"
+        and isinstance(head_repo, Mapping)
+        and head_repo.get("full_name") == repo
+    )
+
+
+def _is_trusted_nightly_run(run: object, repo: str, check: StaleTarget) -> bool:
+    return _is_trusted_workflow_run(run, repo, check.workflow)
+
+
 def _active_refresh_exists(
     repo: str,
     check: StaleTarget,
@@ -946,11 +976,13 @@ def _active_refresh_exists(
     *,
     current_run_id: int | None,
 ) -> bool:
-    """Whether another active or queued `nightly.yml` run on main already has
-    `check.refresh_job` running or queued."""
+    """Whether another active or queued trusted `nightly.yml` run on main
+    already has `check.refresh_job` running or queued."""
     for status in ("in_progress", "queued"):
         runs = api(f"repos/{repo}/actions/workflows/{check.workflow}/runs?branch=main&status={status}&per_page=10")
         for run in runs.get("workflow_runs", []):
+            if not _is_trusted_nightly_run(run, repo, check):
+                continue
             if current_run_id is not None and run.get("id") == current_run_id:
                 continue
             jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs").get("jobs", [])
@@ -966,6 +998,7 @@ def _newest_artifact(
     runs: Sequence[Mapping[str, object]],
     *,
     repo: str,
+    workflow: str,
     job_name: str,
     artifact_prefix: str,
     api: GhApi,
@@ -973,6 +1006,8 @@ def _newest_artifact(
 ) -> tuple[dict[str, object] | None, str | None]:
     failing_url: str | None = None
     for run in runs:
+        if not _is_trusted_workflow_run(run, repo, workflow):
+            continue
         jobs = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
         matched = [job for job in jobs if job.get("name") == job_name]
         if not any(job.get("conclusion") == "success" for job in matched):
@@ -1012,6 +1047,7 @@ def find_night_profile(repo: str, target: str, api: GhApi = _gh_api) -> dict[str
     found, _ = _newest_artifact(
         runs["workflow_runs"],
         repo=repo,
+        workflow=NIGHTLY_WORKFLOW,
         job_name=nightly.aggregate_job,
         artifact_prefix=nightly.artifact_prefix,
         api=api,
@@ -1052,21 +1088,11 @@ def _newest_refresh_artifact(
         key=lambda artifact: str(artifact.get("created_at", "")),
         reverse=True,
     )
-    expected_workflow_path = f".github/workflows/{check.workflow}"
     for artifact in candidates:
         workflow_run = artifact["workflow_run"]
         run_id = workflow_run["id"]
         run = api(f"repos/{repo}/actions/runs/{run_id}")
-        if not isinstance(run, Mapping):
-            continue
-        head_repo = run.get("head_repository")
-        if (
-            run.get("path") != expected_workflow_path
-            or run.get("event") not in ("schedule", "workflow_dispatch")
-            or run.get("head_branch") != "main"
-            or not isinstance(head_repo, Mapping)
-            or head_repo.get("full_name") != repo
-        ):
+        if not _is_trusted_nightly_run(run, repo, check):
             continue
         jobs = api(f"repos/{repo}/actions/runs/{run_id}/jobs?filter=latest&per_page=100", key="jobs")["jobs"]
         if any(job.get("name") == check.refresh_job and job.get("conclusion") == "success" for job in jobs):
@@ -1099,6 +1125,7 @@ def find_stale_profile(
     nightly_found, failing_nightly_url = _newest_artifact(
         nightly_runs,
         repo=repo,
+        workflow=NIGHTLY_WORKFLOW,
         job_name=check.aggregate_job,
         artifact_prefix=check.artifact_prefix,
         api=api,
@@ -1168,6 +1195,8 @@ def already_checked(repo: str, sha: str, run_id: int, target: str, api: GhApi = 
     try:
         runs = api(f"repos/{repo}/actions/workflows/{check.workflow}/runs?event=schedule&head_sha={sha}&status=completed&per_page=20")
         for run in runs["workflow_runs"]:
+            if not _is_trusted_workflow_run(run, repo, check.workflow, events=("schedule",)):
+                continue
             if run["id"] == run_id:
                 continue
             jobs = {job["name"]: job["conclusion"] for job in api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs")["jobs"]}
