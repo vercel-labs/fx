@@ -1,4 +1,4 @@
-"""Pin every command that .github/workflows/ci.yml runs, so no change drops,
+"""Pin every command that .github/workflows/pr.yml runs, so no change drops,
 moves, or skips a check without saying so.
 
 scripts/ci_check_inventory.json lists each step with a `run` command: its job,
@@ -9,7 +9,7 @@ passes only when every job it needs succeeds, and a job whose need fails or is
 skipped does not succeed, so a failing step fails its required checks. A step
 whose own `continue-on-error`, or its job's, can be true fails no job, so it
 counts for no required check: it is listed as informational. The file also
-lists the events that start the workflow. `check` fails when ci.yml and the
+lists the events that start the workflow. `check` fails when pr.yml and the
 file differ in any of these, or when a listed step runs in no job or in more
 than one. Deleting a step, moving it to a job that no required check needs,
 adding an `if` that skips it, or letting it fail without failing its job is
@@ -34,7 +34,7 @@ from scripts.tests.test_merge_group import REQUIRED_CHECKS, triggers
 from scripts.tests.workflow_text import WORKFLOWS, workflow_jobs
 from scripts.zig_imports import display
 
-CI = WORKFLOWS / "ci.yml"
+CI = WORKFLOWS / "pr.yml"
 INVENTORY = pathlib.Path(__file__).resolve().parent / "ci_check_inventory.json"
 FIELDS = ("job", "step", "job_if", "if", "job_continue_on_error", "continue_on_error", "working_directory", "shell", "required_by", "run")
 
@@ -57,7 +57,12 @@ def _needs(job: str) -> list[str]:
     value = _job_key(job, "needs")
     if value.startswith("["):
         return [name.strip() for name in value.strip("[]").split(",") if name.strip()]
-    return [value] if value else []
+    if value:
+        return [value]
+    found = re.search(rf"(?m)^    {_key('needs')}:[ \t]*\n((?:(?:      - [^\n]+|[ \t]*#[^\n]*|[ \t]*)\n)*)", job)
+    if found is None:
+        return []
+    return [item.strip() for item in re.findall(r"(?m)^      - ([^\s#]+)", found.group(1))]
 
 
 def _step_key(step: str, key: str) -> str:
@@ -86,7 +91,7 @@ def _run(step: str) -> str | None:
 
 
 def required_by(workflow: str) -> dict[str, list[str]]:
-    """For each job, the required checks of ci.yml whose jobs are it or need
+    """For each job, the required checks of pr.yml whose jobs are it or need
     it, directly or through other jobs."""
     jobs = workflow_jobs(workflow)
     covered: dict[str, set[str]] = {job: set() for job in jobs}
@@ -95,12 +100,12 @@ def required_by(workflow: str) -> dict[str, list[str]]:
             continue
         roots = [job for job, body in jobs.items() if _job_key(body, "name") == check]
         if len(roots) != 1:
-            raise AssertionError(f"ci.yml has {len(roots)} jobs named {check!r}, not 1")
+            raise AssertionError(f"pr.yml has {len(roots)} jobs named {check!r}, not 1")
         pending = list(roots)
         while pending:
             job = pending.pop()
             if job not in jobs:
-                raise AssertionError(f"a job needs {job!r}, which ci.yml does not have")
+                raise AssertionError(f"a job needs {job!r}, which pr.yml does not have")
             if check not in covered[job]:
                 covered[job].add(check)
                 pending.extend(_needs(jobs[job]))
@@ -114,7 +119,7 @@ def may_continue(value: str) -> bool:
 
 
 def inventory(workflow: str) -> dict:
-    """What ci.yml runs, in the inventory file's shape."""
+    """What pr.yml runs, in the inventory file's shape."""
     covered = required_by(workflow)
     steps = []
     for job, body in workflow_jobs(workflow).items():
@@ -150,7 +155,7 @@ def problems(workflow: str, pinned: dict) -> list[str]:
     found = []
     actual = inventory(workflow)
     if actual["events"] != pinned["events"]:
-        found.append(f"ci.yml runs on {actual['events']}, the inventory lists {pinned['events']}")
+        found.append(f"pr.yml runs on {actual['events']}, the inventory lists {pinned['events']}")
     key = lambda step: json.dumps([step[field] for field in FIELDS])
     have = Counter(key(step) for step in actual["steps"])
     want = Counter(key(step) for step in pinned["steps"])

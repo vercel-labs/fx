@@ -1,12 +1,10 @@
 const std = @import("std");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
-const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
-const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const elicitation = @import("../mcp/elicitation.zig");
@@ -27,7 +25,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_trust = @import("../hooks_host/trust.zig");
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
-const mod_registry = @import("../mods/registry.zig");
+const command_specs = @import("../slash_commands/command_specs.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -81,7 +79,7 @@ pub const State = struct {
     /// and the host keeps this address.
     host_sink: ?*HostSink = null,
     /// What `/mcp` completes, rebuilt on the UI thread from the host's status.
-    host_completion: []const mod_registry.ArgumentCompletion = &.{},
+    host_completion: []const command_specs.ArgumentCompletion = &.{},
     host_completion_arena: ?std.heap.ArenaAllocator = null,
     host_completion_at_ms: i64 = 0,
     host_reload_requested: std.atomic.Value(bool) = .init(false),
@@ -208,8 +206,8 @@ pub const State = struct {
     /// On the UI thread: starts a reload of the config when a `/mcp` command
     /// changed it, or, with `.files` and `.prompt`, when the config files
     /// changed since the last reload started. The reload runs off this
-    /// thread, since reading the config waits on each mod pin another fx
-    /// holds, and `takeReload` takes its outcome on a later pass. A change
+    /// thread so the input loop never waits on disk reads, and `takeReload`
+    /// takes its outcome on a later pass. A change
     /// while one runs makes one more run after it. True when a reload started
     /// or will run once more. A load that fails keeps the current servers and
     /// says so once per change, since the stamp read for it is kept.
@@ -621,7 +619,7 @@ pub const State = struct {
     fn destroyHost(self: *State) void {
         self.host_closing.store(true, .release);
         // First, so the reload changes no host while the servers stop: the
-        // cancel ends its wait for a busy mod pin, and it leaves none held.
+        // cancel ends any in-flight read wait.
         if (self.host_reload.cancelAndAwait()) |outcome| self.applyReload(outcome, .at_exit);
         // The sign-in `/mcp add` started holds a lease on the host: it ends before the host goes.
         self.cancelSignIn();
@@ -874,7 +872,7 @@ pub const State = struct {
         return sink.notices.toOwnedSlice(std.heap.c_allocator) catch &.{};
     }
 
-    const verb_completions = [_]mod_registry.ArgumentCompletion{
+    const verb_completions = [_]command_specs.ArgumentCompletion{
         .{ .full = "/mcp list", .description = "configured servers" },
         .{ .full = "/mcp show", .description = "connect to a server and list its tools" },
         .{ .full = "/mcp add", .description = "add a server" },
@@ -903,7 +901,7 @@ pub const State = struct {
         return changed;
     }
 
-    fn sameCompletions(a: []const mod_registry.ArgumentCompletion, b: []const mod_registry.ArgumentCompletion) bool {
+    fn sameCompletions(a: []const command_specs.ArgumentCompletion, b: []const command_specs.ArgumentCompletion) bool {
         if (a.len != b.len) return false;
         for (a, b) |x, y| {
             if (!std.mem.eql(u8, x.full, y.full) or x.select_description != y.select_description) return false;
@@ -926,7 +924,7 @@ pub const State = struct {
         return completion or menu or status;
     }
 
-    fn buildCompletion(self: *State, a: Allocator) ![]const mod_registry.ArgumentCompletion {
+    fn buildCompletion(self: *State, a: Allocator) ![]const command_specs.ArgumentCompletion {
         const lease = self.leaseHost() orelse return completionsFor(a, &.{});
         defer lease.deinit();
         // Rebuilt twice a second on the UI thread, so it doesn't wait for saved credentials.
@@ -934,8 +932,8 @@ pub const State = struct {
     }
 
     /// The verbs, then each verb's servers, every one described by its status row, as `/mcp` and `fx mcp list` say it.
-    fn completionsFor(a: Allocator, statuses: []const mcp_host.Status) ![]const mod_registry.ArgumentCompletion {
-        var out: std.ArrayList(mod_registry.ArgumentCompletion) = .empty;
+    fn completionsFor(a: Allocator, statuses: []const mcp_host.Status) ![]const command_specs.ArgumentCompletion {
+        var out: std.ArrayList(command_specs.ArgumentCompletion) = .empty;
         try out.appendSlice(a, &verb_completions);
         for (statuses) |status| {
             if (!mcp_verbs.isValidServerName(status.name)) continue;
@@ -959,10 +957,6 @@ pub const State = struct {
     /// Whether a `/mcp` command changed the config since the last call.
     pub fn takeHostReload(self: *State) bool {
         return self.host_reload_requested.swap(false, .acq_rel);
-    }
-
-    pub fn requestHostReload(self: *State) void {
-        self.host_reload_requested.store(true, .release);
     }
 
     /// Runs `/mcp ARGS` off the UI thread, since `show` may wait for a
@@ -1596,8 +1590,7 @@ fn hasWorkspaceServer(servers: []const mcp_config.Server) bool {
 }
 
 /// Whether the .mcp.json on disk now has servers for `/trust` to trust, read from that file as it is now. The host
-/// loads the change in the background, as for /mcp; nothing waits for that reload, which also pins the mods and can
-/// wait seconds on a pin another fx holds.
+/// loads the change in the background, as for /mcp; nothing waits for that reload.
 pub fn hasProjectServers(app: anytype) bool {
     _ = app.refreshMcpHostFromFiles(app.screenAgent());
     return projectFileHasServers(app.alloc, app.workspace_root);
@@ -2174,28 +2167,6 @@ test "the config stamp follows the MCP config files and project choices, and not
     try writeTestFile(&tmp, "home/.fx/settings.json", unrelated);
     try std.testing.expectEqual(project, configStamp(alloc, home, root));
 
-    if (comptime !build_options.libfx) {
-        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
-        try tmp.dir.createDirPath(io_mod.getIo(), "src-mod");
-        const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
-        defer alloc.free(mods_dir);
-        const src_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-mod");
-        defer alloc.free(src_dir);
-        try writeTestFile(&tmp, "src-mod/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
-        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", src_dir));
-        const mod_added = configStamp(alloc, home, root);
-        try std.testing.expect(mod_added != project);
-
-        try writeTestFile(&tmp, "src-mod/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
-        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.update(alloc, mods_dir, "alpha", src_dir));
-        const mod_updated = configStamp(alloc, home, root);
-        try std.testing.expect(mod_updated != mod_added);
-
-        try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.setOn(alloc, mods_dir, "alpha", false));
-        const mod_disabled = configStamp(alloc, home, root);
-        try std.testing.expect(mod_disabled != mod_updated);
-    }
-
     const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ @import("../mcp/project_config.zig").enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{root});
     defer alloc.free(approved);
     try writeTestFile(&tmp, "home/.fx/settings.json", approved);
@@ -2499,7 +2470,7 @@ test "a host a reload builds after the first frame checks its commands, as the f
     try std.testing.expect(statuses[0].command_missing);
 }
 
-/// A reload that waits until the test lets it go or the reload is cancelled, as one does on a mod pin another fx holds.
+/// A reload that waits until the test lets it go or the reload is cancelled.
 const HeldReload = struct {
     var release: std.atomic.Value(u32) = .init(0);
     var started: std.atomic.Value(u32) = .init(0);
@@ -2508,8 +2479,8 @@ const HeldReload = struct {
     var changed: std.atomic.Value(u32) = .init(0);
     /// The home folder the load reads the files of.
     var home: ?[]const u8 = null;
-    /// The load reads the files before it waits, as `loadNativeConfigs` reads the profile before the mod pins; else
-    /// after, as it reads the project's file.
+    /// The load reads the files before it waits, as `loadNativeConfigs` reads the profile before the project's file;
+    /// else after, as it reads the project's file.
     var reads_first = false;
 
     fn reset(home_dir: []const u8) void {
@@ -2527,7 +2498,7 @@ const HeldReload = struct {
         io_mod.getIo().futexWake(u32, &started.raw, std.math.maxInt(u32));
         while (release.load(.acquire) == 0) {
             io_mod.getIo().futexWait(u32, &release.raw, 0) catch |err| switch (err) {
-                // As a pin's wait ends on the task's cancel; the load then reads the flag.
+                // As a slow read ends on the task's cancel; the load then reads the flag.
                 error.Canceled => break,
             };
         }
@@ -2705,7 +2676,7 @@ test "a change during a reload loads at the next check, even when the files end 
     try writeTestFile(&dirs.tmp, "home/.fx/mcp.json", linear);
     try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
     try HeldReload.waitStarted(1);
-    // While it waits on the pins, an editor saves another config; the reload reads that one.
+    // While it is reading, an editor saves another config; the reload reads that one.
     try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
         \\{"mcp":{"other":{"url":"https://other.example/mcp"}}}
     );
@@ -2719,7 +2690,7 @@ test "a change during a reload loads at the next check, even when the files end 
     try std.testing.expect(!state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
 }
 
-test "a profile server another session removes while a reload waits on the pins, after it read the profile, goes at the next check" {
+test "a profile server another session removes while a reload is still reading, after it read the profile, goes at the next check" {
     const alloc = std.testing.allocator;
     var dirs = try ReloadTestDirs.init(alloc);
     defer dirs.deinit(alloc);
@@ -2737,7 +2708,7 @@ test "a profile server another session removes while a reload waits on the pins,
         \\{"mcp":{"a":{"url":"https://a.example/mcp"},"b":{"url":"https://b.example/mcp"}}}
     );
     try std.testing.expect(state.refreshHost(alloc, dirs.home, dirs.root, registry, .files));
-    // The reload read the profile, as `loadNativeConfigs` does first, and waits on a mod pin.
+    // The reload read the profile, as `loadNativeConfigs` does first, and is still reading the rest.
     try HeldReload.waitStarted(1);
     // Meanwhile `fx mcp remove b` in another session.
     try writeTestFile(&dirs.tmp, "home/.fx/mcp.json",
@@ -2792,7 +2763,7 @@ test "a /mcp command waits on its own thread for the reload started before it, a
     Command.run(&state, state.host_reloads_started, &done);
 }
 
-test "at exit, a reload that waits on a pin is cancelled at once, applies nothing, and lets a waiting /mcp command go" {
+test "at exit, a reload that is still reading is cancelled at once, applies nothing, and lets a waiting /mcp command go" {
     const alloc = std.testing.allocator;
     var dirs = try ReloadTestDirs.init(alloc);
     defer dirs.deinit(alloc);

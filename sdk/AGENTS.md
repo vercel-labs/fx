@@ -35,7 +35,7 @@ The SDK has two WebAssembly surfaces and one shared JavaScript host layer:
 | Checkpoint format, including the libfx version, tool set, and model each checkpoint records | `src/core/agent/runtime/checkpoint.zig` |
 | Images a session saves once, by name: naming in journal events and checkpoints, and the two-phase open | `src/core/session/session_codec.zig`, `src/acp/libfx_journal.zig`, and `src/acp/server.zig` |
 | A session's image store (the internal `persistenceImages` key) and storing before sending | `sdk/engine.js`; a durable session's images are World streams in `sdk/durable.js` |
-| Commands required by CI | `.github/workflows/ci.yml` |
+| Commands required by CI | `.github/workflows/pr.yml` |
 
 Do not treat the demos or this file as the implementation contract. When prose and behavior disagree, establish the current behavior from code and focused tests before changing either.
 

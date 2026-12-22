@@ -1115,8 +1115,9 @@ pub fn composeFooterFrame(
     // The frame takes the row when it is pushed and leaves it empty, so this frees it only on an error before that.
     defer hint_row.deinit(alloc);
     frame.danger_status_visible = danger_status_visible;
-    // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits.
-    const keep_hint_row = approval_active or ctx.ctrl_c_pending;
+    // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits,
+    // unless `status_note_replaces_hint` is set (e.g. while orphan control-string discard is ignoring plain keys, R3.8).
+    const keep_hint_row = (approval_active and !ctx.status_note_replaces_hint) or ctx.ctrl_c_pending;
     if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, keep_hint_row);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
@@ -1580,6 +1581,39 @@ test "transcript viewer footer shows the status note beside its keys" {
         shell.layout.cols,
         "  press ctrl+c again to exit",
     );
+
+    // Resizing an approval surface from 80 to 60 columns while orphan discard
+    // is active keeps the full recovery hint visible on every redraw (R3.8).
+    const hint_text = "Ignoring terminal data. Press an arrow key to continue.";
+    const approval_request = @import("../../core/permissions/permission_request.zig").PermissionRequest{
+        .id = 1,
+        .label = "echo hi",
+        .command = "echo hi",
+    };
+    const approval_proj = @import("../../core/permissions/approval_prompt.zig").Projection{
+        .request = approval_request,
+        .choice_index = 0,
+        .amendment_choice = null,
+        .allow_draft = "",
+        .allow_draft_cursor = 0,
+        .deny_draft = "",
+        .deny_draft_cursor = 0,
+        .review = null,
+    };
+    var approval_input = planner_input;
+    approval_input.ctx = testContext(&input);
+    approval_input.allocated_rows = 6;
+    approval_input.approval = approval_proj;
+    approval_input.ctx.status_note = hint_text;
+    approval_input.ctx.status_note_warns = false;
+    approval_input.ctx.status_note_replaces_hint = true;
+    for ([_]u16{ 80, 60 }) |cols| {
+        shell.layout.cols = cols;
+        const resized_plan = planFooterPaint(&shell, approval_input);
+        var resized_frame = try composeFooterFrame(alloc, &shell, approval_input, resized_plan.paint);
+        defer resized_frame.deinit(alloc);
+        try expectFrameRowContains(&resized_frame, resized_plan.paint.footer.hint, cols, hint_text);
+    }
 }
 
 test "transcript viewer footer says when older history could not load or is damaged" {

@@ -1222,6 +1222,8 @@ fn authorizeBridgeCall(
         .refused => |why| return .{ .deny = why },
     };
     const call: ToolCall = .{ .id = request_id, .name = tool, .arguments_json = arguments_json };
+    // A note the person typed with an allow is not passed on here: the calling
+    // command reads only the tool's result, and nothing carries a note to it.
     return switch (try checkNestedCall(ctx, arena, call, resolved)) {
         .allow => .{ .allow = .{ .binding = resolved.mcp_binding } },
         .deny => |why| .{ .deny = why },
@@ -1258,8 +1260,9 @@ fn noMcpToolText(arena: Allocator, tool: []const u8) Allocator.Error![]const u8 
 }
 
 const NestedCheck = union(enum) {
-    /// The context the call runs in.
-    allow: Context,
+    /// The context the call runs in, and the note the person typed with
+    /// their allow when a prompt asked them, which only a prompt answer sets.
+    allow: struct { context: Context, note: ?[]const u8 = null },
     /// Why not, for the model.
     deny: []const u8,
     /// The check needs a person, and no one can be asked through this
@@ -1297,7 +1300,7 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         if (outcome.decision == .always) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
-        return .{ .allow = check };
+        return .{ .allow = .{ .context = check, .note = outcome.feedback } };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
     if (outcome.decision == .permission_required) return .{ .needs_person = try tool_result_errors.permissionDenialText(
@@ -3635,7 +3638,7 @@ const SubagentApprovalCheck = struct {
     /// in main's session. Empty when the answer is not for a named subagent.
     agent: []const u8 = "",
 
-    fn check(raw: *anyopaque, arena: Allocator, call: ToolCall) anyerror!?[]const u8 {
+    fn check(raw: *anyopaque, arena: Allocator, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *SubagentApprovalCheck = @ptrCast(@alignCast(raw));
         const ctx = self.runtime;
         // A name this context cannot resolve is refused, not allowed:
@@ -3647,7 +3650,7 @@ const SubagentApprovalCheck = struct {
         if (ctx.tool_registry.lookup(call.name) == null and
             !containsName(ctx.advertised_dynamic_tool_names, call.name))
         {
-            return try arena.dupe(u8, "your parent's permissions cannot check this action");
+            return .{ .deny = try arena.dupe(u8, "your parent's permissions cannot check this action") };
         }
         // The check answers another agent's call, not one of main's, so its
         // card gets an id of its own: main's session must not reuse a card of
@@ -3664,9 +3667,11 @@ const SubagentApprovalCheck = struct {
         // No selected MCP view is passed: a dynamic tool is checked as an
         // advertised name of main's, and one it does not advertise is refused
         // above, so nothing is checked through a view this path cannot supply.
+        // The person's note on an allow goes to the subagent with it, as a
+        // note on a root prompt goes to the root's model.
         return switch (try checkNestedCall(ctx, arena, check_call, null)) {
-            .allow => null,
-            .deny, .needs_person => |message| message,
+            .allow => |allowed| .{ .allow = allowed.note },
+            .deny, .needs_person => |message| .{ .deny = message },
         };
     }
 };
@@ -3679,7 +3684,7 @@ pub fn checkSubagentApprovalCall(
     arena: Allocator,
     agent: []const u8,
     call: ToolCall,
-) anyerror!?[]const u8 {
+) anyerror!subagent_tool_host.ApprovalVerdict {
     var approval_check = SubagentApprovalCheck{
         .runtime = ctx,
         .agent = agent,
@@ -10517,8 +10522,7 @@ test "the approve check refuses a name main cannot resolve" {
         arena.allocator(),
         .{ .id = "call-1", .name = "not_a_main_tool", .arguments_json = "{}" },
     );
-    try std.testing.expect(refused != null);
-    try expectContains(refused.?, "your parent's permissions cannot check this action");
+    try expectContains(refused.deny, "your parent's permissions cannot check this action");
 }
 
 test "the approve check decides a subagent's toolbox open by the tool it replaced" {
@@ -10548,7 +10552,62 @@ test "the approve check decides a subagent's toolbox open by the tool it replace
             .arguments_json = case.arguments,
             .toolbox_lookup = case.lookup,
         });
-        try std.testing.expectEqual(case.refused, answer != null);
+        try std.testing.expectEqual(case.refused, answer == .deny);
+    }
+}
+
+test "the approve check passes the person's note with an allow to the subagent, and keeps a refusal's note as its reason" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    // The person answers main's prompt for the subagent's request, with a note.
+    const Person = struct {
+        decision: types.ToolPermissionDecision,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, self.decision, try resp_alloc.dupe(u8, "keep it inside the scratch folder"));
+        }
+    };
+
+    const tools = [_]tool_dispatch.Tool{test_builtin_tools.shell};
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .tool_registry = .{ .tools = &tools },
+        .permission_mode = .ask,
+        .interactive = true,
+    };
+    defer rt.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const call = ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"touch notes.txt\"}" };
+
+    for ([_]types.ToolPermissionDecision{ .once, .deny }) |decision| {
+        var person = Person{ .decision = decision };
+        var ctx = rt.context();
+        ctx.permission_prompter = .{ .context = &person, .request_fn = Person.request };
+        var check = SubagentApprovalCheck{ .runtime = ctx, .agent = "worker" };
+        switch (try SubagentApprovalCheck.check(&check, arena_state.allocator(), call)) {
+            .allow => |note| {
+                try std.testing.expectEqual(types.ToolPermissionDecision.once, decision);
+                try std.testing.expectEqualStrings("keep it inside the scratch folder", note orelse return error.TestExpectedNote);
+            },
+            .deny => |reason| {
+                try std.testing.expectEqual(types.ToolPermissionDecision.deny, decision);
+                try expectContains(reason, "keep it inside the scratch folder");
+            },
+        }
     }
 }
 

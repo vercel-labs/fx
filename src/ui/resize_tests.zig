@@ -87,6 +87,7 @@ pub const Harness = struct {
     /// Footer frames read the transcript through the frame cache, as the
     /// app's frames do, instead of preparing it again.
     cached_frame_source: bool = false,
+    next_terminal_transition: render_engine.terminal_diff.FrameTerminalTransition = .none,
 
     pub fn init(alloc: Allocator, cols: u16, rows: u16, footer_rows: u16) !Harness {
         var tmp = std.testing.tmpDir(.{});
@@ -724,6 +725,8 @@ fn commitTestFrame(
     const resize_commit =
         shell_runtime.pendingResizeFrameCommit(&h.shell, false);
     var counters: render_engine.frame_builder.TraceCounters = .{};
+    const terminal_transition = h.next_terminal_transition;
+    h.next_terminal_transition = .none;
     const result = try render_engine.frame_builder.buildAndFlushFrame(
         h.alloc,
         &h.shell,
@@ -732,6 +735,7 @@ fn commitTestFrame(
             .plan = plan,
             .body = .transcript,
             .transcript_body = transcript_body,
+            .terminal_transition = terminal_transition,
             .scroll_plan = scroll_plan,
             .document_append = document_append,
             .proven_clear_floor = if (transition) |value| value.clear_floor else 0,
@@ -8486,6 +8490,187 @@ test "a terminal that never answers the launch cursor query leaves fx at the foo
     try std.testing.expectEqual(@as(usize, h.shell.layout.content_bottom - 2), try emptyRowsBelowShellLine(&h, &launch));
 }
 
+test "provisional first frame draws before the launch cursor answer, then reanchors right below the shell line with no stale rows" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    const shell_line = "$ fx";
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    try h.vt.feed(shell_line ++ "\r\n");
+
+    // First frame draws provisionally relative to the shell cursor without waiting for CPR.
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    try std.testing.expectEqual(@as(u16, 0), try flushCountingScrolls(&h));
+
+    // Late CPR arrives reporting row 2: settles onto physical row 2 with zero scroll and zero stale rows.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 2));
+    try std.testing.expectEqual(@as(u16, 2), h.shell.owned_top_row);
+    try h.renderTranscriptFrame();
+    try std.testing.expectEqual(@as(u16, 0), try flushCountingScrolls(&h));
+
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    try h.vt.rowTextTrimmed(1, &row_text);
+    try std.testing.expectEqualStrings(shell_line, row_text.items);
+
+    row_text.clearRetainingCapacity();
+    try h.vt.rowTextTrimmed(2, &row_text);
+    try std.testing.expect(std.mem.find(u8, row_text.items, "Run /help for commands") != null);
+
+    var row: u16 = 19;
+    while (row <= h.shell.layout.rows) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &row_text);
+        try std.testing.expectEqualStrings("", row_text.items);
+    }
+}
+
+test "provisional first frame does not overwrite shell lines near the bottom of the screen" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    for (1..21) |i| {
+        const line = try h.alloc.print("SHELL-{d}\r\n", .{i});
+        defer h.alloc.free(line);
+        try h.vt.feed(line);
+    }
+
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+
+    // Every shell line from SHELL-19 and SHELL-20 must survive (not overwritten by provisional paint).
+    try expectGridContains(&h, "SHELL-19");
+    try expectGridContains(&h, "SHELL-20");
+
+    // Late CPR reports row 21: settles cleanly onto the true physical row without losing any shell line.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 21));
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+    try expectGridContains(&h, "SHELL-19");
+    try expectGridContains(&h, "SHELL-20");
+    try expectGridContains(&h, "Run /help for commands");
+}
+
+test "sending a prompt during provisional launch keeps zero blank rows when late CPR arrives" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    for (1..6) |i| {
+        const line = try h.alloc.print("SHELL-{d}\r\n", .{i});
+        defer h.alloc.free(line);
+        try h.vt.feed(line);
+    }
+
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+
+    // User submits a prompt and receives a reply before the late CPR arrives.
+    const prompt = try h.alloc.dupe(u8, "hello before cpr");
+    _ = try h.shell.appendUserTurnOwned(h.alloc, .{ .text = prompt, .images = &.{} });
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "T1-ANSWER-OK\n", .subagent_status);
+    try h.renderTranscriptFrame();
+    const scrolled = try flushCountingScrolls(&h);
+
+    // Late CPR reports row 6: fx must sit right below SHELL-5 with 0 empty rows.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 6));
+    try std.testing.expectEqual(@as(u16, 6), h.shell.owned_top_row);
+    try h.renderTranscriptFrame();
+    const scrolled2 = try flushCountingScrolls(&h);
+    try std.testing.expectEqual(@as(u16, 0), scrolled + scrolled2);
+
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    try h.vt.rowTextTrimmed(5, &row_text);
+    try std.testing.expectEqualStrings("SHELL-5", row_text.items);
+    row_text.clearRetainingCapacity();
+    try h.vt.rowTextTrimmed(6, &row_text);
+    try std.testing.expect(std.mem.find(u8, row_text.items, "Run /help for commands") != null);
+}
+
+test "closing a full-screen approval while launch is provisional preserves shell lines and normal view" {
+    const alloc = std.testing.allocator;
+    // Test both n=5 (room below shell) and n=20 (near bottom of 80x24 terminal).
+    for ([_]usize{ 5, 20 }) |shell_lines| {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+
+        try h.vt.feed("\x1b[1;1H");
+        for (1..shell_lines + 1) |i| {
+            const line = try alloc.print("SHELL-{d}\r\n", .{i});
+            defer alloc.free(line);
+            try h.vt.feed(line);
+        }
+
+        try h.shell.initProvisionalLaunchViewport(&h.metrics, 2);
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "fx v0.0.21 · Run /help for commands\n", .subagent_status);
+        const prompt = try alloc.dupe(u8, "edit file");
+        _ = try h.shell.appendUserTurnOwned(alloc, .{ .text = prompt, .images = &.{} });
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        // Enter full-screen file approval (alternate screen + mouse tracking).
+        const enter_alt = "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[H\x1b[2JDIFF APPROVAL SCREEN";
+        try h.vt.feed(enter_alt);
+        if (h.shell.shadow_vt) |shadow| try shadow.feed(enter_alt);
+        h.shell.screenChanged();
+
+        // Confirm approval: closes inline via `restore_normal_screen` transition
+        // while `provisional_launch` is still active (unresolved launch cursor).
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Writing an edit for notes.txt\n", .subagent_status);
+        h.next_terminal_transition = .{ .restore_normal_screen = .{ .mouse_tracking_active = true } };
+        try h.renderTranscriptFrame();
+        try h.flush();
+        h.shell.screenChanged();
+
+        // Subsequent frame updates with completion + answer (still provisional).
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Edited notes.txt +1/-1\n", .subagent_status);
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "EDIT-DONE\n", .subagent_status);
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        try std.testing.expect(h.vt.saved_normal_screen == null);
+
+        var snap: std.ArrayList(u8) = .empty;
+        defer snap.deinit(alloc);
+        try h.vt.snapshot(&snap);
+
+        // For n=5, every SHELL-1..5 stays intact above fx on the visible screen.
+        if (shell_lines == 5) {
+            for (1..6) |i| {
+                var row_text: std.ArrayList(u8) = .empty;
+                defer row_text.deinit(alloc);
+                try h.vt.rowTextTrimmed(@intCast(i), &row_text);
+                var want_buf: [16]u8 = undefined;
+                const want = try std.mem.print(&want_buf, "SHELL-{d}", .{i});
+                try std.testing.expectEqualStrings(want, row_text.items);
+            }
+        } else {
+            // For n=20, SHELL-20 must never be overwritten; every visible shell
+            // row above the welcome line must be a SHELL-* line in order.
+            const welcome_pos = std.mem.find(u8, snap.items, "Run /help for commands") orelse return error.TestMissingWelcome;
+            const shell20_pos = std.mem.find(u8, snap.items, "SHELL-20") orelse return error.TestMissingShell20;
+            try std.testing.expect(shell20_pos < welcome_pos);
+        }
+
+        // Normal view order preserved: prompt -> Writing -> Edited -> EDIT-DONE.
+        const prompt_pos = std.mem.find(u8, snap.items, "edit file") orelse return error.TestMissingPrompt;
+        const writing_pos = std.mem.find(u8, snap.items, "Writing an edit for notes.txt") orelse return error.TestMissingWriting;
+        const edited_pos = std.mem.find(u8, snap.items, "Edited notes.txt +1/-1") orelse return error.TestMissingEdited;
+        const done_pos = std.mem.find(u8, snap.items, "EDIT-DONE") orelse return error.TestMissingDone;
+        try std.testing.expect(prompt_pos < writing_pos);
+        try std.testing.expect(writing_pos < edited_pos);
+        try std.testing.expect(edited_pos < done_pos);
+    }
+}
+
 test "settled resize reflows recorded entries instead of a poisoned cache" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 48, 16, 4);
@@ -10181,7 +10366,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridNotContains(&h, "Commands ");
     try expectGridContains(&h, "commands");
     try expectGridNotContains(&h, "type to filter");
-    try expectGridContains(&h, "↓ 41 more");
+    try expectGridContains(&h, "↓ 40 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
     try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
@@ -10190,7 +10375,7 @@ test "slash main page renders title categories selection and a more row" {
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
-    try expectGridContains(&h, "↓ 39 more");
+    try expectGridContains(&h, "↓ 38 more");
 
     input.inputResetState().clearCurrent(alloc);
     try input.edit_state.input.appendSlice(alloc, "/permissions ");

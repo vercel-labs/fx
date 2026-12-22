@@ -254,7 +254,7 @@ jobs:
           if-no-files-found: error
 
   # A Linux cross build with these flags gives the same bytes as a build on
-  # macOS (.github/workflows/binary-size.yml), so the Intel binary builds here,
+  # macOS (`.github/workflows/pr.yml` `binary-size`), so the Intel binary builds here,
   # beside PGSO, and sign-macos signs it with the arm64 candidate under one
   # apple-signing approval. verify-macos-x86_64 runs the signed archive on an
   # Intel Mac before release.

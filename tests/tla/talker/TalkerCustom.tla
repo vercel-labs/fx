@@ -24,7 +24,7 @@
 (*                                                                         *)
 (* The session holds the connection's binding (its protocol, base_url, and  *)
 (* auth) from launch: `Session`. The person can edit the binding in the     *)
-(* settings file while fx runs, or a mod update can, and change it back:    *)
+(* settings file while fx runs, and change it back:                         *)
 (* `disk`. fx keeps sending main requests to the binding it launched with   *)
 (* only until its next credential preparation, which refuses a changed one  *)
 (* (`tests/tla/configured_provider/ConfiguredResume.tla`); that check is    *)
@@ -233,8 +233,8 @@ Settle(i, kind) ==
     /\ wires' = [wires EXCEPT ![i] = IF Bug = "resend" /\ kind = "failed" THEN 2 ELSE 1]
     /\ UNCHANGED <<disk, catalog, probes, settings, fetch, protocol, mainSent, start, sent, refusal>>
 
-(* The person edits the connection's binding in the settings file, or a    *)
-(* mod update does, or changes it back.                                    *)
+(* The person edits the connection's binding in the settings file, or      *)
+(* changes it back.                                                        *)
 Edit ==
     /\ disk' = Other(disk)
     /\ UNCHANGED <<catalog, probes, settings, fetch, protocol, mainSent, attempt, start, sent,

@@ -28,7 +28,8 @@ from scripts import delete_stale_caches as stale
 from scripts.tests.workflow_text import WORKFLOWS, has_line, permissions_entries, run_script, top_level_block, workflow_job, workflow_jobs, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-BINARY_SIZE = WORKFLOWS / "binary-size.yml"
+BINARY_SIZE = WORKFLOWS / "pr.yml"
+NIGHTLY = WORKFLOWS / "nightly.yml"
 NOW = datetime.datetime(2026, 12, 12, 8, 0, tzinfo=datetime.timezone.utc)
 HEAD = "e" * 40
 PREFIX = "binary-size-base-v1-x86_64-linux-zig-"
@@ -409,58 +410,46 @@ class ScriptTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = BINARY_SIZE.read_text(encoding="utf-8")
+        self.nightly = NIGHTLY.read_text(encoding="utf-8")
         self.jobs = workflow_jobs(self.workflow)
-        self.job = workflow_job(self.workflow, JOB)
+        self.job = workflow_job(self.workflow, "binary-size")
+        self.nightly_job = workflow_job(self.nightly, "binary-size-macos-build")
 
-    def test_the_job_runs_only_on_a_push_to_main_after_the_saves(self) -> None:
-        self.assertTrue(has_line(self.job, "needs: compare", indent="    "))
-        self.assertTrue(
-            has_line(
-                self.job,
-                "if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
-                indent="    ",
-            )
-        )
-        # The workflow runs on pull requests and on pushes to main only.
-        self.assertEqual(
-            "  pull_request:\n  push:\n    branches: [main]\n",
-            re.sub(r"(?m)^\s*(#.*)?\n", "", top_level_block(self.workflow, "on")),
-        )
+    def test_the_prune_step_runs_only_on_a_push_to_main_after_the_saves(self) -> None:
+        step = workflow_step(self.job, "      - name: Delete old binary-size cache entries\n")
+        self.assertTrue(has_line(step, "if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.FX_NEW_CI == 'true'"))
+        self.assertIn("pull_request:", top_level_block(self.workflow, "on"))
+        self.assertIn("push:", top_level_block(self.workflow, "on"))
 
-    def test_only_this_job_may_write_actions(self) -> None:
+    def test_only_binary_size_may_write_actions_in_pr(self) -> None:
         self.assertTrue(has_line(self.job, "actions: write", indent="      "))
-        self.assertEqual({"contents": "read"}, permissions_entries(self.workflow, ""))
+        self.assertEqual({"actions": "read", "contents": "read"}, permissions_entries(self.workflow, ""))
         for name, body in self.jobs.items():
             with self.subTest(job=name):
-                self.assertEqual(name == JOB, "actions: write" in body)
+                self.assertEqual(name == "binary-size", "actions: write" in body)
 
     def test_it_prunes_every_target_the_push_saves_and_keeps_this_commit(self) -> None:
-        compare = workflow_job(self.workflow, "compare")
-        self.assertIn("""'["linux", "macos"]'""", compare)
-        self.assertTrue(has_line(compare, "arch: [x86_64, aarch64]", indent="        "))
-        self.assertIn("key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}", compare)
-        self.assertIn(f"          for target in {' '.join(TARGETS)}; do\n", self.job)
-        self.assertIn('--prefix "binary-size-base-v1-$target-zig-"', self.job)
-        self.assertIn('--keep-suffix="-$HEAD_SHA"', self.job)
-        self.assertTrue(has_line(self.job, "HEAD_SHA: ${{ github.sha }}", indent="      "))
+        for job in (self.job, self.nightly_job):
+            self.assertTrue(has_line(job, "arch: [x86_64, aarch64]", indent="        "))
+            self.assertIn("key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}", job)
+            self.assertIn('--prefix "binary-size-base-v1-$TARGET-zig-"', job)
+            self.assertIn('--keep-suffix="-$HEAD_SHA"', job)
+            self.assertTrue(has_line(job, "HEAD_SHA: ${{ github.sha }}", indent="      "))
 
     def test_a_prune_step_that_no_longer_runs_its_script_is_found(self) -> None:
-        # The step's `run:` became another key, whose block holds a deeper
-        # copy of the line above the same script.
+        step_header = "      - name: Delete old binary-size cache entries\n"
         broken = self.job.replace(
-            PRUNE_STEP + "        run: |\n",
-            PRUNE_STEP + "        with:\n          script: |\n            run: |\n",
+            step_header,
+            "      - name: Decoy\n        with:\n          script: |\n            " + step_header.strip() + "\n",
             1,
         )
         self.assertNotEqual(self.job, broken)
         with self.assertRaisesRegex(ValueError, "no step line"):
-            prune_script(broken)
+            workflow_step(broken, step_header)
 
-    def test_a_failed_target_does_not_stop_the_others(self) -> None:
-        # The step's own script, run as GitHub runs it (bash -e, pipefail),
-        # with a python3 that fails for the first target and a fake gh that
-        # lists one stale entry of each target.
-        script = prune_script(self.job)
+    def test_a_failed_target_does_not_fail_the_job(self) -> None:
+        step = workflow_step(self.job, "      - name: Delete old binary-size cache entries\n")
+        script = run_script(step, "        ")
         with tempfile.TemporaryDirectory() as tmp:
             folder = pathlib.Path(tmp)
             fake = folder / "bin"
@@ -468,35 +457,25 @@ class WorkflowTests(unittest.TestCase):
             (fake / "gh").write_text(FAKE_GH)
             (fake / "python3").write_text(
                 "#!/bin/sh\n"
-                'case "$*" in *binary-size-base-v1-x86_64-linux-zig-*) echo "planted failure" >&2; exit 3 ;; esac\n'
-                'exec "$REAL_PYTHON" "$@"\n'
+                'echo "planted failure" >&2; exit 3\n'
             )
             for tool in ("gh", "python3"):
                 (fake / tool).chmod(0o755)
-            (folder / "entries").write_text("".join(api_line(id, key(target, f"{id:040x}"), hours(20)) for id, target in enumerate(TARGETS, 1)))
             (folder / "step.sh").write_text(script)
             env = {
                 **os.environ,
                 "PATH": f"{fake}{os.pathsep}{os.environ['PATH']}",
                 "FAKE_GH_DIR": str(folder),
-                "REAL_PYTHON": sys.executable,
                 "GITHUB_REPOSITORY": "vercel-labs/fx",
+                "TARGET": "x86_64-linux",
                 "HEAD_SHA": HEAD,
             }
             result = subprocess.run(
                 ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(folder / "step.sh")],
                 cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=120,
             )
-            calls = (folder / "calls").read_text().splitlines()
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
         self.assertIn("::warning::pruning the x86_64-linux entries failed; they stay", result.stdout)
-        deleted = [call.rsplit("/", 1)[1] for call in calls if call.startswith("api -X DELETE ")]
-        self.assertEqual(["2", "3", "4"], deleted)
-
-    def test_no_size_check_waits_for_it(self) -> None:
-        for name, body in self.jobs.items():
-            with self.subTest(job=name):
-                self.assertNotIn(JOB, body)
 
 
 if __name__ == "__main__":
