@@ -4,6 +4,15 @@ import { join } from "node:path";
 
 let cachedBypass: boolean | null = null;
 
+function tryChmod(path: string, mode: number): boolean {
+  try {
+    chmodSync(path, mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function probeFileModeBypass(): boolean {
   if (process.platform === "win32") return true;
   const probe = mkdtempSync(join(tmpdir(), "fx-e2e-mode-probe-"));
@@ -13,7 +22,7 @@ function probeFileModeBypass(): boolean {
   const noReadDir = join(probe, "no-read-dir");
   try {
     mkdirSync(roDir, { mode: 0o700 });
-    chmodSync(roDir, 0o500);
+    if (!tryChmod(roDir, 0o500)) return true;
     try {
       writeFileSync(join(roDir, "write-probe"), "x");
       return true;
@@ -22,7 +31,7 @@ function probeFileModeBypass(): boolean {
     }
 
     writeFileSync(roFile, "x", { mode: 0o600 });
-    chmodSync(roFile, 0o400);
+    if (!tryChmod(roFile, 0o400)) return true;
     try {
       writeFileSync(roFile, "y");
       return true;
@@ -31,7 +40,7 @@ function probeFileModeBypass(): boolean {
     }
 
     writeFileSync(noReadFile, "x", { mode: 0o600 });
-    chmodSync(noReadFile, 0o000);
+    if (!tryChmod(noReadFile, 0o000)) return true;
     try {
       readFileSync(noReadFile);
       return true;
@@ -40,7 +49,7 @@ function probeFileModeBypass(): boolean {
     }
 
     mkdirSync(noReadDir, { mode: 0o700 });
-    chmodSync(noReadDir, 0o000);
+    if (!tryChmod(noReadDir, 0o000)) return true;
     try {
       readdirSync(noReadDir);
       return true;
@@ -50,11 +59,12 @@ function probeFileModeBypass(): boolean {
 
     return false;
   } finally {
-    try { chmodSync(roDir, 0o700); } catch {}
-    try { chmodSync(roFile, 0o600); } catch {}
-    try { chmodSync(noReadFile, 0o600); } catch {}
-    try { chmodSync(noReadDir, 0o700); } catch {}
-    try { chmodSync(probe, 0o700); } catch {}
+    // Best-effort permission restores so rmSync can remove the scratch probe tree.
+    tryChmod(roDir, 0o700);
+    tryChmod(roFile, 0o600);
+    tryChmod(noReadFile, 0o600);
+    tryChmod(noReadDir, 0o700);
+    tryChmod(probe, 0o700);
     rmSync(probe, { recursive: true, force: true });
   }
 }

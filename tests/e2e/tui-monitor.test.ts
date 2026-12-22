@@ -4021,6 +4021,9 @@ scenario("monitor recovery restores full-access scheduled echo green every 5m wi
   await fourth.quit();
 });
 
+if (tmuxAvailable() && ignoresFileModes()) {
+  console.log("tui-monitor: this process ignores file permissions, so the read-only snapshot stop test skips");
+}
 test.skipIf(!tmuxAvailable() || ignoresFileModes())("monitor recovery refuses false stop success on read-only snapshot with two reminders across slash, menu, and tool stops", async () => {
   const profile = new Profile("monitor-recovery-ro-stop", FX_BIN);
   let passed = false;
@@ -4372,6 +4375,8 @@ test.skipIf(!tmuxAvailable())("monitor recovery restores stream first, schedule 
 
       chmodSync(file, 0o644);
       readOnlyFile = null;
+    } else {
+      console.log("tui-monitor: this process ignores file permissions, so the read-only store temporary-start check skips");
     }
     await third.quit();
     expect(processAlive(pid3)).toBe(false);

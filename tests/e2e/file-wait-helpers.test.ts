@@ -31,6 +31,9 @@ function tempFolder(): string {
 function readsWithoutPermission(): boolean {
   return ignoresFileModes();
 }
+if (readsWithoutPermission()) {
+  console.log("file-wait-helpers: this process ignores file permissions, so the unreadable file/folder test skips");
+}
 
 // The child runs one wait and prints its result as one JSON line. With a fourth argument, it first opens that
 // fifo for reading and writing itself, so the fifo has a writer that never closes: a reader then opens it at

@@ -2966,6 +2966,8 @@ describe("glob_files and grep_files with the @ snapshot", () => {
         expect(savedSnapshot(current)).toBeNull();
         const unsaved = await runSearches(current, "unsaved", SKIP_NOTE_SEARCHES);
         expect(unsaved).toEqual({ outputs: SKIP_NOTE_RESULTS, listings: ["scanned", "scanned", "scanned"] });
+      } else {
+        console.log("tui-file-picker: this process ignores file permissions, so the read-only snapshot save check skips");
       }
     },
     120_000,
