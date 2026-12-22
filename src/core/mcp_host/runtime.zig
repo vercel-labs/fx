@@ -3003,8 +3003,10 @@ pub const Runtime = struct {
 
     // ---- reload ----
 
-    /// The owner's side of `reload`. What can fail before a server is touched
-    /// comes first; only the engine's own reload can fail after that.
+    /// The owner's side of `reload`. Everything that can fail comes first,
+    /// the engine's own reload last; a server the reload drops is torn down
+    /// only after that, so a reload that fails leaves every server running
+    /// as it was, with its calls, waiters, sign-in, and shared slot.
     fn applyReload(
         r: *Runtime,
         configs: []const mcp_contract.McpServerConfig,
@@ -3039,6 +3041,8 @@ pub const Runtime = struct {
         defer local_configs.deinit(s);
         var local_servers: std.ArrayList(usize) = .empty;
         defer local_servers.deinit(s);
+        // The shared slots the reload drops, by server name.
+        var gone_shared: std.ArrayList([]const u8) = .empty;
         if (routing) {
             const sh = &r.shared.?;
             // A shared server keeps its slot while its name and launch config
@@ -3049,11 +3053,8 @@ pub const Runtime = struct {
                 const c = kept_next_engine[std.mem.findScalar(usize, next.engine_server, j) orelse continue];
                 if (std.mem.eql(u8, &key, &share_key.ofMod(c, server.mod_name))) kept_shared[j] = true;
             }
-            // Any other slot goes: its key changed, it was removed, or it is
-            // no longer shared. Its calls end as cancelled through the
-            // adapter, a tool list asked of it is asked again, and the owner
-            // drops this session from the key, so a server no other session
-            // holds stops now.
+            // Any other slot goes, once the engine took the new list: its key
+            // changed, it was removed, or it is no longer shared.
             var k: usize = sh.slots.items.len;
             while (k > 0) {
                 k -= 1;
@@ -3062,13 +3063,7 @@ pub const Runtime = struct {
                 for (next.servers, kept_shared) |server, keep_now| {
                     if (keep_now and std.mem.eql(u8, server.name, slot.name)) keep = true;
                 }
-                if (keep) continue;
-                if (r.serverIndex(slot.name)) |old| {
-                    r.requeueToolWaiters(old);
-                    r.endServerQuestions(old);
-                }
-                dropped = true;
-                sh.remove(slot.name);
+                if (!keep) try gone_shared.append(s, slot.name);
             }
             for (kept_next_engine, next.engine_server) |c, j| {
                 if (next.shared[j]) continue;
@@ -3076,12 +3071,9 @@ pub const Runtime = struct {
                 try local_servers.append(s, j);
             }
             for (kept_next_engine, next.engine_server) |c, j| kept[j] = if (next.shared[j]) kept_shared[j] else r.engine.keeps(c);
-            // A shared server that had no slot, or lost it, registers again
-            // here; registering with the owner waits for its first use.
-            for (kept_next_engine, next.engine_server) |c, j| {
-                if (!next.shared[j] or kept_shared[j]) continue;
-                try sh.add(kept_servers[j].name, c);
-            }
+            var adds: usize = 0;
+            for (next.engine_server) |j| adds += @intFromBool(next.shared[j] and !kept_shared[j]);
+            try sh.reserve(adds);
         } else {
             try local_configs.appendSlice(s, next.engine);
             try local_servers.appendSlice(s, next.engine_server);
@@ -3110,22 +3102,56 @@ pub const Runtime = struct {
             epoch.* = .init(if (f) |i| r.tools_epochs[i].load(.acquire) else 0);
         }
 
-        // A sign-in the reload ends is said once the statuses no longer hold its server, also when the reload
-        // fails after it: the shell says it, and `/trace` then reads the statuses.
-        var ended: std.ArrayList(EndedSignIn) = .empty;
-        defer {
-            for (ended.items) |*e| r.signInEnded(.{ .sign_in_failed = .{ .server = e.server, .reason = e.reason() } }, .{ .host = .config_changed });
-            ended.deinit(r.gpa);
-        }
+        // Whether each call on a server the reload drops went out to it, read
+        // now: the engine's reload forgets the calls of the servers it drops.
+        var went_out: std.ArrayList(engine.Handle) = .empty;
         for (r.resolved.engine_server) |i| if (to[i] == null) {
-            dropped = true;
-            r.dropServer(i, next.servers, &ended);
+            var it = r.calls.iterator();
+            while (it.next()) |entry| {
+                const handle_ = entry.key_ptr.*;
+                if (std.mem.eql(u8, entry.value_ptr.*.kind.call.server, r.resolved.servers[i].name) and r.callSentOf(handle_)) try went_out.append(s, handle_);
+            }
         };
         try r.pin_tracker.prepare(r.gpa, r.io, mod_pins, mods_root, local_configs.items, local_servers.items, next.servers, &r.engine);
         errdefer r.pin_tracker.rollback(r.gpa);
         // The engine copies what it keeps; the rest goes with `scratch`.
         try r.engine.reload(local_configs.items);
         r.pin_tracker.commit(r.gpa, mod_pins);
+
+        // Nothing below fails: the reload is taken, so only now does each
+        // server it drops lose its calls, waiters, sign-in, and shared slot.
+        // A sign-in the reload ends is said once the statuses no longer hold
+        // its server: the shell says it, and `/trace` then reads the statuses.
+        var ended: std.ArrayList(EndedSignIn) = .empty;
+        defer {
+            for (ended.items) |*e| r.signInEnded(.{ .sign_in_failed = .{ .server = e.server, .reason = e.reason() } }, .{ .host = .config_changed });
+            ended.deinit(r.gpa);
+        }
+        if (routing) {
+            const sh = &r.shared.?;
+            // A dropped shared slot's calls end as cancelled through the
+            // adapter, a tool list asked of it is asked again, and the owner
+            // drops this session from the key, so a server no other session
+            // holds stops now.
+            for (gone_shared.items) |name| {
+                if (r.serverIndex(name)) |old| {
+                    r.requeueToolWaiters(old);
+                    r.endServerQuestions(old);
+                }
+                dropped = true;
+                sh.remove(name);
+            }
+            // A shared server that had no slot, or lost it, registers again
+            // here; registering with the owner waits for its first use.
+            for (kept_next_engine, next.engine_server) |c, j| {
+                if (!next.shared[j] or kept_shared[j]) continue;
+                sh.addAssumeCapacity(kept_servers[j].name, c);
+            }
+        }
+        for (r.resolved.engine_server) |i| if (to[i] == null) {
+            dropped = true;
+            r.dropServer(i, next.servers, went_out.items, &ended);
+        };
         r.moveServers(to);
         r.mutex.lockUncancelable(r.io);
         const old_flags = r.flags;
@@ -3192,7 +3218,9 @@ pub const Runtime = struct {
         }
     };
 
-    fn dropServer(r: *Runtime, i: usize, next: []const config.Server, ended: *std.ArrayList(EndedSignIn)) void {
+    /// `went_out`: the calls that had gone out to their server before the
+    /// engine's reload forgot them, so they may have run.
+    fn dropServer(r: *Runtime, i: usize, next: []const config.Server, went_out: []const engine.Handle, ended: *std.ArrayList(EndedSignIn)) void {
         const name = r.resolved.servers[i].name;
         const successor: ?config.Server = for (next) |s| {
             if (std.mem.eql(u8, s.name, name)) break s;
@@ -3203,7 +3231,7 @@ pub const Runtime = struct {
             _ = r.calls.remove(waiting.handle);
             r.finish(waiting.request, .{ .call = .{ .ended = .{
                 .outcome = .cancelled,
-                .maybe_ran = r.callSentOf(waiting.handle),
+                .maybe_ran = std.mem.findScalar(engine.Handle, went_out, waiting.handle) != null,
                 .timed_out = false,
                 .why = "the MCP config changed, and fx stopped the server",
             } } });
@@ -6236,6 +6264,220 @@ test "a reload ends a call on a server it drops, and a call on a server it keeps
     kept_thread.join();
     try testing.expectEqual(engine.Outcome.cancelled, kept.ended.?.outcome);
     try testing.expectEqual(@as(usize, 0), kept.why_len);
+}
+
+/// `testing_allocator.no_resize` that refuses every allocation from a chosen
+/// one on. It counts on every thread, as a runtime's server tasks allocate on
+/// theirs, which `std.testing.FailingAllocator` does not allow.
+const FailingFromOn = struct {
+    count: std.atomic.Value(usize) = .init(0),
+    fail_at: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+
+    fn allocator(f: *FailingFromOn) Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = free } };
+    }
+
+    /// Refuses the allocation `n` after the next one, and every one after it.
+    fn failFrom(f: *FailingFromOn, n: usize) void {
+        f.fail_at.store(f.count.load(.acquire) + n, .release);
+    }
+
+    fn heal(f: *FailingFromOn) void {
+        f.fail_at.store(std.math.maxInt(usize), .release);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const f: *FailingFromOn = @ptrCast(@alignCast(context));
+        if (f.count.fetchAdd(1, .acq_rel) >= f.fail_at.load(.acquire)) return null;
+        return testing_allocator.no_resize.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        testing_allocator.no_resize.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+/// Test only: runs the owner's steps until `req` has its result.
+fn ownerStepsUntilDone(r: *Runtime, req: *const Request) !void {
+    const deadline = io_mod.milliTimestamp() + 10_000;
+    while (req.result == .none) {
+        if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+        if (try r.engine.next(100)) |e| try r.onEvent(e);
+    }
+}
+
+/// After a reload that kept "kept" and dropped "gone": the call out on "gone"
+/// ended once, cancelled, as one that may have run, and its server is retired
+/// once; the call out on "kept" goes on.
+fn expectGoneDroppedOnce(r: *Runtime, slow: *const [2]Request, done: Reloaded) !void {
+    try testing.expect(done.dropped);
+    try testing.expectEqualSlices(bool, &.{true}, done.kept);
+    try testing.expect(slow[0].result == .none);
+    try testing.expect(slow[1].result == .call and slow[1].result.call == .ended);
+    try testing.expectEqual(engine.Outcome.cancelled, slow[1].result.call.ended.outcome);
+    try testing.expect(slow[1].result.call.ended.maybe_ran);
+    // Nothing holds it any more, so nothing ends it again.
+    var calls = r.calls.iterator();
+    while (calls.next()) |entry| try testing.expect(entry.value_ptr.* != &slow[1]);
+    var retired: usize = 0;
+    for (r.engine.retired.items) |slot| retired += @intFromBool(std.mem.eql(u8, slot.config.name, "gone"));
+    try testing.expectEqual(@as(usize, 1), retired);
+}
+
+test "a reload that runs out of memory at any allocation keeps every server running with its calls, and the next reload drops the server once" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const names = [_][]const u8{ "kept", "gone" };
+    const before = [_]mcp_contract.McpServerConfig{ .{ .name = "kept", .command = f.server }, .{ .name = "gone", .command = f.server } };
+    const after = [_]mcp_contract.McpServerConfig{.{ .name = "kept", .command = f.server }};
+    const no_pins: ModPinsArg = if (build_options.libfx) .{} else null;
+    const no_root: ModsRootArg = if (build_options.libfx) .{} else null;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        errdefer std.debug.print("fail_index: {d}\n", .{fail_index});
+        var failing: FailingFromOn = .{};
+        var r: Runtime = undefined;
+        try r.startOwner(failing.allocator(), testing.io, &before, &f.inherited, f.options(), false);
+        defer r.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        for (names, 0..) |name, i| {
+            try r.engine.needTools(name);
+            try ownerStepsUntil(&r, i, .ready);
+        }
+        // A call on each server that the server notes and never answers, so it
+        // is out when the reload runs, and no server writes meanwhile.
+        const noted = f.slowCalls();
+        var slow: [2]Request = undefined;
+        for (&slow, names) |*req, name| {
+            req.* = .{ .kind = .{ .call = .{ .server = name, .tool = "echo", .arguments = "{\"text\":\"slow\"}" } }, .alloc = arena.allocator() };
+            try r.handle(req);
+        }
+        const deadline = io_mod.milliTimestamp() + 10_000;
+        while (f.slowCalls() < noted + 2) {
+            if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+            // A bounded wait on the engine's bell, while the servers note the calls.
+            if (try r.engine.next(10)) |e| try r.onEvent(e);
+        }
+
+        failing.failFrom(fail_index);
+        const reloaded = r.applyReload(&after, &f.inherited, no_pins, no_root);
+        failing.heal();
+        if (reloaded) |done| {
+            try expectGoneDroppedOnce(&r, &slow, done);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            // Nothing changed: both servers are listed, and both calls are out.
+            try testing.expectEqual(@as(usize, 2), r.resolved.servers.len);
+            for (&slow) |*req| try testing.expect(req.result == .none);
+            // Each server still answers a new call.
+            for (names) |name| {
+                var req: Request = .{ .kind = .{ .call = .{ .server = name, .tool = "echo", .arguments = "{}" } }, .alloc = arena.allocator() };
+                try r.handle(&req);
+                try ownerStepsUntilDone(&r, &req);
+                try testing.expect(req.result == .call and req.result.call == .result);
+            }
+            // The next reload takes, and drops "gone" once.
+            try expectGoneDroppedOnce(&r, &slow, try r.applyReload(&after, &f.inherited, no_pins, no_root));
+        }
+    }
+    try testing.expect(fail_index > 0);
+}
+
+test "two reloads in a row that fail in the engine keep a dropped server with its waiting call and shared slot, and the next reload drops each once" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try sharedHome("twofail");
+    defer freeSharedHome(home);
+    // "kept" and "gone" run in this session. "pooled" is shared, and no owner
+    // runs, so its slot stays with no task on it.
+    const before = [_]mcp_contract.McpServerConfig{
+        .{ .name = "kept", .command = f.server, .shared = false },
+        .{ .name = "gone", .command = f.server, .shared = false },
+        .{ .name = "pooled", .command = f.server },
+    };
+    const after = [_]mcp_contract.McpServerConfig{.{ .name = "kept", .command = f.server, .shared = false }};
+    const names = [_][]const u8{ "kept", "gone" };
+    const no_pins: ModPinsArg = if (build_options.libfx) .{} else null;
+    const no_root: ModsRootArg = if (build_options.libfx) .{} else null;
+    var options = f.options();
+    options.share = .{ .fx_home = home, .spawn_owner = false };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        errdefer std.debug.print("fail_index: {d}\n", .{fail_index});
+        var failing: FailingFromOn = .{};
+        var r: Runtime = undefined;
+        try r.startOwner(failing.allocator(), testing.io, &before, &f.inherited, options, false);
+        defer r.deinit();
+        try testing.expect(r.shared != null and r.shared.?.has("pooled"));
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        for (names, 0..) |name, i| {
+            try r.engine.needTools(name);
+            try ownerStepsUntil(&r, i, .ready);
+        }
+        // A call on each local server that the server notes and never
+        // answers, so it is out when the reloads run, and no server writes
+        // meanwhile.
+        const noted = f.slowCalls();
+        var slow: [2]Request = undefined;
+        for (&slow, names) |*req, name| {
+            req.* = .{ .kind = .{ .call = .{ .server = name, .tool = "echo", .arguments = "{\"text\":\"slow\"}" } }, .alloc = arena.allocator() };
+            try r.handle(req);
+        }
+        const deadline = io_mod.milliTimestamp() + 10_000;
+        while (f.slowCalls() < noted + 2) {
+            if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+            // A bounded wait on the engine's bell, while the servers note the calls.
+            if (try r.engine.next(10)) |e| try r.onEvent(e);
+        }
+
+        // Only the engine's own allocations fail, so each failure lands in
+        // `engine.reload`, after every step the runtime takes before it. The
+        // first reload fails at the chosen allocation, the second at the
+        // engine's first one, which every reload makes.
+        const runtime_gpa = r.engine.gpa;
+        var attempt: usize = 0;
+        while (attempt < 2) : (attempt += 1) {
+            var engine_failing: FailingFromOn = .{};
+            engine_failing.failFrom(if (attempt == 0) fail_index else 0);
+            r.engine.gpa = engine_failing.allocator();
+            const reloaded = r.applyReload(&after, &f.inherited, no_pins, no_root);
+            r.engine.gpa = runtime_gpa;
+            if (reloaded) |done| {
+                // Past the engine's last allocation the first reload takes.
+                try testing.expectEqual(@as(usize, 0), attempt);
+                try expectGoneDroppedOnce(&r, &slow, done);
+                try testing.expect(!r.shared.?.has("pooled"));
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                // Nothing changed: every server is listed, both calls are out,
+                // and the shared slot stays.
+                try testing.expectEqual(@as(usize, 3), r.resolved.servers.len);
+                for (&slow) |*req| try testing.expect(req.result == .none);
+                try testing.expect(r.shared.?.has("pooled"));
+                // Each local server still answers a new call.
+                for (names) |name| {
+                    var req: Request = .{ .kind = .{ .call = .{ .server = name, .tool = "echo", .arguments = "{}" } }, .alloc = arena.allocator() };
+                    try r.handle(&req);
+                    try ownerStepsUntilDone(&r, &req);
+                    try testing.expect(req.result == .call and req.result.call == .result);
+                }
+            }
+        } else {
+            // The next reload takes: the waiting call on "gone" ends once,
+            // "gone" is retired once, and the shared slot goes.
+            try expectGoneDroppedOnce(&r, &slow, try r.applyReload(&after, &f.inherited, no_pins, no_root));
+            try testing.expect(!r.shared.?.has("pooled"));
+            continue;
+        }
+        break;
+    }
+    try testing.expect(fail_index > 0);
 }
 
 test "a changed server's new process starts only once the old one is gone" {
