@@ -47,7 +47,8 @@ extern "fx" fn fx_session_commit(
     bytes_ptr: [*]const u8,
     bytes_len: usize,
     expected_revision_ptr: [*]const u8,
-    expected_revision_len: usize,
+    /// `-1` = absent (`null`), `0` = empty string `""`, `> 0` = byte length.
+    expected_revision_len: i32,
     revision_ptr: [*]u8,
     revision_cap: usize,
     revision_len_out: *usize,
@@ -149,14 +150,22 @@ pub fn commit(
     const revision_buffer = try alloc.alloc(u8, max_revision_bytes);
     defer alloc.free(revision_buffer);
     var revision_len: usize = 0;
-    const expected = expected_revision orelse "";
+    const empty_rev = [_]u8{};
+    const expected_ptr: [*]const u8 = if (expected_revision) |rev|
+        if (rev.len > 0) rev.ptr else &empty_rev
+    else
+        &empty_rev;
+    const expected_len: i32 = if (expected_revision) |rev|
+        std.math.cast(i32, rev.len) orelse return error.SessionTooLarge
+    else
+        -1;
     const status = fx_session_commit(
         state.id.ptr,
         state.id.len,
         encoded.written().ptr,
         encoded.written().len,
-        expected.ptr,
-        expected.len,
+        expected_ptr,
+        expected_len,
         revision_buffer.ptr,
         revision_buffer.len,
         &revision_len,

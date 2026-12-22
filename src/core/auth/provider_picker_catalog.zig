@@ -24,12 +24,10 @@ pub const Method = enum {
 };
 
 pub const max_provider_options = provider_catalog.entries.len + configured_provider.max_providers;
-const max_method_options = 2;
-/// The team column lists at most this many teams: the 10 pages of 20 teams
-/// that fx reads from `/v2/teams` (`login_flow.max_team_pages`). A longer
-/// list shows its first 200, and the default row is one of them.
-pub const max_team_options = 200;
-pub const max_column_options = @max(max_team_options, @max(max_provider_options, max_method_options));
+/// The team column lists at most this many teams: the 50 pages of 100 teams
+/// that fx reads from `/v2/teams` (`login_flow.max_total_teams`). A longer
+/// list shows its first 5,000, and the default row is one of them.
+pub const max_team_options = 5_000;
 
 /// The API key column shows a cursor bar and one bullet per typed byte, or a
 /// placeholder while the field is empty.

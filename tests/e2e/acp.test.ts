@@ -6324,7 +6324,7 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "ACP keeps sending its own copy of a rejected login when a turn's compaction cannot renew it",
+    "ACP does not resend a rejected login to a fallback summary when a turn's compaction cannot renew it",
     async () => {
       const root = createIsolatedRoot("fx-acp-turn-compaction-401-down-");
       writeFileSync(join(root.workspace, "notes.md"), "recorded notes ".repeat(400));
@@ -6334,8 +6334,9 @@ describe("acp: model-independent", () => {
       const kinds: string[] = [];
       let turnRequests = 0;
       // The turn reads a file, then overflows the context, so it compacts.
-      // The gateway rejects every summary request, the compaction's own and
-      // the fallback the compactor sends after it.
+      // The gateway rejects the summary request with 401; because the forced
+      // refresh cannot renew the login, compaction stops without sending a
+      // fallback summary with the rejected token.
       const gateway = startDynamicFakeGateway((raw) => {
         const summary = JSON.parse(raw).toolChoice?.type === "none";
         kinds.push(summary ? "summary" : "turn");
@@ -6367,17 +6368,17 @@ describe("acp: model-independent", () => {
         await client.readLine();
         await runPrompt(client, "Read notes.md, then answer.", TIMEOUT);
 
-        // The host's reload freed the credential the turn borrowed. The
-        // fallback summary still goes out, with the stored login, never with
-        // freed bytes.
-        expect(kinds).toEqual(["turn", "turn", "summary", "summary"]);
+        // Unauthorized compaction stops without resending the rejected token to
+        // a fallback model family, and leaves the stored login intact without
+        // reading freed bytes when the host's reload frees the borrowed copy.
+        expect(kinds).toEqual(["turn", "turn", "summary"]);
         expect(gateway.requests.map((request) => bearer(request.headers))).toEqual([
-          "launch-token",
           "launch-token",
           "launch-token",
           "launch-token",
         ]);
         expect(issuer.refreshes).toHaveLength(1);
+        expect(storedFxLoginToken(root.home)).toBe("launch-token");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

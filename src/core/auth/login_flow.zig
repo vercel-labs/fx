@@ -4,6 +4,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const builtin = @import("builtin");
+const auth_runtime = @import("auth_runtime.zig");
 const credentials = @import("credentials.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
 const google_session = @import("google_session.zig");
@@ -61,9 +62,26 @@ const max_team_cursor_bytes: usize = 1024;
 const max_team_name_bytes: usize = 4096;
 /// Maximum teams probed lazily when loading the team list (`team_readiness.max_checked_teams`).
 const max_probed_teams: usize = team_readiness.max_checked_teams;
-/// Advisory warning shown when `/v2/teams` returned a partial list (page cap,
-/// team cap, cursor loop, or a failure on page 2+).
+/// Advisory warning shown when `/v2/teams` reached `max_team_pages` or `max_total_teams`.
 pub const truncated_teams_warning: []const u8 = "Showing the first 5,000 Vercel teams; some teams may be omitted.";
+/// Advisory warning shown when `/v2/teams` stopped early due to an invalid
+/// cursor, a cursor loop, or a failure on page 2+.
+const incomplete_teams_warning: []const u8 = "Could not load all Vercel teams; some teams may be omitted.";
+
+const TruncationReason = enum { none, limit_reached, incomplete };
+
+pub fn truncationWarning(reason: TruncationReason) ?[]const u8 {
+    return switch (reason) {
+        .none => null,
+        .limit_reached => truncated_teams_warning,
+        .incomplete => incomplete_teams_warning,
+    };
+}
+
+fn truncationWarningFor(reason: TruncationReason, truncated: bool) ?[]const u8 {
+    if (truncationWarning(reason)) |warning| return warning;
+    return if (truncated) truncated_teams_warning else null;
+}
 const poll_wait_slice_ms: u64 = 100;
 const poll_request_timeout_ms: i64 = 15_000;
 const max_transient_poll_backoff_ms: u64 = 30 * std.time.ms_per_s;
@@ -173,9 +191,13 @@ const SelectedTeam = struct {
 pub const TeamSelection = struct {
     session: ?oauth_session.Session = null,
     teams: std.ArrayList(Team) = .empty,
-    /// True when pagination hit `max_team_pages`, detected a cursor loop, or
-    /// preserved already-fetched pages after page 2+ failed.
+    /// True when pagination stopped before the end (`truncation != .none`).
     truncated: bool = false,
+    truncation: TruncationReason = .none,
+
+    pub fn truncationWarning(self: TeamSelection) ?[]const u8 {
+        return truncationWarningFor(self.truncation, self.truncated);
+    }
 
     pub fn deinit(self: *TeamSelection, alloc: Allocator) void {
         if (self.session) |*session| session.deinit(alloc);
@@ -255,6 +277,7 @@ pub const TeamSelection = struct {
         current.team_slug = selected_team_slug;
 
         try mutation.save(alloc, current);
+        auth_runtime.resetRequestPathCredentialVerification();
         current.team_id = null;
         current.team_slug = null;
         return .{
@@ -1255,6 +1278,7 @@ pub const SignInRuntime = struct {
             if (comptime !host_target.is_wasm) keepUnsavedSession(alloc, session, err);
             return signInPersistenceError(err);
         };
+        auth_runtime.resetRequestPathCredentialVerification();
         self.mutex.lockUncancelable(io_mod.getIo());
         self.saved_token_digest = tokenDigest(session.access_token);
         self.mutex.unlock(io_mod.getIo());
@@ -2163,6 +2187,7 @@ fn completeSignInWithBinding(
     var selection: TeamSelection = .{
         .teams = fetched.teams,
         .truncated = fetched.truncated,
+        .truncation = fetched.truncation,
     };
     fetched.teams = .empty;
     errdefer selection.deinit(alloc);
@@ -2207,6 +2232,7 @@ fn saveSignInWithBinding(
         .chatgpt, .grok, .google => return error.InvalidSignInCompletion,
     };
     const outcome = try oauth_session.saveNewSessionGatedDetailedWith(alloc, session, gate, binding);
+    auth_runtime.resetRequestPathCredentialVerification();
     if (outcome.replaced_shared_credential) {
         debug_trace.logf("auth", "sign-in replaced shared credential for account", .{});
     }
@@ -2259,7 +2285,7 @@ fn completeTeamSignIn(
 ) !SignInCompletion {
     const context = TeamSignInContext.of(raw_context);
     var fetched = try fetchTeamsForSignIn(alloc, transport, token.access_token, issuer_url);
-    var selection: TeamSelection = .{ .teams = fetched.teams, .truncated = fetched.truncated };
+    var selection: TeamSelection = .{ .teams = fetched.teams, .truncated = fetched.truncated, .truncation = fetched.truncation };
     fetched.teams = .empty;
     errdefer selection.deinit(alloc);
     const target_index = teamIndexById(selection.teams.items, context.team_id);
@@ -2334,6 +2360,7 @@ fn saveTeamSignIn(raw_context: ?*anyopaque, alloc: Allocator, completion: SignIn
     switch (completion) {
         .vercel => |selection| if (selection.session) |session| {
             const grant_id = try oauth_session.saveSsoGrantWith(alloc, session, gate, binding);
+            auth_runtime.resetRequestPathCredentialVerification();
             if (raw_context) |raw| TeamSignInContext.of(raw).grant_id = grant_id;
         } else {
             // A login the team checks refused writes nothing, but its end is
@@ -2570,6 +2597,7 @@ fn finishCliLogin(
     var selection: TeamSelection = .{
         .teams = fetched.teams,
         .truncated = fetched.truncated,
+        .truncation = fetched.truncation,
     };
     fetched.teams = .empty;
     defer selection.deinit(alloc);
@@ -2646,6 +2674,7 @@ fn finishCliLogin(
         return signInPersistenceError(err);
     };
     session_committed = true;
+    auth_runtime.resetRequestPathCredentialVerification();
     grant.markCommitted();
     if (outcome.replaced_shared_credential) {
         writeStdout(shared_credential_updated_notice ++ "\n") catch |err| {
@@ -2874,6 +2903,22 @@ pub fn loadTeamSelectionWith(
     binding: ?*oauth_session.RouteBinding,
 ) !TeamSelection {
     var session = blk: {
+        // Check read-only first so listing teams while signed out or holding a
+        // fresh login does not open FX_HOME for write or create auth.lock.
+        switch (try oauth_session.loadCheckedWith(alloc, binding)) {
+            .none => return LoginError.NoSession,
+            .use => |loaded| {
+                if (!loaded.expired(io_mod.milliTimestamp())) break :blk loaded;
+                var expired = loaded;
+                expired.deinit(alloc);
+            },
+            .learn => |loaded| {
+                var pending = loaded;
+                pending.deinit(alloc);
+            },
+            .verify, .changed => {},
+        }
+
         var mutation = (try oauth_session.beginExistingMutationWith(alloc, binding)) orelse return LoginError.NoSession;
         defer mutation.deinit();
 
@@ -2892,6 +2937,7 @@ pub fn loadTeamSelectionWith(
         .session = session,
         .teams = fetched.teams,
         .truncated = fetched.truncated,
+        .truncation = fetched.truncation,
     };
 }
 
@@ -2982,7 +3028,11 @@ fn logoutLocallyImpl(
     const delete_result = blk: {
         var mutation = (oauth_session.beginLogoutMutationWith(alloc, binding) catch {
             return LogoutError.SessionDeleteFailed;
-        }) orelse return .{};
+        }) orelse {
+            oauth_session.clearEndedMarker();
+            auth_runtime.resetRequestPathCredentialVerification();
+            return .{};
+        };
         defer mutation.deinit();
         session = mutation.load(alloc) catch |err| switch (err) {
             error.InvalidAuthSession => null,
@@ -3022,6 +3072,8 @@ fn logoutLocallyImpl(
         if (session) |*s| s.deinit(alloc);
         session = null;
     }
+    if (!delete_result.local_cleanup_failed) oauth_session.clearEndedMarker();
+    auth_runtime.resetRequestPathCredentialVerification();
     return .{
         .result = .{
             .session_deleted = delete_result.session_deleted,
@@ -3471,6 +3523,7 @@ fn waitForEnterFrom(
 const FetchedTeams = struct {
     teams: std.ArrayList(Team) = .empty,
     truncated: bool = false,
+    truncation: TruncationReason = .none,
 };
 
 /// The team list a sign-in needs. When page 1 cannot load, the sign-in fails
@@ -3537,7 +3590,7 @@ fn fetchTeamsWithMeta(
 
     var until: ?[]const u8 = null;
     var pages: usize = 0;
-    var truncated = false;
+    var truncation: TruncationReason = .none;
     for (0..max_team_pages) |page| {
         const url = try buildTeamsPageUrl(alloc, endpoint, until);
         defer alloc.free(url);
@@ -3545,7 +3598,7 @@ fn fetchTeamsWithMeta(
             const any_err: anyerror = err;
             if (page == 0 or any_err == error.OutOfMemory or any_err == error.Cancelled) return err;
             debug_trace.logf("auth", "team list page {d} failed err={s}; keeping {d} teams", .{ page + 1, @errorName(err), teams.items.len });
-            truncated = true;
+            truncation = .incomplete;
             break;
         };
         // The page can quote the access token (R4.8).
@@ -3555,33 +3608,41 @@ fn fetchTeamsWithMeta(
             const any_err: anyerror = err;
             if (page == 0 or any_err == error.OutOfMemory) return err;
             debug_trace.logf("auth", "team list page {d} parse failed err={s}; keeping {d} teams", .{ page + 1, @errorName(err), teams.items.len });
-            truncated = true;
+            truncation = .incomplete;
             break;
         };
         pages = page + 1;
         if (hit_cap) {
-            if (next) |cursor| secret.zeroAndFree(alloc, cursor);
+            next.deinit(alloc);
             debug_trace.logf("auth", "team list cut at {d} teams page={d}", .{ max_total_teams, pages });
-            truncated = true;
+            truncation = .limit_reached;
             break;
         }
-        const cursor = next orelse break;
+        const cursor = switch (next) {
+            .cursor => |value| value,
+            .none => break,
+            .invalid => {
+                debug_trace.logf("auth", "team list cursor invalid page={d} teams={d}", .{ pages, teams.items.len });
+                truncation = .incomplete;
+                break;
+            },
+        };
         if (teams.items.len >= max_total_teams) {
             secret.zeroAndFree(alloc, cursor);
             debug_trace.logf("auth", "team list cut at {d} teams page={d}", .{ max_total_teams, pages });
-            truncated = true;
+            truncation = .limit_reached;
             break;
         }
         if (containsCursor(seen_cursors.items, cursor)) {
             secret.zeroAndFree(alloc, cursor);
             debug_trace.logf("auth", "team list cursor loop detected page={d} teams={d}", .{ pages, teams.items.len });
-            truncated = true;
+            truncation = .incomplete;
             break;
         }
         if (page + 1 == max_team_pages) {
             secret.zeroAndFree(alloc, cursor);
             debug_trace.logf("auth", "team list cut at {d} pages teams={d}", .{ max_team_pages, teams.items.len });
-            truncated = true;
+            truncation = .limit_reached;
             break;
         }
         seen_cursors.append(alloc, cursor) catch |err| {
@@ -3594,13 +3655,14 @@ fn fetchTeamsWithMeta(
     for (teams.items) |team| {
         if (team.listed.limited) limited += 1;
     }
+    const truncated = truncation != .none;
     sign_in_trace.record(.team_list, truncated, "outcome={s} teams={d} pages={d} limited={d}", .{
         if (truncated) "truncated" else "loaded",
         teams.items.len,
         pages,
         limited,
     });
-    return .{ .teams = teams, .truncated = truncated };
+    return .{ .teams = teams, .truncated = truncated, .truncation = truncation };
 }
 
 fn buildTeamsPageUrl(alloc: Allocator, endpoint: []const u8, until: ?[]const u8) Allocator.Error![]u8 {
@@ -3650,10 +3712,23 @@ fn fetchTeamsPage(
     return response.takeBody();
 }
 
-/// Adds the teams of one `/v2/teams` page to `teams` and returns an owned copy
-/// of the page's `pagination.next` cursor, or null on the last page. Caller
-/// frees a non-null cursor with `alloc.free` (or `secret.zeroAndFree`).
-fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !?[]u8 {
+const NextCursor = union(enum) {
+    none,
+    cursor: []u8,
+    invalid,
+
+    fn deinit(self: NextCursor, alloc: Allocator) void {
+        switch (self) {
+            .cursor => |value| secret.zeroAndFree(alloc, value),
+            .none, .invalid => {},
+        }
+    }
+};
+
+/// Adds the teams of one `/v2/teams` page to `teams` and returns its parsed
+/// `pagination.next` cursor status. Caller owns `.cursor` bytes and frees them
+/// via `NextCursor.deinit` (or `alloc.free` / `secret.zeroAndFree`).
+fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !NextCursor {
     return parseTeamsPageWithSeen(alloc, bytes, teams, null, null);
 }
 
@@ -3663,7 +3738,7 @@ fn parseTeamsPageWithSeen(
     teams: *std.ArrayList(Team),
     seen_ids: ?*std.StringHashMapUnmanaged(void),
     hit_cap: ?*bool,
-) !?[]u8 {
+) !NextCursor {
     // The page can quote the access token, and a JSON escape decodes it
     // only in the parse, so the parse lives on a scratch arena that is wiped
     // before it gives its blocks back (R4.8). `dupeTeam` copies every field
@@ -3721,7 +3796,7 @@ fn parseTeamsPageWithSeen(
 fn parseTeams(alloc: Allocator, bytes: []const u8) !std.ArrayList(Team) {
     var teams: std.ArrayList(Team) = .empty;
     errdefer freeTeams(alloc, &teams);
-    if (try parseTeamsPage(alloc, bytes, &teams)) |cursor| secret.zeroAndFree(alloc, cursor);
+    (try parseTeamsPage(alloc, bytes, &teams)).deinit(alloc);
     return teams;
 }
 
@@ -3742,30 +3817,33 @@ fn listedOf(entry: std.json.ObjectMap) team_readiness.Listed {
     return listed;
 }
 
-fn nextPageCursor(alloc: Allocator, page: std.json.ObjectMap) Allocator.Error!?[]u8 {
-    const pagination = page.get("pagination") orelse return null;
-    if (pagination != .object) return null;
-    const next = pagination.object.get("next") orelse return null;
+fn nextPageCursor(alloc: Allocator, page: std.json.ObjectMap) Allocator.Error!NextCursor {
+    const pagination = page.get("pagination") orelse return .none;
+    if (pagination != .object) return .none;
+    const next = pagination.object.get("next") orelse return .none;
     return switch (next) {
+        .null => .none,
         .string => |value| blk: {
-            if (value.len == 0 or value.len > max_team_cursor_bytes) break :blk null;
+            if (value.len == 0) break :blk .none;
+            if (value.len > max_team_cursor_bytes) break :blk .invalid;
             for (value) |byte| {
-                if (byte <= 0x20 or byte == 0x7f) break :blk null;
+                if (byte <= 0x20 or byte == 0x7f) break :blk .invalid;
             }
-            break :blk try alloc.dupe(u8, value);
+            break :blk .{ .cursor = try alloc.dupe(u8, value) };
         },
         .number_string => |raw| blk: {
             // Preserve exact raw decimal digits for strictly positive u64 values
-            // (no float parsing or precision loss; rejects 0, negatives, and fractions).
-            if (raw.len == 0 or raw.len > 20) break :blk null;
+            // (no float parsing or precision loss; 0 ends pagination, while
+            // negatives, fractions, and overflowing digits mark the list incomplete).
+            if (raw.len == 0 or raw.len > 20) break :blk .invalid;
             for (raw) |byte| {
-                if (!std.ascii.isDigit(byte)) break :blk null;
+                if (!std.ascii.isDigit(byte)) break :blk .invalid;
             }
-            const parsed = std.fmt.parseUnsigned(u64, raw, 10) catch break :blk null;
-            if (parsed == 0) break :blk null;
-            break :blk try alloc.dupe(u8, raw);
+            const parsed = std.fmt.parseUnsigned(u64, raw, 10) catch break :blk .invalid;
+            if (parsed == 0) break :blk .none;
+            break :blk .{ .cursor = try alloc.dupe(u8, raw) };
         },
-        else => null,
+        else => .invalid,
     };
 }
 
@@ -4462,7 +4540,7 @@ test "a teams page keeps what the list says about access to each team, and its n
         \\{"id":"team_labs","slug":"labs","name":"Labs","limited":false,"saml":{"enforced":true}},
         \\{"id":"team_odd","slug":"odd","name":"Odd","limited":"yes","limitedBy":"scope","saml":true}
         \\],"pagination":{"count":4,"next":1612,"prev":null}}
-    , &teams)).?;
+    , &teams)).cursor;
     defer alloc.free(next);
     try std.testing.expectEqualStrings("1612", next);
     try std.testing.expectEqual(@as(usize, 4), teams.items.len);
@@ -4471,15 +4549,15 @@ test "a teams page keeps what the list says about access to each team, and its n
     try std.testing.expectEqualDeep(team_readiness.Listed{ .saml_enforced = true }, teams.items[2].listed);
     try std.testing.expectEqualDeep(team_readiness.Listed{}, teams.items[3].listed);
 
-    const str_cursor = (try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":\"1612\"}}", &teams)).?;
+    const str_cursor = (try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":\"1612\"}}", &teams)).cursor;
     defer alloc.free(str_cursor);
     try std.testing.expectEqualStrings("1612", str_cursor);
 
-    const big_int_cursor = (try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":9007199254740993}}", &teams)).?;
+    const big_int_cursor = (try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":9007199254740993}}", &teams)).cursor;
     defer alloc.free(big_int_cursor);
     try std.testing.expectEqualStrings("9007199254740993", big_int_cursor);
 
-    const max_u64_cursor = (try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":18446744073709551615}}", &teams)).?;
+    const max_u64_cursor = (try parseTeamsPage(alloc, "{\"teams\":[],\"pagination\":{\"next\":18446744073709551615}}", &teams)).cursor;
     defer alloc.free(max_u64_cursor);
     try std.testing.expectEqualStrings("18446744073709551615", max_u64_cursor);
 
@@ -4488,15 +4566,23 @@ test "a teams page keeps what the list says about access to each team, and its n
         ,
         \\{"teams":[]}
         ,
+        \\{"teams":[],"pagination":{}}
+        ,
         \\{"teams":[],"pagination":{"next":0}}
         ,
         \\{"teams":[],"pagination":{"next":""}}
         ,
+        \\{"teams":[],"pagination":[]}
+    }) |last_page| {
+        const parsed = try parseTeamsPage(alloc, last_page, &teams);
+        defer parsed.deinit(alloc);
+        try std.testing.expect(parsed == .none);
+    }
+
+    for ([_][]const u8{
         \\{"teams":[],"pagination":{"next":"bad\ncursor"}}
         ,
-        \\{"teams":[],"pagination":[]}
-        ,
-        // Fractional, negative, and overflowing numeric cursors are rejected.
+        // Fractional, negative, overflowing numeric, and non-scalar cursors are invalid.
         \\{"teams":[],"pagination":{"next":0.5}}
         ,
         \\{"teams":[],"pagination":{"next":1.5}}
@@ -4504,8 +4590,16 @@ test "a teams page keeps what the list says about access to each team, and its n
         \\{"teams":[],"pagination":{"next":-3}}
         ,
         \\{"teams":[],"pagination":{"next":18446744073709551616}}
-    }) |last_page| {
-        try std.testing.expectEqual(@as(?[]u8, null), try parseTeamsPage(alloc, last_page, &teams));
+        ,
+        \\{"teams":[],"pagination":{"next":true}}
+        ,
+        \\{"teams":[],"pagination":{"next":{}}}
+        ,
+        \\{"teams":[],"pagination":{"next":[]}}
+    }) |bad_page| {
+        const parsed = try parseTeamsPage(alloc, bad_page, &teams);
+        defer parsed.deinit(alloc);
+        try std.testing.expect(parsed == .invalid);
     }
 }
 
@@ -4523,10 +4617,13 @@ fn fuzzParseTeamsPage(_: void, smith: *std.testing.Smith) anyerror!void {
         error.OutOfMemory => return err,
         else => return,
     };
-    if (next) |cursor| {
-        defer alloc.free(cursor);
-        try std.testing.expect(cursor.len > 0 and cursor.len <= max_team_cursor_bytes);
-        for (cursor) |byte| try std.testing.expect(byte > 0x20 and byte != 0x7f);
+    switch (next) {
+        .cursor => |cursor| {
+            defer alloc.free(cursor);
+            try std.testing.expect(cursor.len > 0 and cursor.len <= max_team_cursor_bytes);
+            for (cursor) |byte| try std.testing.expect(byte > 0x20 and byte != 0x7f);
+        },
+        .none, .invalid => {},
     }
     for (teams.items) |team| {
         try std.testing.expect(types.validGatewayTeam(team.id));
@@ -7877,6 +7974,7 @@ test "fetchTeamsWithMeta paginates 2000 teams and caps at 50 pages with truncate
     try std.testing.expectEqual(@as(usize, 20), twenty.seen_pages);
     try std.testing.expectEqual(@as(usize, 2000), fetched_20.teams.items.len);
     try std.testing.expect(!fetched_20.truncated);
+    try std.testing.expectEqual(TruncationReason.none, fetched_20.truncation);
 
     var endless: PagedTransport = .{ .total_pages = 100, .per_page = 1, .never_end = true };
     var fetched_cap = try fetchTeamsWithMeta(alloc, endless.provider(), "tok", "https://vercel.test");
@@ -7884,6 +7982,7 @@ test "fetchTeamsWithMeta paginates 2000 teams and caps at 50 pages with truncate
     try std.testing.expectEqual(max_team_pages, endless.seen_pages);
     try std.testing.expectEqual(max_team_pages, fetched_cap.teams.items.len);
     try std.testing.expect(fetched_cap.truncated);
+    try std.testing.expectEqual(TruncationReason.limit_reached, fetched_cap.truncation);
 }
 
 test "fetchTeamsWithMeta handles string cursor, 64-bit int cursor, loop detection, dedup, and page-2 failure" {
@@ -7928,6 +8027,7 @@ test "fetchTeamsWithMeta handles string cursor, 64-bit int cursor, loop detectio
     var res_dedup = try fetchTeamsWithMeta(alloc, s_dedup.provider(), "tok", "https://vercel.test");
     defer freeTeams(alloc, &res_dedup.teams);
     try std.testing.expect(!res_dedup.truncated);
+    try std.testing.expectEqual(TruncationReason.none, res_dedup.truncation);
     try std.testing.expectEqual(@as(usize, 3), res_dedup.teams.items.len);
     try std.testing.expectEqualStrings("first", res_dedup.teams.items[0].slug);
     try std.testing.expectEqualStrings("second", res_dedup.teams.items[1].slug);
@@ -7939,6 +8039,7 @@ test "fetchTeamsWithMeta handles string cursor, 64-bit int cursor, loop detectio
     var res_loop = try fetchTeamsWithMeta(alloc, s_loop.provider(), "tok", "https://vercel.test");
     defer freeTeams(alloc, &res_loop.teams);
     try std.testing.expect(res_loop.truncated);
+    try std.testing.expectEqual(TruncationReason.incomplete, res_loop.truncation);
     try std.testing.expectEqual(@as(usize, 3), s_loop.step);
     try std.testing.expectEqual(@as(usize, 3), res_loop.teams.items.len);
 
@@ -7947,6 +8048,7 @@ test "fetchTeamsWithMeta handles string cursor, 64-bit int cursor, loop detectio
     var res_fail = try fetchTeamsWithMeta(alloc, s_fail.provider(), "tok", "https://vercel.test");
     defer freeTeams(alloc, &res_fail.teams);
     try std.testing.expect(res_fail.truncated);
+    try std.testing.expectEqual(TruncationReason.incomplete, res_fail.truncation);
     try std.testing.expectEqual(@as(usize, 1), res_fail.teams.items.len);
     try std.testing.expectEqualStrings("team_1", res_fail.teams.items[0].id);
 }
@@ -8127,6 +8229,7 @@ test "fetchTeamsWithMeta does not warn truncated at exact max_total_teams withou
     defer freeTeams(alloc, &fetched_exact.teams);
     try std.testing.expectEqual(max_total_teams, fetched_exact.teams.items.len);
     try std.testing.expect(!fetched_exact.truncated);
+    try std.testing.expectEqual(TruncationReason.none, fetched_exact.truncation);
 
     // At exactly max_total_teams, a duplicate entry does not set hit_cap,
     // while a valid non-duplicate entry (5,001st team) does.
@@ -8135,23 +8238,27 @@ test "fetchTeamsWithMeta does not warn truncated at exact max_total_teams withou
     for (fetched_exact.teams.items) |team| try seen.put(alloc, team.id, {});
 
     var hit_cap = false;
-    try std.testing.expectEqual(@as(?[]u8, null), try parseTeamsPageWithSeen(
+    const dup_next = try parseTeamsPageWithSeen(
         alloc,
         "{\"teams\":[{\"id\":\"team_0\",\"slug\":\"slug-0\",\"name\":\"Dup\"}]}",
         &fetched_exact.teams,
         &seen,
         &hit_cap,
-    ));
+    );
+    defer dup_next.deinit(alloc);
+    try std.testing.expect(dup_next == .none);
     try std.testing.expect(!hit_cap);
     try std.testing.expectEqual(max_total_teams, fetched_exact.teams.items.len);
 
-    try std.testing.expectEqual(@as(?[]u8, null), try parseTeamsPageWithSeen(
+    const extra_next = try parseTeamsPageWithSeen(
         alloc,
         "{\"teams\":[{\"id\":\"team_5000\",\"slug\":\"slug-5000\",\"name\":\"Extra\"}]}",
         &fetched_exact.teams,
         &seen,
         &hit_cap,
-    ));
+    );
+    defer extra_next.deinit(alloc);
+    try std.testing.expect(extra_next == .none);
     try std.testing.expect(hit_cap);
     try std.testing.expectEqual(max_total_teams, fetched_exact.teams.items.len);
 
@@ -8160,6 +8267,89 @@ test "fetchTeamsWithMeta does not warn truncated at exact max_total_teams withou
     defer freeTeams(alloc, &fetched_more.teams);
     try std.testing.expectEqual(max_total_teams, fetched_more.teams.items.len);
     try std.testing.expect(fetched_more.truncated);
+    try std.testing.expectEqual(TruncationReason.limit_reached, fetched_more.truncation);
+    try std.testing.expectEqualStrings(truncated_teams_warning, truncationWarning(fetched_more.truncation).?);
+}
+
+test "fetchTeamsWithMeta distinguishes incomplete cursors and failures from the team cap" {
+    const alloc = std.testing.allocator;
+    const Mode = enum { oversized_cursor, page2_http_500, single_page_overflow };
+    const Transport = struct {
+        mode: Mode,
+        step: usize = 0,
+
+        fn provider(self: *@This()) oauth_transport.Provider {
+            return .{ .context = self, .execute_fn = execute };
+        }
+
+        fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const s = self.step;
+            self.step += 1;
+            switch (self.mode) {
+                .oversized_cursor => {
+                    const cursor: [max_team_cursor_bytes + 1]u8 = @splat('x');
+                    const body = try a.print(
+                        "{{\"teams\":[{{\"id\":\"team_1\",\"slug\":\"slug-1\",\"name\":\"Team 1\"}}],\"pagination\":{{\"next\":\"{s}\"}}}}",
+                        .{cursor[0..]},
+                    );
+                    return .{ .disposition = .accepted, .status = 200, .body = body };
+                },
+                .page2_http_500 => {
+                    if (s == 0) {
+                        return .{
+                            .disposition = .accepted,
+                            .status = 200,
+                            .body = try a.dupe(u8, "{\"teams\":[{\"id\":\"team_1\",\"slug\":\"slug-1\",\"name\":\"Team 1\"}],\"pagination\":{\"next\":\"c1\"}}"),
+                        };
+                    }
+                    return .{ .disposition = .rejected, .status = 500, .body = try a.dupe(u8, "server error") };
+                },
+                .single_page_overflow => {
+                    var out: std.Io.Writer.Allocating = .init(a);
+                    errdefer out.deinit();
+                    try out.writer.writeAll("{\"teams\":[");
+                    for (0..max_total_teams + 1) |i| {
+                        if (i > 0) try out.writer.writeByte(',');
+                        try out.writer.print("{{\"id\":\"team_{d}\",\"slug\":\"slug-{d}\",\"name\":\"T\"}}", .{ i, i });
+                    }
+                    try out.writer.writeAll("],\"pagination\":{\"next\":null}}");
+                    return .{ .disposition = .accepted, .status = 200, .body = try out.toOwnedSlice() };
+                },
+            }
+        }
+    };
+
+    var oversized: Transport = .{ .mode = .oversized_cursor };
+    var res_oversized = try fetchTeamsWithMeta(alloc, oversized.provider(), "tok", "https://vercel.test");
+    defer freeTeams(alloc, &res_oversized.teams);
+    try std.testing.expectEqual(@as(usize, 1), oversized.step);
+    try std.testing.expectEqual(@as(usize, 1), res_oversized.teams.items.len);
+    try std.testing.expect(res_oversized.truncated);
+    try std.testing.expectEqual(TruncationReason.incomplete, res_oversized.truncation);
+    const oversized_selection: TeamSelection = .{ .truncated = res_oversized.truncated, .truncation = res_oversized.truncation };
+    try std.testing.expectEqualStrings(incomplete_teams_warning, oversized_selection.truncationWarning().?);
+    try std.testing.expect(!std.mem.eql(u8, truncated_teams_warning, oversized_selection.truncationWarning().?));
+
+    var http_500: Transport = .{ .mode = .page2_http_500 };
+    var res_500 = try fetchTeamsWithMeta(alloc, http_500.provider(), "tok", "https://vercel.test");
+    defer freeTeams(alloc, &res_500.teams);
+    try std.testing.expect(res_500.truncated);
+    try std.testing.expectEqual(TruncationReason.incomplete, res_500.truncation);
+    try std.testing.expectEqualStrings(incomplete_teams_warning, truncationWarning(res_500.truncation).?);
+
+    var overflow: Transport = .{ .mode = .single_page_overflow };
+    var res_overflow = try fetchTeamsWithMeta(alloc, overflow.provider(), "tok", "https://vercel.test");
+    defer freeTeams(alloc, &res_overflow.teams);
+    try std.testing.expectEqual(max_total_teams, res_overflow.teams.items.len);
+    try std.testing.expect(res_overflow.truncated);
+    try std.testing.expectEqual(TruncationReason.limit_reached, res_overflow.truncation);
+    const overflow_selection: TeamSelection = .{ .truncated = res_overflow.truncated, .truncation = res_overflow.truncation };
+    try std.testing.expectEqualStrings(truncated_teams_warning, overflow_selection.truncationWarning().?);
+
+    try std.testing.expect((TeamSelection{}).truncationWarning() == null);
+    try std.testing.expectEqualStrings(truncated_teams_warning, (TeamSelection{ .truncated = true }).truncationWarning().?);
+    try std.testing.expect(truncationWarning(.none) == null);
 }
 
 test "parseTeams caps team name at max_team_name_bytes and falls back to slug" {

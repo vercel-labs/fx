@@ -1063,9 +1063,9 @@ pub fn Runtime(comptime App: type) type {
             if (provider_query) |picker_query| {
                 provider_stage = picker_query.stage;
                 provider_picker_anchor = picker_query.token_start;
-                const count = provider_picker_runtime.Runtime(App).columnOptions(app, picker_query, &provider_picker_column);
-                provider_picker_items = provider_picker_column.labels[0..count];
-                provider_picker_annotations = provider_picker_column.annotations[0..count];
+                _ = provider_picker_runtime.Runtime(App).columnOptions(app, picker_query, &provider_picker_column);
+                provider_picker_items = provider_picker_column.labelSlice();
+                provider_picker_annotations = provider_picker_column.annotationSlice();
                 switch (picker_query.stage) {
                     .provider => {
                         provider_picker_index = app.input_runtime.picker.draft.provider_column_index;
@@ -1944,6 +1944,7 @@ pub fn Runtime(comptime App: type) type {
                 candidate.phase
             else
                 render_requests.visibleAnimationPhase();
+            defer provider_picker_column.deinit(app.alloc);
             const main_footer_ctx = footerContext(
                 app,
                 agent,

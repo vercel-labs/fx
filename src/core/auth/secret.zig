@@ -20,12 +20,18 @@ const SecretSlice = struct {
     }
 };
 
-/// Largest active host-managed token held in the single wiped redaction slot.
+/// Largest active host-managed token held in each wiped redaction slot.
 /// Matches `max_masked_secret_bytes` in `chat_completions_protocol.zig`.
 const max_active_host_token_bytes: usize = 16 * 1024;
+const default_host_token_owner: usize = 0;
+
+const ActiveHostTokenEntry = struct {
+    owner: usize,
+    token: []u8,
+};
 
 var active_host_token_mutex: std.Io.Mutex = .init;
-var active_host_token: ?[]u8 = null;
+var active_host_tokens: std.ArrayList(ActiveHostTokenEntry) = .empty;
 var test_active_host_token_alloc: if (builtin.is_test) ?std.mem.Allocator else void = if (builtin.is_test) null else {};
 
 fn activeHostTokenAllocator() std.mem.Allocator {
@@ -37,39 +43,91 @@ fn activeHostTokenAllocator() std.mem.Allocator {
     return std.heap.page_allocator;
 }
 
-/// Replaces the single active host-managed token slot used for error-body
-/// redaction. Any previously stored bytes are securely zeroed and freed before
-/// writing. A null, empty, or oversized token (or allocation failure) leaves
-/// the slot empty (never truncated). Allocated lazily so idle WASM builds do
-/// not reserve a 16 KiB static buffer.
-pub fn setActiveHostManagedToken(token: ?[]const u8) void {
+/// Replaces the active host-managed token slot for `owner` used for error-body
+/// redaction. Any previously stored bytes for `owner` are securely zeroed and
+/// freed before writing. A null, empty, or oversized token (or allocation
+/// failure) removes `owner`'s entry without affecting other live owners.
+/// Allocated lazily so idle WASM builds reserve no static token buffer.
+pub fn setActiveHostManagedTokenFor(owner: usize, token: ?[]const u8) void {
     const io = io_mod.getIo();
     const alloc = activeHostTokenAllocator();
     active_host_token_mutex.lockUncancelable(io);
     defer active_host_token_mutex.unlock(io);
-    if (active_host_token) |existing| {
-        zeroAndFree(alloc, existing);
-        active_host_token = null;
+    for (active_host_tokens.items, 0..) |entry, index| {
+        if (entry.owner == owner) {
+            zeroAndFree(alloc, entry.token);
+            _ = active_host_tokens.swapRemove(index);
+            break;
+        }
+    }
+    if (active_host_tokens.items.len == 0 and active_host_tokens.capacity > 0) {
+        active_host_tokens.deinit(alloc);
+        active_host_tokens = .empty;
     }
     const value = token orelse return;
     if (value.len == 0 or value.len > max_active_host_token_bytes) return;
-    active_host_token = alloc.dupe(u8, value) catch null;
+    const duped = alloc.dupe(u8, value) catch return;
+    active_host_tokens.append(alloc, .{ .owner = owner, .token = duped }) catch {
+        zeroAndFree(alloc, duped);
+    };
 }
 
-/// Securely zeroes and clears the active host-managed token slot.
+/// Securely zeroes and clears the active host-managed token slot for `owner`.
+pub fn clearActiveHostManagedTokenFor(owner: usize) void {
+    setActiveHostManagedTokenFor(owner, null);
+}
+
+/// Replaces the default-owner active host-managed token slot.
+pub fn setActiveHostManagedToken(token: ?[]const u8) void {
+    setActiveHostManagedTokenFor(default_host_token_owner, token);
+}
+
+/// Securely zeroes and clears the default-owner active host-managed token slot.
 pub fn clearActiveHostManagedToken() void {
-    setActiveHostManagedToken(null);
+    clearActiveHostManagedTokenFor(default_host_token_owner);
 }
 
-/// Returns an owned copy of the active host-managed token, or null when the
-/// slot is empty. Caller owns the slice and must release it with `zeroAndFree`.
+/// Returns an owned slice of copies of every active host-managed token across
+/// live owners, or an empty slice when none are set. Release with
+/// `freeActiveHostManagedTokens`.
+pub fn copyActiveHostManagedTokens(alloc: std.mem.Allocator) std.mem.Allocator.Error![][]u8 {
+    const io = io_mod.getIo();
+    active_host_token_mutex.lockUncancelable(io);
+    defer active_host_token_mutex.unlock(io);
+    const count = active_host_tokens.items.len;
+    if (count == 0) return &.{};
+    const copies = try alloc.alloc([]u8, count);
+    var filled: usize = 0;
+    errdefer {
+        for (copies[0..filled]) |item| zeroAndFree(alloc, item);
+        alloc.free(copies);
+    }
+    for (active_host_tokens.items) |entry| {
+        copies[filled] = try alloc.dupe(u8, entry.token);
+        filled += 1;
+    }
+    return copies;
+}
+
+/// Securely zeroes and frees a slice returned by `copyActiveHostManagedTokens`.
+pub fn freeActiveHostManagedTokens(alloc: std.mem.Allocator, tokens: [][]u8) void {
+    if (tokens.len == 0) return;
+    for (tokens) |item| zeroAndFree(alloc, item);
+    alloc.free(tokens);
+}
+
+/// Returns an owned copy of one active host-managed token (preferring the
+/// default owner), or null when no slot is populated. Caller owns the slice
+/// and must release it with `zeroAndFree`.
 pub fn copyActiveHostManagedToken(alloc: std.mem.Allocator) std.mem.Allocator.Error!?[]u8 {
     const io = io_mod.getIo();
     active_host_token_mutex.lockUncancelable(io);
     defer active_host_token_mutex.unlock(io);
-    const existing = active_host_token orelse return null;
-    const copy = try alloc.dupe(u8, existing);
-    return copy;
+    if (active_host_tokens.items.len == 0) return null;
+    for (active_host_tokens.items) |entry| {
+        if (entry.owner == default_host_token_owner) return try alloc.dupe(u8, entry.token);
+    }
+    return try alloc.dupe(u8, active_host_tokens.items[0].token);
 }
 
 /// Overwrite an owned secret before returning its allocation to the allocator.
@@ -250,13 +308,28 @@ test "active host-managed token slot copies, wipes old bytes on replace, and cle
     // Empty and oversized tokens wipe and leave the slot empty without truncating.
     setActiveHostManagedToken("");
     try std.testing.expectEqual(@as(?[]u8, null), try copyActiveHostManagedToken(alloc));
-    try std.testing.expectEqual(@as(?[]u8, null), active_host_token);
+    try std.testing.expectEqual(@as(usize, 0), active_host_tokens.items.len);
 
     setActiveHostManagedToken(second);
     const oversized: [max_active_host_token_bytes + 1]u8 = @splat('a');
     setActiveHostManagedToken(&oversized);
     try std.testing.expectEqual(@as(?[]u8, null), try copyActiveHostManagedToken(alloc));
-    try std.testing.expectEqual(@as(?[]u8, null), active_host_token);
+    try std.testing.expectEqual(@as(usize, 0), active_host_tokens.items.len);
+
+    // Distinct owners keep independent redaction slots.
+    setActiveHostManagedTokenFor(101, "owner-alpha-secret");
+    setActiveHostManagedTokenFor(202, "owner-beta-secret");
+    defer clearActiveHostManagedTokenFor(101);
+    defer clearActiveHostManagedTokenFor(202);
+    const both = try copyActiveHostManagedTokens(alloc);
+    defer freeActiveHostManagedTokens(alloc, both);
+    try std.testing.expectEqual(@as(usize, 2), both.len);
+    clearActiveHostManagedTokenFor(101);
+    const remaining = try copyActiveHostManagedTokens(alloc);
+    defer freeActiveHostManagedTokens(alloc, remaining);
+    try std.testing.expectEqual(@as(usize, 1), remaining.len);
+    try std.testing.expectEqualStrings("owner-beta-secret", remaining[0]);
+    clearActiveHostManagedTokenFor(202);
 
     // Replacing and clearing securely wipes every released byte before free.
     const testing_allocator = @import("../shared/testing_allocator.zig");

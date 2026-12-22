@@ -819,6 +819,7 @@ function createRuntime(options) {
     if (!options.sessionStore) return -1;
     return Promise.resolve().then(() => options.sessionStore.load(text(idPtr, idLen))).then((record) => {
       if (!record) return -2;
+      if (typeof record.revision !== "string") return -1;
       const value = record.bytes instanceof Uint8Array ? record.bytes : new Uint8Array(record.bytes);
       const revision = encoder.encode(record.revision);
       if (value.length > outCap || revision.length > revisionCap) return -3;
@@ -831,9 +832,11 @@ function createRuntime(options) {
 
   function sessionCommit(idPtr, idLen, valuePtr, valueLen, expectedPtr, expectedLen, revisionPtr, revisionCap, revisionLenOut) {
     if (aborted || !options.sessionStore) return -1;
+    const expectedRevision = decodeOptionalRevision(expectedPtr, expectedLen);
+    if (expectedRevision === null) return -1;
     const id = text(idPtr, idLen);
-    const expectedRevision = expectedLen ? text(expectedPtr, expectedLen) : undefined;
     return Promise.resolve().then(() => options.sessionStore.commit(id, bytes(valuePtr, valueLen).slice(), expectedRevision)).then((result) => {
+      if (typeof result?.revision !== "string") return -1;
       const revision = encoder.encode(result.revision);
       if (revision.length > revisionCap) return -1;
       bytes(revisionPtr, revision.length).set(revision);

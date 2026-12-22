@@ -3187,7 +3187,7 @@ pub fn handlePromptWithInputId(
 
     // Seed the v2 credential-identity sidecar before the first turn writes to
     // disk when a deferred startup credential arrived after session activation.
-    server.seedSessionCredentialIdentity(state, session.sink);
+    server.seedSessionCredentialIdentity(state, session.sink, &session.session_rt);
 
     // A saved prompt opens its turn before the model is asked, so a full or
     // read-only disk fails the prompt without a model call, and a journal

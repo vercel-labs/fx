@@ -492,6 +492,10 @@ fn compactWithProvider(
     const block = switch (reply) {
         .block => |block| block,
         .failed => |failure| {
+            if (failure.reason == .unauthorized) {
+                trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=unauthorized {s}; stopping without resending rejected credential", .{ caller.model, failure.detail });
+                return error.SummaryUnreachable;
+            }
             trace.failure(trace_ctx, .provider_block_failed, "model={s} reason={s} {s}; fx writes its own summary and keeps no turns", .{ caller.model, @tagName(failure.reason), failure.detail });
             Progress.ownSummary(request.progress, .{ .block_failed = failure.reason });
             return null;

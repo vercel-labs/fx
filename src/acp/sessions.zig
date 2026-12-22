@@ -1613,7 +1613,7 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
     };
     // The session lives in `state.active_session` until the next switch,
     // which closes its store first (`releaseActiveSession`).
-    server.seedSessionCredentialIdentity(state, state.active_session.?.sink);
+    server.seedSessionCredentialIdentity(state, state.active_session.?.sink, &state.active_session.?.session_rt);
     state.active_session.?.sink.watchTurns(&state.active_session.?.turn_marks);
     server.enableSubagentHostResuming(state, activation.owed_reports);
 }

@@ -718,6 +718,10 @@ pub fn Bindings(comptime App: type) type {
             defer if (bound_key) |key| alloc.free(key);
             const is_subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
             const pinned_team = pinnedGatewayTeamForAgent(App, agent, source, bound_key);
+            if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source, expected_account_id, pinned_team, binding)) {
+                debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
+                return null;
+            }
             var refreshed = (try auth_runtime.refreshCredentialForRoute(
                 app.auth.oauthTransport(),
                 std.heap.c_allocator,

@@ -12696,6 +12696,7 @@ fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
         .block_failed => |failure| switch (failure) {
             .transport => "The provider's compaction request failed, " ++ after,
             .provider => "The provider wrote no compaction block, " ++ after,
+            .unauthorized => "The provider rejected authentication for compaction, " ++ after,
             .overflow => too_long,
             .tool_call => "The provider answered the compaction request with a tool call, " ++ after,
             .incomplete => "The provider's compaction reply stopped early, " ++ after,

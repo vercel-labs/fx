@@ -148,13 +148,11 @@ pub fn loginRefusedEverywhere(rows: anytype) bool {
     return asked > 0;
 }
 
-/// The row the list offers without promoting an `.unchecked` row (past
-/// `max_checked_teams`) ahead of probed or saved rows: the saved team when
-/// probed usable/busy, else the first `.usable`, else the first `.busy`, else
-/// the saved team when `.unchecked`, else the saved or first
-/// `.needs_team_sign_in`, else the saved team, else the first `.unchecked`
-/// (only when every probed row is refused, none needs a team sign-in, and no
-/// saved row is valid), else `0` (`tests/tla/team_readiness/TeamPick.tla`
+/// The row the list offers: the saved team when probed usable/busy or
+/// `.unchecked`, else the first `.usable`, else the first `.busy`, else the
+/// saved or first `.needs_team_sign_in`, else the first `.unchecked` (ahead of
+/// a `.refused` saved row, preserving `TeamPick.tla` NeverDefaultKnownRefused),
+/// else the saved team, else `0` (`tests/tla/team_readiness/TeamPick.tla`
 /// NeverDefaultKnownRefused, KnowableDefaultNotRefused). `rows` is a slice
 /// whose items have a `state: State` field.
 pub fn defaultIndex(rows: anytype, saved: ?usize) usize {
@@ -173,11 +171,11 @@ pub fn defaultIndex(rows: anytype, saved: ?usize) usize {
     for (rows, 0..) |row, index| {
         if (row.state == .needs_team_sign_in) return index;
     }
-    if (saved) |index| {
-        if (index < rows.len) return index;
-    }
     for (rows, 0..) |row, index| {
         if (row.state == .unchecked) return index;
+    }
+    if (saved) |index| {
+        if (index < rows.len) return index;
     }
     return 0;
 }
@@ -474,8 +472,8 @@ test "defaultIndex never promotes unchecked rows past max_checked_teams over pro
     for (0..max_checked_teams) |i| all_refused_then_unchecked[i] = .{ .state = refused };
     for (max_checked_teams..20) |i| all_refused_then_unchecked[i] = .{ .state = .unchecked };
 
-    // Saved row (even refused) beats an unprobed #17 row.
-    try std.testing.expectEqual(@as(usize, 3), defaultIndex(&all_refused_then_unchecked, 3));
+    // An unprobed row beats a known-refused saved row (`NeverDefaultKnownRefused`).
+    try std.testing.expectEqual(@as(usize, max_checked_teams), defaultIndex(&all_refused_then_unchecked, 3));
     // Saved unprobed row stays when no probed row is usable/busy.
     try std.testing.expectEqual(@as(usize, 18), defaultIndex(&all_refused_then_unchecked, 18));
     // With all probed rows refused and no saved or needs_team_sign_in row, fall back to first unchecked.

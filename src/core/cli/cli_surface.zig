@@ -1738,9 +1738,9 @@ fn runCliTeams(
     var selection = try login_flow.loadTeamSelection(alloc, cancellable.provider());
     defer selection.deinit(alloc);
     if (cliTeamsStopped(cancel_flag)) return error.Cancelled;
-    if (selection.truncated) {
-        try writeStderr(deps, login_flow.truncated_teams_warning);
-        if (!std.mem.endsWith(u8, login_flow.truncated_teams_warning, "\n")) try writeStderr(deps, "\n");
+    if (selection.truncationWarning()) |warning| {
+        try writeStderr(deps, warning);
+        if (!std.mem.endsWith(u8, warning, "\n")) try writeStderr(deps, "\n");
     }
 
     const is_tty = if (comptime host_target.is_wasm)
@@ -2947,7 +2947,15 @@ fn runNonInteractiveWithDeps(
             };
             var clear_failed = false;
             if (!result.local_durability_failed and result.session_deleted) {
-                if (config_runtime.clearSavedGatewayFxLoginSource(alloc)) |_| {} else |err| {
+                const workspace_root: ?[]u8 = if (comptime host_target.is_wasm)
+                    null
+                else
+                    io_mod.realpathAlloc(alloc, ".") catch |err| blk: {
+                        if (err == error.OutOfMemory) return err;
+                        break :blk null;
+                    };
+                defer if (workspace_root) |root| alloc.free(root);
+                if (config_runtime.clearSavedGatewayFxLoginSourceForWorkspace(alloc, workspace_root)) |_| {} else |err| {
                     if (err == error.OutOfMemory) return err;
                     debug_trace.logf(
                         "auth",

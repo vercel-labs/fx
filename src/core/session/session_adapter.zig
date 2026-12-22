@@ -391,6 +391,19 @@ pub const Store = struct {
         return io_mod.openVerifiedPrivateDirIfPresent(&fx, name);
     }
 
+    /// `~/.fx/{name}`, or null when missing, without creating folders or
+    /// changing permissions on an existing profile folder.
+    fn openProfileFolderReadOnly(store: *Store, name: []const u8) !?io_mod.VerifiedDir {
+        var home = openFxFolderParent(profile_paths.rootParent(store.home)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer home.close();
+        var fx = (try io_mod.openRealDirIfPresent(&home, profile_paths.rootName())) orelse return null;
+        defer fx.close();
+        return io_mod.openRealDirIfPresent(&fx, name);
+    }
+
     /// `~/.fx/{name}`, made `0700` when missing; `~/.fx` too, as v1's
     /// writable root makes it.
     fn makeProfileFolder(store: *Store, name: []const u8) !io_mod.VerifiedDir {
@@ -459,7 +472,10 @@ pub const Store = struct {
     }
 
     fn sweepRoot(store: *Store, alloc: Allocator, root_name: []const u8, report: *Doctor, now_ms: i64, orphans: OrphanSweep, halt: ?sm.Stop) !void {
-        var files = try store.openProfileFolder(root_name) orelse return;
+        var files = (if (orphans == .count)
+            try store.openProfileFolderReadOnly(root_name)
+        else
+            try store.openProfileFolder(root_name)) orelse return;
         defer files.close();
         var it = files.dir.iterate();
         while (try it.next(io_mod.getIo())) |entry| {
@@ -26381,6 +26397,56 @@ test "doctor takes a side folder's far time without a panic: one far past is old
     try testing.expectEqual(@as(usize, 1), report.removed);
     try testing.expectError(error.FileNotFound, home.dir.access(io, far_past, .{}));
     try home.dir.access(io, far_future, .{});
+}
+
+test "doctor with orphan count mode preserves a 0755 FX_HOME mode and creates no entries" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "fx-home", .fromMode(0o755));
+    try tmp.dir.setFilePermissions(io, "fx-home", .fromMode(0o755), .{});
+    const before_stat = try tmp.dir.statFile(io, "fx-home", .{ .follow_symlinks = false });
+    if ((before_stat.permissions.toMode() & 0o777) != 0o755) return error.SkipZigTest;
+
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home_path);
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx-home");
+    defer alloc.free(fx_home);
+    try profile_paths.useFxHome(fx_home, home_path);
+    defer profile_paths.resetFxHomeForTest();
+
+    var store = try Store.open(alloc, home_path);
+    defer store.deinit(alloc);
+    var report = try doctorWith(&store, alloc, .{
+        .limit = 64,
+        .now_ms = io_mod.milliTimestamp(),
+        .orphans = .count,
+        .blobs = .exists,
+    });
+    defer report.deinit(alloc);
+
+    const after_stat = try tmp.dir.statFile(io, "fx-home", .{ .follow_symlinks = false });
+    try testing.expectEqual(@as(std.posix.mode_t, 0o755), after_stat.permissions.toMode() & 0o777);
+    var fx_dir = try tmp.dir.openDir(io, "fx-home", .{ .iterate = true });
+    defer fx_dir.close(io);
+    var it = fx_dir.iterate();
+    try testing.expect((try it.next(io)) == null);
+
+    // An existing 0755 side folder is also inspected without tightening its mode.
+    try tmp.dir.createDir(io, "fx-home/" ++ terminal_dir_name, .fromMode(0o755));
+    try tmp.dir.setFilePermissions(io, "fx-home/" ++ terminal_dir_name, .fromMode(0o755), .{});
+    var second = try doctorWith(&store, alloc, .{
+        .limit = 64,
+        .now_ms = io_mod.milliTimestamp(),
+        .orphans = .count,
+        .blobs = .exists,
+    });
+    defer second.deinit(alloc);
+    const after_fx = try tmp.dir.statFile(io, "fx-home", .{ .follow_symlinks = false });
+    const after_terminal = try tmp.dir.statFile(io, "fx-home/" ++ terminal_dir_name, .{ .follow_symlinks = false });
+    try testing.expectEqual(@as(std.posix.mode_t, 0o755), after_fx.permissions.toMode() & 0o777);
+    try testing.expectEqual(@as(std.posix.mode_t, 0o755), after_terminal.permissions.toMode() & 0o777);
 }
 
 test "doctor counts sessions an older fx saved and names each that can't be converted with what recover copies (D73)" {

@@ -181,7 +181,15 @@ pub const AccessMetadata = struct {
                 updateFramed(&hash, @tagName(auth.source));
                 updateOptionalFramed(&hash, auth.account_id);
                 updateOptionalFramed(&hash, auth.team_context);
-                updateFramed(&hash, auth.credential);
+                // Omit rotating OAuth/OIDC tokens when an explicit account_id
+                // (or OIDC source) already scopes the cache, so token refreshes
+                // reuse the cached model catalog instead of leaving orphan files.
+                const include_credential = switch (auth.source) {
+                    .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => auth.account_id == null,
+                    .vercel_oidc_token => false,
+                    else => true,
+                };
+                if (include_credential) updateFramed(&hash, auth.credential);
                 hash.update(if (auth.authority == .explicit) &.{1} else &.{0});
             },
         }
@@ -1491,9 +1499,13 @@ test "AccessMetadata scope_digest distinguishes source, account, team, credentia
     const no_account = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", null));
     const other_team = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_2", "acct_test_1"));
     const other_token = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", "acct_test_1"));
+    const no_account_other_token = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", null));
     const explicit = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_1").withExplicitAuthority());
     const api_key = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "token-a", "team_1", "acct_test_1"));
+    const api_key_other = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "token-b", "team_1", "acct_test_1"));
     const stored_key = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.stored_key, "token-a", "team_1", "acct_test_1"));
+    const oidc_a = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.vercel_oidc_token, "oidc-a", "team_1", null));
+    const oidc_b = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.vercel_oidc_token, "oidc-b", "team_1", null));
     const split_a = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_c", "acct_ab"));
     const split_b = AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_bc", "acct_a"));
     const public_none = AccessMetadata.init(.{ .public_only = .no_credential });
@@ -1507,7 +1519,11 @@ test "AccessMetadata scope_digest distinguishes source, account, team, credentia
     try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &other_account.scope_digest));
     try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &no_account.scope_digest));
     try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &other_team.scope_digest));
-    try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &other_token.scope_digest));
+    // Account-scoped OAuth refresh keeps the same digest; accountless OAuth and static keys stay separated.
+    try std.testing.expectEqualSlices(u8, &base.scope_digest, &other_token.scope_digest);
+    try std.testing.expect(!std.mem.eql(u8, &no_account.scope_digest, &no_account_other_token.scope_digest));
+    try std.testing.expect(!std.mem.eql(u8, &api_key.scope_digest, &api_key_other.scope_digest));
+    try std.testing.expectEqualSlices(u8, &oidc_a.scope_digest, &oidc_b.scope_digest);
     try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &explicit.scope_digest));
     try std.testing.expect(!std.mem.eql(u8, &base.scope_digest, &api_key.scope_digest));
     try std.testing.expect(!std.mem.eql(u8, &api_key.scope_digest, &stored_key.scope_digest));

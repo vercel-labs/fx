@@ -122,9 +122,16 @@ fn check_json_depth(text: []const u8) Error!void {
 /// server that quotes a key back must not put it there. A host-managed
 /// request holds no credential, and its body is masked all the same.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
-    defer secret_wipe.zeroAndFree(alloc, body);
     var slot: [1][]const u8 = undefined;
-    return redact_error_detail(alloc, body, secretList(&slot, credential));
+    return redactOwnedErrorBodyKeys(alloc, body, secretList(&slot, credential));
+}
+
+/// Like `redactOwnedErrorBody`, masking every secret in `secrets` together (for
+/// example both a loaded replacement key and the prior credential after a 401
+/// replay).
+pub fn redactOwnedErrorBodyKeys(alloc: Allocator, body: []u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    defer secret_wipe.zeroAndFree(alloc, body);
+    return redact_error_detail(alloc, body, secrets);
 }
 
 /// Masks `credential` in the provider failure detail that `completion` owns,
@@ -133,9 +140,16 @@ pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u
 /// transcript, the trace, and `fx ask --json`. The unmasked detail goes back
 /// wiped, on failure too, which leaves the completion without one.
 pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelCompletion, credential: ?[]const u8) Allocator.Error!void {
+    var slot: [1][]const u8 = undefined;
+    return redactCompletionFailureDetailKeys(alloc, completion, secretList(&slot, credential));
+}
+
+/// Like `redactCompletionFailureDetail`, masking every secret in `secrets`
+/// together.
+pub fn redactCompletionFailureDetailKeys(alloc: Allocator, completion: *types.ModelCompletion, secrets: []const []const u8) Allocator.Error!void {
     const detail = completion.provider_failure_detail orelse return;
     completion.provider_failure_detail = null;
-    completion.provider_failure_detail = try redactOwnedErrorBody(alloc, @constCast(detail), credential);
+    completion.provider_failure_detail = try redactOwnedErrorBodyKeys(alloc, @constCast(detail), secrets);
 }
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
@@ -205,25 +219,43 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const [
         else => if (json_shaped) return alloc.dupe(u8, "Provider error details could not be decoded") else null,
     };
     defer if (parsed) |*value| value.deinit();
-    // Include the single active host-managed token alongside explicit secrets
-    // so host-managed error bodies echoing it are redacted even when `secrets`
-    // does not carry it (`RULES.md` R4.8). Declared before `held` so LIFO
-    // teardown releases `held` before wiping the token.
-    const active_host_token = try secret_wipe.copyActiveHostManagedToken(wiped);
-    defer if (active_host_token) |token| secret_wipe.zeroAndFree(alloc, token);
-    if (active_host_token) |token| {
+    // Include every active host-managed token across live owners alongside
+    // explicit secrets so host-managed error bodies echoing them are redacted
+    // even when `secrets` does not carry them (`RULES.md` R4.8). Declared
+    // before `held` so LIFO teardown releases `held` before wiping the tokens.
+    const active_host_tokens = try secret_wipe.copyActiveHostManagedTokens(wiped);
+    defer secret_wipe.freeActiveHostManagedTokens(alloc, active_host_tokens);
+    for (active_host_tokens) |token| {
         if (token.len > max_masked_secret_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
     // Each secret's forms are built once for the whole detail, and each
     // string's copies live in `scratch` only while it is masked, so what this
     // holds grows with `raw` and `secrets`, not with their product.
-    const held = try HeldForms.init(alloc, secrets, active_host_token);
+    const held = try HeldForms.init(alloc, secrets, active_host_tokens);
     defer held.deinit(alloc);
     var scratch: std.heap.ArenaAllocator = .init(wiped);
     defer scratch.deinit();
     const detail = if (parsed) |*value| detail: {
-        try maskJsonSecrets(value.arena.allocator(), &scratch, &value.value, held.forms);
-        break :detail try std.json.Stringify.valueAlloc(wiped, value.value, .{});
+        // Pre-mask JSON string literals containing `\u00` before JSON decoding
+        // turns escapes like `\u0027` or `\u0022` into literal quotes that
+        // would end a quoted secret field early.
+        switch (try preMaskJsonStrings(wiped, &scratch, raw, held.forms)) {
+            .invalid => return alloc.dupe(u8, "Provider error details could not be decoded"),
+            .masked => |rewritten| {
+                defer secret_wipe.zeroAndFree(alloc, rewritten);
+                var reparsed = std.json.parseFromSlice(std.json.Value, wiped, rewritten, .{ .duplicate_field_behavior = .use_last }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return alloc.dupe(u8, "Provider error details could not be decoded"),
+                };
+                defer reparsed.deinit();
+                try maskJsonSecrets(reparsed.arena.allocator(), &scratch, &reparsed.value, held.forms);
+                break :detail try std.json.Stringify.valueAlloc(wiped, reparsed.value, .{});
+            },
+            .unchanged => {
+                try maskJsonSecrets(value.arena.allocator(), &scratch, &value.value, held.forms);
+                break :detail try std.json.Stringify.valueAlloc(wiped, value.value, .{});
+            },
+        }
     } else try maskSecretText(alloc, &scratch, raw, held.forms);
     if (detail.len > max_error_detail_bytes) {
         secret_wipe.zeroAndFree(alloc, detail);
@@ -285,10 +317,10 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
     // ending a quoted secret field early, while still masking held tokens whose
     // prefix would otherwise be split by `maskSecretsCutShort`.
     const raw_for_contextual = if (forms.len > 0 and std.mem.find(u8, copy, "\\u00") != null)
-        try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms)
+        try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms, false)
     else
         copy;
-    const pre_masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, raw_for_contextual));
+    const pre_masked = try maskContextualStagedUnicode(work, raw_for_contextual, false);
     if (try decodePrintableAsciiUnicodeEscapes(work, pre_masked)) |decoded| {
         try maskHeldForms(work, decoded, forms);
         return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, decoded)));
@@ -296,7 +328,144 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
     return alloc.dupe(u8, pre_masked);
 }
 
-fn maskHeldFormsAcrossUnicodeEscapes(work: Allocator, copy: []u8, forms: []const []const u8) Allocator.Error![]u8 {
+/// Applies URL and contextual secret masking across three stages without
+/// decoding quote or backslash escapes (`'`, `"`, `` ` ``, `\`) early:
+/// 1. Raw text (protects unquoted values containing `\u0020` and quoted values
+///    containing `\u0027`/`\u0022`/`\u0060`).
+/// 2. Non-quote, non-space `\u00XX` decoded (catches escaped contextual keys or
+///    colons such as `\u0070assword\u003a secret\u0020tail`).
+/// 3. Non-quote `\u00XX` including `\u0020` decoded (catches
+///    `\u0070assword\u003a\u0020'a\u0027b'` before the inner quote is decoded).
+fn maskContextualStagedUnicode(
+    work: Allocator,
+    text: []const u8,
+    respect_json_escapes: bool,
+) Allocator.Error![]const u8 {
+    var current = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, text));
+    if (std.mem.find(u8, current, "\\u00") == null) return current;
+    if (try decodeNonQuoteUnicodeEscapes(work, current, false, respect_json_escapes)) |no_space| {
+        const masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, no_space));
+        if (!std.mem.eql(u8, masked, no_space)) current = masked;
+    }
+    if (std.mem.find(u8, current, "\\u00") != null) {
+        if (try decodeNonQuoteUnicodeEscapes(work, current, true, respect_json_escapes)) |with_space| {
+            const masked = try text_utils.maskSecretsCutShort(work, try url_reader.hideUrlsWithKeyHosts(work, with_space));
+            if (!std.mem.eql(u8, masked, with_space)) current = masked;
+        }
+    }
+    return current;
+}
+
+const PreMaskedJson = union(enum) {
+    unchanged,
+    masked: []u8,
+    invalid,
+};
+
+/// Walks a validated JSON document `raw` and masks each raw string literal that
+/// contains `\u00` before JSON decoding expands escapes. Returns `.unchanged`
+/// with no output allocation when no string literal changes, `.invalid` if
+/// masking breaks a JSON string escape or quote boundary, or `.masked` with an
+/// owned slice allocated through `wiped`.
+fn preMaskJsonStrings(
+    wiped: Allocator,
+    scratch: *std.heap.ArenaAllocator,
+    raw: []const u8,
+    forms: []const []const u8,
+) Allocator.Error!PreMaskedJson {
+    if (std.mem.find(u8, raw, "\\u00") == null) return .unchanged;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(wiped);
+    var copied: usize = 0;
+    var changed = false;
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] != '"') {
+            i += 1;
+            continue;
+        }
+        const inner_start = i + 1;
+        var j = inner_start;
+        while (j < raw.len) {
+            if (raw[j] == '\\') {
+                if (j + 1 >= raw.len) {
+                    out.deinit(wiped);
+                    return .invalid;
+                }
+                j += 2;
+                continue;
+            }
+            if (raw[j] == '"') break;
+            j += 1;
+        }
+        if (j >= raw.len) {
+            out.deinit(wiped);
+            return .invalid;
+        }
+        const inner = raw[inner_start..j];
+        if (std.mem.find(u8, inner, "\\u00") != null) {
+            defer _ = scratch.reset(.retain_capacity);
+            const work = scratch.allocator();
+            const copy = try work.dupe(u8, inner);
+            const with_held = if (forms.len > 0)
+                try maskHeldFormsAcrossUnicodeEscapes(work, copy, forms, true)
+            else
+                copy;
+            const masked = try maskContextualStagedUnicode(work, with_held, true);
+            if (!std.mem.eql(u8, masked, inner)) {
+                if (!isValidJsonStringInner(masked)) {
+                    out.deinit(wiped);
+                    return .invalid;
+                }
+                try out.appendSlice(wiped, raw[copied..inner_start]);
+                try out.appendSlice(wiped, masked);
+                copied = j;
+                changed = true;
+            }
+        }
+        i = j + 1;
+    }
+    if (!changed) {
+        out.deinit(wiped);
+        return .unchanged;
+    }
+    try out.appendSlice(wiped, raw[copied..]);
+    return .{ .masked = try out.toOwnedSlice(wiped) };
+}
+
+/// Whether `bytes` can appear verbatim inside JSON string quotes without
+/// introducing an unescaped quote, control byte, or malformed escape sequence.
+fn isValidJsonStringInner(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b == '"' or b < 0x20) return false;
+        if (b == '\\') {
+            if (i + 1 >= bytes.len) return false;
+            switch (bytes[i + 1]) {
+                '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => i += 2,
+                'u' => {
+                    if (i + 6 > bytes.len) return false;
+                    for (bytes[i + 2 .. i + 6]) |digit| {
+                        if (hexValue(digit) == null) return false;
+                    }
+                    i += 6;
+                },
+                else => return false,
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn maskHeldFormsAcrossUnicodeEscapes(
+    work: Allocator,
+    copy: []u8,
+    forms: []const []const u8,
+    respect_json_escapes: bool,
+) Allocator.Error![]u8 {
     std.debug.assert(copy.len <= std.math.maxInt(u32));
     const decoded = try work.alloc(u8, copy.len);
     const src_start = try work.alloc(u32, copy.len);
@@ -304,6 +473,29 @@ fn maskHeldFormsAcrossUnicodeEscapes(work: Allocator, copy: []u8, forms: []const
     var read: usize = 0;
     var write: usize = 0;
     while (read < copy.len) {
+        if (respect_json_escapes and read + 1 < copy.len and copy[read] == '\\') {
+            // Keep two-byte JSON escapes (such as `\\` or `\n`) atomic so a
+            // double-escaped `\u00XX` or a match after `\` cannot leave a stray `\`.
+            const escaped: ?u8 = switch (copy[read + 1]) {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => 0x08,
+                'f' => 0x0c,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                else => null,
+            };
+            if (escaped) |value| {
+                decoded[write] = value;
+                src_start[write] = @intCast(read);
+                src_len[write] = 2;
+                write += 1;
+                read += 2;
+                continue;
+            }
+        }
         if (read + 6 <= copy.len and
             copy[read] == '\\' and copy[read + 1] == 'u' and copy[read + 2] == '0' and copy[read + 3] == '0')
         {
@@ -365,6 +557,48 @@ fn hexValue(byte: u8) ?u8 {
 /// (backed by `secret.Wiping`) so non-JSON or double-escaped error bodies
 /// cannot hide a secret from matching. Other escapes, control bytes, and
 /// non-ASCII code points stay untouched. Returns `null` when nothing decoded.
+fn decodeNonQuoteUnicodeEscapes(
+    work: Allocator,
+    text: []const u8,
+    decode_space: bool,
+    respect_json_escapes: bool,
+) Allocator.Error!?[]u8 {
+    if (std.mem.find(u8, text, "\\u00") == null) return null;
+    const out = try work.alloc(u8, text.len);
+    var read: usize = 0;
+    var write: usize = 0;
+    while (read < text.len) {
+        if (respect_json_escapes and text[read] == '\\' and read + 1 < text.len and text[read + 1] != 'u') {
+            out[write] = text[read];
+            out[write + 1] = text[read + 1];
+            write += 2;
+            read += 2;
+            continue;
+        }
+        if (read + 6 <= text.len and
+            text[read] == '\\' and text[read + 1] == 'u' and text[read + 2] == '0' and text[read + 3] == '0')
+        {
+            if (hexValue(text[read + 4])) |hi| if (hexValue(text[read + 5])) |lo| {
+                const decoded: u8 = (hi << 4) | lo;
+                const min_byte: u8 = if (decode_space) 0x20 else 0x21;
+                if (decoded >= min_byte and decoded <= 0x7e and
+                    decoded != '\'' and decoded != '"' and decoded != '`' and decoded != '\\')
+                {
+                    out[write] = decoded;
+                    write += 1;
+                    read += 6;
+                    continue;
+                }
+            };
+        }
+        out[write] = text[read];
+        write += 1;
+        read += 1;
+    }
+    if (write == text.len) return null;
+    return out[0..write];
+}
+
 fn decodePrintableAsciiUnicodeEscapes(work: Allocator, text: []const u8) Allocator.Error!?[]u8 {
     if (std.mem.find(u8, text, "\\u00") == null) return null;
     const out = try work.alloc(u8, text.len);
@@ -400,13 +634,22 @@ const HeldForms = struct {
     /// Each secret JSON-quoted, owned and wiped on `deinit`.
     quoted: [][]u8,
 
-    fn init(alloc: Allocator, secrets: []const []const u8, extra: ?[]const u8) Allocator.Error!HeldForms {
-        const extra_secret: ?[]const u8 = if (extra) |candidate| blk: {
-            if (candidate.len == 0) break :blk null;
-            for (secrets) |existing| if (std.mem.eql(u8, existing, candidate)) break :blk null;
-            break :blk candidate;
-        } else null;
-        const total = secrets.len + @intFromBool(extra_secret != null);
+    fn init(alloc: Allocator, secrets: []const []const u8, extras: []const []u8) Allocator.Error!HeldForms {
+        var extra_count: usize = 0;
+        for (extras, 0..) |candidate, i| {
+            if (candidate.len == 0) continue;
+            var dup = false;
+            for (secrets) |existing| if (std.mem.eql(u8, existing, candidate)) {
+                dup = true;
+                break;
+            };
+            if (!dup) for (extras[0..i]) |earlier| if (std.mem.eql(u8, earlier, candidate)) {
+                dup = true;
+                break;
+            };
+            if (!dup) extra_count += 1;
+        }
+        const total = secrets.len + extra_count;
         // Built through Wiping: the growing writers give back blocks that hold a secret.
         var wiping: secret_wipe.Wiping = .init(alloc);
         const quoted = try alloc.alloc([]u8, total);
@@ -415,25 +658,32 @@ const HeldForms = struct {
             for (quoted[0..quoted_count]) |form| secret_wipe.zeroAndFree(alloc, form);
             alloc.free(quoted);
         }
-        for (secrets) |value| {
-            quoted[quoted_count] = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
-            quoted_count += 1;
-        }
-        if (extra_secret) |value| {
-            quoted[quoted_count] = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
-            quoted_count += 1;
-        }
         const forms = try alloc.alloc([]const u8, 2 * total);
-        for (secrets, 0..) |value, index| {
-            const form = quoted[index];
-            forms[2 * index] = value;
-            forms[2 * index + 1] = form[1 .. form.len - 1];
+        errdefer alloc.free(forms);
+        for (secrets) |value| {
+            const form = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
+            quoted[quoted_count] = form;
+            forms[2 * quoted_count] = value;
+            forms[2 * quoted_count + 1] = form[1 .. form.len - 1];
+            quoted_count += 1;
         }
-        if (extra_secret) |value| {
-            const index = secrets.len;
-            const form = quoted[index];
-            forms[2 * index] = value;
-            forms[2 * index + 1] = form[1 .. form.len - 1];
+        for (extras, 0..) |candidate, i| {
+            if (candidate.len == 0) continue;
+            var dup = false;
+            for (secrets) |existing| if (std.mem.eql(u8, existing, candidate)) {
+                dup = true;
+                break;
+            };
+            if (!dup) for (extras[0..i]) |earlier| if (std.mem.eql(u8, earlier, candidate)) {
+                dup = true;
+                break;
+            };
+            if (dup) continue;
+            const form = try std.json.Stringify.valueAlloc(wiping.allocator(), candidate, .{});
+            quoted[quoted_count] = form;
+            forms[2 * quoted_count] = candidate;
+            forms[2 * quoted_count + 1] = form[1 .. form.len - 1];
+            quoted_count += 1;
         }
         return .{ .forms = forms, .quoted = quoted };
     }
@@ -452,7 +702,7 @@ const HeldForms = struct {
 /// and leave its first bytes, which no mask finds after.
 fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
     if (text.len == 0 or secrets.len == 0) return;
-    const held = try HeldForms.init(alloc, secrets, null);
+    const held = try HeldForms.init(alloc, secrets, &.{});
     defer held.deinit(alloc);
     try maskHeldForms(alloc, text, held.forms);
 }
@@ -766,6 +1016,64 @@ test "redact_error_detail decodes printable ASCII unicode escapes in non-JSON an
         try std.testing.expect(std.mem.find(u8, masked, "secret") == null);
         try std.testing.expect(std.mem.find(u8, masked, "suffix") == null);
     }
+}
+
+test "redact_error_detail pre-masks single-escaped JSON unicode quotes before decoding" {
+    const alloc = std.testing.allocator;
+
+    const single_quoted = try redact_error_detail(alloc, "{\"error\":{\"message\":\"password: 'secret\\u0027suffix'\"}}", &.{});
+    defer alloc.free(single_quoted);
+    try std.testing.expect(std.mem.find(u8, single_quoted, "secret") == null);
+    try std.testing.expect(std.mem.find(u8, single_quoted, "suffix") == null);
+    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"password: '[redacted]'\"}}", single_quoted);
+
+    const double_quoted = try redact_error_detail(alloc, "{\"error\":{\"message\":\"password: \\\"a\\u0022b\\\"\"}}", &.{});
+    defer alloc.free(double_quoted);
+    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"password: \\\"[redacted]\\\"\"}}", double_quoted);
+
+    const spaced = try redact_error_detail(alloc, "{\"error\":{\"message\":\"password: 'a\\u0020b'\"}}", &.{});
+    defer alloc.free(spaced);
+    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"password: '[redacted]'\"}}", spaced);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const held_json = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"rejected \\u0053ECRET_MARK\"}}", &.{"SECRET_MARK"});
+    const held_leaked = std.mem.find(u8, held_json, "SECRET_MARK") != null;
+    scan.allocator().free(held_json);
+    try std.testing.expect(!held_leaked);
+    try scan.expectWiped();
+
+    const combined = try redact_error_detail(
+        alloc,
+        "{\"error\":{\"message\":\"password: 'secret\\u0027suffix' and \\\\u0053ECRET_MARK\"}}",
+        &.{"SECRET_MARK"},
+    );
+    defer alloc.free(combined);
+    try std.testing.expect(std.mem.find(u8, combined, "secret") == null);
+    try std.testing.expect(std.mem.find(u8, combined, "suffix") == null);
+    try std.testing.expect(std.mem.find(u8, combined, "SECRET_MARK") == null);
+
+    const double_escaped = try redact_error_detail(alloc, "{\"error\":\"rejected \\\\u0076ck_DoubleEsc01234567\"}", &.{});
+    defer alloc.free(double_escaped);
+    try std.testing.expectEqualStrings("{\"error\":\"rejected [redacted]\"}", double_escaped);
+
+    const secret_field = try redact_error_detail(alloc, "{\"password\":\"secret\"}", &.{});
+    defer alloc.free(secret_field);
+    try std.testing.expectEqualStrings("{\"password\":\"[redacted]\"}", secret_field);
+
+    const escaped_key = try redact_error_detail(alloc, "{\"pa\\u0073sword\":\"secret\"}", &.{});
+    defer alloc.free(escaped_key);
+    try std.testing.expectEqualStrings("{\"password\":\"[redacted]\"}", escaped_key);
+}
+
+test "redactOwnedErrorBodyKeys masks every supplied key and wipes the owned body" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "old-opaque-key" };
+    const alloc = scan.allocator();
+    const body = try alloc.dupe(u8, "{\"error\":\"rejected old-opaque-key and new-opaque-key\"}");
+    const masked = try redactOwnedErrorBodyKeys(alloc, body, &.{ "old-opaque-key", "new-opaque-key" });
+    const leaked = std.mem.find(u8, masked, "old-opaque-key") != null or std.mem.find(u8, masked, "new-opaque-key") != null;
+    alloc.free(masked);
+    try std.testing.expect(!leaked);
+    try scan.expectWiped();
 }
 
 test "redact_error_detail masks the active host-managed token slot and stops after clear" {
@@ -4411,4 +4719,20 @@ test "redaction_unicode_escapes: ASCII unicode escape decoding stays bounded on 
     try std.testing.fuzz({}, fuzzRedactionUnicodeEscapes, .{
         .corpus = &(seeds ++ @import("fuzz_corpus").redaction_unicode_escapes.*),
     });
+}
+
+test "redact_error_detail masks escaped contextual prefix alongside escaped inner quote" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "{\"error\":{\"message\":\"\\u0070assword: 'alpha\\u0027omega'\"}}",
+        "{\"error\":{\"message\":\"password\\u003a 'alpha\\u0027omega'\"}}",
+        "{\"error\":{\"message\":\"\\u0070assword\\u003a\\u0020'alpha\\u0027omega'\"}}",
+        "{\"error\":{\"message\":\"\\u0070assword: alpha\\u0020omega\"}}",
+    };
+    for (cases) |raw| {
+        const redacted = try redact_error_detail(alloc, raw, &.{});
+        defer alloc.free(redacted);
+        try std.testing.expect(std.mem.find(u8, redacted, "alpha") == null);
+        try std.testing.expect(std.mem.find(u8, redacted, "omega") == null);
+    }
 }

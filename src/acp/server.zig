@@ -567,6 +567,7 @@ pub const ServerState = struct {
 
     fn bumpAuthEpoch(self: *ServerState) void {
         _ = self.auth_epoch.fetchAdd(1, .acq_rel);
+        auth_runtime.resetRequestPathCredentialVerification();
     }
 
     pub fn activeCredentialIdentity(self: *const ServerState) ?credential_authority.Identity {
@@ -661,7 +662,7 @@ pub const ServerState = struct {
         if (self.launch_workspace_root.len > 0) self.alloc.free(self.launch_workspace_root);
         if (self.api_key.len > 0) secret.zeroAndFree(self.alloc, self.api_key);
         self.api_key = &.{};
-        secret.clearActiveHostManagedToken();
+        secret.clearActiveHostManagedTokenFor(@intFromPtr(self));
         if (self.gateway_team) |team| self.alloc.free(team);
         if (self.account_id) |account_id| self.alloc.free(account_id);
         if (self.selected_model.len > 0) self.alloc.free(self.selected_model);
@@ -749,10 +750,11 @@ fn disarmActiveCacheWarmer(state: *ServerState, why: []const u8) void {
 fn syncActiveHostManagedToken(state: *const ServerState) void {
     const tracks_host_token = state.credential_source == .host_managed or
         (state.cfg.credential_override != null and state.credential_source == .ai_gateway_api_key);
+    const owner = @intFromPtr(state);
     if (tracks_host_token and state.api_key.len > 0) {
-        secret.setActiveHostManagedToken(state.api_key);
+        secret.setActiveHostManagedTokenFor(owner, state.api_key);
     } else {
-        secret.clearActiveHostManagedToken();
+        secret.clearActiveHostManagedTokenFor(owner);
     }
 }
 
@@ -1177,6 +1179,10 @@ pub fn refreshModelCredential(
         break :team if (state.gateway_team) |team| try alloc.dupe(u8, team) else null;
     } else null;
     defer if (expected_team) |team| alloc.free(team);
+    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source, expected_account_id, expected_team, &state.route_binding)) {
+        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
+        return null;
+    }
     var refreshed = (try auth_runtime.refreshCredentialForRoute(
         state.cfg.gateway_provider.oauth_transport,
         state.alloc,
@@ -1262,13 +1268,15 @@ fn publishRefreshedCredential(
 /// Persists the server's active v2 credential identity into `sink`'s sidecar
 /// when the session has none yet. Never overwrites an already-saved identity.
 /// Caller must not hold `subagent_authority_mutex`.
-pub fn seedSessionCredentialIdentity(state: *const ServerState, sink: session_sink.SessionSink) void {
+pub fn seedSessionCredentialIdentity(state: *const ServerState, sink: session_sink.SessionSink, session_rt: ?*session_runtime.SessionRuntime) void {
     if (!sink.keeps(.preferences)) return;
     if (sink.savedCredentialIdentity() != null) return;
     const identity = state.activeCredentialIdentity() orelse return;
     sink.setCredentialIdentity(identity) catch |err| {
         debug_trace.logf("session", "failed to persist credential identity err={s}", .{@errorName(err)});
+        return;
     };
+    if (session_rt) |rt| rt.setSavedCredentialIdentity(identity);
 }
 
 pub fn sessionsStore(state: *ServerState) ?*session_adapter.Store {
@@ -10222,7 +10230,7 @@ test "ACP bumps auth_epoch, clears live credential on 401, and syncs host-manage
     state.subagent_authority_mutex = .init;
     state.auth_epoch = .init(0);
     state.route_binding = .init();
-    defer secret.clearActiveHostManagedToken();
+    defer secret.clearActiveHostManagedTokenFor(@intFromPtr(&state));
     state.web_search_runtime = web_search_runtime.Runtime.init(.{});
     state.cfg.credential_override = "override-secret";
     state.cfg.gateway_retry_count = 0;
@@ -10992,7 +11000,10 @@ test "ACP seedSessionCredentialIdentity writes once for unset v2 sessions withou
         });
         defer sink.close();
         try std.testing.expect(sink.savedCredentialIdentity() == null);
-        seedSessionCredentialIdentity(&fixture.state, sink);
+        var rt: session_runtime.SessionRuntime = .{ .max_history_turns = 2 };
+        defer rt.deinit(alloc);
+        seedSessionCredentialIdentity(&fixture.state, sink, &rt);
+        try std.testing.expect(rt.saved_credential_identity != null);
         try std.testing.expect(sink.savedCredentialIdentity().?.eql(first));
         try sink.commitTurn(.{ .assistant = .{
             .user = .{ .text = @constCast("hi") },
@@ -11025,7 +11036,7 @@ test "ACP seedSessionCredentialIdentity writes once for unset v2 sessions withou
     const reopened = try session_sink.SessionSink.openLog(alloc, store, session_id, workspace, .acp);
     defer reopened.close();
     try std.testing.expect(reopened.savedCredentialIdentity().?.eql(first));
-    seedSessionCredentialIdentity(&fixture.state, reopened);
+    seedSessionCredentialIdentity(&fixture.state, reopened, null);
     try std.testing.expect(reopened.savedCredentialIdentity().?.eql(first));
     var durable = try reopened.durableState(alloc, workspace);
     defer durable.deinit(alloc);

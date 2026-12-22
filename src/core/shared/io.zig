@@ -1743,7 +1743,8 @@ fn validateRelativeLeaf(name: []const u8) !void {
     if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
         return error.DurablePathUnsafe;
     }
-    if (std.mem.findAny(u8, name, "/\\") != null) return error.DurablePathUnsafe;
+    const separators = if (comptime builtin.target.os.tag == .windows) "/\\" else "/";
+    if (std.mem.findAny(u8, name, separators) != null) return error.DurablePathUnsafe;
 }
 
 fn verifyPrivateRegularFile(file: std.Io.File) !void {
@@ -3375,6 +3376,14 @@ test "caller-owned directory rejects unsafe private children" {
     try std.testing.expectError(
         error.DurablePathUnsafe,
         openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "link"),
+    );
+    if (comptime builtin.target.os.tag != .windows) {
+        var bs = try openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "with\\bs");
+        bs.close();
+    }
+    try std.testing.expectError(
+        error.DurablePathUnsafe,
+        openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "a/b"),
     );
 }
 

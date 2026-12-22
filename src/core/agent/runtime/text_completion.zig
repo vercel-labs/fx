@@ -561,8 +561,14 @@ pub const CompactorCaller = struct {
         // Another fx process may have renewed the sign-in since the compaction
         // read it: one more send with the renewed credential, as `send` does.
         var attempt = try self.providerCompactionAttempt(alloc, call, conversation);
-        if (attempt == .unauthorized and try self.renewCredential(call.trace_ctx, attempt.unauthorized.renews_credential_on_replay)) {
-            attempt = try self.providerCompactionAttempt(alloc, call, conversation);
+        if (attempt == .unauthorized) {
+            const rejected_key = try alloc.dupe(u8, self.api_key);
+            defer secret.zeroAndFree(alloc, rejected_key);
+            if (try self.renewCredential(call.trace_ctx, attempt.unauthorized.renews_credential_on_replay)) {
+                if (rejected_key.len > 0) secret.setActiveHostManagedTokenFor(@intFromPtr(&rejected_key), rejected_key);
+                defer secret.clearActiveHostManagedTokenFor(@intFromPtr(&rejected_key));
+                attempt = try self.providerCompactionAttempt(alloc, call, conversation);
+            }
         }
         // When the model's own provider fails, the AI Gateway sends the
         // request on to a fallback, and one that takes no effort update
@@ -580,7 +586,7 @@ pub const CompactorCaller = struct {
         }
         return switch (attempt) {
             .reply => |reply| reply,
-            .unauthorized => providerFailed(alloc, .provider, "kind=unauthorized", .{}),
+            .unauthorized => providerFailed(alloc, .unauthorized, "kind=unauthorized", .{}),
             .updates_refused => providerFailed(alloc, .provider, "kind=invalid_request effort_updates_refused", .{}),
         };
     }
@@ -823,11 +829,17 @@ pub const CompactorCaller = struct {
         var outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
         // Another fx process may have renewed the sign-in since the compaction
         // read it: one more send with the renewed credential.
-        if (outcome == .failed and outcome.failed.unauthorized and try self.renewCredential(call.trace_ctx, outcome.failed.renews_credential_on_replay)) {
-            alloc.free(outcome.failed.detail);
-            receipt = null;
-            stopped_receipt = null;
-            outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
+        if (outcome == .failed and outcome.failed.unauthorized) {
+            const rejected_key = try alloc.dupe(u8, self.api_key);
+            defer secret.zeroAndFree(alloc, rejected_key);
+            if (try self.renewCredential(call.trace_ctx, outcome.failed.renews_credential_on_replay)) {
+                alloc.free(outcome.failed.detail);
+                receipt = null;
+                stopped_receipt = null;
+                if (rejected_key.len > 0) secret.setActiveHostManagedTokenFor(@intFromPtr(&rejected_key), rejected_key);
+                defer secret.clearActiveHostManagedTokenFor(@intFromPtr(&rejected_key));
+                outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
+            }
         }
         const usage: types.Usage = if (receipt) |settled| settled.usage else .{};
         compactor.traceLog(false, "compaction model call model={s} after_conversation={} input_tokens={any} cache_read_tokens={any} cache_write_tokens={any} output_tokens={any}", .{
@@ -837,7 +849,7 @@ pub const CompactorCaller = struct {
         return switch (outcome) {
             .text => |text| .{ .text = text },
             .failed => |failure| .{ .failed = .{
-                .reason = if (failure.context_overflow) .overflow else switch (failure.reason) {
+                .reason = if (failure.context_overflow) .overflow else if (failure.unauthorized) .unauthorized else switch (failure.reason) {
                     .transport => .transport,
                     .provider => .provider,
                     .tool_call => .tool_call,
@@ -1206,7 +1218,7 @@ test "a compaction request rejected with 401 is sent once more with the sign-in 
             try testing.expectEqualStrings(key, fake.lastKey());
         } else {
             defer testing.allocator.free(reply.failed.detail);
-            try testing.expect(reply.failed.reason == .provider);
+            try testing.expect(reply.failed.reason == .unauthorized);
         }
         if (case.kept) |key| {
             const kept = summary_model.renewed.?;
@@ -1337,6 +1349,7 @@ test "a provider compaction request rejected with 401 is sent once more with the
             .failed => |failure| {
                 defer testing.allocator.free(failure.detail);
                 try testing.expect(!case.block);
+                try testing.expectEqual(compactor.FailureReason.unauthorized, failure.reason);
                 try testing.expectEqualStrings("kind=unauthorized", failure.detail);
             },
         }
@@ -1841,7 +1854,7 @@ test "a marked 401 in the compactor replays once without loading a stored creden
         const caller = summary_model.caller();
         const first = try caller.vtable.send(caller.context, testing.allocator, call);
         defer testing.allocator.free(first.failed.detail);
-        try testing.expectEqual(compactor.FailureReason.provider, first.failed.reason);
+        try testing.expectEqual(compactor.FailureReason.unauthorized, first.failed.reason);
         try testing.expectEqual(@as(usize, 2), fake.sends);
         try testing.expectEqual(@as(usize, 0), hooks.credential_refresh_modes.items.len);
     }

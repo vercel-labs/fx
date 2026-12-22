@@ -2,6 +2,7 @@ const std = @import("std");
 const gateway_client = @import("../../gateway/client.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
+const secret = @import("../../core/auth/secret.zig");
 const gateway_endpoint = @import("../../core/gateway_endpoint/gateway_endpoint.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -50,6 +51,10 @@ const GatewayConfig = struct {
     stream_fn: StreamFn = streamGatewayReviewer,
     reload_ctx: *anyopaque = @ptrCast(&default_stream_ctx),
     reload_fn: ReloadFn = reloadStoredGatewayToken,
+    /// Replacement token adopted after a 401 rotation, kept across follow-up
+    /// retries in the same review and wiped in `reviewGatewayConfig` (R4.8).
+    rotated_api_key: ?[]u8 = null,
+    rotated_key_alloc: ?Allocator = null,
 };
 
 pub const provider = permission_auto_classifier.Provider{ .review_fn = reviewGateway };
@@ -123,6 +128,8 @@ fn reviewGatewayConfig(
     model: []const u8,
 ) !permission_auto_classifier.ParseOutcome {
     var local = config;
+    local.rotated_key_alloc = alloc;
+    defer if (local.rotated_api_key) |key| secret.zeroAndFree(alloc, key);
     var reviewer = permission_auto_classifier.Reviewer.withTransportModel(
         .{
             .context = @ptrCast(&local),
@@ -265,13 +272,24 @@ fn sendGatewayReview(
         .cancel_flag = cancel_flag,
     };
     defer if (attempt.stream) |*s| s.deinit(alloc);
-    var retry = gateway_client.executeWithAuthRetry(alloc, config.api_key, .{
+    const active_key: ?[]const u8 = if (config.rotated_api_key) |key| key else config.api_key;
+    var retry = gateway_client.executeWithAuthRetry(alloc, active_key, .{
         .ctx = @ptrCast(&attempt),
         .call_fn = Attempt.call,
         .reload_fn = Attempt.reload,
         .cancel_flag = cancel_flag,
     }) catch |err| return mapTransportError(err, attempt.delivery.load(), cancel_flag);
     defer retry.deinit(alloc);
+    const key_alloc = config.rotated_key_alloc orelse alloc;
+    // Keep any superseded rotated key alive until return so `active_key` stays
+    // valid during error-body redaction below, then wipe and release it (R4.8).
+    var prev_rotated: ?[]u8 = null;
+    defer if (prev_rotated) |prev| secret.zeroAndFree(key_alloc, prev);
+    if (retry.retry_token) |next| if (next.len > 0) {
+        const duped = try key_alloc.dupe(u8, next);
+        prev_rotated = config.rotated_api_key;
+        config.rotated_api_key = duped;
+    };
     var stream = attempt.stream orelse unreachable;
     attempt.stream = null;
     var stream_owned = true;
@@ -282,17 +300,24 @@ fn sendGatewayReview(
     }
     if (stream.status != .ok) {
         var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
-        // A refusal after 401 rotation can echo either the original or rotated key (R4.8).
-        var key_slots: [2][]const u8 = undefined;
+        // A refusal after 401 rotation can echo the original, prior rotated, or newly rotated key (R4.8).
+        var key_slots: [3][]const u8 = undefined;
         var key_count: usize = 0;
-        if (config.api_key) |orig| if (orig.len > 0) {
-            key_slots[key_count] = orig;
-            key_count += 1;
-        };
-        if (retry.retry_token) |next| if (next.len > 0) {
-            key_slots[key_count] = next;
-            key_count += 1;
-        };
+        for ([_]?[]const u8{ config.api_key, active_key, retry.retry_token }) |maybe_key| {
+            const key = maybe_key orelse continue;
+            if (key.len == 0) continue;
+            var seen = false;
+            for (key_slots[0..key_count]) |existing| {
+                if (std.mem.eql(u8, existing, key)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                key_slots[key_count] = key;
+                key_count += 1;
+            }
+        }
         failure.gateway_reason = try refusal_reason.ofKeys(alloc, stream.status, stream.err_body, key_slots[0..key_count]);
         debug_trace.logf(
             "permission",
@@ -959,4 +984,70 @@ test "gateway reviewer reloads stored token once on 401 and rejects identical to
     try std.testing.expect(fresh_out == .valid);
     try std.testing.expectEqual(@as(usize, 2), fresh_stream.calls);
     try std.testing.expectEqual(@as(usize, 1), fresh_reload.calls);
+}
+
+test "gateway reviewer retains a rotated token across retries after a transient failure" {
+    const RecordingStream = struct {
+        calls: usize = 0,
+        keys: [4][32]u8 = undefined,
+        key_lens: [4]usize = @splat(0),
+
+        fn seen(self: *const @This(), index: usize) []const u8 {
+            return self.keys[index][0..self.key_lens[index]];
+        }
+
+        fn execute(
+            raw_ctx: *anyopaque,
+            alloc: Allocator,
+            api_key: []const u8,
+            _: ?[]const u8,
+            _: []const u8,
+            _: usize,
+            _: []const u8,
+            _: []const u8,
+            _: std.Io.Clock.Timestamp,
+            _: *gateway_client.DeliveryCertainty,
+            _: *std.atomic.Value(bool),
+        ) anyerror!gateway_client.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            const idx = self.calls;
+            self.calls += 1;
+            if (idx < self.keys.len) {
+                @memcpy(self.keys[idx][0..api_key.len], api_key);
+                self.key_lens[idx] = api_key.len;
+            }
+            return switch (idx) {
+                0 => .{ .status = .unauthorized },
+                1 => .{ .status = .internal_server_error },
+                else => validStream(alloc),
+            };
+        }
+    };
+    const FakeReload = struct {
+        calls: usize = 0,
+
+        fn run(raw: *anyopaque, alloc: Allocator, _: *const GatewayConfig, _: []const u8) Allocator.Error!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return try alloc.dupe(u8, "rotated-key");
+        }
+    };
+    var stream: RecordingStream = .{};
+    var reload: FakeReload = .{};
+    const cfg: GatewayConfig = .{
+        .api_key = "initial-key",
+        .chat_url = "https://example.test/chat",
+        .stream_ctx = @ptrCast(&stream),
+        .stream_fn = RecordingStream.execute,
+        .reload_ctx = @ptrCast(&reload),
+        .reload_fn = FakeReload.run,
+    };
+    var outcome = try reviewGatewayConfig(cfg, std.testing.allocator, testRequest(), reviewer_model);
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expect(outcome == .valid);
+    try std.testing.expectEqual(@as(usize, 3), stream.calls);
+    try std.testing.expectEqual(@as(usize, 1), reload.calls);
+    try std.testing.expectEqualStrings("initial-key", stream.seen(0));
+    try std.testing.expectEqualStrings("rotated-key", stream.seen(1));
+    try std.testing.expectEqualStrings("rotated-key", stream.seen(2));
 }

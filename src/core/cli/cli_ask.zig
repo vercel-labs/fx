@@ -1484,6 +1484,11 @@ const AskContext = struct {
         mutable.credential_mutex.lockUncancelable(io_mod.getIo());
         defer mutable.credential_mutex.unlock(io_mod.getIo());
         const source = mutable.credential_source orelse return null;
+        switch (source) {
+            .fx_login, .ai_gateway_api_key, .stored_key, .vercel_oidc_token, .host_managed => {},
+            else => return null,
+        }
+        if (source == .fx_login and mutable.gateway_team == null) return null;
         return credential_authority.deriveFor(.{
             .source = source,
             .account_id = mutable.account_id,
@@ -3673,6 +3678,11 @@ fn refreshGatewayCredential(
         break :blk if (ctx.gateway_team) |team| try ctx.alloc.dupe(u8, team) else null;
     };
     defer if (expected_team) |team| ctx.alloc.free(team);
+    const binding = ctx.routeBinding();
+    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source, expected_account_id, expected_team, binding)) {
+        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
+        return null;
+    }
     var transport: oauth_transport.Cancellable = .{
         .inner = ctx.cfg.gateway_provider.oauth_transport,
         .cancel_flag = ctx.cancelFlag(),
@@ -3686,7 +3696,7 @@ fn refreshGatewayCredential(
         expected_account_id,
         expected_team,
         rejected_token,
-        ctx.routeBinding(),
+        binding,
     )) orelse return null;
     defer refreshed.deinit(ctx.alloc);
     // A team change is refused above, so the request keeps its team.

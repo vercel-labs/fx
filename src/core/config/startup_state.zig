@@ -936,23 +936,22 @@ fn loadStartupStateWithKeychainReadAndBinding(
     // fields are kept (or defaults are used on whole-file failures) and every
     // warning is carried in `state.config_diagnostics` for startup, status,
     // doctor, and `fx ask` to surface so the user can fix it (User #5).
-    // However, when the user explicitly selected a configured `provider` whose
-    // `providers` entry was skipped as invalid, keep `fx` open for repair while
-    // blocking model sends so we never silently switch to `gateway` (User #6).
+    // However, when the user explicitly selected a `provider` whose value is
+    // invalid, non-string, or missing from `providers`, keep `fx` open for
+    // repair while blocking model sends so we never silently switch to
+    // `gateway` (`RULES.md` R4.7).
     if (auth_mode == .local and provider_override == null and config_runtime.providerEnvOverride() == null) {
         var broken_provider = false;
-        var broken_providers = false;
         for (detailed.diagnostics) |diagnostic| {
             if (diagnostic.layer != .user) continue;
             const key = diagnostic.setting_key orelse continue;
-            if (std.mem.eql(u8, key, "provider") or std.mem.endsWith(u8, key, ".provider")) broken_provider = true;
-            if (std.mem.eql(u8, key, "providers") or std.mem.startsWith(u8, key, "providers.") or
-                std.mem.endsWith(u8, key, ".providers") or std.mem.find(u8, key, ".providers.") != null)
+            if (std.mem.eql(u8, key, "provider") or
+                (std.mem.startsWith(u8, key, "workspaces.") and std.mem.endsWith(u8, key, ".provider")))
             {
-                broken_providers = true;
+                broken_provider = true;
             }
         }
-        if (broken_provider and broken_providers) state.model_requests_blocked = true;
+        if (broken_provider) state.model_requests_blocked = true;
     }
 
     state.workspace_access = try workspace_access.WorkspaceAccess.init(
@@ -2296,6 +2295,27 @@ test "startup succeeds with defaults and warnings on broken user settings while 
         try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.invalid_model_id, state.config_diagnostics[0].cause);
     }
 
+    // Unknown or non-string provider blocks model requests even when `providers` is absent or valid.
+    for ([_][]const u8{
+        "{\"provider\":\"local\"}",
+        "{\"provider\":42}",
+        "{\"provider\":\"\"}",
+        "{\"provider\":\"missing\",\"providers\":{\"local\":{\"protocol\":\"openai-chat-completions\",\"base_url\":\"http://127.0.0.1:11434/v1\",\"auth\":{\"type\":\"none\"}}}}",
+    }) |payload| {
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", payload);
+        var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+        defer state.deinit(alloc);
+        try std.testing.expect(state.model_requests_blocked);
+    }
+    const ws_bad_provider = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"provider\":\"nonexistent\"}}}}}}", .{workspace_root});
+    defer alloc.free(ws_bad_provider);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", ws_bad_provider);
+    {
+        var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+        defer state.deinit(alloc);
+        try std.testing.expect(state.model_requests_blocked);
+    }
+
     // Unsafe durable path (directory where settings.json belongs): starts with defaults + warning, not blocked.
     try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/settings.json");
@@ -2365,4 +2385,30 @@ test "StartupState.modelCatalogAccess marks explicit authority when gateway_endp
     state.auth_mode = .local;
     gateway_endpoint.test_setting = .{ .unusable = error.GatewayEndpointInvalid };
     try std.testing.expect(state.modelCatalogAccess().authenticated.authority == .explicit);
+}
+
+test "loadSavedPermissionMode drops yolo when global or workspace permission is invalid or plural" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "ws");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+    defer alloc.free(ws);
+
+    const bad_global = "{\"permission_mode\":\"yolo\",\"permission\":\"bad\"}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = bad_global });
+    try std.testing.expect((try loadSavedPermissionMode(alloc, home, ws)) != .yolo);
+
+    const bad_plural = "{\"permission_mode\":\"yolo\",\"permissions\":\"bad\"}";
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = bad_plural });
+    try std.testing.expect((try loadSavedPermissionMode(alloc, home, ws)) != .yolo);
+
+    const bad_ws = try std.fmt.allocPrint(alloc, "{{\"permission_mode\":\"yolo\",\"workspaces\":{{\"{s}\":{{\"permission\":\"bad\"}}}}}}", .{ws});
+    defer alloc.free(bad_ws);
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = bad_ws });
+    try std.testing.expect((try loadSavedPermissionMode(alloc, home, ws)) != .yolo);
 }

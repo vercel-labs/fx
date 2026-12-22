@@ -113,6 +113,10 @@ pub const UserSettingsPatch = struct {
     /// When non-null, clears `credential_source` only when its saved string
     /// value equals this source.
     clear_credential_source_if: ?types.CredentialSource = null,
+    /// When non-null alongside `clear_credential_source_if`, also clears
+    /// `workspaces[root].credential_source` when its saved string value equals
+    /// that source.
+    clear_workspace_credential_source_root: ?[]const u8 = null,
     yolo_acknowledged: ?bool = null,
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
@@ -181,6 +185,7 @@ pub const UserSettingsPatch = struct {
             self.credential_source == null and
             !self.clear_credential_source and
             self.clear_credential_source_if == null and
+            self.clear_workspace_credential_source_root == null and
             self.yolo_acknowledged == null and
             self.effort == null and
             self.fast_mode == null and
@@ -1521,6 +1526,22 @@ fn applyUserPatchToRootFor(
             if (existing == .string and std.mem.eql(u8, existing.string, @tagName(expected))) {
                 _ = root.object.orderedRemove("credential_source");
                 application.changed = true;
+            }
+        }
+        if (patch.clear_workspace_credential_source_root) |ws_root| {
+            if (root.object.getPtr("workspaces")) |workspaces| {
+                if (workspaces.* == .object) {
+                    if (workspaces.object.getPtr(ws_root)) |ws| {
+                        if (ws.* == .object) {
+                            if (ws.object.get("credential_source")) |existing| {
+                                if (existing == .string and std.mem.eql(u8, existing.string, @tagName(expected))) {
+                                    _ = ws.object.orderedRemove("credential_source");
+                                    application.changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     } else if (patch.clear_credential_source and root.object.contains("credential_source")) {

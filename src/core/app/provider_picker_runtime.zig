@@ -34,7 +34,7 @@ const composer_menu = @import("composer_menu.zig");
 pub const LateComposerWrite = enum { lands, entry_holds_composer, entry_opened_since };
 
 const ProviderPickerStage = picker_state.ProviderPickerStage;
-const max_options = provider_picker_catalog.max_column_options;
+const inline_option_cap = @max(provider_picker_catalog.max_provider_options, 4);
 
 /// What a provider-stage row is. A connection named like a built-in (`vercel`,
 /// `ai-gateway`) is still a connection, so the row kind decides what Enter does.
@@ -47,16 +47,58 @@ const ProviderRow = union(enum) {
 /// Scratch for one column: stack-local in key handlers, container-retained in
 /// the render path. Team labels borrow from the auth runtime's team list, so
 /// no slice may be kept past the frame or key press that filled the buffer.
+/// Small stages fit inline; larger team lists spill into heap storage freed by
+/// `deinit`.
 pub const ColumnBuffer = struct {
-    labels: [max_options][]const u8 = undefined,
-    annotations: [max_options][]const u8 = undefined,
-    /// Parallel to `labels` in the provider stage only, and empty while the
+    inline_labels: [inline_option_cap][]const u8 = undefined,
+    inline_annotations: [inline_option_cap][]const u8 = undefined,
+    heap_labels: std.ArrayList([]const u8) = .empty,
+    heap_annotations: std.ArrayList([]const u8) = .empty,
+    /// Parallel to `labelSlice()` in the provider stage only, and empty while the
     /// column shows a `ColumnStatus` line instead of options.
-    provider_rows: [max_options]ProviderRow = undefined,
+    provider_rows: [provider_picker_catalog.max_provider_options]ProviderRow = undefined,
     count: usize = 0,
+    using_heap: bool = false,
     /// Backing bytes for the API key column, whose single row is composed per
     /// frame rather than picked from a list.
     field: [provider_picker_catalog.max_key_field_bytes]u8 = undefined,
+
+    pub fn deinit(self: *ColumnBuffer, alloc: std.mem.Allocator) void {
+        self.heap_labels.deinit(alloc);
+        self.heap_annotations.deinit(alloc);
+        self.heap_labels = .empty;
+        self.heap_annotations = .empty;
+        self.count = 0;
+        self.using_heap = false;
+    }
+
+    pub fn labelSlice(self: *const ColumnBuffer) []const []const u8 {
+        const backing: []const []const u8 = if (self.using_heap) self.heap_labels.items else &self.inline_labels;
+        return backing[0..self.count];
+    }
+
+    pub fn annotationSlice(self: *const ColumnBuffer) []const []const u8 {
+        const backing: []const []const u8 = if (self.using_heap) self.heap_annotations.items else &self.inline_annotations;
+        return backing[0..self.count];
+    }
+
+    fn mutableLabels(self: *ColumnBuffer) [][]const u8 {
+        return if (self.using_heap) self.heap_labels.items else &self.inline_labels;
+    }
+
+    fn mutableAnnotations(self: *ColumnBuffer) [][]const u8 {
+        return if (self.using_heap) self.heap_annotations.items else &self.inline_annotations;
+    }
+
+    fn prepare(self: *ColumnBuffer, alloc: std.mem.Allocator, needed: usize) std.mem.Allocator.Error!void {
+        if (needed <= inline_option_cap) {
+            self.using_heap = false;
+            return;
+        }
+        try self.heap_labels.resize(alloc, needed);
+        try self.heap_annotations.resize(alloc, needed);
+        self.using_heap = true;
+    }
 };
 
 /// Hosts without a composer, an auth runtime, a provider selection, or native
@@ -229,10 +271,11 @@ pub fn Runtime(comptime App: type) type {
             // Emptied up front so early returns leave no stale slice count in
             // a caller-retained buffer.
             column.count = 0;
+            column.using_heap = false;
             if (comptime !supported(App)) return 0;
             if (columnStatus(app)) |status| {
-                column.labels[0] = status.label();
-                column.annotations[0] = "";
+                column.inline_labels[0] = status.label();
+                column.inline_annotations[0] = "";
                 column.count = 1;
                 return column.count;
             }
@@ -244,12 +287,12 @@ pub fn Runtime(comptime App: type) type {
                     var slugs: [provider_picker_catalog.max_provider_options][]const u8 = undefined;
                     count = provider_picker_catalog.providerOptions(&slugs);
                     for (slugs[0..count], 0..) |slug, i| {
-                        column.labels[i] = slug;
+                        column.inline_labels[i] = slug;
                         const id = provider_catalog.parse(slug) orelse .gateway;
                         column.provider_rows[i] = .{ .builtin = id };
                         const is_current = id.eql(active_provider) and
                             model_provider.authorizesCredential(id, app.auth.credentialSource());
-                        column.annotations[i] = pendingOr(
+                        column.inline_annotations[i] = pendingOr(
                             preparation,
                             .{ .provider = id },
                             providerAnnotation(id, is_current, app.auth.credentialSource()),
@@ -257,13 +300,13 @@ pub fn Runtime(comptime App: type) type {
                     }
                     if (comptime @hasField(App, "provider_selection")) {
                         for (app.provider_selection.definitions.definitions, 0..) |definition, def_index| {
-                            if (count >= max_options) break;
-                            column.labels[count] = definition.id;
+                            if (count >= provider_picker_catalog.max_provider_options) break;
+                            column.inline_labels[count] = definition.id;
                             column.provider_rows[count] = .{ .configured = def_index };
                             const is_current = active_provider == .configured and
                                 std.mem.eql(u8, active_provider.label(), definition.id);
                             const annotation = configuredProviderAnnotation(is_current);
-                            column.annotations[count] = if (model_provider.parse(definition.id)) |id|
+                            column.inline_annotations[count] = if (model_provider.parse(definition.id)) |id|
                                 pendingOr(preparation, .{ .provider = id }, annotation)
                             else
                                 annotation;
@@ -277,10 +320,10 @@ pub fn Runtime(comptime App: type) type {
                     const view = app.auth.pickerView();
                     const methods = provider_picker_catalog.providerMethods(provider);
                     for (methods, 0..) |method, i| {
-                        column.labels[i] = provider_picker_catalog.methodSlug(method);
+                        column.inline_labels[i] = provider_picker_catalog.methodSlug(method);
                         const in_use = provider.eql(active_provider) and
                             if (active_source) |source| provider_picker_catalog.methodMatchesSource(method, source) else false;
-                        column.annotations[i] = methodAnnotation(provider, method, in_use, view);
+                        column.inline_annotations[i] = methodAnnotation(provider, method, in_use, view);
                     }
                     count = methods.len;
                 },
@@ -294,8 +337,8 @@ pub fn Runtime(comptime App: type) type {
                         const credential = provider_picker_catalog.keySourceCredential(key_source);
                         const detected = if (credential) |value| view.available_sources.contains(value) else true;
                         if (detected) {
-                            column.labels[count] = provider_picker_catalog.keySourceSlug(key_source);
-                            column.annotations[count] = provider_picker_catalog.keySourceAnnotation(
+                            column.inline_labels[count] = provider_picker_catalog.keySourceSlug(key_source);
+                            column.inline_annotations[count] = provider_picker_catalog.keySourceAnnotation(
                                 key_source,
                                 credential != null and credential == active,
                             );
@@ -307,11 +350,11 @@ pub fn Runtime(comptime App: type) type {
                     // The column outlives the entry while the save thread
                     // works; an empty ready-looking field there would invite
                     // pasting the key again, into the composer this time.
-                    column.labels[0] = if (app.auth.apiKeySaveInFlight())
+                    column.inline_labels[0] = if (app.auth.apiKeySaveInFlight())
                         "saving the key..."
                     else
                         provider_picker_catalog.writeKeyField(&column.field, app.auth.apiKeyMaskCount());
-                    column.annotations[0] = "";
+                    column.inline_annotations[0] = "";
                     column.count = 1;
                     return 1;
                 },
@@ -324,9 +367,16 @@ pub fn Runtime(comptime App: type) type {
                     const oauth_inference_active = active_provider == .gateway and
                         app.auth.credentialSource() == .fx_login;
                     const current = if (oauth_inference_active) selection.currentTeam() else null;
-                    for (selection.teams.items) |team| {
-                        if (count >= provider_picker_catalog.max_team_options) break;
-                        column.labels[count] = team.slug;
+                    const team_count = @min(selection.teams.items.len, provider_picker_catalog.max_team_options);
+                    column.prepare(app.alloc, team_count) catch {
+                        // Keep the inline prefix on OOM so `columnOptions` stays infallible without leaking.
+                        debug_trace.logf("provider", "provider picker team buffer OOM count={d}", .{team_count});
+                    };
+                    const labels = column.mutableLabels();
+                    const annotations = column.mutableAnnotations();
+                    const limit = @min(team_count, labels.len);
+                    for (selection.teams.items[0..limit]) |team| {
+                        labels[count] = team.slug;
                         const is_current = if (current) |slug|
                             std.mem.eql(u8, slug, team.slug) or std.mem.eql(u8, slug, team.id)
                         else
@@ -334,7 +384,7 @@ pub fn Runtime(comptime App: type) type {
                         // A team fx cannot use as it is shows why; that
                         // mark wins over `current`.
                         const mark = team_readiness.rowMark(team.state);
-                        column.annotations[count] = pendingOr(
+                        annotations[count] = pendingOr(
                             preparation,
                             .{ .team = count },
                             if (mark.len > 0) mark else if (is_current) "current" else "",
@@ -347,16 +397,16 @@ pub fn Runtime(comptime App: type) type {
                 picker_state.filterAnnotatedLabelRows(
                     ProviderRow,
                     query.query,
-                    &column.labels,
-                    &column.annotations,
+                    &column.inline_labels,
+                    &column.inline_annotations,
                     &column.provider_rows,
                     count,
                 )
             else
                 picker_state.filterAnnotatedLabels(
                     query.query,
-                    &column.labels,
-                    &column.annotations,
+                    column.mutableLabels(),
+                    column.mutableAnnotations(),
                     count,
                 );
             return column.count;
@@ -370,7 +420,7 @@ pub fn Runtime(comptime App: type) type {
         ) []const []const u8 {
             if (comptime !supported(App)) return &.{};
             if (query.stage != .method or column.count == 0) return &.{};
-            const selected_label = column.labels[selected_index % column.count];
+            const selected_label = column.labelSlice()[selected_index % column.count];
             return app.auth.pickerView().methodDetailLines(query.provider, selected_label);
         }
 
@@ -388,6 +438,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const query = columnQuery(app) orelse return;
             var column: ColumnBuffer = .{};
+            defer column.deinit(app.alloc);
             const count = columnOptions(app, query, &column);
             const picker = &app.input_runtime.picker;
             switch (query.stage) {
@@ -413,9 +464,10 @@ pub fn Runtime(comptime App: type) type {
             const stage = query.stage;
             if (stage == .api_key) return;
             var column: ColumnBuffer = .{};
+            defer column.deinit(app.alloc);
             _ = columnOptions(app, query, &column);
             const picked = selectedIndex(app, query, &column) orelse return;
-            const selected = column.labels[picked];
+            const selected = column.labelSlice()[picked];
 
             const prefix = try app.alloc.dupe(u8, query.prefix);
             defer app.alloc.free(prefix);
@@ -459,6 +511,7 @@ pub fn Runtime(comptime App: type) type {
             if (std.mem.trim(u8, query.query, " \t").len == 0) return .types;
 
             var column: ColumnBuffer = .{};
+            defer column.deinit(app.alloc);
             _ = columnOptions(app, query, &column);
             const index = typedIndex(app, query, &column) orelse return .types;
             switch (query.stage) {
@@ -470,7 +523,7 @@ pub fn Runtime(comptime App: type) type {
                     .builtin => if (!providerRowOpensMethods(column.provider_rows[index])) return .types,
                 },
                 .method => {
-                    if (provider_picker_catalog.parseMethod(column.labels[index]) != .api_key) return .types;
+                    if (provider_picker_catalog.parseMethod(column.labelSlice()[index]) != .api_key) return .types;
                 },
                 .team, .key_source, .api_key => return .types,
             }
@@ -499,12 +552,13 @@ pub fn Runtime(comptime App: type) type {
             }
             const query = columnQuery(app) orelse return false;
             var column: ColumnBuffer = .{};
+            defer column.deinit(app.alloc);
             _ = columnOptions(app, query, &column);
             // No matching option: let Enter fall through so the router reports
             // the unknown text instead of silently eating the key.
             const picked = selectedIndex(app, query, &column) orelse return false;
             if (try openNextColumn(app, query, &column, picked)) return true;
-            const selected = column.labels[picked];
+            const selected = column.labelSlice()[picked];
 
             switch (query.stage) {
                 .provider => switch (column.provider_rows[picked]) {
@@ -578,7 +632,7 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 },
                 .method => {
-                    if (provider_picker_catalog.parseMethod(column.labels[picked]) != .api_key) return false;
+                    if (provider_picker_catalog.parseMethod(column.labelSlice()[picked]) != .api_key) return false;
                     // The inventory is what says whether this method already
                     // has a credential to switch to; it goes stale the moment
                     // a key lands in the environment or the keychain.
@@ -601,7 +655,7 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 },
                 .key_source => {
-                    const key_source = provider_picker_catalog.parseKeySource(column.labels[picked]) orelse return false;
+                    const key_source = provider_picker_catalog.parseKeySource(column.labelSlice()[picked]) orelse return false;
                     if (provider_picker_catalog.keySourceCredential(key_source) != null) return false;
                     try openKeyStage(app, query.prefix, .api_key);
                     return true;
@@ -1009,6 +1063,7 @@ pub fn Runtime(comptime App: type) type {
             const query = columnQuery(app) orelse return;
             if (query.stage != .provider) return;
             var column: ColumnBuffer = .{};
+            defer column.deinit(app.alloc);
             const count = columnOptions(app, query, &column);
             for (column.provider_rows[0..count], 0..) |candidate, index| {
                 if (!std.meta.eql(candidate, row)) continue;
@@ -1049,7 +1104,7 @@ pub fn Runtime(comptime App: type) type {
         ) ?usize {
             if (column.count == 0) return null;
             const highlighted = currentIndex(app, query.stage) % column.count;
-            if (typedLabelMatches(query.query, column.labels[highlighted])) return highlighted;
+            if (typedLabelMatches(query.query, column.labelSlice()[highlighted])) return highlighted;
             return exactIndex(query.query, column);
         }
 
@@ -1185,7 +1240,7 @@ fn typedLabelMatches(raw_query: []const u8, label: []const u8) bool {
 /// typed `vercel` picks it, and a Down onto a connection of that name picks the
 /// connection (see `typedIndex`).
 fn exactIndex(raw_query: []const u8, column: *const ColumnBuffer) ?usize {
-    for (column.labels[0..column.count], 0..) |candidate, index| {
+    for (column.labelSlice(), 0..) |candidate, index| {
         if (typedLabelMatches(raw_query, candidate)) return index;
     }
     return null;
@@ -1202,8 +1257,8 @@ fn providerRowOpensMethods(row: ProviderRow) bool {
 
 test "exact label matching ignores case and surrounding spaces" {
     var column: ColumnBuffer = .{};
-    column.labels[0] = "vercel";
-    column.labels[1] = "codex";
+    column.inline_labels[0] = "vercel";
+    column.inline_labels[1] = "codex";
     column.count = 2;
 
     try std.testing.expectEqual(@as(?usize, 1), exactIndex(" CODEX ", &column));
@@ -1275,6 +1330,7 @@ const ColumnTestApp = struct {
         inventory_refreshes: usize = 0,
         /// The choices handed to the auth runtime: switches, sign-ins, picks.
         handoffs: usize = 0,
+        last_team_index: ?usize = null,
         /// A provider or team switch that still prepares.
         preparation: ?auth_runtime.ProviderPreparationIntent = null,
 
@@ -1473,14 +1529,14 @@ const FakeAuthRuntime = struct {
         return null;
     }
 
-    pub fn chooseTeam(app: *ColumnTestApp, _: *Agent, _: usize) !TeamPickOutcome {
+    pub fn chooseTeam(app: *ColumnTestApp, _: *Agent, index: usize) !TeamPickOutcome {
         app.auth.handoffs += 1;
+        app.auth.last_team_index = index;
         return .switched;
     }
 };
 
 fn fillColumn(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8, column: *ColumnBuffer) void {
-    column.* = .{};
     _ = Runtime(ColumnTestApp).columnOptions(app, .{
         .stage = stage,
         .prefix = "/provider ",
@@ -1501,14 +1557,15 @@ fn methodColumnFor(app: *ColumnTestApp, provider: model_provider.ProviderId) Col
     return column;
 }
 
-/// Returns a copy of the column, so it serves only stages whose labels do not
-/// point into the buffer's own `field`. The key stage writes its row there, and
-/// a copy's label would still point at this function's dead stack frame; use
-/// `fillColumn` with a caller-owned buffer for it.
+/// Returns a copy of the column, so it serves only inline stages whose labels
+/// do not point into the buffer's own `field` and do not allocate on the heap.
+/// Use `fillColumn` with a caller-owned `ColumnBuffer` (and `defer deinit`) for
+/// the key stage or team lists larger than `inline_option_cap`.
 fn columnFor(app: *ColumnTestApp, stage: ProviderPickerStage, query: []const u8) ColumnBuffer {
     std.debug.assert(stage != .api_key);
     var column: ColumnBuffer = .{};
     fillColumn(app, stage, query, &column);
+    std.debug.assert(!column.using_heap);
     return column;
 }
 
@@ -1520,9 +1577,9 @@ test "provider column lists every provider and marks the active one" {
 
     const column = columnFor(&app, .provider, "");
     try std.testing.expect(column.count >= 4);
-    try std.testing.expectEqualStrings("vercel", column.labels[0]);
-    try std.testing.expectEqualStrings("current", column.annotations[0]);
-    for (column.annotations[1..column.count]) |annotation| {
+    try std.testing.expectEqualStrings("vercel", column.labelSlice()[0]);
+    try std.testing.expectEqualStrings("current", column.annotationSlice()[0]);
+    for (column.annotationSlice()[1..]) |annotation| {
         try std.testing.expectEqualStrings("", annotation);
     }
 }
@@ -1538,7 +1595,7 @@ fn appendColumnTestTeam(selection: *login_flow.TeamSelection, alloc: std.mem.All
 }
 
 fn providerAnnotationForTest(column: *const ColumnBuffer, id: model_provider.ProviderId) ![]const u8 {
-    for (column.provider_rows[0..column.count], column.annotations[0..column.count]) |row, annotation| {
+    for (column.provider_rows[0..column.count], column.annotationSlice()) |row, annotation| {
         if (row == .builtin and row.builtin.eql(id)) return annotation;
     }
     return error.TestProviderRowMissing;
@@ -1566,18 +1623,18 @@ test "the provider or team a switch prepares for says pending, and the one in us
     try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, try providerAnnotationForTest(&columnFor(&app, .provider, ""), .gateway));
     const teams = columnFor(&app, .team, "");
     try std.testing.expectEqual(@as(usize, 2), teams.count);
-    try std.testing.expectEqualStrings("vercel", teams.labels[0]);
-    try std.testing.expectEqualStrings("", teams.annotations[0]);
-    try std.testing.expectEqualStrings("acme", teams.labels[1]);
-    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, teams.annotations[1]);
+    try std.testing.expectEqualStrings("vercel", teams.labelSlice()[0]);
+    try std.testing.expectEqualStrings("", teams.annotationSlice()[0]);
+    try std.testing.expectEqualStrings("acme", teams.labelSlice()[1]);
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, teams.annotationSlice()[1]);
     // The mark goes with its row when a query hides the rows before it.
     const filtered = columnFor(&app, .team, "acm");
     try std.testing.expectEqual(@as(usize, 1), filtered.count);
-    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, filtered.annotations[0]);
+    try std.testing.expectEqualStrings(auth_runtime.pending_choice_label, filtered.annotationSlice()[0]);
 
     // Once the switch ends, nothing waits.
     app.auth.preparation = null;
-    try std.testing.expectEqualStrings("", columnFor(&app, .team, "").annotations[1]);
+    try std.testing.expectEqualStrings("", columnFor(&app, .team, "").annotationSlice()[1]);
     try std.testing.expectEqualStrings("", try providerAnnotationForTest(&columnFor(&app, .provider, ""), .gateway));
 }
 
@@ -1587,12 +1644,12 @@ test "provider column requires matching authentication for a current annotation"
     for ([_]?credentials.Source{ null, .chatgpt_subscription }) |source| {
         app.auth.source = source;
         const column = columnFor(&app, .provider, "");
-        for (column.annotations[0..column.count]) |annotation| {
+        for (column.annotationSlice()) |annotation| {
             try std.testing.expect(std.mem.find(u8, annotation, "current") == null);
         }
     }
     app.auth.source = .host_managed;
-    try std.testing.expectEqualStrings("current", columnFor(&app, .provider, "").annotations[0]);
+    try std.testing.expectEqualStrings("current", columnFor(&app, .provider, "").annotationSlice()[0]);
 }
 
 test "google provider and method columns show approved labels and active state" {
@@ -1602,15 +1659,15 @@ test "google provider and method columns show approved labels and active state" 
 
     const inactive = columnFor(&app, .provider, "goo");
     try std.testing.expectEqual(@as(usize, 1), inactive.count);
-    try std.testing.expectEqualStrings("google", inactive.labels[0]);
-    try std.testing.expectEqualStrings("", inactive.annotations[0]);
+    try std.testing.expectEqualStrings("google", inactive.labelSlice()[0]);
+    try std.testing.expectEqualStrings("", inactive.annotationSlice()[0]);
 
     const methods_inactive = methodColumnFor(&app, .google);
     try std.testing.expectEqual(@as(usize, 2), methods_inactive.count);
-    try std.testing.expectEqualStrings("plan", methods_inactive.labels[0]);
-    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", methods_inactive.annotations[0]);
-    try std.testing.expectEqualStrings("api-key", methods_inactive.labels[1]);
-    try std.testing.expectEqualStrings("Gemini API key", methods_inactive.annotations[1]);
+    try std.testing.expectEqualStrings("plan", methods_inactive.labelSlice()[0]);
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", methods_inactive.annotationSlice()[0]);
+    try std.testing.expectEqualStrings("api-key", methods_inactive.labelSlice()[1]);
+    try std.testing.expectEqualStrings("Gemini API key", methods_inactive.annotationSlice()[1]);
 
     app.auth.available = auth_runtime.SourceSet.initOne(.google_subscription);
     app.auth.google_plan_label = "Google AI Ultra plan · dev@example.com";
@@ -1618,19 +1675,19 @@ test "google provider and method columns show approved labels and active state" 
     try app.provider_selection.replaceSelection(.google, "gemini-4-hydrogen");
     app.auth.source = .google_subscription;
     const plan_active = columnFor(&app, .provider, "goo");
-    try std.testing.expectEqualStrings("Google AI Ultra plan · current", plan_active.annotations[0]);
+    try std.testing.expectEqualStrings("Google AI Ultra plan · current", plan_active.annotationSlice()[0]);
 
     const methods_plan_active = methodColumnFor(&app, .google);
-    try std.testing.expectEqualStrings("Google AI Ultra plan · dev@example.com · current", methods_plan_active.annotations[0]);
-    try std.testing.expectEqualStrings("Gemini API key", methods_plan_active.annotations[1]);
+    try std.testing.expectEqualStrings("Google AI Ultra plan · dev@example.com · current", methods_plan_active.annotationSlice()[0]);
+    try std.testing.expectEqualStrings("Gemini API key", methods_plan_active.annotationSlice()[1]);
 
     app.auth.source = .gemini_api_key;
     const active = columnFor(&app, .provider, "goo");
-    try std.testing.expectEqualStrings("Gemini API key · current", active.annotations[0]);
+    try std.testing.expectEqualStrings("Gemini API key · current", active.annotationSlice()[0]);
 
     const methods_active = methodColumnFor(&app, .google);
-    try std.testing.expectEqualStrings("Google AI Ultra plan · dev@example.com", methods_active.annotations[0]);
-    try std.testing.expectEqualStrings("Gemini API key · current", methods_active.annotations[1]);
+    try std.testing.expectEqualStrings("Google AI Ultra plan · dev@example.com", methods_active.annotationSlice()[0]);
+    try std.testing.expectEqualStrings("Gemini API key · current", methods_active.annotationSlice()[1]);
 
     const method_query = Query{
         .stage = .method,
@@ -1655,7 +1712,7 @@ test "provider column narrows to what was typed" {
 
     const column = columnFor(&app, .provider, "gro");
     try std.testing.expectEqual(@as(usize, 1), column.count);
-    try std.testing.expectEqualStrings("grok", column.labels[0]);
+    try std.testing.expectEqualStrings("grok", column.labelSlice()[0]);
 }
 
 test "provider picker loading preserves query and selection instead of exposing cached options" {
@@ -1668,7 +1725,7 @@ test "provider picker loading preserves query and selection instead of exposing 
 
     const pending = columnFor(&app, .provider, "co");
     try std.testing.expectEqual(@as(usize, 1), pending.count);
-    try std.testing.expectEqualStrings("checking credentials...", pending.labels[0]);
+    try std.testing.expectEqualStrings("checking credentials...", pending.labelSlice()[0]);
     try Runtime(ColumnTestApp).autocomplete(&app);
     Runtime(ColumnTestApp).navigate(&app, 1, list_window.default_max_picker_rows);
     try std.testing.expectEqualStrings("/provider co", app.input_runtime.edit_state.input.items);
@@ -1677,7 +1734,7 @@ test "provider picker loading preserves query and selection instead of exposing 
     app.auth.inventory_refresh_active = false;
     const ready = columnFor(&app, .provider, "co");
     try std.testing.expectEqual(@as(usize, 1), ready.count);
-    try std.testing.expectEqualStrings("codex", ready.labels[0]);
+    try std.testing.expectEqualStrings("codex", ready.labelSlice()[0]);
     try Runtime(ColumnTestApp).autocomplete(&app);
     try std.testing.expectEqualStrings("/provider codex", app.input_runtime.edit_state.input.items);
 }
@@ -1690,10 +1747,10 @@ test "method column marks the credential the active provider is using" {
 
     const column = columnFor(&app, .method, "");
     try std.testing.expectEqual(@as(usize, 2), column.count);
-    try std.testing.expectEqualStrings("oauth", column.labels[0]);
-    try std.testing.expectEqualStrings("", column.annotations[0]);
-    try std.testing.expectEqualStrings("api-key", column.labels[1]);
-    try std.testing.expectEqualStrings("current", column.annotations[1]);
+    try std.testing.expectEqualStrings("oauth", column.labelSlice()[0]);
+    try std.testing.expectEqualStrings("", column.annotationSlice()[0]);
+    try std.testing.expectEqualStrings("api-key", column.labelSlice()[1]);
+    try std.testing.expectEqualStrings("current", column.annotationSlice()[1]);
 }
 
 test "a subscription provider has no method column to open" {
@@ -1708,24 +1765,24 @@ test "key column is a masked field, not a list of options" {
     var app = ColumnTestApp.init(alloc);
     defer app.deinit();
 
-    var empty: ColumnBuffer = undefined;
+    var empty: ColumnBuffer = .{};
     fillColumn(&app, .api_key, "", &empty);
     try std.testing.expectEqual(@as(usize, 1), empty.count);
-    try std.testing.expect(std.mem.endsWith(u8, empty.labels[0], provider_picker_catalog.key_field_placeholder));
+    try std.testing.expect(std.mem.endsWith(u8, empty.labelSlice()[0], provider_picker_catalog.key_field_placeholder));
 
     app.auth.mask_count = 4;
-    var typed: ColumnBuffer = undefined;
+    var typed: ColumnBuffer = .{};
     fillColumn(&app, .api_key, "", &typed);
     try std.testing.expectEqual(@as(usize, 1), typed.count);
-    try std.testing.expect(std.mem.find(u8, typed.labels[0], provider_picker_catalog.key_field_placeholder) == null);
+    try std.testing.expect(std.mem.find(u8, typed.labelSlice()[0], provider_picker_catalog.key_field_placeholder) == null);
 
     // While the save thread works the row says so instead of rendering an
     // empty ready-looking field.
     app.auth.save_in_flight = true;
-    var saving: ColumnBuffer = undefined;
+    var saving: ColumnBuffer = .{};
     fillColumn(&app, .api_key, "", &saving);
     try std.testing.expectEqual(@as(usize, 1), saving.count);
-    try std.testing.expectEqualStrings("saving the key...", saving.labels[0]);
+    try std.testing.expectEqualStrings("saving the key...", saving.labelSlice()[0]);
 }
 
 test "key source column offers only detected keys plus new" {
@@ -1736,16 +1793,16 @@ test "key source column offers only detected keys plus new" {
     // Nothing detected: only `new` remains.
     const bare = columnFor(&app, .key_source, "");
     try std.testing.expectEqual(@as(usize, 1), bare.count);
-    try std.testing.expectEqualStrings("new", bare.labels[0]);
+    try std.testing.expectEqualStrings("new", bare.labelSlice()[0]);
 
     app.auth.available = auth_runtime.SourceSet.initMany(&.{ .ai_gateway_api_key, .stored_key });
     app.auth.source = .ai_gateway_api_key;
     const full = columnFor(&app, .key_source, "");
     try std.testing.expectEqual(@as(usize, 3), full.count);
-    try std.testing.expectEqualStrings("env", full.labels[0]);
-    try std.testing.expect(std.mem.find(u8, full.annotations[0], "current") != null);
-    try std.testing.expectEqualStrings("saved", full.labels[1]);
-    try std.testing.expect(std.mem.find(u8, full.annotations[1], "current") == null);
+    try std.testing.expectEqualStrings("env", full.labelSlice()[0]);
+    try std.testing.expect(std.mem.find(u8, full.annotationSlice()[0], "current") != null);
+    try std.testing.expectEqualStrings("saved", full.labelSlice()[1]);
+    try std.testing.expect(std.mem.find(u8, full.annotationSlice()[1], "current") == null);
 }
 
 test "provider column lists configured connections after built-ins with source and current state" {
@@ -1774,28 +1831,28 @@ test "provider column lists configured connections after built-ins with source a
     var column: ColumnBuffer = .{};
     fillColumn(&app, .provider, "", &column);
     try std.testing.expectEqual(@as(usize, 6), column.count);
-    try std.testing.expectEqualStrings("vercel", column.labels[0]);
-    try std.testing.expectEqualStrings("local", column.labels[4]);
-    try std.testing.expectEqualStrings("settings", column.annotations[4]);
-    try std.testing.expectEqualStrings("gw-demo", column.labels[5]);
-    try std.testing.expectEqualStrings("settings", column.annotations[5]);
+    try std.testing.expectEqualStrings("vercel", column.labelSlice()[0]);
+    try std.testing.expectEqualStrings("local", column.labelSlice()[4]);
+    try std.testing.expectEqualStrings("settings", column.annotationSlice()[4]);
+    try std.testing.expectEqualStrings("gw-demo", column.labelSlice()[5]);
+    try std.testing.expectEqualStrings("settings", column.annotationSlice()[5]);
 
     const demo_id = try model_provider.parse("gw-demo").?.bind(app.provider_selection.definitions);
     try app.provider_selection.replaceSelection(demo_id, "openai/gpt-4.1-mini");
     fillColumn(&app, .provider, "", &column);
-    try std.testing.expectEqualStrings("settings", column.annotations[4]);
-    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings", column.annotationSlice()[4]);
+    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotationSlice()[5]);
 
     const local_id = try model_provider.parse("local").?.bind(app.provider_selection.definitions);
     try app.provider_selection.replaceSelection(local_id, "local-model");
     fillColumn(&app, .provider, "", &column);
-    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotations[4]);
-    try std.testing.expectEqualStrings("settings", column.annotations[5]);
+    try std.testing.expectEqualStrings("settings \u{00b7} current", column.annotationSlice()[4]);
+    try std.testing.expectEqualStrings("settings", column.annotationSlice()[5]);
 
     fillColumn(&app, .provider, "gw-", &column);
     try std.testing.expectEqual(@as(usize, 1), column.count);
-    try std.testing.expectEqualStrings("gw-demo", column.labels[0]);
-    try std.testing.expectEqualStrings("settings", column.annotations[0]);
+    try std.testing.expectEqualStrings("gw-demo", column.labelSlice()[0]);
+    try std.testing.expectEqualStrings("settings", column.annotationSlice()[0]);
 }
 
 test "provider column fits all built-ins plus max configured connections" {
@@ -1820,8 +1877,8 @@ test "provider column fits all built-ins plus max configured connections" {
     var column: ColumnBuffer = .{};
     fillColumn(&app, .provider, "", &column);
     try std.testing.expectEqual(@as(usize, 4 + configured_provider.max_providers), column.count);
-    try std.testing.expectEqualStrings("conn-31", column.labels[column.count - 1]);
-    try std.testing.expectEqualStrings("settings", column.annotations[column.count - 1]);
+    try std.testing.expectEqualStrings("conn-31", column.labelSlice()[column.count - 1]);
+    try std.testing.expectEqualStrings("settings", column.annotationSlice()[column.count - 1]);
 }
 
 test "configured rows keep their kind when a connection shares a built-in's name" {
@@ -1852,16 +1909,16 @@ test "configured rows keep their kind when a connection shares a built-in's name
     try std.testing.expectEqual(@as(usize, 6), column.count);
     try std.testing.expectEqual(ProviderRow{ .builtin = .gateway }, column.provider_rows[0]);
     try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[4]);
-    try std.testing.expectEqualStrings("ai-gateway", column.labels[4]);
+    try std.testing.expectEqualStrings("ai-gateway", column.labelSlice()[4]);
     try std.testing.expectEqual(ProviderRow{ .configured = 1 }, column.provider_rows[5]);
-    try std.testing.expectEqualStrings("vercel", column.labels[5]);
+    try std.testing.expectEqualStrings("vercel", column.labelSlice()[5]);
 
     // A filter keeps each connection's row with its own label and annotation.
     fillColumn(&app, .provider, "ai-gate", &column);
     try std.testing.expectEqual(@as(usize, 1), column.count);
     try std.testing.expectEqual(ProviderRow{ .configured = 0 }, column.provider_rows[0]);
-    try std.testing.expectEqualStrings("ai-gateway", column.labels[0]);
-    try std.testing.expectEqualStrings("settings", column.annotations[0]);
+    try std.testing.expectEqualStrings("ai-gateway", column.labelSlice()[0]);
+    try std.testing.expectEqualStrings("settings", column.annotationSlice()[0]);
 
     // Typed text that matches a built-in row and a connection picks the built-in
     // row, because it comes first; the arrow keys reach the connection's row.
@@ -1966,7 +2023,7 @@ test "Tab and the arrows act on no row while the column shows a loading status" 
         var column: ColumnBuffer = .{};
         fillColumn(&app, .provider, "", &column);
         try std.testing.expectEqual(@as(usize, 1), column.count);
-        try std.testing.expectEqualStrings(case.label, column.labels[0]);
+        try std.testing.expectEqualStrings(case.label, column.labelSlice()[0]);
 
         try rt.autocomplete(&app);
         try std.testing.expectEqualStrings("/provider ", app.input_runtime.edit_state.input.items);
@@ -2100,7 +2157,7 @@ test "erasing from the team column shows the method column filtered by the word"
     try std.testing.expect(method.method == null);
     var column: ColumnBuffer = .{};
     try std.testing.expectEqual(@as(usize, 1), rt.columnOptions(&app, method, &column));
-    try std.testing.expectEqualStrings("oauth", column.labels[0]);
+    try std.testing.expectEqualStrings("oauth", column.labelSlice()[0]);
 
     try std.testing.expect(try app.input_runtime.killRingState(null).delete(alloc, .whitespace_word_left));
     try std.testing.expectEqualStrings("/provider vercel ", app.input_runtime.edit_state.input.items);
@@ -2907,5 +2964,49 @@ fn planSelectedForTest(app: *ColumnTestApp, query: ?Query) bool {
     var column: ColumnBuffer = .{};
     _ = rt.columnOptions(app, shown, &column);
     const picked = rt.selectedIndex(app, shown, &column) orelse return false;
-    return provider_picker_catalog.parseMethod(column.labels[picked]) == .plan;
+    return provider_picker_catalog.parseMethod(column.labelSlice()[picked]) == .plan;
+}
+
+test "team column supports 5,000 teams without embedding 5,000-element arrays on the stack" {
+    try std.testing.expect(@sizeOf(ColumnBuffer) < 8192);
+
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    app.auth.teams = .{};
+    var slug_buf: [32]u8 = undefined;
+    for (0..provider_picker_catalog.max_team_options) |i| {
+        const slug = try std.mem.print(&slug_buf, "team-{d}", .{i});
+        try appendColumnTestTeam(&app.auth.teams.?, alloc, slug);
+    }
+
+    var column: ColumnBuffer = .{};
+    defer column.deinit(alloc);
+    fillColumn(&app, .team, "", &column);
+    try std.testing.expect(column.using_heap);
+    try std.testing.expectEqual(@as(usize, 5_000), column.count);
+    try std.testing.expectEqualStrings("team-350", column.labelSlice()[350]);
+    try std.testing.expectEqualStrings("team-4999", column.labelSlice()[4999]);
+
+    // Filtering stays readable from the heap backing even when narrowed below inline_option_cap.
+    fillColumn(&app, .team, "team-350", &column);
+    try std.testing.expect(column.count >= 1);
+    try std.testing.expectEqual(@as(?usize, 0), exactIndex("team-350", &column));
+    try std.testing.expectEqualStrings("team-350", column.labelSlice()[0]);
+
+    fillColumn(&app, .team, "team-4999", &column);
+    try std.testing.expectEqual(@as(usize, 1), column.count);
+    try std.testing.expectEqualStrings("team-4999", column.labelSlice()[0]);
+
+    const rt = Runtime(ColumnTestApp);
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel oauth ");
+    rt.navigate(&app, 1, list_window.default_max_picker_rows);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel oauth team-350");
+    try std.testing.expect(try rt.submit(&app));
+    try std.testing.expectEqual(@as(?usize, 350), app.auth.last_team_index);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel oauth team-4999");
+    try std.testing.expect(try rt.submit(&app));
+    try std.testing.expectEqual(@as(?usize, 4999), app.auth.last_team_index);
 }

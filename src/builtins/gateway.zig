@@ -867,12 +867,25 @@ fn streamAgentCompletion(
         };
         return err;
     };
+    // A replay after 401 rotation can echo either the loaded replacement key or
+    // the credential the request started with (R4.8).
+    var key_slots: [2][]const u8 = undefined;
+    var key_count: usize = 0;
+    if (stream_request.api_key) |key| if (key.len > 0) {
+        key_slots[key_count] = key;
+        key_count += 1;
+    };
+    if (request.credential.secret()) |key| if (key.len > 0 and (key_count == 0 or !std.mem.eql(u8, key_slots[0], key))) {
+        key_slots[key_count] = key;
+        key_count += 1;
+    };
+    const redaction_keys = key_slots[0..key_count];
     if (result.status != .ok) {
         // The body can echo the credential it refused. Only the kind is read
         // from the raw body, on `Wiping`; the detail and every diagnostic are
         // made from the masked body, so no copy of the key outlives the masker.
         const kind = gatewayFailureKind(alloc, result.status, result.err_body);
-        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBody(alloc, body, stream_request.api_key) else null;
+        const detail = if (result.err_body) |body| try chat_completions_protocol.redactOwnedErrorBodyKeys(alloc, body, redaction_keys) else null;
         const renewed = if (result.status == .unauthorized and file != null and fresh != null)
             gateway_endpoint.changed(alloc, file.?, fresh.?) catch false
         else
@@ -896,7 +909,7 @@ fn streamAgentCompletion(
         .completion = result.completion,
         .ownership = .owned,
     } };
-    chat_completions_protocol.redactCompletionFailureDetail(alloc, &completed.completed.completion, stream_request.api_key) catch |err| {
+    chat_completions_protocol.redactCompletionFailureDetailKeys(alloc, &completed.completed.completion, redaction_keys) catch |err| {
         completed.deinit(alloc);
         return err;
     };
@@ -1202,6 +1215,8 @@ fn fetchCredits(
         alloc,
         fresh orelse input.credential,
         input.credential_source,
+        input.account_id,
+        input.previous_credential,
         input.tenant,
         input.cancel_flag orelse &local_cancel,
         gateway_client.fetchGatewayGetResultCancellable,
@@ -1254,13 +1269,15 @@ fn fetchCreditsWithFetch(
     fetch_fn: FetchGatewayGetResultFn,
     wait_fn: CreditsRetryWaitFn,
 ) output_contracts.CreditsSnapshot {
-    return fetchCreditsWithSource(alloc, api_key, null, gateway_team, cancel_flag, fetch_fn, wait_fn);
+    return fetchCreditsWithSource(alloc, api_key, null, null, null, gateway_team, cancel_flag, fetch_fn, wait_fn);
 }
 
 fn fetchCreditsWithSource(
     alloc: Allocator,
     api_key: ?[]const u8,
     credential_source: ?credentials.Source,
+    account_id: ?[]const u8,
+    previous_credential: ?[]const u8,
     gateway_team: ?[]const u8,
     cancel_flag: *std.atomic.Value(bool),
     fetch_fn: FetchGatewayGetResultFn,
@@ -1282,6 +1299,7 @@ fn fetchCreditsWithSource(
         alloc: Allocator,
         path: []const u8,
         credential_source: ?credentials.Source,
+        account_id: ?[]const u8,
         gateway_team: ?[]const u8,
         cancel_flag: *std.atomic.Value(bool),
         fetch_fn: FetchGatewayGetResultFn,
@@ -1317,7 +1335,7 @@ fn fetchCreditsWithSource(
                     };
                 }
             }
-            const sign_in = auth_runtime.SharedSignIn.forSource(self.credential_source, null, self.gateway_team) orelse return null;
+            const sign_in = auth_runtime.SharedSignIn.forSource(self.credential_source, self.account_id, self.gateway_team) orelse return null;
             var stored = (auth_runtime.storedReplacement(a, sign_in, rejected) catch return null) orelse return null;
             defer stored.deinit(a);
             return a.dupe(u8, stored.token) catch null;
@@ -1328,6 +1346,7 @@ fn fetchCreditsWithSource(
         .alloc = alloc,
         .path = team_path orelse credits_path,
         .credential_source = credential_source,
+        .account_id = account_id,
         .gateway_team = gateway_team,
         .cancel_flag = cancel_flag,
         .fetch_fn = fetch_fn,
@@ -1354,10 +1373,23 @@ fn fetchCreditsWithSource(
     defer retry.deinit(alloc);
     const result = attempt.result orelse unreachable;
     if (result.status != .ok) {
-        // A refusal can quote either key after rotation. With no key, still mask known token shapes.
-        var key_slot: [1][]const u8 = undefined;
-        const keys = if (retry.retry_token) |next| &[_][]const u8{ api_key.?, next } else chat_completions_protocol.secretList(&key_slot, api_key);
-        const masked = chat_completions_protocol.redact_error_detail(alloc, result.body, keys) catch {
+        // A refusal can quote any key sent before or after rotation. With no key, still mask known token shapes.
+        var key_slots: [3][]const u8 = undefined;
+        var key_count: usize = 0;
+        for ([_]?[]const u8{ previous_credential, api_key, retry.retry_token }) |candidate| {
+            const value = candidate orelse continue;
+            if (value.len == 0) continue;
+            var dup = false;
+            for (key_slots[0..key_count]) |existing| if (std.mem.eql(u8, existing, value)) {
+                dup = true;
+                break;
+            };
+            if (!dup) {
+                key_slots[key_count] = value;
+                key_count += 1;
+            }
+        }
+        const masked = chat_completions_protocol.redact_error_detail(alloc, result.body, key_slots[0..key_count]) catch {
             return creditsErrorSnapshot(alloc, "failed to fetch credits from gateway");
         };
         defer alloc.free(masked);
@@ -5265,7 +5297,7 @@ test "fetchCreditsWithSource reloads stored fx_login token once on 401 for match
     // Mismatched team stored login is ignored (1 call).
     Stub.calls = 0;
     try home.store("tok-fresh-b", "team_b", stored_login_testing.far_future_ms);
-    var mismatch = fetchCreditsWithSource(alloc, "tok-old", .fx_login, "team_a", &cancel, Stub.fetch, stubRecordCreditsWait);
+    var mismatch = fetchCreditsWithSource(alloc, "tok-old", .fx_login, null, null, "team_a", &cancel, Stub.fetch, stubRecordCreditsWait);
     defer mismatch.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), Stub.calls);
     try std.testing.expect(mismatch.err_message != null);
@@ -5273,7 +5305,7 @@ test "fetchCreditsWithSource reloads stored fx_login token once on 401 for match
     // Matching team stored login retries once and succeeds (2 calls).
     Stub.calls = 0;
     try home.store("tok-fresh-a", "team_a", stored_login_testing.far_future_ms);
-    var matched = fetchCreditsWithSource(alloc, "tok-old", .fx_login, "team_a", &cancel, Stub.fetch, stubRecordCreditsWait);
+    var matched = fetchCreditsWithSource(alloc, "tok-old", .fx_login, null, null, "team_a", &cancel, Stub.fetch, stubRecordCreditsWait);
     defer matched.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), Stub.calls);
     try std.testing.expectEqualStrings("7", matched.balance.?);

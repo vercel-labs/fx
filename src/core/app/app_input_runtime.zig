@@ -5608,6 +5608,13 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (!draftHasState(app, agent)) {
+                if (comptime agents.hasAgentField(App, "submission")) {
+                    if (agent.submission.pending) |pending| {
+                        if (pending.phase == .awaiting_auth) {
+                            cancelPromptRetryAfterAuth(app, agent);
+                        }
+                    }
+                }
                 _ = disarmEscapeClear(app);
                 return;
             }
@@ -5909,6 +5916,7 @@ const FakeApprovalCancelApp = struct {
     terminal_input_runtime: test_ui_input.Runtime = .{},
     main_agent: struct {
         pending_images: std.ArrayList(types.ImageAttachment) = .empty,
+        submission: input_submit_runtime.State = .{},
         approval_prompt: approval_prompt.ApprovalPrompt = .{},
         question_prompt: question_prompt.QuestionPrompt = .{},
         worker: FakeApprovalCancelWorker = .{},
@@ -5921,6 +5929,7 @@ const FakeApprovalCancelApp = struct {
     notice_topic: std.ArrayList(u8) = .empty,
     notice_body: std.ArrayList(u8) = .empty,
     notice_tone: types.NoticeTone = .information,
+    retry_cancel_count: usize = 0,
 
     pub fn slashRegistry(_: *const FakeApprovalCancelApp) command_specs.SlashRegistry {
         return routing_test_slash_registry;
@@ -5965,6 +5974,10 @@ const FakeApprovalCancelApp = struct {
 
     pub fn stopStream(self: *FakeApprovalCancelApp, _: anytype) void {
         self.agent().stream = .{};
+    }
+
+    pub fn cancelPromptRetryAfterAuth(self: *FakeApprovalCancelApp, _: anytype) void {
+        self.retry_cancel_count += 1;
     }
 
     fn appendReplaceableTranscriptLine(self: *FakeApprovalCancelApp, content: []const u8) !u32 {
@@ -31000,4 +31013,35 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         monitor.query_state = .idle;
         try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
     }
+}
+
+test "app_input_runtime direct Escape on awaiting_auth without a picker cancels prompt retry once draft is empty" {
+    const alloc = std.testing.allocator;
+    var app = FakeApprovalCancelApp{ .alloc = alloc };
+    defer app.deinit();
+    app.agent().stream.active = false;
+    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+    defer app.agent().submission.pending = null;
+    app.agent().submission.pending.?.phase = .awaiting_auth;
+
+    // A non-empty draft keeps double-Escape clearing ahead of cancelling the parked prompt.
+    try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
+    app.input_runtime.edit_state.cursor = "draft".len;
+    try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 1);
+    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+    try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+
+    try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 2);
+    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    // A pending prompt not awaiting auth stays untouched on direct Escape.
+    app.agent().submission.pending.?.phase = .adopted;
+    try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 3);
+    try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+
+    // With no picker open and an empty draft, direct Escape cancels the parked prompt retry.
+    app.agent().submission.pending.?.phase = .awaiting_auth;
+    try Runtime(FakeApprovalCancelApp).resolveEscape(&app, (&app).agent(), false, 4);
+    try std.testing.expectEqual(@as(usize, 1), app.retry_cancel_count);
 }

@@ -962,14 +962,27 @@ pub fn Runtime(comptime App: type) type {
             }
             // A sign-out of the selected provider changes the credential a waiting prompt would use.
             if (logout_provider.eql(selected_provider) and try refuseCredentialChange(app, agent, .sign_out)) return;
+            // A gateway sign-out must wait while another agent's gateway turn is active;
+            // signing out of Codex/Grok/Google while on `.gateway` stays allowed. Check
+            // before cancelling a parked `.awaiting_auth` prompt so a refused sign-out
+            // never discards it.
+            if (logout_provider == .gateway and otherAgentActiveOnGateway(app, agent)) {
+                try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
+                return;
+            }
             const hold_turn_start = logout_provider.eql(selected_provider);
+            // A parked `.awaiting_auth` prompt holds the turn-start gate itself; release
+            // it once the worker is otherwise idle so `/logout` can proceed.
+            if (hold_turn_start and promptAwaitsSignIn(agent) and !agent.stream.active and agent.worker.queuedPromptCount() == 0) {
+                cancelPromptRetryAfterAuth(app, agent);
+            }
             if (hold_turn_start and (agent.stream.active or !agent.worker.tryHoldTurnStart())) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
             }
             defer if (hold_turn_start) agent.worker.releaseTurnStartHold();
-            // A gateway sign-out must wait while another agent's gateway turn is active;
-            // signing out of Codex/Grok/Google while on `.gateway` stays allowed.
+            // Re-check after acquiring the turn-start hold in case another agent
+            // started a gateway turn concurrently.
             if (logout_provider == .gateway and otherAgentActiveOnGateway(app, agent)) {
                 try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                 return;
@@ -1567,16 +1580,19 @@ pub fn Runtime(comptime App: type) type {
             // Logging out is an explicit rejection of that credential, so a
             // remembered pointer to it would silently reactivate on next login.
             // Clear only when the session was actually deleted, and never wipe a
-            // non-fx-login source; this also clears `credential_source`
-            // when `/logout vercel` runs while another provider is active (`F-018a`, `F-018b`).
+            // non-fx-login source; this also clears `credential_source` (including
+            // the current workspace override) when `/logout vercel` runs while
+            // another provider is active (`F-018a`, `F-018b`).
             if (comptime !host_target.is_wasm) {
-                const saved_gateway = if (result.session_deleted) config_runtime.savedGatewayCredentialSource(app.alloc) else null;
-                if (saved_gateway == .fx_login) {
-                    const cleared = config_runtime.clearSavedGatewayFxLoginSource(app.alloc) catch |err| blk: {
-                        debug_trace.logf("auth", "gateway fx_login credential source not cleared err={s}", .{@errorName(err)});
-                        break :blk false;
-                    };
-                    if (cleared) debug_trace.logf("auth", "credential choice cleared", .{});
+                if (result.session_deleted) {
+                    const workspace_root: ?[]const u8 = if (comptime @hasField(App, "workspace_root")) app.workspace_root else null;
+                    if (workspace_root != null or config_runtime.savedGatewayCredentialSource(app.alloc) == .fx_login) {
+                        const cleared = config_runtime.clearSavedGatewayFxLoginSourceForWorkspace(app.alloc, workspace_root) catch |err| blk: {
+                            debug_trace.logf("auth", "gateway fx_login credential source not cleared err={s}", .{@errorName(err)});
+                            break :blk false;
+                        };
+                        if (cleared) debug_trace.logf("auth", "credential choice cleared", .{});
+                    }
                 }
             }
             const was_fx_login = app.auth.credentialSource() == .fx_login;
@@ -1959,11 +1975,11 @@ pub fn Runtime(comptime App: type) type {
                                 return;
                             }
                             try app.auth.refreshSourceInventory(app.alloc);
-                            const truncated = selection.truncated;
+                            const truncation_warning = selectionTruncationWarning(selection);
                             try writeNoUsableTeamNotice(app, selection.teams.items);
                             app.auth.openSignedInTeamPicker(app.alloc, selection);
                             try emitReplacedSharedCredentialNotice(app);
-                            try writeTruncatedTeamsWarning(app, truncated);
+                            try writeTruncatedTeamsWarning(app, truncation_warning);
                             try writeAuthNotice(app, .{
                                 .topic = "auth",
                                 .tone = .neutral,
@@ -2009,12 +2025,24 @@ pub fn Runtime(comptime App: type) type {
             });
         }
 
-        fn writeTruncatedTeamsWarning(app: *App, truncated: bool) !void {
-            if (!truncated) return;
+        fn selectionTruncationWarning(selection: anytype) ?[]const u8 {
+            const Selection = @TypeOf(selection);
+            const Value = if (@typeInfo(Selection) == .pointer) @typeInfo(Selection).pointer.child else Selection;
+            if (comptime @hasDecl(Value, "truncationWarning")) {
+                return selection.truncationWarning();
+            }
+            if (comptime @hasField(Value, "truncation")) {
+                return login_flow.truncationWarning(selection.truncation);
+            }
+            return if (selection.truncated) login_flow.truncated_teams_warning else null;
+        }
+
+        fn writeTruncatedTeamsWarning(app: *App, warning: ?[]const u8) !void {
+            const body = warning orelse return;
             try app.writeDomainNotice(.{
                 .topic = "auth",
                 .tone = .warning,
-                .body = login_flow.truncated_teams_warning,
+                .body = body,
             }, true);
         }
 
@@ -2052,11 +2080,11 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             try app.auth.refreshSourceInventory(app.alloc);
-            const truncated = selection.truncated;
+            const truncation_warning = selectionTruncationWarning(selection);
             try writeNoUsableTeamNotice(app, selection.teams.items);
             app.auth.openSignedInTeamPicker(app.alloc, &selection);
             try emitReplacedSharedCredentialNotice(app);
-            try writeTruncatedTeamsWarning(app, truncated);
+            try writeTruncatedTeamsWarning(app, truncation_warning);
             try writeAuthNotice(app, .{
                 .topic = "auth",
                 .tone = .neutral,
@@ -3611,9 +3639,9 @@ pub fn Runtime(comptime App: type) type {
                 return .unavailable;
             }
             try writeNoUsableTeamNotice(app, selection.teams.items);
-            const truncated = selection.truncated;
+            const truncation_warning = selectionTruncationWarning(selection);
             app.auth.adoptTeamSelection(app.alloc, &selection);
-            try writeTruncatedTeamsWarning(app, truncated);
+            try writeTruncatedTeamsWarning(app, truncation_warning);
             return .ready;
         }
 
@@ -3688,10 +3716,10 @@ pub fn Runtime(comptime App: type) type {
                 }, true);
                 return;
             }
-            const truncated = selection.truncated;
+            const truncation_warning = selectionTruncationWarning(selection);
             try writeNoUsableTeamNotice(app, selection.teams.items);
             app.auth.openTeamPicker(app.alloc, &selection);
-            try writeTruncatedTeamsWarning(app, truncated);
+            try writeTruncatedTeamsWarning(app, truncation_warning);
             app.shell.render_requests.request(.footer);
         }
 
@@ -7177,6 +7205,8 @@ const TestApp = struct {
     team_catalog_fetches: usize = 0,
     /// How many times a prompt and the waits for a sign-in were continued.
     prompt_resumes: usize = 0,
+    retry_cancel_count: usize = 0,
+    release_hold_on_retry_cancel: bool = false,
     shell: struct {
         render_requests: TestRenderRequests = .{},
         worker_status: @import("../output/worker_status.zig").State = .none,
@@ -7199,8 +7229,13 @@ const TestApp = struct {
         prompt_agent.submission.retry_after_auth = true;
     }
 
-    pub fn cancelPromptRetryAfterAuth(_: *TestApp, prompt_agent: anytype) void {
+    pub fn cancelPromptRetryAfterAuth(self: *TestApp, prompt_agent: anytype) void {
+        self.retry_cancel_count += 1;
         prompt_agent.submission.retry_after_auth = false;
+        if (self.release_hold_on_retry_cancel) {
+            prompt_agent.submission.pending = null;
+            prompt_agent.worker.try_hold_turn_start = true;
+        }
     }
 
     pub fn resumePromptAfterAuth(self: *TestApp, _: anytype) !void {
@@ -10173,6 +10208,66 @@ test "gateway logout is blocked by active stream or failed turn-start hold while
         defer app.deinit();
         app.main_agent.worker.try_hold_turn_start = false;
         try R.runLogoutCommand(&app, (&app).agent(), "vercel");
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
+    }
+}
+
+test "gateway logout cancels a parked awaiting_auth prompt holding turn start while keeping stream and non-auth guards" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+    defer env.deinit(alloc);
+
+    const R = Runtime(TestApp);
+    // Parked awaiting_auth prompt holds turn start; cancelling retry releases it so logout proceeds.
+    {
+        var app: TestApp = .{ .release_hold_on_retry_cancel = true };
+        defer app.deinit();
+        app.main_agent.worker.try_hold_turn_start = false;
+        app.main_agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+        defer app.main_agent.submission.pending = null;
+        app.main_agent.submission.pending.?.phase = .awaiting_auth;
+        app.main_agent.submission.retry_after_auth = true;
+
+        try R.runLogoutCommand(&app, (&app).agent(), "vercel");
+        try std.testing.expectEqual(@as(usize, 1), app.retry_cancel_count);
+        try std.testing.expect(app.main_agent.submission.pending == null);
+        try std.testing.expect(!app.main_agent.submission.retry_after_auth);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) == null);
+        try std.testing.expectEqual(@as(usize, 1), app.main_agent.worker.hold_releases);
+    }
+    // Active streaming still refuses logout without cancelling the parked prompt.
+    {
+        var app: TestApp = .{ .release_hold_on_retry_cancel = true };
+        defer app.deinit();
+        app.main_agent.stream.active = true;
+        app.main_agent.worker.try_hold_turn_start = false;
+        app.main_agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+        defer app.main_agent.submission.pending = null;
+        app.main_agent.submission.pending.?.phase = .awaiting_auth;
+
+        try R.runLogoutCommand(&app, (&app).agent(), "vercel");
+        try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+        try std.testing.expect(app.main_agent.submission.pending != null);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
+        try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
+    }
+    // Non-awaiting_auth failed turn-start hold still refuses logout without cancelling retry.
+    {
+        var app: TestApp = .{ .release_hold_on_retry_cancel = true };
+        defer app.deinit();
+        app.main_agent.worker.try_hold_turn_start = false;
+        app.main_agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+        defer app.main_agent.submission.pending = null;
+        app.main_agent.submission.pending.?.phase = .adopted;
+
+        try R.runLogoutCommand(&app, (&app).agent(), "vercel");
+        try std.testing.expectEqual(@as(usize, 0), app.retry_cancel_count);
+        try std.testing.expect(app.main_agent.submission.pending != null);
         try std.testing.expect(std.mem.find(u8, app.transcript.items, sign_out_busy_message) != null);
         try std.testing.expectEqual(@as(usize, 0), app.main_agent.worker.hold_releases);
     }

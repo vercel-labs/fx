@@ -665,7 +665,15 @@ fn resolvePreferringWith(
         debug_trace.logf("auth", "stored key load failed err={t} status={t}", .{ err, status });
         break :blk null;
     };
-    if (stored) |credential| return .{ .credential = credential, .fx_login_status = fx_login_status };
+    if (stored) |credential| {
+        if (oauth_session.v2EndedMarkerPresent()) {
+            var owned = credential;
+            owned.deinit(alloc);
+            debug_trace.logf("auth", "stored key suppressed after retired v2 fx login", .{});
+            return unavailableExplicitResolution(.fx_login, error.InvalidGrant);
+        }
+        return .{ .credential = credential, .fx_login_status = fx_login_status };
+    }
     return .{ .stored_key_status = status, .fx_login_status = fx_login_status, .failure = failure };
 }
 
@@ -1955,6 +1963,11 @@ fn retire_fx_session(
     keepRetiredTeam(alloc, mutation, session);
     const result = mutation.delete(alloc) catch return error.OAuthSessionCleanupUncertain;
     if (result.local_cleanup_failed) return error.OAuthSessionCleanupUncertain;
+    if (result.session_deleted) {
+        mutation.markV2Ended(alloc) catch |err| {
+            debug_trace.logf("auth", "retired fx login ended marker not written err={s}", .{@errorName(err)});
+        };
+    }
 }
 
 /// A later sign-in, in this fx process or another, starts on the retired
@@ -4554,4 +4567,52 @@ test "remainingGatewayEnvWarning reports non-empty gateway env variables" {
     const oidc_warn = remainingGatewayEnvWarning().?;
     try std.testing.expect(std.mem.find(u8, oidc_warn, "AI_GATEWAY_API_KEY") == null);
     try std.testing.expect(std.mem.find(u8, oidc_warn, "VERCEL_OIDC_TOKEN") != null);
+}
+
+test "v2 invalid_grant prevents silent fallback to stored_key on subsequent resolutions" {
+    const alloc = std.testing.allocator;
+    var home = try AccountLoginHome.install(alloc, &.{}, 1, "openid offline_access");
+    defer home.deinit();
+    var store_fixture = SecretStoreFixture{ .value = "stored-key" };
+    var refresh = FxLoginRefreshProbe{
+        .token_status = 400,
+        .token_body = "{\"error\":\"invalid_grant\"}",
+    };
+
+    var first = try resolve(alloc, refresh.provider(), store_fixture.provider(), .refresh_if_needed);
+    defer if (first.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expect(first.credential == null);
+    try std.testing.expectEqual(@as(anyerror, error.InvalidGrant), first.failure.?.err);
+    try std.testing.expect(oauth_session.v2EndedMarkerPresent());
+
+    for ([_]LoadMode{ .refresh_if_needed, .stored }) |mode| {
+        var next = try resolve(alloc, oauth_transport.unavailable_provider, store_fixture.provider(), mode);
+        defer if (next.credential) |*credential| credential.deinit(alloc);
+        try std.testing.expect(next.credential == null);
+        try std.testing.expectEqual(FxLoginReadStatus.unavailable, next.fx_login_status);
+        try std.testing.expectEqual(Source.fx_login, next.failure.?.source);
+        try std.testing.expectEqual(@as(anyerror, error.InvalidGrant), next.failure.?.err);
+    }
+
+    // Without a stored API key, resolution stays absent rather than unavailable.
+    var empty_store = SecretStoreFixture{ .value = null };
+    var missing = try resolve(alloc, oauth_transport.unavailable_provider, empty_store.provider(), .stored);
+    defer if (missing.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expect(missing.credential == null);
+    try std.testing.expectEqual(FxLoginReadStatus.absent, missing.fx_login_status);
+    try std.testing.expectEqual(StoredKeyReadStatus.not_found, missing.stored_key_status);
+    try std.testing.expect(missing.failure == null);
+
+    // Explicit preference for stored_key still works.
+    var pinned = try resolvePreferring(alloc, oauth_transport.unavailable_provider, store_fixture.provider(), .stored, .stored_key);
+    defer if (pinned.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expectEqual(Source.stored_key, pinned.credential.?.source);
+    try std.testing.expectEqualStrings("stored-key", pinned.credential.?.token);
+
+    // Clearing the ended marker (explicit logout) re-enables automatic stored_key selection.
+    oauth_session.clearEndedMarker();
+    try std.testing.expect(!oauth_session.v2EndedMarkerPresent());
+    var restored = try resolve(alloc, oauth_transport.unavailable_provider, store_fixture.provider(), .stored);
+    defer if (restored.credential) |*credential| credential.deinit(alloc);
+    try std.testing.expectEqual(Source.stored_key, restored.credential.?.source);
 }

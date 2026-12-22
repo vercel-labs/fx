@@ -312,6 +312,136 @@ pub const FailureSnapshot = struct {
     }
 };
 
+/// Process-local proof that a request-path credential load succeeded recently.
+/// The request path's defensive `.if_needed` reload reads the OS secret store
+/// (tens of milliseconds on macOS); when admission or an earlier step just
+/// proved the credential, repeating that read only adds latency. A stale skip
+/// costs one unauthorized response, which the existing force-refresh replay
+/// already recovers from.
+const request_path_verified_window_ms: u32 = 30_000;
+
+const RequestPathVerification = struct {
+    stamp_ms: i64 = 0,
+    valid_until_ms: i64 = 0,
+    scope_hash: u64 = 0,
+    generation: u64 = 0,
+};
+
+var request_path_verified_mutex: std.Io.Mutex = .init;
+var request_path_verified: RequestPathVerification = .{};
+
+fn updateHashField(hasher: *std.hash.Wyhash, value: []const u8) void {
+    const len: u64 = value.len;
+    hasher.update(std.mem.asBytes(&len));
+    hasher.update(value);
+    hasher.update("\x00");
+}
+
+fn readBindingKey(binding: ?*oauth_session.RouteBinding, storage: *[login_store.max_key_bytes]u8) ?[]const u8 {
+    const route = binding orelse return null;
+    var fixed: std.heap.FixedBufferAllocator = .init(storage);
+    // `storage` is sized to `login_store.max_key_bytes`; on unexpected failure,
+    // returning null conservatively turns the lookup into a cache miss (R3.1).
+    const key = route.keyAlloc(fixed.allocator()) catch return null;
+    return key;
+}
+
+fn requestPathScopeHash(
+    source: credentials.Source,
+    expected_account_id: ?[]const u8,
+    expected_team: ?[]const u8,
+    binding_key: ?[]const u8,
+) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    updateHashField(&hasher, @tagName(source));
+    if (profile_paths.fxHomeRaw()) |fx_home| {
+        updateHashField(&hasher, "fx");
+        updateHashField(&hasher, fx_home);
+    } else {
+        updateHashField(&hasher, "home");
+        updateHashField(&hasher, io_mod.getenv("HOME") orelse "");
+    }
+    updateHashField(&hasher, expected_account_id orelse "");
+    updateHashField(&hasher, expected_team orelse "");
+    updateHashField(&hasher, binding_key orelse "");
+    return hasher.final();
+}
+
+fn currentRequestPathVerificationGeneration() u64 {
+    const io = io_mod.getIo();
+    request_path_verified_mutex.lockUncancelable(io);
+    defer request_path_verified_mutex.unlock(io);
+    return request_path_verified.generation;
+}
+
+fn noteRequestPathCredentialVerified(
+    source: credentials.Source,
+    account_id: ?[]const u8,
+    team: ?[]const u8,
+    binding: ?*oauth_session.RouteBinding,
+    refresh_after_ms: ?i64,
+) void {
+    noteRequestPathCredentialVerifiedAt(null, source, account_id, team, binding, refresh_after_ms);
+}
+
+fn noteRequestPathCredentialVerifiedAt(
+    expected_generation: ?u64,
+    source: credentials.Source,
+    account_id: ?[]const u8,
+    team: ?[]const u8,
+    binding: ?*oauth_session.RouteBinding,
+    refresh_after_ms: ?i64,
+) void {
+    // Read `binding` before locking `request_path_verified_mutex` so we never hold both.
+    var key_storage: [login_store.max_key_bytes]u8 = undefined;
+    const scope_hash = requestPathScopeHash(source, account_id, team, readBindingKey(binding, &key_storage));
+    const now_ms = io_mod.milliTimestamp();
+    const window_end_ms = now_ms +| @as(i64, request_path_verified_window_ms);
+    const valid_until_ms = if (refresh_after_ms) |deadline| @min(window_end_ms, deadline) else window_end_ms;
+    const io = io_mod.getIo();
+    request_path_verified_mutex.lockUncancelable(io);
+    defer request_path_verified_mutex.unlock(io);
+    if (expected_generation) |gen| {
+        if (request_path_verified.generation != gen) return;
+    }
+    request_path_verified.stamp_ms = now_ms;
+    request_path_verified.valid_until_ms = valid_until_ms;
+    request_path_verified.scope_hash = scope_hash;
+}
+
+/// True when one refreshable source's credential was loaded successfully within
+/// the skip window for the same source, profile, account, team, and binding.
+/// Request-path callers use this to bypass a redundant `.if_needed` reload;
+/// admission, `.force`, and `.stored` refreshes must not consult it.
+pub fn requestPathCredentialVerifiedRecently(
+    source: credentials.Source,
+    expected_account_id: ?[]const u8,
+    expected_team: ?[]const u8,
+    binding: ?*oauth_session.RouteBinding,
+) bool {
+    var key_storage: [login_store.max_key_bytes]u8 = undefined;
+    const scope_hash = requestPathScopeHash(source, expected_account_id, expected_team, readBindingKey(binding, &key_storage));
+    const now_ms = io_mod.milliTimestamp();
+    const io = io_mod.getIo();
+    request_path_verified_mutex.lockUncancelable(io);
+    defer request_path_verified_mutex.unlock(io);
+    const entry = request_path_verified;
+    return entry.stamp_ms != 0 and
+        now_ms >= entry.stamp_ms and
+        now_ms < entry.valid_until_ms and
+        entry.scope_hash == scope_hash;
+}
+
+pub fn resetRequestPathCredentialVerification() void {
+    const io = io_mod.getIo();
+    request_path_verified_mutex.lockUncancelable(io);
+    defer request_path_verified_mutex.unlock(io);
+    request_path_verified.stamp_ms = 0;
+    request_path_verified.valid_until_ms = 0;
+    request_path_verified.scope_hash = 0;
+    request_path_verified.generation +%= 1;
+}
+
 /// Returns one complete owned credential after a provider-specific refresh.
 /// The caller owns every field and must call `Credential.deinit`.
 /// `rejected_token` is the access token the provider just answered 401 for.
@@ -346,6 +476,7 @@ pub fn refreshCredentialForRoute(
 ) !?credentials.Credential {
     if (!credentials.sourceRenewsAfterRejection(source)) return null;
 
+    const start_generation = currentRequestPathVerificationGeneration();
     // A Google or fx login checks `expected_account_id` on the record it reads
     // inside its lock, before any token request, never on a read taken before
     // the lock (`tests/tla/gemini_auth/GoogleAccountRefresh.tla` NoForeignRedeem).
@@ -385,6 +516,16 @@ pub fn refreshCredentialForRoute(
                 return error.CredentialAuthorityChanged;
             }
         }
+    }
+    if (mode != .stored) {
+        noteRequestPathCredentialVerifiedAt(
+            start_generation,
+            source,
+            credential.accountId(),
+            credential.gatewayTeam(),
+            binding,
+            credential.refresh_after_ms,
+        );
     }
     return credential;
 }
@@ -579,7 +720,8 @@ fn prepareCredentialWith(
     preferred: ?credentials.Source,
     binding: ?*oauth_session.RouteBinding,
 ) CredentialPreparationError!?credentials.Credential {
-    return prepareCredentialRead(alloc, provider, preferred, credentials.resolveForProviderWith(
+    const start_generation = currentRequestPathVerificationGeneration();
+    return prepareCredentialReadWith(alloc, provider, preferred, credentials.resolveForProviderWith(
         alloc,
         transport,
         secret_store,
@@ -587,7 +729,7 @@ fn prepareCredentialWith(
         provider,
         preferred,
         binding,
-    ));
+    ), binding, start_generation);
 }
 
 /// `prepareCredential` for what a read in `.refresh_if_needed` mode gave,
@@ -599,6 +741,17 @@ pub fn prepareCredentialRead(
     provider: model_provider.ProviderId,
     preferred: ?credentials.Source,
     read: anyerror!credentials.Resolution,
+) CredentialPreparationError!?credentials.Credential {
+    return prepareCredentialReadWith(alloc, provider, preferred, read, null, null);
+}
+
+fn prepareCredentialReadWith(
+    alloc: Allocator,
+    provider: model_provider.ProviderId,
+    preferred: ?credentials.Source,
+    read: anyerror!credentials.Resolution,
+    binding: ?*oauth_session.RouteBinding,
+    expected_generation: ?u64,
 ) CredentialPreparationError!?credentials.Credential {
     var resolution = read catch |err| failure: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -621,11 +774,13 @@ pub fn prepareCredentialRead(
             .err = err,
         } };
     };
-    return prepareResolvedCredential(
+    return prepareResolvedCredentialWith(
         alloc,
         provider,
         io_mod.milliTimestamp(),
         &resolution,
+        binding,
+        expected_generation,
     );
 }
 
@@ -638,7 +793,7 @@ pub fn prepareReadCredential(
     provider: model_provider.ProviderId,
     resolution: *credentials.Resolution,
 ) CredentialPreparationError!?credentials.Credential {
-    return prepareResolvedCredential(alloc, provider, io_mod.milliTimestamp(), resolution);
+    return prepareResolvedCredentialWith(alloc, provider, io_mod.milliTimestamp(), resolution, null, null);
 }
 
 fn prepareResolvedCredential(
@@ -646,6 +801,17 @@ fn prepareResolvedCredential(
     provider: model_provider.ProviderId,
     now_ms: i64,
     resolution: *credentials.Resolution,
+) CredentialPreparationError!?credentials.Credential {
+    return prepareResolvedCredentialWith(alloc, provider, now_ms, resolution, null, null);
+}
+
+fn prepareResolvedCredentialWith(
+    alloc: Allocator,
+    provider: model_provider.ProviderId,
+    now_ms: i64,
+    resolution: *credentials.Resolution,
+    binding: ?*oauth_session.RouteBinding,
+    expected_generation: ?u64,
 ) CredentialPreparationError!?credentials.Credential {
     var credential = resolution.credential orelse {
         if (resolution.failure) |failure| {
@@ -677,6 +843,18 @@ fn prepareResolvedCredential(
     if (blocked) {
         credential.deinit(alloc);
         return null;
+    }
+    if (expected_generation) |gen| {
+        if (credentials.sourceRefreshable(credential.source)) {
+            noteRequestPathCredentialVerifiedAt(
+                gen,
+                credential.source,
+                credential.accountId(),
+                credential.gatewayTeam(),
+                binding,
+                credential.refresh_after_ms,
+            );
+        }
     }
     return credential;
 }
@@ -3628,7 +3806,7 @@ pub const Runtime = struct {
         self.clearTeamSelection(alloc);
         self.team_query.deinit(alloc);
         if (self.selected_credential) |*credential| credential.deinit(alloc);
-        secret.clearActiveHostManagedToken();
+        secret.clearActiveHostManagedTokenFor(@intFromPtr(self));
         self.* = .{};
     }
 
@@ -3643,7 +3821,9 @@ pub const Runtime = struct {
     pub fn invalidateVault(self: *Self, source: ?credentials.Source, event: VaultEvent) u64 {
         _ = source;
         _ = event;
-        return self.auth_epoch.fetchAdd(1, .acq_rel) + 1;
+        const epoch = self.auth_epoch.fetchAdd(1, .acq_rel) + 1;
+        resetRequestPathCredentialVerification();
+        return epoch;
     }
 
     /// Returns `login_flow.shared_credential_updated_notice` once when the most
@@ -4517,12 +4697,21 @@ pub const Runtime = struct {
         defer if (!request_kept) owned.deinit(alloc);
 
         self.exitSignInStage(alloc);
+        const fallback_account_id: ?[]u8 = if (self.credentialSource() == .fx_login)
+            null
+        else
+            try self.fallbackTeamSignInAccountId(alloc);
+        defer if (fallback_account_id) |id| alloc.free(id);
+        const expected_account_id: ?[]const u8 = if (self.credentialSource() == .fx_login)
+            self.accountId()
+        else
+            fallback_account_id;
         const box = if (check) |value| try boxTeamCheck(alloc, value) else null;
         self.sign_in_flow.source = .fx_login;
         self.sign_in_flow.setRouteBinding(self.routeBinding());
         const started = try self.sign_in_flow.startTeamSignIn(alloc, self.oauth_transport, .{
             .team_id = owned.target.id,
-            .expected_account_id = if (self.credentialSource() == .fx_login) self.accountId() else null,
+            .expected_account_id = expected_account_id,
             .checker = if (box) |value| value.checker() else null,
             .checker_deinit = if (box != null) freeBoxedTeamCheck else null,
         });
@@ -4541,6 +4730,33 @@ pub const Runtime = struct {
         request_kept = true;
         sign_in_trace.record(.team_sso, false, "outcome=opened", .{});
         return true;
+    }
+
+    /// Returns an owned copy of the Vercel account ID from the loaded team
+    /// selection or stored fx login when a team sign-in starts while another
+    /// credential source is active, so cross-account detection still fires
+    /// without borrowing a non-Vercel source's account ID.
+    fn fallbackTeamSignInAccountId(self: *Self, alloc: Allocator) Allocator.Error!?[]u8 {
+        if (self.loadedTeamSelection()) |selection| {
+            if (selection.session) |session| {
+                if (session.account_id) |account_id| return try alloc.dupe(u8, account_id);
+            }
+        }
+        if (comptime !host_target.is_wasm) {
+            const checked = oauth_session.loadCheckedWith(alloc, self.routeBinding()) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            switch (checked) {
+                .use, .learn => |loaded| {
+                    var session = loaded;
+                    defer session.deinit(alloc);
+                    if (session.account_id) |account_id| return try alloc.dupe(u8, account_id);
+                },
+                .none, .verify, .changed => {},
+            }
+        }
+        return null;
     }
 
     /// The team sign-in that just finished, once. The caller owns it.
@@ -5147,14 +5363,15 @@ pub const Runtime = struct {
         if (source == .fx_login) self.fx_login_session_available = true;
         if (source == .stored_key) self.stored_key_status = .not_attempted;
         if (self.selected_credential) |adopted| {
+            const owner = @intFromPtr(self);
             if (source == .host_managed or self.auth_mode == .host_managed) {
                 if (adopted.token.len > 0) {
-                    secret.setActiveHostManagedToken(adopted.token);
+                    secret.setActiveHostManagedTokenFor(owner, adopted.token);
                 } else {
-                    secret.clearActiveHostManagedToken();
+                    secret.clearActiveHostManagedTokenFor(owner);
                 }
             } else if (previous_source == .host_managed) {
-                secret.clearActiveHostManagedToken();
+                secret.clearActiveHostManagedTokenFor(owner);
             }
             if (adopted.source == .fx_login and !self.route_binding.isBound()) {
                 var key_buf: login_store.KeyBuffer = .{};
@@ -5164,6 +5381,7 @@ pub const Runtime = struct {
                 } else |_| {}
             }
             _ = self.auth_epoch.fetchAdd(1, .acq_rel);
+            resetRequestPathCredentialVerification();
         }
         return change;
     }
@@ -5599,7 +5817,7 @@ pub const Runtime = struct {
         }
         self.configured_for = null;
         self.credential_failure = null;
-        secret.clearActiveHostManagedToken();
+        secret.clearActiveHostManagedTokenFor(@intFromPtr(self));
         _ = self.invalidateVault(previous_source, event);
     }
 
@@ -6280,12 +6498,15 @@ test "a background request reads the stored sign-in without a refresh or a reque
     defer home.deinit();
     // Expired long ago, as a login no fx process has refreshed.
     try home.store("stored-token", "team-id", 1);
+    resetRequestPathCredentialVerification();
+    defer resetRequestPathCredentialVerification();
 
     const sign_in: SharedSignIn = .{ .source = .fx_login, .team = "team-id" };
     // Expired, and no transport exists here: the token comes back as saved.
     var stored = (try readStoredCredential(alloc, sign_in)).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("stored-token", stored.token);
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, null, "team-id", null));
 
     // Another team's sign-in is never used.
     try std.testing.expect((try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-other" })) == null);
@@ -6297,6 +6518,7 @@ test "a background request reads the stored sign-in without a refresh or a reque
     var replacement = (try storedReplacement(alloc, sign_in, "launch-token")).?;
     defer replacement.deinit(alloc);
     try std.testing.expectEqualStrings("stored-token", replacement.token);
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, null, "team-id", null));
 }
 
 test "a stored read for a request waiting for a sign-in finds only a login other than the refused one" {
@@ -6304,6 +6526,8 @@ test "a stored read for a request waiting for a sign-in finds only a login other
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
+    resetRequestPathCredentialVerification();
+    defer resetRequestPathCredentialVerification();
     // No transport exists here, so a refresh would fail.
     const transport = oauth_transport.unavailable_provider;
 
@@ -6313,11 +6537,12 @@ test "a stored read for a request waiting for a sign-in finds only a login other
     try home.store("refused-token", "team-id", stored_login_testing.far_future_ms);
     try std.testing.expect((try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token")) == null);
     // Another fx process signed in, and its login is read as saved, even
-    // expired, without a refresh.
+    // expired, without a refresh or a request-path proof.
     try home.store("another-fx-token", "team-id", 1);
     var found = (try refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "refused-token")).?;
     defer found.deinit(alloc);
     try std.testing.expectEqualStrings("another-fx-token", found.token);
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, null, "team-id", null));
 }
 
 test "auth runtime complete credential refresher ignores non-refreshable sources" {
@@ -9029,6 +9254,110 @@ test "manual code visibility cannot toggle without provider capability" {
     try std.testing.expect(!runtime.signInCodeEntryActive());
 }
 
+test "request-path credential verification stamp scopes by identity, profile, epoch, and expiry" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    resetRequestPathCredentialVerification();
+    defer resetRequestPathCredentialVerification();
+
+    var binding: oauth_session.RouteBinding = .init();
+    try binding.bind("acct_1.team_1");
+    var other_binding: oauth_session.RouteBinding = .init();
+    try other_binding.bind("acct_1.team_2");
+
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &binding));
+
+    const far_refresh_ms = io_mod.milliTimestamp() + 120_000;
+    noteRequestPathCredentialVerified(.fx_login, "acct_1", "team_1", &binding, far_refresh_ms);
+    try std.testing.expect(requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &binding));
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.chatgpt_subscription, "acct_1", "team_1", &binding));
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_2", "team_1", &binding));
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_2", &binding));
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &other_binding));
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", null));
+
+    {
+        const io = io_mod.getIo();
+        request_path_verified_mutex.lockUncancelable(io);
+        defer request_path_verified_mutex.unlock(io);
+        try std.testing.expectEqual(
+            request_path_verified.stamp_ms + @as(i64, request_path_verified_window_ms),
+            request_path_verified.valid_until_ms,
+        );
+    }
+
+    if (comptime !host_target.is_wasm and builtin.target.os.tag != .windows) {
+        var tmp_other = std.testing.tmpDir(.{});
+        defer tmp_other.cleanup();
+        const other_home = try io_mod.dirRealpathAlloc(alloc, tmp_other.dir, "");
+        defer alloc.free(other_home);
+        var env_other = std.process.Environ.Map.init(alloc);
+        defer env_other.deinit();
+        try env_other.put("HOME", other_home);
+
+        noteRequestPathCredentialVerified(.fx_login, "acct_1", "team_1", null, io_mod.milliTimestamp() + 60_000);
+        try std.testing.expect(requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", null));
+        io_mod.setEnvironMap(&env_other);
+        try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", null));
+        io_mod.setEnvironMap(&home.map);
+        try std.testing.expect(requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", null));
+
+        var tmp_fx = std.testing.tmpDir(.{});
+        defer tmp_fx.cleanup();
+        const custom_fx_home = try io_mod.dirRealpathAlloc(alloc, tmp_fx.dir, "");
+        defer alloc.free(custom_fx_home);
+        try profile_paths.useFxHome(custom_fx_home, home.home);
+        defer profile_paths.resetFxHomeForTest();
+        try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", null));
+    }
+
+    // Explicit reset and `auth_epoch` advancement clear the stamp.
+    noteRequestPathCredentialVerified(.fx_login, "acct_1", "team_1", &binding, io_mod.milliTimestamp() + 60_000);
+    resetRequestPathCredentialVerification();
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &binding));
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    noteRequestPathCredentialVerified(.fx_login, "acct_1", "team_1", &binding, io_mod.milliTimestamp() + 60_000);
+    _ = runtime.invalidateVault(.fx_login, .signed_out);
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &binding));
+
+    noteRequestPathCredentialVerified(.fx_login, "acct_1", "team_1", &binding, io_mod.milliTimestamp() + 60_000);
+    var adopted: credentials.Credential = .{
+        .token = try alloc.dupe(u8, "tok-adopted"),
+        .source = .stored_key,
+    };
+    defer adopted.deinit(alloc);
+    _ = runtime.adoptCredential(alloc, &adopted);
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &binding));
+
+    // A stale generation captured before a reset must not repopulate the stamp.
+    const stale_gen = currentRequestPathVerificationGeneration();
+    resetRequestPathCredentialVerification();
+    noteRequestPathCredentialVerifiedAt(stale_gen, .fx_login, "acct_1", "team_1", &binding, io_mod.milliTimestamp() + 60_000);
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &binding));
+
+    // `refresh_after_ms` caps validity inside the 30s window, and an already-due
+    // deadline misses immediately.
+    const now_ms = io_mod.milliTimestamp();
+    const soon_deadline = now_ms + 20_000;
+    noteRequestPathCredentialVerified(.fx_login, "acct_1", "team_1", &binding, soon_deadline);
+    {
+        const io = io_mod.getIo();
+        request_path_verified_mutex.lockUncancelable(io);
+        defer request_path_verified_mutex.unlock(io);
+        try std.testing.expect(request_path_verified.valid_until_ms <= soon_deadline);
+        request_path_verified.valid_until_ms = now_ms - 1;
+    }
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &binding));
+
+    noteRequestPathCredentialVerified(.fx_login, "acct_1", "team_1", &binding, io_mod.milliTimestamp() - 1);
+    try std.testing.expect(!requestPathCredentialVerifiedRecently(.fx_login, "acct_1", "team_1", &binding));
+}
+
 const RevocationTestTransport = struct {
     accept: bool,
     calls: std.atomic.Value(usize) = .init(0),
@@ -10464,4 +10793,75 @@ test "refreshCredentialForRoute accepts expected_team matching team_slug when te
             &binding,
         ),
     );
+}
+
+test "fallbackTeamSignInAccountId resolves loaded or saved fx login when another source is active" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    defer runtime.selected_credential = null;
+    defer runtime.team_selection = null;
+
+    // A non-Vercel source's account ID is never returned when no fx login is loaded or saved.
+    runtime.selected_credential = .{
+        .source = .chatgpt_subscription,
+        .token = @constCast("codex-tok"),
+        .account_id = @constCast("acct_codex_9"),
+    };
+    try std.testing.expect((try runtime.fallbackTeamSignInAccountId(alloc)) == null);
+
+    // Loaded team selection provides the expected account ID when stored_key is active.
+    runtime.selected_credential = .{
+        .source = .stored_key,
+        .token = @constCast("vck_test"),
+    };
+    const loaded_session: oauth_session.Session = .{
+        .issuer = @constCast("https://vercel.com"),
+        .client_id = @constCast("client"),
+        .access_token = @constCast("loaded-access"),
+        .refresh_token = @constCast("loaded-refresh"),
+        .expires_at_ms = stored_login_testing.far_future_ms,
+        .scope = @constCast(oauth.default_scope),
+        .token_type = @constCast("Bearer"),
+        .team_id = @constCast("team_1"),
+        .account_id = @constCast("acct_loaded_1"),
+    };
+    runtime.team_selection = .{ .session = loaded_session };
+    const from_loaded = (try runtime.fallbackTeamSignInAccountId(alloc)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(from_loaded);
+    try std.testing.expectEqualStrings("acct_loaded_1", from_loaded);
+
+    if (comptime !host_target.is_wasm) {
+        const saved_session: oauth_session.Session = .{
+            .issuer = @constCast("https://vercel.com"),
+            .client_id = @constCast("client"),
+            .access_token = @constCast("saved-access"),
+            .refresh_token = @constCast("saved-refresh"),
+            .expires_at_ms = stored_login_testing.far_future_ms,
+            .scope = @constCast(oauth.default_scope),
+            .token_type = @constCast("Bearer"),
+            .team_id = @constCast("team_2"),
+            .account_id = @constCast("acct_saved_2"),
+        };
+        try oauth_session.saveNewSessionWith(alloc, saved_session, runtime.routeBinding());
+
+        // Loaded team selection still wins over the stored session when both are present.
+        const still_loaded = (try runtime.fallbackTeamSignInAccountId(alloc)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(still_loaded);
+        try std.testing.expectEqualStrings("acct_loaded_1", still_loaded);
+
+        // Without a loaded team selection, ai_gateway_api_key falls back to the stored fx login.
+        runtime.team_selection = null;
+        runtime.selected_credential = .{
+            .source = .ai_gateway_api_key,
+            .token = @constCast("vck_env"),
+        };
+        const from_saved = (try runtime.fallbackTeamSignInAccountId(alloc)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(from_saved);
+        try std.testing.expectEqualStrings("acct_saved_2", from_saved);
+    }
 }

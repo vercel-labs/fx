@@ -286,6 +286,7 @@ const Task = struct {
         self.result.snapshot = self.provider.fetch(alloc, .{
             .credential = credential,
             .credential_source = self.credential_source,
+            .account_id = self.renewal_account_id,
             .tenant = tenant,
             .cancel_flag = &self.cancel,
         });
@@ -298,6 +299,8 @@ const Task = struct {
                         self.result.snapshot = self.provider.fetch(alloc, .{
                             .credential = reloaded.token,
                             .credential_source = self.credential_source,
+                            .account_id = reloaded.accountId() orelse self.renewal_account_id,
+                            .previous_credential = rejected,
                             .tenant = self.tenant,
                             .cancel_flag = &self.cancel,
                         });

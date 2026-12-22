@@ -1181,6 +1181,7 @@ pub fn loadMergedSettingsDetailedFor(
         );
     }
 
+    var active_workspace_object: ?std.json.ObjectMap = null;
     if (user_root) |parsed| {
         const workspaces = parsed.value.object.get("workspaces");
         if (workspaces) |workspaces_value| {
@@ -1202,6 +1203,7 @@ pub fn loadMergedSettingsDetailedFor(
                         .setting_key = key,
                     });
                 } else {
+                    active_workspace_object = workspace_value.object;
                     if (workspace_value.object.get("additional_directories")) |value| {
                         const parsed_directories = parseAdditionalDirectories(
                             alloc,
@@ -1234,6 +1236,13 @@ pub fn loadMergedSettingsDetailedFor(
             }
         }
     }
+
+    try dropFullAccessOnPermissionFailure(
+        alloc,
+        &detailed_merge_state,
+        if (user_root) |parsed| parsed.value.object else null,
+        active_workspace_object,
+    );
 
     if (user_root) |parsed| try appendOlderToolPlacementNote(alloc, &diagnostics, parsed.value, workspace_root);
 
@@ -1830,6 +1839,84 @@ fn mergeDetailedSettingsLayer(
     }
 }
 
+fn isPermissionDiagnosticKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "permission") or
+        std.mem.eql(u8, key, "permissions") or
+        std.mem.endsWith(u8, key, ".permission") or
+        std.mem.endsWith(u8, key, ".permissions");
+}
+
+fn hasUserDiagnosticKey(diagnostics: []const ConfigDiagnostic, key: []const u8) bool {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        if (diagnostic.setting_key) |existing| {
+            if (std.mem.eql(u8, existing, key)) return true;
+        }
+    }
+    return false;
+}
+
+/// Drops an effective `.yolo` (`full-access`) mode when either user scope had
+/// a failed `permission` setting or carries the unsupported plural
+/// `permissions` key, recording a diagnostic for each unrecorded `permissions`
+/// key so failed or unrecognized rules cannot silently pair with full access.
+fn dropFullAccessOnPermissionFailure(
+    alloc: Allocator,
+    state: *const DetailedSettingsMergeState,
+    user_root_object: ?std.json.ObjectMap,
+    workspace_object: ?std.json.ObjectMap,
+) Allocator.Error!void {
+    if (state.settings.permission_mode != .yolo) return;
+
+    var should_drop = false;
+    for (state.diagnostics.items) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        if (diagnostic.setting_key) |key| {
+            if (isPermissionDiagnosticKey(key)) {
+                should_drop = true;
+                break;
+            }
+        }
+    }
+
+    if (user_root_object) |root_obj| {
+        if (root_obj.contains("permissions")) {
+            should_drop = true;
+            if (!hasUserDiagnosticKey(state.diagnostics.items, "permissions")) {
+                const key = try alloc.dupe(u8, "permissions");
+                errdefer alloc.free(key);
+                try state.diagnostics.append(alloc, .{
+                    .layer = .user,
+                    .cause = .malformed_settings,
+                    .setting_key = key,
+                });
+            }
+        }
+    }
+
+    if (workspace_object) |ws_obj| {
+        if (ws_obj.contains("permissions")) {
+            should_drop = true;
+            const ws_key = try alloc.print("workspaces.{s}.permissions", .{state.workspace_root});
+            if (hasUserDiagnosticKey(state.diagnostics.items, ws_key)) {
+                alloc.free(ws_key);
+            } else {
+                errdefer alloc.free(ws_key);
+                try state.diagnostics.append(alloc, .{
+                    .layer = .user,
+                    .cause = .malformed_settings,
+                    .setting_key = ws_key,
+                });
+            }
+        }
+    }
+
+    if (should_drop) {
+        state.settings.permission_mode = null;
+        state.sources.permission_mode = .compiled_default;
+    }
+}
+
 /// One note for the profile's `tool_placement` values in an older word, at
 /// its top level and in this folder's entry, unless startup ignores the file
 /// or that `tool_placement` map failed validation and says why.
@@ -2197,21 +2284,70 @@ pub fn savedGatewayCredentialSource(alloc: std.mem.Allocator) ?types.CredentialS
 /// Clears `credential_source` only when currently set to `.fx_login`,
 /// preserving all other sources. Returns `true` when `settings.json` was
 /// modified.
-pub fn clearSavedGatewayFxLoginSource(alloc: std.mem.Allocator) !bool {
+fn clearSavedGatewayFxLoginSource(alloc: std.mem.Allocator) !bool {
+    return clearSavedGatewayFxLoginSourceForWorkspace(alloc, null);
+}
+
+/// Clears top-level `credential_source` and, when `workspace_root` is given,
+/// the matching `workspaces` entry when currently set to `.fx_login`,
+/// preserving all other sources. Returns `true` when `settings.json` was
+/// modified, and avoids opening the store for writing when nothing matches.
+pub fn clearSavedGatewayFxLoginSourceForWorkspace(alloc: std.mem.Allocator, workspace_root: ?[]const u8) !bool {
     const home = io_mod.homeDir() orelse return false;
     var read_store = try settings_store.Store.initFromHome(alloc, home, .read_only);
     defer read_store.deinit(alloc);
     var primary = try read_store.loadPrimary(alloc);
     defer primary.deinit(alloc);
-    if (primary == .absent) return false;
+    const bytes = switch (primary) {
+        .valid => |value| value,
+        .absent, .invalid, .oversized => return false,
+    };
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always }) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return false;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+
+    const top_matches = hasFxLoginCredentialSource(parsed.value.object);
+    var matched_ws_key: ?[]const u8 = null;
+    if (workspace_root) |ws_root| {
+        if (parsed.value.object.get("workspaces")) |workspaces| {
+            if (workspaces == .object) {
+                if (workspaces.object.get(ws_root)) |ws| {
+                    if (ws == .object and hasFxLoginCredentialSource(ws.object)) {
+                        matched_ws_key = ws_root;
+                    }
+                }
+                if (matched_ws_key == null) {
+                    const normalized = normalizeWorkspaceRoot(ws_root);
+                    if (!std.mem.eql(u8, normalized, ws_root)) {
+                        if (workspaces.object.get(normalized)) |ws| {
+                            if (ws == .object and hasFxLoginCredentialSource(ws.object)) {
+                                matched_ws_key = normalized;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!top_matches and matched_ws_key == null) return false;
+
     var store = try settings_store.Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
     var outcome = try store.applyUserPatch(alloc, .{
         .clear_credential_source = true,
         .clear_credential_source_if = .fx_login,
+        .clear_workspace_credential_source_root = matched_ws_key,
     });
     defer outcome.deinit(alloc);
     return outcome == .committed;
+}
+
+fn hasFxLoginCredentialSource(object: std.json.ObjectMap) bool {
+    const existing = object.get("credential_source") orelse return false;
+    return existing == .string and std.mem.eql(u8, existing.string, @tagName(types.CredentialSource.fx_login));
 }
 
 /// Returns whether `workspaces[workspace_root]` in the current user's
@@ -2395,14 +2531,21 @@ fn mergeProfileSettingsFromValue(
 }
 
 pub fn loadStartupStatusSettingsFromPaths(alloc: Allocator, paths: Paths) !StartupStatusSettings {
-    return loadStartupStatusSettingsFromPathsFast(alloc, paths) catch |err| switch (err) {
+    var status = loadStartupStatusSettingsFromPathsFast(alloc, paths) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            var settings = try loadMergedSettingsFromPaths(alloc, paths);
-            defer settings.deinit(alloc);
-            return startupStatusSettingsFromSettings(alloc, settings);
+        else => blk: {
+            var detailed = try loadMergedSettingsDetailedFor(alloc, paths.home_dir, paths.workspace_root, .chosen_by_caller);
+            defer detailed.deinit(alloc);
+            break :blk try startupStatusSettingsFromSettings(alloc, detailed.settings);
         },
     };
+    if (status.permission_mode == .yolo) {
+        errdefer status.deinit(alloc);
+        var detailed = try loadMergedSettingsDetailedFor(alloc, paths.home_dir, paths.workspace_root, .chosen_by_caller);
+        defer detailed.deinit(alloc);
+        status.permission_mode = detailed.settings.permission_mode;
+    }
+    return status;
 }
 
 fn loadStartupStatusSettingsFromPathsFast(alloc: Allocator, paths: Paths) !StartupStatusSettings {
@@ -7883,6 +8026,198 @@ test "credential_source precedence, partial recovery, conditional clear, and cro
     }
 }
 
+test "clearSavedGatewayFxLoginSourceForWorkspace clears only matching fx_login entries" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "other");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const other_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "other");
+    defer alloc.free(other_root);
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    // Top-level stored_key + active workspace fx_login + other workspace stored_key:
+    // clears only the active workspace entry.
+    const active_only = try alloc.print(
+        "{{\"credential_source\":\"stored_key\",\"workspaces\":{{\"{s}\":{{\"credential_source\":\"fx_login\"}},\"{s}\":{{\"credential_source\":\"stored_key\"}}}}}}\n",
+        .{ workspace_root, other_root },
+    );
+    defer alloc.free(active_only);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", active_only);
+    try std.testing.expect(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, workspace_root));
+    {
+        const bytes = try readSettingsBytesForTest(alloc, home_root);
+        defer alloc.free(bytes);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("stored_key", parsed.value.object.get("credential_source").?.string);
+        const workspaces = parsed.value.object.get("workspaces").?.object;
+        try std.testing.expect(!workspaces.get(workspace_root).?.object.contains("credential_source"));
+        try std.testing.expectEqualStrings("stored_key", workspaces.get(other_root).?.object.get("credential_source").?.string);
+    }
+
+    // Top-level fx_login + active workspace fx_login: clears both, including with a trailing slash.
+    const both = try alloc.print(
+        "{{\"credential_source\":\"fx_login\",\"workspaces\":{{\"{s}\":{{\"credential_source\":\"fx_login\"}}}}}}\n",
+        .{workspace_root},
+    );
+    defer alloc.free(both);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", both);
+    const trailing = try alloc.print("{s}/", .{workspace_root});
+    defer alloc.free(trailing);
+    try std.testing.expect(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, trailing));
+    {
+        const bytes = try readSettingsBytesForTest(alloc, home_root);
+        defer alloc.free(bytes);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.contains("credential_source"));
+        const workspaces = parsed.value.object.get("workspaces").?.object;
+        try std.testing.expect(!workspaces.get(workspace_root).?.object.contains("credential_source"));
+    }
+
+    // Top-level stored_key + active workspace stored_key: returns false without touching the file or lock.
+    tmp.dir.deleteFile(io, "home/.fx/settings.lock") catch |err| if (err != error.FileNotFound) return err;
+    const unchanged = try alloc.print(
+        "{{\"credential_source\":\"stored_key\",\"workspaces\":{{\"{s}\":{{\"credential_source\":\"stored_key\"}}}}}}\n",
+        .{workspace_root},
+    );
+    defer alloc.free(unchanged);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", unchanged);
+    try std.testing.expect(!(try clearSavedGatewayFxLoginSourceForWorkspace(alloc, workspace_root)));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "home/.fx/settings.lock", .{}));
+    const after_bytes = try readSettingsBytesForTest(alloc, home_root);
+    defer alloc.free(after_bytes);
+    try std.testing.expectEqualStrings(unchanged, after_bytes);
+}
+
+test "full-access permission_mode drops on cross-scope permission failure or plural permissions" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const home = try TestHome.install(alloc, home_root);
+    defer home.deinit();
+
+    // Global invalid permission + workspace yolo -> dropped to null (default auto).
+    {
+        const text = try alloc.print(
+            "{{\"permission\":\"bad\",\"workspaces\":{{\"{s}\":{{\"permission_mode\":\"yolo\"}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(ConfigSource.compiled_default, detailed.sources.permission_mode);
+        try std.testing.expect(hasUserDiagnosticKey(detailed.diagnostics, "permission"));
+    }
+
+    // Global yolo + workspace invalid permission -> dropped to null (default auto).
+    {
+        const text = try alloc.print(
+            "{{\"permission_mode\":\"yolo\",\"workspaces\":{{\"{s}\":{{\"permission\":\"bad\"}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(ConfigSource.compiled_default, detailed.sources.permission_mode);
+    }
+
+    // Global invalid permission + workspace restrictive ask -> ask stays intact.
+    {
+        const text = try alloc.print(
+            "{{\"permission\":\"bad\",\"workspaces\":{{\"{s}\":{{\"permission_mode\":\"ask\"}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .ask), detailed.settings.permission_mode);
+    }
+
+    // Global plural permissions + yolo or full-access -> emits diagnostic and drops permission_mode.
+    for ([_][]const u8{ "yolo", "full-access" }) |mode_word| {
+        const text = try alloc.print(
+            "{{\"permissions\":{{\"deny\":[\"shell\"]}},\"permission_mode\":\"{s}\"}}\n",
+            .{mode_word},
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(ConfigSource.compiled_default, detailed.sources.permission_mode);
+        try std.testing.expect(hasUserDiagnosticKey(detailed.diagnostics, "permissions"));
+    }
+
+    // Global plural permissions + workspace yolo -> emits diagnostic and drops permission_mode.
+    {
+        const text = try alloc.print(
+            "{{\"permissions\":\"bad\",\"workspaces\":{{\"{s}\":{{\"permission_mode\":\"yolo\"}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expect(hasUserDiagnosticKey(detailed.diagnostics, "permissions"));
+    }
+
+    // Global yolo + workspace plural permissions -> emits workspace diagnostic and drops permission_mode.
+    {
+        const text = try alloc.print(
+            "{{\"permission_mode\":\"yolo\",\"workspaces\":{{\"{s}\":{{\"permissions\":{{\"deny\":[\"shell\"]}}}}}}}}\n",
+            .{workspace_root},
+        );
+        defer alloc.free(text);
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", text);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        const expected_key = try alloc.print("workspaces.{s}.permissions", .{workspace_root});
+        defer alloc.free(expected_key);
+        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expect(hasUserDiagnosticKey(detailed.diagnostics, expected_key));
+    }
+
+    // Global valid permission + yolo -> keeps full-access.
+    {
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission\":{\"bash\":\"allow\"},\"permission_mode\":\"yolo\"}\n");
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), detailed.settings.permission_mode);
+        try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+    }
+
+    // Global plural permissions without yolo -> leaves non-yolo config unaffected.
+    {
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permissions\":{\"deny\":[\"shell\"]}}\n");
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(?types.PermissionMode, null), detailed.settings.permission_mode);
+        try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+    }
+}
+
 const settings_partial_recovery_buffer_bytes = 2048;
 
 fn fuzzSettingsPartialRecovery(_: void, smith: *std.testing.Smith) !void {
@@ -7934,9 +8269,11 @@ fn fuzzSettingsPartialRecovery(_: void, smith: *std.testing.Smith) !void {
         else => {},
     };
     if (parsed.value == .object) {
+        var workspace_object: ?std.json.ObjectMap = null;
         if (parsed.value.object.get("workspaces")) |workspaces| {
             if (workspaces == .object) {
                 if (workspaces.object.get("/workspace")) |workspace| {
+                    if (workspace == .object) workspace_object = workspace.object;
                     mergeDetailedSettingsLayer(alloc, &merge_state, workspace, .profile, .user, .user_workspace, .local) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => {},
@@ -7944,6 +8281,7 @@ fn fuzzSettingsPartialRecovery(_: void, smith: *std.testing.Smith) !void {
                 }
             }
         }
+        try dropFullAccessOnPermissionFailure(alloc, &merge_state, parsed.value.object, workspace_object);
         try appendIgnoredProjectProfileSettingDiagnostics(alloc, &diagnostics, parsed.value);
     }
     if (credentialSourceForProvider(settings, .gateway)) |source| {

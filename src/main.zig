@@ -5741,6 +5741,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
         const process_args = argsFromRaw(raw_args);
         var threaded = std.Io.Threaded.init(processAllocator(), processIoOptions(process_args, environBlockFromRaw(raw_env)));
         io_mod.setIo(threaded.io());
+        enforceCanonicalFxHome(processAllocator());
         debug_trace.configureFromEnv(processAllocator(), ".");
         const code = upgrade_helpers.runCheckMode(raw_args);
         threaded.deinit();
@@ -5805,7 +5806,7 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
         try command_runner.runForegroundSessionBootstrap(cli_args);
         return;
     }
-    if (cli_args.len > 0 and isTopLevelHelp(cli_args)) {
+    if (cli_args.len > 0 and isTopLevelHelp(cli_args) and profile_paths.fxHomeRaw() == null) {
         try writeTopLevelHelpFast(raw_env);
         exitFast(0);
     }
@@ -5829,8 +5830,11 @@ fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
         exitFast(1);
     }
     // fx creates its own folder on first use, but opens the folder that holds
-    // it directly, so that one has to exist.
-    if (profile_paths.fxHomeParent()) |parent| createFolderPathRaw(parent);
+    // it directly, so that one has to exist. Skip pre-creating when the final
+    // segment itself is `..`, since every missing prefix would be traversed back out.
+    if (profile_paths.fxHomeParent()) |parent| {
+        if (!std.mem.eql(u8, profile_paths.rootName(), "..")) createFolderPathRaw(parent);
+    }
 }
 
 /// Rejects a symlinked `FX_HOME` that resolves to `HOME` or an ancestor of it.
@@ -5886,9 +5890,18 @@ test "FX_HOME is refused only when it is a file or a path through one" {
     }
 }
 
-/// Creates `path` and every folder above it that is missing. This runs before
-/// fx's I/O is set up, so it calls libc; a folder that already exists, or
-/// one fx can't create, is left for the first use to report.
+fn hasDotDotSegment(rest: []const u8) bool {
+    var it = std.mem.tokenizeScalar(u8, rest, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return true;
+    }
+    return false;
+}
+
+/// Creates `path` and every folder above it that is missing, stopping before
+/// creating a missing folder when a later `..` segment appears in `path`. This
+/// runs before fx's I/O is set up, so it calls libc; a folder that already
+/// exists, or one fx can't create, is left for the first use to report.
 fn createFolderPathRaw(path: []const u8) void {
     var buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
     if (path.len == 0 or path.len >= buffer.len) return;
@@ -5897,6 +5910,11 @@ fn createFolderPathRaw(path: []const u8) void {
         if (end != path.len and path[end] != '/') continue;
         @memcpy(buffer[0..end], path[0..end]);
         buffer[end] = 0;
+        if (hasDotDotSegment(path[end..]) and
+            std.c.faccessat(std.c.AT.FDCWD, @ptrCast(&buffer), std.c.F_OK, 0) != 0)
+        {
+            return;
+        }
         _ = std.c.mkdirat(std.c.AT.FDCWD, @ptrCast(&buffer), 0o755);
     }
 }
@@ -5913,6 +5931,32 @@ test "FX_HOME creates missing parent folders without replacing existing files" {
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "nested/profiles/keep", .data = "x" });
     createFolderPathRaw(parent);
     try tmp.dir.access(io_mod.getIo(), "nested/profiles/keep", .{});
+}
+
+test "FX_HOME parent creation skips missing folders followed by a parent segment" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    try tmp.dir.createDirPath(io, "mp");
+
+    const one_up = try alloc.print("{s}/mp/no_such/..", .{root});
+    defer alloc.free(one_up);
+    createFolderPathRaw(one_up);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "mp/no_such", .{}));
+
+    const two_up = try alloc.print("{s}/mp/no_such/a/../..", .{root});
+    defer alloc.free(two_up);
+    createFolderPathRaw(two_up);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "mp/no_such", .{}));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "mp/no_such/a", .{}));
+
+    const nested = try alloc.print("{s}/nested/profiles", .{root});
+    defer alloc.free(nested);
+    createFolderPathRaw(nested);
+    try tmp.dir.access(io, "nested/profiles", .{});
 }
 
 fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {
@@ -5968,7 +6012,7 @@ fn runNonBenchmark(raw_args: []const [*:0]const u8, raw_env: RawEnviron, cli_arg
 
     var early_threaded: ?std.Io.Threaded = null;
     defer if (early_threaded) |*threaded| threaded.deinit();
-    if (needsEarlyThreadedIo(cli_args)) {
+    if (needsEarlyThreadedIo(cli_args) or profile_paths.fxHomeRaw() != null) {
         const env_block = environBlockFromRaw(raw_env);
         const process_args = argsFromRaw(raw_args);
         early_threaded = std.Io.Threaded.init(alloc, processIoOptions(process_args, env_block));

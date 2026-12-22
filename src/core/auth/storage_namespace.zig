@@ -72,9 +72,11 @@ pub fn secretBackendFor(
 /// Active secret backend for this process.
 pub fn secretBackend() SecretBackend {
     if (comptime builtin.target.os.tag != .macos) return .profile_file;
+    const disable_switch = io_mod.getenv("FX_DISABLE_KEYCHAIN");
+    if (switchDisablesKeychain(disable_switch)) return .profile_file;
     return secretBackendFor(
         builtin.target.os.tag,
-        io_mod.getenv("FX_DISABLE_KEYCHAIN"),
+        disable_switch,
         isCustomFxHomeStack(),
     );
 }

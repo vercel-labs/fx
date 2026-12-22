@@ -127,8 +127,8 @@ pub const Call = struct {
 pub const CallError = error{ Cancelled, OutOfMemory };
 
 /// `overflow`: the provider refused the request as longer than the model's
-/// context window.
-pub const FailureReason = enum { transport, provider, overflow, tool_call, incomplete, truncated };
+/// context window. `unauthorized`: the provider rejected authentication.
+pub const FailureReason = enum { transport, provider, unauthorized, overflow, tool_call, incomplete, truncated };
 
 pub const Reply = union(enum) {
     /// Allocated with the `alloc` given to `send`.
@@ -252,6 +252,10 @@ pub const Summarizer = struct {
             .transport, .provider => {
                 trace.failure(self.trace_ctx, .summary_transport_failed, "model={s} offline={} {s}", .{ model_name, failure.offline, failure.detail });
                 if (failure.offline) return error.SummaryUnreachable;
+            },
+            .unauthorized => {
+                trace.failure(self.trace_ctx, .summary_transport_failed, "model={s} unauthorized=true {s}", .{ model_name, failure.detail });
+                return error.SummaryUnreachable;
             },
             .overflow => {
                 trace.failure(self.trace_ctx, .summary_too_long, "model={s} {s}", .{ model_name, failure.detail });
@@ -445,6 +449,35 @@ test "a summary request that never reached the provider ends the summary without
             try std.testing.expectEqual(@as(usize, 2), fake.calls);
         }
     }
+}
+
+test "an unauthorized summary request ends the summary without another model" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const prompt: summarize.Prompt = .{ .model = "openai/gpt-6.1-sol", .system = "s", .user = "u" };
+    const Unauthorized = struct {
+        calls: usize = 0,
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+        fn send(context: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.calls += 1;
+            if (self.calls > 1) return .{ .text = try alloc.dupe(u8, "summary") };
+            return .{ .failed = .{ .reason = .unauthorized, .detail = try alloc.dupe(u8, "kind=unauthorized") } };
+        }
+    };
+    var fake: Unauthorized = .{};
+    var summarizer: Summarizer = .{ .caller = .{
+        .context = &fake,
+        .vtable = &.{ .capabilities = Unauthorized.capabilities, .send = Unauthorized.send },
+        .model = prompt.model,
+        .provider = .gateway,
+        .credential_source = null,
+    }, .cancel_flag = &cancel, .trace_ctx = .{} };
+    const summary_model = summarizer.model();
+    try std.testing.expectError(error.SummaryUnreachable, summary_model.summarize_fn(summary_model.context, std.testing.allocator, prompt));
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqual(@as(?[]const u8, null), summarizer.fallback_used);
 }
 
 /// Turns large enough that a smaller request still holds part of them.

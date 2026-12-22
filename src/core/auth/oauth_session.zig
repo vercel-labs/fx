@@ -657,6 +657,9 @@ const credentials_dir_name = "credentials";
 const login_index_file_name = "logins.json";
 const login_index_lock_name = "logins.lock";
 const old_record_ended_file_name = "auth-ended";
+/// Marker contents written when a v2 fx login is retired after a terminal
+/// refresh refusal. Distinct from the 64-hex legacy `auth.json` digest.
+const v2_ended_marker = "v2\n";
 /// Where a rebuild keeps the bytes of an index fx could not parse.
 const login_index_unreadable_name = "logins.json.unreadable";
 const json_suffix = ".json";
@@ -1172,19 +1175,93 @@ fn writeOldRecordEndedMarker(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, sess
     try io_mod.durableReplaceVerified(alloc, fx_dir, old_record_ended_file_name, &line);
 }
 
+fn writeV2EndedMarker(alloc: Allocator, fx_dir: *io_mod.VerifiedDir) !void {
+    var buf: [65 + v2_ended_marker.len]u8 = undefined;
+    if (readEndedMarker(fx_dir.dir)) |existing| {
+        const first = firstEndedMarkerLine(existing.slice());
+        if (isHexDigest64(first)) {
+            @memcpy(buf[0..64], first);
+            buf[64] = '\n';
+            @memcpy(buf[65..][0..v2_ended_marker.len], v2_ended_marker);
+            try io_mod.durableReplaceVerified(alloc, fx_dir, old_record_ended_file_name, &buf);
+            return;
+        }
+    }
+    try io_mod.durableReplaceVerified(alloc, fx_dir, old_record_ended_file_name, v2_ended_marker);
+}
+
+fn deleteEndedMarkerInDir(fx_dir: std.Io.Dir) void {
+    fx_dir.deleteFile(io_mod.getIo(), old_record_ended_file_name) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => debug_trace.logf("auth", "ended marker delete failed err={s}", .{@errorName(err)}),
+    };
+}
+
+const EndedMarkerBytes = struct {
+    buf: [128]u8 = undefined,
+    len: usize = 0,
+    fn slice(self: *const @This()) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+fn readEndedMarker(fx_dir: std.Io.Dir) ?EndedMarkerBytes {
+    var file = io_mod.openExistingReadOnlyRegularFile(fx_dir, old_record_ended_file_name, .no_follow) catch return null;
+    defer file.close(io_mod.getIo());
+    const stat = file.stat(io_mod.getIo()) catch return null;
+    if (stat.kind != .file or stat.nlink != 1) return null;
+    var reader_buf: [128]u8 = undefined;
+    var reader = file.reader(io_mod.getIo(), &reader_buf);
+    var out: EndedMarkerBytes = .{};
+    const n = reader.interface.readSliceShort(&out.buf) catch return null;
+    if (n == out.buf.len) return null;
+    out.len = n;
+    return out;
+}
+
+fn firstEndedMarkerLine(raw: []const u8) []const u8 {
+    const end = std.mem.findScalar(u8, raw, '\n') orelse raw.len;
+    return std.mem.trim(u8, raw[0..end], " \t\r");
+}
+
+fn isHexDigest64(bytes: []const u8) bool {
+    if (bytes.len != 64) return false;
+    for (bytes) |b| {
+        if (!((b >= '0' and b <= '9') or (b >= 'a' and b <= 'f'))) return false;
+    }
+    return true;
+}
+
+fn isV2EndedMarkerPresent(fx_dir: std.Io.Dir) bool {
+    const marker = readEndedMarker(fx_dir) orelse return false;
+    const raw = marker.slice();
+    return std.mem.eql(u8, raw, v2_ended_marker) or std.mem.endsWith(u8, raw, "\n" ++ v2_ended_marker);
+}
+
+/// Whether a retired v2 fx login wrote the v2 ended marker in the existing
+/// profile folder. Never creates or changes permissions on the folder.
+pub fn v2EndedMarkerPresent() bool {
+    if (comptime host_target.is_wasm or without_login_store) return false;
+    var fx_dir = (openExistingNativeFxDir(false) catch return false) orelse return false;
+    defer fx_dir.close();
+    return isV2EndedMarkerPresent(fx_dir.dir);
+}
+
+/// Removes any `auth-ended` marker from the existing profile folder. Never
+/// creates or changes permissions on the folder.
+pub fn clearEndedMarker() void {
+    if (comptime host_target.is_wasm or without_login_store) return;
+    var fx_dir = (openExistingNativeFxDir(false) catch return) orelse return;
+    defer fx_dir.close();
+    deleteEndedMarkerInDir(fx_dir.dir);
+}
+
 fn isOldRecordEnded(session: Session) bool {
     var fx_dir = (openExistingNativeFxDir(false) catch return false) orelse return false;
     defer fx_dir.close();
-    var file = fx_dir.dir.openFile(io_mod.getIo(), old_record_ended_file_name, .{ .follow_symlinks = false }) catch return false;
-    defer file.close(io_mod.getIo());
-    var reader_buf: [128]u8 = undefined;
-    var reader = file.reader(io_mod.getIo(), &reader_buf);
-    var raw: [128]u8 = undefined;
-    const n = reader.interface.readSliceShort(&raw) catch return false;
-    if (n == raw.len) return false;
-    const trimmed = std.mem.trim(u8, raw[0..n], " \t\r\n");
+    const marker = readEndedMarker(fx_dir.dir) orelse return false;
     const expected = oldRecordDigest(session);
-    return std.mem.eql(u8, trimmed, &expected);
+    return std.mem.eql(u8, firstEndedMarkerLine(marker.slice()), &expected);
 }
 
 /// Whether the old record holds a login of `key`, by its team id or the slug
@@ -1322,9 +1399,10 @@ const LoginStore = struct {
     }
 
     fn lockIndexWith(self: *LoginStore, budget: LockBudget) !io_mod.TimedAdvisoryLock {
+        const attempt_started = io_mod.awakeMilliTimestamp();
         if (budget.isCancelled()) {
             if (budget.wait_ms > 0) sign_in_trace.record(.lock_wait, true, "lock=index outcome=Cancelled waited_ms={d} limit_ms={d}", .{
-                io_mod.awakeMilliTimestamp() -| budget.started,
+                io_mod.awakeMilliTimestamp() -| attempt_started,
                 budget.wait_ms,
             });
             return error.Cancelled;
@@ -1336,12 +1414,12 @@ const LoginStore = struct {
         }, "auth", "fx login index", budget.cancel_flag) catch |err| {
             if (budget.wait_ms > 0) sign_in_trace.record(.lock_wait, true, "lock=index outcome={s} waited_ms={d} limit_ms={d}", .{
                 if (err == error.LockBusy) "given_up" else @errorName(err),
-                io_mod.awakeMilliTimestamp() -| budget.started,
+                io_mod.awakeMilliTimestamp() -| attempt_started,
                 budget.wait_ms,
             });
             return err;
         };
-        if (budget.wait_ms > 0) sign_in_trace.record(.lock_wait, false, "lock=index outcome=taken waited_ms={d}", .{taken.stamp_ms -| budget.started});
+        if (budget.wait_ms > 0) sign_in_trace.record(.lock_wait, false, "lock=index outcome=taken waited_ms={d}", .{taken.stamp_ms -| attempt_started});
         return taken.lock;
     }
 
@@ -1352,9 +1430,10 @@ const LoginStore = struct {
     fn lockCredentialWith(self: *LoginStore, id: []const u8, budget: LockBudget) !leased_lock.Taken {
         // The old record's lock is `auth.lock` (`lockOldRecord`).
         if (login_store.namesOldRecord(id)) return error.InvalidCredentialId;
+        const attempt_started = io_mod.awakeMilliTimestamp();
         if (budget.isCancelled()) {
             if (budget.wait_ms > 0) sign_in_trace.record(.lock_wait, true, "lock=credential outcome=Cancelled waited_ms={d} limit_ms={d}", .{
-                io_mod.awakeMilliTimestamp() -| budget.started,
+                io_mod.awakeMilliTimestamp() -| attempt_started,
                 budget.wait_ms,
             });
             return error.Cancelled;
@@ -1369,12 +1448,12 @@ const LoginStore = struct {
         }, "auth", "fx login", budget.cancel_flag) catch |err| {
             if (budget.wait_ms > 0) sign_in_trace.record(.lock_wait, true, "lock=credential outcome={s} waited_ms={d} limit_ms={d}", .{
                 if (err == error.LockBusy) "given_up" else @errorName(err),
-                io_mod.awakeMilliTimestamp() -| budget.started,
+                io_mod.awakeMilliTimestamp() -| attempt_started,
                 budget.wait_ms,
             });
             return err;
         };
-        if (budget.wait_ms > 0) sign_in_trace.record(.lock_wait, false, "lock=credential outcome=taken waited_ms={d}", .{taken.stamp_ms -| budget.started});
+        if (budget.wait_ms > 0) sign_in_trace.record(.lock_wait, false, "lock=credential outcome=taken waited_ms={d}", .{taken.stamp_ms -| attempt_started});
         return taken;
     }
 
@@ -1390,7 +1469,7 @@ const LoginStore = struct {
     fn readIndexBytes(self: *LoginStore, alloc: Allocator) !?[]u8 {
         var current = (try session_presence.openCurrent(self.fx_dir.dir, login_index_file_name)) orelse return null;
         defer current.file.close(io_mod.getIo());
-        if (current.stat.kind != .file or current.stat.nlink != 1) return error.InsecureAuthFile;
+        if (current.stat.kind != .file or current.stat.nlink != 1 or current.stat.permissions.toMode() & 0o077 != 0) return error.InsecureAuthFile;
         if (current.stat.size > login_store.max_index_bytes) return error.LoginIndexTooLarge;
         // `readFileToEnd` refuses a file of exactly its limit.
         return try io_mod.readFileToEnd(alloc, &current.file, login_store.max_index_bytes + 1);
@@ -1477,12 +1556,23 @@ const LoginStore = struct {
     }
 
     /// The entry filed under exactly `key`, listed or not; null when none.
+    /// Rejects entries whose `account_id` disagrees with `key`'s account prefix.
     /// The caller owns it.
     fn readEntry(self: *LoginStore, alloc: Allocator, key: []const u8) !?login_store.Entry {
+        var entry = (try self.readEntryUnchecked(alloc, key)) orelse return null;
+        if (login_store.hasAccount(key) and accountIdsConflict(entry.account_id, keyAccountPrefix(key))) {
+            entry.deinit(alloc);
+            debug_trace.logf("auth", "login entry load failed step=account_mismatch", .{});
+            return error.InvalidAuthSession;
+        }
+        return entry;
+    }
+
+    fn readEntryUnchecked(self: *LoginStore, alloc: Allocator, key: []const u8) !?login_store.Entry {
         const name = StoreName.of(key, json_suffix);
         var current = (try session_presence.openCurrent(self.logins_dir.dir, name.slice())) orelse return null;
         defer current.file.close(io_mod.getIo());
-        if (current.stat.kind != .file or current.stat.nlink != 1) return error.InsecureAuthFile;
+        if (current.stat.kind != .file or current.stat.nlink != 1 or current.stat.permissions.toMode() & 0o077 != 0) return error.InsecureAuthFile;
         if (current.stat.size > login_store.max_entry_bytes) return error.StreamTooLong;
         // `readFileToEnd` refuses a file of exactly its limit (J-18).
         const bytes = try io_mod.readFileToEnd(alloc, &current.file, login_store.max_entry_bytes + 1);
@@ -1585,6 +1675,33 @@ const LoginStore = struct {
         if (!sameTokens(written, session)) return error.LoginCredentialNotSaved;
     }
 
+    /// Deletes credential `id` unless `expected_account_id` is non-null and a
+    /// readable credential at `id` belongs to a different account.
+    fn deleteCredentialIfAccountMatches(
+        self: *LoginStore,
+        alloc: Allocator,
+        id: []const u8,
+        expected_account_id: ?[]const u8,
+    ) !bool {
+        if (login_store.namesOldRecord(id)) return false;
+        if (expected_account_id != null) {
+            const maybe_existing = self.readCredential(alloc, id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Missing or unreadable credentials must still be removable on cleanup.
+                else => null,
+            };
+            if (maybe_existing) |existing| {
+                var owned = existing;
+                defer owned.deinit(alloc);
+                if (accountIdsConflict(owned.account_id, expected_account_id)) {
+                    debug_trace.logf("auth", "credential delete skipped reason=account_mismatch", .{});
+                    return false;
+                }
+            }
+        }
+        return self.deleteCredential(alloc, id);
+    }
+
     /// Deletes credential `id`. The old record goes only by a sign-out under
     /// its own lock (`KeyMutation.delete`), so it stays here.
     fn deleteCredential(self: *LoginStore, alloc: Allocator, id: []const u8) !bool {
@@ -1644,6 +1761,10 @@ const LoginStore = struct {
         }
         var session = (try self.readCredential(alloc, entry.credential)) orelse return null;
         errdefer session.deinit(alloc);
+        if (!login_store.namesOldRecord(entry.credential) and accountIdsConflict(entry.account_id, session.account_id)) {
+            debug_trace.logf("auth", "login credential load failed step=account_mismatch", .{});
+            return error.InvalidAuthSession;
+        }
         try applyEntryMetadata(alloc, &session, entry);
         return session;
     }
@@ -1676,7 +1797,7 @@ const LoginStore = struct {
         make_last: bool,
         replaced: ?[]const u8,
         expected_credential: ?[]const u8,
-    ) !?login_store.CredentialBuffer {
+    ) !?OrphanCredential {
         return self.fileEntryWithPin(alloc, key, entry, make_last, replaced, replaced orelse key, expected_credential);
     }
 
@@ -1689,7 +1810,7 @@ const LoginStore = struct {
         replaced: ?[]const u8,
         pinned_key: []const u8,
         expected_credential: ?[]const u8,
-    ) !?login_store.CredentialBuffer {
+    ) !?OrphanCredential {
         if (!login_store.validKey(key)) return error.InvalidLoginKey;
         var lock = try self.lockIndex();
         defer lock.release();
@@ -1710,17 +1831,29 @@ const LoginStore = struct {
         const next_count = index.keys.items.len - @intFromBool(replaced_present) - @intFromBool(index.contains(key)) + 1;
         if (next_count > login_store.max_index_keys) return error.TooManyLogins;
 
-        var previous: ?login_store.CredentialBuffer = null;
-        if (try self.entryCredential(alloc, key)) |prev| {
-            if (!login_store.namesOldRecord(prev.slice()) and !std.mem.eql(u8, prev.slice(), entry.credential)) {
-                previous = prev;
+        var previous: ?OrphanCredential = null;
+        if (self.readEntryUnchecked(alloc, key) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Missing or unreadable prior entry has no account to compare or credential to orphan.
+            else => null,
+        }) |existing| {
+            var owned_existing = existing;
+            defer owned_existing.deinit(alloc);
+            if (accountIdsConflict(owned_existing.account_id, entry.account_id)) {
+                debug_trace.logf("auth", "login entry save refused reason=account_mismatch", .{});
+                return error.SessionChanged;
             }
+            previous = orphanFromEntry(owned_existing, key, entry.credential);
         }
         if (previous == null) if (replaced) |old| if (!replaced_same) {
-            if (try self.entryCredential(alloc, old)) |prev| {
-                if (!login_store.namesOldRecord(prev.slice()) and !std.mem.eql(u8, prev.slice(), entry.credential)) {
-                    previous = prev;
-                }
+            if (self.readEntry(alloc, old) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Missing or unreadable replaced entry yields no orphan credential to drop.
+                else => null,
+            }) |old_entry| {
+                var owned_old = old_entry;
+                defer owned_old.deinit(alloc);
+                previous = orphanFromEntry(owned_old, old, entry.credential);
             }
         };
 
@@ -1734,7 +1867,7 @@ const LoginStore = struct {
         };
 
         if (previous) |*prev| {
-            if (try self.credentialNamedInIndex(alloc, &index, prev.slice())) {
+            if (try self.credentialNamedInIndex(alloc, &index, prev.id.slice())) {
                 return null;
             }
         }
@@ -1750,7 +1883,7 @@ const LoginStore = struct {
     /// but another unreadable entry may still name it; `.not_removed` when
     /// `key` is absent or moved to another credential. Propagates `readEntry`
     /// errors for `key`.
-    fn unfileLogin(self: *LoginStore, alloc: Allocator, key: []const u8, credential: []const u8) !UnfileResult {
+    fn unfileLogin(self: *LoginStore, alloc: Allocator, key: []const u8, credential: []const u8, entry_delete_failed: ?*bool) !UnfileResult {
         var lock = try self.lockIndex();
         defer lock.release();
         var own = (try self.readEntry(alloc, key)) orelse return .not_removed;
@@ -1781,22 +1914,14 @@ const LoginStore = struct {
         }
         for (gone.items) |listed| try index.remove(alloc, listed);
         try self.writeIndex(alloc, &index);
-        for (gone.items) |listed| _ = try self.deleteEntry(listed);
+        for (gone.items) |listed| {
+            _ = self.deleteEntry(listed) catch |err| {
+                debug_trace.logf("auth", "fx login delete local_cleanup_failed step=entry err={s}", .{@errorName(err)});
+                if (entry_delete_failed) |flag| flag.* = true;
+            };
+        }
         if (gone.items.len > 1) debug_trace.logf("auth", "sign-out dropped team entries count={d} reason=same_credential", .{gone.items.len - 1});
         return if (unused) .removed_unused else .removed_still_used;
-    }
-
-    /// The credential the entry filed under `key` names, or null when it has
-    /// none that fx can read.
-    fn entryCredential(self: *LoginStore, alloc: Allocator, key: []const u8) Allocator.Error!?login_store.CredentialBuffer {
-        var entry = (self.readEntry(alloc, key) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return null,
-        }) orelse return null;
-        defer entry.deinit(alloc);
-        var credential: login_store.CredentialBuffer = .{};
-        credential.set(entry.credential) catch return null;
-        return credential;
     }
 
     /// Whether a listed entry names credential `id`. Acquires `logins.lock` so
@@ -1844,7 +1969,7 @@ const LoginStore = struct {
     /// Removes credential `id` under its lock when no listed entry names it
     /// any more. The login that replaced it is saved either way, so a busy
     /// lock or a failed read or delete keeps the file, and the trace says so.
-    fn dropUnusedCredential(self: *LoginStore, alloc: Allocator, id: []const u8) Allocator.Error!void {
+    fn dropUnusedCredential(self: *LoginStore, alloc: Allocator, id: []const u8, expected_account_id: ?[]const u8) Allocator.Error!void {
         // The old record stays old fx's, named by an entry or not.
         if (login_store.namesOldRecord(id)) return;
         var taken = self.lockCredential(id) catch |err| {
@@ -1861,14 +1986,14 @@ const LoginStore = struct {
         };
         if (named) return;
         if (self.backend == .macos_keychain) restampOptional(taken.lock.file, &taken.stamp_ms);
-        _ = self.deleteCredential(alloc, id) catch |err| switch (err) {
+        const removed = self.deleteCredentialIfAccountMatches(alloc, id, expected_account_id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 debug_trace.logf("auth", "unused login credential kept reason=delete err={s}", .{@errorName(err)});
                 return;
             },
         };
-        debug_trace.logf("auth", "unused login credential removed", .{});
+        if (removed) debug_trace.logf("auth", "unused login credential removed", .{});
     }
 
     /// The key whose entry serves `key`: `key` itself when the index lists it;
@@ -2040,6 +2165,42 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
     return std.mem.eql(u8, left_bytes, right_bytes);
 }
 
+fn accountIdsConflict(left: ?[]const u8, right: ?[]const u8) bool {
+    const a = left orelse return false;
+    const b = right orelse return false;
+    return !std.mem.eql(u8, a, b);
+}
+
+fn keyAccountPrefix(key: []const u8) ?[]const u8 {
+    const split = std.mem.findScalar(u8, key, '.') orelse return null;
+    return key[0..split];
+}
+
+const OrphanCredential = struct {
+    id: login_store.CredentialBuffer,
+    account_id: ?login_store.CredentialBuffer = null,
+
+    fn accountId(self: *const OrphanCredential) ?[]const u8 {
+        return if (self.account_id) |*value| value.slice() else null;
+    }
+};
+
+fn orphanFromEntry(entry: login_store.Entry, key: []const u8, new_credential: []const u8) ?OrphanCredential {
+    if (login_store.namesOldRecord(entry.credential) or std.mem.eql(u8, entry.credential, new_credential)) return null;
+    var id: login_store.CredentialBuffer = .{};
+    id.set(entry.credential) catch return null;
+    var account_id: ?login_store.CredentialBuffer = null;
+    if (entry.account_id orelse keyAccountPrefix(key)) |account| {
+        var buf: login_store.CredentialBuffer = .{};
+        if (buf.set(account)) |_| {
+            account_id = buf;
+        } else |_| {
+            // Unrepresentable account id cannot be compared safely; leave unset.
+        }
+    }
+    return .{ .id = id, .account_id = account_id };
+}
+
 /// Whether the old one-login record may hold a login. It reads no secret, so
 /// a read path can ask it about once a second.
 fn oldRecordPresent() bool {
@@ -2166,25 +2327,46 @@ fn fileNewLoginWithCredential(
             };
         }
         if (trace_path) |tp| tp.setStore(credentials_dir_name, credential.slice(), json_suffix);
+        if (store.backend == .macos_keychain) restampOptional(taken.lock.file, &taken.stamp_ms);
+        var previous_credential: ?Session = store.readCredential(alloc, credential.slice()) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Absent or unreadable prior credentials leave no snapshot to compare or restore.
+            else => null,
+        };
+        defer if (previous_credential) |*prev| prev.deinit(alloc);
+        if (previous_credential) |existing| {
+            if (accountIdsConflict(existing.account_id, session.account_id)) {
+                debug_trace.logf("auth", "login credential save refused reason=account_mismatch", .{});
+                return error.SessionChanged;
+            }
+        }
         try store.writeCredentialWithLock(alloc, credential.slice(), session, taken.lock.file, &taken.stamp_ms);
         if (trace_path) |tp| tp.set(login_index_file_name);
         const prev = store.fileEntry(alloc, key.slice(), entryOf(session, credential.slice()), true, null, null) catch |err| {
-            // No entry names the credential just written, so its live
-            // tokens go with the failed sign-in (R4.8).
             const named = store.credentialNamed(alloc, credential.slice()) catch true;
-            if (!named) {
+            if (named) {
+                if (previous_credential) |prior| {
+                    if (store.backend == .macos_keychain) restampOptional(taken.lock.file, &taken.stamp_ms);
+                    store.writeCredentialWithLock(alloc, credential.slice(), prior, taken.lock.file, &taken.stamp_ms) catch |restore_err| {
+                        debug_trace.logf("auth", "previous login credential restore failed err={s}", .{@errorName(restore_err)});
+                    };
+                }
+            } else {
+                // No entry names the credential just written, so its live
+                // tokens go with the failed sign-in (R4.8).
                 if (store.backend == .macos_keychain) restampOptional(taken.lock.file, &taken.stamp_ms);
-                _ = store.deleteCredential(alloc, credential.slice()) catch |delete_err| {
+                _ = store.deleteCredentialIfAccountMatches(alloc, credential.slice(), session.account_id) catch |delete_err| {
                     debug_trace.logf("auth", "unfiled login credential kept err={s}", .{@errorName(delete_err)});
                 };
             }
             return err;
         };
+        deleteEndedMarkerInDir(store.fx_dir.dir);
         break :blk prev;
     };
     // The key's earlier login, now named by no entry, holds a live refresh
     // token: drop it after releasing `credential`'s lock (R4.8).
-    if (previous) |*old| if (!std.mem.eql(u8, old.slice(), credential.slice())) try store.dropUnusedCredential(alloc, old.slice());
+    if (previous) |*old| if (!std.mem.eql(u8, old.id.slice(), credential.slice())) try store.dropUnusedCredential(alloc, old.id.slice(), old.accountId());
     return .{
         .key = key,
         .replaced_shared_credential = replaced_shared,
@@ -2263,7 +2445,7 @@ const KeyMutation = struct {
     /// Unreferenced credentials replaced by `StoreMutation.save`, dropped by
     /// `StoreMutation.deinit` only after `hold` is released (not in
     /// `KeyMutation.deinit`, J-18).
-    pending_orphans: [2]?login_store.CredentialBuffer = .{ null, null },
+    pending_orphans: [2]?OrphanCredential = .{ null, null },
     /// Optional caller-owned binding updated on team picks and old-login checks.
     /// Null when the caller passed no binding (never points to stack storage).
     binding: ?*RouteBinding = null,
@@ -2440,6 +2622,10 @@ const KeyMutation = struct {
             .old_record => |*legacy| try legacy.load(alloc),
         }) orelse return null;
         errdefer session.deinit(alloc);
+        if (!login_store.namesOldRecord(entry.credential) and accountIdsConflict(entry.account_id, session.account_id)) {
+            debug_trace.logf("auth", "login credential load failed step=account_mismatch", .{});
+            return error.InvalidAuthSession;
+        }
         try applyEntryMetadata(alloc, &session, entry);
         return session;
     }
@@ -2453,19 +2639,58 @@ const KeyMutation = struct {
     /// process's, and only the sign-in's own entry with no team goes. Returns
     /// any previously filed credential that is now unreferenced so the caller
     /// drops it after releasing `self.hold` (`J-18`).
-    pub fn save(self: *KeyMutation, alloc: Allocator, session: Session) !?login_store.CredentialBuffer {
+    pub fn save(self: *KeyMutation, alloc: Allocator, session: Session) !?OrphanCredential {
         const key = try sessionKey(session);
+        if (!std.mem.eql(u8, key.slice(), self.key.slice()) and
+            login_store.isGrantId(self.credential.slice()) and
+            !login_store.namesNoTeam(self.key.slice()))
+        {
+            return error.SessionChanged;
+        }
         self.restamp();
+        // Verify the pinned entry still names `self.credential` before writing
+        // tokens so a stale/swung entry never gets overwritten on disk.
+        {
+            var idx_lock = try self.store.lockIndex();
+            defer idx_lock.release();
+            var pinned = (try self.store.readEntry(alloc, self.key.slice())) orelse return error.LoginCredentialNotSaved;
+            defer pinned.deinit(alloc);
+            if (!std.mem.eql(u8, pinned.credential, self.credential.slice())) return error.SessionChanged;
+        }
+        var previous_session: ?Session = null;
+        defer if (previous_session) |*prev| prev.deinit(alloc);
+        var wrote_tokens = false;
+        errdefer if (wrote_tokens) {
+            if (previous_session) |prev| switch (self.hold) {
+                .credential => |*held| {
+                    if (self.store.backend == .macos_keychain) restampOptional(held.lock.file, &held.stamp_ms);
+                    self.store.writeCredentialWithLock(alloc, self.credential.slice(), prev, held.lock.file, &held.stamp_ms) catch |restore_err| {
+                        debug_trace.logf("auth", "login credential restore after save failure failed err={s}", .{@errorName(restore_err)});
+                    };
+                },
+                .old_record => |*legacy| {
+                    saveOldRecordTokens(alloc, legacy, prev, prev) catch |restore_err| {
+                        debug_trace.logf("auth", "old login restore after save failure failed err={s}", .{@errorName(restore_err)});
+                    };
+                },
+            };
+        };
         switch (self.hold) {
             .credential => |*held| {
-                var current = (try self.store.readCredential(alloc, self.credential.slice())) orelse return error.LoginCredentialNotSaved;
-                defer current.deinit(alloc);
-                if (!sameTokens(current, session)) try self.store.writeCredentialWithLock(alloc, self.credential.slice(), session, held.lock.file, &held.stamp_ms);
+                const current = (try self.store.readCredential(alloc, self.credential.slice())) orelse return error.LoginCredentialNotSaved;
+                previous_session = current;
+                if (!sameTokens(current, session)) {
+                    try self.store.writeCredentialWithLock(alloc, self.credential.slice(), session, held.lock.file, &held.stamp_ms);
+                    wrote_tokens = true;
+                }
             },
             .old_record => |*legacy| {
-                var record = (try legacy.load(alloc)) orelse return error.LoginCredentialNotSaved;
-                defer record.deinit(alloc);
-                if (!sameTokens(record, session)) try saveOldRecordTokens(alloc, legacy, record, session);
+                const record = (try legacy.load(alloc)) orelse return error.LoginCredentialNotSaved;
+                previous_session = record;
+                if (!sameTokens(record, session)) {
+                    try saveOldRecordTokens(alloc, legacy, record, session);
+                    wrote_tokens = true;
+                }
             },
         }
         if (std.mem.eql(u8, key.slice(), self.key.slice())) {
@@ -2510,17 +2735,19 @@ const KeyMutation = struct {
     /// did before the login store.
     pub fn delete(self: *KeyMutation, alloc: Allocator) !DeleteResult {
         var result: DeleteResult = .{};
-        const unfiled: LoginStore.UnfileResult = self.store.unfileLogin(alloc, self.key.slice(), self.credential.slice()) catch |err| blk: {
+        var entry_delete_failed = false;
+        const unfiled: LoginStore.UnfileResult = self.store.unfileLogin(alloc, self.key.slice(), self.credential.slice(), &entry_delete_failed) catch |err| blk: {
             debug_trace.logf("auth", "fx login delete local_cleanup_failed step=unfile err={s}", .{@errorName(err)});
             sign_in_trace.record(.sign_in, true, "outcome=local_cleanup_failed step=unfile err={s}", .{@errorName(err)});
             result.local_cleanup_failed = true;
             break :blk .not_removed;
         };
+        if (entry_delete_failed) result.local_cleanup_failed = true;
         result.session_deleted = unfiled != .not_removed;
         if (unfiled == .removed_unused) switch (self.hold) {
             .credential => {
                 self.restamp();
-                _ = self.store.deleteCredential(alloc, self.credential.slice()) catch |err| {
+                _ = self.store.deleteCredentialIfAccountMatches(alloc, self.credential.slice(), keyAccountPrefix(self.key.slice())) catch |err| {
                     debug_trace.logf("auth", "fx login delete local_cleanup_failed step=credential err={s}", .{@errorName(err)});
                     sign_in_trace.record(.sign_in, true, "outcome=local_cleanup_failed step=credential err={s}", .{@errorName(err)});
                     result.local_cleanup_failed = true;
@@ -2582,6 +2809,7 @@ const DisabledMutation = struct {
         return false;
     }
     pub fn markEnded(_: *DisabledMutation, _: Allocator) !void {}
+    pub fn markV2Ended(_: *DisabledMutation, _: Allocator) !void {}
     pub fn useOldLogin(_: *DisabledMutation, _: Allocator, _: *Session, _: OldLoginCheck) Allocator.Error!void {}
     pub fn delete(_: *DisabledMutation, _: Allocator) !DeleteResult {
         return .{};
@@ -2598,8 +2826,8 @@ const DisabledMutation = struct {
 /// name the old record for the record's team and the picked one, which
 /// becomes the last key and this process's; no token is copied
 /// (`LoginPerTeam.tla` `NoSilentMove`, `NoSpentRefresh`, `OldLoginKept`).
-fn saveOldRecordLogin(alloc: Allocator, legacy: *NativeMutation, session: Session) ![2]?login_store.CredentialBuffer {
-    var orphans: [2]?login_store.CredentialBuffer = .{ null, null };
+fn saveOldRecordLogin(alloc: Allocator, legacy: *NativeMutation, session: Session) ![2]?OrphanCredential {
+    var orphans: [2]?OrphanCredential = .{ null, null };
     var record = (try legacy.load(alloc)) orelse {
         try legacy.save(alloc, session);
         return orphans;
@@ -2634,10 +2862,10 @@ fn saveOldRecordLogin(alloc: Allocator, legacy: *NativeMutation, session: Sessio
     return orphans;
 }
 
-fn recordOrphan(slots: *[2]?login_store.CredentialBuffer, orphan: login_store.CredentialBuffer) void {
+fn recordOrphan(slots: *[2]?OrphanCredential, orphan: OrphanCredential) void {
     for (slots) |*slot| {
         if (slot.*) |*existing| {
-            if (std.mem.eql(u8, existing.slice(), orphan.slice())) return;
+            if (std.mem.eql(u8, existing.id.slice(), orphan.id.slice())) return;
         } else {
             slot.* = orphan;
             return;
@@ -2648,7 +2876,7 @@ fn recordOrphan(slots: *[2]?login_store.CredentialBuffer, orphan: login_store.Cr
 /// Drops credentials replaced during a `StoreMutation.save` only after the
 /// mutation's own credential/auth lock has been released (J-18). Kept `noinline`
 /// so normal `deinit` paths do not allocate the stack scratch buffer.
-noinline fn dropOrphanCredentials(orphans: [2]?login_store.CredentialBuffer) void {
+noinline fn dropOrphanCredentials(orphans: [2]?OrphanCredential) void {
     var scratch: [4096]u8 = undefined;
     var buffer_first: std.heap.BufferFirstAllocator = .init(&scratch, std.heap.page_allocator);
     const alloc = buffer_first.allocator();
@@ -2657,9 +2885,9 @@ noinline fn dropOrphanCredentials(orphans: [2]?login_store.CredentialBuffer) voi
         return;
     }) orelse return;
     defer store.close();
-    for (orphans) |maybe_orphan| {
-        const orphan = maybe_orphan orelse continue;
-        store.dropUnusedCredential(alloc, orphan.slice()) catch |err| {
+    for (&orphans) |*maybe_orphan| {
+        const orphan = if (maybe_orphan.*) |*value| value else continue;
+        store.dropUnusedCredential(alloc, orphan.id.slice(), orphan.accountId()) catch |err| {
             debug_trace.logf("auth", "unused login credential kept reason=drop err={s}", .{@errorName(err)});
         };
     }
@@ -2675,7 +2903,7 @@ const StoreMutation = union(enum) {
     old_record: NativeMutation,
 
     pub fn deinit(self: *StoreMutation) void {
-        const orphans: [2]?login_store.CredentialBuffer = switch (self.*) {
+        const orphans: [2]?OrphanCredential = switch (self.*) {
             .key => |*mutation| mutation.pending_orphans,
             .old_record => |*mutation| mutation.pending_orphans,
         };
@@ -2808,7 +3036,7 @@ const StoreMutation = union(enum) {
                         defer owned.deinit(alloc);
                         try writeOldRecordEndedMarker(alloc, &mutation.store.fx_dir, owned);
                     }
-                    _ = try mutation.store.unfileLogin(alloc, mutation.key.slice(), mutation.credential.slice());
+                    _ = try mutation.store.unfileLogin(alloc, mutation.key.slice(), mutation.credential.slice(), null);
                     debug_trace.logf("auth", "old login store entries unfiled; legacy auth.json preserved", .{});
                 },
                 .credential => {},
@@ -2821,6 +3049,18 @@ const StoreMutation = union(enum) {
                 }
                 debug_trace.logf("auth", "old login marked ended; legacy auth.json preserved", .{});
             },
+        }
+    }
+
+    /// Writes the v2 ended marker after retiring a v2 login on terminal refresh
+    /// refusal so unpinned resolution does not silently fall back to `stored_key`.
+    pub fn markV2Ended(self: *StoreMutation, alloc: Allocator) !void {
+        switch (self.*) {
+            .key => |*mutation| switch (mutation.hold) {
+                .credential => try writeV2EndedMarker(alloc, &mutation.store.fx_dir),
+                .old_record => {},
+            },
+            .old_record => {},
         }
     }
 
@@ -2878,7 +3118,7 @@ const NativeMutation = struct {
     authority: Authority = .unresolved,
     /// Unreferenced credentials replaced by `saveOldRecordLogin`, dropped by
     /// `StoreMutation.deinit` only after `lock` is released (`J-18`).
-    pending_orphans: [2]?login_store.CredentialBuffer = .{ null, null },
+    pending_orphans: [2]?OrphanCredential = .{ null, null },
     /// Optional caller-owned binding updated on team picks and old-login checks.
     /// Null when the caller passed no binding (never points to stack storage).
     binding: ?*RouteBinding = null,
@@ -3038,6 +3278,7 @@ const NativeMutation = struct {
                 result.local_cleanup_failed = true;
             },
         }
+        if (!result.local_cleanup_failed) deleteEndedMarkerInDir(self.fx_dir.dir);
         self.authority = .missing;
         return result;
     }
@@ -3167,6 +3408,8 @@ const HostMutation = struct {
     }
 
     pub fn markEnded(_: *HostMutation, _: Allocator) !void {}
+
+    pub fn markV2Ended(_: *HostMutation, _: Allocator) !void {}
 
     pub fn useOldLogin(_: *HostMutation, _: Allocator, _: *Session, _: OldLoginCheck) Allocator.Error!void {}
 
@@ -6909,7 +7152,7 @@ test "unfileLogin and fileEntry enforce credential pin, capacity with index.cont
     _ = try store.fileEntry(alloc, "acct_test_1.team_a", entryOf(login_a, "acct_test_1"), true, null, null);
 
     // unfileLogin with mismatched credential leaves the entry untouched and returns .not_removed.
-    try std.testing.expectEqual(LoginStore.UnfileResult.not_removed, try store.unfileLogin(alloc, "acct_test_1.team_a", "acct_other"));
+    try std.testing.expectEqual(LoginStore.UnfileResult.not_removed, try store.unfileLogin(alloc, "acct_test_1.team_a", "acct_other", null));
     try std.testing.expect(home.exists(".fx/" ++ logins_dir_name ++ "/acct_test_1.team_a.json"));
 
     // fileEntry with mismatched expected_credential fails with SessionChanged.
@@ -7433,4 +7676,344 @@ test "presenceWith returns unavailable when a v2 entry references a missing cred
 
     try home.tmp.dir.deleteFile(std.testing.io, ".fx/" ++ credentials_dir_name ++ "/acct_test_1.json");
     try std.testing.expectEqual(host_contract.SecretStorePresence.unavailable, presence());
+}
+
+test "account_id mismatch blocks entry load, credential load, KeyMutation.load, overwrite, and delete" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+
+    try std.testing.expect(accountIdsConflict("acct_a", "acct_b"));
+    try std.testing.expect(!accountIdsConflict("acct_a", "acct_a"));
+    try std.testing.expect(!accountIdsConflict(null, "acct_a"));
+    try std.testing.expect(!accountIdsConflict("acct_a", null));
+
+    var store = (try LoginStore.open(.create_if_missing)).?;
+    defer store.close();
+
+    var acct_a = try testLogin(alloc, "tok-a", "team_1", null, "acct_a");
+    defer acct_a.deinit(alloc);
+    try store.writeCredentialWithLock(alloc, "acct_a", acct_a, null, null);
+    _ = try store.fileEntry(alloc, "acct_a.team_1", entryOf(acct_a, "acct_a"), true, null, null);
+
+    // Entry key account prefix mismatch is rejected by readEntry.
+    try home.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/" ++ logins_dir_name ++ "/acct_b.team_1.json",
+        .data = "{\"version\":2,\"account_id\":\"acct_a\",\"team_id\":\"team_1\",\"credential\":\"acct_a\"}\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expectError(error.InvalidAuthSession, store.readEntry(alloc, "acct_b.team_1"));
+
+    // Entry-to-credential account mismatch is rejected by readLoginFromEntry and KeyMutation.load.
+    try home.tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/" ++ logins_dir_name ++ "/acct_c.team_1.json",
+        .data = "{\"version\":2,\"account_id\":\"acct_c\",\"team_id\":\"team_1\",\"credential\":\"acct_a\"}\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var entry_c = (try store.readEntry(alloc, "acct_c.team_1")).?;
+    defer entry_c.deinit(alloc);
+    try std.testing.expectError(error.InvalidAuthSession, store.readLoginFromEntry(alloc, entry_c, null));
+
+    try writeTestIndex(&home, "{\"version\":2,\"last\":\"acct_c.team_1\",\"keys\":[\"acct_c.team_1\"]}\n");
+    var binding: RouteBinding = .init();
+    try binding.bind("acct_c.team_1");
+    {
+        var mutation = (try beginExistingMutationWith(alloc, &binding)).?;
+        defer mutation.deinit();
+        try std.testing.expectError(error.InvalidAuthSession, mutation.load(alloc));
+    }
+
+    // fileNewLoginWithCredential refuses overwriting a credential owned by another account.
+    var acct_other = try testLogin(alloc, "tok-other", "team_1", null, "acct_other");
+    defer acct_other.deinit(alloc);
+    var cred_a: login_store.CredentialBuffer = .{};
+    try cred_a.set("acct_a");
+    try std.testing.expectError(
+        error.SessionChanged,
+        fileNewLoginWithCredential(alloc, &store, acct_other, cred_a, false, save_gate.open, null),
+    );
+    var kept = (try store.readCredential(alloc, "acct_a")).?;
+    defer kept.deinit(alloc);
+    try std.testing.expectEqualStrings("tok-a", kept.access_token);
+
+    // fileEntry refuses overwriting an entry whose existing account_id conflicts,
+    // including when the existing file has a mismatched prefix (as on case-folded paths).
+    var acct_b = try testLogin(alloc, "tok-b", "team_1", null, "acct_b");
+    defer acct_b.deinit(alloc);
+    try std.testing.expectError(
+        error.SessionChanged,
+        store.fileEntry(alloc, "acct_b.team_1", entryOf(acct_b, "acct_b"), true, null, null),
+    );
+    try std.testing.expectError(
+        error.SessionChanged,
+        store.fileEntry(alloc, "acct_a.team_1", entryOf(acct_b, "acct_b"), true, null, null),
+    );
+
+    // deleteCredentialIfAccountMatches, KeyMutation.delete, and dropUnusedCredential
+    // skip deleting a credential owned by a different account.
+    try std.testing.expect(!try store.deleteCredentialIfAccountMatches(alloc, "acct_a", "acct_other"));
+    try std.testing.expect(home.exists(".fx/" ++ credentials_dir_name ++ "/acct_a.json"));
+
+    {
+        var mutation = (try beginExistingMutationWith(alloc, &binding)).?;
+        defer mutation.deinit();
+        _ = try mutation.delete(alloc);
+    }
+    try std.testing.expect(home.exists(".fx/" ++ credentials_dir_name ++ "/acct_a.json"));
+
+    try store.dropUnusedCredential(alloc, "acct_a", "acct_other");
+    try std.testing.expect(home.exists(".fx/" ++ credentials_dir_name ++ "/acct_a.json"));
+    try store.dropUnusedCredential(alloc, "acct_a", "acct_a");
+    try std.testing.expect(!home.exists(".fx/" ++ credentials_dir_name ++ "/acct_a.json"));
+}
+
+test "fileNewLoginWithCredential restores previous shared credential when fileEntry fails" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+
+    var team_1 = try testLogin(alloc, "tok-old", "team_1", null, "acct_test_1");
+    defer team_1.deinit(alloc);
+    var team_2 = try testLogin(alloc, "tok-new", "team_2", null, "acct_test_1");
+    defer team_2.deinit(alloc);
+    try saveNewSession(alloc, team_1);
+
+    // Block writing the sibling team's entry so fileEntry fails after writeCredentialWithLock.
+    try home.tmp.dir.createDirPath(std.testing.io, ".fx/" ++ logins_dir_name ++ "/acct_test_1.team_2.json/blocked");
+
+    const CountSync = struct {
+        calls: usize = 0,
+        fn syncFile(raw: ?*anyopaque, file: std.Io.File) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            return (io_mod.DurableOps{}).sync_file(null, file);
+        }
+    };
+    var counter: CountSync = .{};
+    var store = (try LoginStore.open(.write_existing)).?;
+    defer store.close();
+    store.durable_ops = .{ .ctx = &counter, .sync_file = CountSync.syncFile };
+
+    var cred: login_store.CredentialBuffer = .{};
+    try cred.set("acct_test_1");
+    try std.testing.expect(std.meta.isError(fileNewLoginWithCredential(alloc, &store, team_2, cred, true, save_gate.open, null)));
+    try std.testing.expect(counter.calls >= 2);
+
+    var loaded = (try load(alloc)) orelse return error.TestUnexpectedResult;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("tok-old", loaded.access_token);
+    try std.testing.expectEqualStrings("tok-old-refresh", loaded.refresh_token);
+}
+
+test "KeyMutation.save rejects switching teams on an isolated SSO grant while allowing renewal and initial pick" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+
+    var binding: RouteBinding = .init();
+    var no_team = try testLogin(alloc, "tok-sso-0", null, null, "acct_test_1");
+    defer no_team.deinit(alloc);
+    var team_1 = try testLogin(alloc, "tok-sso-1", "team_1", null, "acct_test_1");
+    defer team_1.deinit(alloc);
+    var team_1_renewed = try testLogin(alloc, "tok-sso-2", "team_1", null, "acct_test_1");
+    defer team_1_renewed.deinit(alloc);
+    var team_2 = try testLogin(alloc, "tok-hijack", "team_2", null, "acct_test_1");
+    defer team_2.deinit(alloc);
+
+    const grant = try saveSsoGrantWith(alloc, no_team, save_gate.open, &binding);
+    try std.testing.expect(login_store.isGrantId(grant.slice()));
+
+    // Initial pick from acct_test_1._ onto team_1 is allowed and keeps the grant.
+    {
+        var mutation = (try beginExistingMutationWith(alloc, &binding)).?;
+        defer mutation.deinit();
+        try mutation.save(alloc, team_1);
+    }
+    const picked_cred = try entryCredential(alloc, "acct_test_1.team_1");
+    defer alloc.free(picked_cred);
+    try std.testing.expectEqualStrings(grant.slice(), picked_cred);
+
+    // Same-team renewal is allowed.
+    {
+        var mutation = (try beginExistingMutationWith(alloc, &binding)).?;
+        defer mutation.deinit();
+        try mutation.save(alloc, team_1_renewed);
+    }
+    try expectLoadedTokenWith(alloc, &binding, "tok-sso-2");
+
+    // Switching to another team on the isolated grant fails without overwriting tokens.
+    {
+        var mutation = (try beginExistingMutationWith(alloc, &binding)).?;
+        defer mutation.deinit();
+        try std.testing.expectError(error.SessionChanged, mutation.save(alloc, team_2));
+    }
+    try std.testing.expect(!home.exists(".fx/" ++ logins_dir_name ++ "/acct_test_1.team_2.json"));
+    try expectLoadedTokenWith(alloc, &binding, "tok-sso-2");
+}
+
+test "readIndexBytes and readEntry reject 0644 and 0666 permissions" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+
+    var login = try testLogin(alloc, "tok-1", "team_a", null, "acct_test_1");
+    defer login.deinit(alloc);
+    try saveNewSession(alloc, login);
+
+    var store = (try LoginStore.open(.read_only)).?;
+    defer store.close();
+    var fx_dir = try home.tmp.dir.openDir(std.testing.io, profile_paths.rootName(), .{});
+    defer fx_dir.close(std.testing.io);
+
+    for ([_]std.Io.File.Permissions{ .fromMode(0o644), .fromMode(0o666) }) |perms| {
+        {
+            var index_file = try fx_dir.openFile(std.testing.io, login_index_file_name, .{});
+            defer index_file.close(std.testing.io);
+            try index_file.setPermissions(std.testing.io, perms);
+        }
+        try std.testing.expectError(error.InsecureAuthFile, store.readIndexBytes(alloc));
+        try std.testing.expectEqual(host_contract.SecretStorePresence.unavailable, presence());
+        try std.testing.expectError(error.CredentialStorageUnavailable, load(alloc));
+        {
+            var index_file = try fx_dir.openFile(std.testing.io, login_index_file_name, .{});
+            defer index_file.close(std.testing.io);
+            try index_file.setPermissions(std.testing.io, .fromMode(0o600));
+        }
+
+        const entry_rel = logins_dir_name ++ "/acct_test_1.team_a.json";
+        {
+            var entry_file = try fx_dir.openFile(std.testing.io, entry_rel, .{});
+            defer entry_file.close(std.testing.io);
+            try entry_file.setPermissions(std.testing.io, perms);
+        }
+        try std.testing.expectError(error.InsecureAuthFile, store.readEntry(alloc, "acct_test_1.team_a"));
+        try std.testing.expectEqual(host_contract.SecretStorePresence.unavailable, presence());
+        try std.testing.expectError(error.CredentialStorageUnavailable, load(alloc));
+        {
+            var entry_file = try fx_dir.openFile(std.testing.io, entry_rel, .{});
+            defer entry_file.close(std.testing.io);
+            try entry_file.setPermissions(std.testing.io, .fromMode(0o600));
+        }
+    }
+
+    try std.testing.expectEqual(host_contract.SecretStorePresence.present, presence());
+    try expectLoadedToken(alloc, "tok-1");
+}
+
+test "v2 ended marker is ignored for missing, legacy, or symlinked files and cleared by login, delete, and clearEndedMarker" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+
+    // Missing profile directory: never creates `.fx`.
+    try std.testing.expect(!v2EndedMarkerPresent());
+    clearEndedMarker();
+    try std.testing.expect(!home.exists(".fx"));
+
+    try home.tmp.dir.createDirPath(std.testing.io, profile_paths.rootName());
+    var fx_dir = try home.tmp.dir.openDir(std.testing.io, profile_paths.rootName(), .{});
+    defer fx_dir.close(std.testing.io);
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        try fx_dir.setPermissions(std.testing.io, .fromMode(0o755));
+        try std.testing.expect(!v2EndedMarkerPresent());
+        clearEndedMarker();
+        const stat = try home.tmp.dir.statFile(std.testing.io, profile_paths.rootName(), .{ .follow_symlinks = false });
+        try std.testing.expectEqual(@as(u32, 0o755), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+    }
+
+    // Legacy 64-hex marker is not treated as the v2 marker, and fresh login removes it.
+    try fx_dir.writeFile(std.testing.io, .{
+        .sub_path = old_record_ended_file_name,
+        .data = text_utils.repeat("a", 64) ++ "\n",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expect(!v2EndedMarkerPresent());
+
+    var login = try testLogin(alloc, "tok-1", "team_a", null, "acct_test_1");
+    defer login.deinit(alloc);
+    try saveNewSession(alloc, login);
+    try std.testing.expect(!home.exists(".fx/" ++ old_record_ended_file_name));
+
+    // markV2Ended writes the v2 marker; clearEndedMarker deletes it.
+    {
+        var mutation = (try beginExistingMutation(alloc)).?;
+        defer mutation.deinit();
+        try mutation.markV2Ended(alloc);
+    }
+    try std.testing.expect(v2EndedMarkerPresent());
+    clearEndedMarker();
+    try std.testing.expect(!v2EndedMarkerPresent());
+    try std.testing.expect(!home.exists(".fx/" ++ old_record_ended_file_name));
+
+    // NativeMutation.delete removes the marker once the legacy record is deleted.
+    {
+        var mutation = (try beginExistingMutation(alloc)).?;
+        defer mutation.deinit();
+        _ = try mutation.delete(alloc);
+    }
+    try writeTestAuthFile(fx_dir, test_session_json);
+    try fx_dir.writeFile(std.testing.io, .{
+        .sub_path = old_record_ended_file_name,
+        .data = v2_ended_marker,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    {
+        var mutation = (try beginLogoutMutationWith(alloc, null)).?;
+        defer mutation.deinit();
+        _ = try mutation.delete(alloc);
+    }
+    try std.testing.expect(!home.exists(".fx/" ++ old_record_ended_file_name));
+
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        try fx_dir.writeFile(std.testing.io, .{
+            .sub_path = "marker-target",
+            .data = v2_ended_marker,
+            .flags = .{ .permissions = .fromMode(0o600) },
+        });
+        defer fx_dir.deleteFile(std.testing.io, "marker-target") catch {}; // cleanup temp symlink target
+        try fx_dir.symLink(std.testing.io, "marker-target", old_record_ended_file_name, .{ .is_directory = false });
+        defer fx_dir.deleteFile(std.testing.io, old_record_ended_file_name) catch {}; // cleanup temp symlink
+        try std.testing.expect(!v2EndedMarkerPresent());
+    }
+}
+
+test "lockIndexWith and lockCredentialWith report per-acquisition waited_ms under an older LockBudget" {
+    if (comptime build_options.libfx_kernel) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+
+    var store = (try LoginStore.open(.create_if_missing)).?;
+    defer store.close();
+
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    const stale_budget: LockBudget = .{
+        .started = io_mod.awakeMilliTimestamp() -| 500,
+        .wait_ms = 5_000,
+    };
+    var idx_lock = try store.lockIndexWith(stale_budget);
+    idx_lock.release();
+    var cred_lock = try store.lockCredentialWith("acct_test_1", stale_budget);
+    cred_lock.lock.release();
+
+    var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 2), sign_in_trace.snapshot(&events));
+    const prefixes = [_][]const u8{
+        "lock=index outcome=taken waited_ms=",
+        "lock=credential outcome=taken waited_ms=",
+    };
+    for (events[0..2], prefixes) |*event, prefix| {
+        const detail = event.detail();
+        try std.testing.expect(std.mem.startsWith(u8, detail, prefix));
+        const waited_ms = try std.fmt.parseInt(i64, detail[prefix.len..], 10);
+        try std.testing.expect(waited_ms >= 0 and waited_ms < 250);
+    }
 }

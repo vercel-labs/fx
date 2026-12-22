@@ -1042,6 +1042,10 @@ fn refreshGatewayCredential(
     defer pinned.deinit(context.turn.alloc);
     if (pinned.source != source) return error.CredentialAuthorityChanged;
     bindSubagentRoute(&context.route_binding, pinned.source, pinned.account_id, pinned.gateway_team);
+    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source, expected_account_id orelse pinned.account_id, pinned.gateway_team, &context.route_binding)) {
+        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
+        return null;
+    }
     var transport: oauth_transport.Cancellable = .{
         .inner = context.config.tool_context.oauth_transport,
         .cancel_flag = context.cancel,
