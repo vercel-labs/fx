@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import datetime
 import hashlib
 import inspect
 import io
@@ -749,13 +750,14 @@ class AlreadyCheckedTests(unittest.TestCase):
 
     def test_each_target_has_its_workflow_with_the_names_it_reads(self) -> None:
         job_ids = {
-            "aarch64-linux": ("pgso-stale-linux-arm64", "pgso-stale-linux-arm64-report"),
-            "aarch64-macos": ("pgso-stale-macos-arm64", "pgso-stale-macos-arm64-report"),
+            "aarch64-linux": ("pgso-stale-linux-arm64", "pgso-stale-linux-arm64-refresh", "pgso-stale-linux-arm64-report"),
+            "aarch64-macos": ("pgso-stale-macos-arm64", "pgso-stale-macos-arm64-refresh", "pgso-stale-macos-arm64-report"),
         }
         for target, check in stale.TARGETS.items():
             text = (self.WORKFLOW.parent / check.workflow).read_text(encoding="utf-8")
-            cand_id, rep_id = job_ids[target]
+            cand_id, ref_id, rep_id = job_ids[target]
             self.assertEqual(check.candidate_job, job_name(text, cand_id), target)
+            self.assertEqual(check.refresh_job, job_name(text, ref_id), target)
             self.assertEqual(check.report_job, job_name(text, rep_id), target)
             calls = {}
             for call in text.split("python3 -m scripts.pgso.stale ")[1:]:
@@ -763,7 +765,7 @@ class AlreadyCheckedTests(unittest.TestCase):
                 snippet = rest.split("\n      - ")[0]
                 if f"--target {target}" in snippet:
                     calls[command] = snippet
-            self.assertEqual({"already-checked", "find-profile", "candidate", "report"}, set(calls), target)
+            self.assertEqual({"already-checked", "find-profile", "candidate", "refresh", "report"}, set(calls), target)
 
 
 
@@ -817,7 +819,14 @@ class StaleWorkflowRulesTests(unittest.TestCase):
     def test_only_the_report_jobs_may_write_issues(self) -> None:
         text = (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8")
         perms = permissions(text)
-        for job_id in ("pgso-stale-linux-arm64-decide", "pgso-stale-linux-arm64", "pgso-stale-macos-arm64-decide", "pgso-stale-macos-arm64"):
+        for job_id in (
+            "pgso-stale-linux-arm64-decide",
+            "pgso-stale-linux-arm64",
+            "pgso-stale-linux-arm64-refresh",
+            "pgso-stale-macos-arm64-decide",
+            "pgso-stale-macos-arm64",
+            "pgso-stale-macos-arm64-refresh",
+        ):
             self.assertEqual({"actions": "read", "contents": "read"}, perms[job_id])
         for job_id in ("pgso-stale-linux-arm64-report", "pgso-stale-macos-arm64-report"):
             self.assertEqual({"contents": "read", "issues": "write"}, perms[job_id])
@@ -1025,6 +1034,419 @@ class ReportTests(unittest.TestCase):
         self.assertIn(["issue", "close", "7", "--repo", "o/r"], calls)
         gh, _ = self.gh([])
         self.assertEqual("nothing to report", stale.report("success", repo="o/r", run_url="u", commit="c", target="aarch64-linux", gh=gh))
+
+
+class ProfileStaleRefreshDesignTests(unittest.TestCase):
+    def test_drift_past_limit_writes_profile_stale_manifest_and_exits_75(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            out_dir = root / "out"
+            night = stale.NightProfile(
+                root / "night.profdata",
+                {name: root / name for name in stale.night_lists("aarch64-linux")},
+                "a" * 40,
+                "stable",
+                "c" * 64,
+            )
+            drifted = records(missing_names=[f"f{i}" for i in range(11)])
+            tc = types.SimpleNamespace(
+                platform=types.SimpleNamespace(read_control_identity=mock.Mock(return_value={})),
+                target="aarch64-linux",
+            )
+            stderr = io.StringIO()
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+                stack.enter_context(contextlib.redirect_stderr(stderr))
+                for name, value in {
+                    "load_night_profile": mock.Mock(return_value=night),
+                    "build_control": mock.Mock(),
+                    "emit_bitcode": mock.Mock(return_value="b" * 64),
+                    "copy_file": mock.Mock(),
+                    "profiled_function_count": mock.Mock(return_value=100),
+                    "read_text": mock.Mock(return_value=""),
+                    "probe_profile_use": mock.Mock(return_value=drifted),
+                    "checkout_sha": mock.Mock(return_value="d" * 40),
+                }.items():
+                    stack.enter_context(mock.patch.object(stale, name, value))
+                stack.enter_context(mock.patch.object(stale.Toolchain, "discover", return_value=tc))
+                rc = stale.main([
+                    "candidate",
+                    "--profile-dir", str(root / "night"),
+                    "--output-dir", str(out_dir),
+                    "--llvm-bin", str(root / "llvm"),
+                    "--target", "aarch64-linux",
+                ])
+            self.assertEqual(stale.EXIT_PROFILE_STALE, rc)
+            self.assertEqual(75, rc)
+            self.assertIn(stale.DRIFT_MESSAGE, stderr.getvalue())
+            manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual("profile_stale", manifest["status"])
+            self.assertIs(False, manifest["eligible"])
+            self.assertEqual(11, manifest["evidence"]["profile_use"]["drifted_functions"])
+            self.assertEqual(100, manifest["evidence"]["profile_use"]["profiled_functions"])
+            self.assertEqual("a" * 40, manifest["evidence"]["night"]["source_sha"])
+
+    def test_usage_error_exits_2_not_75_and_writes_no_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = pathlib.Path(tmp) / "out"
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+                stale.main(["candidate", "--output-dir", str(out_dir), "--unknown-flag"])
+            self.assertEqual(2, caught.exception.code)
+            self.assertNotEqual(stale.EXIT_PROFILE_STALE, caught.exception.code)
+            self.assertFalse((out_dir / "manifest.json").exists())
+
+    def test_real_pgso_error_exits_1_not_75(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            with (
+                mock.patch.object(stale, "load_night_profile", side_effect=PgsoError("broken artifact")),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                rc = stale.main([
+                    "candidate",
+                    "--profile-dir", str(root / "night"),
+                    "--output-dir", str(root / "out"),
+                    "--llvm-bin", str(root / "llvm"),
+                ])
+            self.assertEqual(1, rc)
+
+    def test_find_stale_profile_picks_newer_of_nightly_and_refresh_and_dedups_active_refresh(self) -> None:
+        now = datetime.datetime(2026, 12, 22, 18, 0, 0, tzinfo=datetime.timezone.utc)
+        target = stale.TARGETS["aarch64-linux"]
+
+        def make_api(
+            *,
+            nightly_runs: list[dict],
+            refresh_runs: list[dict],
+            active_runs: list[dict],
+            jobs_by_run: dict[int, list[dict]],
+            artifacts_by_run: dict[int, list[dict]],
+        ):
+            def api(path: str, key: str | None = None) -> object:
+                if f"/workflows/{stale.NIGHTLY_WORKFLOW}/runs" in path:
+                    return {"workflow_runs": nightly_runs}
+                if f"/workflows/{target.workflow}/runs" in path:
+                    if "status=completed" in path:
+                        return {"workflow_runs": refresh_runs}
+                    if "status=in_progress" in path:
+                        return {"workflow_runs": [r for r in active_runs if r.get("status") == "in_progress"]}
+                    if "status=queued" in path:
+                        return {"workflow_runs": [r for r in active_runs if r.get("status") == "queued"]}
+                    return {"workflow_runs": []}
+                run_id = int(path.split("/runs/")[1].split("/")[0])
+                if "/jobs" in path:
+                    return {"jobs": jobs_by_run.get(run_id, [])}
+                if "/artifacts" in path:
+                    return {"artifacts": artifacts_by_run.get(run_id, [])}
+                raise AssertionError(f"unexpected path: {path}")
+
+            return api
+
+        # Case 1: nightly passed 38h ago (> 36h), newer nightly failed, no refresh yet -> needs_refresh=True.
+        api_old = make_api(
+            nightly_runs=[
+                {"id": 20, "head_sha": "f" * 40, "html_url": "https://github.com/o/r/actions/runs/20"},
+                {"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"},
+            ],
+            refresh_runs=[],
+            active_runs=[],
+            jobs_by_run={
+                20: [{"name": target.aggregate_job, "conclusion": "failure"}],
+                10: [{"name": target.aggregate_job, "conclusion": "success"}],
+            },
+            artifacts_by_run={
+                10: [{"name": f"{target.artifact_prefix}1-attempt-1", "expired": False, "created_at": "2026-12-21T04:00:00Z"}],
+            },
+        )
+        found = stale.find_stale_profile("o/r", "aarch64-linux", api_old, now=now, current_run_id=999)
+        self.assertEqual("ok", found["status"])
+        self.assertEqual("nightly", found["source"])
+        self.assertEqual(10, found["run_id"])
+        self.assertTrue(found["needs_refresh"])
+        self.assertFalse(found["refresh_in_progress"])
+        self.assertEqual("https://github.com/o/r/actions/runs/20", found["failing_nightly_url"])
+
+        # Case 2: same 38h-old nightly, but another run (500) already has refresh_job in_progress -> dedup skips second refresh.
+        api_active = make_api(
+            nightly_runs=[{"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"}],
+            refresh_runs=[],
+            active_runs=[{"id": 500, "status": "in_progress"}, {"id": 999, "status": "in_progress"}],
+            jobs_by_run={
+                10: [{"name": target.aggregate_job, "conclusion": "success"}],
+                500: [{"name": target.refresh_job, "status": "in_progress", "conclusion": None}],
+                999: [{"name": target.refresh_job, "status": "in_progress", "conclusion": None}],
+            },
+            artifacts_by_run={
+                10: [{"name": f"{target.artifact_prefix}1-attempt-1", "expired": False, "created_at": "2026-12-21T04:00:00Z"}],
+            },
+        )
+        found_active = stale.find_stale_profile("o/r", "aarch64-linux", api_active, now=now, current_run_id=999)
+        self.assertFalse(found_active["needs_refresh"])
+        self.assertTrue(found_active["refresh_in_progress"])
+
+        # Case 3: refreshed artifact created 4h ago beats 38h-old nightly -> picks refresh, needs_refresh=False.
+        api_refreshed = make_api(
+            nightly_runs=[{"id": 10, "head_sha": "1" * 40, "html_url": "https://github.com/o/r/actions/runs/10"}],
+            refresh_runs=[{"id": 30, "head_sha": "3" * 40, "html_url": "https://github.com/o/r/actions/runs/30"}],
+            active_runs=[],
+            jobs_by_run={
+                10: [{"name": target.aggregate_job, "conclusion": "success"}],
+                30: [{"name": target.refresh_job, "conclusion": "success"}],
+            },
+            artifacts_by_run={
+                10: [{"name": f"{target.artifact_prefix}1-attempt-1", "expired": False, "created_at": "2026-12-21T04:00:00Z"}],
+                30: [{"name": f"{target.refresh_artifact_prefix}3-attempt-1", "expired": False, "created_at": "2026-12-22T14:00:00Z"}],
+            },
+        )
+        found_ref = stale.find_stale_profile("o/r", "aarch64-linux", api_refreshed, now=now, current_run_id=999)
+        self.assertEqual("refresh", found_ref["source"])
+        self.assertEqual(30, found_ref["run_id"])
+        self.assertFalse(found_ref["needs_refresh"])
+
+        # Case 4: newer nightly (1h ago) automatically supersedes earlier refresh (4h ago).
+        api_recovered = make_api(
+            nightly_runs=[{"id": 40, "head_sha": "4" * 40, "html_url": "https://github.com/o/r/actions/runs/40"}],
+            refresh_runs=[{"id": 30, "head_sha": "3" * 40, "html_url": "https://github.com/o/r/actions/runs/30"}],
+            active_runs=[],
+            jobs_by_run={
+                40: [{"name": target.aggregate_job, "conclusion": "success"}],
+                30: [{"name": target.refresh_job, "conclusion": "success"}],
+            },
+            artifacts_by_run={
+                40: [{"name": f"{target.artifact_prefix}4-attempt-1", "expired": False, "created_at": "2026-12-22T17:00:00Z"}],
+                30: [{"name": f"{target.refresh_artifact_prefix}3-attempt-1", "expired": False, "created_at": "2026-12-22T14:00:00Z"}],
+            },
+        )
+        found_rec = stale.find_stale_profile("o/r", "aarch64-linux", api_recovered, now=now, current_run_id=999)
+        self.assertEqual("nightly", found_rec["source"])
+        self.assertEqual(40, found_rec["run_id"])
+        self.assertFalse(found_rec["needs_refresh"])
+
+        # Case 5: no profile anywhere -> CLI exits 75 with JSON status=profile_stale and needs_refresh=True.
+        api_none = make_api(
+            nightly_runs=[{"id": 20, "head_sha": "f" * 40, "html_url": "https://github.com/o/r/actions/runs/20"}],
+            refresh_runs=[],
+            active_runs=[],
+            jobs_by_run={20: [{"name": target.aggregate_job, "conclusion": "failure"}]},
+            artifacts_by_run={},
+        )
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(stale, "_gh_api", api_none),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            rc = stale.main(["find-profile", "--repo", "o/r", "--target", "aarch64-linux"])
+        self.assertEqual(stale.EXIT_PROFILE_STALE, rc)
+        payload = json.loads(stdout.getvalue())
+        self.assertEqual("profile_stale", payload["status"])
+        self.assertTrue(payload["needs_refresh"])
+        self.assertEqual("https://github.com/o/r/actions/runs/20", payload["failing_nightly_url"])
+
+    def test_refresh_builds_workloads_only_profile_lists_and_ineligible_manifest(self) -> None:
+        for target in ("aarch64-linux", "aarch64-macos"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                out_dir = root / "refresh-out"
+                startup_scenarios = ("direct-help",) if target == "aarch64-linux" else ()
+                startup_exclude = ("direct-help", "direct-version", "direct-status", "direct-sessions")
+                tc = types.SimpleNamespace(
+                    target=target,
+                    platform=types.SimpleNamespace(
+                        read_control_identity=mock.Mock(return_value={}),
+                        STARTUP_SCENARIOS=startup_scenarios,
+                        STARTUP_EXCLUDE_SCENARIOS=startup_exclude,
+                    ),
+                )
+
+                def fake_merge(_tc, _inputs, output, _log):
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    output.write_bytes(b"merged-profdata")
+                    return 1
+
+                def fake_exempt(_tc, paths, _sha, _scenarios, *, benchmark_profiles=()):
+                    self.assertEqual((), tuple(benchmark_profiles))
+                    paths.startup_exempt.write_text("core.start\n", encoding="utf-8")
+                    paths.startup_order.write_text("core.start\n", encoding="utf-8")
+
+                def fake_no_merge(_tc, paths, *, benchmark_profiles=(), startup_scenarios=()):
+                    self.assertEqual((), tuple(benchmark_profiles))
+                    self.assertEqual(startup_exclude, tuple(startup_scenarios))
+                    paths.no_merge_functions.write_text("core.cli\n", encoding="utf-8")
+                    return paths.no_merge_functions
+
+                def fake_rodata(_tc, paths, **_kwargs):
+                    out = paths.logs / "cold-rodata-exclude.txt"
+                    out.write_text("core.cli\n", encoding="utf-8")
+                    return out
+
+                training_result = types.SimpleNamespace(
+                    scenarios=13,
+                    merged_raw_profiles=13,
+                )
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(mock.patch.object(stale.Toolchain, "discover", return_value=tc))
+                    stack.enter_context(mock.patch.object(stale, "resolve_executable", return_value=root / "bun"))
+                    stack.enter_context(mock.patch.object(stale, "load_corpus", return_value=object()))
+                    stack.enter_context(mock.patch.object(stale, "build_control", return_value=root / "fx"))
+                    stack.enter_context(mock.patch.object(stale, "emit_bitcode", return_value="b" * 64))
+                    stack.enter_context(mock.patch.object(stale, "build_instrumented", return_value=[root / "smoke.profraw"]))
+                    stack.enter_context(mock.patch.object(stale, "merge_profile_batch", side_effect=fake_merge))
+                    run_corpus_mock = stack.enter_context(mock.patch.object(stale, "run_corpus", return_value=training_result))
+                    exempt_mock = stack.enter_context(mock.patch.object(stale, "exempt_cold_startup_functions", side_effect=fake_exempt))
+                    stack.enter_context(mock.patch.object(stale, "collect_no_merge_functions", side_effect=fake_no_merge))
+                    stack.enter_context(mock.patch.object(stale, "collect_cold_rodata_exclude_functions", side_effect=fake_rodata))
+                    stack.enter_context(mock.patch.object(stale, "checkout_sha", return_value="e" * 40))
+                    args = types.SimpleNamespace(
+                        output_dir=out_dir,
+                        llvm_bin=str(root / "llvm"),
+                        target=target,
+                        zig="zig",
+                        bun="bun",
+                        corpus=stale.DEFAULT_CORPUS,
+                    )
+                    manifest_path = stale.run_refresh(args)
+
+                self.assertTrue(run_corpus_mock.called)
+                self.assertEqual(target == "aarch64-linux", exempt_mock.called)
+                payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+                self.assertEqual("passed", payload["status"])
+                self.assertEqual(stale.STALE_PROFILE_STAGE, payload["stage"])
+                self.assertIs(False, payload["eligible"])
+                self.assertEqual("stale-refresh", payload["profile_source"])
+                loaded = stale.load_night_profile(out_dir, target)
+                self.assertEqual("refresh", loaded.source)
+                self.assertEqual("e" * 40, loaded.source_sha)
+
+    def test_report_profile_stale_posts_once_per_night_sha_and_never_blames_main(self) -> None:
+        check = stale.TARGETS["aarch64-macos"]
+        open_issues: dict[int, dict[str, object]] = {}
+        next_num = 50
+        calls: list[tuple[list[str], str | None]] = []
+
+        def gh(args, stdin):
+            nonlocal next_num
+            calls.append((list(args), stdin))
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([
+                    {"number": num, "title": info["title"]}
+                    for num, info in open_issues.items()
+                ])
+            if args[:2] == ["issue", "view"]:
+                num = int(args[2])
+                info = open_issues[num]
+                return json.dumps({"body": info["body"], "comments": [{"body": c} for c in info["comments"]]})
+            if args[:2] == ["issue", "create"]:
+                title = args[args.index("--title") + 1]
+                num = next_num
+                next_num += 1
+                open_issues[num] = {"title": title, "body": stdin or "", "comments": []}
+                return f"https://github.com/o/r/issues/{num}\n"
+            if args[:2] == ["issue", "comment"]:
+                num = int(args[2])
+                open_issues[num]["comments"].append(stdin or "")
+                return ""
+            if args[:2] == ["issue", "close"]:
+                num = int(args[2])
+                open_issues.pop(num, None)
+                return ""
+            return ""
+
+        # First profile_stale note for night SHA aaaa opens dedicated issue, never blames main.
+        action1 = stale.report(
+            "profile_stale",
+            repo="o/r",
+            run_url="https://github.com/o/r/actions/runs/101",
+            commit="cccc",
+            target="aarch64-macos",
+            night_sha="aaaa",
+            failing_nightly_url="https://github.com/o/r/actions/runs/88",
+            drift_summary="6000 of 50000 profiled functions drifted (12.0%, limit 10%)",
+            gh=gh,
+        )
+        self.assertEqual("opened a profile-stale issue", action1)
+        self.assertEqual(check.stale_issue_title, open_issues[50]["title"])
+        self.assertIn("<!-- pgso-stale-night:aaaa -->", open_issues[50]["body"])
+        self.assertIn("https://github.com/o/r/actions/runs/88", open_issues[50]["body"])
+        self.assertNotIn("would likely fail the same way", open_issues[50]["body"])
+
+        # Next cron tick with the SAME night SHA aaaa posts nothing (deduped).
+        action2 = stale.report(
+            "profile_stale",
+            repo="o/r",
+            run_url="https://github.com/o/r/actions/runs/102",
+            commit="dddd",
+            target="aarch64-macos",
+            night_sha="aaaa",
+            failing_nightly_url="https://github.com/o/r/actions/runs/88",
+            gh=gh,
+        )
+        self.assertEqual("already noted night aaaa on #50", action2)
+        self.assertEqual([], open_issues[50]["comments"])
+
+        # New night SHA bbbb posts one comment.
+        action3 = stale.report(
+            "profile_stale",
+            repo="o/r",
+            run_url="https://github.com/o/r/actions/runs/103",
+            commit="eeee",
+            target="aarch64-macos",
+            night_sha="bbbb",
+            failing_nightly_url="https://github.com/o/r/actions/runs/89",
+            gh=gh,
+        )
+        self.assertEqual("commented on #50", action3)
+        self.assertEqual(1, len(open_issues[50]["comments"]))
+        self.assertIn("<!-- pgso-stale-night:bbbb -->", open_issues[50]["comments"][0])
+
+        # A passing run closes both any failure issue and the profile-too-old issue.
+        open_issues[51] = {"title": check.issue_title, "body": "old fail", "comments": []}
+        action4 = stale.report(
+            "success",
+            repo="o/r",
+            run_url="https://github.com/o/r/actions/runs/104",
+            commit="ffff",
+            target="aarch64-macos",
+            gh=gh,
+        )
+        self.assertEqual("closed #50, #51", action4)
+        self.assertEqual({}, open_issues)
+
+    def test_already_checked_does_not_count_refresh_only_runs(self) -> None:
+        check = stale.TARGETS["aarch64-linux"]
+
+        def api(path: str, key: str | None = None) -> object:
+            if "/workflows/" in path:
+                return {"workflow_runs": [{"id": 77}]}
+            return {
+                "jobs": [
+                    {"name": check.candidate_job, "conclusion": "success"},
+                    {"name": check.refresh_job, "conclusion": "success"},
+                    {"name": check.report_job, "conclusion": "success"},
+                ]
+            }
+
+        self.assertFalse(stale.already_checked("o/r", "abc", 99, "aarch64-linux", api=api))
+
+    def test_workflows_require_exit_75_plus_profile_stale_status_and_isolate_releases(self) -> None:
+        pr_text = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
+        pr_stale = workflow_jobs(pr_text)["pgso-stale-linux-arm64"]
+        self.assertIn('-eq 75', pr_stale)
+        self.assertIn('profile_stale', pr_stale)
+        self.assertNotIn('-eq 2', pr_stale)
+
+        nightly_text = (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8")
+        nightly_jobs = workflow_jobs(nightly_text)
+        for slug in ("linux-arm64", "macos-arm64"):
+            self.assertIn(f"pgso-stale-{slug}-refresh", nightly_jobs)
+            self.assertIn('-eq 75', nightly_jobs[f"pgso-stale-{slug}"])
+            self.assertIn('profile_stale', nightly_jobs[f"pgso-stale-{slug}"])
+            self.assertIn(f"pgso-stale-profile-{slug}-", nightly_jobs[f"pgso-stale-{slug}-refresh"])
+
+        for rel_name in ("release.yml", "release-dry-run.yml"):
+            rel_text = (WORKFLOWS / rel_name).read_text(encoding="utf-8")
+            self.assertNotIn("scripts.pgso.stale", rel_text)
+            self.assertNotIn("pgso-stale-profile-", rel_text)
 
 
 if __name__ == "__main__":

@@ -3929,13 +3929,13 @@
       "required_by": [
         "CI"
       ],
-      "run": "night=$(python3 -m scripts.pgso.stale find-profile --repo \"$GITHUB_REPOSITORY\" --target aarch64-linux)\nprintf '%s\\n' \"$night\"\nprintf 'run-id=%s\\n' \"$(jq -r .run_id <<<\"$night\")\" >> \"$GITHUB_OUTPUT\"\nprintf 'artifact=%s\\n' \"$(jq -r .artifact <<<\"$night\")\" >> \"$GITHUB_OUTPUT\""
+      "run": "set +e\nnight=$(python3 -m scripts.pgso.stale find-profile --repo \"$GITHUB_REPOSITORY\" --target aarch64-linux)\nrc=$?\nset -e\nprintf '%s\\n' \"$night\"\nif [ \"$rc\" -eq 75 ]; then\n  status=$(jq -r '.status // empty' <<<\"$night\")\n  if [ \"$status\" != \"profile_stale\" ]; then\n    echo \"::error::find-profile exited 75 without status=profile_stale\"\n    exit 75\n  fi\n  echo \"::notice::No fresh PGSO stale profile is available yet; skipping PR stale check until the profile refreshes.\"\n  printf 'outcome=profile_stale\\n' >> \"$GITHUB_OUTPUT\"\n  exit 0\nelif [ \"$rc\" -ne 0 ]; then\n  exit \"$rc\"\nfi\nprintf 'outcome=ok\\n' >> \"$GITHUB_OUTPUT\"\nprintf 'run-id=%s\\n' \"$(jq -r .run_id <<<\"$night\")\" >> \"$GITHUB_OUTPUT\"\nprintf 'artifact=%s\\n' \"$(jq -r .artifact <<<\"$night\")\" >> \"$GITHUB_OUTPUT\"\nprintf 'head-sha=%s\\n' \"$(jq -r .head_sha <<<\"$night\")\" >> \"$GITHUB_OUTPUT\""
     },
     {
       "job": "pgso-stale-linux-arm64",
       "step": "Download the night's candidate artifact",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "",
+      "if": "steps.night.outputs.outcome == 'ok'",
       "job_continue_on_error": "",
       "continue_on_error": "",
       "working_directory": "",
@@ -3949,7 +3949,7 @@
       "job": "pgso-stale-linux-arm64",
       "step": "Build the candidate from the night's profile",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "",
+      "if": "steps.night.outputs.outcome == 'ok'",
       "job_continue_on_error": "",
       "continue_on_error": "",
       "working_directory": "",
@@ -3957,13 +3957,13 @@
       "required_by": [
         "CI"
       ],
-      "run": "python3 -m scripts.pgso.stale candidate \\\n  --profile-dir \"$RUNNER_TEMP/fx-pgso-night\" \\\n  --output-dir \"$RUNNER_TEMP/fx-pgso-stale\" \\\n  --llvm-bin \"${{ steps.setup.outputs.llvm-bin }}\" \\\n  --target aarch64-linux"
+      "run": "set +e\npython3 -m scripts.pgso.stale candidate \\\n  --profile-dir \"$RUNNER_TEMP/fx-pgso-night\" \\\n  --output-dir \"$RUNNER_TEMP/fx-pgso-stale\" \\\n  --llvm-bin \"${{ steps.setup.outputs.llvm-bin }}\" \\\n  --target aarch64-linux\nrc=$?\nset -e\nif [ \"$rc\" -eq 75 ]; then\n  manifest=\"$RUNNER_TEMP/fx-pgso-stale/manifest.json\"\n  if [ ! -f \"$manifest\" ] || [ \"$(jq -r '.status // empty' \"$manifest\")\" != \"profile_stale\" ]; then\n    echo \"::error::stale candidate exited 75 without a status=profile_stale manifest\"\n    exit 75\n  fi\n  echo \"::notice::PGSO profile (${{ steps.night.outputs.head-sha }}) drifted past the 10% cap; skipping PR failure until the profile refreshes.\"\n  printf 'outcome=profile_stale\\n' >> \"$GITHUB_OUTPUT\"\n  exit 0\nelif [ \"$rc\" -ne 0 ]; then\n  exit \"$rc\"\nfi\nprintf 'outcome=success\\n' >> \"$GITHUB_OUTPUT\""
     },
     {
       "job": "pgso-stale-linux-arm64",
       "step": "Smoke test the candidate",
       "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "",
+      "if": "steps.build.outputs.outcome == 'success'",
       "job_continue_on_error": "",
       "continue_on_error": "",
       "working_directory": "",
