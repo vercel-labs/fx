@@ -4521,6 +4521,136 @@ test "a SessionStart hook adds context to every request of the session" {
     try std.testing.expectEqualStrings("ran\n", written);
 }
 
+test "start hook session_context stays unmarked and keeps two cache breakpoints" {
+    const alloc = std.testing.allocator;
+    const event_cases = [_]struct {
+        event: []const u8,
+        subagent: bool,
+        context: []const u8,
+        command: []const u8,
+    }{
+        .{
+            .event = "SessionStart",
+            .subagent = false,
+            .context = "session hook context",
+            .command = "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"session hook context\"}}'",
+        },
+        .{
+            .event = "SubagentStart",
+            .subagent = true,
+            .context = "subagent hook context",
+            .command = "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStart\",\"additionalContext\":\"subagent hook context\"}}'",
+        },
+    };
+    const provider_cases = [_]struct {
+        model: []const u8,
+        provider: []const u8,
+        marker: []const u8,
+    }{
+        .{ .model = "anthropic/claude-sonnet-4.6", .provider = "anthropic", .marker = "cacheControl" },
+        .{ .model = "openai/gpt-5.6-luna", .provider = "openai", .marker = "promptCacheBreakpoint" },
+        .{ .model = "amazon/nova-pro", .provider = "bedrock", .marker = "cachePoint" },
+    };
+
+    for (event_cases) |event_case| {
+        var user_fixture = try UserStopFixture.init(alloc);
+        defer user_fixture.deinit(alloc);
+        const hooks_json = try startEventHooksJson(alloc, event_case.event, event_case.command);
+        defer alloc.free(hooks_json);
+        var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+        defer runtime.deinit();
+
+        for (provider_cases) |provider_case| {
+            var gateway = FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+            defer gateway.deinit();
+            var deps = FakeAgentRuntimeDeps.init(alloc);
+            defer deps.deinit();
+            deps.static_context_text = "static project context";
+            var fixture = PromptFixture{};
+            var config = fixture.config();
+            config.provider_capabilities.gateway_prompt_caching = true;
+            if (event_case.subagent) config.origin = .subagent;
+            var job = fixture.job();
+            job.model = @constCast(provider_case.model);
+            var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+            lifecycle.user_hooks = &runtime;
+            lifecycle.scope.session_id = event_case.event;
+            if (event_case.subagent) lifecycle.scope.kind = .subagent;
+
+            try runFakePromptWithLifecycle(&gateway, &deps, config, job, lifecycle);
+            const body = gateway.request_bodies.items[0];
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+            defer parsed.deinit();
+            const caching = parsed.value.object.get("providerOptions").?.object.get("gateway").?.object.get("caching").?.string;
+            try std.testing.expectEqualStrings("auto", caching);
+
+            var marker_count: usize = 0;
+            var saw_session_context = false;
+            var session_context_marked = false;
+            for (parsed.value.object.get("prompt").?.array.items) |entry| {
+                const entry_options = entry.object.get("providerOptions");
+                if (entry_options) |opts| {
+                    try std.testing.expectEqual(@as(usize, 1), opts.object.count());
+                    const provider_opts = opts.object.get(provider_case.provider).?.object;
+                    try std.testing.expect(provider_opts.get(provider_case.marker) != null);
+                    marker_count += 1;
+                }
+                const content = entry.object.get("content") orelse continue;
+                if (content == .string and std.mem.find(u8, content.string, event_case.context) != null) {
+                    try std.testing.expectEqualStrings("system", entry.object.get("role").?.string);
+                    saw_session_context = true;
+                    session_context_marked = entry_options != null;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), marker_count);
+            try std.testing.expectEqual(
+                @as(usize, 2),
+                countNeedle(body, "cacheControl") + countNeedle(body, "promptCacheBreakpoint") + countNeedle(body, "cachePoint"),
+            );
+            try std.testing.expect(saw_session_context);
+            try std.testing.expect(!session_context_marked);
+        }
+    }
+}
+
+test "empty session_context is skipped without adding a system message or cache breakpoint" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc, "{}");
+    defer runtime.deinit();
+    _ = try runtime.beginSession(.{
+        .session_id = "empty-session",
+        .surface = .ask,
+        .cwd = user_fixture.workspace,
+        .permission_mode = "ask",
+        .trust_required = true,
+    });
+    try runtime.setSessionContext("empty-session", "");
+
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.static_context_text = "static project context";
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.provider_capabilities.gateway_prompt_caching = true;
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "empty-session";
+
+    try runFakePromptWithLifecycle(&gateway, &deps, config, fixture.job(), lifecycle);
+    const body = gateway.request_bodies.items[0];
+    try std.testing.expectEqual(@as(usize, 2), countNeedle(body, "cacheControl"));
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("prompt").?.array.items) |entry| {
+        if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+        try std.testing.expect(entry.object.get("content").?.string.len > 0);
+    }
+}
+
 test "processQueuedPrompt places subagent_context unmarked before SessionStart context" {
     const alloc = std.testing.allocator;
     var user_fixture = try UserStopFixture.init(alloc);

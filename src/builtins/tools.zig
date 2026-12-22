@@ -106,7 +106,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact up to 300000 (default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -1002,9 +1002,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "1d59373e8de994cd6bae4297ec2c4a8fa6174d4278f9a1d2640039f0ecf78429"
+            "8e2305d7980d338e5db3a6d3c2fc2afb05831f5e8da84c948da76d2010ba4767"
         else
-            "5539b39c918c35e7096e76526d610e87f5e07b760197977f495938e35d081f6b",
+            "d62c5075b8dc26288787cdbc05645b24926406e5e6507b59aa14a483656532ac",
         &actual_hex,
     );
 }
@@ -1177,7 +1177,7 @@ test "shell advertises only run interact and stop" {
         "Only when asked for a deadline",
         "Never rerun it",
         "check it is ready in that call",
-        "run waits up to 300000 (default 30000), interact up to 300000 (default 5000)",
+        "run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000)",
         "set yield_time_ms to a little more than its expected time",
         "run it with tty=true",
     }) |guidance| {

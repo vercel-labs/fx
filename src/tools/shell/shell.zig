@@ -528,10 +528,18 @@ fn boundedYieldTime(action: Action, requested_ms: u32) u32 {
     };
 }
 
-fn effective_interact_yield_time(has_input: bool, requested_ms: u32) u32 {
+fn effective_interact_yield_time(
+    backend: managed_contract.Backend,
+    has_input: bool,
+    requested_ms: u32,
+) u32 {
     if (!has_input) {
+        const floor_ms: u32 = switch (backend) {
+            .captured => managed_contract.min_captured_interact_yield_time_ms,
+            .tty => managed_contract.default_wait_ceiling_ms,
+        };
         return @min(
-            @max(requested_ms, managed_contract.default_wait_ceiling_ms),
+            @max(requested_ms, floor_ms),
             managed_contract.max_wait_ceiling_ms,
         );
     }
@@ -1848,7 +1856,6 @@ fn callInteract(
         .ended_with_owner => return terminalEndedWithOwner(ctx, session_id),
     }
     const chars = input.chars orelse "";
-    const yield_time_ms = effective_interact_yield_time(chars.len != 0, input.yield_time_ms);
     if (runtime.isTombstone(session_id)) {
         if (chars.len != 0) return runtimeFailure(ctx, error.ExecutionTerminal);
         if (runtime.retainedTerminalSnapshot(ctx.allocator, session_id) catch |err|
@@ -1859,10 +1866,19 @@ fn callInteract(
             return finishPrepared(ctx, runtime, &prepared, .command);
         }
     }
-    if (runtime.backendFor(session_id) == .tty) {
-        return callTtyInteract(ctx, input, yield_time_ms);
+    const backend = runtime.backendFor(session_id);
+    if (backend == .tty) {
+        return callTtyInteract(ctx, input, effective_interact_yield_time(.tty, chars.len != 0, input.yield_time_ms));
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
+    const yield_time_ms = effective_interact_yield_time(.captured, false, input.yield_time_ms);
+    if (backend == .captured and yield_time_ms > input.yield_time_ms) {
+        debug_trace.logf(
+            "shell",
+            "shell interact yield floored requested_ms={d} effective_ms={d}",
+            .{ input.yield_time_ms, yield_time_ms },
+        );
+    }
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
@@ -4776,24 +4792,50 @@ test "a command returned for steering tells the model it still runs" {
 
 test "shell interaction wait bounds empty observations without delaying writes" {
     const cases = [_]struct {
+        backend: managed_contract.Backend,
         has_input: bool,
         requested_ms: u32,
         expected_ms: u32,
     }{
-        .{ .has_input = false, .requested_ms = 0, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 1_000, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 5_000, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 45_000, .expected_ms = 45_000 },
-        .{ .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
-        .{ .has_input = true, .requested_ms = 0, .expected_ms = 0 },
-        .{ .has_input = true, .requested_ms = 1_000, .expected_ms = 1_000 },
-        .{ .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
-        .{ .has_input = true, .requested_ms = 300_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 0, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 200, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 1_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 45_000, .expected_ms = 45_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 0, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 200, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 5_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 29_999, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 0, .expected_ms = 0 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 200, .expected_ms = 200 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 300_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 999_999, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 0, .expected_ms = 0 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 200, .expected_ms = 200 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 999_999, .expected_ms = 30_000 },
     };
     for (cases) |case| {
         try std.testing.expectEqual(
             case.expected_ms,
-            effective_interact_yield_time(case.has_input, case.requested_ms),
+            effective_interact_yield_time(case.backend, case.has_input, case.requested_ms),
         );
     }
 

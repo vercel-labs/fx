@@ -385,6 +385,13 @@ pub fn isBareEscapeStage(stage: u8) bool {
     return baseEscapeStage(stage) == 1;
 }
 
+/// True when two raw Escape bytes arrived back-to-back (`\x1b\x1b`), which may
+/// either prefix an Option+arrow sequence (`\x1b\x1b[D`) or represent a rapid
+/// double-Esc press if nothing follows before timeout.
+pub fn isDoubleBareEscapeStage(stage: u8) bool {
+    return isBareEscapeStage(stage) and hasMetaPrefix(stage);
+}
+
 pub fn isControlSequenceDiscardStage(stage: u8) bool {
     return baseEscapeStage(stage) == control_sequence_discard_stage;
 }

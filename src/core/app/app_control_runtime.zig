@@ -1100,6 +1100,12 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn tick(app: *App) void {
             if (!app.control.enabled()) return;
+            // Wait until any resumed stopped turn has consumed its waiting
+            // inbox answer (`continueStoppedTurn` -> `takeResumedAskAnswer`)
+            // before polling `inbox/` as live commands (R1.8).
+            if (comptime @hasField(@TypeOf(app.main_agent), "session_persistence")) {
+                if (app.main_agent.session_persistence.pending_request_resume != null) return;
+            }
             // The first instance's close ended main's session for good, and
             // with it the control session: its wait.json goes, and commands
             // stay in inbox/ (RULES.md R3.8, R3.9).

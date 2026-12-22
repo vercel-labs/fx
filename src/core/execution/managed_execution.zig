@@ -50,6 +50,9 @@ var test_termination_grace_ms: ?i64 = null;
 /// which another call can drop its last hold on one of them.
 const StopWindowHook = struct { context: *anyopaque, run: *const fn (*anyopaque) void };
 pub var test_stop_window_hook: ?StopWindowHook = null;
+/// Test-only: runs in `startCaptured` after `prepareSnapshot` and before it
+/// updates `published_running`, so a test can let the worker exit in that window.
+var test_start_prepare_window_hook: ?StopWindowHook = null;
 /// Test-only: set once a call of `joinEntry` holds the entry's join lock and
 /// joins its worker, so a test can start a second join while the first runs.
 var test_join_entered: ?*std.Io.Event = null;
@@ -1260,8 +1263,11 @@ pub const Runtime = struct {
         var prepared = try self.prepareSnapshot(alloc, entry.execution_id);
         // A command that ended as the wait finished is no crossing.
         if (quiet_crossed) prepared.snapshot.quiet_crossed = prepared.snapshot.quiet_notice;
+        if (builtin.is_test) {
+            if (test_start_prepare_window_hook) |hook| hook.run(hook.context);
+        }
         entry.mutex.lockUncancelable(zio);
-        if (!entry.isTerminal()) entry.published_running = true;
+        if (prepared.snapshot.state == .running) entry.published_running = true;
         entry.mutex.unlock(zio);
         published = true;
         return prepared;
@@ -4955,4 +4961,86 @@ test "captured waits, stop settle, and quiet durations ignore wall clock jumps" 
     defer timed.deinit(alloc);
     try runtime.commitDelivery(timed.snapshot.execution_id, timed.reservation_id);
     try std.testing.expectEqual(SnapshotState{ .completed = .{ .exit_code = 0 } }, timed.snapshot.state);
+}
+
+test "startCaptured retains tombstone when worker exits between prepareSnapshot and published_running" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const go_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "go" });
+    defer alloc.free(go_path);
+    const command = try alloc.print("while [ ! -e '{s}' ]; do sleep 0.01; done; printf 'tail\\n'", .{go_path});
+    defer alloc.free(command);
+
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const execution_id = "managed-published-running-race";
+    const Window = struct {
+        runtime: *Runtime,
+        execution_id: []const u8,
+        dir: std.Io.Dir,
+        entered: bool = false,
+        err: ?anyerror = null,
+
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.entered = true;
+            const zio = io_mod.getIo();
+            self.dir.writeFile(zio, .{ .sub_path = "go", .data = "go\n" }) catch |err| {
+                self.err = err;
+                return;
+            };
+            const entry = self.runtime.acquireEntry(self.execution_id) orelse {
+                self.err = error.ExecutionNotFound;
+                return;
+            };
+            defer self.runtime.releaseEntry(entry);
+            entry.worker_done.waitTimeout(zio, .{ .duration = .{
+                .raw = .fromMilliseconds(state_wait_ms),
+                .clock = .awake,
+            } }) catch |err| {
+                self.err = err;
+            };
+        }
+    };
+    var window: Window = .{
+        .runtime = &runtime,
+        .execution_id = execution_id,
+        .dir = tmp.dir,
+    };
+    test_start_prepare_window_hook = .{ .context = &window, .run = Window.run };
+    defer test_start_prepare_window_hook = null;
+
+    var input = StartCapturedInput{
+        .execution_id = execution_id,
+        .command = command,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = state_wait_ms,
+        .command_artifact_dir = null,
+        .yield_time_ms = 1,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+
+    try std.testing.expect(window.entered);
+    if (window.err) |err| return err;
+    try std.testing.expectEqual(SnapshotState.running, started.snapshot.state);
+    try std.testing.expect(started.snapshot.retained);
+    try std.testing.expectEqualStrings("", started.snapshot.output_delta);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+
+    try std.testing.expect(runtime.isTombstone(execution_id));
+    var retained = (try runtime.retainedTerminalSnapshot(alloc, execution_id)) orelse
+        return error.TestExpectedEqual;
+    defer retained.deinit(alloc);
+    try std.testing.expectEqual(SnapshotState{ .completed = .{ .exit_code = 0 } }, retained.snapshot.state);
+    try std.testing.expectEqualStrings("tail\n", retained.snapshot.output_delta);
+    try runtime.commitDelivery(retained.snapshot.execution_id, retained.reservation_id);
 }

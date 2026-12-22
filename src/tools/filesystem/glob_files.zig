@@ -136,7 +136,10 @@ fn callWithList(
         return .{ .success = try formatMatches(ctx.allocator, input.pattern, &.{}, false, .{}, ctx.max_list_entries) };
     };
     const root_relative = try pathing.workspaceRelativePath(arena, ctx.workspace_root, root.absolute);
-    var compiled_pattern = glob_pattern.Pattern.compile(arena, static_base.pattern) catch |err| switch (err) {
+    var compiled_pattern = (if (static_base.base.len > 0)
+        glob_pattern.Pattern.compileAnchored(arena, static_base.pattern)
+    else
+        glob_pattern.Pattern.compile(arena, static_base.pattern)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "glob_files field \"pattern\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
         error.TooManyBraceExpansions => {
@@ -1567,6 +1570,241 @@ test "glob_files prunes recursion by pattern depth before candidate cap" {
             .success => |body| try std.testing.expectEqualStrings("[glob] 1 matches for *.zig\n - dev/fx/build.zig\n", body),
             else => return error.TestUnexpectedResult,
         }
+    }
+}
+
+test "glob_files anchors patterns after static base extraction" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    for ([_][]const u8{
+        "top.go",
+        "sub/nested.go",
+        "dir/a",
+        "dir/b",
+        "dir/c",
+        "dir/file.ext",
+        "dir/top.ext",
+        "dir/top.go",
+        "dir/top.yml",
+        "dir/aaa/a",
+        "dir/aaa/b",
+        "dir/aaa/c",
+        "dir/aaa/file.ext",
+        "dir/aaa/nested.ext",
+        "dir/aaa/nested.go",
+        "dir/aaa/sub",
+        "dir/sub/nested.ext",
+        "dir/sub/nested.yml",
+        "dir/sub/sub",
+        "dir/sub/.hidden/a.yml",
+        "dir/.hidden/a.yml",
+        "dir/.hidden/b.yml",
+        "dir/.other/c.yml",
+    }) |sub_path| {
+        alloc.free(try writeTempFile(alloc, &tmp, sub_path, "x\n"));
+    }
+
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_list_entries = 50,
+    };
+
+    const DepthSpy = struct {
+        threadlocal var called: bool = false;
+        threadlocal var max_depth: ?usize = null;
+
+        fn list(_: Allocator, _: Allocator, _: []const u8, _: []const u8, options: tool_files.Options) tool_files.Error!tool_files.Listing {
+            called = true;
+            max_depth = options.max_depth;
+            return .{
+                .files = &.{},
+                .candidate_cap = options.candidate_cap,
+                .incomplete = false,
+                .cap_reached = false,
+                .skipped_overlong = 0,
+                .skipped_by_name = .{},
+            };
+        }
+    };
+
+    for ([_]struct {
+        pattern: []const u8,
+        path: []const u8 = ".",
+        mode: OutputMode = .matches,
+        candidate_cap: usize = tool_files.default_candidate_cap,
+        want: []const u8,
+    }{
+        .{
+            .pattern = "dir/*",
+            .candidate_cap = 7,
+            .want = "[glob] 7 matches for dir/*\n - dir/a\n - dir/b\n - dir/c\n - dir/file.ext\n - dir/top.ext\n - dir/top.go\n - dir/top.yml\n",
+        },
+        .{
+            .pattern = "dir/*.ext",
+            .candidate_cap = 2,
+            .want = "[glob] 2 matches for dir/*.ext\n - dir/file.ext\n - dir/top.ext\n",
+        },
+        .{
+            .pattern = "dir/*.ext",
+            .mode = .count,
+            .candidate_cap = 2,
+            .want = "[glob] count 2 matches for dir/*.ext\n",
+        },
+        .{
+            .pattern = "dir/file.ext",
+            .candidate_cap = 1,
+            .want = "[glob] 1 matches for dir/file.ext\n - dir/file.ext\n",
+        },
+        .{
+            .pattern = "dir/{a,b}",
+            .candidate_cap = 2,
+            .want = "[glob] 2 matches for dir/{a,b}\n - dir/a\n - dir/b\n",
+        },
+        .{
+            .pattern = "dir/{.hidden/a.yml,*.yml}",
+            .want = "[glob] 2 matches for dir/{.hidden/a.yml,*.yml}\n - dir/.hidden/a.yml\n - dir/top.yml\n",
+        },
+        .{
+            .pattern = "./*.go",
+            .candidate_cap = 1,
+            .want = "[glob] 1 matches for ./*.go\n - top.go\n",
+        },
+        .{
+            .pattern = "dir/sub/",
+            .want = "[glob] no matches for dir/sub/\n",
+        },
+        .{
+            .pattern = "*.go",
+            .path = "dir",
+            .want = "[glob] 2 matches for *.go\n - dir/aaa/nested.go\n - dir/top.go\n",
+        },
+    }) |case| {
+        const owned_pattern = try alloc.dupe(u8, case.pattern);
+        const owned_path = alloc.dupe(u8, case.path) catch |err| {
+            alloc.free(owned_pattern);
+            return err;
+        };
+        var input: Input = .{ .pattern = owned_pattern, .path = owned_path, .mode = case.mode };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithWorkspaceOptions(ctx, erased, .{ .candidate_cap = case.candidate_cap });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expectEqualStrings(case.want, body),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // `dir/**` stays recursive under `dir`.
+    {
+        var recursive = try dispatchGlobFiles(alloc, workspace, "dir/**", ".");
+        defer recursive.deinit(alloc);
+        try std.testing.expectEqual(.success, recursive.status);
+        try std.testing.expect(std.mem.find(u8, recursive.body, " - dir/a\n") != null);
+        try std.testing.expect(std.mem.find(u8, recursive.body, " - dir/aaa/nested.ext\n") != null);
+        try std.testing.expect(std.mem.find(u8, recursive.body, " - dir/sub/nested.yml\n") != null);
+        try std.testing.expect(std.mem.find(u8, recursive.body, " - top.go\n") == null);
+    }
+
+    // Anchoring does not shorten `max_pattern_bytes` for the post-base remainder.
+    {
+        const boundary = try alloc.alloc(u8, 4 + glob_pattern.max_pattern_bytes);
+        defer alloc.free(boundary);
+        @memcpy(boundary[0..4], "dir/");
+        @memset(boundary[4..], 'a');
+        var input: Input = .{
+            .pattern = try alloc.dupe(u8, boundary),
+            .path = try alloc.dupe(u8, "."),
+        };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try call(ctx, erased);
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expect(std.mem.startsWith(u8, body, "[glob] no matches for dir/")),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Verify `max_depth` passed into `list_files` after static-base narrowing.
+    for ([_]struct { pattern: []const u8, path: []const u8 = ".", want: ?usize }{
+        .{ .pattern = "dir/*", .want = 1 },
+        .{ .pattern = "dir/*.ext", .want = 1 },
+        .{ .pattern = "dir/file.ext", .want = 1 },
+        .{ .pattern = "dir/{a,b}", .want = 1 },
+        .{ .pattern = "./*.go", .want = 1 },
+        .{ .pattern = "dir/sub/", .want = 1 },
+        .{ .pattern = "dir/{.hidden/a.yml,*.yml}", .want = 2 },
+        .{ .pattern = "dir/**", .want = null },
+        .{ .pattern = "*.go", .path = "dir", .want = null },
+    }) |case| {
+        DepthSpy.called = false;
+        DepthSpy.max_depth = null;
+        const owned_pattern = try alloc.dupe(u8, case.pattern);
+        const owned_path = alloc.dupe(u8, case.path) catch |err| {
+            alloc.free(owned_pattern);
+            return err;
+        };
+        var input: Input = .{ .pattern = owned_pattern, .path = owned_path };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithList(ctx, erased, .{}, DepthSpy.list);
+        defer result.deinit(alloc);
+        try std.testing.expect(DepthSpy.called);
+        try std.testing.expectEqual(case.want, DepthSpy.max_depth);
+    }
+
+    // Mixed-brace `dir/{a/b,c}` keeps the unslashed `c` branch anchored at depth 1 (max_depth = 2).
+    {
+        var mixed_tmp = std.testing.tmpDir(.{});
+        defer mixed_tmp.cleanup();
+        const mixed_workspace = try io_mod.dirRealpathAlloc(alloc, mixed_tmp.dir, ".");
+        defer alloc.free(mixed_workspace);
+        for ([_][]const u8{
+            "dir/a/b",
+            "dir/aaa/c",
+            "dir/c",
+            "dir/sub/a/b",
+            "dir/sub/c",
+        }) |sub_path| {
+            alloc.free(try writeTempFile(alloc, &mixed_tmp, sub_path, "x\n"));
+        }
+        const mixed_ctx: tool_dispatch.DispatchContext = .{
+            .allocator = alloc,
+            .scratch_allocator = alloc,
+            .permission_mode = .auto,
+            .workspace_root = mixed_workspace,
+            .max_list_entries = 10,
+        };
+        var input: Input = .{
+            .pattern = try alloc.dupe(u8, "dir/{a/b,c}"),
+            .path = try alloc.dupe(u8, "."),
+        };
+        defer input.deinit(alloc);
+        const erased = tool_dispatch.ToolInput{ .ptr = &input, .deinit_fn = noopInputDeinit };
+        var result = try callWithWorkspaceOptions(mixed_ctx, erased, .{ .candidate_cap = 2 });
+        defer result.deinit(alloc);
+        switch (result) {
+            .success => |body| try std.testing.expectEqualStrings(
+                "[glob] 2 matches for dir/{a/b,c}\n - dir/a/b\n - dir/c\n",
+                body,
+            ),
+            else => return error.TestUnexpectedResult,
+        }
+
+        DepthSpy.called = false;
+        DepthSpy.max_depth = null;
+        var spy_result = try callWithList(mixed_ctx, erased, .{}, DepthSpy.list);
+        defer spy_result.deinit(alloc);
+        try std.testing.expect(DepthSpy.called);
+        try std.testing.expectEqual(@as(?usize, 2), DepthSpy.max_depth);
     }
 }
 

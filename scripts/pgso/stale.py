@@ -134,6 +134,7 @@ class StaleTarget:
     artifact_prefix: str
     workflow: str
     candidate_job: str
+    report_job: str
     issue_title: str
 
 
@@ -141,21 +142,23 @@ TARGETS = {
     "aarch64-linux": StaleTarget(
         aggregate_job="build-linux-aarch64 / Aggregate release eligibility",
         artifact_prefix="pgso-linux-arm64-candidate-",
-        workflow="pgso-stale-linux-arm64.yml",
+        workflow="nightly.yml",
         candidate_job="Stale-profile PGSO candidate (Linux arm64)",
+        report_job="Report stale-profile PGSO result (Linux arm64)",
         issue_title="Stale-profile PGSO check failed",
     ),
     "aarch64-macos": StaleTarget(
         aggregate_job="build-macos-arm64 / Aggregate release eligibility",
         artifact_prefix="pgso-candidate-",
-        workflow="pgso-stale-macos-arm64.yml",
+        workflow="nightly.yml",
         candidate_job="Stale-profile PGSO candidate (macOS arm64)",
+        report_job="Report stale-profile PGSO result (macOS arm64)",
         issue_title="Stale-profile PGSO check failed on macOS arm64",
     ),
 }
 NIGHTLY_WORKFLOW = "release-dry-run.yml"
 NIGHTLY_RUNS_SEARCHED = 20
-STALE_REPORT_JOB = "Report the result"
+STALE_REPORT_JOB = "Report stale-profile PGSO result (Linux arm64)"
 
 # The lists the night's candidate build wrote, which its profile goes with. A
 # target with startup scenarios also writes the startup lists.
@@ -776,7 +779,7 @@ def already_checked(repo: str, sha: str, run_id: int, target: str, api: GhApi = 
             if run["id"] == run_id:
                 continue
             jobs = {job["name"]: job["conclusion"] for job in api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100", key="jobs")["jobs"]}
-            if jobs.get(check.candidate_job) in ("success", "failure") and jobs.get(STALE_REPORT_JOB) == "success":
+            if jobs.get(check.candidate_job) in ("success", "failure") and jobs.get(check.report_job) == "success":
                 return True
     except (PgsoError, KeyError, TypeError) as error:
         emit_progress(f"cannot read the earlier checks of {sha}, so checking it: {error}", sink=sys.stderr)
