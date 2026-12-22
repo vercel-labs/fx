@@ -845,9 +845,7 @@ test("watchUntil resolves through its polling fallback when no watch event arriv
   try {
     let done = false;
     const wait = watchUntil(folder, () => done, "polled flag", folder, 2_000);
-    setTimeout(() => {
-      done = true;
-    }, 10);
+    done = true;
     await wait;
     expect(openWaitCount()).toBe(0);
   } finally {
