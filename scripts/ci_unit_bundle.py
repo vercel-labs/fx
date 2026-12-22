@@ -20,12 +20,11 @@ import json
 import os
 import pathlib
 import re
-import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 
-from scripts import unit_test_shards
+from scripts import child_process, unit_test_shards, zig_imports
 
 SUMMARY_RE = re.compile(
     r"^ci_test_runner: matched=(\d+) passed=(\d+) skipped=(\d+) failed=(\d+) leaks=(\d+) log_errors=(\d+)$",
@@ -88,7 +87,7 @@ def _list_tests(
         argv.append("--skip-unnamed")
     if filter_file is not None:
         argv.extend(["--filter-file", str(filter_file)])
-    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, check=False)
+    proc = child_process.run(argv, timeout_s=120.0, cwd=cwd, text=True, check=False)
     if proc.returncode != 0:
         detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
         raise BundleError(f"{fx_test} --list-tests failed: {detail}")
@@ -242,10 +241,9 @@ def write_shard_filter_files(
 
 
 def _run_binary(argv: list[str], *, env: dict[str, str], cwd: pathlib.Path | None) -> RunnerSummary:
-    proc = subprocess.run(argv, env=env, cwd=cwd, stdout=None, stderr=subprocess.PIPE, text=True, check=False)
+    proc = child_process.run(argv, timeout_s=2400.0, env=env, cwd=cwd, stdout=None, text=True, check=False)
     if proc.stderr:
-        sys.stderr.write(proc.stderr)
-        sys.stderr.flush()
+        print(zig_imports.display(proc.stderr), file=sys.stderr, end="", flush=True)
     if proc.returncode != 0:
         raise BundleError(f"{argv[0]} exited with status {proc.returncode}")
     summary = parse_summary(proc.stderr or "")
@@ -556,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
                     timeout_seconds=args.timeout,
                 )
     except BundleError as err:
-        print(f"error: {err}", file=sys.stderr)
+        zig_imports.show_error("ci_unit_bundle", err)
         return 1
     return 0
 

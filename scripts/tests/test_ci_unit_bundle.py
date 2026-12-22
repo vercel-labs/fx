@@ -12,7 +12,7 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts import ci_unit_bundle
+from scripts import ci_unit_bundle, zig_text
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD_ZIG = REPO_ROOT / "build.zig"
@@ -288,7 +288,7 @@ class ShardedBinaryProofTests(unittest.TestCase):
 
 class WiringTests(unittest.TestCase):
     def test_portable_test_paths_defaults_false_and_bundle_step_exists(self) -> None:
-        text = BUILD_ZIG.read_text(encoding="utf-8")
+        text = zig_text.read(BUILD_ZIG)
         self.assertIn('"portable-test-paths"', text)
         self.assertIn(") orelse false;", text)
         self.assertIn("addInstallTestBundleStep(", text)
