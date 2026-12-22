@@ -646,6 +646,10 @@ pub const Runtime = struct {
     /// Reads a clipboard image from the terminal when fx cannot read the
     /// clipboard itself, such as over SSH.
     terminal_clipboard_reader: clipboard_protocol.Reader = .{},
+    /// True while draining bytes released from an expected-reply prefix hold in
+    /// `terminal_theme_monitor` so emitted raw bytes reuse the replay mark and
+    /// can never act as decision input (R1.8, R4.1).
+    reply_hold_replay_active: bool = false,
     deferred_terminal_input_source: ?DeferredTerminalInputSource = null,
     deferred_session_input: std.ArrayList(DeferredSessionInput) = .empty,
     deferred_session_input_index: usize = 0,
@@ -797,7 +801,14 @@ pub const Runtime = struct {
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        return withTerminalInputEnrichment(self.terminal_action_decoder.feed(byte, context), context);
+        var ingress = self.terminal_action_decoder.feed(byte, context);
+        if (self.reply_hold_replay_active) {
+            if (ingress.event) |*event| switch (event.*) {
+                .raw => |*raw| raw.from_control_string_replay = true,
+                .action, .paste_byte => {},
+            };
+        }
+        return withTerminalInputEnrichment(ingress, context);
     }
 
     /// Decodes a byte that core replays after routing a `remapped_byte`. It takes

@@ -5544,6 +5544,9 @@ const App = struct {
                 if (batch.len > 0 and batch[0] != 0x1b) {
                     InputAppRuntime.adoptAbandonedControlString(self, now_ms);
                 }
+                const prev_replay = self.terminal_input_runtime.reply_hold_replay_active;
+                if (forwarded.from_reply_hold) self.terminal_input_runtime.reply_hold_replay_active = true;
+                defer self.terminal_input_runtime.reply_hold_replay_active = prev_replay;
                 for (batch, 0..) |forwarded_byte, index| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
                     if (self.should_exit) {
@@ -5578,6 +5581,11 @@ const App = struct {
                     }
                 },
                 .theme_monitor => {
+                    const prev_replay = self.terminal_input_runtime.reply_hold_replay_active;
+                    if (self.terminal_input_runtime.terminal_theme_monitor.deferredInputFromReplyHold()) {
+                        self.terminal_input_runtime.reply_hold_replay_active = true;
+                    }
+                    defer self.terminal_input_runtime.reply_hold_replay_active = prev_replay;
                     try self.handleAfterThemeMonitorByte(byte);
                     if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(

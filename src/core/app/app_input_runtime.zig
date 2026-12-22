@@ -30862,4 +30862,29 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         monitor.query_state = .idle;
         try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
     }
+
+    // 8. Releasing a disproved expected-reply prefix from theme_monitor with
+    //    `reply_hold_replay_active` marks emitted raw bytes with the replay
+    //    guard so they never approve a decision prompt, while decoded CSI
+    //    arrows still navigate normally (R1.8, R4.1).
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        app.terminal_input_runtime.reply_hold_replay_active = true;
+        defer app.terminal_input_runtime.reply_hold_replay_active = false;
+
+        // Raw '2' released from an expected-reply hold must never approve.
+        try feedRoutingBytes(&app, "2");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+
+        // Decoded CSI Down arrow (`\x1b[B`) released from a DA1 prefix hold still navigates.
+        try std.testing.expectEqual(@as(usize, 0), app.agent().approval_prompt.decision.choice_index);
+        try feedRoutingBytes(&app, "\x1b[B");
+        try std.testing.expectEqual(@as(usize, 1), app.agent().approval_prompt.decision.choice_index);
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    }
 }
