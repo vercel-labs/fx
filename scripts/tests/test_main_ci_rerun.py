@@ -7,12 +7,14 @@ import json
 import os
 import pathlib
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 
 from scripts import main_ci_rerun
 from scripts.tests.test_ci_modules import ci_runs_module
@@ -68,7 +70,7 @@ class MainCiRerunWorkflowTests(unittest.TestCase):
         top_perms = permissions_entries(text, "")
         self.assertEqual(top_perms, {"contents": "read"})
 
-        self.assertIn("group: main-ci-rerun-${{ github.event.workflow_run.id }}", text)
+        self.assertIn("group: main-ci-rerun-main", text)
         self.assertIn("cancel-in-progress: false", text)
 
         jobs = workflow_jobs(text)
@@ -87,6 +89,35 @@ class MainCiRerunWorkflowTests(unittest.TestCase):
             self.assertIn(clause, job)
         self.assertIn("python3 -m scripts.main_ci_rerun", job)
 
+    def test_sparse_checkout_set_imports_cleanly_in_isolation(self) -> None:
+        text = RERUN_WORKFLOW.read_text(encoding="utf-8")
+        match = re.search(r"sparse-checkout:\s*\|\n((?:\s+\S+\n)+)", text)
+        self.assertIsNotNone(match, "sparse-checkout block missing from main-ci-rerun.yml")
+        paths = [line.strip() for line in match.group(1).splitlines() if line.strip()]
+        self.assertIn("scripts/main_ci_rerun.py", paths)
+        self.assertIn("scripts/child_process.py", paths)
+        self.assertIn("scripts/zig_imports.py", paths)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            isolated = pathlib.Path(tmp)
+            for rel in paths:
+                src = REPO_ROOT / rel
+                self.assertTrue(src.is_file(), f"missing sparse-checkout file {rel}")
+                dst = isolated / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+            env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+            done = subprocess.run(
+                [sys.executable, "-m", "scripts.main_ci_rerun", "--help"],
+                cwd=isolated,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            self.assertIn("--run-id", done.stdout)
+
 
 class MainCiRerunLogicTests(unittest.TestCase):
     def test_eligible_event_table(self) -> None:
@@ -96,6 +127,8 @@ class MainCiRerunLogicTests(unittest.TestCase):
             ("merge_group rejected", {"event": "merge_group"}, False),
             ("attempt 2 rejected", {"run_attempt": 2}, False),
             ("attempt 3 rejected", {"run_attempt": 3}, False),
+            ("boolean run_attempt True rejected", {"run_attempt": True}, False),
+            ("boolean id True rejected", {"id": True}, False),
             ("cancelled rejected", {"conclusion": "cancelled"}, False),
             ("success rejected", {"conclusion": "success"}, False),
             ("timed_out rejected", {"conclusion": "timed_out"}, False),
@@ -180,6 +213,40 @@ class MainCiRerunLogicTests(unittest.TestCase):
         action, _ = main_ci_rerun.rerun_failed_once(repo=REPO, run_id=2001, gh=fake_gh)
         self.assertEqual(action, "rerun")
         self.assertEqual(calls[-1], ["run", "rerun", "2001", "--repo", REPO, "--failed"])
+
+    def test_serialized_close_failures_prevent_older_run_evicting_newer_run(self) -> None:
+        older = make_run(id=2001, run_number=600)
+        newer = make_run(id=2002, run_number=601)
+        state = {2001: dict(older), 2002: dict(newer)}
+        reran: list[int] = []
+
+        def fake_gh(args: list[str]) -> tuple[int, str, str]:
+            if args[0] == "api" and args[1].startswith(f"repos/{REPO}/actions/runs/"):
+                rid = int(args[1].rsplit("/", 1)[1])
+                return 0, json.dumps(state[rid]), ""
+            if args[0] == "api" and "workflows/pr.yml/runs" in args[1]:
+                return 0, json.dumps({"workflow_runs": [state[2002], state[2001]]}), ""
+            if args[:2] == ["run", "rerun"]:
+                rid = int(args[2])
+                reran.append(rid)
+                state[rid]["status"] = "queued"
+                state[rid]["conclusion"] = None
+                state[rid]["run_attempt"] = 2
+                return 0, "", ""
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        action_newer, _ = main_ci_rerun.rerun_failed_once(repo=REPO, run_id=2002, gh=fake_gh)
+        action_older, _ = main_ci_rerun.rerun_failed_once(repo=REPO, run_id=2001, gh=fake_gh)
+        self.assertEqual((action_newer, action_older), ("rerun", "skipped"))
+        self.assertEqual(reran, [2002])
+
+    def test_run_gh_wraps_timeout_and_oserror_as_main_ci_rerun_error(self) -> None:
+        with mock.patch("scripts.main_ci_rerun.child_process.run", side_effect=subprocess.TimeoutExpired(["gh"], 60)):
+            with self.assertRaisesRegex(main_ci_rerun.MainCiRerunError, "did not finish"):
+                main_ci_rerun._run_gh(["api", "repos/a/b"])
+        with mock.patch("scripts.main_ci_rerun.child_process.run", side_effect=OSError(2, "No such file")):
+            with self.assertRaisesRegex(main_ci_rerun.MainCiRerunError, "cannot run gh"):
+                main_ci_rerun._run_gh(["api", "repos/a/b"])
 
 
 class DevGateAttempt2Tests(unittest.TestCase):
@@ -286,6 +353,46 @@ class DevGateAttempt2Tests(unittest.TestCase):
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
         self.assertIn("attempt 1 failed; waiting", done.stdout)
         self.assertIn("attempt 1 did not pass", done.stdout)
+
+    def test_gate_stops_after_five_consecutive_jobs_api_errors(self) -> None:
+        script = extract_dev_gate_python()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            jobs_calls = root / "jobs_calls.txt"
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_gh = fake_bin / "gh"
+            run_obj = make_run(id=3005, run_attempt=1, status="completed", conclusion="success")
+            fake_gh.write_text(
+                f"#!{sys.executable}\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "path = [a for a in args[1:] if not a.startswith('--')][0]\n"
+                "if 'workflows/pr.yml/runs' in path:\n"
+                f"    print(json.dumps({{'workflow_runs': [{run_obj!r}]}}))\n"
+                "elif '/jobs?' in path:\n"
+                f"    p = pathlib.Path({str(jobs_calls)!r})\n"
+                "    p.write_text(str((int(p.read_text()) if p.exists() else 0) + 1))\n"
+                "    sys.stderr.write('gh: HTTP 502\\n')\n"
+                "    raise SystemExit(1)\n"
+                "else:\n"
+                "    raise SystemExit(f'unexpected path: {path}')\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                "REPO": REPO,
+                "HEAD_SHA": HEAD_SHA,
+                "RUN_REF": "refs/heads/main",
+                "DEV_GATE_POLL_SECONDS": "0.01",
+                "DEV_GATE_TOTAL_TIMEOUT_SECONDS": "10",
+            }
+            done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("5 consecutive jobs API errors", done.stdout)
+            self.assertEqual(int(jobs_calls.read_text()), 5)
 
 
 if __name__ == "__main__":

@@ -170,7 +170,8 @@ jobs:
               return pages
 
           started = time.monotonic()
-          consecutive_errors = 0
+          runs_consecutive_errors = 0
+          jobs_consecutive_errors = 0
           last_state: tuple | None = None
           first_attempt_failed_at: dict[int, float] = {}
 
@@ -192,15 +193,15 @@ jobs:
                   raw_runs = pages[0].get("workflow_runs")
                   if not isinstance(raw_runs, list):
                       raise RuntimeError("workflow_runs is not a list")
-                  consecutive_errors = 0
+                  runs_consecutive_errors = 0
               except Exception as exc:
-                  consecutive_errors += 1
+                  runs_consecutive_errors += 1
                   print(
-                      f"::warning::Could not query pr.yml runs ({consecutive_errors}/{max_consecutive_errors}): {exc}",
+                      f"::warning::Could not query pr.yml runs ({runs_consecutive_errors}/{max_consecutive_errors}): {exc}",
                       flush=True,
                   )
-                  if consecutive_errors >= max_consecutive_errors:
-                      print(f"::error::Giving up after {max_consecutive_errors} consecutive API errors", flush=True)
+                  if runs_consecutive_errors >= max_consecutive_errors:
+                      print(f"::error::Giving up after {max_consecutive_errors} consecutive runs API errors", flush=True)
                       sys.exit(1)
                   time.sleep(poll_seconds)
                   continue
@@ -274,15 +275,15 @@ jobs:
                       for job in (page.get("jobs") or [])
                       if isinstance(job, dict)
                   ]
-                  consecutive_errors = 0
+                  jobs_consecutive_errors = 0
               except Exception as exc:
-                  consecutive_errors += 1
+                  jobs_consecutive_errors += 1
                   print(
-                      f"::warning::Could not read jobs of run {run_id} ({consecutive_errors}/{max_consecutive_errors}): {exc}",
+                      f"::warning::Could not read jobs of run {run_id} ({jobs_consecutive_errors}/{max_consecutive_errors}): {exc}",
                       flush=True,
                   )
-                  if consecutive_errors >= max_consecutive_errors:
-                      print(f"::error::Giving up after {max_consecutive_errors} consecutive API errors", flush=True)
+                  if jobs_consecutive_errors >= max_consecutive_errors:
+                      print(f"::error::Giving up after {max_consecutive_errors} consecutive jobs API errors", flush=True)
                       sys.exit(1)
                   time.sleep(poll_seconds)
                   continue

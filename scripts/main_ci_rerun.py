@@ -25,6 +25,9 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 
+from scripts import child_process
+from scripts.zig_imports import display, show_error
+
 PR_WORKFLOW_PATH = ".github/workflows/pr.yml"
 TARGET_BRANCH = "main"
 GH_TIMEOUT_SECONDS = 60
@@ -39,13 +42,17 @@ class MainCiRerunError(Exception):
 
 
 def _run_gh(args: Sequence[str]) -> tuple[int, str, str]:
-    completed = subprocess.run(
-        ["gh", *args],
-        capture_output=True,
-        text=True,
-        timeout=GH_TIMEOUT_SECONDS,
-        check=False,
-    )
+    try:
+        completed = child_process.run(
+            ["gh", *args],
+            timeout_s=GH_TIMEOUT_SECONDS,
+            text=True,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise MainCiRerunError(f"gh did not finish in {GH_TIMEOUT_SECONDS} s") from None
+    except OSError as error:
+        raise MainCiRerunError(f"cannot run gh: {error.strerror or error}") from None
     return completed.returncode, completed.stdout, completed.stderr
 
 
@@ -78,13 +85,14 @@ def eligible_for_rerun(run: Mapping[str, object], *, repo: str, branch: str = TA
         return False, f"status is {run.get('status')!r}, not 'completed'"
     if run.get("conclusion") != "failure":
         return False, f"conclusion is {run.get('conclusion')!r}, not 'failure'"
-    if run.get("run_attempt") != 1:
-        return False, f"run_attempt is {run.get('run_attempt')!r}, not 1"
+    attempt = run.get("run_attempt")
+    if type(attempt) is not int or attempt != 1:
+        return False, f"run_attempt is {attempt!r}, not 1"
     if _repo_full_name(run.get("repository")) != repo:
         return False, f"repository is {_repo_full_name(run.get('repository'))!r}, not {repo!r}"
     if _repo_full_name(run.get("head_repository")) != repo:
         return False, f"head_repository is {_repo_full_name(run.get('head_repository'))!r}, not {repo!r}"
-    if not isinstance(run.get("id"), int):
+    if type(run.get("id")) is not int:
         return False, "run id is missing"
     return True, "eligible failed attempt-1 push run on main"
 
@@ -191,9 +199,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         action, reason = rerun_failed_once(repo=args.repo, run_id=args.run_id, branch=args.branch)
     except MainCiRerunError as error:
-        print(f"::error::main_ci_rerun: {error}", file=sys.stderr)
+        show_error("main_ci_rerun", error)
         return 1
-    print(f"main_ci_rerun [{action}]: {reason}")
+    print(f"main_ci_rerun [{action}]: {display(reason)}")
     return 0
 
 
