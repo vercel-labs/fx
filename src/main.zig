@@ -2226,6 +2226,7 @@ const App = struct {
 
     fn historyCatchupReadyForPoll(self: *App) bool {
         if (!self.shell.render_requests.hasPending()) return false;
+        if (self.shell.historyFillHoldActive()) return false;
         if (self.shell.fullTranscriptActive() or self.shell.full_transcript_open_request != null) return false;
         if (self.shell.render_requests.attempt_active or self.input_runtime.picker.draft.file_completion.active) return false;
         if (self.terminal_input_runtime.native_clear_probe.active() or self.shell.sessionScrollbackHandoffPending()) return false;
@@ -2272,7 +2273,7 @@ const App = struct {
                 InputAppRuntime.terminalPasteActive(self),
             .gesture_armed = self.anyInputGestureArmed(),
             .resize_pending = resize_interlock.resizePending() or !shell_runtime.resizeLifecycleIdle(&self.shell),
-            .open_ui_waiting = self.openUiWaitingForBackground(),
+            .open_ui_waiting = self.openUiWaitingForBackground() or self.shell.historyFillHoldActive(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
             .draft_wake_ms = if (comptime host_profile.durable_sessions)
@@ -4795,6 +4796,7 @@ const App = struct {
         if (!try WorkerAppRuntime.authorizeInteractiveAdmission(self, self.screenAgent())) return;
 
         if (comptime !host_target.is_wasm) {
+            self.shell.pollHistoryFillHoldRelease();
             if (self.file_index.joinThreadIfDone(std.heap.c_allocator)) {
                 self.shell.render_requests.request(.footer);
             }
