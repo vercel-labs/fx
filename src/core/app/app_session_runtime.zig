@@ -8766,7 +8766,7 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
+        pub fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
             var sink = LiveHistorySink(App){ .app = app };
             return writeAssistantHistoryMarkdownToSink(app, &sink, null, text);
         }

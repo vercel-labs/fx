@@ -267,6 +267,7 @@ pub const StreamChunkContext = struct {
     }
 
     pub fn deinit(self: *StreamChunkContext) void {
+        self.clearHeldLanguageMirror();
         self.file_links.deinit(self.alloc);
         self.markdown.deinit(self.alloc);
         self.raw_text.deinit(self.alloc);
@@ -274,6 +275,10 @@ pub const StreamChunkContext = struct {
         self.initial_line_prefix.deinit(self.alloc);
         self.provisional_statuses.deinit(self.alloc);
         deinitEventList(self.alloc, &self.sent_tail);
+    }
+
+    fn clearHeldLanguageMirror(self: *const StreamChunkContext) void {
+        if (self.hooks.clear_held_language_text) |clear| clear(self.hooks.ctx);
     }
 
     pub fn start_response(self: *StreamChunkContext) !void {
@@ -321,6 +326,7 @@ pub const StreamChunkContext = struct {
         self.markdown = .{};
         self.file_links.deinit(self.alloc);
         self.initial_line_prefix.clearRetainingCapacity();
+        self.clearHeldLanguageMirror();
         self.saw_visible_text = false;
         self.response_started = false;
         self.last_byte_was_newline = false;
@@ -363,6 +369,7 @@ pub const StreamChunkContext = struct {
     pub fn accept_staged_response_language(self: *StreamChunkContext) !void {
         if (!self.response_language_staging()) return;
         self.response_language_accepted = true;
+        self.clearHeldLanguageMirror();
         try publishAssistantChunkResolved(self, self.raw_text.items);
     }
 
@@ -396,6 +403,7 @@ pub const StreamChunkContext = struct {
             );
         }
         self.raw_text.clearRetainingCapacity();
+        self.clearHeldLanguageMirror();
         self.file_links.deinit(self.alloc);
         self.initial_line_prefix.clearRetainingCapacity();
         self.saw_visible_text = false;
@@ -716,7 +724,12 @@ fn streamAssistantChunk(stream_ctx: *StreamChunkContext, chunk: []const u8) !voi
             }
         }
         // Text that may still be rejected is never drawn on screen
-        // (`tests/tla/assistant_stream/StagedPreview.tla` UnacceptedNeverShown).
+        // (`tests/tla/assistant_stream/StagedPreview.tla` UnacceptedNeverShown),
+        // but raw held bytes are mirrored so the exit-flush owner can decide
+        // and print accepted/undecidable content if process exit interrupts streaming.
+        if (stream_ctx.hooks.note_held_language_chunk) |note| {
+            note(stream_ctx.hooks.ctx, stream_ctx.response_language_expected, chunk);
+        }
         return;
     }
     try publishAssistantChunkResolved(stream_ctx, chunk);

@@ -10,6 +10,7 @@ const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const response_language = @import("../agent/runtime/response_language.zig");
 const terminal_ui_projection = @import("../terminal/ui_projection.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -1442,6 +1443,25 @@ pub fn Runtime(comptime App: type) type {
         const max_exit_transcript_replay_frames: usize = 64;
         const max_exit_transcript_replay_ms: i64 = 250;
 
+        /// Resolves any assistant text still held by the response-language gate
+        /// when the process exits (`/exit`, `/quit`, `SIGTERM`, `SIGHUP`, etc.):
+        /// accepted or undecidable text commits once through the live markdown
+        /// renderer (preserving control escaping) so the exit replay loop below
+        /// prints it before the resume hint; rejected wrong-language text is
+        /// dropped cleanly.
+        fn releaseHeldLanguageTextForExit(app: *App) bool {
+            if (comptime !@hasDecl(App, "screenAgent") or !@hasDecl(App, "pacerEmit")) return false;
+            const agent = app.screenAgent();
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "takeHeldLanguageText")) return false;
+            const held = agent.worker.takeHeldLanguageText(app.alloc) orelse return false;
+            defer app.alloc.free(held.text);
+            if (held.text.len == 0) return false;
+            const actual = response_language.evidence(held.text).script;
+            if (held.expected != null and actual != null and actual.? != held.expected.?) return false;
+            app_session_runtime.Runtime(App).writeAssistantHistoryMarkdown(app, held.text) catch return false;
+            return true;
+        }
+
         /// Writes any transcript rows still owed to the primary screen or
         /// scrollback before process exit takes owed notices, hands the
         /// terminal back, and prints the resume hint (UI-7.1, R1.8). Leaves
@@ -1482,8 +1502,16 @@ pub fn Runtime(comptime App: type) type {
                 ) catch return;
             } else if (app.terminal.alternate_screen_owner != .none) {
                 return;
-            } else if (app.shell.terminal_reset_pending or
-                (!app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
+            }
+
+            // Composable exit release for response-language-held assistant text:
+            // decides held text using the same rule as cancel (accepted/undecidable
+            // renders and commits once, escaped, before the exit frame replay;
+            // rejected wrong-language text is dropped).
+            const released_held_language = releaseHeldLanguageTextForExit(app);
+
+            if (app.shell.terminal_reset_pending or
+                (!released_held_language and !app.shell.flow_unwritten and !app.shell.historyCatchupPending()))
             {
                 return;
             }

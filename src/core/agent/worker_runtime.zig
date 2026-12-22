@@ -27,6 +27,7 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const compactor = @import("../compactor/compactor.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
+const language_script = @import("../shared/language_script.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -1177,6 +1178,12 @@ pub const WorkerRuntime = struct {
     history_publication_response: HistoryPublicationResponse = .idle,
     /// Guarded by `worker_mutex`.
     worker_events: WorkerEventQueue = .{},
+    /// Raw assistant bytes currently held by the response-language gate while
+    /// streaming. Never painted until accepted; taken only by the exit-flush
+    /// owner (`RenderAppRuntime.flushOwedTranscriptForExit`) so process exit
+    /// resolves held text identically to cancel.
+    held_language_text: std.ArrayList(u8) = .empty,
+    held_language_expected: ?language_script.Script = null,
     /// How far the drain that gave the head events back scanned their
     /// segment; the next take hands it over. Guarded by `worker_mutex`.
     head_segment: ?HeadSegmentProgress = null,
@@ -1587,8 +1594,48 @@ pub const WorkerRuntime = struct {
 
         for (self.worker_events.pending()) |event| freeWorkerEvent(alloc, event);
         self.worker_events.deinit(alloc);
+        self.held_language_text.deinit(alloc);
 
         self.agent_turn_settings.deinit(alloc);
+    }
+
+    pub const HeldLanguageSnapshot = struct {
+        text: []u8,
+        expected: ?language_script.Script,
+    };
+
+    pub fn appendHeldLanguageChunk(
+        self: *WorkerRuntime,
+        alloc: std.mem.Allocator,
+        expected: ?language_script.Script,
+        chunk: []const u8,
+    ) void {
+        if (chunk.len == 0) return;
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        self.held_language_expected = expected;
+        self.held_language_text.appendSlice(alloc, chunk) catch {};
+    }
+
+    pub fn clearHeldLanguageText(self: *WorkerRuntime) void {
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        self.held_language_text.clearRetainingCapacity();
+        self.held_language_expected = null;
+    }
+
+    pub fn takeHeldLanguageText(self: *WorkerRuntime, alloc: std.mem.Allocator) ?HeldLanguageSnapshot {
+        const io = io_mod.getIo();
+        self.worker_mutex.lockUncancelable(io);
+        defer self.worker_mutex.unlock(io);
+        if (self.held_language_text.items.len == 0) return null;
+        const copy = alloc.dupe(u8, self.held_language_text.items) catch return null;
+        const expected = self.held_language_expected;
+        self.held_language_text.clearRetainingCapacity();
+        self.held_language_expected = null;
+        return .{ .text = copy, .expected = expected };
     }
 
     /// Gives this worker's later turns `settings`, a copy from

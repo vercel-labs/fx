@@ -2153,6 +2153,9 @@ const App = struct {
     pub fn presentCloseSignalExit(self: *App) void {
         if (comptime host_target.is_wasm) return;
         defer closer.finishLoopSignalPresentation();
+        if (self.holdsTerminal()) {
+            RenderAppRuntime.flushOwedTranscriptForExit(self, flushRequestedFrame);
+        }
         SessionAppRuntime.requestResumeHandoff(self.screenAgent());
         AgentsAppRuntime.liftResumeIntent(self);
         var resume_line_buffer: [512]u8 = undefined;

@@ -1885,6 +1885,7 @@ async function launchRouteRecoveryTui(
     traceScopes?: string;
     width?: number;
     height?: number;
+    remainOnExit?: boolean;
   } = {},
 ) {
   root = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
@@ -1908,6 +1909,7 @@ async function launchRouteRecoveryTui(
     cwd: workspace,
     width: options.width ?? 72,
     height: options.height ?? 24,
+    remainOnExit: options.remainOnExit,
     minimumHistoryLines: 200,
     stderrPath,
     env: {
@@ -3936,6 +3938,160 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     },
     TIMEOUT * 2,
   );
+
+  for (const mode of ["SIGTERM", "SIGHUP", "/exit"] as const) {
+    test(
+      `held English code block past 4 KiB prints once before exit hint on ${mode}, while held CJK is dropped`,
+      async () => {
+        // 1. Eligible/undecidable held English code block (64 rows, includes control chars).
+        {
+          const held = heldFakeGatewayFinalText();
+          try {
+            const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+              `fx-tui-exit-en-${mode.replace("/", "")}-`,
+              [() => held.response],
+              { width: 140, height: 40, remainOnExit: true },
+            );
+            const home = join(root!, "home");
+
+            await session!.sendText(
+              "The lockfile is broken again. Say what you will inspect next.",
+            );
+            await waitForCondition(
+              () => queuedGateway.requests.length === 1,
+              `exit ${mode} English request`,
+            );
+
+            let sentBytes = 0;
+            const send = (chunk: string) => {
+              sentBytes += Buffer.byteLength(chunk);
+              held.send(chunk);
+            };
+            send("```txt\n");
+            for (let i = 1; i <= 64; i++) {
+              const id = String(i).padStart(3, "0");
+              if (i === 32) {
+                send(`exrow-${id} CTRL \x1b]52;c;SGVsbG8=\x07 \x1b[31;31H ENDCTRL 1234567890 1234567890\n`);
+              } else {
+                send(`exrow-${id} 1234567890 1234567890 1234567890 1234567890 1234567890\n`);
+              }
+            }
+            expect(sentBytes).toBeGreaterThan(4096);
+
+            const heldPane = await session!.waitForPane(
+              (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+              TIMEOUT,
+            );
+            expect(heldPane).not.toContain("exrow-001");
+            expect(heldPane).not.toContain("exrow-064");
+
+            if (mode === "/exit") {
+              await session!.sendText("/exit");
+            } else {
+              const pid = session!.processPid();
+              expect(pid).toBeGreaterThan(0);
+              process.kill(pid, mode);
+            }
+            await waitForCondition(
+              () => !session!.isPaneAlive(),
+              `exit ${mode} English pane dead`,
+              TIMEOUT,
+            );
+            held.dispose();
+
+            const scrollback = await session!.captureFullScrollback();
+            const hintIdx = scrollback.indexOf("fx --resume");
+            for (let i = 1; i <= 64; i++) {
+              const marker = `exrow-${String(i).padStart(3, "0")}`;
+              expect(scrollback.split(marker).length - 1).toBe(1);
+              if (hintIdx >= 0) expect(scrollback.indexOf(marker)).toBeLessThan(hintIdx);
+            }
+            expect(hintIdx).toBeGreaterThanOrEqual(0);
+            expect(scrollback).toContain("\\x1b]52;c;SGVsbG8=\\x07");
+            if (mode === "/exit") {
+              const sessions = rootSessionIds(home);
+              expect(sessions).toHaveLength(1);
+              const stored = savedText(home, sessions[0]!);
+              expect(stored).toContain("exrow-001");
+              expect(stored).toContain("exrow-064");
+            }
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+            await session!.kill();
+            session = null;
+          } finally {
+            held.dispose();
+          }
+        }
+
+        // 2. Wrong-language held CJK text (>4 KiB) is dropped on exit (never printed or saved).
+        {
+          const held = heldFakeGatewayFinalText();
+          try {
+            const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+              `fx-tui-exit-cjk-${mode.replace("/", "")}-`,
+              [() => held.response],
+              { width: 120, height: 36, remainOnExit: true },
+            );
+            const home = join(root!, "home");
+
+            await session!.sendText(
+              "The lockfile is broken again. Say what you will inspect next.",
+            );
+            await waitForCondition(
+              () => queuedGateway.requests.length === 1,
+              `exit ${mode} CJK request`,
+            );
+
+            let sentBytes = 0;
+            for (let i = 1; i <= 64; i++) {
+              const id = String(i).padStart(3, "0");
+              const line = `第${id}行：我会先检查锁文件和依赖清单配置，并输出诊断信息。\n`;
+              sentBytes += Buffer.byteLength(line);
+              held.send(line);
+            }
+            expect(sentBytes).toBeGreaterThan(4096);
+
+            const heldPane = await session!.waitForPane(
+              (pane) => pane.includes("Generating") && /↓[1-9]\.\dk/.test(pane),
+              TIMEOUT,
+            );
+            expect(heldPane).not.toContain("第001行");
+            expect(heldPane).not.toContain("第064行");
+
+            if (mode === "/exit") {
+              await session!.sendText("/exit");
+            } else {
+              const pid = session!.processPid();
+              expect(pid).toBeGreaterThan(0);
+              process.kill(pid, mode);
+            }
+            await waitForCondition(
+              () => !session!.isPaneAlive(),
+              `exit ${mode} CJK pane dead`,
+              TIMEOUT,
+            );
+            held.dispose();
+
+            const scrollback = await session!.captureFullScrollback();
+            expect(scrollback).not.toContain("第001行");
+            expect(scrollback).not.toContain("第064行");
+            const sessions = rootSessionIds(home);
+            if (sessions.length > 0) {
+              const stored = savedText(home, sessions[0]!);
+              expect(stored).not.toContain("第001行");
+              expect(stored).not.toContain("第064行");
+            }
+            expect(readFileSync(stderrPath, "utf8")).toBe("");
+            await session!.kill();
+            session = null;
+          } finally {
+            held.dispose();
+          }
+        }
+      },
+      TIMEOUT * 3,
+    );
+  }
 
   test(
     "full-window output limit is bounded in the agent request",

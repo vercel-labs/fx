@@ -770,3 +770,65 @@ test "resolveHeldResponseLanguageOnCancel commits eligible held text once and dr
         try std.testing.expectEqualStrings("", stream_ctx.interruption_source_or(""));
     }
 }
+
+test "held response-language chunks mirror while staging and clear on accept, drop, recovery, and deinit" {
+    const alloc = std.testing.allocator;
+    const WorkerRuntime = @import("../../worker_runtime.zig").WorkerRuntime;
+    const Script = @import("../../../shared/language_script.zig").Script;
+
+    // 1. WorkerRuntime mirror append / take / clear semantics.
+    {
+        var worker: WorkerRuntime = .{};
+        defer worker.deinit(alloc);
+        worker.appendHeldLanguageChunk(alloc, .latin, "```txt\nrow-001\n");
+        worker.appendHeldLanguageChunk(alloc, .latin, "row-002\n");
+        const snap = worker.takeHeldLanguageText(alloc).?;
+        defer alloc.free(snap.text);
+        try std.testing.expectEqual(@as(?Script, .latin), snap.expected);
+        try std.testing.expectEqualStrings("```txt\nrow-001\nrow-002\n", snap.text);
+        try std.testing.expect(worker.takeHeldLanguageText(alloc) == null);
+
+        worker.appendHeldLanguageChunk(alloc, .latin, "stale");
+        worker.clearHeldLanguageText();
+        try std.testing.expect(worker.takeHeldLanguageText(alloc) == null);
+    }
+
+    // 2. StreamChunkContext mirrors held chunks and clears on accept, drop, and deinit.
+    {
+        const Holder = struct {
+            var worker: WorkerRuntime = .{};
+            fn note(_: *anyopaque, script: ?Script, chunk: []const u8) void {
+                worker.appendHeldLanguageChunk(std.testing.allocator, script, chunk);
+            }
+            fn clear(_: *anyopaque) void {
+                worker.clearHeldLanguageText();
+            }
+        };
+        Holder.worker = .{};
+        defer Holder.worker.deinit(alloc);
+
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var deps = hooks.deps();
+        deps.note_held_language_chunk = Holder.note;
+        deps.clear_held_language_text = Holder.clear;
+
+        var stream_ctx = StreamChunkContext{
+            .hooks = &deps,
+            .turn_id = 1,
+            .alloc = alloc,
+            .response_language_expected = .latin,
+            .response_language_hold_until_completion = true,
+        };
+        defer stream_ctx.deinit();
+
+        runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "```txt\nexrow-001\n");
+        const snap1 = Holder.worker.takeHeldLanguageText(alloc).?;
+        defer alloc.free(snap1.text);
+        try std.testing.expectEqualStrings("```txt\nexrow-001\n", snap1.text);
+
+        runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "exrow-002\n");
+        try stream_ctx.accept_staged_response_language();
+        try std.testing.expect(Holder.worker.takeHeldLanguageText(alloc) == null);
+    }
+}

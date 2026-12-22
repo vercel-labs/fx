@@ -546,6 +546,8 @@ pub fn Bindings(comptime App: type) type {
                 .propagate_grant = agentPropagateGrant,
                 .push_event = agentPushEvent,
                 .push_text = agentPushText,
+                .note_held_language_chunk = agentNoteHeldLanguageChunk,
+                .clear_held_language_text = agentClearHeldLanguageText,
                 .push_tool_lifecycle = agentPushToolLifecycle,
                 .early_tool_request_notices = true,
                 .pending_tool_headers = true,
@@ -1652,6 +1654,20 @@ pub fn Bindings(comptime App: type) type {
                 }
             }
             try app_worker_runtime.Runtime(App).pushEvent(app, agent, owned_event);
+        }
+
+        fn agentNoteHeldLanguageChunk(ctx: *anyopaque, expected: ?@import("../shared/language_script.zig").Script, chunk: []const u8) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime @hasDecl(@TypeOf(agent.worker), "appendHeldLanguageChunk")) {
+                agent.worker.appendHeldLanguageChunk(std.heap.c_allocator, expected, chunk);
+            }
+        }
+
+        fn agentClearHeldLanguageText(ctx: *anyopaque) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (comptime @hasDecl(@TypeOf(agent.worker), "clearHeldLanguageText")) {
+                agent.worker.clearHeldLanguageText();
+            }
         }
 
         fn agentPushText(ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
