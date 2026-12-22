@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const approval_decision = @import("../../core/permissions/approval_decision.zig");
@@ -14,6 +15,7 @@ const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
 const launch_cursor = @import("../terminal/launch_cursor.zig");
 const mode_rearm = @import("../terminal/mode_rearm.zig");
+const ui_terminal = @import("../terminal/terminal.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
 const gesture_state = @import("../../core/input/gesture_state.zig");
 const horizontal_navigation = @import("../../core/input/horizontal_navigation.zig");
@@ -622,10 +624,14 @@ pub const Runtime = struct {
     /// Session-scoped toggle for kitty paste events (DEC mode 5522). Turned
     /// off if the terminal denies clipboard access (`EPERM`) for a paste event.
     paste_events_enabled: bool = true,
-    /// Temporary suppression of DEC mode 5522 while any decision or auth
-    /// surface is visible so pastes arrive as bracketed paste rather than
-    /// unsolicited OSC 5522 control strings (R4.1, R1.8).
+    /// Temporary suppression of DEC mode 5522 committed to the terminal while a
+    /// decision or auth surface is visible (R4.1, R1.8).
     paste_events_suppressed_for_decision: bool = false,
+    /// Desired DEC mode 5522 suppression state for the next committed frame.
+    decision_paste_events_desired_suppressed: bool = false,
+    /// True while the footer shows the orphan control-string recovery hint on a
+    /// decision or auth surface so bytes are never dropped silently (R3.8).
+    orphan_discard_hint_shown: bool = false,
     /// Set once the terminal has sent a paste-event listing, which proves it
     /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
     /// for an image only after this is set.
@@ -660,7 +666,44 @@ pub const Runtime = struct {
     /// enabled for the session and not suppressed for a visible decision/auth
     /// surface (R1.8).
     pub fn pasteEventsActiveOnTerminal(self: *const Runtime) bool {
-        return self.paste_events_enabled and !self.paste_events_suppressed_for_decision;
+        return self.paste_events_enabled and !self.decision_paste_events_desired_suppressed;
+    }
+
+    /// Computes the frame-attached DEC mode 5522 transition needed to reconcile
+    /// the terminal's committed suppression state with the desired state (R1.8).
+    pub fn pendingPasteEventsTransition(
+        self: *const Runtime,
+        tmux: ?[]const u8,
+    ) ui_terminal.PasteEventsTransition {
+        if (comptime builtin.target.os.tag == .wasi) return .none;
+        if (tmux != null or !self.paste_events_enabled) return .none;
+        if (self.decision_paste_events_desired_suppressed and !self.paste_events_suppressed_for_decision) {
+            return .disable;
+        }
+        if (!self.decision_paste_events_desired_suppressed and self.paste_events_suppressed_for_decision) {
+            return .enable;
+        }
+        return .none;
+    }
+
+    /// Records that the frame carrying `transition` committed on the wire.
+    pub fn commitPasteEventsTransition(
+        self: *Runtime,
+        transition: ui_terminal.PasteEventsTransition,
+    ) void {
+        switch (transition) {
+            .none => {},
+            .disable => {
+                self.paste_events_suppressed_for_decision = true;
+                self.terminal_theme_monitor.beginDecisionFence();
+                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
+            },
+            .enable => {
+                self.paste_events_suppressed_for_decision = false;
+                self.terminal_theme_monitor.clearDecisionFence();
+                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=false", .{});
+            },
+        }
     }
 
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
@@ -815,6 +858,23 @@ pub const Runtime = struct {
 
     pub fn enterOrphanIfInControlString(self: *Runtime, now_ms: i64) void {
         self.terminal_action_decoder.enterOrphanIfInControlString(now_ms);
+    }
+
+    /// One-line recovery hint shown on a decision or auth surface while orphan
+    /// control-string discard is ignoring bytes so input is never dropped
+    /// silently (R1.8, R3.8).
+    const orphan_control_string_hint = "Ignoring terminal data. Press an arrow key to continue.";
+
+    pub fn orphanDiscardHintText(self: *const Runtime) []const u8 {
+        return if (self.orphan_discard_hint_shown) orphan_control_string_hint else "";
+    }
+
+    pub fn clearOrphanControlString(self: *Runtime, reason: []const u8) bool {
+        return self.terminal_action_decoder.clearOrphanControlString(reason);
+    }
+
+    pub fn orphanDiscardHintActive(self: *const Runtime) bool {
+        return self.terminal_action_decoder.orphanDiscardHintActive();
     }
 
     pub fn flushPendingControlString(

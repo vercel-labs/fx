@@ -123,6 +123,12 @@ pub const Monitor = struct {
     /// A clipboard request is open, so more reply starts are held
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
+    /// Remaining DA1 (`CSI c`) replies expected before the current
+    /// decision/auth surface's `?5522l` suppression fence is confirmed processed
+    /// by the terminal. Includes any theme DA1 already in flight when the
+    /// decision fence was sent so an earlier theme DA1 cannot clear it early
+    /// (R1.8, R4.1).
+    decision_fence_da1_remaining: u8 = 0,
     clipboard_reply_expected: bool = false,
     /// The image query waits for its answer (`expectImageReply`). A
     /// terminal that does not draw images never answers, so this can stay
@@ -354,6 +360,26 @@ pub const Monitor = struct {
         self.clipboard_reply_expected = expected;
     }
 
+    /// Marks that a decision/auth surface committed `\x1b[?5522l\x1b[c]`. Counts
+    /// any theme-monitor DA1 already in flight ahead of it so only the fence's
+    /// own DA1 reply closes the strict orphan window (R1.8, R4.1).
+    pub fn beginDecisionFence(self: *Monitor) void {
+        const prior_theme_da1: u8 = switch (self.query_state) {
+            .awaiting_response_fence, .awaiting_background => 1,
+            else => 0,
+        };
+        self.decision_fence_da1_remaining = 1 + prior_theme_da1;
+        debug_trace.logf("theme", "decision_fence_started da1_remaining={d}", .{self.decision_fence_da1_remaining});
+    }
+
+    pub fn clearDecisionFence(self: *Monitor) void {
+        self.decision_fence_da1_remaining = 0;
+    }
+
+    pub fn decisionFencePending(self: *const Monitor) bool {
+        return self.decision_fence_da1_remaining > 0;
+    }
+
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
         if (!self.enabled) return forwardByte(byte);
         if (self.candidate_len == 0 and byte != 0x1b) return forwardByte(byte);
@@ -437,6 +463,12 @@ pub const Monitor = struct {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
                 self.finishResponseFence();
+                if (self.decision_fence_da1_remaining > 0) {
+                    self.decision_fence_da1_remaining -= 1;
+                    if (self.decision_fence_da1_remaining == 0) {
+                        debug_trace.logf("theme", "decision_fence_cleared", .{});
+                    }
+                }
                 return .consumed;
             },
             .invalid => {},

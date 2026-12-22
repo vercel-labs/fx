@@ -343,7 +343,14 @@ fn buildPendingCardProjection(
 /// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
 /// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
 /// shows there whichever kind it is.
+fn orphanDiscardHintShown(app: anytype) bool {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "terminal_input_runtime")) return false;
+    return app.terminal_input_runtime.orphan_discard_hint_shown;
+}
+
 fn statusNoteText(app: anytype) []const u8 {
+    if (orphanDiscardHintShown(app)) return app.terminal_input_runtime.orphanDiscardHintText();
     const App = @TypeOf(app.*);
     if (comptime !@hasField(App, "status_note")) return "";
     const mcp_said_ms: i64 = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusSaidMs() else 0;
@@ -1320,7 +1327,13 @@ pub fn Runtime(comptime App: type) type {
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
                 .status_note = statusNoteText(app),
-                .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
+                .status_note_warns = if (orphanDiscardHintShown(app))
+                    false
+                else if (comptime @hasField(App, "status_note"))
+                    app.status_note.warns()
+                else
+                    false,
+                .status_note_replaces_hint = orphanDiscardHintShown(app),
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -2421,6 +2434,10 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal_input_runtime.pasteEventsActiveOnTerminal()
             else
                 true;
+            const paste_events_transition = if (comptime @hasField(App, "terminal_input_runtime"))
+                app.terminal_input_runtime.pendingPasteEventsTransition(io_mod.getenv("TMUX"))
+            else
+                .none;
             const screen_theme = if (comptime @hasField(App, "theme_preview"))
                 (if (render_reconciliation.alternate_screen_owns_rendering) null else app_theme_preview_runtime.Runtime(App).screenTheme(app))
             else
@@ -2444,6 +2461,7 @@ pub fn Runtime(comptime App: type) type {
                     .scroll_plan = scroll_plan,
                     .document_append = document_append,
                     .terminal_transition = render_reconciliation.terminal_transition,
+                    .paste_events_transition = paste_events_transition,
                     .proven_clear_floor = if (transcript_transition) |*transition| transition.clear_floor else 0,
                     .body_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintBody },
                     .transcript_tail_painter = if (pending_paint_ctx) |*paint_ctx| .{
@@ -2509,6 +2527,9 @@ pub fn Runtime(comptime App: type) type {
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
             }
             if (result.is_committed()) {
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
+                }
                 switch (render_reconciliation.terminal_transition) {
                     .none => {},
                     .restore_normal_screen => app_lifecycle.commitApprovalInlineRestore(
@@ -2665,18 +2686,55 @@ pub fn Runtime(comptime App: type) type {
                 request.file != null or screen.document_scrollable,
             ) catch |err| return failApprovalScreen(app, agent, request.id, err);
 
+            const paste_events_transition = if (comptime @hasField(App, "terminal_input_runtime"))
+                app.terminal_input_runtime.pendingPasteEventsTransition(io_mod.getenv("TMUX"))
+            else
+                .none;
+            const orphan_hint = if (orphanDiscardHintShown(app))
+                app.terminal_input_runtime.orphanDiscardHintText()
+            else
+                "";
+
+            var wrapped_bytes: std.ArrayList(u8) = .empty;
+            defer wrapped_bytes.deinit(app.alloc);
+            const screen_bytes: []const u8 = if (paste_events_transition == .disable or
+                (orphan_hint.len > 0 and app.shell.layout.rows > 0))
+            blk: {
+                const ui_terminal = @import("../../ui/terminal/terminal.zig");
+                if (paste_events_transition == .disable) {
+                    wrapped_bytes.appendSlice(app.alloc, ui_terminal.paste_events_disable_with_fence_sequence) catch |err|
+                        return failApprovalScreen(app, agent, request.id, err);
+                }
+                wrapped_bytes.appendSlice(app.alloc, screen.bytes) catch |err|
+                    return failApprovalScreen(app, agent, request.id, err);
+                if (orphan_hint.len > 0 and app.shell.layout.rows > 0) {
+                    var row_buf: [256]u8 = undefined;
+                    const suffix = std.fmt.bufPrint(
+                        &row_buf,
+                        "\x1b[{d};1H{s}  {s}{s}\x1b[K",
+                        .{ app.shell.layout.rows, ui_render.dim_style, orphan_hint, ui_render.reset_style },
+                    ) catch "";
+                    wrapped_bytes.appendSlice(app.alloc, suffix) catch |err|
+                        return failApprovalScreen(app, agent, request.id, err);
+                }
+                break :blk wrapped_bytes.items;
+            } else screen.bytes;
+
             // The paint is a frame: a busy terminal that takes only part of
             // it is owed its cleanup, and the rows it did not take go out
             // once it takes bytes again (`writeScreenFrame`), so a screen
             // larger than one write still reaches it whole. The request
             // stays open: a busy terminal never decides it (R3.8).
-            const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen.bytes) catch |err|
+            const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen_bytes) catch |err|
                 return failApprovalScreen(app, agent, request.id, err);
             if (painted == .cut) return .{
                 .shadow_state = .terminal_partial_write,
                 .animation_visible = false,
             };
-            app_lifecycle.feedLifecycleShadow(&app.shell, screen.bytes);
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
+            }
+            app_lifecycle.feedLifecycleShadow(&app.shell, screen_bytes);
             surface_frame.noteShownSurface(&app.shell, surface_frame.approvalSurface(request));
 
             app.shell.ui_observer.observeAlternateScreen(app.alloc, .{

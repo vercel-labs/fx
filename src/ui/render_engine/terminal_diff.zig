@@ -139,6 +139,7 @@ const FrameCommitInput = struct {
     synchronized_update: bool,
     history_reset_uses_ris: bool = false,
     paste_events_enabled: bool = true,
+    paste_events_transition: ui_terminal.PasteEventsTransition = .none,
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: FrameTerminalTransition = .none,
@@ -633,7 +634,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         changed_cells == 0 and
         cursorMatches(previous_for_diff, target) and
         input.foreground() == input.previous.default_foreground and
-        input.background() == input.previous.default_background)
+        input.background() == input.previous.default_background and
+        input.paste_events_transition == .none)
     {
         debug_trace.logf(
             "frame_commit",
@@ -902,6 +904,9 @@ fn composeWireFrame(
     const prefix_start = wire_frame.written().len;
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026h");
     try wire_frame.writer.writeAll("\x1b[?25l");
+    if (input.paste_events_transition == .disable) {
+        try wire_frame.writer.writeAll(ui_terminal.paste_events_disable_with_fence_sequence);
+    }
     const prefix_len = wire_frame.written().len - prefix_start;
     try wire_frame.writer.writeAll(movement.bytes[movement.sync_prefix_offset..]);
 
@@ -950,6 +955,9 @@ fn composeWireFrame(
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
+    if (input.paste_events_transition == .enable) {
+        try wire_frame.writer.writeAll(ui_terminal.paste_events_enable_sequence);
+    }
     return prefix_len;
 }
 
@@ -2734,6 +2742,7 @@ const TestFrameCommitOptions = struct {
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
     paste_events_enabled: bool = true,
+    paste_events_transition: ui_terminal.PasteEventsTransition = .none,
     screen_colors: ?ScreenColors = null,
     keep_terminal_background: bool = false,
     checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
@@ -2761,6 +2770,7 @@ fn flush_test_frame(
         .synchronized_update = options.synchronized_update orelse true,
         .history_reset_uses_ris = options.history_reset_uses_ris,
         .paste_events_enabled = options.paste_events_enabled,
+        .paste_events_transition = options.paste_events_transition,
         .scroll_plan = frame_scroll_plan.merge(
             plan.layout.rows,
             1,
@@ -7297,4 +7307,35 @@ test "scroll diff: screen_recolor combined with scroll recolors every shifted vi
         const cell = physical.cellAt(@intCast(r), 1).?;
         try std.testing.expectEqual(vt_emulator.Color{ .indexed = 75 }, cell.style.fg);
     }
+}
+
+test "frame paste events transition writes ?5522l before painted text and ?5522h after it in one write" {
+    const alloc = std.testing.allocator;
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("Allow?");
+
+    var disable_sink = TestSink{};
+    defer disable_sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &disable_sink, .{
+        .surface_shadow = target,
+        .paste_events_transition = .disable,
+    })).is_committed());
+    try std.testing.expectEqual(@as(usize, 1), disable_sink.write_calls);
+    const disable_pos = std.mem.find(u8, disable_sink.bytes.items, ui_terminal.paste_events_disable_with_fence_sequence) orelse return error.TestExpectedDisable;
+    const text_pos = std.mem.find(u8, disable_sink.bytes.items, "hi") orelse return error.TestExpectedText;
+    try std.testing.expect(disable_pos < text_pos);
+
+    var enable_sink = TestSink{};
+    defer enable_sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &enable_sink, .{
+        .surface_shadow = target,
+        .paste_events_transition = .enable,
+    })).is_committed());
+    try std.testing.expectEqual(@as(usize, 1), enable_sink.write_calls);
+    const enable_pos = std.mem.find(u8, enable_sink.bytes.items, ui_terminal.paste_events_enable_sequence) orelse return error.TestExpectedEnable;
+    const sync_end = std.mem.find(u8, enable_sink.bytes.items, "\x1b[?2026l") orelse return error.TestExpectedSyncEnd;
+    try std.testing.expect(sync_end < enable_pos);
 }

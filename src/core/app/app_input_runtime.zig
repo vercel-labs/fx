@@ -1134,7 +1134,7 @@ pub fn Runtime(comptime App: type) type {
                 .paste_active = false,
                 .cancel_pending = interrupt_rt.hasActiveOperation(app, agent),
                 .question_freeform_selected = agent.question_prompt.isFreeformSelected(),
-                .orphan_control_string = orphanControlStringSurfaceActive(app, agent),
+                .orphan_control_string = strictControlStringWindowActive(app, agent),
             };
         }
 
@@ -1278,6 +1278,37 @@ pub fn Runtime(comptime App: type) type {
         /// Applies the theme monitor's reply deadlines. Like an escape
         /// sequence, a reply whose rest waits unread was only read late, so a
         /// due deadline waits while terminal bytes wait.
+        fn syncOrphanDiscardHint(app: *App) void {
+            const rt = &app.terminal_input_runtime;
+            const show = decisionOrAuthSurfaceVisible(app) and rt.orphanDiscardHintActive();
+            if (rt.orphan_discard_hint_shown == show) return;
+            rt.orphan_discard_hint_shown = show;
+            app.shell.render_requests.request(.footer);
+        }
+
+        /// True while a decision or auth surface is visible AND either:
+        /// 1. DEC mode 5522 was enabled for this session and the DA1 response
+        ///    fence proving `\x1b[?5522l` took effect has not yet arrived (either
+        ///    the `.disable` frame is still pending or the DA1 reply is still in
+        ///    flight), OR
+        /// 2. An fx control-string query (OSC 11 / clipboard / image) is in flight.
+        /// Once the DA1 fence reply arrives (or under tmux / permanently disabled
+        /// 5522 with no outstanding fx query), new legacy `Alt+]`/`Alt+P`/etc.
+        /// behave identically to `main` (R1.8, R4.1).
+        fn strictControlStringWindowActive(app: *App, agent: *AppAgent) bool {
+            return strictControlStringWindowActiveWithTmux(app, agent, io_mod.getenv("TMUX"));
+        }
+
+        fn strictControlStringWindowActiveWithTmux(app: *App, agent: *AppAgent, tmux: ?[]const u8) bool {
+            if (!orphanControlStringSurfaceActive(app, agent)) return false;
+            const rt = &app.terminal_input_runtime;
+            const pending_disable = rt.pendingPasteEventsTransition(tmux) == .disable or
+                (!rt.paste_events_suppressed_for_decision and rt.paste_events_enabled and tmux == null);
+            return pending_disable or
+                rt.terminal_theme_monitor.decisionFencePending() or
+                rt.expectsControlStringReply();
+        }
+
         pub fn decisionOrAuthSurfaceVisible(app: *App) bool {
             return orphanControlStringSurfaceActive(app, agents.screenAgentOf(app));
         }
@@ -1305,11 +1336,10 @@ pub fn Runtime(comptime App: type) type {
             adoptAbandonedControlString(app, now);
         }
 
-        /// Keeps kitty paste events (DEC mode 5522) disabled while any decision
-        /// or auth surface is visible, and re-enables them only when none is
-        /// visible and session paste events remain enabled outside tmux (R1.8,
-        /// R4.1). Also transitions any already-in-flight control-string
-        /// introducer into orphan discard at the moment a decision surface opens.
+        /// Reconciles DEC mode 5522 desired suppression state and orphan
+        /// control-string ownership with decision/auth surface visibility
+        /// (R1.8, R4.1). The actual `?5522l` / `?5522h` wire bytes commit
+        /// atomically with the frame via `terminal_diff.composeWireFrame`.
         pub fn syncDecisionPasteEvents(app: *App) void {
             syncDecisionPasteEventsWithTmux(app, io_mod.getenv("TMUX"));
         }
@@ -1320,36 +1350,30 @@ pub fn Runtime(comptime App: type) type {
             const rt = &app.terminal_input_runtime;
 
             if (decision_visible) {
-                const now_ms = io_mod.milliTimestamp();
-                if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
-                    rt.enterOrphanForIntroducer(is_osc, now_ms);
-                } else {
-                    rt.enterOrphanIfInControlString(now_ms);
+                if (strictControlStringWindowActiveWithTmux(app, agent, tmux)) {
+                    const now_ms = io_mod.milliTimestamp();
+                    if (rt.terminal_theme_monitor.takeInFlightControlStringIntroducer()) |is_osc| {
+                        rt.enterOrphanForIntroducer(is_osc, now_ms);
+                    } else {
+                        rt.enterOrphanIfInControlString(now_ms);
+                    }
                 }
+            } else {
+                // Closing the decision/auth surface ends any active fence and
+                // orphan discard so normal composer typing resumes cleanly (R4.1, R3.8).
+                rt.terminal_theme_monitor.clearDecisionFence();
+                _ = rt.clearOrphanControlString("surface_closed");
             }
+            syncOrphanDiscardHint(app);
 
-            if (comptime builtin.target.os.tag == .wasi) return;
-            if (comptime !(@hasField(App, "terminal") and @hasDecl(@FieldType(App, "terminal"), "disablePasteEvents"))) return;
-            if (tmux != null) return;
             if (!rt.paste_events_enabled) {
+                rt.decision_paste_events_desired_suppressed = false;
                 rt.paste_events_suppressed_for_decision = false;
                 return;
             }
-
-            if (decision_visible and !rt.paste_events_suppressed_for_decision) {
-                app.terminal.disablePasteEvents() catch |err| {
-                    debug_trace.logf("clipboard", "decision_paste_events_disable_failed err={s}", .{@errorName(err)});
-                    return;
-                };
-                rt.paste_events_suppressed_for_decision = true;
-                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
-            } else if (!decision_visible and rt.paste_events_suppressed_for_decision) {
-                app.terminal.enablePasteEvents() catch |err| {
-                    debug_trace.logf("clipboard", "decision_paste_events_enable_failed err={s}", .{@errorName(err)});
-                    return;
-                };
-                rt.paste_events_suppressed_for_decision = false;
-                debug_trace.logf("clipboard", "decision_paste_events_suppressed active=false", .{});
+            rt.decision_paste_events_desired_suppressed = decision_visible;
+            if (rt.pendingPasteEventsTransition(tmux) != .none) {
+                app.shell.render_requests.request(.footer);
             }
         }
 
@@ -1389,7 +1413,7 @@ pub fn Runtime(comptime App: type) type {
                 now,
                 timeout_ms,
                 terminalPasteActive(app),
-                orphanControlStringSurfaceActive(app, screen_agent),
+                strictControlStringWindowActive(app, screen_agent),
             );
             if (ingress.event != null or ingress.replay_byte_after_routing != null) {
                 app.terminal_input_runtime.noteQuietInputFlushed();
@@ -1416,7 +1440,7 @@ pub fn Runtime(comptime App: type) type {
             const ingress = app.terminal_input_runtime.flushPendingControlString(
                 io_mod.milliTimestamp(),
                 screen_agent.question_prompt.isFreeformSelected(),
-                orphanControlStringSurfaceActive(app, screen_agent),
+                strictControlStringWindowActive(app, screen_agent),
             );
             if (ingress.event == null and ingress.replay_byte_after_routing == null) return;
             try routeTerminalIngress(app, ingress, input_limits, max_prompt_history);
@@ -1439,6 +1463,7 @@ pub fn Runtime(comptime App: type) type {
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
         ) !void {
+            defer syncOrphanDiscardHint(app);
             var ingress = first;
             while (true) {
                 noteDiscardedLatePasteBytes(app, ingress);
@@ -30434,6 +30459,7 @@ test "fragmented OSC 5522 control-string replay cannot approve command or file a
 }
 
 test "DEC mode 5522 paste events disable on decision and auth surfaces, nest without duplicates, respect tmux and permanent disable, and capture in-flight introducers" {
+    const ui_terminal = @import("../../ui/terminal/terminal.zig");
     const alloc = std.testing.allocator;
     const opts = [_]types.QuestionOption{
         .{ .label = "Alpha", .description = null },
@@ -30444,18 +30470,15 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
     };
 
     // 1. Each surface kind (command approval, file approval, question, wait card, auth picker)
-    //    writes \x1b[?5522l once on show, nothing on repeat syncs, and \x1b[?5522h once on hide.
+    //    requests `.disable` once on show, `.none` on repeat syncs after commit, and `.enable` once on hide.
     const SurfaceKind = enum { command_approval, file_approval, question, wait_card, auth_picker };
     for ([_]SurfaceKind{ .command_approval, .file_approval, .question, .wait_card, .auth_picker }) |kind| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
-        var buf: [128]u8 = undefined;
-        var sink: std.Io.Writer = .fixed(&buf);
-        app.terminal.test_write_sink = &sink;
 
-        // Idle composer: nothing written.
+        // Idle composer: no transition requested.
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
-        try std.testing.expectEqualStrings("", sink.buffered());
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
         try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
 
         switch (kind) {
@@ -30466,9 +30489,11 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
             .auth_picker => app.auth.openApiKeyPicker(alloc),
         }
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
-        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null); // no duplicate!
-        try std.testing.expectEqualStrings("\x1b[?5522l", sink.buffered());
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.disable, app.terminal_input_runtime.pendingPasteEventsTransition(null));
         try std.testing.expect(!app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null)); // no duplicate!
 
         switch (kind) {
             .command_approval, .file_approval => app.agent().approval_prompt.clear(alloc),
@@ -30477,54 +30502,57 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
             .auth_picker => app.auth.closePicker(alloc),
         }
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
-        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null); // no duplicate!
-        try std.testing.expectEqualStrings("\x1b[?5522l\x1b[?5522h", sink.buffered());
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.enable, app.terminal_input_runtime.pendingPasteEventsTransition(null));
         try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
+        app.terminal_input_runtime.commitPasteEventsTransition(.enable);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null)); // no duplicate!
     }
 
-    // 2. Nesting: approval -> question -> approval -> none writes exactly one ?5522l and one ?5522h.
+    // 2. Nesting: approval -> question -> approval -> none produces exactly one .disable and one .enable.
     {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
-        var buf: [128]u8 = undefined;
-        var sink: std.Io.Writer = .fixed(&buf);
-        app.terminal.test_write_sink = &sink;
 
         try installRoutingCommandApproval(&app);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.disable, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+
         try app.agent().question_prompt.syncFrom(alloc, &q_entries);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
         app.agent().question_prompt.resetAfterSubmission(alloc);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
-        try std.testing.expectEqualStrings("\x1b[?5522l", sink.buffered());
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
         try std.testing.expect(!app.terminal_input_runtime.pasteEventsActiveOnTerminal());
 
         app.agent().approval_prompt.clear(alloc);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
-        try std.testing.expectEqualStrings("\x1b[?5522l\x1b[?5522h", sink.buffered());
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.enable, app.terminal_input_runtime.pendingPasteEventsTransition(null));
+        app.terminal_input_runtime.commitPasteEventsTransition(.enable);
         try std.testing.expect(app.terminal_input_runtime.pasteEventsActiveOnTerminal());
     }
 
-    // 3. No writes under tmux or when session paste events are permanently disabled.
+    // 3. No transitions under tmux or when session paste events are permanently disabled.
     {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
-        var buf: [128]u8 = undefined;
-        var sink: std.Io.Writer = .fixed(&buf);
-        app.terminal.test_write_sink = &sink;
 
         try installRoutingCommandApproval(&app);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, "/tmp/tmux,1,0");
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition("/tmp/tmux,1,0"));
         app.agent().approval_prompt.clear(alloc);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, "/tmp/tmux,1,0");
-        try std.testing.expectEqualStrings("", sink.buffered());
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition("/tmp/tmux,1,0"));
 
         app.terminal_input_runtime.paste_events_enabled = false;
         try installRoutingCommandApproval(&app);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
         app.agent().approval_prompt.clear(alloc);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
-        try std.testing.expectEqualStrings("", sink.buffered());
+        try std.testing.expectEqual(ui_terminal.PasteEventsTransition.none, app.terminal_input_runtime.pendingPasteEventsTransition(null));
     }
 
     // 4. In-flight control-string introducer held in theme_monitor OR decoder at the moment
@@ -30618,5 +30646,109 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         try feedRoutingBytes(&app, "2;pw=abc\x1b\\");
         try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
         try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+
+    // 6. vuln-313: in-flight introducer captured at approval open + 2 s / 10 s
+    //    stall -> late "5522;..." never approves, recovery hint appears, arrow
+    //    key ends orphan & clears hint, Down,Down+Enter denies, and closing the
+    //    surface ends orphan & clears hint.
+    for ([_]i64{ 2_000, 10_000 }) |stall_ms| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        for ("\x1b]") |byte| _ = monitor.feed(byte, now - stall_ms);
+
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        // Simulate stall_ms elapsed since introducer capture.
+        app.terminal_input_runtime.enterOrphanForIntroducer(true, now - stall_ms);
+        try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
+
+        try feedRoutingBytes(&app, "5522;type=read:pw=abc");
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+        try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+
+        // Down, Down + Enter ends orphan, clears hint, and selects Deny.
+        try feedRoutingBytes(&app, "\x1b[B\x1b[B\r");
+        try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
+        try std.testing.expectEqual(ToolPermissionDecision.deny, app.agent().worker.submitted_permission.?);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        app.terminal_input_runtime.enterOrphanForIntroducer(true, io_mod.milliTimestamp());
+        try feedRoutingBytes(&app, "5522;");
+        try std.testing.expect(app.terminal_input_runtime.orphan_discard_hint_shown);
+
+        // Closing the surface clears orphan state and removes the hint.
+        app.agent().approval_prompt.clear(alloc);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
+        try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
+    }
+
+    // 7. DA1 response fence bounds the strict window:
+    //    (a) After split DA1 reply (`\x1b[` + `?1;2c`) clears the fence, a new
+    //        `Alt+]` + `"2"` approves normally like `main` (no orphan, no hint).
+    //    (b) With no DA1 reply, the surface stays strict (fail closed).
+    //    (c) If theme_monitor already had a DA1 in flight, 2 DA1s are required.
+    //    (d) Under tmux with no outstanding fx query, no strict window is needed.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        try std.testing.expect(monitor.decisionFencePending());
+        try std.testing.expect(Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), null));
+
+        // Split DA1 fence reply across two chunks consumes cleanly and clears strict window.
+        const now = io_mod.milliTimestamp();
+        for ("\x1b[") |b| try std.testing.expect(monitor.feed(b, now) == .pending);
+        for ("?1;2") |b| try std.testing.expect(monitor.feed(b, now + 5) == .pending);
+        try std.testing.expect(monitor.feed('c', now + 5) == .consumed);
+        try std.testing.expect(!monitor.decisionFencePending());
+        try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), null));
+
+        // Now Alt+] followed by '2' acts like main (no orphan, no hint, '2' approves).
+        // (Force TMUX=null via direct check; if running inside tmux, strict is already false.)
+        if (io_mod.getenv("TMUX") == null) {
+            try feedRoutingBytes(&app, "\x1b]");
+            try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
+            try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
+            try feedRoutingBytes(&app, "2");
+            try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
+        }
+    }
+    {
+        // Theme monitor DA1 coexistence: when theme_monitor already awaits a
+        // background DA1 fence, decision fence requires 2 DA1 replies.
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        monitor.query_state = .{ .awaiting_background = .{ .started_ms = now, .deadline_ms = now + 500 } };
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        try std.testing.expectEqual(@as(u8, 2), monitor.decision_fence_da1_remaining);
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 5);
+        try std.testing.expect(monitor.decisionFencePending());
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 10);
+        try std.testing.expect(!monitor.decisionFencePending());
+
+        // Under tmux with no fx query outstanding, no strict window is needed.
+        monitor.query_state = .idle;
+        try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
     }
 }

@@ -1115,8 +1115,9 @@ pub fn composeFooterFrame(
     // The frame takes the row when it is pushed and leaves it empty, so this frees it only on an error before that.
     defer hint_row.deinit(alloc);
     frame.danger_status_visible = danger_status_visible;
-    // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits.
-    const keep_hint_row = approval_active or ctx.ctrl_c_pending;
+    // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits,
+    // unless `status_note_replaces_hint` is set (e.g. while orphan control-string discard is ignoring plain keys, R3.8).
+    const keep_hint_row = (approval_active and !ctx.status_note_replaces_hint) or ctx.ctrl_c_pending;
     if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, keep_hint_row);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 

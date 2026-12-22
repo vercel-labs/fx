@@ -594,21 +594,6 @@ pub const TerminalState = struct {
         try stdout_file.writeStreamingAll(io_mod.getIo(), request_bytes);
     }
 
-    /// Turns on kitty paste events (DEC mode 5522).
-    pub fn enablePasteEvents(self: TerminalState) !void {
-        if (comptime builtin.is_test) {
-            if (self.test_write_sink) |sink| {
-                try sink.writeAll(ui_terminal.paste_events_enable_sequence);
-                return;
-            }
-            if (self.writeThroughShell(ui_terminal.paste_events_enable_sequence)) |written| return written;
-            return;
-        }
-        if (self.writeThroughShell(ui_terminal.paste_events_enable_sequence)) |written| return written;
-        var stdout_file = std.Io.File.stdout();
-        try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.paste_events_enable_sequence);
-    }
-
     /// Turns off kitty paste events (DEC mode 5522) for the rest of the session.
     pub fn disablePasteEvents(self: TerminalState) !void {
         if (comptime builtin.is_test) {
@@ -616,8 +601,6 @@ pub const TerminalState = struct {
                 try sink.writeAll(ui_terminal.paste_events_disable_sequence);
                 return;
             }
-            if (self.writeThroughShell(ui_terminal.paste_events_disable_sequence)) |written| return written;
-            return;
         }
         if (self.writeThroughShell(ui_terminal.paste_events_disable_sequence)) |written| return written;
         var stdout_file = std.Io.File.stdout();

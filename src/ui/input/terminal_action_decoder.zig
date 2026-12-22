@@ -45,6 +45,10 @@ pub const Decoder = struct {
         active: bool = false,
         allow_bel: bool = false,
         saw_escape: bool = false,
+        /// When true (entered during a decision/auth surface's strict window or
+        /// from an abandoned fx-query reply), orphan discard has NO quiet-timeout
+        /// exit even after the DA1 fence reply clears the strict window (R4.1).
+        no_idle_timeout: bool = false,
         /// Saturating drop counter for trace logs only (no byte-cap release).
         dropped_bytes: u32 = 0,
         last_byte_ms: i64 = 0,
@@ -179,7 +183,14 @@ pub const Decoder = struct {
                     .{self.orphan_control_string.dropped_bytes},
                 );
                 self.orphan_control_string = .{};
-            } else if (context.now_ms - self.orphan_control_string.last_byte_ms >= orphan_control_string_idle_timeout_ms) {
+            } else if (!self.orphan_control_string.no_idle_timeout and
+                !context.orphan_control_string and
+                context.now_ms - self.orphan_control_string.last_byte_ms >= orphan_control_string_idle_timeout_ms)
+            {
+                // Outside decision/auth surfaces only: recover typing after 1.5 s
+                // quiet. While a decision or auth surface owns input, there is NO
+                // quiet-timeout exit (R4.1): orphan ends only on BEL (OSC), ST,
+                // CAN/SUB, an ESC-prefixed key, or when the surface closes.
                 debug_trace.logf(
                     "input",
                     "orphan control string ended bytes={d} reason=idle_timeout",
@@ -483,6 +494,25 @@ pub const Decoder = struct {
         return ingress;
     }
 
+    /// Ends orphan control-string discard immediately (for example, when the
+    /// decision/auth surface closes). Returns true if orphan state was active.
+    pub fn clearOrphanControlString(self: *Decoder, reason: []const u8) bool {
+        if (!self.orphan_control_string.active) return false;
+        debug_trace.logf(
+            "input",
+            "orphan control string ended reason={s} dropped_bytes={d}",
+            .{ reason, self.orphan_control_string.dropped_bytes },
+        );
+        self.orphan_control_string = .{};
+        return true;
+    }
+
+    /// True while orphan control-string discard has dropped at least one byte
+    /// and is still active, so the UI shows a non-silent recovery hint (R3.8).
+    pub fn orphanDiscardHintActive(self: *const Decoder) bool {
+        return self.orphan_control_string.active and self.orphan_control_string.dropped_bytes > 0;
+    }
+
     /// Enters orphan control-string discard directly after an upstream monitor
     /// dropped or handed off a stalled control-string introducer so its late
     /// tail cannot become decision input (R4.1).
@@ -492,6 +522,7 @@ pub const Decoder = struct {
             .active = true,
             .allow_bel = allow_bel,
             .saw_escape = false,
+            .no_idle_timeout = true,
             .dropped_bytes = 0,
             .last_byte_ms = now_ms,
         };
@@ -520,6 +551,7 @@ pub const Decoder = struct {
             .active = true,
             .allow_bel = allow_bel,
             .saw_escape = saw_escape,
+            .no_idle_timeout = true,
             .dropped_bytes = buffered,
             .last_byte_ms = now_ms,
         };
@@ -1931,14 +1963,57 @@ test "orphan control string follows VT500 model: ST/BEL/CAN/SUB/ESC/idle, no 4 K
         try std.testing.expectEqual(@as(u8, '3'), after.event.?.raw.byte);
     }
 
-    // 4. Alt+] followed by a real key after >= idle_gap works.
+    // 4. While a decision/auth surface owns input (`orphan_control_string = true`),
+    //    there is NO quiet-timeout exit even after 2 s or 10 s stalls; hint is
+    //    active once bytes are dropped and clears on arrow key or surface close.
+    //    Outside decision/auth surfaces (`orphan_control_string = false`), the
+    //    1.5 s quiet recovery remains unchanged.
+    for ([_]i64{ 2_000, 10_000 }) |stall_ms| {
+        var decoder = Decoder{};
+        decoder.enterOrphanForIntroducer(true, 100);
+        try std.testing.expect(!decoder.orphanDiscardHintActive());
+        for ("5522;type=read:pw=abc") |byte| {
+            const res = decoder.feed(byte, orphan_ctx(100 + stall_ms));
+            try std.testing.expectEqual(input_action.Action.ignore, res.event.?.action.action);
+        }
+        try std.testing.expect(decoder.orphanDiscardHintActive());
+        // Arrow key ends orphan state and clears hint.
+        try std.testing.expect(decoder.feed(0x1b, orphan_ctx(100 + stall_ms)).event == null);
+        try std.testing.expect(decoder.feed('[', orphan_ctx(100 + stall_ms)).event == null);
+        const down = decoder.feed('B', orphan_ctx(100 + stall_ms));
+        try std.testing.expectEqual(input_action.Action.cursor_down, down.event.?.action.action);
+        try std.testing.expect(!decoder.orphanDiscardHintActive());
+    }
     {
         var decoder = Decoder{};
-        _ = decoder.feed(0x1b, orphan_ctx(100));
-        _ = decoder.feed(']', orphan_ctx(100));
-        _ = decoder.flushPendingControlString(100, true);
-        const after_pause = decoder.feed('2', orphan_ctx(100 + idle_gap));
-        try std.testing.expectEqual(@as(u8, '2'), after_pause.event.?.raw.byte);
+        decoder.enterOrphanForIntroducer(true, 100);
+        _ = decoder.feed('5', orphan_ctx(110));
+        try std.testing.expect(decoder.orphanDiscardHintActive());
+        try std.testing.expect(decoder.clearOrphanControlString("surface_closed"));
+        try std.testing.expect(!decoder.orphanDiscardHintActive());
+        try std.testing.expectEqual(@as(u8, 'a'), decoder.feed('a', orphan_ctx(120)).event.?.raw.byte);
+    }
+    {
+        // An active orphan entered during the strict window keeps no-idle-timeout
+        // even after the strict window closes (`orphan_control_string = false`).
+        var decoder = Decoder{};
+        decoder.enterOrphanForIntroducer(true, 100);
+        const still_discarded = decoder.feed('2', .{
+            .now_ms = 100 + 10_000,
+            .paste_active = false,
+            .cancel_pending = false,
+            .orphan_control_string = false,
+        });
+        try std.testing.expectEqual(input_action.Action.ignore, still_discarded.event.?.action.action);
+        // Outside-decision orphan (`no_idle_timeout = false`) keeps 1.5 s quiet recovery.
+        decoder.orphan_control_string.no_idle_timeout = false;
+        const non_decision_after_pause = decoder.feed('2', .{
+            .now_ms = 100 + 10_000 + idle_gap,
+            .paste_active = false,
+            .cancel_pending = false,
+            .orphan_control_string = false,
+        });
+        try std.testing.expectEqual(@as(u8, '2'), non_decision_after_pause.event.?.raw.byte);
     }
 
     // 5. No 4 KiB cap release: >64 KiB payload stays discarded until ST.
