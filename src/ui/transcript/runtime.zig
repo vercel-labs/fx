@@ -12102,6 +12102,13 @@ pub const TranscriptRuntime = struct {
         try self.anchorViewportForReset(metrics);
     }
 
+    pub fn committedStableHistoryVisualOffset(self: *const TranscriptRuntime) ?u32 {
+        return switch (self.transcript_commit_state) {
+            .stable => |anchor| anchor.history_visual_offset,
+            .invalid, .recovering => null,
+        };
+    }
+
     /// The viewport a reset paints from, at the current layout.
     fn anchorViewportForReset(self: *TranscriptRuntime, metrics: *Metrics) !void {
         const min_body_rows = self.min_visible_viewport_rows;
