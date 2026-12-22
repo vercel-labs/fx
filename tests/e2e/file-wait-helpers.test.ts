@@ -20,29 +20,16 @@ afterEach(() => {
   }
 });
 
+import { ignoresFileModes } from "./file-modes";
+
 function tempFolder(): string {
   const folder = mkdtempSync(join(tmpdir(), "fx-file-waits-"));
   folders.push(folder);
   return folder;
 }
 
-// Whether this process can read a file it has no permission to read, as root or a process with
-// CAP_DAC_OVERRIDE can. The unreadable cases cannot make a read fail then.
 function readsWithoutPermission(): boolean {
-  const folder = mkdtempSync(join(tmpdir(), "fx-file-waits-probe-"));
-  try {
-    const path = join(folder, "probe");
-    writeFileSync(path, "probe");
-    chmodSync(path, 0o000);
-    try {
-      readFileSync(path);
-      return true;
-    } catch {
-      return false;
-    }
-  } finally {
-    rmSync(folder, { recursive: true, force: true });
-  }
+  return ignoresFileModes();
 }
 
 // The child runs one wait and prints its result as one JSON line. With a fourth argument, it first opens that

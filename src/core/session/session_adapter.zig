@@ -25077,17 +25077,9 @@ test "a prompt image the store does not save keeps its bytes inline and gets no 
     try testing.expectEqualStrings(images[1].snapshot_path.?, kept[1].snapshot_path.?);
 }
 
-/// Whether this process writes into `dir` whatever its mode, as root or a
-/// process with `CAP_DAC_OVERRIDE` does. A test of a refused write can't
-/// run then, so it skips.
-fn writesWhateverTheMode(dir: std.Io.Dir) bool {
-    const io = io_mod.getIo();
-    dir.writeFile(io, .{ .sub_path = ".mode-probe", .data = "" }) catch return false;
-    dir.deleteFile(io, ".mode-probe") catch {};
-    return true;
-}
-
 test "a turn the store cannot start keeps its prompt images inline and does not fail the prompt (D89)" {
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     var t: TestHome = undefined;
     try t.init();
     defer t.deinit();
@@ -25109,7 +25101,6 @@ test "a turn the store cannot start keeps its prompt images inline and does not 
     defer root.close(io);
     try root.setPermissions(io, .fromMode(0o500));
     defer root.setPermissions(io, .fromMode(0o700)) catch {};
-    if (writesWhateverTheMode(root)) return error.SkipZigTest;
     try s.savePromptImages(arena.allocator(), &images);
     try testing.expectEqual(@as(?[]u8, null), images[0].blob_path);
     try testing.expectEqualSlices(u8, &bytes, images[0].inline_data.?);
@@ -26802,13 +26793,10 @@ test "fx sessions convert says a v1 subagent's own subagent stays with a parent 
     try nestThirdChild(&v1, family);
     var parent = try t.tmp.dir.openDir(io, try v1.sessionPath(family[1], "."), .{});
     defer parent.close(io);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     parent.setFilePermissions(io, "session.json", .fromMode(0o000), .{}) catch return error.SkipZigTest;
     defer parent.setFilePermissions(io, "session.json", .fromMode(0o600), .{}) catch {};
-    // Not when the file still opens, as it does for root.
-    if (parent.readFileAlloc(io, "session.json", alloc, .limited(1 << 20))) |bytes| {
-        alloc.free(bytes);
-        return error.SkipZigTest;
-    } else |_| {}
 
     var report = try convertAll(&t.store, alloc);
     defer report.deinit(alloc);
@@ -27879,9 +27867,10 @@ test "a new session never takes an id v1's folder could not be checked for (D61)
     try t.tmp.dir.createDirPath(io, ".fx/sessions");
     var sessions = try t.tmp.dir.openDir(io, ".fx/sessions", .{ .iterate = true });
     defer sessions.close(io);
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfWritePermissionsBypassed();
     try sessions.setPermissions(io, .fromMode(0o000));
     defer sessions.setPermissions(io, .fromMode(0o700)) catch {};
-    if (writesWhateverTheMode(sessions)) return error.SkipZigTest;
     var model = "m".*;
     try testing.expectError(error.SessionStoreUnavailable, Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model)));
 }

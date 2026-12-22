@@ -1231,12 +1231,13 @@ test "glob_files permission denied directory returns structured recovery" {
     defer alloc.free(blocked);
     try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), blocked);
 
+    const testing_permissions = @import("testing_permissions");
+    try testing_permissions.skipIfReadPermissionsBypassed();
     std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), blocked, std.Io.File.Permissions.fromMode(0), .{}) catch return error.SkipZigTest;
     defer std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), blocked, std.Io.File.Permissions.fromMode(0o700), .{}) catch {};
 
     var result = try dispatchGlobFiles(alloc, workspace, "**/*.zig", blocked);
     defer result.deinit(alloc);
-    if (result.status == .success) return error.SkipZigTest;
 
     try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(result.body));
     try std.testing.expect(std.mem.find(u8, result.body, "\"tool_name\":\"glob_files\"") != null);
