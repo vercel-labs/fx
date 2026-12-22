@@ -5033,3 +5033,187 @@ test "TurnFinalizationGuard fills kept_failure only for a failed finish with a f
         try std.testing.expectEqual(case.outcome, hook_capture.outcomes[0]);
     }
 }
+
+test "child-only joined steering preserves completed replies and marks synthetic empty finishes" {
+    const alloc = std.testing.allocator;
+    const report = agent_frame.message_header ++ "{\"agent\":\"worker\",\"message\":\"done\"}\n";
+    const SteeringBatch = FakeAgentRuntimeDeps.SteeringBatch;
+    const Case = struct {
+        completions: []const FakeCompletion,
+        batches: []const SteeringBatch = &.{},
+        expected_presentation: ?[]const u8,
+        expected_assistant: []const u8,
+        expected_synthetic: types.SyntheticEmpty,
+    };
+    const cases = [_]Case{
+        // Single child-only join keeps the earlier completed reply separated by a blank line.
+        .{
+            .completions = &.{ .{ .content = "First answer." }, .{ .content = "Addendum." } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "First answer.\n\nAddendum.",
+            .expected_assistant = "Addendum.",
+            .expected_synthetic = .none,
+        },
+        // Two child-only joins preserve all three replies in order.
+        .{
+            .completions = &.{ .{ .content = "One." }, .{ .content = "Two." }, .{ .content = "Three." } },
+            .batches = &.{
+                .{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} },
+                .{ .take_at = 4, .messages = &.{.{ .text = report, .author = .child }} },
+            },
+            .expected_presentation = "One.\n\nTwo.\n\nThree.",
+            .expected_assistant = "Three.",
+            .expected_synthetic = .none,
+        },
+        // User steering redirects without retaining the earlier reply.
+        .{
+            .completions = &.{ .{ .content = "Draft." }, .{ .content = "Redirected." } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = "change course", .author = .user }} }},
+            .expected_presentation = null,
+            .expected_assistant = "Redirected.",
+            .expected_synthetic = .none,
+        },
+        // Mixed child and user steering is treated as non-child so the user still redirects.
+        .{
+            .completions = &.{ .{ .content = "Draft." }, .{ .content = "Redirected." } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{
+                .{ .text = report, .author = .child },
+                .{ .text = "change course", .author = .user },
+            } }},
+            .expected_presentation = null,
+            .expected_assistant = "Redirected.",
+            .expected_synthetic = .none,
+        },
+        // Child-only join followed by an empty stop omits synthetic "Done." from presentation.
+        .{
+            .completions = &.{ .{ .content = "Main answer." }, .{ .content = "", .finish_reason = .stop } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "Main answer.",
+            .expected_assistant = "Done.",
+            .expected_synthetic = .history_only,
+        },
+        // Empty-only stop sets synthetic_empty to .all while keeping "Done." in history.
+        .{
+            .completions = &.{.{ .content = "", .finish_reason = .stop }},
+            .expected_presentation = null,
+            .expected_assistant = "Done.",
+            .expected_synthetic = .all,
+        },
+        // A literal model-written "Done." is preserved as a real reply.
+        .{
+            .completions = &.{ .{ .content = "Main answer." }, .{ .content = "Done." } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "Main answer.\n\nDone.",
+            .expected_assistant = "Done.",
+            .expected_synthetic = .none,
+        },
+        // Segments that normalize to whitespace are not retained across joins.
+        .{
+            .completions = &.{ .{ .content = "` `" }, .{ .content = "", .finish_reason = .stop } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = null,
+            .expected_assistant = "Done.",
+            .expected_synthetic = .all,
+        },
+        .{
+            .completions = &.{ .{ .content = "` `" }, .{ .content = "AFTER" } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = null,
+            .expected_assistant = "AFTER",
+            .expected_synthetic = .none,
+        },
+        .{
+            .completions = &.{ .{ .content = "KEEP" }, .{ .content = "I'm fx\n` `" } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "KEEP",
+            .expected_assistant = "I'm fx\n` `",
+            .expected_synthetic = .none,
+        },
+    };
+
+    for (cases) |case| {
+        var gateway = FakeGateway.init(alloc, case.completions);
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.steering_batches = case.batches;
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+
+        if (case.expected_presentation) |expected| {
+            try std.testing.expectEqualStrings(expected, deps.finish_presentation_text.?);
+        } else {
+            try std.testing.expect(deps.finish_presentation_text == null);
+        }
+        try std.testing.expectEqualStrings(case.expected_assistant, deps.finish_assistant_text.?);
+        try std.testing.expectEqual(case.expected_synthetic, deps.finish_synthetic_empty.?);
+    }
+
+    // Stop hook `.continue_once` followed by a child-only join keeps T1\nT2\n\nT3 ordering.
+    {
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .chunks = &.{"T1"}, .content = "T1" },
+            .{ .content = "T2" },
+            .{ .content = "T3" },
+        });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.steering_batches = &.{
+            .{ .take_at = 4, .messages = &.{.{ .text = report, .author = .child }} },
+        };
+        var fixture = PromptFixture{};
+        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer lifecycle_runtime.deinit();
+        var handler = StopTestHandler{
+            .alloc = alloc,
+            .action = .{ .continue_once = "verify" },
+        };
+        defer handler.deinit();
+        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+
+        try runFakePromptWithLifecycle(
+            &gateway,
+            &deps,
+            fixture.config(),
+            fixture.job(),
+            testLifecycleContext(view, alloc, fixture.workspace_root),
+        );
+
+        try std.testing.expectEqualStrings("T1\nT2\n\nT3", deps.finish_presentation_text.?);
+        try std.testing.expectEqualStrings("T3", deps.finish_assistant_text.?);
+        try std.testing.expectEqual(types.SyntheticEmpty.none, deps.finish_synthetic_empty.?);
+    }
+
+    // Stop hook `.allow` on an empty stop marks synthetic_empty as .all.
+    {
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .content = "", .finish_reason = .stop },
+        });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer lifecycle_runtime.deinit();
+        var handler = StopTestHandler{
+            .alloc = alloc,
+            .action = .allow,
+        };
+        defer handler.deinit();
+        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+
+        try runFakePromptWithLifecycle(
+            &gateway,
+            &deps,
+            fixture.config(),
+            fixture.job(),
+            testLifecycleContext(view, alloc, fixture.workspace_root),
+        );
+
+        try std.testing.expectEqualStrings("Done.", deps.finish_presentation_text.?);
+        try std.testing.expectEqualStrings("", deps.finish_assistant_text.?);
+        try std.testing.expectEqual(types.SyntheticEmpty.all, deps.finish_synthetic_empty.?);
+    }
+}
