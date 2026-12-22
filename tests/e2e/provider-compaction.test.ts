@@ -378,15 +378,22 @@ describe("provider compaction", () => {
         expect(JSON.stringify(healed.slice(1))).toContain("TURN 7 What did the first turns cover?");
         expect(JSON.stringify(healed.slice(1))).not.toMatch(/SIG_/);
         expect(lastUserText(eighthRequests[1]!.body)).toContain("TURN 8 Continue.");
-        // A resume reads the kept turns from the log with their reasoning, so
-        // it summarizes them again first (`keptReasoningToRefold`); no request
-        // sends the block again.
+        // The saved checkpoint says its kept turns go without their reasoning
+        // (D125), so a resume sends them the same way: one request, no new
+        // summary, and no request sends the block again.
         const afterEighth = observed.length;
         const ninth = await ask(env, cwd, root, "t9", ["--resume", sessionId], "TURN 9 Continue.");
         expect(ninth.code, ninth.stderr).toBe(0);
         const ninthRequests = observed.slice(afterEighth);
-        expect(ninthRequests.at(-1)!.kind).toBe("agent");
-        expect(ninthRequests.some((request) => request.refused !== undefined)).toBe(false);
+        expect(describe(ninthRequests)).toBe("agent");
+        expect(counts.fx).toBe(0);
+        expect(trace(root)).not.toContain("fx compacts them first");
+        const resumed = conversationOf(ninthRequests[0]!.body);
+        expect(isFxSummary(resumed[0]!)).toBe(true);
+        expect(JSON.stringify(resumed.slice(1))).toContain("TURN 7 What did the first turns cover?");
+        // No reasoning signed before the drop follows fx's text.
+        const resumedText = JSON.stringify(resumed);
+        for (const signature of observed.slice(0, afterBlock).flatMap((request) => request.signatures)) expect(resumedText).not.toContain(`"${signature}"`);
         for (const request of observed.slice(afterBlock + 1)) {
           expect(request.body.prompt.some((message) => blockKeyOf(message) !== null)).toBe(false);
         }
@@ -465,9 +472,12 @@ describe("provider compaction", () => {
       expect(observed.slice(afterBlock).map((request) => `${request.kind}${request.refused ? ":refused" : ""}`)).toEqual(["agent:refused", "agent"]);
       expect(counts.fx).toBe(0);
       const afterEighth = observed.length;
-      // The dropped block stays dropped.
+      // The dropped block stays dropped, and the saved checkpoint keeps its
+      // turns without their reasoning (D125): no new summary.
       const ninth = await ask(env, cwd, root, "t9", ["--resume", sessionId], "TURN 9 Continue.");
       expect(ninth.code, ninth.stderr).toBe(0);
+      expect(observed.slice(afterEighth).map((request) => request.kind)).toEqual(["agent"]);
+      expect(counts.fx).toBe(0);
       for (const request of observed.slice(afterEighth)) expect(request.body.prompt.some((message) => blockKeyOf(message) !== null)).toBe(false);
     });
   }, 240_000);

@@ -1316,6 +1316,8 @@ test "after the provider refused its block, fx's exact text takes its place and 
     try std.testing.expectEqual(with_block.retained_history.len + 1, dropped.retained_history.len);
     try std.testing.expectEqual(dropped.retained_history.len, dropped.checkpoint.kept_turns);
     try std.testing.expect(dropped.checkpoint.kept_without_reasoning);
+    // The saved checkpoint says so, so a resume sends them the same way (D125).
+    try std.testing.expectEqualStrings(checkpoint.kept_reasoning_dropped, (try checkpoint.parse(arena, dropped.checkpoint.summary)).?.kept_reasoning.?);
     for (dropped.retained_history) |turn| try std.testing.expect(turn.assistant.provider_replay == null);
     try std.testing.expectEqualStrings("ASK_8 newest", dropped.retained_history[dropped.retained_history.len - 1].assistant.user.text);
     // No model wrote any of it, and no second block was asked for.
