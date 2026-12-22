@@ -9,9 +9,8 @@ name: Dev
 # failure stays visible. A manual dispatch runs the gate and the builds and
 # never publishes.
 #
-# Replaces dev-release.yml and dev-build.yml. While this workflow runs beside
-# dev-release.yml, two dev releases must never both publish: the publish steps
-# and fx-web deploy run only when the repository variable FX_NEW_CI is 'true'.
+# The publish steps and fx-web deploy run only when the repository variable
+# FX_NEW_CI is 'true'.
 on:
   schedule:
     # GitHub can start a scheduled run some minutes late, and late more often
@@ -59,7 +58,7 @@ jobs:
           fi
 
   # Waits for the newest pr.yml push run on main for this commit and requires
-  # its gate job `CI` to pass, instead of calling ci.yml directly.
+  # its gate job `CI` to pass.
   gate:
     name: Dev gate
     needs: plan
@@ -398,7 +397,7 @@ jobs:
           PY
 
   # main's head builds beside its gate, as it always did, so a passing gate
-  # publishes without waiting for a build. Replaces dev-build.yml's build job.
+  # publishes without waiting for a build.
   build:
     name: Build main's head (${{ matrix.name }})
     needs: plan
@@ -459,7 +458,7 @@ jobs:
             fx-${{ matrix.name }}.tar.gz
             fx-${{ matrix.name }}.tar.gz.sha256
 
-  # Replaces dev-build.yml's web job for main's head.
+  # Web artifacts for main's head.
   build-web:
     name: Build main's head (web)
     needs: plan

@@ -4,30 +4,27 @@
 # - Coverage map: builds fx with coverage (`zig build -Dcoverage=<folder>`,
 #   src/coverage_runtime.zig), runs every E2E file in parallel, and joins what
 #   each file ran into `coverage-map.json` (scripts/coverage_map.py) for pr.yml.
-# - Fuzzing (replaces fuzz.yml and fuzz-targets.yml): 20 minutes per target in
-#   tests/fuzz/targets.json, in parallel across target groups of at most 256.
-# - ThreadSanitizer (replaces tsan.yml): two parallel runs of all unit test
-#   shards and other builds with `-Dsanitize-thread=true`.
-# - macOS full E2E (replaces macos-e2e.yml): every root tests/e2e/*.test.ts
-#   file on macos-15 in six balanced shards, with no test retries.
-# - Stale-profile PGSO checks (replaces pgso-stale-linux-arm64.yml and
-#   pgso-stale-macos-arm64.yml): Linux arm64 and macOS arm64 stale candidates.
-# - Release dry run (replaces release-dry-run.yml): Linux and macOS PGSO
-#   qualification, packaging checks, arm64 eligibility, and Intel smoke test,
-#   plus manual external-build rehearsals.
+# - Fuzzing: 20 minutes per target in tests/fuzz/targets.json, in parallel
+#   across target groups of at most 256.
+# - ThreadSanitizer: two parallel runs of all unit test shards and other builds
+#   with `-Dsanitize-thread=true`.
+# - macOS full E2E: every root tests/e2e/*.test.ts file on macos-15 in six
+#   balanced shards, with no test retries.
+# - Stale-profile PGSO checks: Linux arm64 and macOS arm64 stale candidates.
+# - Release dry run (replaces release-dry-run.yml after the release switch):
+#   Linux and macOS PGSO qualification, packaging checks, arm64 eligibility,
+#   and Intel smoke test, plus manual external-build rehearsals.
 # - Session compatibility against all v2 releases (`session-compat-all`): tests
 #   every published release from v0.0.15 (the first v2 session format release)
 #   up to the newest against the nightly build. Releases older than v0.0.15 are
 #   covered by the converter's unit tests using `tests/fixtures/v1-sessions/`.
-# - Full-size TLA+ models and SDK durable model check (replaces the push-to-main
-#   branches of ci.yml, tla-mcp-call.yml, and tla-mods.yml, plus
-#   tla-configured-provider.yml).
-# - macOS binary size (replaces binary-size.yml's push-only macOS delta jobs):
-#   cross-compiles macOS x86_64 and arm64 ReleaseSafe binaries on Linux and
-#   measures and smoke-tests them on macos-15-intel and macos-15 against main.
-# - Dispatch-only benchmarks (replaces bench.yml's workflow_dispatch jobs):
-#   long-turn-memory, agent-capacity, libfx-ttft, signed-macos, and
-#   pgso-artifacts. Run only on workflow_dispatch with the matching suite choice.
+# - Full-size TLA+ models and SDK durable model check.
+# - macOS binary size: cross-compiles macOS x86_64 and arm64 ReleaseSafe
+#   binaries on Linux and measures and smoke-tests them on macos-15-intel and
+#   macos-15 against main.
+# - Dispatch-only suites: long-turn-memory, agent-capacity, libfx-ttft,
+#   signed-macos, pgso-artifacts, and acp-live. Run only on workflow_dispatch
+#   with the matching suite choice (never on schedules or suite=all).
 #
 # Shadow period and switch (`vars.FX_NEW_CI`):
 # - This workflow runs beside the old workflows until the switch.
@@ -46,24 +43,15 @@
 name: Nightly
 
 on:
-  # Previous schedule times (UTC), kept here so nothing runs less often than
-  # today:
-  # - release-dry-run.yml:        "7 2 * * *"       (02:07 UTC, 1x/day; fewest merges and shortest macOS queue)
-  # - nightly.yml (coverage map): "0 7 * * *"       (07:00 UTC, 1x/day)
-  # - fuzz.yml:                   "23 7 * * *"      (07:23 UTC, 1x/day)
-  # - tsan.yml:                   "47 7 * * *"      (07:47 UTC, 1x/day)
-  # - macos-e2e.yml:              "17 1,4,19 * * *" (01:17, 04:17, 19:17 UTC, 3x/day; macOS quiet hours 00:00-05:59, 18:00-20:59)
-  # - pgso-stale-macos-arm64.yml: "47 */6 * * *"    (every 6 hours, 4x/day)
-  # - pgso-stale-linux-arm64.yml: "17 */2 * * *"    (every 2 hours, 12x/day)
   schedule:
-    # Full nightly run (all suites). Runs during the shadow weeks and after.
+    # Full nightly run (all suites, 02:07 UTC: fewest merges and shortest macOS queue).
     - cron: "7 2 * * *"
     # Extra sub-daily schedules (active only when vars.FX_NEW_CI == 'true'):
-    # macOS full E2E (3x/day, from macos-e2e.yml)
+    # macOS full E2E (3x/day, macOS quiet hours 00:00-05:59, 18:00-20:59 UTC)
     - cron: "17 1,4,19 * * *"
-    # Stale-profile PGSO macOS arm64 (4x/day, from pgso-stale-macos-arm64.yml)
+    # Stale-profile PGSO macOS arm64 (4x/day)
     - cron: "47 */6 * * *"
-    # Stale-profile PGSO Linux arm64 (12x/day, from pgso-stale-linux-arm64.yml)
+    # Stale-profile PGSO Linux arm64 (12x/day)
     - cron: "17 */2 * * *"
   workflow_dispatch:
     inputs:
@@ -88,8 +76,9 @@ on:
           - libfx-ttft
           - signed-macos
           - pgso-artifacts
+          - acp-live
       target:
-        description: Fuzz only this target (leave empty for every target; from fuzz.yml)
+        description: Fuzz only this target (leave empty for every target)
         type: string
         default: ""
       external_builds:
@@ -97,15 +86,15 @@ on:
         type: boolean
         default: false
       signed_run:
-        description: Successful main Release validation run to compare (no signing credentials used; from bench.yml)
+        description: Successful main Release validation run to compare (no signing credentials used)
         type: string
         default: ""
       pgso_control_artifact:
-        description: Qualified main PGSO artifact ID (from bench.yml)
+        description: Qualified main PGSO artifact ID
         type: string
         default: ""
       pgso_candidate_artifact:
-        description: Qualified candidate PGSO artifact ID, from a dispatched branch run (from bench.yml)
+        description: Qualified candidate PGSO artifact ID, from a dispatched branch run
         type: string
         default: ""
 
@@ -423,13 +412,12 @@ jobs:
           retention-days: 30
 
   # ============================================================================
-  # Fuzzing (replaces fuzz.yml and fuzz-targets.yml)
+  # Fuzzing
   # ============================================================================
 
   # GitHub refuses a matrix of more than 256 jobs, so scripts/fuzz_nightly.py
   # splits tests/fuzz/targets.json into groups of at most 256 targets. Up to
-  # three groups (768 targets) run in parallel below without calling a separate
-  # fuzz-targets.yml workflow.
+  # three groups (768 targets) run in parallel below.
   fuzz-targets:
     name: List fuzz targets
     if: >-
@@ -654,7 +642,7 @@ jobs:
           --commit "$GITHUB_SHA"
 
   # ============================================================================
-  # ThreadSanitizer (replaces tsan.yml, two runs in parallel)
+  # ThreadSanitizer (two runs in parallel)
   # ============================================================================
 
   tsan:
@@ -794,7 +782,7 @@ jobs:
           if-no-files-found: ignore
 
   # ============================================================================
-  # macOS full E2E (replaces macos-e2e.yml)
+  # macOS full E2E
   # ============================================================================
 
   macos-e2e-gate:
@@ -824,8 +812,7 @@ jobs:
           --run-id "$GITHUB_RUN_ID"
 
   # A Linux cross build with these flags gives the same bytes as a build on
-  # macOS (.github/workflows/binary-size.yml), so the shards wait for a macOS
-  # runner only once.
+  # macOS (`binary-size-macos`), so the shards wait for a macOS runner only once.
   macos-e2e-build:
     name: Build fx for macOS arm64
     needs: macos-e2e-gate
@@ -837,13 +824,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      # ci.yml's darwin-arm64 addon build saves this cache on main, with the
+      # pr.yml's darwin-arm64 addon build saves this cache on main, with the
       # aarch64-macos libc and compiler_rt this build reuses.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-sdk-napi-darwin-arm64
+          cache-key: pr-sdk-napi-darwin-arm64
 
       - name: Build
         run: zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dupdate-channel=dev
@@ -1020,8 +1007,7 @@ jobs:
           python3 -m scripts.macos_e2e report "${args[@]}"
 
   # ============================================================================
-  # Stale-profile PGSO checks (replaces pgso-stale-linux-arm64.yml and
-  # pgso-stale-macos-arm64.yml)
+  # Stale-profile PGSO checks (Linux arm64 and macOS arm64)
   # ============================================================================
 
   pgso-stale-linux-arm64-decide:
@@ -1710,7 +1696,7 @@ jobs:
           --commit "$COMMIT"
 
   # ============================================================================
-  # Full-size SDK durable model check (ci.yml main always-on libfx check)
+  # Full-size SDK durable model check
   # ============================================================================
 
   sdk-wasm:
@@ -1728,7 +1714,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-sdk-wasm
+          cache-key: pr-sdk-wasm
 
       - name: Build WASM surfaces (ReleaseSmall)
         run: |
@@ -1777,7 +1763,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-sdk-napi-linux-x64
+          cache-key: pr-sdk-napi-linux-x64
 
       - name: Build N-API addon
         run: |
@@ -1973,8 +1959,7 @@ jobs:
         run: tests/e2e/session-compat/run.sh
 
   # ============================================================================
-  # Full-size TLA+ models and drivers (ci.yml main always-on & push branches,
-  # tla-mcp-call.yml, tla-mods.yml, tla-configured-provider.yml)
+  # Full-size TLA+ models and drivers
   # ============================================================================
 
   tla-mcp:
@@ -2153,8 +2138,8 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
 
-  # The push-to-main branch of ci.yml's tla-login-per-team: checks every
-  # LoginPerTeam config in three parts side by side (main-1, main-2, main-3).
+  # Full login-per-team model check: checks every LoginPerTeam config in three
+  # parts side by side (main-1, main-2, main-3).
   tla-login-per-team:
     name: TLA+ login per team model (${{ matrix.part }})
     if: >-
@@ -2293,7 +2278,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-managed-execution
+          cache-key: pr-checks
 
       - name: Download fx
         uses: actions/download-artifact@v4
@@ -2354,7 +2339,7 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/acp/check.sh --ci
 
-  # From tla-mcp-call.yml (main push run).
+  # Full MCP call model check on main.
   tla-mcp-call:
     name: TLA+ fx mcp call model
     if: >-
@@ -2388,7 +2373,7 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh
 
-  # From tla-mods.yml (main push run).
+  # Full mod store model check on main.
   tla-mods-model:
     name: TLA+ mod store model
     if: >-
@@ -2442,8 +2427,7 @@ jobs:
           export TLA2TOOLS_JAR="$jar"
           bun tests/tla/drivers/mods/driver.ts --self-check
 
-  # From tla-configured-provider.yml (full nightly coverage of custom model
-  # connections).
+  # Full nightly coverage of custom model connections.
   tla-configured-provider:
     name: TLA+ custom model connections model
     if: >-
@@ -2482,7 +2466,7 @@ jobs:
           bun tests/tla/drivers/configured_provider/driver.ts --self-check
 
   # ============================================================================
-  # macOS binary size (from binary-size.yml push-only macOS delta jobs)
+  # macOS binary size
   # ============================================================================
 
   binary-size-macos-build:
@@ -2715,7 +2699,7 @@ jobs:
           event-name: ${{ github.event_name }}
 
   # ============================================================================
-  # Dispatch-only benchmarks (from bench.yml; never run on schedules)
+  # Dispatch-only benchmarks (never run on schedules)
   # ============================================================================
 
   long-turn-memory:
@@ -3034,3 +3018,40 @@ jobs:
             ${{ env.FX_PGSO_COMPARE_OUTPUT }}/*/*/*.json
           if-no-files-found: error
           retention-days: 14
+
+  # Dispatch-only live ACP suite (never runs on schedules or suite=all because
+  # it calls real models).
+  acp-live:
+    name: E2E ACP (live models)
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'acp-live'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          # pr.yml's build job saves this cache for its ReleaseSafe fx build,
+          # the closest saved build to this one.
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dupdate-channel=dev
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install e2e deps
+        run: bun install
+        working-directory: tests/e2e
+
+      - name: Run full ACP tests
+        run: bun test acp.test.ts
+        working-directory: tests/e2e
+        env:
+          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}

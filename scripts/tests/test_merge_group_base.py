@@ -27,23 +27,11 @@ WORKFLOWS = REPO_ROOT / ".github" / "workflows"
 # the env its expressions give a merge_group event, and the output that a
 # change to every watched path below must set.
 DETECTORS = {
-    "ci": (
-        "ci.yml",
-        "      - name: Decide which model checks this change needs\n",
-        {"CI_NEED_REQUESTED": ""},
-        "mcp=true",
-    ),
-    "macos": (
-        "macos.yml",
-        "      - name: Decide whether this change needs macOS\n",
-        {"MACOS_REQUESTED": "", "SDK_NATIVE_REQUESTED": "false"},
-        "needed=true",
-    ),
-    "bench": (
-        "bench.yml",
-        "      - name: Decide whether this change needs the benchmark\n",
-        {},
-        "run=true",
+    "pr": (
+        "pr.yml",
+        "      - name: Choose the checks\n",
+        {"EVENT_NAME": "merge_group", "BASE_SHA": "", "HEAD_SHA": "", "PR_LABELS": ""},
+        '"tla-mcp"',
     ),
 }
 
@@ -174,14 +162,20 @@ class MergeGroupBaseTests(unittest.TestCase):
         """Clones `queue` with the checkout's depth and runs the detector's step."""
         workflow_name, name_line, step_env, _ = DETECTORS[detector]
         clone = self.root / f"clone-{detector}-{queue.rsplit('/', 1)[-1]}"
+        # pr.yml's plan job checks out with fetch-depth: 0.
         subprocess.run(
-            ["git", "clone", "-q", "--depth", "2", "--branch", queue, self.origin.as_uri(), str(clone)],
+            ["git", "clone", "-q", "--branch", queue, self.origin.as_uri(), str(clone)],
             check=True,
             capture_output=True,
             env=isolated_env(self.home),
         )
-        # The step calls the repository's scripts by relative path.
-        (clone / "scripts").symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
+        # Copy scripts/ (not symlink) so scripts/select_checks.py resolves REPO_ROOT to `clone`.
+        if (clone / "scripts").exists():
+            shutil.rmtree(clone / "scripts")
+        shutil.copytree(REPO_ROOT / "scripts", clone / "scripts", ignore=shutil.ignore_patterns("tests", "pgso", "themes", "__pycache__"))
+        (clone / "tests" / "e2e").mkdir(parents=True, exist_ok=True)
+        for rel in ("tests/e2e/ci-shard-weights.json", "tests/e2e/macos-platform-tests.json"):
+            shutil.copy2(REPO_ROOT / rel, clone / rel)
         script = self.root / f"{detector}.sh"
         script.write_text(run_block((WORKFLOWS / workflow_name).read_text(encoding="utf-8"), name_line), encoding="utf-8")
         event_path = self.root / "event.json"
@@ -212,7 +206,7 @@ class MergeGroupBaseTests(unittest.TestCase):
             with self.subTest(detector):
                 result = self.detect(detector, queue)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn(expected, result.stdout.splitlines())
+                self.assertIn(expected, result.stdout)
 
     def test_a_rebased_pull_request_is_diffed_against_the_queue_base(self) -> None:
         queue = self.queue_rebased_pull_request()
@@ -220,7 +214,7 @@ class MergeGroupBaseTests(unittest.TestCase):
             with self.subTest(detector):
                 result = self.detect(detector, queue)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn(expected, result.stdout.splitlines())
+                self.assertIn(expected, result.stdout)
 
     def test_a_docs_only_queue_entry_starts_nothing(self) -> None:
         self.branch_with("docs", ("docs/guide.md",))
@@ -231,7 +225,8 @@ class MergeGroupBaseTests(unittest.TestCase):
             with self.subTest(detector):
                 result = self.detect(detector, queue)
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn(expected.replace("=true", "=false"), result.stdout.splitlines())
+                self.assertIn("groups=[]", result.stdout.splitlines())
+                self.assertNotIn(expected, result.stdout)
 
     def test_a_queue_event_without_a_base_fails_the_step(self) -> None:
         queue = self.queue_two_pull_requests()
@@ -248,7 +243,7 @@ class MergeGroupBaseTests(unittest.TestCase):
                 with self.subTest(detector=detector, event=event):
                     result = self.detect(detector, queue, event)
                     self.assertNotEqual(0, result.returncode)
-                    self.assertNotIn("=true", result.stdout)
+                    self.assertNotIn("groups=", result.stdout)
 
     def test_every_detector_takes_its_base_from_the_shared_script(self) -> None:
         for detector, (workflow_name, name_line, _, _) in DETECTORS.items():

@@ -16,17 +16,12 @@
 #
 # An end-to-end file that fails is not retried (FX_E2E_NO_RETRY): a pass on a
 # second try does not prove it works.
-#
-# This workflow runs beside ci.yml and the other pull request workflows and is
-# not required yet. The TLA+ models and drivers, the SDK, the benchmarks, the
-# binary size, session compatibility, the real-path corpus, MCP conformance,
-# and Linux arm64 come to it in later changes; until then the old workflows run
-# them.
 name: PR
 
 on:
   push:
     branches: [main]
+  merge_group:
   # labeled/unlabeled rerun the plan for label-chosen groups (such as macos or
   # ci:tla-mods); edited reruns arch-v2's PR text check.
   pull_request:
@@ -71,7 +66,7 @@ jobs:
       # its conclusion (a failed fuzz job must not leave the map stale).
       # Without one, the plan runs every end-to-end file for a change to src/.
       - name: Download the coverage map
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -111,14 +106,20 @@ jobs:
         id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: |
           if [ "$EVENT_NAME" = "push" ]; then
             python3 -m scripts.select_checks --all > "$RUNNER_TEMP/plan.json"
           else
-            python3 -m scripts.select_checks "$BASE_SHA" "$HEAD_SHA" --map "$RUNNER_TEMP/map/coverage-map.json" --labels "$PR_LABELS" > "$RUNNER_TEMP/plan.json"
+            base="$BASE_SHA"
+            head="$HEAD_SHA"
+            if [ "$EVENT_NAME" = "merge_group" ]; then
+              base="$(scripts/ci-diff-base.sh)"
+              head="HEAD"
+            fi
+            python3 -m scripts.select_checks "$base" "$head" --map "$RUNNER_TEMP/map/coverage-map.json" --labels "$PR_LABELS" > "$RUNNER_TEMP/plan.json"
           fi
           python3 - "$RUNNER_TEMP/plan.json" <<'EOF' >> "$GITHUB_OUTPUT"
           import json, sys
@@ -4141,8 +4142,8 @@ jobs:
           cache-key: ${{ steps.zig.outputs.cache-key }}
           cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
-  # macOS arm64 unit tests in shards, ported from macos.yml. Restores main's
-  # newest entry, which macos-zig-cache.yml saves.
+  # macOS arm64 unit tests in shards. Restores main's newest entry, which
+  # maintenance.yml saves.
   macos-unit:
     name: macOS arm64 unit tests (shard ${{ matrix.label }})
     needs: [plan]
@@ -4218,7 +4219,7 @@ jobs:
           /bin/bash --version | head -n 1
           python3 -m unittest scripts.tests.test_binary_size.CompareStepShellTests -v
 
-      # Restores main's newest entry, which macos-zig-cache.yml saves.
+      # Restores main's newest entry, which maintenance.yml saves.
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
         with:
@@ -4239,9 +4240,8 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # macOS platform E2E shards (ported from macos.yml, split into 6 shards to
-  # cut wall time and with retries disabled so a pass on retry cannot hide a
-  # race).
+  # macOS platform E2E shards (split into 6 shards to cut wall time and with
+  # retries disabled so a pass on retry cannot hide a race).
   macos-e2e:
     name: macOS arm64 platform E2E (shard ${{ matrix.shard.label }})
     needs: [plan, macos-build]
@@ -4381,8 +4381,7 @@ jobs:
           export TLA2TOOLS_JAR="$jar"
           bun test ./tests/tla/drivers/mcp_host/store-lock-budget.test.ts
 
-  # Native libfx Node-API addon build and load test on macOS arm64 (ported from
-  # the sdk_native branch of macos.yml as its own parallel job).
+  # Native libfx Node-API addon build and load test on macOS arm64.
   macos-sdk-native:
     name: macOS arm64 native SDK addon
     needs: [plan]
@@ -4408,9 +4407,9 @@ jobs:
           zig build libfx-napi -Dnapi-surface=core
           npm run --prefix sdk test:node-napi
 
-  # ThreadSanitizer unit tests (ported from the PR part of tsan.yml, split into
-  # 8 shards plus other builds to match pr.yml's UNIT_SHARD_COUNT). Reports
-  # races in the job summary and uploads the full log without failing on races.
+  # ThreadSanitizer unit tests (13 shards splitting ui/resize_tests across 4
+  # sub-shards plus other builds). Reports races in the job summary and uploads
+  # the full log without failing on races.
   tsan:
     name: Unit tests with ThreadSanitizer (${{ matrix.label }})
     needs: [plan]
@@ -4512,7 +4511,7 @@ jobs:
           if-no-files-found: ignore
 
   # Verifies that a Debug fuzz search on Linux x86_64 builds with LLVM and
-  # emits non-zero coverage tables (ported from fuzz-debug-search.yml).
+  # emits non-zero coverage tables.
   fuzz-debug-search:
     name: Fuzz debug search
     needs: [plan]
@@ -4580,10 +4579,10 @@ jobs:
           EOF
 
   # Runs 1 fuzzing round per chosen decoder target sequentially inside each
-  # batch (ported from the PR part of fuzz.yml and fuzz-targets.yml). Targets
-  # run one after another because scripts/fuzz_nightly.py owns `.zig-cache/f/`
-  # and `.zig-cache/v/` and each instrumented LLVM build already uses all CPUs
-  # and ~6 GiB RAM. Passing --budget-seconds 1 stops after the first full round.
+  # batch. Targets run one after another because scripts/fuzz_nightly.py owns
+  # `.zig-cache/f/` and `.zig-cache/v/` and each instrumented LLVM build already
+  # uses all CPUs and ~6 GiB RAM. Passing --budget-seconds 1 stops after the
+  # first full round.
   fuzz-search:
     name: Fuzz (${{ matrix.label }})
     needs: [plan, fuzz-plan]
@@ -4646,8 +4645,7 @@ jobs:
           retention-days: 30
 
   # Builds a Linux arm64 PGSO candidate from this commit using the newest
-  # qualified nightly profile (ported from the PR part of
-  # pgso-stale-linux-arm64.yml; pgso-stale-macos-arm64.yml has no PR trigger).
+  # qualified nightly profile (macOS arm64 stale PGSO runs only in nightly.yml).
   pgso-stale-linux-arm64:
     name: Stale-profile PGSO candidate (Linux arm64)
     needs: [plan]

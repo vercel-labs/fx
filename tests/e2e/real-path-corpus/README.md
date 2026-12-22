@@ -38,7 +38,7 @@ Model replies come from a fake gateway (`lib/gateway.ts`): each part is its own 
 
 ## CI and the path map
 
-`.github/workflows/real-path-corpus.yml` runs only the cases that cover a file a pull request changes: each case lists its files in `covers`. A change to a file in `SHARED_FILES` (`lib/case.ts`), such as the corpus, its helpers, or the replay, runs every case. Every push to `main` runs every case. `--check-map` fails when a glob matches no file, so a move or a rename cannot leave a case behind.
+The `real-path-corpus` job in `.github/workflows/pr.yml` runs only the cases that cover a file a pull request changes: each case lists its files in `covers`. A change to a file in `SHARED_FILES` (`lib/case.ts`), such as the corpus, its helpers, or the replay, runs every case. Every push to `main` runs every case. `--check-map` fails when a glob matches no file, so a move or a rename cannot leave a case behind.
 
 A case of a bug that is still open on `main` sets `openBug`. It fails as expected until the fix lands, and CI leaves it out: `--select` and `--changed-from` never take it. Name it with `--cases` to run it. When the fix lands, remove `openBug` in the same pull request.
 

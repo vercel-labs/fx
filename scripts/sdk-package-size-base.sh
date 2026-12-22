@@ -36,7 +36,7 @@ commits="$(clean_git . log --first-parent --max-count="$max_commits" --format=%H
 for commit in $commits; do
   name="sdk-package-sizes-$commit"
   # Only this repository's own runs on main give a base: the repository is
-  # public, and a fork's pull request runs its own ci.yml, so its run could
+  # public, and a fork's pull request runs its own pr.yml, so its run could
   # upload an artifact with this name and any sizes.
   mine="select((.expired | not) and .workflow_run.head_branch == \"main\" and .workflow_run.head_sha == \"$commit\" and .workflow_run.head_repository_id == .workflow_run.repository_id)"
   id="$(gh api "repos/$repo/actions/artifacts?name=$name&per_page=100" --jq "[.artifacts[] | $mine][0].id // empty")"

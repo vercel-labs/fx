@@ -1457,9 +1457,9 @@ class SizeTests(unittest.TestCase):
                 self.assertEqual([None, None], [size.delta_bytes for size in sizes])
 
     def test_artifact_names_match_binary_size_yml(self) -> None:
-        workflow = (REPO_ROOT / ".github" / "workflows" / "binary-size.yml").read_text(encoding="utf-8")
+        workflow = (REPO_ROOT / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8")
         action = (REPO_ROOT / ".github" / "actions" / "binary-size-report" / "action.yml").read_text(encoding="utf-8")
-        self.assertIn("EVIDENCE_NAME: ${{ matrix.os }}-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}", workflow)
+        self.assertIn("EVIDENCE_NAME: linux-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}", workflow)
         self.assertIn("name: binary-size-evidence-${{ env.EVIDENCE_NAME }}", action)
         self.assertIn("fx-binary-size-evidence/report.json", action)
         self.assertEqual("binary-size-evidence-linux-aarch64-42", size_report.artifact_name("aarch64-linux", 42))
@@ -1682,7 +1682,7 @@ class CiTests(CiCase):
         self.assertTrue(summary.endswith(b"\n```\n"))
 
 
-WORKFLOW = REPO_ROOT / ".github" / "workflows" / "arch-v2.yml"
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr.yml"
 RATCHET_FOLDERS = tuple(dict.fromkeys(folder for rule in ratchet.RULES for folder in rule.sources + rule.targets))
 AGENT_IMPORT = 'const agent = @import("../core/agent/agent_loop.zig");\n'
 ALWAYS_PASSES = "import sys\n\nsys.exit(0)\n"
@@ -1835,37 +1835,41 @@ class WiringTests(unittest.TestCase):
             self.assertIn(f"\n{line}", template)
 
     def test_the_workflow_runs_the_runner_on_every_open_pull_request(self) -> None:
-        workflow = (REPO_ROOT / ".github" / "workflows" / "arch-v2.yml").read_text(encoding="utf-8")
-        self.assertIn("    name: arch-v2\n", workflow)
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        job = workflow.split("\n  arch-v2:\n", 1)[1].split("\n  macos-compile:\n", 1)[0]
+        self.assertIn("    name: arch-v2\n", job)
         self.assertIn("types: [opened, synchronize, reopened, edited, labeled, unlabeled]", workflow)
-        self.assertIn("    if: github.event.pull_request.state == 'open'\n", workflow)
-        self.assertIn('python3 "$runner/ci/arch-v2/run.py" ci', workflow)
-        self.assertIn('--tree "$GITHUB_WORKSPACE"', workflow)
-        self.assertNotIn("zig build", workflow)
+        self.assertIn("if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'\n", job)
+        self.assertIn('python3 "$runner/ci/arch-v2/run.py" ci', job)
+        self.assertIn('--tree "$GITHUB_WORKSPACE"', job)
+        self.assertNotIn("zig build", job)
 
     def test_the_workflow_takes_the_runner_from_the_base_commit(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn('git archive --format=tar "$base" ci/arch-v2 scripts | tar -x -C "$runner"', workflow)
-        self.assertNotIn("python3 ci/arch-v2/run.py", workflow)
+        job = workflow.split("\n  arch-v2:\n", 1)[1].split("\n  macos-compile:\n", 1)[0]
+        self.assertIn('git archive --format=tar "$base" ci/arch-v2 scripts | tar -x -C "$runner"', job)
+        self.assertNotIn("python3 ci/arch-v2/run.py", job)
         # Only the runner from before --tree runs the pull request's own
         # runner, never this one.
-        old = workflow.split('ci/arch-v2/run.py")" = ')[1].split(" ")[0]
+        old = job.split('ci/arch-v2/run.py")" = ')[1].split(" ")[0]
         current = subprocess.run(["git", "hash-object", str(HERE / "run.py")], check=True, capture_output=True, text=True).stdout.strip()
         self.assertRegex(old, r"\A[0-9a-f]{40}\Z")
         self.assertNotEqual(current, old)
 
     def test_the_workflow_fetches_only_the_merge_commits_history(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
-        self.assertNotIn("fetch-depth", workflow)
-        self.assertIn('git fetch --quiet --no-tags --unshallow origin "$GITHUB_SHA"', workflow)
+        job = workflow.split("\n  arch-v2:\n", 1)[1].split("\n  macos-compile:\n", 1)[0]
+        self.assertNotIn("fetch-depth", job)
+        self.assertIn('git fetch --quiet --no-tags --unshallow origin "$GITHUB_SHA"', job)
 
     def test_the_workflow_takes_its_base_from_the_shared_script(self) -> None:
         # The base the pull request recorded lags behind main once main moves
         # (BaseTests); every CI detector takes main from this script.
-        workflow = (REPO_ROOT / ".github" / "workflows" / "arch-v2.yml").read_text(encoding="utf-8")
-        self.assertIn('          base="$(scripts/ci-diff-base.sh)"\n', workflow)
-        self.assertIn('--base "$base"', workflow)
-        self.assertNotIn("pull_request.base.sha", workflow)
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        job = workflow.split("\n  arch-v2:\n", 1)[1].split("\n  macos-compile:\n", 1)[0]
+        self.assertIn('          base="$(scripts/ci-diff-base.sh)"\n', job)
+        self.assertIn('--base "$base"', job)
+        self.assertNotIn("pull_request.base.sha", job)
 
 
 if __name__ == "__main__":
