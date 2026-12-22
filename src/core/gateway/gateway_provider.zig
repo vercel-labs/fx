@@ -186,10 +186,15 @@ pub const CapabilityResolver = struct {
     /// change while a turn runs (`lockAdoption`). The thread that adopts
     /// reads without it.
     adoption_mutex: std.Io.Mutex = .init,
-    /// Guards `pending_load`, `abandoned_loads`, `CatalogLoad.waiters`, and
-    /// `CatalogLoad.claiming`. Strict lock order when both mutexes are held:
-    /// `load_mutex -> adoption_mutex`. Never held across `waitLoadPoll`,
-    /// `thread.join`, or I/O.
+    /// Monotonic generation stamped on every started load, abandoned load,
+    /// inline refresh, and owned-catalog adoption under `load_mutex` so a stale
+    /// load whose `finishClaimedLoad` or `refreshIfDue` finishes late cannot
+    /// overwrite a newer load or adoption.
+    latest_generation: u64 = 0,
+    /// Guards `pending_load`, `abandoned_loads`, `latest_generation`,
+    /// `CatalogLoad.waiters`, and `CatalogLoad.claiming`. Strict lock order
+    /// when both mutexes are held: `load_mutex -> adoption_mutex`. Never held
+    /// across `waitLoadPoll`, `thread.join`, or I/O.
     load_mutex: std.Io.Mutex = .init,
 
     pub fn deinit(self: *CapabilityResolver, alloc: Allocator) void {
@@ -327,6 +332,11 @@ pub const CapabilityResolver = struct {
         return self.last_failure orelse .runtime;
     }
 
+    fn nextGenerationLocked(self: *CapabilityResolver) u64 {
+        self.latest_generation += 1;
+        return self.latest_generation;
+    }
+
     /// The owner must exclude capability readers during refresh. Borrowed
     /// catalog entries stay valid until the next exclusive refresh or adoption.
     pub fn refreshIfDue(
@@ -338,9 +348,33 @@ pub const CapabilityResolver = struct {
         const now = model_catalog.clockMs();
         const requested = model_catalog.AccessMetadata.init(input.access);
         if (!self.loadDue(provider, requested, now)) return;
-        self.leaveLoadForOtherAccess(alloc, provider, input.access);
+        const io = io_mod.getIo();
+        var to_free: ?*CatalogLoad = null;
+        const generation = blk: {
+            self.load_mutex.lockUncancelable(io);
+            defer self.load_mutex.unlock(io);
+            self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
+            break :blk self.latest_generation;
+        };
+        discardLoadList(alloc, to_free);
+        to_free = null;
 
-        try self.adopt(alloc, provider, requested, now, model_catalog.fetchWithPublicFallback(provider, alloc, input));
+        var result = model_catalog.fetchWithPublicFallback(provider, alloc, input);
+        switch (result) {
+            .failed => |failed| if (failed.failure.category == .cancellation) return error.Cancelled,
+            .loaded => {},
+        }
+        var adopted = false;
+        defer if (!adopted) freeFetchResult(alloc, &result);
+        defer discardLoadList(alloc, to_free);
+        self.load_mutex.lockUncancelable(io);
+        defer self.load_mutex.unlock(io);
+        if (generation != self.latest_generation) return;
+        self.abandonPendingLoadLocked();
+        self.collectEndedAbandonedLocked(&to_free);
+        _ = self.nextGenerationLocked();
+        adopted = true;
+        try self.adopt(alloc, provider, requested, now, result);
     }
 
     /// Whether the catalog needs a load for `requested` access at `now`: it
@@ -476,10 +510,12 @@ pub const CapabilityResolver = struct {
         defer self.load_mutex.unlock(io_mod.getIo());
         self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
         if (self.pending_load != null) return;
-        self.pending_load = CatalogLoad.start(alloc, provider, input, self.load_ended_fd) catch |err| {
+        const generation = self.latest_generation + 1;
+        self.pending_load = CatalogLoad.start(alloc, provider, input, self.load_ended_fd, generation) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
             return;
         };
+        _ = self.nextGenerationLocked();
     }
 
     /// Whether the first load runs, from `startLoad` or a wait that was
@@ -514,7 +550,10 @@ pub const CapabilityResolver = struct {
     /// `load.waiters == 0`), keeping `self.pending_load == load` until `adopt`
     /// completes so concurrent `loadWithin` waiters do not return before the
     /// adopted state is visible under `adoption_mutex`. Never holds `load_mutex`
-    /// across `thread.join` or `adopt`.
+    /// across `thread.join`; re-acquires `load_mutex` before `adopt` (lock order
+    /// `load_mutex -> adoption_mutex`). Returns `false` after discarding the
+    /// result if a newer generation has superseded `load`, or `true` when `load`
+    /// is adopted.
     fn finishClaimedLoad(
         self: *CapabilityResolver,
         alloc: Allocator,
@@ -522,20 +561,27 @@ pub const CapabilityResolver = struct {
         load: *CatalogLoad,
         requested: model_catalog.AccessMetadata,
         started_ms: i64,
-    ) model_capabilities.ResolveError!void {
+    ) model_capabilities.ResolveError!bool {
+        defer load.destroy(alloc);
+        var result = load.joinAndTake();
+        var adopted = false;
+        defer if (!adopted) freeFetchResult(alloc, &result);
+        const io = io_mod.getIo();
+        self.load_mutex.lockUncancelable(io);
         defer {
-            self.load_mutex.lockUncancelable(io_mod.getIo());
             if (self.pending_load == load) self.pending_load = null;
-            self.load_mutex.unlock(io_mod.getIo());
-            load.destroy(alloc);
+            self.load_mutex.unlock(io);
         }
-        const result = load.joinAndTake();
+        if (load.generation < self.latest_generation) return false;
+        adopted = true;
         try self.adopt(alloc, provider, requested, started_ms, result);
+        return true;
     }
 
     /// Takes the result of a load for `provider` and `access` that has
     /// ended, without waiting and without starting one. Returns whether it
-    /// took one. A cancelled load counts as failed.
+    /// took one (false when none ended or the load was superseded by a newer
+    /// generation). A cancelled load counts as failed.
     pub fn adoptEndedLoad(
         self: *CapabilityResolver,
         alloc: Allocator,
@@ -582,9 +628,10 @@ pub const CapabilityResolver = struct {
         discardLoadList(alloc, to_free);
         const claimed = taken orelse return false;
         // A load that ended cancelled is not adopted, as after any wait.
-        self.finishClaimedLoad(alloc, provider, claimed.load, claimed.requested, claimed.started_ms) catch
+        return self.finishClaimedLoad(alloc, provider, claimed.load, claimed.requested, claimed.started_ms) catch blk: {
             debug_trace.logf("gateway", "model catalog load ended cancelled", .{});
-        return true;
+            break :blk true;
+        };
     }
 
     /// The loaded catalog when it is `provider`'s, else null: a catalog
@@ -644,12 +691,14 @@ pub const CapabilityResolver = struct {
         defer if (locked) self.load_mutex.unlock(io);
         self.leaveLoadForOtherAccessLocked(provider, input.access, &to_free);
         const load = self.pending_load orelse started: {
-            const started = CatalogLoad.start(alloc, provider, input, self.load_ended_fd) catch |err| {
+            const generation = self.latest_generation + 1;
+            const started = CatalogLoad.start(alloc, provider, input, self.load_ended_fd, generation) catch |err| {
                 self.load_mutex.unlock(io);
                 locked = false;
                 debug_trace.logf("gateway", "model catalog {s} runs inline err={s}", .{ kind, @errorName(err) });
                 return self.refreshIfDue(alloc, provider, input);
             };
+            _ = self.nextGenerationLocked();
             self.pending_load = started;
             break :started started;
         };
@@ -673,22 +722,25 @@ pub const CapabilityResolver = struct {
                 load.claiming = true;
                 self.load_mutex.unlock(io);
                 locked = false;
-                return self.finishClaimedLoad(alloc, provider, load, requested, started_ms);
+                _ = try self.finishClaimedLoad(alloc, provider, load, requested, started_ms);
+                return;
             }
             if (input.cancel_flag) |flag| {
                 if (flag.load(.seq_cst)) return error.Cancelled;
             }
             const waited_ms = model_catalog.clockMs() - started_ms;
             if (waited_ms >= wait_ms and !load.connected.load(.acquire)) {
-                // Adopt the transport failure before clearing `pending_load`
-                // (lock order `load_mutex -> adoption_mutex`) so concurrent
-                // waiters observe `.failed` instead of triggering a duplicate load.
-                // `.transport` is never `.cancellation`, so `adopt` cannot return `Cancelled`.
-                self.adopt(alloc, provider, requested, started_ms, .{ .failed = .{
-                    .access = requested,
-                    .anonymous_fallback_used = false,
-                    .failure = .{ .category = .transport },
-                } }) catch unreachable;
+                if (load.generation == self.latest_generation) {
+                    // Adopt the transport failure before clearing `pending_load`
+                    // (lock order `load_mutex -> adoption_mutex`) so concurrent
+                    // waiters observe `.failed` instead of triggering a duplicate load.
+                    // `.transport` is never `.cancellation`, so `adopt` cannot return `Cancelled`.
+                    self.adopt(alloc, provider, requested, started_ms, .{ .failed = .{
+                        .access = requested,
+                        .anonymous_fallback_used = false,
+                        .failure = .{ .category = .transport },
+                    } }) catch unreachable;
+                }
                 self.abandonPendingLoadLocked();
                 self.load_mutex.unlock(io);
                 locked = false;
@@ -738,6 +790,7 @@ pub const CapabilityResolver = struct {
         const load = self.pending_load orelse return;
         load.cancel_requested.store(true, .seq_cst);
         self.pending_load = null;
+        _ = self.nextGenerationLocked();
         // A claimed load is exclusively owned by `finishClaimedLoad`, which
         // joins and destroys it once `adopt` finishes.
         if (load.claiming) return;
@@ -858,7 +911,15 @@ pub const CapabilityResolver = struct {
         access: credentials.CatalogAccess,
         owned_catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
     ) void {
-        self.leaveLoadForOtherAccess(alloc, provider, access);
+        var to_free: ?*CatalogLoad = null;
+        defer discardLoadList(alloc, to_free);
+        const io = io_mod.getIo();
+        self.load_mutex.lockUncancelable(io);
+        defer self.load_mutex.unlock(io);
+        self.leaveLoadForOtherAccessLocked(provider, access, &to_free);
+        self.abandonPendingLoadLocked();
+        self.collectEndedAbandonedLocked(&to_free);
+        _ = self.nextGenerationLocked();
         self.lockAdoption();
         defer self.unlockAdoption();
         model_catalog.freeModelCatalog(alloc, &self.catalog);
@@ -959,6 +1020,8 @@ const CatalogLoad = struct {
     provider: model_catalog.Provider,
     input: model_catalog.FetchInput,
     started_ms: i64,
+    /// Monotonic generation assigned under `CapabilityResolver.load_mutex` when started.
+    generation: u64,
     cancel_requested: std.atomic.Value(bool) = .init(false),
     /// Set by the provider once the load's request has a connection.
     connected: std.atomic.Value(bool) = .init(false),
@@ -978,7 +1041,7 @@ const CatalogLoad = struct {
     /// `CapabilityResolver.load_ended_fd` when the load started.
     ended_fd: ?std.posix.fd_t,
 
-    fn start(alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput, ended_fd: ?std.posix.fd_t) !*CatalogLoad {
+    fn start(alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput, ended_fd: ?std.posix.fd_t, generation: u64) !*CatalogLoad {
         const load = try alloc.create(CatalogLoad);
         errdefer alloc.destroy(load);
         const endpoint = try alloc.dupe(u8, input.endpoint);
@@ -995,6 +1058,7 @@ const CatalogLoad = struct {
                 .connected = &load.connected,
             },
             .started_ms = model_catalog.clockMs(),
+            .generation = generation,
             .ended_fd = ended_fd,
         };
         load.thread = try std.Thread.spawn(.{}, run, .{ load, alloc });
@@ -1027,14 +1091,7 @@ const CatalogLoad = struct {
     fn discard(self: *CatalogLoad, alloc: Allocator) void {
         self.cancel_requested.store(true, .seq_cst);
         self.thread.join();
-        switch (self.result) {
-            .loaded => |loaded| {
-                var catalog = loaded.catalog;
-                debug_trace.logf("gateway", "model catalog load discarded entries={d}", .{catalog.items.len});
-                model_catalog.freeModelCatalog(alloc, &catalog);
-            },
-            .failed => {},
-        }
+        freeFetchResult(alloc, &self.result);
         self.destroy(alloc);
     }
 
@@ -1044,6 +1101,16 @@ const CatalogLoad = struct {
         alloc.destroy(self);
     }
 };
+
+fn freeFetchResult(alloc: Allocator, result: *model_catalog.FetchResult) void {
+    switch (result.*) {
+        .loaded => |*loaded| {
+            debug_trace.logf("gateway", "model catalog load discarded entries={d}", .{loaded.catalog.items.len});
+            model_catalog.freeModelCatalog(alloc, &loaded.catalog);
+        },
+        .failed => {},
+    }
+}
 
 fn discardLoadList(alloc: Allocator, list: ?*CatalogLoad) void {
     var cursor = list;
@@ -2266,4 +2333,209 @@ test "CapabilityResolver.adoptEndedLoad publishes adoption to all concurrent cal
     try std.testing.expect(w1.listed and w2.listed);
     try std.testing.expect(!resolver.loadEnded());
     try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+}
+
+test "CapabilityResolver.finishClaimedLoad ignores stale load after newer load or owned catalog adopts" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const NamedCatalog = struct {
+        model_id: []const u8,
+        provider_id: model_provider.ProviderId = .gateway,
+
+        fn fetch(raw: ?*anyopaque, fetch_alloc: Allocator, input: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (input.connected) |flag| flag.store(true, .release);
+            const catalog = try testCatalogOf(fetch_alloc, &.{self.model_id});
+            return .{ .catalog = catalog };
+        }
+
+        fn provider(self: *@This()) model_catalog.Provider {
+            return .{
+                .provider_id = self.provider_id,
+                .context = self,
+                .fetch_fn = fetch,
+                .reports_connection = true,
+            };
+        }
+    };
+
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+    var stale_cat: NamedCatalog = .{ .model_id = "provider/stale", .provider_id = .gateway };
+    var fresh_cat: NamedCatalog = .{ .model_id = "provider/fresh", .provider_id = .codex };
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+
+    // L1 starts and finishes, and is claimed (paused between unlocking load_mutex and adopt).
+    resolver.startLoad(alloc, stale_cat.provider(), input);
+    const l1 = resolver.pending_load.?;
+    try std.testing.expect(loadEndedForTest(l1));
+    resolver.load_mutex.lockUncancelable(io_mod.getIo());
+    try std.testing.expectEqual(@as(u32, 0), l1.waiters);
+    l1.claiming = true;
+    const l1_started_ms = l1.started_ms;
+    const l1_requested = model_catalog.AccessMetadata.init(l1.input.access);
+    resolver.load_mutex.unlock(io_mod.getIo());
+    var l1_finished = false;
+    errdefer if (!l1_finished) l1.discard(alloc);
+
+    // L2 starts for another provider, abandons L1, and adopts before L1 reaches finishClaimedLoad.
+    const caps2 = try resolver.resolveWithin(alloc, fresh_cat.provider(), input, "provider/fresh", .{}, 5_000);
+    try std.testing.expect(caps2.catalog_listed);
+    try std.testing.expectEqualStrings("provider/fresh", resolver.catalogEntries().?[0].id);
+
+    // Stale L1 now finishes; it must be discarded and freed without overwriting L2.
+    l1_finished = true;
+    try std.testing.expect(!(try resolver.finishClaimedLoad(alloc, stale_cat.provider(), l1, l1_requested, l1_started_ms)));
+    try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+    try std.testing.expect(std.meta.eql(resolver.provider_id, fresh_cat.provider().provider_id));
+    try std.testing.expectEqual(@as(usize, 1), resolver.catalogEntries().?.len);
+    try std.testing.expectEqualStrings("provider/fresh", resolver.catalogEntries().?[0].id);
+    try std.testing.expect(resolver.available("provider/fresh", .{}).catalog_listed);
+    try std.testing.expect(!resolver.available("provider/stale", .{}).catalog_listed);
+
+    // A claimed load superseded by adoptOwnedCatalog is also ignored.
+    var older_cat: NamedCatalog = .{ .model_id = "provider/older", .provider_id = .gateway };
+    resolver.startLoad(alloc, older_cat.provider(), input);
+    const l3 = resolver.pending_load.?;
+    try std.testing.expect(loadEndedForTest(l3));
+    resolver.load_mutex.lockUncancelable(io_mod.getIo());
+    l3.claiming = true;
+    const l3_started_ms = l3.started_ms;
+    const l3_requested = model_catalog.AccessMetadata.init(l3.input.access);
+    resolver.load_mutex.unlock(io_mod.getIo());
+    var l3_finished = false;
+    errdefer if (!l3_finished) l3.discard(alloc);
+
+    var owned = try testCatalogOf(alloc, &.{"provider/owned"});
+    resolver.adoptOwnedCatalog(alloc, fresh_cat.provider(), .host_managed, &owned);
+    l3_finished = true;
+    try std.testing.expect(!(try resolver.finishClaimedLoad(alloc, older_cat.provider(), l3, l3_requested, l3_started_ms)));
+    try std.testing.expectEqualStrings("provider/owned", resolver.catalogEntries().?[0].id);
+}
+
+test "CapabilityResolver stale same-access load cannot overwrite newer adoption on connect timeout or cancel" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+
+    // 1. Same-access adoptOwnedCatalog (empty catalog) detaches an unconnected pending load
+    //    while a waiter is blocked on it, leaving state, last_failure, and last_attempt_ms intact.
+    {
+        var gated: GatedCatalog = .{ .connects = false, .honors_cancel = true };
+        const provider = gated.provider();
+        var resolver: CapabilityResolver = .{};
+        defer resolver.deinit(alloc);
+
+        const Waiter = struct {
+            resolver: *CapabilityResolver,
+            provider: model_catalog.Provider,
+            input: model_catalog.FetchInput,
+            alloc: Allocator,
+            failed: bool = false,
+
+            fn run(self: *@This()) void {
+                self.resolver.loadWithin(self.alloc, self.provider, self.input, 5_000) catch {
+                    self.failed = true;
+                };
+            }
+        };
+        var waiter: Waiter = .{ .resolver = &resolver, .provider = provider, .input = input, .alloc = alloc };
+        test_load_waits_while_running.store(0, .monotonic);
+        const t = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+        var joined = false;
+        defer if (!joined) {
+            gated.released.store(true, .seq_cst);
+            t.join();
+        };
+        try std.testing.expect(loadWaitBeganForTest());
+        var empty_owned: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+        const before_adopt_ms = model_catalog.clockMs();
+        resolver.adoptOwnedCatalog(alloc, provider, input.access, &empty_owned);
+        t.join();
+        joined = true;
+
+        try std.testing.expect(!waiter.failed);
+        try expectCancelSeen(&gated);
+        try std.testing.expect(resolver.pending_load == null);
+        try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+        try std.testing.expect(resolver.last_failure == null);
+        try std.testing.expect(resolver.last_attempt_ms >= before_adopt_ms);
+        try std.testing.expect(!resolver.adoptEndedLoad(alloc, provider, input.access));
+    }
+
+    // 2. Direct connect-timeout on a stale pending_load leaves a newer empty adoption untouched.
+    {
+        var gated: GatedCatalog = .{ .connects = false, .honors_cancel = false };
+        const provider = gated.provider();
+        var resolver: CapabilityResolver = .{};
+        defer {
+            gated.released.store(true, .seq_cst);
+            resolver.deinit(alloc);
+        }
+        resolver.startLoad(alloc, provider, input);
+        const expected_ms = blk: {
+            resolver.load_mutex.lockUncancelable(io_mod.getIo());
+            defer resolver.load_mutex.unlock(io_mod.getIo());
+            const stale = resolver.pending_load.?;
+            stale.started_ms -= 100;
+            resolver.latest_generation += 1;
+            break :blk stale.started_ms + 10_000;
+        };
+        resolver.lockAdoption();
+        resolver.state = .ready;
+        resolver.last_failure = null;
+        resolver.last_attempt_ms = expected_ms;
+        resolver.requested_access = .init(input.access);
+        resolver.provider_id = provider.provider_id;
+        resolver.unlockAdoption();
+
+        try resolver.loadWithin(alloc, provider, input, 0);
+        try std.testing.expect(resolver.pending_load == null);
+        try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+        try std.testing.expect(resolver.last_failure == null);
+        try std.testing.expectEqual(expected_ms, resolver.last_attempt_ms);
+    }
+
+    // 3. Failed spawn (OOM) and cancelled same-access refreshIfDue do not bump generation or
+    //    abandon a valid pending load; a succeeding same-access refreshIfDue detaches it.
+    {
+        var gated: GatedCatalog = .{ .connects = true, .honors_cancel = true };
+        var resolver: CapabilityResolver = .{};
+        defer resolver.deinit(alloc);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        resolver.startLoad(failing.allocator(), gated.provider(), input);
+        try std.testing.expectEqual(@as(u64, 0), resolver.latest_generation);
+        try std.testing.expect(resolver.pending_load == null);
+
+        resolver.startLoad(alloc, gated.provider(), input);
+        const gen_before = resolver.latest_generation;
+        var cancelled_fake: FakeCatalog = .{ .outcome = .cancelled };
+        try std.testing.expectError(error.Cancelled, resolver.refreshIfDue(alloc, cancelled_fake.provider(), input));
+        try std.testing.expectEqual(gen_before, resolver.latest_generation);
+        try std.testing.expect(resolver.pending_load != null);
+        try std.testing.expect(!gated.saw_cancel.isSet());
+
+        var ready_fake: FakeCatalog = .{ .outcome = .ready };
+        try resolver.refreshIfDue(alloc, ready_fake.provider(), input);
+        try std.testing.expect(resolver.pending_load == null);
+        try std.testing.expect(resolver.latest_generation > gen_before);
+        try expectCancelSeen(&gated);
+        try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
+    }
+
+    // 4. adoptEndedLoad returns false when discarding a stale ended load.
+    {
+        var gated: GatedCatalog = .{ .connects = true, .released = .init(true) };
+        var resolver: CapabilityResolver = .{};
+        defer resolver.deinit(alloc);
+        resolver.startLoad(alloc, gated.provider(), input);
+        try std.testing.expect(loadEndedForTest(resolver.pending_load.?));
+        resolver.load_mutex.lockUncancelable(io_mod.getIo());
+        resolver.latest_generation += 1;
+        resolver.load_mutex.unlock(io_mod.getIo());
+        try std.testing.expect(!resolver.adoptEndedLoad(alloc, gated.provider(), input.access));
+        try std.testing.expect(resolver.pending_load == null);
+        try std.testing.expectEqual(CapabilityResolverState.idle, resolver.state);
+    }
 }
