@@ -431,11 +431,11 @@ reused as ideas; no v1 code is shared.
 - **Durability points** (a plain `fsync` on native; a `sessionStore` commit
   on wasm):
   - after a batch containing `turn_committed`, `turn_interrupted`,
-    `turn_cancelling` (D108), `set permissions`, `set usage`,
-    `child_spawned` or `child_finished`
-    (`set usage` since the wiring check, while fx cleared a usage-recovery
-    marker only after the usage was durable; `Wiring.tla` modeled it until
-    D85);
+    `turn_cancelling` (D108), `compacted` (D125), `set permissions`,
+    `set moved_files`, `child_spawned` or `child_finished`, or `set usage`
+    when no turn is open (`open_turn == null`, D125); in-turn `set usage`
+    rides the next durability point (the usage-recovery marker that
+    `Wiring.tla` modeled was removed in D85);
   - on `close()`;
   - on the first publish;
   - at the end of `open(.resume)` repair;
@@ -3393,6 +3393,25 @@ about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
   sync, for a cost no measure showed; or keep D3's limit for tool calls.
   No TLA+ change: the specs model a kill, which keeps written bytes, and
   `SessionLog.tla` already models what a sync makes durable.
+
+- **D125 Decision:** `set usage` no longer triggers its own `fsync` while a
+  turn is open (`open_turn != null` after `writeBodies` folds the batch). It
+  still syncs when no turn is open (between-turn usage confirmations and
+  stopped manual compactions), and three paths that previously relied on it
+  are synced directly: (1) `compacted` is added to `needsSync`; (2) CLI and
+  ACP subagents wire `sync_session_log` to `child.syncWritten()` so pre-request
+  and pre-tool syncs flush the child log too; (3) `markClosing` (when a turn is
+  open) and `recordUsage`/`recordTotals` (when `closing` or
+  `close_latch.marksBegan()`) call a best-effort `syncWritten()` because
+  shutdown exits via `_exit` without calling `close()`. **Why:** the
+  usage-recovery marker that originally required syncing every `set usage` was
+  removed in D85; in-turn `set usage` is written in one positional `write()`,
+  so `SIGKILL` keeps it, and the next turn durability point (next request,
+  tool batch, compaction, turn end, closing mark, or close) makes it durable
+  for power loss. **Tradeoff:** an abrupt power cut or OS crash mid-turn can
+  drop unsynced in-turn `set usage` lines; `SessionUsage.tla` documents that
+  its `Crash` action models `SIGKILL`, not power loss, and keeps `MaxOpen = 16`
+  for compatibility with released versions.
 
 ## Design Risks And Failure Behavior
 

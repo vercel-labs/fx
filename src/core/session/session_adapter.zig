@@ -4059,6 +4059,9 @@ pub const Session = struct {
         // Under the write lock, which `admit` reads it under: from here
         // on no end of a turn that did not complete lands, whatever the turn.
         self.closing = true;
+        // Best-effort flush before `_exit`, which skips `closeLocked`, so
+        // unsynced in-turn `set.usage` survives power loss (D125, R3.1).
+        defer if (self.turn_open) self.syncWritten() catch {};
         if (!self.turn_open or self.turn_stale or self.turn_closing_marked) return false;
         // The cancel's mark is no end of the turn, so `admit` lets it through.
         if (self.cancelAskedLocked()) {
@@ -5595,6 +5598,8 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
         kept.* = next.*;
+        // Best-effort flush while closing before `_exit`, which skips `closeLocked` (D125, R3.1).
+        if (self.closing or close_latch.marksBegan()) self.syncWritten() catch {};
     }
 
     /// `recordUsage` while `experimental.provider_usage` is off: the D92
@@ -5611,6 +5616,8 @@ pub const Session = struct {
         const value = try std.json.Stringify.valueAlloc(sa, total, .{});
         _ = try self.write(&.{.{ .set = .{ .key = .usage, .value = value } }});
         self.usage = total;
+        // Best-effort flush while closing before `_exit`, which skips `closeLocked` (D125, R3.1).
+        if (self.closing or close_latch.marksBegan()) self.syncWritten() catch {};
     }
 
     /// The providers record the log's newest `set usage` holds, now owned
@@ -14579,6 +14586,61 @@ test "a child's turn that fx's close marked reads as stopped by fx, after the st
     const id = try closeForId(s);
     defer testing.allocator.free(id);
     try testing.expect(try t.store.childTurnStoppedByFx(id));
+}
+
+test "markClosing and closing usage writes flush unsynced in-turn usage (D125)" {
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const io = io_mod.getIo();
+    const syncedSeq = struct {
+        fn get(session: *Session, io_ctx: std.Io) u64 {
+            session.handle.inner.sync_mutex.lockUncancelable(io_ctx);
+            defer session.handle.inner.sync_mutex.unlock(io_ctx);
+            return session.handle.inner.synced_seq;
+        }
+    }.get;
+    const prev_provider_usage = experiments.on(.provider_usage);
+    defer experiments.forceForTest(.provider_usage, prev_provider_usage);
+
+    // `markClosing` flushes unsynced in-turn usage, and writes while `closing` sync too.
+    {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        try s.beginTurn();
+        experiments.forceForTest(.provider_usage, true);
+        try s.recordUsage(.{ .usage = .{ .input_tokens = 10 }, .source = .{ .provider = "gateway", .request_id = "r1" } });
+        const after_usage = s.last_seq;
+        try testing.expect(syncedSeq(s, io) < after_usage);
+        try testing.expect(s.markClosing());
+        try testing.expect(syncedSeq(s, io) >= after_usage);
+
+        try s.recordUsage(.{ .usage = .{ .input_tokens = 5 }, .source = .{ .provider = "gateway", .request_id = "r2" } });
+        try testing.expect(syncedSeq(s, io) >= s.last_seq);
+        experiments.forceForTest(.provider_usage, false);
+        try s.recordUsage(.{ .usage = .{ .output_tokens = 4 } });
+        try testing.expect(syncedSeq(s, io) >= s.last_seq);
+    }
+
+    // Once `close_latch.marksBegan()` is set, `recordUsage` and `recordTotals` sync immediately.
+    {
+        const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s.close();
+        defer close_latch.resetForTest();
+        try s.beginTurn();
+        experiments.forceForTest(.provider_usage, false);
+        try s.recordUsage(.{ .usage = .{ .input_tokens = 7 } });
+        try testing.expect(syncedSeq(s, io) < s.last_seq);
+        close_latch.beginMarks();
+        try s.recordUsage(.{ .usage = .{ .output_tokens = 3 } });
+        try testing.expect(syncedSeq(s, io) >= s.last_seq);
+        experiments.forceForTest(.provider_usage, true);
+        try s.recordUsage(.{ .usage = .{ .input_tokens = 2 }, .source = .{ .provider = "gateway", .request_id = "r3" } });
+        try testing.expect(syncedSeq(s, io) >= s.last_seq);
+    }
 }
 
 test "a child's turn whose request a close saved clean reads as stopped by fx, also once a reopen ended it" {

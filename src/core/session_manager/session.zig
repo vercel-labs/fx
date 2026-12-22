@@ -518,7 +518,10 @@ pub const Session = struct {
                 try session.checkBlobRefs(live, bodies);
                 try session.writeBodies(live, bodies, ts, .host);
                 try session.maybeSnapshot(live, bodies, ts);
-                if (needsSync(bodies)) sync_through.* = session.state.last_seq;
+                // `writeBodies` already folded `bodies`, so `open_turn` reflects them:
+                // in-turn `set.usage` rides the next durability point, while
+                // between-turn `set.usage` syncs at once (D125).
+                if (needsSync(bodies) or (session.state.open_turn == null and hasUsageSet(bodies))) sync_through.* = session.state.last_seq;
             },
             .failed, .closed => unreachable,
         }
@@ -1511,21 +1514,29 @@ fn hasTurnStart(bodies: []const schema.Body) bool {
 fn needsSync(bodies: []const schema.Body) bool {
     for (bodies) |body| switch (body) {
         // A cancel mark is synced before fx says the turn is cancelled (D108).
-        .turn_committed, .turn_interrupted, .turn_cancelling, .child_spawned, .child_finished => return true,
-        // Usage is durable before fx clears its usage-recovery marker
-        // (`tests/tla/session_manager/Wiring.tla` UsageNeverSilent).
+        // `compacted` is synced directly rather than riding a later `set.usage` (D125).
+        .turn_committed, .turn_interrupted, .turn_cancelling, .compacted, .child_spawned, .child_finished => return true,
         // fx removes the side folder only once the move is durable (D47).
         // Compactor records need no sync of their own: the compaction line
         // that cites them comes later in the log, which keeps a prefix (D50).
+        // In-turn `set.usage` stays unsynced; between-turn `set.usage` syncs
+        // in `appendLocked` once `open_turn == null` (D125).
         .set => |s| switch (s.key) {
-            .permissions, .usage, .moved_files => return true,
-            .prefs, .title, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
+            .permissions, .moved_files => return true,
+            .prefs, .title, .usage, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
         },
         // Accepted input records stay unsynced on the input path; a process crash keeps written bytes,
         // and the turn syncs them before its request leaves (`syncWritten`).
         .input_accepted, .input_delivered, .input_withdrawn => {},
         else => {},
     };
+    return false;
+}
+
+fn hasUsageSet(bodies: []const schema.Body) bool {
+    for (bodies) |body| {
+        if (body == .set and body.set.key == .usage) return true;
+    }
     return false;
 }
 
@@ -5590,20 +5601,41 @@ const session_tests = struct {
         }
     };
 
-    test "set usage returns after its own sync; set prefs does not sync" {
+    fn syncedSeqForTest(s: *Session) u64 {
+        s.sync_mutex.lockUncancelable(io);
+        defer s.sync_mutex.unlock(io);
+        return s.synced_seq;
+    }
+
+    test "in-turn set usage skips sync; between-turn set usage, compacted, and close sync (D125)" {
+        try testing.expect(!session_mod.needsSync(&.{.{ .set = .{ .key = .usage, .value = "{\"n\":1}" } }}));
+        try testing.expect(session_mod.needsSync(&.{.{ .compacted = .{ .turn = 1, .data = "{}" } }}));
+
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
         const s = try newRoot(&t);
         _ = try s.append(&.{.turn_started});
         const usage_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = "{\"n\":1}" } }});
+        try testing.expect(syncedSeqForTest(s) < usage_seq);
         const prefs_seq = try s.append(&.{.{ .set = .{ .key = .prefs, .value = "{}" } }});
-        s.sync_mutex.lockUncancelable(io);
-        const synced = s.synced_seq;
-        s.sync_mutex.unlock(io);
-        try testing.expect(synced >= usage_seq);
-        try testing.expect(synced < prefs_seq);
-        try closeAndDestroy(s);
+        try testing.expect(syncedSeqForTest(s) < prefs_seq);
+        const perm_seq = try s.append(&.{.{ .set = .{ .key = .permissions, .value = "{\"allow\":[]}" } }});
+        try testing.expect(syncedSeqForTest(s) >= perm_seq);
+        const compacted_seq = try s.append(&.{.{ .compacted = "{}" }});
+        try testing.expect(syncedSeqForTest(s) >= compacted_seq);
+        _ = try s.append(&.{.turn_committed});
+
+        const between_seq = try s.append(&.{.{ .set = .{ .key = .usage, .value = "{\"n\":2}" } }});
+        try testing.expect(syncedSeqForTest(s) >= between_seq);
+
+        // Live batch that opens a turn alongside `set.usage` folds `open_turn != null` first.
+        const live_start_seq = try s.append(&.{ .turn_started, .{ .set = .{ .key = .usage, .value = "{\"n\":3}" } } });
+        try testing.expect(syncedSeqForTest(s) < live_start_seq);
+
+        try s.close();
+        defer s.destroy();
+        try testing.expect(syncedSeqForTest(s) >= live_start_seq);
     }
 
     test "threads appending at once get contiguous seqs in file order" {
