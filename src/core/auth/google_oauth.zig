@@ -959,12 +959,16 @@ fn validateIdTokenClaims(
 /// the active one signed out and the person has not picked another by
 /// signing in. Errors read as false.
 pub fn savedWithoutActive(alloc: Allocator) bool {
+    // Skip only a definitive `.missing` so absent Keychain items do not
+    // spawn `osascript`, while `.unavailable` still falls through to `load`.
+    if (google_session.presence() == .missing) return false;
     var record = (google_session.load(alloc) catch return false) orelse return false;
     defer record.deinit(alloc);
     return record.active_account_sub == null and record.accounts.items.len > 0;
 }
 
 pub fn sourceExists(alloc: Allocator) !bool {
+    if (google_session.presence() == .missing) return false;
     var account = (try google_session.loadActiveAccount(alloc)) orelse return false;
     defer account.deinit(alloc);
     return true;
@@ -3149,6 +3153,97 @@ test "with no Google account active a load refreshes no account: a held account 
     try testing.expect((try loadAccess(alloc, transport.provider(), .stored, null)) == null);
     try testing.expectEqual(@as(usize, 0), transport.calls);
     try testing.expect(!(try sourceExists(alloc)));
+}
+
+test "savedWithoutActive skips keychain load when presence is missing and still loads when present or unavailable" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var fake: google_session.FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+
+    // Active account: presence is `.present`, load runs and reports false.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    const calls_active = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expectEqual(calls_active + 1, fake.load_calls);
+
+    // Inactive saved account after signing out the active one: load runs and reports true.
+    try testing.expect(try signOutOnDevice(alloc, null));
+    const calls_inactive = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+    try testing.expect(savedWithoutActive(alloc));
+    try testing.expectEqual(calls_inactive + 1, fake.load_calls);
+
+    // Unavailable presence must still fall through to load rather than skipping it.
+    fake.load_err = error.KeychainReadFailed;
+    const calls_unavailable = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, google_session.presence());
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expectEqual(calls_unavailable + 1, fake.load_calls);
+
+    // Removing the last saved account returns presence to `.missing` and stops loading again
+    // even when the profile directory already exists.
+    fake.load_err = null;
+    try testing.expect(try google_session.signOutOnDevice(alloc, "sub-A"));
+    const calls_empty = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(!savedWithoutActive(alloc));
+    try testing.expectEqual(calls_empty, fake.load_calls);
+}
+
+test "sourceExists skips keychain load when presence is missing and still loads when present or unavailable" {
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var fake: google_session.FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer google_session.FakeGoogleKeychain.uninstall();
+
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(!(try sourceExists(alloc)));
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+
+    // Active account: presence is `.present`, load runs and reports true.
+    try saveTestAccount(alloc, "sub-A", "ya29.A", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    try saveTestAccount(alloc, "sub-B", "ya29.B", nowSeconds() + 3600, nowSeconds() + 86400, null);
+    const calls_active = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+    try testing.expect(try sourceExists(alloc));
+    try testing.expectEqual(calls_active + 1, fake.load_calls);
+
+    // Inactive saved account after signing out the active one: load runs and reports false.
+    try testing.expect(try signOutOnDevice(alloc, null));
+    const calls_inactive = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.present, google_session.presence());
+    try testing.expect(!(try sourceExists(alloc)));
+    try testing.expectEqual(calls_inactive + 1, fake.load_calls);
+
+    // Unavailable presence must still fall through to load and surface its error.
+    fake.load_err = error.KeychainReadFailed;
+    const calls_unavailable = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, google_session.presence());
+    try testing.expectError(error.KeychainReadFailed, sourceExists(alloc));
+    try testing.expectEqual(calls_unavailable + 1, fake.load_calls);
+
+    // Removing the last saved account returns presence to `.missing` and stops loading again.
+    fake.load_err = null;
+    try testing.expect(try google_session.signOutOnDevice(alloc, "sub-A"));
+    const calls_empty = fake.load_calls;
+    try testing.expectEqual(host.SecretStorePresence.missing, google_session.presence());
+    try testing.expect(!(try sourceExists(alloc)));
+    try testing.expectEqual(calls_empty, fake.load_calls);
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
