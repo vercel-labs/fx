@@ -141,7 +141,35 @@ HOME="$SESSION_FIXTURE_HOME" hyperfine \
 
 echo ""
 
-# Combine results into a single summary for CI
+# Write the re-measurement manifest while fixture homes still exist, so
+# check_budgets.py can re-measure any over-budget command once with the exact
+# same runs, warmup, and environment.
+REMEASURE_MANIFEST="${SESSION_FIXTURE_ROOT}/remeasure.json"
+python3 - "$REMEASURE_MANIFEST" "$RUNS" "$WARMUP" "$FX_BIN" "$GENERAL_FIXTURE_HOME" "$SESSION_FIXTURE_HOME" <<'PYEOF'
+import json
+import sys
+
+out_path, runs, warmup, fx_bin, general_home, session_home = sys.argv[1:7]
+manifest = {
+    "runs": int(runs),
+    "warmup": int(warmup),
+    "commands": {
+        "fx (startup)": {"cmd": fx_bin, "env": {"HOME": general_home, "FX_BENCH": "1"}},
+        "fx help": {"cmd": f"{fx_bin} help", "env": {"HOME": general_home}},
+        "fx status --json": {"cmd": f"{fx_bin} status --json", "env": {"HOME": general_home}},
+        "fx sessions --json": {"cmd": f"{fx_bin} sessions --json", "env": {"HOME": session_home}},
+    },
+}
+with open(out_path, "w", encoding="utf-8") as file:
+    json.dump(manifest, file)
+PYEOF
+
+# Enforce budgets (re-measuring any over-budget command once) and write summary.
 echo "--- summary ---"
-python3 "${REPO_ROOT}/benchmarks/summarize.py"
-python3 "${REPO_ROOT}/benchmarks/check_budgets.py"
+if python3 "${REPO_ROOT}/benchmarks/check_budgets.py" --remeasure-manifest "$REMEASURE_MANIFEST"; then
+  python3 "${REPO_ROOT}/benchmarks/summarize.py"
+else
+  status=$?
+  python3 "${REPO_ROOT}/benchmarks/summarize.py" || true
+  exit "$status"
+fi
