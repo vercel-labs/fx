@@ -1853,6 +1853,58 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "/quit with a hanging SessionEnd hook: the hook times out before the exit cut and the trace finishes cleanly",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "session-end-hung.pid");
+    const tracePath = join(fixture.root, "exit-hung-trace.log");
+    writeProjectHooks(fixture, eventHooks("SessionEnd", "end-hung", `echo $$ > '${pidFile}'; exec sleep 30`));
+    await trust(fixture, "end-hung");
+    shell = await launchGateway(
+      fixture,
+      startFakeGateway([fakeGatewayFinalText("first answer")], { models: () => catalog }),
+      { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "shutdown,hooks" },
+    );
+    const { session } = shell;
+    await session.waitForText("full access ·", TIMEOUT);
+    // SessionEnd covers a session that had a turn in this process, so the test sends one first.
+    await session.sendText("first turn");
+    await session.waitForReplyAndTurnEnd("first answer", TIMEOUT);
+
+    await session.sendText("/quit");
+    try {
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      const lines = exitTraceLines(tracePath);
+      const begin = lines.findIndex((line) => line.includes("stage_begin name=session_close"));
+      const hookEnd = lines.findIndex(
+        (line) => line.includes("[hooks]") && line.includes("end-hung") && line.includes("failed (timed_out)"),
+      );
+      const closed = lines.findIndex((line) => line.includes("stage name=session_close "));
+      expect(begin).toBeGreaterThanOrEqual(0);
+      expect(hookEnd).toBeGreaterThan(begin);
+      expect(closed).toBeGreaterThan(hookEnd);
+      const saveAndStop = lines.findIndex((line) => line.includes("stage_begin name=save_and_stop"));
+      expect(saveAndStop).toBeGreaterThan(closed);
+      const reportBegin = lines.findIndex((line) => line.includes("stage_begin name=shutdown_report_write"));
+      expect(lines.findIndex((line) => line.includes("stage name=save_and_stop "))).toBeGreaterThan(saveAndStop);
+      expect(lines.findIndex((line) => line.includes("stage name=save_and_stop "))).toBeLessThan(reportBegin);
+      expect(lines.findIndex((line) => line.includes("stage name=shutdown_report_write "))).toBeGreaterThan(reportBegin);
+      expect(lines.at(-1)).toContain("exit_ready");
+      expect(lines.at(-1)).not.toContain("cause=cut");
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(pid).toBeGreaterThan(0);
+      expect(processGroupAlive(pid)).toBe(false);
+    } finally {
+      if (existsSync(pidFile)) {
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        if (pid > 0 && processGroupAlive(pid)) process.kill(-pid, "SIGKILL");
+      }
+    }
+  },
+  TEST_TIMEOUT,
+);
+
 // How long fx may take to exit after the Ctrl+C that ends it, whatever still runs: a SessionEnd hook, a subagent's
 // command that ignores SIGTERM, and a model request that never answers.
 const EXIT_BUDGET_MS = 2_000;

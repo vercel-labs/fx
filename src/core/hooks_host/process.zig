@@ -32,6 +32,25 @@ const read_room_bytes = 256;
 /// Runs one hook process to its end: writes `request.stdin`, reads stdout and
 /// stderr up to their limits, and stops the whole process group on timeout,
 /// cancel, or too much output. Buffers in the result are allocated with `alloc`.
+const Clock = if (builtin.is_test) struct {
+    ctx: *anyopaque,
+    now_ms: *const fn (*anyopaque) i64,
+
+    fn read(self: @This()) i64 {
+        return self.now_ms(self.ctx);
+    }
+} else void;
+
+const OptionalClock = if (builtin.is_test) ?Clock else void;
+const default_clock: OptionalClock = if (builtin.is_test) null else {};
+
+inline fn awakeMs(io: std.Io, clock: OptionalClock) i64 {
+    if (comptime builtin.is_test) {
+        if (clock) |override| return override.read();
+    }
+    return std.Io.Clock.awake.now(io).toMilliseconds();
+}
+
 /// `base_env` is the environment the hook starts from; null means fx's own. `owner` is the runtime that starts
 /// the hook, so its group is stopped with that runtime and no other.
 pub fn run(
@@ -41,14 +60,24 @@ pub fn run(
     owner: live_groups.Owner,
     request: hooks.host.ProcessRequest,
 ) std.mem.Allocator.Error!hooks.host.ProcessResult {
+    return runWithClock(alloc, io, base_env, owner, request, default_clock);
+}
+
+fn runWithClock(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    base_env: ?*const std.process.Environ.Map,
+    owner: live_groups.Owner,
+    request: hooks.host.ProcessRequest,
+    clock: OptionalClock,
+) std.mem.Allocator.Error!hooks.host.ProcessResult {
     if (builtin.target.os.tag == .wasi or builtin.single_threaded) {
         return .{ .spawn_failed = try alloc.dupe(u8, "this fx build cannot run hook processes") };
     }
     if (request.cancel) |flag| {
         if (flag.load(.acquire)) return .cancelled;
     }
-    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, request.timeout_ms);
-    if (request.timeout_ms == 0) return .timed_out;
+    const deadline = awakeMs(io, clock) + @as(i64, request.timeout_ms);
 
     // A hook that would be past the list's size does not start. The check is only a hint: the door decides below.
     if (!process_group.hasRoom()) return refuseFull(alloc, request.argv);
@@ -70,7 +99,7 @@ pub fn run(
         .executable = self_exe.programPath(),
     }, .{ .identity = experiments.on(.child_cooperation) });
     for (request.env) |entry| try env.put(entry.name, entry.value);
-    if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return .timed_out;
+    if (awakeMs(io, clock) >= deadline) return .timed_out;
 
     // The door lists the group at once, so a signal handler or a close can
     // stop it, and from a close's save on no hook starts: not even the next
@@ -687,7 +716,7 @@ test "a hook whose timeout elapses before spawn returns timed_out without spawni
     defer env.deinit();
 
     // With timeout_ms == 0, the deadline anchored at run() entry is already
-    // reached before process_group.spawn; a nonexistent executable proves
+    // reached at the post-env/pre-spawn check; a nonexistent executable proves
     // spawn was never attempted (otherwise run returns .spawn_failed).
     const result = try run(alloc, io, &env, live_groups.newOwner(), .{
         .argv = &.{"/nonexistent/fx-hook-zero-timeout"},
@@ -702,6 +731,41 @@ test "a hook whose timeout elapses before spawn returns timed_out without spawni
     defer freeResult(alloc, result);
 
     try std.testing.expect(result == .timed_out);
+}
+
+test "a positive timeout spent during environment setup returns timed_out without spawning" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var env = try testEnv(alloc);
+    defer env.deinit();
+
+    const SteppingClock = struct {
+        reads: usize = 0,
+
+        fn nowMs(ctx: *anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const index = self.reads;
+            self.reads += 1;
+            // First read anchors deadline = 1000 + 50 = 1050; second read after
+            // env cloning and child_env.apply crosses the deadline before spawn.
+            return if (index == 0) 1000 else 1050;
+        }
+    };
+    var stepping: SteppingClock = .{};
+    const result = try runWithClock(alloc, io, &env, live_groups.newOwner(), .{
+        .argv = &.{"/nonexistent/fx-hook-post-env-timeout"},
+        .stdin = "",
+        .cwd = "/tmp",
+        .env = &.{},
+        .timeout_ms = 50,
+        .stdout_limit = 1024,
+        .stderr_limit = 1024,
+        .cancel = null,
+    }, .{ .ctx = &stepping, .now_ms = SteppingClock.nowMs });
+    defer freeResult(alloc, result);
+
+    try std.testing.expect(result == .timed_out);
+    try std.testing.expectEqual(@as(usize, 2), stepping.reads);
 }
 
 test "an already cancelled hook never starts" {
