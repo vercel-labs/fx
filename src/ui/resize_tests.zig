@@ -2651,7 +2651,7 @@ test "streamed paragraphs keep words together through shrink and grow" {
 fn applyProvisionalTail(h: *Harness, processor: *const assistant_presentation.MarkdownProcessor) !void {
     var events: std.ArrayList(assistant_presentation.Event) = .empty;
     defer events.deinit(h.alloc);
-    const policy: assistant_presentation.OpenLinePreview = if (h.shell.tail_last_line == .closed) .live else .decided;
+    const policy: assistant_presentation.OpenLinePreview = if (h.shell.tail_last_line == .open) .decided else .live;
     _ = try processor.renderProvisionalWithPolicy(h.alloc, &events, policy);
     const id = h.shell.stageAssistantTail(h.alloc, try events.toOwnedSlice(h.alloc));
     h.shell.applyStagedAssistantTail(h.alloc, id);
@@ -2884,15 +2884,25 @@ test "live TUI tail shows partial words, ten bold words, live rewrap, and preser
         try applyProvisionalTail(&h, &processor);
         try h.renderTranscriptFrame();
         try h.flush();
+        // On a live unfinished line (`LastLine.live`), orphan avoidance stays
+        // off so `"gamma"` stays on row 1 instead of bouncing down to join
+        // `"delta"` while more words may still stream (UI-3.6; see
+        // "a live provisional tail does not bounce an already-placed word").
         const wrapped_first = try findRowContaining(&h, "alpha beta");
-        try expectRowTrimmedEquals(&h, wrapped_first, "  alpha beta");
-        try expectRowTrimmedEquals(&h, wrapped_first + 1, "  gamma delta");
+        try expectRowTrimmedEquals(&h, wrapped_first, "  alpha beta gamma");
+        try expectRowTrimmedEquals(&h, wrapped_first + 1, "  delta");
+        var first_buf: std.ArrayList(u8) = .empty;
+        defer first_buf.deinit(h.alloc);
+        try h.vt.rowText(wrapped_first, &first_buf);
+        const gamma_at = std.mem.find(u8, first_buf.items, "gamma") orelse return error.TestMissingPlainWord;
+        const gamma_cell = h.vt.cellAt(wrapped_first, @intCast(gamma_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(gamma_cell.codepoint == 'g' and gamma_cell.style.eql(.{}));
         var second_buf: std.ArrayList(u8) = .empty;
         defer second_buf.deinit(h.alloc);
         try h.vt.rowText(wrapped_first + 1, &second_buf);
-        const gamma_at = std.mem.find(u8, second_buf.items, "gamma") orelse return error.TestMissingPlainWord;
-        const gamma_cell = h.vt.cellAt(wrapped_first + 1, @intCast(gamma_at + 1)) orelse return error.TestMissingCell;
-        try std.testing.expect(gamma_cell.codepoint == 'g' and gamma_cell.style.eql(.{}));
+        const delta_at = std.mem.find(u8, second_buf.items, "delta") orelse return error.TestMissingPlainWord;
+        const delta_cell = h.vt.cellAt(wrapped_first + 1, @intCast(delta_at + 1)) orelse return error.TestMissingCell;
+        try std.testing.expect(delta_cell.codepoint == 'd' and delta_cell.style.eql(.{}));
     }
 
     // Open wrap mode (fx ask) still holds the last two words of an open line.
@@ -2912,6 +2922,86 @@ test "live TUI tail shows partial words, ten bold words, live rewrap, and preser
         try h.flush();
         try std.testing.expectEqual(@as(usize, 1), try countRowsContaining(&h, "Streaming bold"));
         try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "words"));
+    }
+}
+
+test "a live provisional tail does not bounce an already-placed word across rows while streaming in tiny chunks" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        cols: u16,
+        rows: u16,
+        chunks: []const []const u8,
+        pinned_row_prefix: []const u8,
+        pinned_word: []const u8,
+        final_line2_prefix: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .cols = 80,
+            .rows = 24,
+            .chunks = &.{
+                "[T002] Tiny-chunk paragraph two after pause: testing whether paused bursts ",
+                "c",
+                "re",
+                "at",
+                "e ",
+                "ph",
+                "antom gaps.\n",
+            },
+            .pinned_row_prefix = "  [T002] Tiny-chunk paragraph two after pause: testing whether paused bursts",
+            .pinned_word = "bursts",
+            .final_line2_prefix = "  create phantom gaps.",
+        },
+        .{
+            .cols = 48,
+            .rows = 16,
+            .chunks = &.{
+                "Tiny-chunk paragraph testing paused bursts ",
+                "c",
+                "re",
+                "at",
+                "e ",
+                "ph",
+                "antom gaps.\n",
+            },
+            .pinned_row_prefix = "  Tiny-chunk paragraph testing paused bursts",
+            .pinned_word = "bursts",
+            .final_line2_prefix = "  create phantom gaps.",
+        },
+    };
+
+    for (cases) |case| {
+        var h = try Harness.init(alloc, case.cols, case.rows, 4);
+        defer h.deinit();
+        try h.shell.initViewport(&h.metrics, 1);
+
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+
+        var pinned_row: ?u16 = null;
+        for (case.chunks) |chunk| {
+            try processor.push(alloc, chunk, &committed);
+            if (committed.items.len > 0) {
+                _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+                committed.clearRetainingCapacity();
+                h.shell.clearAssistantTail(alloc);
+            } else {
+                try applyProvisionalTail(&h, &processor);
+            }
+            try h.renderTranscriptFrame();
+            try h.flush();
+
+            const row = try findRowContaining(&h, case.pinned_word);
+            if (pinned_row) |expected_row| {
+                try std.testing.expectEqual(expected_row, row);
+            } else {
+                pinned_row = row;
+            }
+            try expectRowPrefix(&h, row, case.pinned_row_prefix);
+        }
+        try expectRowPrefix(&h, pinned_row.? + 1, case.final_line2_prefix);
     }
 }
 
@@ -20926,6 +21016,151 @@ test "mid-drain wide resize does not duplicate headings or drop rows after settl
     try std.testing.expectEqual(@as(usize, 1), m01_count);
     try std.testing.expectEqual(line_count, found);
     try std.testing.expectEqual(@as(usize, 1), tail_count);
+}
+
+test "restart notice: multiple prose restarts keep separate attempts and never glue replies" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    // Attempt 0: 30 lines of prose that scroll into native history.
+    h.shell.markAssistantAttemptStart();
+    var attempt0: std.ArrayList(u8) = .empty;
+    defer attempt0.deinit(alloc);
+    for (1..31) |i| try attempt0.print(alloc, "A{d:03} line text\n", .{i});
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, attempt0.items);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Restart 1: attempt 0 reached history, so discardAssistantAttempt must refuse.
+    try std.testing.expect(!try h.shell.discardAssistantAttempt(alloc));
+    _ = try h.shell.appendAssistantRestartNotice(alloc, "\n↻ Restarted the answer\n\n");
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Attempt 1: 30 lines of prose ending WITHOUT a trailing newline.
+    h.shell.markAssistantAttemptStart();
+    var attempt1: std.ArrayList(u8) = .empty;
+    defer attempt1.deinit(alloc);
+    for (1..30) |i| try attempt1.print(alloc, "B{d:03} line text\n", .{i});
+    try attempt1.appendSlice(alloc, "B030 line text");
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, attempt1.items);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Restart 2: attempt 1 ALSO reached history, so discardAssistantAttempt must
+    // return false (so the 2nd notice is drawn instead of silently skipping it).
+    try std.testing.expect(!try h.shell.discardAssistantAttempt(alloc));
+    _ = try h.shell.appendAssistantRestartNotice(alloc, "\n\n↻ Restarted the answer\n\n");
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Attempt 2: short 2-line attempt that stays on screen (does not reach history).
+    h.shell.markAssistantAttemptStart();
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "C001 ephemeral\nC002 ephemeral\n");
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // Restart 3: attempt 2 did NOT reach history, so discardAssistantAttempt removes
+    // it cleanly without disturbing attempt 0, notice 1, attempt 1, or notice 2.
+    try std.testing.expect(try h.shell.discardAssistantAttempt(alloc));
+
+    // Attempt 3: final replacement reply.
+    h.shell.markAssistantAttemptStart();
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "Q001 final line\nQ002 final line\n");
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    const rendered = try render_engine.transcript_blocks.renderEntriesToBytes(alloc, h.shell.notebook.entries.items, 80, .{});
+    defer alloc.free(rendered);
+
+    // Exactly two restart notices, both with 1/1 blank-row spacing, no glued B030+Q001,
+    // and no leftover C001 ephemeral text.
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, rendered, "↻ Restarted the answer"));
+    try std.testing.expect(std.mem.find(u8, rendered, "  A030 line text\n\n  ↻ Restarted the answer\n\n  B001 line text\n") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "  B030 line text\n\n  ↻ Restarted the answer\n\n  Q001 final line\n") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "B030 line textQ001") == null);
+    try std.testing.expect(std.mem.find(u8, rendered, "C001 ephemeral") == null);
+}
+
+test "restart notice: mid-drain restart during history_catchup_pending preserves all rows and spacing" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    h.shell.inline_burst_defer_bytes = 512;
+    h.shell.history_slice_bytes = 1024;
+    try h.shell.initViewport(&h.metrics, 1);
+
+    // Attempt 0: large burst that defers scrollback into bounded catch-up slices.
+    h.shell.markAssistantAttemptStart();
+    const attempt0_lines: usize = 60;
+    var attempt0: std.ArrayList(u8) = .empty;
+    defer attempt0.deinit(alloc);
+    for (0..attempt0_lines) |i| {
+        try attempt0.print(alloc, "A{d:03} paced drain line before restart\n", .{i});
+    }
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, attempt0.items);
+
+    // Frame 1 paints the live bottom viewport with catch-up pending; Frame 2
+    // commits the first bounded slice into scrollback while catch-up remains active.
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_catchup_pending);
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_catchup_pending);
+    try std.testing.expect(h.shell.transcriptCommitDiagnostic().history_visual_offset > 0);
+
+    // Restart arrives mid-drain: attempt 0 already reached history, so the
+    // notice seals as its own assistant_turn block and attempt 1 follows it.
+    try std.testing.expect(!try h.shell.discardAssistantAttempt(alloc));
+    _ = try h.shell.appendAssistantRestartNotice(alloc, "\n↻ Restarted the answer\n\n");
+    h.shell.markAssistantAttemptStart();
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "B001 replacement after mid-drain restart\n");
+
+    // Live frame shows the notice and replacement immediately while catch-up
+    // drains the remaining bounded slices to completion.
+    try fillFrame(&h, &screen, &input, &approval);
+    var drain_frames: usize = 0;
+    while (h.shell.transcript_commit_state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        drain_frames < 32) : (drain_frames += 1)
+    {
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    var all = try screen.allRows(alloc, h.shell.layout.content_bottom);
+    defer freeFillRows(alloc, &all);
+    var found: usize = 0;
+    var notice_count: usize = 0;
+    var replacement_count: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "↻ Restarted the answer") != null) notice_count += 1;
+        if (std.mem.find(u8, row, "B001 replacement after mid-drain restart") != null) replacement_count += 1;
+        if (std.mem.find(u8, row, "A0") != null) {
+            var want_buf: [16]u8 = undefined;
+            const want = try std.mem.print(&want_buf, "A{d:03} ", .{found});
+            try std.testing.expect(std.mem.find(u8, row, want) != null);
+            found += 1;
+        }
+    }
+    try std.testing.expectEqual(attempt0_lines, found);
+    try std.testing.expectEqual(@as(usize, 1), notice_count);
+    try std.testing.expectEqual(@as(usize, 1), replacement_count);
+
+    const rendered = try render_engine.transcript_blocks.renderEntriesToBytes(alloc, h.shell.notebook.entries.items, 80, .{});
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "  A059 paced drain line before restart\n\n  ↻ Restarted the answer\n\n  B001 replacement after mid-drain restart\n") != null);
 }
 
 test "job-control suspend and resume during scrollback drain and idle keeps every row once in order" {

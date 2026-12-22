@@ -72,7 +72,7 @@ pub const Source = struct {
     range: full_transcript_page.SourceRange,
     entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
     tail: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
-    tail_last_line: transcript_blocks.LastLine = .closed,
+    tail_last_line: transcript_blocks.LastLine = .live,
     details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
     command_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
     full_diffs: std.ArrayList(FullDiffSnapshot) = .empty,
