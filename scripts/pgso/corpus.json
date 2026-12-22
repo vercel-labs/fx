@@ -127,6 +127,8 @@
     {"name": "verify-tui-interrupt-recovery", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-interrupt-recovery.test.ts"], "test_file": "tui-interrupt-recovery.test.ts"},
     {"name": "verify-tui-terminal-tool", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-terminal-tool.test.ts"], "test_file": "tui-terminal-tool.test.ts"},
     {"name": "verify-tui-native-clear-recovery", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-native-clear-recovery.test.ts"], "test_file": "tui-native-clear-recovery.test.ts"},
+    {"name": "verify-network-recovery-rsi", "argv": ["bun", "test", "--max-concurrency", "1", "./network-recovery-rsi.test.ts"], "test_file": "network-recovery-rsi.test.ts", "requires_tmux": false},
+    {"name": "verify-tui-network-recovery-rsi", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-network-recovery-rsi.test.ts"], "test_file": "tui-network-recovery-rsi.test.ts"},
     {"name": "verify-tui-gateway-stream-lifecycle", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-gateway-stream-lifecycle.test.ts"], "test_file": "tui-gateway-stream-lifecycle.test.ts"},
     {"name": "verify-tui-tool-story", "argv": ["bun", "test", "--max-concurrency", "1", "./tui-tool-story.test.ts"], "test_file": "tui-tool-story.test.ts"},
     {"name": "verify-slack-install", "argv": ["bun", "test", "--max-concurrency", "1", "./slack-install.test.ts"], "test_file": "slack-install.test.ts", "requires_tmux": false},

@@ -308,10 +308,16 @@ pub fn streamPrepared(
     var extra_headers_buf: [max_extra_headers]std.http.Header = undefined;
     const extra_headers = extraHeaders(&extra_headers_buf, auth_headers.account_id, request.session_id);
 
-    const connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+    const connect_clock: std.Io.Clock = if (request.deadline) |d| d.clock else .awake;
+    var connect_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = connect_clock,
         .raw = .fromMilliseconds(connect_timeout_ms),
     });
+    if (request.deadline) |deadline| {
+        if (std.Io.Clock.Timestamp.compare(deadline, .lt, connect_deadline)) {
+            connect_deadline = deadline;
+        }
+    }
     try request.admission.admit();
     var opened = try gateway_client.openBoundedPost(request.cancel_flag, connect_deadline, .{
         .uri = uri,

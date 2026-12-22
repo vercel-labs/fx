@@ -87,7 +87,7 @@ tlc_verdicts() {
             fi
             ;;
         temporal)
-            if grep -q "Temporal properties were violated" "$log"; then
+            if grep -qE "Temporal properties( .*)? were violated|Temporal property .* was violated" "$log"; then
                 echo "ok    $config: temporal property violated, as required"
                 continue
             fi

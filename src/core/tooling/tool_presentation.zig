@@ -155,6 +155,8 @@ const ActionWords = struct {
 const action_words = std.StaticStringMap(ActionWords).initComptime(.{
     .{ "close", ActionWords{ .verb = "close", .doing = "closing", .done = "closed" } },
     .{ "stop", ActionWords{ .verb = "stop", .doing = "stopping", .done = "stopped" } },
+    .{ "approve", ActionWords{ .verb = "approve", .doing = "approving", .done = "approved" } },
+    .{ "deny", ActionWords{ .verb = "deny", .doing = "denying", .done = "denied" } },
     .{ "status", ActionWords{ .verb = "check", .doing = "checking", .done = "checked", .no_agent = "subagents" } },
     // A wait takes every report, whatever agent it names.
     .{ "wait", ActionWords{ .verb = "wait for", .doing = "waiting for", .done = "waited for", .target = "subagents" } },
@@ -203,8 +205,8 @@ fn namedTarget(scratch: Allocator, args: std.json.ObjectMap, action: []const u8)
 
 /// The `agent` a `subagent` call of `action` names, or null. The decoder reads
 /// an empty `agent` on a `status` or a `wait` as none, so such a call's row
-/// reads as it does without the key. A `stop`, `close`, or `message` needs an
-/// agent, so for those an empty one stays as written.
+/// reads as it does without the key. A `stop`, `close`, `approve`, `deny`, or
+/// `message` needs an agent, so for those an empty one stays as written.
 fn namedAgent(args: std.json.ObjectMap, action: []const u8) ?[]const u8 {
     const agent = tool_args.optionalStringArg(args, "agent") orelse return null;
     const optional = std.mem.eql(u8, action, "status") or std.mem.eql(u8, action, "wait");
@@ -1458,6 +1460,12 @@ test "subagent rows project request identity state and bounded safe previews" {
         .{ .args = "{\"action\":\"close\",\"agent\":\"tester\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't close tester", .detail = "" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"tester\"}", .state = .active, .label = "stopping tester", .detail = "" },
         .{ .args = "{\"action\":\"stop\",\"agent\":\"tester\"}", .state = .completed, .label = "stopped tester", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .active, .label = "approving worker", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .completed, .label = "approved worker", .detail = "" },
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"worker\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't approve worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .active, .label = "denying worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .completed, .label = "denied worker", .detail = "" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"worker\"}", .state = .{ .stopped = "Failed" }, .label = "couldn't deny worker", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .active, .label = "waiting for subagents", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .completed, .label = "waited for subagents", .detail = "" },
         .{ .args = "{\"action\":\"wait\"}", .state = .{ .stopped = "Cancelled" }, .label = "Cancelled subagents", .detail = "" },
@@ -1472,7 +1480,7 @@ test "subagent rows project request identity state and bounded safe previews" {
         try std.testing.expectEqualStrings(case.label, action.label);
         try std.testing.expectEqualStrings(case.detail, action.detail);
     }
-    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"request\":\"[1]\"}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"stop\"}" }) |args| {
+    for ([_][]const u8{ "{", "[]", "{\"request\":null}", "{\"request\":\"[1]\"}", "{\"action\":\"inspect\"}", "{\"action\":\"message\",\"message\":\"hello\"}", "{\"action\":\"run\",\"task\":\"gone\"}", "{\"action\":\"stop\"}", "{\"action\":\"approve\"}", "{\"action\":\"deny\"}" }) |args| {
         try std.testing.expectEqual(@as(?SubagentAction, null), try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = args }, .active));
     }
     const unsafe = (try subagentAction(alloc, .{ .id = "child", .name = "subagent", .arguments_json = "{\"action\":\"message\",\"agent\":\"a\\u001b[2J\",\"message\":\"Check 日本語\\u001b[31m\"}" }, .active)).?;

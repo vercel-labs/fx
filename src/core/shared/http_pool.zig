@@ -1,9 +1,12 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const atomic_value = @import("../mcp/atomic_value.zig");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const ipv6_loopback = @import("ipv6_loopback.zig");
 const local_address = @import("local_address.zig");
+const network_watch = @import("../network_watch/network_watch.zig");
+const poll_once = @import("poll_once.zig");
 const tls_roots = @import("tls_roots.zig");
 const net_proxy = @import("net_proxy.zig");
 const secret = @import("../auth/secret.zig");
@@ -18,6 +21,17 @@ const secret = @import("../auth/secret.zig");
 /// request paths. All methods are safe to call from concurrent request
 /// threads (the underlying std pool is internally mutex-guarded).
 const default_ttl_ms: i64 = 30_000;
+const max_idle_stamps: usize = 64;
+const max_tls_clock_staleness_ms: i64 = 1 * 60 * 60 * 1_000;
+
+const IdleStamp = struct {
+    conn: usize = 0,
+    at_ms: i64 = 0,
+};
+
+fn bootMilliTimestamp(io: std.Io) i64 {
+    return @intCast(@divFloor(std.Io.Timestamp.now(io, .boot).nanoseconds, std.time.ns_per_ms));
+}
 
 pub const HttpPool = struct {
     /// What `client` allocates through. A connection block holds a request's
@@ -42,7 +56,17 @@ pub const HttpPool = struct {
     /// connections at noteActivity-stamped completions, so when
     /// now - last_activity > ttl every free connection is provably stale.
     ttl_ms: i64 = default_ttl_ms,
-    last_activity_ms: std.atomic.Value(i64) = .init(0),
+    last_activity_ms: atomic_value.Value(i64) = .init(0),
+    last_route_gen: atomic_value.Value(u64) = .init(0),
+    last_tls_clock_refresh_ms: atomic_value.Value(i64) = .init(0),
+    tls_clock_refresh_blocked: std.atomic.Value(bool) = .init(false),
+    /// Per-connection idle timestamps (boot clock, ms), guarded by
+    /// `client.connection_pool.mutex`. Entries are stamped when first seen on
+    /// `connection_pool.free` and cleared when acquired or destroyed.
+    idle_stamps: [max_idle_stamps]IdleStamp = @splat(.{}),
+    /// Tests only: skips `peerReadableOrClosed` in `takeIdleConnection` so
+    /// stale-retry tests can deterministically exercise the in-flight FIN path.
+    skip_idle_probe_for_test: bool = false,
     warm_started: std.atomic.Value(bool) = .init(false),
     warm_done: std.atomic.Value(bool) = .init(false),
     /// Connection opens running on their own threads (src/gateway/client.zig
@@ -117,7 +141,32 @@ pub const HttpPool = struct {
     }
 
     pub fn noteActivity(self: *HttpPool) void {
-        self.last_activity_ms.store(io_mod.milliTimestamp(), .release);
+        const io = self.client.io;
+        const now = bootMilliTimestamp(io);
+        self.last_activity_ms.store(now, .release);
+        self.stampIdle(io, now);
+    }
+
+    /// Ends `request` as `endRequest` does, wiping spent bytes on a kept
+    /// connection and recording the idle boot timestamp of any newly-parked
+    /// connection under the pool mutex.
+    pub fn finishRequest(self: *HttpPool, request: *std.http.Client.Request) void {
+        const client = request.client;
+        const kept_node: ?*std.DoublyLinkedList.Node = if (request.connection) |connection| &connection.pool_node else null;
+        request.deinit();
+        const io = client.io;
+        const now = bootMilliTimestamp(io);
+        const pool = &client.connection_pool;
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        if (kept_node) |node| wipeIfIdleLocked(pool, node);
+        self.stampIdleLocked(now, kept_node);
+    }
+
+    /// Records the current boot timestamp for any newly-idle pooled connection.
+    pub fn stampIdleNow(self: *HttpPool) void {
+        const io = self.client.io;
+        self.stampIdle(io, bootMilliTimestamp(io));
     }
 
     /// Free-connection count for observability; owns the std-pool locking so
@@ -140,12 +189,14 @@ pub const HttpPool = struct {
             debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={s}", .{@errorName(err)});
             return;
         };
+        self.seedTlsClockStampIfLoaded();
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
         const to = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return;
-        const started = io_mod.milliTimestamp();
+        const started = bootMilliTimestamp(io);
         const conn = conn: {
-            self.setup_lock.lockSharedUncancelable(io);
-            defer self.setup_lock.unlockShared(io);
+            const needs_tls_lock = to.protocol == .tls;
+            if (needs_tls_lock) self.setup_lock.lockSharedUncancelable(io);
+            defer if (needs_tls_lock) self.setup_lock.unlockShared(io);
             break :conn net_proxy.connect(&self.client, to.host, to.port, to.protocol) catch |err| {
                 debug_trace.logf("gateway", "pool_warm result=error err={s}", .{@errorName(err)});
                 return;
@@ -153,7 +204,7 @@ pub const HttpPool = struct {
         };
         self.client.connection_pool.release(conn, io);
         self.noteActivity();
-        debug_trace.logf("gateway", "pool_warm result=ok elapsed_ms={d}", .{io_mod.milliTimestamp() - started});
+        debug_trace.logf("gateway", "pool_warm result=ok elapsed_ms={d}", .{bootMilliTimestamp(io) - started});
     }
 
     /// Spawns the warmer on a detached thread, at most once per pool.
@@ -197,14 +248,22 @@ pub const HttpPool = struct {
     ) (net_proxy.OpenError || tls_roots.PrepareError)!PooledRequest {
         try tls_roots.prepareClient(&self.client, uri);
         self.refreshTlsClock();
+        self.seedTlsClockStampIfLoaded();
         const io = self.client.io;
-        self.setup_lock.lockSharedUncancelable(io);
-        defer self.setup_lock.unlockShared(io);
         var pooled_options = options;
         const idle = if (options.connection == null) self.takeIdleConnection(uri) else null;
         if (idle) |connection| pooled_options.connection = connection;
+        // Zig 0.17.1 Tls.create reads `client.now.?` without `ca_bundle_lock`,
+        // so fresh TLS dials keep `setup_lock` shared; reused connections and
+        // plain HTTP skip it.
+        const needs_tls_dial = idle == null and options.connection == null and !std.ascii.eqlIgnoreCase(uri.scheme, "http");
+        if (needs_tls_dial) self.setup_lock.lockSharedUncancelable(io);
+        defer if (needs_tls_dial) self.setup_lock.unlockShared(io);
         const request = net_proxy.open(&self.client, method, uri, pooled_options) catch |err| {
-            if (idle) |connection| self.client.connection_pool.release(connection, io);
+            if (idle) |connection| {
+                self.client.connection_pool.release(connection, io);
+                self.stampIdle(io, bootMilliTimestamp(io));
+            }
             return err;
         };
         return .{ .request = request, .reused = idle != null };
@@ -212,8 +271,8 @@ pub const HttpPool = struct {
 
     /// Takes an idle pooled connection to the URI's origin. Returns null when
     /// none is free or a proxy carries the request, in which case std connects
-    /// as usual. A connection whose local address left the machine, after a
-    /// network change, can never answer again, so it is closed instead.
+    /// as usual. Drops connections past their own idle TTL, whose local
+    /// address left the machine, or that are already readable/closed.
     fn takeIdleConnection(self: *HttpPool, uri: std.Uri) ?*std.http.Client.Connection {
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
         const criteria = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return null;
@@ -223,17 +282,187 @@ pub const HttpPool = struct {
         };
         if (proxy != null) return null;
         const io = self.client.io;
-        while (true) {
-            const connection = (self.client.connection_pool.findConnection(io, criteria) catch |err| switch (err) {
-                error.Canceled => {
-                    io.recancel();
-                    return null;
-                },
-            }) orelse return null;
-            if (!addressGone(connection)) return connection;
-            self.destroyTaken(io, connection);
-            debug_trace.logf("gateway", "event=pool_drop_address_gone dropped=idle connection reason=its local address left the machine", .{});
+        const current_route_gen = network_watch.poll().route_gen;
+        if (self.updateRouteGen(current_route_gen)) {
+            var drained: usize = 0;
+            while (self.acquireIdleWithStamp(io, criteria)) |acquired| {
+                self.destroyTaken(io, acquired.connection);
+                drained += 1;
+            }
+            if (drained > 0) {
+                debug_trace.logf("gateway", "pool_drain_route_change count={d} route_gen={d}", .{ drained, current_route_gen });
+            }
+            return null;
         }
+        const now_boot = bootMilliTimestamp(io);
+        while (true) {
+            const acquired = self.acquireIdleWithStamp(io, criteria) orelse return null;
+            const connection = acquired.connection;
+            if (acquired.idle_since_ms) |at_ms| {
+                const idle_ms = now_boot - at_ms;
+                if (idle_ms > self.ttl_ms) {
+                    self.destroyTaken(io, connection);
+                    debug_trace.logf("gateway", "event=pool_drop_idle_ttl idle_ms={d} ttl_ms={d}", .{ idle_ms, self.ttl_ms });
+                    continue;
+                }
+            }
+            if (addressGone(connection)) {
+                self.destroyTaken(io, connection);
+                debug_trace.logf("gateway", "event=pool_drop_address_gone dropped=idle connection reason=its local address left the machine", .{});
+                continue;
+            }
+            if (!(builtin.is_test and self.skip_idle_probe_for_test) and peerReadableOrClosed(connection)) {
+                self.destroyTaken(io, connection);
+                debug_trace.logf("gateway", "event=pool_drop_peer_closed dropped=idle connection reason=socket readable or closed while idle", .{});
+                continue;
+            }
+            return connection;
+        }
+    }
+
+    const AcquiredIdle = struct {
+        connection: *std.http.Client.Connection,
+        idle_since_ms: ?i64,
+    };
+
+    /// Finds a matching idle connection (LIFO, matching std's `findConnection`)
+    /// and extracts its idle stamp under the same pool mutex acquisition so
+    /// concurrent pruning in `stampIdleLocked` cannot clear the stamp first.
+    fn acquireIdleWithStamp(
+        self: *HttpPool,
+        io: std.Io,
+        criteria: std.http.Client.ConnectionPool.Criteria,
+    ) ?AcquiredIdle {
+        const pool = &self.client.connection_pool;
+        pool.mutex.lock(io) catch |err| switch (err) {
+            error.Canceled => {
+                io.recancel();
+                return null;
+            },
+        };
+        defer pool.mutex.unlock(io);
+        var next = pool.free.last;
+        while (next) |node| : (next = node.prev) {
+            const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            if (connection.protocol != criteria.protocol) continue;
+            if (connection.port != criteria.port) continue;
+            if (!connection.host().eql(criteria.host)) continue;
+            pool.acquireUnsafe(connection);
+            return .{
+                .connection = connection,
+                .idle_since_ms = self.takeIdleStampLocked(connection),
+            };
+        }
+        return null;
+    }
+
+    fn takeIdleStampLocked(self: *HttpPool, connection: *std.http.Client.Connection) ?i64 {
+        const key = @intFromPtr(connection);
+        for (&self.idle_stamps) |*slot| {
+            if (slot.conn == key) {
+                const at_ms = slot.at_ms;
+                slot.* = .{};
+                return at_ms;
+            }
+        }
+        return null;
+    }
+
+    fn stampIdle(self: *HttpPool, io: std.Io, now_ms: i64) void {
+        const pool = &self.client.connection_pool;
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        self.stampIdleLocked(now_ms, null);
+    }
+
+    fn stampIdleLocked(self: *HttpPool, now_ms: i64, refresh_node: ?*std.DoublyLinkedList.Node) void {
+        const pool = &self.client.connection_pool;
+        for (&self.idle_stamps) |*slot| {
+            if (slot.conn == 0) continue;
+            var still_free = false;
+            var next = pool.free.first;
+            while (next) |node| : (next = node.next) {
+                const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+                if (@intFromPtr(connection) == slot.conn) {
+                    still_free = true;
+                    break;
+                }
+            }
+            if (!still_free) slot.* = .{};
+        }
+        var next = pool.free.first;
+        while (next) |node| : (next = node.next) {
+            const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            const key = @intFromPtr(connection);
+            const force_refresh = refresh_node != null and node == refresh_node.?;
+            var empty: ?*IdleStamp = null;
+            var found = false;
+            for (&self.idle_stamps) |*slot| {
+                if (slot.conn == key) {
+                    if (force_refresh) slot.at_ms = now_ms;
+                    found = true;
+                    break;
+                }
+                if (slot.conn == 0 and empty == null) empty = slot;
+            }
+            if (!found) {
+                if (empty) |slot| slot.* = .{ .conn = key, .at_ms = now_ms };
+            }
+        }
+    }
+
+    fn peerReadableOrClosed(connection: *std.http.Client.Connection) bool {
+        return socketReadableOrClosed(
+            connection.protocol,
+            connection.stream_writer.stream.socket.handle,
+            connection.stream_reader.interface.buffered().len,
+        );
+    }
+
+    fn socketReadableOrClosed(protocol: std.http.Client.Protocol, fd: anytype, buffered_len: usize) bool {
+        if (protocol == .plain and buffered_len > 0) return true;
+        if (comptime builtin.target.os.tag == .macos or builtin.target.os.tag == .linux) {
+            const error_mask = std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
+            const poll_mask = std.posix.POLL.IN | error_mask;
+            var fds = [_]std.posix.pollfd{.{
+                .fd = fd,
+                .events = poll_mask,
+                .revents = 0,
+            }};
+            while (true) {
+                const rc = poll_once.pollRaw(&fds, 1, 0);
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) return false;
+                        const revents = fds[0].revents;
+                        if ((revents & error_mask) != 0) return true;
+                        if ((revents & std.posix.POLL.IN) == 0) return false;
+                        switch (protocol) {
+                            .plain => return true,
+                            .tls => {
+                                // TLS 1.3 servers can send post-handshake
+                                // NewSessionTicket records on an idle socket;
+                                // evict TLS only on EOF or socket error.
+                                var byte: [1]u8 = undefined;
+                                const peek_flags: u32 = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
+                                while (true) {
+                                    const peek_rc = std.posix.system.recvfrom(fd, &byte, 1, peek_flags, null, null);
+                                    return switch (std.posix.errno(peek_rc)) {
+                                        .SUCCESS => peek_rc == 0,
+                                        .INTR => continue,
+                                        .AGAIN => false,
+                                        else => true,
+                                    };
+                                }
+                            },
+                        }
+                    },
+                    .INTR => continue,
+                    else => return false,
+                }
+            }
+        }
+        return false;
     }
 
     fn addressGone(connection: *std.http.Client.Connection) bool {
@@ -246,6 +475,7 @@ pub const HttpPool = struct {
     fn destroyTaken(self: *HttpPool, io: std.Io, connection: *std.http.Client.Connection) void {
         self.client.connection_pool.mutex.lockUncancelable(io);
         self.client.connection_pool.used.remove(&connection.pool_node);
+        _ = self.takeIdleStampLocked(connection);
         self.client.connection_pool.mutex.unlock(io);
         connection.destroy(io);
     }
@@ -257,19 +487,71 @@ pub const HttpPool = struct {
     fn refreshTlsClock(self: *HttpPool) void {
         const client = &self.client;
         const io = client.io;
-        if (!self.setup_lock.tryLock(io)) return;
+        if (!self.setup_lock.tryLock(io)) {
+            self.tls_clock_refresh_blocked.store(true, .release);
+            return;
+        }
         defer self.setup_lock.unlock(io);
+        self.tls_clock_refresh_blocked.store(false, .release);
         client.ca_bundle_lock.lockUncancelable(io);
         defer client.ca_bundle_lock.unlock(io);
         // Unloaded: std's request preamble sets the clock with the bundle.
         if (client.now == null) return;
-        client.now = std.Io.Clock.real.now(io);
+        const now = std.Io.Clock.real.now(io);
+        client.now = now;
+        self.last_tls_clock_refresh_ms.store(@intCast(@divFloor(now.nanoseconds, std.time.ns_per_ms)), .release);
+    }
+
+    fn seedTlsClockStampIfLoaded(self: *HttpPool) void {
+        if (self.last_tls_clock_refresh_ms.load(.acquire) != 0) return;
+        const io = self.client.io;
+        self.client.ca_bundle_lock.lockSharedUncancelable(io);
+        const loaded_now = self.client.now;
+        self.client.ca_bundle_lock.unlockShared(io);
+        const ts = loaded_now orelse return;
+        const ts_ms: i64 = @intCast(@divFloor(ts.nanoseconds, std.time.ns_per_ms));
+        // Reserve 0 as the unseeded sentinel so even a very old timestamp counts as seeded.
+        _ = self.last_tls_clock_refresh_ms.cmpxchgStrong(0, @max(ts_ms, 1), .acq_rel, .acquire);
+    }
+
+    /// Returns true when `refreshTlsClock` could not acquire `setup_lock`
+    /// exclusively and `now_real_ms` is past `max_tls_clock_staleness_ms` since
+    /// the last refresh.
+    pub fn tlsClockStale(self: *HttpPool, now_real_ms: i64) bool {
+        var last = self.last_tls_clock_refresh_ms.load(.acquire);
+        if (last == 0) {
+            self.seedTlsClockStampIfLoaded();
+            last = self.last_tls_clock_refresh_ms.load(.acquire);
+        }
+        if (last == 0 or now_real_ms - last <= max_tls_clock_staleness_ms) return false;
+        self.refreshTlsClock();
+        return self.tls_clock_refresh_blocked.load(.acquire) and
+            now_real_ms - self.last_tls_clock_refresh_ms.load(.acquire) > max_tls_clock_staleness_ms;
+    }
+
+    fn updateRouteGen(self: *HttpPool, current: u64) bool {
+        var prev = self.last_route_gen.load(.acquire);
+        while (prev != current) {
+            if (self.last_route_gen.cmpxchgWeak(prev, current, .acq_rel, .acquire)) |observed| {
+                prev = observed;
+                continue;
+            }
+            return true;
+        }
+        return false;
     }
 
     fn drainIfStale(self: *HttpPool, url: []const u8) void {
+        const current_route_gen = network_watch.poll().route_gen;
+        if (self.updateRouteGen(current_route_gen)) {
+            const drained = self.closeIdleConnections(url);
+            if (drained > 0) {
+                debug_trace.logf("gateway", "pool_drain_route_change count={d} route_gen={d}", .{ drained, current_route_gen });
+            }
+        }
         const last = self.last_activity_ms.load(.acquire);
         if (last == 0) return;
-        const now = io_mod.milliTimestamp();
+        const now = bootMilliTimestamp(self.client.io);
         const idle_ms = now - last;
         if (idle_ms <= self.ttl_ms) return;
         const drained = self.closeIdleConnections(url);
@@ -329,6 +611,10 @@ fn wipeIfIdle(client: *std.http.Client, kept_node: *std.DoublyLinkedList.Node) v
     const pool = &client.connection_pool;
     pool.mutex.lockUncancelable(client.io);
     defer pool.mutex.unlock(client.io);
+    wipeIfIdleLocked(pool, kept_node);
+}
+
+fn wipeIfIdleLocked(pool: *std.http.Client.ConnectionPool, kept_node: *std.DoublyLinkedList.Node) void {
     var next = pool.free.first;
     while (next) |node| : (next = node.next) {
         if (node != kept_node) continue;
@@ -519,10 +805,10 @@ test "a kept connection waits in the pool holding none of its last request or an
             };
         }
 
-        /// Answers the first request with the second answer in the same
-        /// write, so that answer waits unread in the client's buffer for the
-        /// next request. Then keeps the connection open, as a keep-alive
-        /// server does, until the pool closes it.
+        /// Answers the first request, then waits for the second request before
+        /// sending the second answer so the idle connection holds no unsolicited
+        /// bytes between requests. Keeps the connection open until the pool
+        /// closes it.
         fn serve(self: *@This()) !void {
             const zio = self.io_backend.io();
             var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
@@ -532,7 +818,10 @@ test "a kept connection waits in the pool holding none of its last request or an
             while ((try reader.interface.takeDelimiterInclusive('\n')).len > 2) {}
             var write_buf: [512]u8 = undefined;
             var writer = stream.writer(zio, &write_buf);
-            try writer.interface.writeAll(first_answer ++ second_answer);
+            try writer.interface.writeAll(first_answer);
+            try writer.interface.flush();
+            while ((try reader.interface.takeDelimiterInclusive('\n')).len > 2) {}
+            try writer.interface.writeAll(second_answer);
             try writer.interface.flush();
             // This read only holds the connection open. It ends when the pool
             // closes the connection, by the end of the stream or by an error,
@@ -571,12 +860,9 @@ test "a kept connection waits in the pool holding none of its last request or an
     try std.testing.expectEqualStrings(first_body, first_body_read.buffered());
     endRequest(&first.request);
 
-    // The connection waits with the second answer unread, and with nothing of
-    // the first request or its answer.
+    // The connection waits cleanly with nothing of the first request or its answer.
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
     try std.testing.expectEqual(@as(usize, 0), scan.holding());
-    const kept: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", pool.client.connection_pool.free.first.?));
-    try std.testing.expectEqualStrings(second_answer, kept.reader().buffered());
 
     var second = try pool.openRequest(.POST, uri, .{});
     try std.testing.expect(second.reused);
@@ -663,7 +949,7 @@ test "drain evicts a real parked connection past the TTL" {
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
 
     pool.ttl_ms = 0; // every parked connection is stale immediately
-    pool.last_activity_ms.store(io_mod.milliTimestamp() - 1000, .release);
+    pool.last_activity_ms.store(bootMilliTimestamp(zio) - 1000, .release);
     _ = pool.clientFor(url);
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
 }
@@ -696,4 +982,180 @@ test "openRequest closes an idle connection whose local address left the machine
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
     opened.request.deinit();
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+}
+
+test "per-connection TTL evicts an older idle socket while keeping a newer one fresh" {
+    const zio = io_mod.getIo();
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(zio, .{ .reuse_address = true });
+    defer server.deinit(zio);
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+    pool.ttl_ms = 30_000;
+
+    // Open two concurrent connections, then park the first (older) and second (newer).
+    var first = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+    const first_conn = @intFromPtr(first.request.connection.?);
+    var second = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+    const second_conn = @intFromPtr(second.request.connection.?);
+    try std.testing.expect(first_conn != second_conn);
+
+    pool.finishRequest(&first.request);
+    pool.finishRequest(&second.request);
+    try std.testing.expectEqual(@as(usize, 2), pool.freeConnectionCount());
+
+    // Age only the first (older) connection past ttl_ms; pool.free is LIFO, so
+    // the newer one is reused first and the older one is evicted on the next borrow.
+    const now_boot = bootMilliTimestamp(zio);
+    {
+        pool.client.connection_pool.mutex.lockUncancelable(zio);
+        defer pool.client.connection_pool.mutex.unlock(zio);
+        for (&pool.idle_stamps) |*slot| {
+            if (slot.conn == first_conn) slot.at_ms = now_boot - pool.ttl_ms - 1_000;
+            if (slot.conn == second_conn) slot.at_ms = now_boot;
+        }
+    }
+
+    var reused_newer = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+    defer reused_newer.request.deinit();
+    try std.testing.expect(reused_newer.reused);
+    try std.testing.expectEqual(second_conn, @intFromPtr(reused_newer.request.connection.?));
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+    var replaced_older = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+    defer replaced_older.request.deinit();
+    try std.testing.expect(!replaced_older.reused);
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+}
+
+test "openRequest evicts an idle connection closed by its peer via poll" {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(zio, .{ .reuse_address = true });
+    defer server.deinit(zio);
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    var first = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+    var accepted = try server.accept(zio);
+    pool.finishRequest(&first.request);
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+    // Close the server side so the parked client socket receives FIN/POLLIN.
+    accepted.close(zio);
+    // Wait until the loopback FIN is visible to poll (bounded, no fixed sleep).
+    const kept: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", pool.client.connection_pool.free.first.?));
+    var fds = [_]std.posix.pollfd{.{
+        .fd = kept.stream_writer.stream.socket.handle,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    _ = try poll_once.pollOnce(&fds, 1_000);
+
+    var second = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+    defer second.request.deinit();
+    try std.testing.expect(!second.reused);
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+}
+
+test "openRequest evicts an idle connection with unread buffered bytes while endRequest preserves them" {
+    const zio = io_mod.getIo();
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(zio, .{ .reuse_address = true });
+    defer server.deinit(zio);
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    var first = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+    const conn = first.request.connection.?;
+    @memcpy(conn.stream_reader.interface.buffer[0..4], "HTTP");
+    conn.stream_reader.interface.seek = 0;
+    conn.stream_reader.interface.end = 4;
+    endRequest(&first.request);
+    try std.testing.expectEqualStrings("HTTP", conn.stream_reader.interface.buffered());
+
+    var second = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+    defer second.request.deinit();
+    try std.testing.expect(!second.reused);
+}
+
+test "tlsClockStale reports a blocked refresh past the staleness threshold and recovers when unlocked" {
+    var pool: HttpPool = undefined;
+    pool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+    const io = pool.client.io;
+    const now_ms: i64 = @intCast(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
+
+    pool.client.now = std.Io.Timestamp.fromNanoseconds(1);
+    pool.last_tls_clock_refresh_ms.store(now_ms - max_tls_clock_staleness_ms - 1, .release);
+
+    pool.setup_lock.lockSharedUncancelable(io);
+    try std.testing.expect(pool.tlsClockStale(now_ms));
+    pool.setup_lock.unlockShared(io);
+
+    try std.testing.expect(!pool.tlsClockStale(now_ms));
+
+    // When last_tls_clock_refresh_ms is 0, tlsClockStale seeds from client.now rather than real.now.
+    pool.client.now = std.Io.Timestamp.fromNanoseconds((now_ms - max_tls_clock_staleness_ms - 5_000) * std.time.ns_per_ms);
+    pool.last_tls_clock_refresh_ms.store(0, .release);
+    pool.tls_clock_refresh_blocked.store(false, .release);
+    pool.setup_lock.lockSharedUncancelable(io);
+    try std.testing.expect(pool.tlsClockStale(now_ms));
+    pool.setup_lock.unlockShared(io);
+}
+
+test "socketReadableOrClosed evicts plain readable bytes but preserves TLS bytes until EOF" {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(zio, .{ .reuse_address = true });
+    defer server.deinit(zio);
+    const peer = std.Io.net.IpAddress{ .ip4 = .loopback(server.socket.address.getPort()) };
+    var client_stream = try peer.connect(zio, .{ .mode = .stream });
+    defer client_stream.close(zio);
+    var server_stream = try server.accept(zio);
+    var server_open = true;
+    defer if (server_open) server_stream.close(zio);
+
+    const fd = client_stream.socket.handle;
+    try std.testing.expect(!HttpPool.socketReadableOrClosed(.plain, fd, 0));
+    try std.testing.expect(HttpPool.socketReadableOrClosed(.plain, fd, 1));
+    try std.testing.expect(!HttpPool.socketReadableOrClosed(.tls, fd, 0));
+
+    // Write one byte simulating a TLS 1.3 post-handshake NewSessionTicket.
+    var write_buf: [16]u8 = undefined;
+    var writer = server_stream.writer(zio, &write_buf);
+    try writer.interface.writeByte(0x17);
+    try writer.interface.flush();
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    _ = try poll_once.pollOnce(&fds, 1_000);
+
+    try std.testing.expect(HttpPool.socketReadableOrClosed(.plain, fd, 0));
+    try std.testing.expect(!HttpPool.socketReadableOrClosed(.tls, fd, 0));
+
+    // Consume the byte (confirming MSG_PEEK left it intact), then close the peer for EOF.
+    var read_buf: [16]u8 = undefined;
+    var reader = client_stream.reader(zio, &read_buf);
+    try std.testing.expectEqual(@as(u8, 0x17), try reader.interface.takeByte());
+
+    server_stream.close(zio);
+    server_open = false;
+    _ = try poll_once.pollOnce(&fds, 1_000);
+    try std.testing.expect(HttpPool.socketReadableOrClosed(.tls, fd, 0));
 }

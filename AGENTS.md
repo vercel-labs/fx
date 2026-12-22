@@ -80,6 +80,13 @@ Get approval before adding dependencies outside the Zig standard library.
 * Define each rule, default, and limit once in its owning module. Use its API instead of copying values into clients. Widen a shared helper only if the new behavior fits every caller. Otherwise keep the exception local (R1.8, R6.5).
 * Keep one behavior per PR. For a structural change, show the architecture before and after in Mermaid (R8.2, R8.3).
 
+#### Network and retry invariants
+
+* Retries are not free: never assume an offline retry has zero cost. Bound memory, disk writes, and pending connections.
+* Never use the wall clock (`.real`) for timeouts, deadlines, or connection pool TTLs. Use `.boot` so sleep counts, and keep `.real` only for timestamps and X.509 certificate validity.
+* Give every outbound HTTP call a connect deadline and a cancellation or socket watch.
+* Never run a retry `while` loop without a per-attempt arena reset or bounded allocation cleanup.
+
 ## Build and test
 
 Run commands from the repository root unless noted. Use the Zig version pinned in `.github/workflows/ci.yml`. `build.zig.zon` declares the minimum. Use Bun for the TypeScript test suites.
@@ -122,6 +129,8 @@ Paths in this table are relative to `src/`.
 | Worker settings and waits | `core/agent/worker_runtime.zig` owns `agent_turn_settings` under `worker_mutex`. Use its public accessors. Inside the worker, use the private `waitForChange` variants so single-threaded hosts can pump events. |
 | Sessions and storage | `core/session/` adapts the store in `core/session_manager/`. Use the public `Session` methods. Keep log admission and writes inside `session_adapter.zig` (`admit` and `writeHeld`). ACP accesses storage through `session_sink.zig`, never by switching on the backend or target. |
 | Turn lifecycle | `core/recovery/` decides retries. `core/quiesce/` selects safe stops. `core/continuation/` resolves interrupted tool calls and notices. Keep decisions pure. The host runs effects and saves progress. |
+| Network reachability | `core/network_watch/` uses a lazy, non-blocking poll (zero background threads) to detect OS route changes and sleep/wake jumps for waiting retries, and shuts down cleanly on exit. |
+| Connection open steps | `core/net_steps/` records bounded DNS lookup, TCP connect, and connection open timings for `/trace`. It imports only `std` and `builtin`. |
 | Steering | `core/live_steering/` owns `State.step(event)`, `core/task_snapshot/` holds bounded task facts, and `core/talker/` sends consultations. Feed masked observations through `core/agent/runtime/task_snapshot_sources.zig`. Resolve the active provider's route with `core/config/fast_talker.zig`, never reviewer settings. Keep each attempt on the connection it started with. |
 | Compaction and usage | `core/compactor/` receives the model caller, record store, and projected turns. `core/session_usage/` counts each provider request once by provider and ID. |
 | Intercom discovery | `core/intercom/` owns `<fx home>/intercom/`: one `<id>.json` per open chat beside `<id>.lock`, which its process holds with an exclusive `flock`; readers try it shared and remove stale records. It imports only `std`, behind `intercom.zig`. `core/app/app_intercom_runtime.zig` offers chats after the first frame and withdraws them at exit. |

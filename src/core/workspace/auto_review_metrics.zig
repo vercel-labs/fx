@@ -42,6 +42,8 @@ const AttemptResult = enum(u8) { answered, malformed, timed_out, transient_failu
 pub const Attempt = struct {
     result: AttemptResult,
     elapsed_ms: u32,
+    /// Unix time in milliseconds when this send started; 0 when unknown.
+    started_at_ms: i64 = 0,
     error_name_buf: [max_error_name_len]u8 = @splat(0),
     error_name_len: u8 = 0,
     /// The reviewer's HTTP status, or 0 when none came.

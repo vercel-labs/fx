@@ -538,6 +538,7 @@ pub const AttemptLog = struct {
     pub const Attempt = struct {
         result: AttemptLog.Result,
         elapsed_ms: u32,
+        started_at_ms: i64 = 0,
         /// For a failed send, its error or condition (`TransportFailure`).
         /// Static text.
         error_name: []const u8 = "",
@@ -604,6 +605,7 @@ const SendReport = struct {
         if (self.log) |log| log.add(.{
             .result = result,
             .elapsed_ms = elapsed_ms,
+            .started_at_ms = started_ms,
             .error_name = if (failure) |value| value.error_name else "",
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
@@ -837,6 +839,8 @@ const ProviderFn = *const fn (
 pub const Provider = struct {
     context: ?*anyopaque = null,
     review_fn: ProviderFn,
+    /// True when the transport already records each send through `gateway_step`.
+    records_network_calls: bool = false,
 };
 
 pub const Reviewer = struct {
@@ -2652,7 +2656,7 @@ fn writeXmlElementText(writer: *std.Io.Writer, value: []const u8) !void {
 
 fn reviewAttemptDeadline(timeout_ms: u32) std.Io.Clock.Timestamp {
     return std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
-        .clock = .awake,
+        .clock = .boot,
         .raw = .fromMilliseconds(timeout_ms),
     });
 }
@@ -2662,7 +2666,7 @@ fn checkBudget(
     cancel_flag: *std.atomic.Value(bool),
 ) error{ Cancelled, TimedOut }!void {
     if (cancel_flag.load(.seq_cst)) return error.Cancelled;
-    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    const now = std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock);
     if (now.raw.nanoseconds >= deadline.raw.nanoseconds) return error.TimedOut;
 }
 
@@ -5705,9 +5709,9 @@ test "a review that cannot reach its reviewer waits, shows the try it waits for,
     try std.testing.expectEqual(@as(usize, 3), fixture.sends);
     // Each wait counts down to its try, and each resend is a live line.
     try fixture.expectShown(&.{
-        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
-        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 3)" },
+        .{ 2, .waiting, "Waiting for safety review · in 1s (try 3)" },
         .{ 3, .retrying, "Waiting for safety review · retrying (try 3)" },
     });
     try std.testing.expectEqual(@as(usize, 1), fixture.cleared);
@@ -5728,9 +5732,9 @@ test "a review's wait refreshes its countdown each second until it sends again" 
     defer outcome.deinit(std.testing.allocator);
     try std.testing.expect(outcome == .valid);
     try fixture.expectShown(&.{
-        .{ 1, .waiting, "Waiting for safety review · retrying in 3s (try 2)" },
-        .{ 1, .waiting, "Waiting for safety review · retrying in 2s (try 2)" },
-        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 3s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 2s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
     });
 }
@@ -5745,7 +5749,7 @@ test "a review's shown attempt agrees with its try after a malformed answer or a
     try std.testing.expectEqual(Decision.clear, malformed_outcome.valid.decision);
     try std.testing.expectEqual(@as(usize, 3), malformed.sends);
     try malformed.expectShown(&.{
-        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
     });
     // /trace still lists every send of the decision.
@@ -5766,10 +5770,10 @@ test "a review's shown attempt agrees with its try after a malformed answer or a
     try std.testing.expectEqual(Decision.caution, confirmed_outcome.valid.decision);
     try std.testing.expectEqual(@as(usize, 4), confirmed.sends);
     try confirmed.expectShown(&.{
-        .{ 1, .waiting, "Waiting for safety review · retrying in 1s (try 2)" },
+        .{ 1, .waiting, "Waiting for safety review · in 1s (try 2)" },
         .{ 2, .retrying, "Waiting for safety review · retrying (try 2)" },
-        .{ 2, .waiting, "Waiting for safety review · retrying in 2s (try 3)" },
-        .{ 2, .waiting, "Waiting for safety review · retrying in 1s (try 3)" },
+        .{ 2, .waiting, "Waiting for safety review · in 2s (try 3)" },
+        .{ 2, .waiting, "Waiting for safety review · in 1s (try 3)" },
         .{ 3, .retrying, "Waiting for safety review · retrying (try 3)" },
     });
 }
@@ -6019,7 +6023,7 @@ test "review response recovery is bounded and releases every completion" {
             }
             if (self.mode == .cancel_second and self.sends == 2) self.cancel.store(true, .seq_cst);
             if (self.mode == .expired) {
-                while (std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake), .lt, deadline)) io_mod.sleep(std.time.ns_per_ms);
+                while (std.Io.Clock.Timestamp.compare(std.Io.Clock.Timestamp.now(io_mod.getIo(), deadline.clock), .lt, deadline)) io_mod.sleep(std.time.ns_per_ms);
             }
             const caution = self.mode == .caution or self.mode == .recover_caution;
             const invalid = switch (self.mode) {
@@ -6084,17 +6088,16 @@ test "review response recovery is bounded and releases every completion" {
                     .cancel_between, .cancel_second => unreachable,
                 }
             }
-            // A proven caution adds one confirmation review. Offline sends
-            // wait 1, 2, then 5 seconds, so 26 fit in two minutes; jittered
-            // timeout waits fit 8 or 9.
+            // A proven caution adds one confirmation review. Both offline
+            // (1, 2, 5, 10, 15, 30 s) and timeout waits are jittered at
+            // 80–100%, so 8 or 9 sends fit in two minutes.
             const expected_sends: usize = switch (mode) {
                 .cancel_between, .expired, .permanent, .transport_throws, .transport_throws_twice => 1,
                 .transport_then_invalid, .recover_caution => 3,
-                .transport => 26,
-                .transport_timeout => fixture.sends,
+                .transport, .transport_timeout => fixture.sends,
                 else => 2,
             };
-            if (mode == .transport_timeout) try std.testing.expect(fixture.sends == 8 or fixture.sends == 9);
+            if (mode == .transport or mode == .transport_timeout) try std.testing.expect(fixture.sends == 8 or fixture.sends == 9);
             const expected_released: usize = switch (mode) {
                 .transport, .transport_timeout, .transport_throws, .transport_throws_twice, .permanent => 0,
                 .transport_recover => 1,

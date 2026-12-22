@@ -2313,7 +2313,7 @@ test "app entry reports an error that ends startup in plain words, not its name"
     capture.init_error = error.UnknownHostName;
 
     try std.testing.expectError(error.UnknownHostName, runWithDeps(TestApp, alloc, &.{}, testConfig(), capture.deps()));
-    try std.testing.expectEqualStrings("fx: cannot resolve host\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("fx: cannot resolve host (check network)\n", capture.stderr.written());
 }
 
 test "a launch in a terminal fx cannot draw says what fits and ends cleanly, with no crash report" {

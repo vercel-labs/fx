@@ -3953,16 +3953,16 @@ fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record
     if (action == null) return rewordSubagentLead(lead, &report_rewordings) orelse
         namedLeadParts(lead, lead[0 .. findByte(lead, ' ') orelse lead.len]);
     if (stoppedWaitNames(scratch, record, lead)) |names| return .{ .before = "Stopped waiting for ", .names = names };
-    // A wait, status, stop, or close leads with its verb, which takes a
-    // capital like "Ran" and "Read".
-    const verbs = [_][]const u8{ "waited ", "waiting ", "checked ", "checking ", "stopped ", "stopping ", "closed ", "closing ", "couldn't " };
+    // A wait, status, stop, close, approve, or deny leads with its verb, which
+    // takes a capital like "Ran" and "Read".
+    const verbs = [_][]const u8{ "waited ", "waiting ", "checked ", "checking ", "stopped ", "stopping ", "closed ", "closing ", "approved ", "approving ", "denied ", "denying ", "couldn't " };
     for (verbs) |verb| if (std.mem.startsWith(u8, lead, verb)) {
         const capital = try scratch.dupe(u8, lead);
         capital[0] = std.ascii.toUpper(capital[0]);
         // What follows the verb names the agent, or the agents a wait or
         // status lists: "for reviewer, tester", "couldn't stop reviewer".
         var target = capital[verb.len..];
-        for ([_][]const u8{ "wait for ", "check ", "stop ", "close ", "for " }) |word| {
+        for ([_][]const u8{ "wait for ", "check ", "stop ", "close ", "approve ", "deny ", "for " }) |word| {
             if (std.mem.startsWith(u8, target, word)) {
                 target = target[word.len..];
                 break;
@@ -4006,6 +4006,8 @@ const streaming_subagent_verbs = [_]struct { action: []const u8, verb: []const u
     .{ .action = "status", .verb = "Checking " },
     .{ .action = "stop", .verb = "Stopping " },
     .{ .action = "close", .verb = "Closing " },
+    .{ .action = "approve", .verb = "Approving " },
+    .{ .action = "deny", .verb = "Denying " },
 };
 
 /// What a `subagent` call that has not ended does, and to which agent.
@@ -15136,6 +15138,16 @@ test "subagent rows name the action and the subagent, not the message" {
         .{ .phrase = "Managing pr-lister", .args = "{\"agent\":\"pr-lister\",\"act", .want = "Messaging pr-lister" },
         .{ .phrase = "Managing pr-lister", .args = "{\"action\":\"wait\",\"agent\":\"pr-lister\"", .want = "Waiting for pr-lister" },
         .{ .phrase = "Managing pr-lister", .args = "{\"action\":\"close\",\"agent\":\"pr-lister\"", .want = "Closing pr-lister" },
+        .{ .phrase = "Managing pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"", .want = "Approving pr-lister" },
+        .{ .phrase = "Preparing a request for pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"", .want = "Denying pr-lister" },
+        .{ .phrase = "approving pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .want = "Approving pr-lister" },
+        .{ .phrase = "approved pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .want = "Approved pr-lister" },
+        .{ .phrase = "couldn't approve pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .want = "Couldn't approve pr-lister" },
+        .{ .phrase = "denying pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .want = "Denying pr-lister" },
+        .{ .phrase = "denied pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .want = "Denied pr-lister" },
+        .{ .phrase = "couldn't deny pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .want = "Couldn't deny pr-lister" },
+        .{ .phrase = "Managing", .args = "{\"action\":\"approve\"}", .want = "Managing" },
+        .{ .phrase = "Managing", .args = "{\"action\":\"deny\"}", .want = "Managing" },
         .{ .phrase = "pr-lister failed · List open PRs", .args = message, .want = "Couldn't message pr-lister" },
         .{ .phrase = "pr-lister busy; message not sent · List open PRs", .args = message, .want = "Couldn't message pr-lister (busy)" },
         .{ .phrase = "pr-lister interrupted · List open PRs", .args = message, .want = "Cancelled message to pr-lister" },
@@ -17970,6 +17982,12 @@ test "subagent row parts find the agent names wherever the row puts them" {
         .{ .phrase = "couldn't wait for pr-lister", .args = "{\"action\":\"wait\"}", .names = "pr-lister" },
         .{ .phrase = "couldn't stop pr-lister", .args = "{\"action\":\"stop\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
         .{ .phrase = "stopping pr-lister", .args = "{\"action\":\"stop\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "approving pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "approved pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "couldn't approve pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "denying pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "denied pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "couldn't deny pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
         .{ .phrase = "pr-lister completed · done", .args = "{}", .names = "pr-lister" },
         .{ .phrase = "pr-lister failed · the token expired", .args = "{}", .names = "pr-lister" },
         .{ .phrase = "from pr-lister · need the repo name", .args = "{}", .names = "pr-lister" },
@@ -21013,6 +21031,8 @@ test "compact tool group spec: streamed close, stop, and wait never draw a trans
     const cases = [_]NonStartCase{
         .{ .action = "close", .running = "● closing reviewer\n", .done = "● closed reviewer\n", .expected_done = "● Closed reviewer" },
         .{ .action = "stop", .running = "● stopping reviewer\n", .done = "● stopped reviewer\n", .expected_done = "● Stopped reviewer" },
+        .{ .action = "approve", .running = "● approving reviewer\n", .done = "● approved reviewer\n", .expected_done = "● Approved reviewer" },
+        .{ .action = "deny", .running = "● denying reviewer\n", .done = "● denied reviewer\n", .expected_done = "● Denied reviewer" },
         .{ .action = "wait", .running = "● waiting for reviewer\n", .done = "● waited for reviewer\n", .expected_done = "● Waited for reviewer" },
     };
     for (cases) |c| {

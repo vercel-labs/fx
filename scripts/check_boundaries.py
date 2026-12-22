@@ -851,6 +851,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             ),
             # Test fixtures after their file's first test.
             allowed_decls=(
+                ("src/gateway/client.zig", "FirstOpenStalls"),
                 ("src/gateway/client.zig", "RequestOpenProbe"),
                 ("src/gateway/client.zig", "StuckLookupOpen"),
                 ("src/mcp/io/http.zig", "bypassingRequest"),

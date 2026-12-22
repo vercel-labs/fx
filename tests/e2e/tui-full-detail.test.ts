@@ -408,7 +408,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Retry, then die");
-      await session.waitForText("retrying (try 2)", TIMEOUT);
+      await session.waitForPane((pane) => /(?:Connecting|Sending|Waiting for reply) \(\d+s\) · try 2|retrying \(try 2\)/.test(pane), TIMEOUT);
       const deadline = Date.now() + TIMEOUT;
       while (!retrySent && Date.now() < deadline) await Bun.sleep(25);
       expect(retrySent).toBe(true);
@@ -443,7 +443,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Try the limited route");
-      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.waitForText("Rate limited · in", TIMEOUT);
       await session.sendText("STEER_DURING_WAIT");
       await session.waitForPane((pane) => pane.includes("Answered with the message.") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
       // One wait, one resend: the message went with fx's own try 2, after
@@ -474,7 +474,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Wait, then stop");
-      await session.waitForText("retrying in", TIMEOUT);
+      await session.waitForText("Gateway error · in", TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
@@ -509,7 +509,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Retry, then think");
-      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.waitForText("Rate limited · in", TIMEOUT);
       // The resend's first event clears the retry status.
       await session.waitForPane((pane) => env.gateway.requests.length === 2 && !pane.includes("Rate limited"), TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
@@ -575,7 +575,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Wait, then stop");
-      await session.waitForText("retrying in", TIMEOUT);
+      await session.waitForPane((pane) => /· in \d+/.test(pane), TIMEOUT);
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText("▪ Cancelled", TIMEOUT);
       await session.waitForComposer(TIMEOUT);
@@ -882,7 +882,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(FX_BIN), f.workspace, f.env);
       await session.sendText("Try the limited local route");
-      await session.waitForText("Rate limited · retrying in", TIMEOUT);
+      await session.waitForText("Rate limited · in", TIMEOUT);
       await session.sendText("STEER_BEFORE_KILL");
       // The message joins the waiting request, and the turn is saved with it:
       // the queued input is one copy, and the turn's save is another.
