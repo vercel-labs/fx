@@ -2375,60 +2375,6 @@ jobs:
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh
 
-  # Full mod store model check on main.
-  tla-mods-model:
-    name: TLA+ mod store model
-    if: >-
-      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      AI_GATEWAY_API_KEY: ""
-      VERCEL_OIDC_TOKEN: ""
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Model-check the mod store
-        run: |
-          set -euo pipefail
-          jar="$RUNNER_TEMP/tla2tools.jar"
-          scripts/download-tla2tools.sh "$jar"
-          export TLA2TOOLS_JAR="$jar"
-          tests/tla/mods/check.sh
-
-  tla-mods-driver:
-    name: TLA+ mod store driver
-    if: >-
-      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      AI_GATEWAY_API_KEY: ""
-      VERCEL_OIDC_TOKEN: ""
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
-        with:
-          version: "0.17.1"
-          cache-key: pr-build-ReleaseSafe
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.3.14"
-
-      - name: Walk the real store along the model
-        run: |
-          set -euo pipefail
-          jar="$RUNNER_TEMP/tla2tools.jar"
-          scripts/download-tla2tools.sh "$jar"
-          export TLA2TOOLS_JAR="$jar"
-          bun tests/tla/drivers/mods/driver.ts --self-check
-
   # Full nightly coverage of custom model connections.
   tla-configured-provider:
     name: TLA+ custom model connections model

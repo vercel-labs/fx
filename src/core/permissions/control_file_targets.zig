@@ -146,12 +146,12 @@ fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const
 /// The file in fx's folder that holds the person's own rules for every session (`global-rules`).
 const guidance_files = [_][]const u8{"AGENTS.md"};
 
-/// The folders in fx's folder whose files fx offers every session as the person's own skills and mods.
-const guidance_folders = [_][]const u8{ "skills", "mods" };
+/// The folders in fx's folder whose files fx offers every session as the person's own skills.
+const guidance_folders = [_][]const u8{"skills"};
 
 /// Whether `target`, a canonical path from the file tools' resolver, or `written`, the path as the agent wrote it, is
 /// one of the files fx reads from its folder as the person's own guidance for every session: `AGENTS.md`, or a file in
-/// `skills` or `mods`. These are not control files: the agent may change them, and no person is asked for that alone.
+/// `skills`. These are not control files: the agent may change them, and no person is asked for that alone.
 /// In auto mode a change to one goes to the automatic review even when the file is new or in the workspace, so text
 /// that would steer later sessions is checked first (`tool_admission.zig`). The three forms `classify` reads count
 /// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` R4.2).
@@ -882,7 +882,6 @@ test "guidance files count by their place and through symlinks, and are not cont
         .{ .path = "home/.fx/AGENTS.md", .guides = true },
         .{ .path = "home/.fx/agents.md", .guides = true },
         .{ .path = "home/.fx/skills/release/SKILL.md", .guides = true },
-        .{ .path = "home/.fx/mods/.store/tools-0123456789abcdef/mod.json", .guides = true },
         // A change straight to the file or folder a symlink leads to counts too.
         .{ .path = "home/dotfiles/skills-real/release/SKILL.md", .guides = true },
         .{ .path = "home/dotfiles/rules-not-yet.md", .guides = true },

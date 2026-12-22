@@ -151,12 +151,8 @@ pub const Projection = struct {
         return rows.items;
     }
 
-    fn fileOf(p: Projection, r: menu.Row, buf: *[128]u8) []const u8 {
-        return switch (r.status.source) {
-            .workspace => p.project_file,
-            .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
-            .mod => std.mem.print(buf, "mod {s}", .{r.status.mod_name orelse "unknown"}) catch "mod",
-        };
+    fn fileOf(p: Projection, r: menu.Row) []const u8 {
+        return if (r.status.source == .workspace) p.project_file else profile_paths.displayText("~/.fx/mcp.json");
     }
 };
 
@@ -558,15 +554,7 @@ fn serverListRow(alloc: Allocator, arena: Allocator, r: menu.Row, selected: bool
     try row_text.appendTerminalSafeSingleLine(alloc, &row, shown, text_width);
     if (show_source) {
         try row_text.appendSpacesToColumn(alloc, &row, source_col);
-        switch (r.status.source) {
-            .workspace => try row.appendSlice(alloc, "project"),
-            .profile, .acp => try row.appendSlice(alloc, "profile"),
-            .mod => {
-                const label = try arena.print("mod {s}", .{r.status.mod_name orelse "unknown"});
-                const room = @as(usize, width) -| display_width.visibleWidthIgnoringAnsi(row.items);
-                try row_text.appendTerminalSafeSingleLine(alloc, &row, label, @min(room, 28));
-            },
-        }
+        try row.appendSlice(alloc, if (r.status.source == .workspace) "project" else "profile");
     }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -613,10 +601,7 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         const facts = l.lead - 1;
         if (line >= facts) return .empty;
         if (line == 0) return row_text.composeFactRow(alloc, if (r.status.transport == .stdio) "runs" else @tagName(r.status.transport), r.target orelse "", width, fact_col, "", row_indent);
-        if (line == 1) {
-            var file_buf: [128]u8 = undefined;
-            return row_text.composeFactRow(alloc, "file", p.fileOf(r, &file_buf), width, fact_col, "", row_indent);
-        }
+        if (line == 1) return row_text.composeFactRow(alloc, "file", p.fileOf(r), width, fact_col, "", row_indent);
         if (line == 2) return statusFactRow(alloc, try statusFact(arena, r), loads(r), p.marker_phase, width);
         // Then the facts a server has only sometimes, in the order `fx mcp show` prints them: the tools fx left out, its
         // protocol, its error.
@@ -815,10 +800,9 @@ const Confirm = struct {
         out.question_cols = @max(@as(usize, width) -| row_indent, 16);
         out.target_cols = @max(@as(usize, width) -| 4, 16);
         const name = r.status.name;
-        var file_buf: [128]u8 = undefined;
         var asked_buf: [512]u8 = undefined;
         const asked = switch (c) {
-            .remove => std.mem.print(&asked_buf, "Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
+            .remove => std.mem.print(&asked_buf, "Remove {s} from {s}?", .{ name, p.fileOf(r) }),
             .approve => std.mem.print(&asked_buf, "Approve {s} for this project? It {s}:", .{ name, if (r.status.transport == .stdio) "runs" else "connects to" }),
             .reject => std.mem.print(&asked_buf, "Reject {s}? fx won't start it in this project.", .{name}),
             .login, .logout => std.mem.print(&asked_buf, "{s} {s}?", .{ c.label(), name }),
@@ -1000,12 +984,11 @@ fn serverHints(p: Projection) []const []const u8 {
 /// safe, so a name of any bytes stays inert.
 fn question(arena: Allocator, p: Projection, r: menu.Row, c: menu.Choice) ![]const u8 {
     const name = r.status.name;
-    var file_buf: [128]u8 = undefined;
     return switch (c) {
         .remove => if (r.status.signed_in)
-            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r, &file_buf) })
+            arena.print("Remove {s} and its login from {s}?", .{ name, p.fileOf(r) })
         else
-            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r, &file_buf) }),
+            arena.print("Remove {s} from {s}?", .{ name, p.fileOf(r) }),
         else => arena.print("Reject {s}? fx won't start it in this project.", .{name}),
     };
 }
@@ -1511,13 +1494,8 @@ test "a tool filter that keeps no tool, or waits for the tools, draws nothing se
 }
 
 test "on a short panel, a tool filter that keeps no tool, or waits for the tools, still shows why" {
-    var from_mod = testStatus("modsrv", .ready);
-    from_mod.source = .mod;
     const servers = [_]struct { row: menu.Row, budgets: []const u16 }{
         .{ .row = .{ .status = testStatus("fixture", .ready), .target = "https://h/mcp" }, .budgets = &.{ 3, 4, 5, 6, 8 } },
-        // A mod's server offers no choice, so the filter's place is the
-        // first line past its screen.
-        .{ .row = .{ .status = from_mod, .target = "https://h/mcp" }, .budgets = &.{ 3, 4, 5, 6, 7 } },
     };
     const tools = [_]menu.Tool{.{ .name = "echo", .description = "Echo text" }};
     const cases = [_]struct { tools: menu.Tools, filter: []const u8, shows: []const u8 }{
@@ -2801,10 +2779,7 @@ test "every row of the list and of a server's screen fits a narrow panel, its te
     var docs = testStatus("project-docs", .waiting_for_approval);
     docs.source = .workspace;
     docs.transport = .stdio;
-    var pack = testStatus("pack-server", .ready);
-    pack.source = .mod;
-    pack.mod_name = "pack";
-    const list_rows = [_]menu.Row{ .{ .status = gh }, .{ .status = testStatus("slow-server", .connecting) }, .{ .status = docs }, .{ .status = pack } };
+    const list_rows = [_]menu.Row{ .{ .status = gh }, .{ .status = testStatus("slow-server", .connecting) }, .{ .status = docs } };
     var list: Projection = .{ .rows = &list_rows, .notes = 1 };
     menu.open(&list.state);
 
@@ -3354,25 +3329,4 @@ test "a server that needs a login says so, once" {
         \\  its tools show here once you log in.
         \\
     , text);
-}
-
-test "a mod server shows mod <name> in list and detail, omits Remove, and keeps hostile mod names inert" {
-    const mod_srv: host_runtime.Status = .{ .name = "fs", .source = .mod, .mod_name = "alpha", .transport = .stdio, .state = .idle };
-    const evil_mod: host_runtime.Status = .{ .name = "evil", .source = .mod, .mod_name = "a\x1b[31mb", .transport = .http, .state = .idle, .needs_login = true };
-    const rows = [_]menu.Row{
-        .{ .status = mod_srv, .target = "/m/alpha/bin/fs" },
-        .{ .status = evil_mod, .target = "https://e.example/mcp" },
-    };
-    var p: Projection = .{ .rows = &rows };
-    menu.open(&p.state);
-    const list = try render(p, 88);
-    defer testing.allocator.free(list);
-    try testing.expect(std.mem.find(u8, list, "mod alpha") != null);
-    try testing.expect(std.mem.findScalar(u8, list, 0x1b) == null);
-
-    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
-    const detail = try render(p, 88);
-    defer testing.allocator.free(detail);
-    try testing.expect(std.mem.find(u8, detail, "file      mod alpha") != null);
-    try testing.expect(std.mem.find(u8, detail, "Remove") == null);
 }
