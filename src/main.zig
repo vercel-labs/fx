@@ -18353,8 +18353,10 @@ test "remembering an allow that a saved deny overrides refuses and names the den
     try tp.init(alloc);
     defer tp.deinit();
     const arguments = "{\"action\":\"run\",\"command\":\"echo rule-fixture\",\"profile\":\"user\"}";
-    const Case = enum { deny_in_every_shell, deny_under_the_same_key, deny_over_an_allow };
-    for ([_]Case{ .deny_in_every_shell, .deny_under_the_same_key, .deny_over_an_allow }) |case| {
+    // The same command in a terminal: a deny remembered for the normal run refuses it too.
+    const terminal_arguments = "{\"action\":\"run\",\"command\":\"echo rule-fixture\",\"profile\":\"user\",\"tty\":true}";
+    const Case = enum { deny_in_every_shell, terminal_allow_under_deny, deny_under_the_same_key, deny_over_an_allow };
+    for ([_]Case{ .deny_in_every_shell, .terminal_allow_under_deny, .deny_under_the_same_key, .deny_over_an_allow }) |case| {
         var fixture: EndsFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
@@ -18377,7 +18379,7 @@ test "remembering an allow that a saved deny overrides refuses and names the den
         try std.testing.expect(!prepared.keyFor(.deny).eql(prepared.keyFor(.allow)));
         _ = try agent.session.applyPermissionEvent(alloc, .{ .set = .{
             .key = switch (case) {
-                .deny_in_every_shell => prepared.keyFor(.deny),
+                .deny_in_every_shell, .terminal_allow_under_deny => prepared.keyFor(.deny),
                 .deny_under_the_same_key, .deny_over_an_allow => prepared.keyFor(.allow),
             },
             .display_identity = "echo rule-fixture",
@@ -18389,15 +18391,16 @@ test "remembering an allow that a saved deny overrides refuses and names the den
         const saved_id = before.rules.items[0].id.value;
         const notices_before = app.shell.notebook.entries.items.len;
 
-        try app.handleCommand(if (case == .deny_over_an_allow)
-            "/permissions remember deny shell " ++ arguments
-        else
-            "/permissions remember allow shell " ++ arguments);
+        try app.handleCommand(switch (case) {
+            .deny_over_an_allow => "/permissions remember deny shell " ++ arguments,
+            .terminal_allow_under_deny => "/permissions remember allow shell " ++ terminal_arguments,
+            .deny_in_every_shell, .deny_under_the_same_key => "/permissions remember allow shell " ++ arguments,
+        });
 
         switch (case) {
             // The deny refuses the command in every shell, so an allow for one shell would never apply, and
             // would apply with no new question once the deny is revoked: fx saves nothing and says which rule to revoke.
-            .deny_in_every_shell => {
+            .deny_in_every_shell, .terminal_allow_under_deny => {
                 try std.testing.expect(!agent.approval_prompt.isActive());
                 var after = try agent.session.snapshotPermissionState(alloc);
                 defer after.deinit(alloc);
