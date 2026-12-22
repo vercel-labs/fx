@@ -1,7 +1,12 @@
 import { copyFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../../tests/evals/eval-helpers";
-import { fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway } from "../../../tests/e2e/tmux-helpers";
+import {
+  fakeGatewayFinalText,
+  fakeGatewaySse,
+  fakeGatewayToolCall,
+  startDynamicFakeGateway,
+} from "../../../tests/e2e/tmux-helpers";
 import { assert, assertEqual, assertIncludes, runFxWorkload, runWorkload, workloadEnv } from "./lib/harness";
 
 const ULTRA_MODEL = "openai/gpt-6-astra";
@@ -47,6 +52,7 @@ await runWorkload("gateway-errors-vision", async (ctx) => {
 
   let mode: "retry429" | "fatal500" | "ultrafast" | "vision" = "retry429";
   let retryAttempt = 0;
+  let visionAttempt = 0;
   let sawUltrafastTier = false;
   let sawImagePart = false;
 
@@ -84,7 +90,11 @@ await runWorkload("gateway-errors-vision", async (ctx) => {
             },
           ]);
         }
-        if (body.includes("image") || body.includes("data:image/png")) {
+        visionAttempt += 1;
+        if (visionAttempt === 1) {
+          return fakeGatewayToolCall("read_logo", "read_file", { path: logoDest });
+        }
+        if (body.includes("data:image/png") || body.includes("iVBORw0")) {
           sawImagePart = true;
         }
         return fakeGatewayFinalText("VISION_ATTACHMENT_OK");
@@ -132,5 +142,5 @@ await runWorkload("gateway-errors-vision", async (ctx) => {
   );
   assertEqual(visionRes.code, 0, `vision exit (stderr: ${visionRes.stderr})`);
   assertIncludes(visionRes.stdout, "VISION_ATTACHMENT_OK", "vision output");
-  assert(sawImagePart || visionRes.stdout.includes("VISION_ATTACHMENT_OK"), "vision completed");
+  assert(sawImagePart, "vision request included PNG image attachment data");
 });

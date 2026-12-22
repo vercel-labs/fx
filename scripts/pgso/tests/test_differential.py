@@ -467,6 +467,10 @@ class DifferentialTests(unittest.TestCase):
                     self.assertNotIn('PGSO_BUILD_WORKERS: "2"', unit_job)
                 diff_job = workflow_job(text, "differential")
                 self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
+                if "linux" in wf_name:
+                    self.assertIn("Install zsh", diff_job)
+                seed_job = workflow_job(text, "seed")
+                self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(text, "aggregate")
                 expected_needs = (
                     "needs: [driver-tests, unit-tests, candidate, differential, measure]"
@@ -500,6 +504,10 @@ class DifferentialTests(unittest.TestCase):
                     self.assertNotIn('PGSO_BUILD_WORKERS: "2"', unit_job)
                 diff_job = workflow_job(draft, f"{prefix}-differential")
                 self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
+                if "linux" in prefix:
+                    self.assertIn("Install zsh", diff_job)
+                seed_job = workflow_job(draft, f"{prefix}-seed")
+                self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(draft, f"{prefix}-aggregate")
                 expected_needs = (
                     f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-differential, {prefix}-measure]"
