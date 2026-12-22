@@ -259,7 +259,7 @@ def run_backstop_shard(
                 bun=bun,
                 command_runner=run_checked,
             )
-            control_note = check.note()
+            control_note = f"{check.verdict}: {check.error}" if check.error else check.verdict
             if check.status == "passed":
                 control_passed = True
             elif check.status == "failed":
@@ -377,14 +377,18 @@ def report_issues(
     pgso_only_by_file: dict[str, list[Mapping[str, object]]] = {}
     control_failed_files: set[str] = set()
     all_files_verdicts: dict[str, set[str]] = {}
+    passed_targets_by_file: dict[str, set[str]] = {}
 
     for entry in results:
         test_file = str(entry.get("test_file") or entry.get("scenario") or "")
         verdict = str(entry.get("verdict") or "")
+        target = str(entry.get("target") or "")
         if not test_file:
             continue
         all_files_verdicts.setdefault(test_file, set()).add(verdict)
-        if verdict == "pgso_only_failure":
+        if verdict == "passed" and target:
+            passed_targets_by_file.setdefault(test_file, set()).add(target)
+        elif verdict == "pgso_only_failure":
             pgso_only_by_file.setdefault(test_file, []).append(entry)
         elif verdict == "control_also_failed":
             control_failed_files.add(test_file)
@@ -422,9 +426,10 @@ def report_issues(
             gh(["issue", "comment", str(existing[0]), "--repo", repo, "--body-file", "-"], body)
             commented.append(test_file)
 
+    required_targets = set(TARGET_ARTIFACT_PATTERNS)
     for test_file, numbers in sorted(open_issues.items()):
         verdicts = all_files_verdicts.get(test_file)
-        if verdicts == {"passed"}:
+        if verdicts == {"passed"} and passed_targets_by_file.get(test_file) == required_targets:
             pass_body = (
                 f"Weekly PGSO E2E backstop passed `{test_file}` on all targets for `{source_sha}`.\n\n"
                 f"Run: {run_url}\n"
@@ -570,7 +575,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             sys.stdout.write(json.dumps(actions, indent=2, sort_keys=True) + "\n")
             return 0
-    except (PgsoError, OSError) as error:
+    except (PgsoError, OSError, json.JSONDecodeError) as error:
         show(sys.stderr, f"PGSO weekly backstop failed: {display(error_with_notes(error))}\n")
         return 1
     return 0

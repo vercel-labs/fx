@@ -609,7 +609,7 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(workflow=name):
                 seed = _job(workflow, "seed")
                 self.assertIn(f"--target {target} \\\n", seed)
-                for phase in SHARD_PHASES:
+                for phase in ("training", "measure"):
                     self.assertIn(
                         f'{phase}="$(python3 -m scripts.pgso.distributed plan --phase {phase} --target {target})"\n',
                         seed,

@@ -460,6 +460,10 @@ class DifferentialTests(unittest.TestCase):
                 self.assertIn("manifest.json", unit_job)
                 diff_job = workflow_job(text, "differential")
                 self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
+                if "linux" in wf_name:
+                    self.assertIn("Install zsh", diff_job)
+                seed_job = workflow_job(text, "seed")
+                self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(text, "aggregate")
                 self.assertIn("needs: [unit-tests, candidate, differential, measure]", agg_job)
                 self.assertIn("--differential-dir", agg_job)
@@ -480,6 +484,10 @@ class DifferentialTests(unittest.TestCase):
                 self.assertIn(f"--target {target}", unit_job)
                 diff_job = workflow_job(draft, f"{prefix}-differential")
                 self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
+                if "linux" in prefix:
+                    self.assertIn("Install zsh", diff_job)
+                seed_job = workflow_job(draft, f"{prefix}-seed")
+                self.assertNotIn("plan --phase behavior", seed_job)
                 agg_job = workflow_job(draft, f"{prefix}-aggregate")
                 self.assertIn(
                     f"needs: [{prefix}-unit-tests, {prefix}-candidate, {prefix}-differential, {prefix}-measure]",

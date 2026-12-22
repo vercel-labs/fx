@@ -159,8 +159,8 @@ class WeeklyBackstopReportingTests(unittest.TestCase):
         self.assertEqual(len(created2), 1)
         self.assertEqual(actions2["commented"], ["cli.test.ts"])
 
-        # Third run where cli.test.ts passes closes the open issue.
-        passing = [
+        # Third run where only two of three targets report passed does NOT close the issue.
+        partial_passing = [
             {
                 "target": "aarch64-linux",
                 "test_file": "cli.test.ts",
@@ -176,16 +176,114 @@ class WeeklyBackstopReportingTests(unittest.TestCase):
                 "error": None,
             },
         ]
-        actions3 = weekly_backstop.report_issues(
-            passing,
+        actions_partial = weekly_backstop.report_issues(
+            partial_passing,
             repo="vercel-labs/fx",
             run_url="https://github.com/vercel-labs/fx/actions/runs/125",
             dry_run_url="https://github.com/vercel-labs/fx/actions/runs/102",
             source_sha="e" * 40,
             gh=gh,
         )
+        self.assertEqual(actions_partial["closed"], [])
+        self.assertEqual(len(gh.open_issues), 1)
+
+        # Fourth run where all three targets report passed closes the open issue.
+        all_passing = [
+            *partial_passing,
+            {
+                "target": "aarch64-macos",
+                "test_file": "cli.test.ts",
+                "scenario": "verify-cli",
+                "verdict": "passed",
+                "error": None,
+            },
+        ]
+        actions3 = weekly_backstop.report_issues(
+            all_passing,
+            repo="vercel-labs/fx",
+            run_url="https://github.com/vercel-labs/fx/actions/runs/126",
+            dry_run_url="https://github.com/vercel-labs/fx/actions/runs/103",
+            source_sha="f" * 40,
+            gh=gh,
+        )
         self.assertEqual(actions3["closed"], ["cli.test.ts"])
         self.assertEqual(gh.open_issues, [])
+
+
+class WeeklyBackstopRunAndErrorTests(unittest.TestCase):
+    def test_run_backstop_shard_records_pgso_only_failure_when_candidate_fails_and_control_passes(self) -> None:
+        from unittest import mock
+        from scripts.pgso import corpus as pgso_corpus
+
+        loaded = pgso_corpus.load_corpus(REPO_ROOT / "scripts/pgso/corpus.json", repo_root=REPO_ROOT)
+        with tempfile.TemporaryDirectory(prefix="fx-weekly-run-") as tmp:
+            root = pathlib.Path(tmp)
+            cand = root / "cand"
+            ctrl = root / "ctrl"
+            cand.write_bytes(b"#!/bin/sh\nexit 1\n")
+            ctrl.write_bytes(b"#!/bin/sh\nexit 0\n")
+            cand.chmod(0o755)
+            ctrl.chmod(0o755)
+            fake_check = pgso_corpus.ControlCheck(
+                scenario="verify-toolbox",
+                status="passed",
+                verdict="passes on control: possible PGSO fault",
+                elapsed_seconds=1.2,
+                error=None,
+            )
+            with (
+                mock.patch.object(
+                    weekly_backstop,
+                    "_run_behavior_scenarios",
+                    side_effect=pgso_corpus.PgsoError("candidate failed"),
+                ),
+                mock.patch.object(weekly_backstop, "_check_on_control", return_value=fake_check),
+            ):
+                out_path = weekly_backstop.run_backstop_shard(
+                    loaded,
+                    target="x86_64-linux",
+                    shard_id="backstop-01",
+                    scenario_names=("verify-toolbox",),
+                    candidate_binary=cand,
+                    control_binary=ctrl,
+                    output_dir=root / "out",
+                    bun="bun",
+                )
+            doc = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["results"]), 1)
+            row = doc["results"][0]
+            self.assertEqual(row["verdict"], "pgso_only_failure")
+            self.assertEqual(row["control_note"], "passes on control: possible PGSO fault")
+            self.assertIn("candidate failed", row["error"])
+
+    def test_main_formats_malformed_json_as_single_error_line(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory(prefix="fx-weekly-bad-json-") as tmp:
+            root = pathlib.Path(tmp)
+            (root / "results.json").write_text("{not valid json", encoding="utf-8")
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                rc = weekly_backstop.main(
+                    [
+                        "report",
+                        "--results-dir",
+                        str(root),
+                        "--repo",
+                        "vercel-labs/fx",
+                        "--run-url",
+                        "https://example/runs/1",
+                        "--dry-run-url",
+                        "https://example/runs/2",
+                        "--source-sha",
+                        "a" * 40,
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            lines = [line for line in stderr.getvalue().splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertTrue(lines[0].startswith("PGSO weekly backstop failed:"))
 
 
 class WeeklyBackstopWorkflowTests(unittest.TestCase):
@@ -196,10 +294,18 @@ class WeeklyBackstopWorkflowTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", text)
         self.assertNotIn("pull_request:", text)
         self.assertNotIn("merge_group:", text)
+        self.assertIn('FX_SOUND: "0"', text)
+        self.assertIn('AI_GATEWAY_API_KEY: ""', text)
+        self.assertIn('VERCEL_OIDC_TOKEN: ""', text)
         self.assertNotIn("pgso-weekly-e2e.yml", RELEASE_PATH.read_text(encoding="utf-8"))
         jobs = workflow_jobs(text)
         self.assertIn("resolve", jobs)
         self.assertIn("report", jobs)
+        resolve_job = jobs["resolve"]
+        checkout_pos = resolve_job.find("ref: ${{ steps.resolve.outputs.source_sha }}")
+        plan_pos = resolve_job.find("python3 -m scripts.pgso.weekly_backstop plan")
+        self.assertGreater(checkout_pos, 0, "resolve must check out source_sha before planning shards")
+        self.assertLess(checkout_pos, plan_pos)
         for name, job in jobs.items():
             self.assertIn("timeout-minutes:", job, f"{name} missing timeout-minutes")
 

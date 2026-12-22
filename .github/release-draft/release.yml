@@ -351,7 +351,6 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       training: ${{ steps.plan.outputs.training }}
-      behavior: ${{ steps.plan.outputs.behavior }}
       measure: ${{ steps.plan.outputs.measure }}
     permissions:
       actions: read
@@ -394,15 +393,12 @@ jobs:
         id: plan
         run: |
           training="$(python3 -m scripts.pgso.distributed plan --phase training --target aarch64-linux)"
-          behavior="$(python3 -m scripts.pgso.distributed plan --phase behavior --target aarch64-linux)"
           measure="$(python3 -m scripts.pgso.distributed plan --phase measure --target aarch64-linux)"
           {
             echo "training=$training"
-            echo "behavior=$behavior"
             echo "measure=$measure"
           } >> "$GITHUB_OUTPUT"
           echo "Training matrix: $training"
-          echo "Behavior matrix: $behavior"
           echo "Measure matrix: $measure"
 
       # The candidate link replays the control's link from
@@ -706,6 +702,11 @@ jobs:
         with:
           bun: "true"
 
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
       - name: Install E2E dependencies
         run: bun install --frozen-lockfile
         working-directory: tests/e2e
@@ -912,7 +913,6 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       training: ${{ steps.plan.outputs.training }}
-      behavior: ${{ steps.plan.outputs.behavior }}
       measure: ${{ steps.plan.outputs.measure }}
     permissions:
       actions: read
@@ -955,15 +955,12 @@ jobs:
         id: plan
         run: |
           training="$(python3 -m scripts.pgso.distributed plan --phase training --target x86_64-linux)"
-          behavior="$(python3 -m scripts.pgso.distributed plan --phase behavior --target x86_64-linux)"
           measure="$(python3 -m scripts.pgso.distributed plan --phase measure --target x86_64-linux)"
           {
             echo "training=$training"
-            echo "behavior=$behavior"
             echo "measure=$measure"
           } >> "$GITHUB_OUTPUT"
           echo "Training matrix: $training"
-          echo "Behavior matrix: $behavior"
           echo "Measure matrix: $measure"
 
       # The candidate link replays the control's link from
@@ -1267,6 +1264,11 @@ jobs:
         with:
           bun: "true"
 
+      - name: Install zsh
+        run: |
+          command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+          echo 'skip_global_compinit=1' | sudo tee -a /etc/zsh/zshenv >/dev/null
+
       - name: Install E2E dependencies
         run: bun install --frozen-lockfile
         working-directory: tests/e2e
@@ -1460,7 +1462,6 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
       training: ${{ steps.plan.outputs.training }}
-      behavior: ${{ steps.plan.outputs.behavior }}
       measure: ${{ steps.plan.outputs.measure }}
     permissions:
       actions: read
@@ -1506,15 +1507,12 @@ jobs:
         id: plan
         run: |
           training="$(python3 -m scripts.pgso.distributed plan --phase training --target aarch64-macos)"
-          behavior="$(python3 -m scripts.pgso.distributed plan --phase behavior --target aarch64-macos)"
           measure="$(python3 -m scripts.pgso.distributed plan --phase measure --target aarch64-macos)"
           {
             echo "training=$training"
-            echo "behavior=$behavior"
             echo "measure=$measure"
           } >> "$GITHUB_OUTPUT"
           echo "Training matrix: $training"
-          echo "Behavior matrix: $behavior"
           echo "Measure matrix: $measure"
 
       - name: Upload immutable seed
