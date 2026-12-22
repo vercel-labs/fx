@@ -394,6 +394,11 @@ def select_groups(
         if "fuzz" not in chosen:
             add("fuzz", "a fuzz target group was chosen")
 
+    # Selecting `macos` on a pull request or merge queue also runs `macos-e2e`.
+    if "macos-e2e" in group_names and "macos" in chosen:
+        if "macos-e2e" not in chosen:
+            add("macos-e2e", "group macos was chosen")
+
     return chosen
 
 
@@ -562,6 +567,12 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--shard-seconds", type=int, default=SHARD_SECONDS)
     parser.add_argument("--labels", default="")
     parser.add_argument("--all", action="store_true", help="Choose every check and every group.")
+    parser.add_argument(
+        "--exclude-group",
+        action="append",
+        default=[],
+        help="With --all, omit the named check group from the plan.",
+    )
     parser.add_argument("--groups-dir", type=pathlib.Path, default=REPO_ROOT / GROUPS)
     options = parser.parse_args(argv[1:])
     if not options.all and (options.base is None or options.head is None):
@@ -569,10 +580,16 @@ def main(argv: list[str]) -> int:
     try:
         checks = checks_in(REPO_ROOT)
         groups = read_groups_dir(options.groups_dir)
+        excluded = set(options.exclude_group)
+        if excluded and not options.all:
+            raise SelectError("--exclude-group requires --all")
+        unknown_excluded = sorted(excluded - {group.name for group in groups})
+        if unknown_excluded:
+            raise SelectError(f"unknown excluded group(s): {', '.join(unknown_excluded)}")
         if options.all:
             selection = Selection(all=True)
             output = selection.as_json(checks)
-            chosen_groups = {group.name: ["every group runs"] for group in groups}
+            chosen_groups = {group.name: ["every group runs"] for group in groups if group.name not in excluded}
         else:
             changed = changed_files(options.base, options.head)
             e2e_map = read_map(options.map, checks)
@@ -589,7 +606,7 @@ def main(argv: list[str]) -> int:
             )
         manifest = json.loads((REPO_ROOT / WEIGHTS).read_text(encoding="utf-8"))
         files = [checks[name].rsplit("/", 1)[1] for name in output["checks"]]
-        output["shards"] = pack(units_of(manifest, files), options.shard_seconds)
+        output["shards"] = [] if E2E_GROUP in excluded else pack(units_of(manifest, files), options.shard_seconds)
         if output["shards"]:
             chosen_groups.setdefault(
                 E2E_GROUP,

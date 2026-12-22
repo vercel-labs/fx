@@ -228,6 +228,39 @@ class WorkflowAgreementTests(unittest.TestCase):
             self.assertEqual(pr_yml.count(f"# ---- area: {area} ---- start"), 2, area)
             self.assertEqual(pr_yml.count(f"# ---- area: {area} ---- end"), 2, area)
 
+    def test_push_to_main_skips_only_macos_e2e_and_fails_on_any_other_skipped_job(self) -> None:
+        pr_yml = (ci_gate.REPO_ROOT / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8")
+        groups = select_checks.read_groups_dir(ci_gate.REPO_ROOT / select_checks.GROUPS)
+        gate_needs = ci_gate._parse_job_needs(ci_gate._parse_workflow_jobs(pr_yml)["ci"])
+
+        # Simulate push to main: --all --exclude-group macos-e2e.
+        push_groups = [group.name for group in groups if group.name != "macos-e2e"]
+        push_needs = {job: {"result": "skipped" if job == "macos-e2e" else "success"} for job in gate_needs}
+        self.assertTrue(ci_gate.evaluate(push_needs, push_groups, groups).passed)
+
+        # Skipping any other macOS job or always-on job on push must fail the gate.
+        for must_run in ("macos-unit", "macos-build", "macos-store-lock", "macos-sdk-native", "build", "unit"):
+            with self.subTest(skipped_on_push=must_run):
+                broken = {**push_needs, must_run: {"result": "skipped"}}
+                verdict = ci_gate.evaluate(broken, push_groups, groups)
+                self.assertFalse(verdict.passed)
+                self.assertTrue(any(f"{must_run}: skipped" in problem for problem in verdict.problems), verdict.problems)
+
+        # On pull_request / merge_group when macos is selected, macos-e2e is in
+        # chosen groups and skipping it must fail the gate.
+        pr_groups = ["e2e", "macos", "macos-e2e", "macos-sdk-native"]
+        pr_needs = {job: {"result": "skipped"} for job in gate_needs}
+        for job_id in gate_needs:
+            if not any(job_id in group.jobs for group in groups):
+                pr_needs[job_id] = {"result": "success"}
+        for group in groups:
+            if group.name in pr_groups:
+                for job_id in group.jobs:
+                    pr_needs[job_id] = {"result": "success"}
+        self.assertTrue(ci_gate.evaluate(pr_needs, pr_groups, groups).passed)
+        pr_skipped_e2e = {**pr_needs, "macos-e2e": {"result": "skipped"}}
+        self.assertFalse(ci_gate.evaluate(pr_skipped_e2e, pr_groups, groups).passed)
+
 
 class GateCliTests(unittest.TestCase):
     def test_cli_passes_and_prints_one_line_per_job(self) -> None:
