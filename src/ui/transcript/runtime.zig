@@ -7858,6 +7858,20 @@ pub const TranscriptRuntime = struct {
                     stagedMatchesPausedTail(self.assistant_tail.items[prefix..], latest.events, paused.index - prefix, paused.kind))
                 {
                     self.applyStagedAssistantTail(alloc, latest.id);
+                } else if (debug_trace.isScopeEnabled("transcript")) {
+                    const skip_reason: []const u8 = if (latest.mode == .staged_start)
+                        "staged_start"
+                    else if (latest.prefix_delta.len != 0)
+                        "prefix_delta"
+                    else if (paused.index < prefix)
+                        "prefix_index"
+                    else
+                        "tail_mismatch";
+                    debug_trace.logf(
+                        "transcript",
+                        "freeze assistant tail skipped staged reason={s} staged_len={d}",
+                        .{ skip_reason, self.staged_assistant_tails.items.len },
+                    );
                 }
             }
         }
@@ -7884,7 +7898,9 @@ pub const TranscriptRuntime = struct {
                     else => return false,
                 },
                 .assistant_code_block => |cb| switch (rhs) {
-                    .code_block => |cand_cb| if (!std.mem.eql(u8, cb.block.language, cand_cb.language) or !std.mem.eql(u8, cb.block.code, cand_cb.code)) return false,
+                    .code_block => |cand_cb| if (!std.mem.eql(u8, cb.block.language, cand_cb.language) or
+                        !std.mem.eql(u8, cb.block.code, cand_cb.code) or
+                        cb.block.last_line_has_lf != cand_cb.last_line_has_lf) return false,
                     else => return false,
                 },
                 else => return false,
