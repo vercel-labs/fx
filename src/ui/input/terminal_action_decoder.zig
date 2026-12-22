@@ -137,6 +137,11 @@ pub const Decoder = struct {
         /// When true (decision/auth surface), held suffix bytes never quiet-expire
         /// and `Esc` or `Ctrl+C` discards them instead of replaying raw digits.
         no_idle_timeout: bool = false,
+        /// True when opened from an untrusted bare `ESC` on a decision/auth
+        /// surface (`RULES.md` R4.1): if `'['` matches and a non-paste CSI byte
+        /// arrives (`[21;1R`), transitions into timing-independent `orphan_csi`
+        /// so neither held digits nor trailing `;1R` bytes can become keys.
+        origin_untrusted: bool = false,
         /// While held bytes go back as keys: index in `rest` of the next one.
         give_back: ?u8 = null,
         give_back_end: u8 = 0,
@@ -1038,6 +1043,7 @@ pub const Decoder = struct {
         }
         self.reset();
         self.late_marker = LateMarker.open(0, now_ms, no_idle);
+        self.late_marker.origin_untrusted = first_untrusted and no_idle;
         appendAction(&ingress, .escape, was_cancel_pending, null, first_untrusted);
         if (was_double) {
             self.pending_double_escape = true;
@@ -1134,6 +1140,18 @@ pub const Decoder = struct {
         }
         if (keep_open and (byte == 0x1b or byte == 0x03)) {
             self.late_marker = .{};
+            ingress.discarded = .before_byte;
+            return false;
+        }
+        if (lm.origin_untrusted and keep_open and lm.held_from == 0 and byte >= 0x20 and byte <= 0x7E) {
+            // An untrusted `ESC` flushed on a decision/auth surface, followed
+            // by `'['` (and optional `'2'`/`'0'`) and now a non-paste CSI byte
+            // (e.g., `[21;1R`): absorb the rest of the orphaned CSI without
+            // releasing held digits or trailing `;1R` as trusted keys (R4.1).
+            self.late_marker = .{};
+            self.orphan_csi = .{ .active = true, .paste_next = null };
+            debug_trace.logf("input", "orphan csi entered late_marker_origin_untrusted=true", .{});
+            if (self.consumeOrphanCsiByte(byte, ingress)) return true;
             ingress.discarded = .before_byte;
             return false;
         }

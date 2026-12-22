@@ -18277,7 +18277,7 @@ fn processQueuedPromptLoop(
                         advertised_dynamic_tool_names,
                     );
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                    try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                    try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, later_calls);
                     finish_trace.finish("interrupted");
                     return;
                 }
@@ -18310,7 +18310,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, effective_tool_calls[tool_call_index + 1 ..]);
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -19246,7 +19246,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, effective_tool_calls[tool_call_index + 1 ..]);
                 finish_trace.finish("interrupted");
                 return;
             };
@@ -19568,7 +19568,7 @@ fn processQueuedPromptLoop(
                     advertised_dynamic_tool_names,
                 );
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, effective_tool_calls[tool_call_index + 1 ..]);
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -19713,6 +19713,7 @@ fn processQueuedPromptLoop(
                     .{ .waited_for = tool_display_target }
                 else
                     null;
+                const pending_siblings = effective_tool_calls[tool_call_index + 1 ..];
                 const persist_error = if (execution_is_command)
                     runtime_interruption.persistInterruptedCommandTurnOnce(
                         deps,
@@ -19727,6 +19728,7 @@ fn processQueuedPromptLoop(
                         stop_state.retained_candidate,
                         &stop_state.terminal_materializing,
                         cancelled_command,
+                        pending_siblings,
                     )
                 else if (cancelled_wait) |wait|
                     runtime_interruption.persistInterruptedWaitTurnOnce(
@@ -19742,9 +19744,10 @@ fn processQueuedPromptLoop(
                         stop_state.retained_candidate,
                         &stop_state.terminal_materializing,
                         wait,
+                        pending_siblings,
                     )
                 else
-                    runtime_interruption.persistInterruptedTurnOnce(
+                    runtime_interruption.persistInterruptedTurnWithPendingOnce(
                         deps,
                         finalization,
                         job,
@@ -19756,6 +19759,7 @@ fn processQueuedPromptLoop(
                         within_turn_suffix.items,
                         stop_state.retained_candidate,
                         &stop_state.terminal_materializing,
+                        pending_siblings,
                     );
                 persist_error catch |err| {
                     if (interrupted_persisted) tool_scope.command_replay_capture = null;

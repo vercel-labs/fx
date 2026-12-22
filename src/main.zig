@@ -271,7 +271,7 @@ const native_gateway_provider = builtin_gateway.provider;
 const max_history_turns = agents.max_history_turns;
 const max_list_entries: usize = 100;
 const max_read_file_bytes: usize = 50 * 1024;
-const max_read_file_lines: usize = 400;
+const max_read_file_lines: usize = tool_dispatch.default_max_read_file_lines;
 const max_read_file_line_len: usize = 2000;
 const max_command_output_bytes: usize = 64 * 1024;
 const input_escape_timeout_ms: i64 = 30;
@@ -4712,11 +4712,52 @@ const App = struct {
         }
     }
 
-    fn noteLaunchCursorFence(self: *App) void {
+    fn noteLaunchCursorFence(self: *App) !void {
         if (comptime host_target.is_wasm) return;
         const launch = &self.terminal_input_runtime.terminal_launch_cursor;
-        if (launch.noteFenceInEventLoop()) {
-            app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
+        if (!launch.noteFenceInEventLoop()) return;
+        app_lifecycle.traceLaunchCursorUnknown(&self.shell, launch);
+        // Drain any bytes the launch probe held before the DA1 fence now so
+        // they stay in wire order ahead of bytes that follow the fence in the
+        // same terminal read (such as a bracketed paste). Preserve per-byte
+        // reply-hold provenance (`RULES.md` R4.1): on decision/auth surfaces
+        // (and for any multi-byte or C1 fragment on any surface), held bytes
+        // stay untrusted; a lone user `0x1b` on a non-decision surface (e.g.
+        // `Alt+B` in the composer) keeps normal chord handling.
+        var deferred_buf: [64]u8 = undefined;
+        var deferred_len: usize = 0;
+        while (deferred_len < deferred_buf.len) {
+            const deferred = launch.takeDeferredEventLoopByte() orelse break;
+            std.debug.assert(launch.consumeDeferredEventLoopDispatch());
+            deferred_buf[deferred_len] = deferred;
+            deferred_len += 1;
+        }
+        const on_decision = InputAppRuntime.pasteMarkerNoIdleTimeoutActive(self, self.screenAgent());
+        const mark_untrusted = on_decision or !(deferred_len == 1 and deferred_buf[0] == 0x1b);
+        for (deferred_buf[0..deferred_len], 0..) |deferred, idx| {
+            try self.handleAfterLaunchCursorByteWithReplay(deferred, mark_untrusted);
+            if (self.should_exit) {
+                var dropped: usize = deferred_len - idx - 1;
+                while (launch.takeDeferredEventLoopByte()) |_| {
+                    std.debug.assert(launch.consumeDeferredEventLoopDispatch());
+                    dropped += 1;
+                }
+                traceForwardedDropAfterExit("launch cursor", dropped);
+                return;
+            }
+        }
+        while (launch.takeDeferredEventLoopByte()) |deferred| {
+            std.debug.assert(launch.consumeDeferredEventLoopDispatch());
+            try self.handleAfterLaunchCursorByteWithReplay(deferred, true);
+            if (self.should_exit) {
+                var dropped: usize = 0;
+                while (launch.takeDeferredEventLoopByte()) |_| {
+                    std.debug.assert(launch.consumeDeferredEventLoopDispatch());
+                    dropped += 1;
+                }
+                traceForwardedDropAfterExit("launch cursor", dropped);
+                return;
+            }
         }
     }
 
@@ -5415,7 +5456,10 @@ const App = struct {
                     .forward => |forwarded| {
                         const batch = forwarded.slice();
                         for (batch, 0..) |forwarded_byte, index| {
-                            try self.handleAfterLaunchCursorByte(forwarded_byte);
+                            try self.handleAfterLaunchCursorByteWithReplay(
+                                forwarded_byte,
+                                index < forwarded.held_prefix_len,
+                            );
                             if (self.should_exit) {
                                 traceForwardedDropAfterExit("launch cursor", batch.len - index - 1);
                                 return;
@@ -5427,6 +5471,13 @@ const App = struct {
                 }
             }
         }
+        try self.handleAfterLaunchCursorByte(byte);
+    }
+
+    fn handleAfterLaunchCursorByteWithReplay(self: *App, byte: u8, from_reply_hold: bool) !void {
+        const previous = self.terminal_input_runtime.reply_hold_replay_active;
+        if (from_reply_hold) self.terminal_input_runtime.reply_hold_replay_active = true;
+        defer self.terminal_input_runtime.reply_hold_replay_active = previous;
         try self.handleAfterLaunchCursorByte(byte);
     }
 
@@ -5507,7 +5558,7 @@ const App = struct {
         switch (monitor.feed(byte, now_ms)) {
             .pending, .consumed => {
                 if (monitor.takeResponseFence()) {
-                    self.noteLaunchCursorFence();
+                    try self.noteLaunchCursorFence();
                     self.terminal_input_runtime.syncAfterResponseFence();
                     InputAppRuntime.syncOrphanDiscardHint(self);
                 }
@@ -5552,7 +5603,7 @@ const App = struct {
                     try self.handleCursorDeferredInputByte(byte);
                 },
                 .launch_cursor => {
-                    try self.handleAfterLaunchCursorByte(byte);
+                    try self.handleAfterLaunchCursorByteWithReplay(byte, true);
                     if (!self.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate()) {
                         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
                             self,
@@ -10015,6 +10066,192 @@ test "older theme DA1 reply never marks a later cursor probe drained or suppress
         defer alloc.free(trace);
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "reason=dropped_input_before_enter"));
+    }
+}
+
+test "launch cursor fence drains pending CPR before a bracketed paste in the same read" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+    app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+    // First read: single CPR, DA1 fence, and the start of a bracketed paste in one chunk.
+    for ("\x1b[32;1R\x1b[?62;22;52c\x1b[200~userA") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| {
+        try App.loopHandleByte(&app, deferred);
+    }
+
+    // Second read: end of the bracketed paste.
+    for ("userB\x1b[201~") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate());
+    try std.testing.expectEqualStrings("userAuserB", app.input_runtime.edit_state.input.items);
+}
+
+test "launch cursor fence drains held candidate bytes in wire order before keys after the fence" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = nativeClearProbeExitTestApp(alloc, sink);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.start();
+    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+    app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+    // A bare Esc held by `launch_cursor` followed by DA1 fence and `b` (Alt+B word-left, not literal `b`).
+    try app.input_runtime.insertionState().insertSlice(alloc, "hello world");
+    for ("\x1b\x1b[?62;22;52cb") |byte| {
+        try App.loopHandleByte(&app, byte);
+    }
+    while (App.loopNextCollectedByte(&app)) |deferred| {
+        try App.loopHandleByte(&app, deferred);
+    }
+    try App.loopSettleInputDeliveryEpoch(&app);
+
+    try std.testing.expect(!app.terminal_input_runtime.terminal_launch_cursor.hasPendingCandidate());
+    // Esc arrived before `b`, so `Esc b` moved back one word instead of inserting `b` at the end.
+    try std.testing.expectEqualStrings("hello world", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "hello ".len), app.input_runtime.edit_state.cursor);
+}
+
+test "launch cursor fence draining held CPR bytes on an open approval or question at launch never approves or cancels" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const InputAppRuntime = App.InputAppRuntime;
+    const input_limits = App.input_limits;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    const Surface = enum { command_approval, file_approval, question };
+    const Shape = enum { lone_esc_before_da1_then_quiet, esc_before_da1_then_cpr_tail, c1_cpr_before_da1 };
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        for ([_]Shape{ .lone_esc_before_da1_then_quiet, .esc_before_da1_then_cpr_tail, .c1_cpr_before_da1 }) |shape| {
+            errdefer std.debug.print("launch fence provenance fail surface={} shape={}\n", .{ surface, shape });
+            var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+            defer trace_log.deinit(alloc);
+
+            var app = nativeClearProbeExitTestApp(alloc, written_file);
+            defer app.deinit();
+            app.terminal.stdin_fd = idle_stdin[0];
+            app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+            try app.shell.initBacking(alloc);
+            try app.shell.enableShadowVt(alloc);
+            app.shell.has_committed_frame = true;
+            app.shell.footer_viewport.has_frame = true;
+            app.shell.footer_viewport.cursor = .{ .row = 12, .col = 3 };
+            app.terminal_input_runtime.terminal_theme_monitor.start();
+            app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+            app.terminal_input_runtime.terminal_launch_cursor.noteAsked(io_mod.milliTimestamp());
+
+            switch (surface) {
+                .command_approval => {
+                    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "shell.run echo hi",
+                    }));
+                },
+                .file_approval => {
+                    try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                        .label = "edit src/main.zig",
+                        .file = .{
+                            .kind = .edit,
+                            .intent = .mutation,
+                            .preview = .{
+                                .path = "note.txt",
+                                .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                                .additions = 1,
+                                .deletions = 0,
+                                .truncated = false,
+                            },
+                            .scope = .workspace_files,
+                        },
+                    }));
+                },
+                .question => {
+                    const options = [_]types.QuestionOption{
+                        .{ .label = "Yes", .description = "" },
+                        .{ .label = "No", .description = "" },
+                    };
+                    const entries = [_]types.QuestionBatchEntry{
+                        .{ .question = "Proceed?", .options = &options },
+                    };
+                    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+                },
+            }
+            app.shell.render_requests.request(.modal);
+            try flushFrameForTest(&app);
+
+            switch (shape) {
+                .lone_esc_before_da1_then_quiet => {
+                    // Lone ESC held by launch probe, drained at DA1 fence, then quiet-flushed:
+                    // must remain untrusted so it never cancels the open decision prompt.
+                    for ("\x1b\x1b[?62;22;52c") |byte| try App.loopHandleByte(&app, byte);
+                    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+                    try InputAppRuntime.routeQuietTerminalAction(
+                        &app,
+                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                        input_escape_timeout_ms,
+                        input_limits,
+                        max_prompt_history,
+                    );
+                },
+                .esc_before_da1_then_cpr_tail => {
+                    // Split launch CPR around DA1: ESC before DA1 -> quiet flush -> `[21;1R`
+                    // after DA1 must never turn into trusted approval/question digits.
+                    for ("\x1b\x1b[?62;22;52c") |byte| try App.loopHandleByte(&app, byte);
+                    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+                    try InputAppRuntime.routeQuietTerminalAction(
+                        &app,
+                        io_mod.milliTimestamp() + input_escape_timeout_ms + 5,
+                        input_escape_timeout_ms,
+                        input_limits,
+                        max_prompt_history,
+                    );
+                    for ("[21;1R") |byte| try App.loopHandleByte(&app, byte);
+                },
+                .c1_cpr_before_da1 => {
+                    // 8-bit C1 CPR (`0x9B 21;1R`) held by launch probe then drained at DA1
+                    // fence must never become trusted approval/question digits.
+                    for ("\x9b21;1R\x1b[?62;22;52c") |byte| try App.loopHandleByte(&app, byte);
+                    while (App.loopNextCollectedByte(&app)) |deferred| try App.loopHandleByte(&app, deferred);
+                },
+            }
+
+            const trace = try trace_log.read(alloc);
+            defer alloc.free(trace);
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+            switch (surface) {
+                .command_approval, .file_approval => {
+                    try std.testing.expect(app.main_agent.approval_prompt.isActive());
+                },
+                .question => {
+                    try std.testing.expect(app.main_agent.question_prompt.isActive());
+                },
+            }
+        }
     }
 }
 
