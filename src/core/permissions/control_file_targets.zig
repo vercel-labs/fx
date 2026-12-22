@@ -155,20 +155,51 @@ const guidance_folders = [_][]const u8{ "skills", "mods" };
 /// In auto mode a change to one goes to the automatic review even when the file is new or in the workspace, so text
 /// that would steer later sessions is checked first (`tool_admission.zig`). The three forms `classify` reads count
 /// here too. A location fx cannot resolve counts, so the review checks it (`RULES.md` R4.2).
+/// `absolute` resolved as `pathing.resolveAbsoluteCreateTargetPath` resolves a target, with the part that exists
+/// written as the file system stores it (`io.onDiskPathAlloc`), so two spellings of one of fx's folders, such as
+/// through a firmlink or in another Unicode form, resolve to the same text. Every control place resolves this way, and
+/// so does a target's folder (`storedSpelling`). The result lives in `arena`.
+pub fn resolveStored(arena: std.mem.Allocator, absolute: []const u8) anyerror![]const u8 {
+    const resolved = try pathing.resolveAbsoluteCreateTargetPath(arena, absolute);
+    return io_mod.onDiskPathAlloc(arena, resolved);
+}
+
+/// `target`, a canonical path from the resolver, with its folder written as the file system stores it
+/// (`resolveStored`), or null when that is the same text or the folder
+/// does not resolve. On macOS a folder opens through a firmlink, such as `/System/Volumes/Data/Users` for `/Users`,
+/// and with a non-ASCII name in another Unicode form; fx's own folders resolve to the stored spelling, so the target's
+/// folder must too. The name stays as written, so a symlink as the last part keeps the name the checks read.
+pub fn storedSpelling(arena: std.mem.Allocator, target: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const folder = std.Io.Dir.path.dirname(target) orelse return null;
+    const resolved = resolveStored(arena, folder) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    const stored = try std.Io.Dir.path.join(arena, &.{ resolved, std.Io.Dir.path.basename(target) });
+    if (std.mem.eql(u8, stored, target)) return null;
+    return stored;
+}
+
 pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []const u8) !bool {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const folder = (try fxFolder(arena)) orelse return false;
     if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
+    // fx's guidance places resolve to the stored spelling (`resolveStored`), so the target counts in its stored
+    // spelling too, against every place, a symlinked guidance file's destination included.
+    const stored = try storedSpelling(arena, target);
     if (isGuidancePlace(folder.resolved, target)) return true;
+    if (stored) |path| if (isGuidancePlace(folder.resolved, path)) return true;
     for (guidance_files) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
-        .resolved => |path| if (name_fold.eql(path, target)) return true,
+        .resolved => |path| if (name_fold.eql(path, target) or
+            (if (stored) |other| name_fold.eql(path, other) else false)) return true,
         .nothing => {},
         .unchecked => return true,
     };
     for (guidance_folders) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
-        .resolved => |path| if (name_fold.isInside(path, target)) return true,
+        .resolved => |path| if (name_fold.isInside(path, target) or
+            (if (stored) |other| name_fold.isInside(path, other) else false)) return true,
         .nothing => {},
         .unchecked => return true,
     };
@@ -226,7 +257,7 @@ fn resolveUnder(arena: std.mem.Allocator, base: []const u8, parts: []const []con
 /// `path` resolved as the file tools resolve a target. Out of memory is returned: an unresolved path would not name
 /// a target that resolves through a symlink, so the change would pass.
 fn resolve(arena: std.mem.Allocator, path: []const u8) !Resolution {
-    const value = pathing.resolveAbsoluteCreateTargetPath(arena, path) catch |err| {
+    const value = resolveStored(arena, path) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (pathing.nothingCanBeThere(err)) return .nothing;
         return .{ .unchecked = try blockedFolder(arena, path) };
@@ -361,7 +392,7 @@ const FxFolder = struct { raw: []const u8, resolved: []const u8 };
 fn fxFolder(arena: std.mem.Allocator) !?FxFolder {
     const home = io_mod.homeDir() orelse return null;
     const raw = (try profile_paths.activeRoot(arena, home)) orelse return null;
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, raw) catch |err| switch (err) {
+    const resolved = resolveStored(arena, raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => raw,
     };
@@ -543,7 +574,7 @@ fn displayTarget(arena: std.mem.Allocator, target: []const u8) ![]const u8 {
         if (name_fold.restInside(root, target)) |rest| return arena.print("{s}/{s}", .{ profile_paths.displayRoot(), rest });
     }
     const home = io_mod.homeDir() orelse return target;
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena, home) catch |err| switch (err) {
+    const resolved = resolveStored(arena, home) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => home,
     };
