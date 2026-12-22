@@ -21,6 +21,7 @@ const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const name_fold = @import("../shared/name_fold.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
@@ -117,11 +118,12 @@ const bash_user_files_src = [_][]const u8{ ".bash_profile", ".bash_login", ".pro
 const bash_system_files_src = [_][]const u8{ "/etc/profile", "/etc/bash.bashrc", "/etc/bashrc" };
 
 /// Whether `name`, one path component, names a startup file that bash or zsh reads from a user's home folder or
-/// ZDOTDIR. Names compare without case, because on macOS a name that differs only in case is the same file. File
-/// tools use it to keep changes to these files on the automatic review path (`tool_admission.zig`).
+/// ZDOTDIR. Names compare as `name_fold.eql` compares them, because on macOS a name that differs in case, or in a
+/// letter APFS reads as an ASCII one, is the same file. File tools use it to keep changes to these files on the
+/// automatic review path (`tool_admission.zig`).
 pub fn isUserStartupFileName(name: []const u8) bool {
     for (zsh_user_files_src ++ bash_user_files_src) |file| {
-        if (std.ascii.eqlIgnoreCase(name, file)) return true;
+        if (name_fold.eql(name, file)) return true;
     }
     return false;
 }
@@ -952,9 +954,9 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
     var environment = if (request.environ) |given| try given.clone(scratch) else try io_mod.cloneEnvironMap(scratch);
     child_env.removeBridgeNames(&environment, .{ .identity = experiments.on(.child_cooperation) });
 
-    // The capture runs an interactive login shell. Without its own session
-    // it would share fx's controlling terminal, stop on job control, and its
-    // startup files could write over the fx interface.
+    // The capture runs a login shell (interactive for zsh, non-interactive for
+    // bash). Without its own session it would share fx's controlling terminal,
+    // stop on job control, and its startup files could write over the fx interface.
     var session = command_runner.spawnDetachedSession(
         scratch,
         invocation.argv(),
@@ -998,6 +1000,20 @@ fn captureWithShellChecked(request: CaptureRequest) !CaptureOutcome {
             return .{ .failed = .incomplete };
         },
     };
+    if (environment.get("PATH")) |inherited| {
+        if (generation.environ.get("PATH")) |captured| {
+            if (try shell_resolver.restoredPathForReset(scratch, inherited, captured)) |restored| {
+                defer scratch.free(restored);
+                const captured_bytes = captured.len;
+                try generation.environ.put("PATH", restored);
+                debug_trace.logf(
+                    "core",
+                    "shell snapshot path restored inherited_bytes={d} captured_bytes={d} restored_bytes={d}",
+                    .{ inherited.len, captured_bytes, restored.len },
+                );
+            }
+        }
+    }
     debug_trace.logf("core", "shell snapshot capture payload parsed env_entries={d} names={d} replay_bytes={d}", .{
         generation.environ.count(),
         generation.names.count(),
@@ -1676,6 +1692,10 @@ const TestFile = struct { path: []const u8, data: []const u8 };
 /// gets a `.bash_profile` that sources it. The caller destroys the returned
 /// generation.
 fn captureRealShell(shell_path: []const u8, files: []const TestFile) !*Generation {
+    return captureRealShellWithPath(shell_path, "/usr/bin:/bin", files);
+}
+
+fn captureRealShellWithPath(shell_path: []const u8, inherited_path: []const u8, files: []const TestFile) !*Generation {
     std.Io.Dir.accessAbsolute(io_mod.getIo(), shell_path, .{}) catch return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1694,7 +1714,7 @@ fn captureRealShell(shell_path: []const u8, files: []const TestFile) !*Generatio
     var environ = Environ.Map.init(scratch);
     try environ.put("HOME", home);
     try environ.put("ZDOTDIR", home);
-    try environ.put("PATH", "/usr/bin:/bin");
+    try environ.put("PATH", inherited_path);
     try environ.put("TERM", "dumb");
 
     const outcome = captureWithShell(.{ .shell_path = shell_path, .cwd = home, .environ = &environ });
@@ -1761,6 +1781,46 @@ test "snapshot capture reads a real bash login shell" {
             "alias fxll='echo alias-ok'\n" ++
             "fx_snapshot_function() { echo function-ok; }\n",
     );
+}
+
+test "snapshot capture restores inherited PATH only on exact system reset" {
+    if (comptime !isSupported()) return error.SkipZigTest;
+    const inherited = "/opt/fx-venv/bin:/go/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin";
+    const reset_script = "export PATH=\"" ++ shell_resolver.system_root_default_path ++ "\"\n";
+    for ([_][]const u8{ "/bin/bash", "/bin/zsh" }) |shell_path| {
+        const rc = if (std.mem.endsWith(u8, shell_path, "bash")) ".bash_profile" else ".zshrc";
+        const reset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = reset_script }});
+        defer reset_gen.destroy();
+        const restored = reset_gen.environ.get("PATH").?;
+        try testing.expect(std.mem.startsWith(u8, restored, "/opt/fx-venv/bin:/go/bin:/usr/local/go/bin:"));
+
+        const switched_gen = try captureRealShellWithPath(
+            shell_path,
+            inherited,
+            &.{.{ .path = rc, .data = "export PATH=\"/opt/fx-base/bin:/usr/bin:/bin\"\n" }},
+        );
+        defer switched_gen.destroy();
+        try testing.expectEqualStrings("/opt/fx-base/bin:/usr/bin:/bin", switched_gen.environ.get("PATH").?);
+
+        const unset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = "unset PATH\n" }});
+        defer unset_gen.destroy();
+        try testing.expectEqual(@as(?[]const u8, null), unset_gen.environ.get("PATH"));
+    }
+}
+
+test "snapshot capture restores inherited PATH on user default reset without re-injecting sbin" {
+    if (comptime !isSupported()) return error.SkipZigTest;
+    const inherited = "/opt/fx-venv/bin:/usr/local/sbin://sbin:/usr/bin/../sbin:/proc//self/cwd:/usr/local/bin:/usr/bin:/bin";
+    const reset_script = "export PATH=\"" ++ shell_resolver.system_user_default_path ++ "\"\n";
+    for ([_][]const u8{ "/bin/bash", "/bin/zsh" }) |shell_path| {
+        const rc = if (std.mem.endsWith(u8, shell_path, "bash")) ".bash_profile" else ".zshrc";
+        const reset_gen = try captureRealShellWithPath(shell_path, inherited, &.{.{ .path = rc, .data = reset_script }});
+        defer reset_gen.destroy();
+        try testing.expectEqualStrings(
+            "/opt/fx-venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games",
+            reset_gen.environ.get("PATH").?,
+        );
+    }
 }
 
 // A wrapper such as Socket Firewall's `pnpm` calls a helper whose name starts
