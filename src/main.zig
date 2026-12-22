@@ -4692,6 +4692,7 @@ const App = struct {
             _ = self.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate();
             return;
         }
+        self.terminal_input_runtime.terminal_theme_monitor.pollSystemAppearance();
 
         if (self.sessionPickerOpenHoldsTheme()) {
             self.terminal_input_runtime.terminal_theme_monitor.holdSettledUpdate("session_picker_open");
