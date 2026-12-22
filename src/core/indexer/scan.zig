@@ -40,24 +40,28 @@ pub const FileFilter = struct {
     matches: *const fn (context: ?*const anyopaque, relative_path: []const u8) bool,
 };
 
-/// Test-only clock override for `stop_at_ns` checks so deadline tests advance
-/// time deterministically without wall-clock bounds.
-var test_stop_clock: ?*const fn () i64 = null;
+/// Test-only per-scan clock override for `Options.stop_at_ns` checks so
+/// deadline tests advance time deterministically without wall-clock bounds or
+/// process-global state. Compiled to a zero-sized `void` outside test builds.
+pub const StopClock = if (builtin.is_test) struct {
+    context: *anyopaque,
+    now_ns: *const fn (context: *anyopaque) i64,
 
-/// Current monotonic timestamp in nanoseconds for `Options.stop_at_ns`
-/// comparisons and callers deriving `stop_at_ns` from the same clock.
-pub fn nowForStopCheck() i64 {
+    pub fn now(self: @This()) i64 {
+        return self.now_ns(self.context);
+    }
+} else void;
+
+const OptionalStopClock = if (builtin.is_test) ?StopClock else void;
+const default_stop_clock: OptionalStopClock = if (builtin.is_test) null else {};
+
+/// Current real-clock timestamp in nanoseconds (via `tree_mod.nowNs()`) for
+/// `Options.stop_at_ns` comparisons, using `clock` when provided in tests.
+fn nowForStopCheck(clock: OptionalStopClock) i64 {
     if (comptime builtin.is_test) {
-        if (test_stop_clock) |clock| return clock();
+        if (clock) |override| return override.now();
     }
     return tree_mod.nowNs();
-}
-
-pub fn setStopClockForTest(clock: ?*const fn () i64) ?*const fn () i64 {
-    comptime std.debug.assert(builtin.is_test);
-    const prev = test_stop_clock;
-    test_stop_clock = clock;
-    return prev;
 }
 
 pub const Options = struct {
@@ -88,6 +92,9 @@ pub const Options = struct {
     /// `error.Canceled`, as when its stop flag is raised. The workers check
     /// it themselves, so it holds however busy the caller's threads are.
     stop_at_ns: ?i64 = null,
+    /// Optional per-scan test-only clock override for `stop_at_ns` checks.
+    /// Zero-sized and ignored outside test builds.
+    stop_clock: OptionalStopClock = default_stop_clock,
 };
 
 pub const Result = struct {
@@ -225,6 +232,7 @@ const Shared = struct {
     rules: *const Rules,
     stop: ?*const std.atomic.Value(bool),
     stop_at_ns: ?i64 = null,
+    stop_clock: OptionalStopClock = default_stop_clock,
     file_filter: ?FileFilter = null,
     max_depth: ?usize = null,
     collect_limit: usize,
@@ -269,7 +277,7 @@ const Shared = struct {
         if (self.expired.load(.acquire)) return true;
         // A clock read on every entry would cost more than the entry.
         if (self.checks.fetchAdd(1, .monotonic) % 64 != 0) return false;
-        if (nowForStopCheck() < at) return false;
+        if (nowForStopCheck(self.stop_clock) < at) return false;
         self.expired.store(true, .release);
         return true;
     }
@@ -280,7 +288,7 @@ const Shared = struct {
         if (self.stop) |flag| if (flag.load(.acquire)) return true;
         const at = self.stop_at_ns orelse return false;
         if (self.expired.load(.acquire)) return true;
-        if (nowForStopCheck() < at) return false;
+        if (nowForStopCheck(self.stop_clock) < at) return false;
         self.expired.store(true, .release);
         return true;
     }
@@ -345,7 +353,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
 
     if (options.max_depth == 0) {
         if (stop) |flag| if (flag.load(.acquire)) return error.Canceled;
-        if (options.stop_at_ns) |at| if (nowForStopCheck() >= at) return error.Canceled;
+        if (options.stop_at_ns) |at| if (nowForStopCheck(options.stop_clock) >= at) return error.Canceled;
         const skipped_names = try dupeStrings(arena, options.skipped_names);
         const root_copy = try arena.dupe(u8, root);
         return .{
@@ -386,6 +394,7 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         .rules = &rules,
         .stop = stop,
         .stop_at_ns = options.stop_at_ns,
+        .stop_clock = options.stop_clock,
         .file_filter = options.file_filter,
         .max_depth = options.max_depth,
         .collect_limit = std.math.mul(usize, options.candidate_cap, collect_factor) catch std.math.maxInt(usize),
@@ -1497,6 +1506,140 @@ test "scan caps, skips overlong paths, cancels and is the same with one worker o
     // A stop time already past cancels the same way, with no flag.
     try std.testing.expectError(error.Canceled, scan(std.testing.allocator, root, .{ .stop_at_ns = tree_mod.nowNs() - 1 }, null));
     try std.testing.expectError(error.RootUnavailable, scan(std.testing.allocator, try std.Io.Dir.path.join(arena, &.{ root, "missing" }), .{}, null));
+}
+
+test "between-phase stop checks cancel a scan whose deadline passes after the directory walk" {
+    const ThresholdClock = struct {
+        reads: std.atomic.Value(u32) = .init(0),
+        expire_at_read: u32,
+        const base_ns: i64 = 1_000_000_000_000;
+
+        fn nowNs(raw: *anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const call = self.reads.fetchAdd(1, .acq_rel);
+            return if (call >= self.expire_at_read) base_ns + 1 else base_ns;
+        }
+
+        fn hook(self: *@This()) StopClock {
+            return .{ .context = self, .now_ns = nowNs };
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    // Three folders with < 64 total entries so the walk reads the clock once
+    // (on check 0) and the remaining reads are exclusively the between-phase
+    // `shared.canceledNow()` checks: post-walk, per-listing assemble, post-
+    // assemble, and post-sort.
+    try tree.file("a/one.txt", "1");
+    try tree.file("b/two.txt", "2");
+
+    var baseline_clock: ThresholdClock = .{ .expire_at_read = std.math.maxInt(u32) };
+    var baseline = try scan(std.testing.allocator, tree.root, .{
+        .max_workers = 1,
+        .stop_at_ns = ThresholdClock.base_ns + 1,
+        .stop_clock = baseline_clock.hook(),
+    }, null);
+    defer baseline.deinit();
+    try std.testing.expectEqual(@as(usize, 2), testFileCount(baseline.tree.entries));
+    // 1 walk check + 1 post-walk + 3 assemble listings + 1 post-assemble + 1 post-sort = 7.
+    const total_reads = baseline_clock.reads.load(.acquire);
+    try std.testing.expectEqual(@as(u32, 7), total_reads);
+
+    // Crossing `stop_at_ns` on every post-walk check (reads 1..total_reads-1)
+    // must cancel the scan right at that check.
+    for (1..total_reads) |expire_on| {
+        var clock: ThresholdClock = .{ .expire_at_read = @intCast(expire_on) };
+        try std.testing.expectError(error.Canceled, scan(std.testing.allocator, tree.root, .{
+            .max_workers = 1,
+            .stop_at_ns = ThresholdClock.base_ns + 1,
+            .stop_clock = clock.hook(),
+        }, null));
+        try std.testing.expectEqual(@as(u32, @intCast(expire_on + 1)), clock.reads.load(.acquire));
+    }
+}
+
+test "per-scan stop clocks stay isolated across concurrent scans" {
+    const FixedClock = struct {
+        value_ns: i64,
+        reads: std.atomic.Value(u32) = .init(0),
+
+        fn nowNs(raw: *anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.reads.fetchAdd(1, .acq_rel);
+            return self.value_ns;
+        }
+
+        fn hook(self: *@This()) StopClock {
+            return .{ .context = self, .now_ns = nowNs };
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    try tree.file("sub/file.txt", "ok");
+
+    var live_clock: FixedClock = .{ .value_ns = 1_000_000_000_000 };
+    var expired_clock: FixedClock = .{ .value_ns = 2_000_000_000_000 };
+    const stop_at_ns: i64 = 1_500_000_000_000;
+
+    const Runner = struct {
+        root: []const u8,
+        stop_at_ns: i64,
+        clock: StopClock,
+        expect_cancel: bool,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            for (0..16) |_| {
+                const res = scan(std.testing.allocator, self.root, .{
+                    .max_workers = 2,
+                    .stop_at_ns = self.stop_at_ns,
+                    .stop_clock = self.clock,
+                }, null);
+                if (self.expect_cancel) {
+                    if (res) |*ok| {
+                        var owned = ok.*;
+                        owned.deinit();
+                        self.failed.store(true, .release);
+                        return;
+                    } else |err| if (err != error.Canceled) {
+                        self.failed.store(true, .release);
+                        return;
+                    }
+                } else {
+                    if (res) |*ok| {
+                        var owned = ok.*;
+                        defer owned.deinit();
+                        if (testFileCount(owned.tree.entries) != 1) {
+                            self.failed.store(true, .release);
+                            return;
+                        }
+                    } else |_| {
+                        self.failed.store(true, .release);
+                        return;
+                    }
+                }
+            }
+        }
+    };
+
+    var live: Runner = .{ .root = tree.root, .stop_at_ns = stop_at_ns, .clock = live_clock.hook(), .expect_cancel = false };
+    var expired: Runner = .{ .root = tree.root, .stop_at_ns = stop_at_ns, .clock = expired_clock.hook(), .expect_cancel = true };
+    const t1 = try std.Thread.spawn(.{}, Runner.run, .{&live});
+    const t2 = try std.Thread.spawn(.{}, Runner.run, .{&expired});
+    t1.join();
+    t2.join();
+    try std.testing.expect(!live.failed.load(.acquire));
+    try std.testing.expect(!expired.failed.load(.acquire));
+    try std.testing.expect(live_clock.reads.load(.acquire) >= 16);
+    try std.testing.expect(expired_clock.reads.load(.acquire) >= 16);
 }
 
 test "repository scan reports an unusable index as incomplete and keeps untracked files" {

@@ -21,6 +21,7 @@ const Allocator = std.mem.Allocator;
 pub const Kind = scan_mod.Kind;
 pub const Entry = scan_mod.Entry;
 pub const FileFilter = scan_mod.FileFilter;
+pub const StopClock = scan_mod.StopClock;
 pub const ScanResult = scan_mod.Result;
 pub const ScanError = scan_mod.Error;
 pub const ImmediateOptions = scan_mod.ImmediateOptions;
@@ -39,8 +40,6 @@ pub const parseConfigBool = git_config.parseBool;
 /// matches and `options.skipped_names`. See `scan.zig` for the rules. `alloc`
 /// must be safe to use from several threads.
 pub const scan = scan_mod.scan;
-pub const nowForStopCheck = scan_mod.nowForStopCheck;
-pub const setStopClockForTest = scan_mod.setStopClockForTest;
 pub const listImmediateFiles = scan_mod.listImmediateFiles;
 
 pub const Tree = tree_mod.Tree;

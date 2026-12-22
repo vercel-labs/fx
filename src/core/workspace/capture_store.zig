@@ -1917,6 +1917,9 @@ const UntrackedListing = union(enum) {
     cancelled,
 };
 
+const OptionalStopClock = if (builtin.is_test) ?indexer.StopClock else void;
+const default_stop_clock: OptionalStopClock = if (builtin.is_test) null else {};
+
 /// Untracked paths relative to the worktree root, outside `skip_folder`: the
 /// native indexer's listing, or git's when the indexer cannot list exactly
 /// what git would. Both stop at `limits`' deadline and at its cancel flag.
@@ -1931,12 +1934,26 @@ fn listUntracked(
     tracked: *const std.StringHashMapUnmanaged(Staged),
     outcome: *Outcome,
 ) Allocator.Error!UntrackedListing {
+    return listUntrackedWithStopClock(arena, scan_allocator, ready, facts, skip_folder, limits, tracked, outcome, default_stop_clock);
+}
+
+fn listUntrackedWithStopClock(
+    arena: Allocator,
+    scan_allocator: Allocator,
+    ready: safe_git.Ready,
+    facts: safe_git.RepositoryFacts,
+    skip_folder: ?[]const u8,
+    limits: safe_git.Limits,
+    tracked: *const std.StringHashMapUnmanaged(Staged),
+    outcome: *Outcome,
+    stop_clock: OptionalStopClock,
+) Allocator.Error!UntrackedListing {
     const io = io_mod.getIo();
     const deadline = limits.deadline.?;
     if (pastDeadline(io, deadline)) return .stopped;
     // The indexer skips folders only outside a repository, so git lists
     // when a folder must be skipped; it never enters that folder.
-    if (skip_folder == null) if (try listWithIndexer(arena, scan_allocator, facts, deadline, limits.cancel, tracked)) |listing| {
+    if (skip_folder == null) if (try listWithIndexer(arena, scan_allocator, facts, deadline, limits.cancel, tracked, stop_clock)) |listing| {
         if (listing == .listed) outcome.listing = .indexer;
         return listing;
     };
@@ -1957,6 +1974,7 @@ fn listWithIndexer(
     deadline: std.Io.Clock.Timestamp,
     cancel: ?*const std.atomic.Value(bool),
     tracked: *const std.StringHashMapUnmanaged(Staged),
+    stop_clock: OptionalStopClock,
 ) Allocator.Error!?UntrackedListing {
     const io = io_mod.getIo();
     // Where git compares paths without case, a case-only rename shows up as
@@ -1970,8 +1988,12 @@ fn listWithIndexer(
     // raised a flag at the deadline could wake late while the scan holds
     // every core, as it did on Linux.
     const remaining_ns = std.Io.Clock.Timestamp.now(io, deadline.clock).durationTo(deadline).raw.toNanoseconds();
-    const stop_at_ns: i64 = @intCast(std.math.clamp(@as(i128, indexer.nowForStopCheck()) + remaining_ns, std.math.minInt(i64), std.math.maxInt(i64)));
-    var result = indexer.scan(scan_allocator, facts.work_tree, .{ .candidate_cap = max_listed_paths, .stop_at_ns = stop_at_ns }, cancel) catch |err| switch (err) {
+    const now_ns: i128 = if (comptime builtin.is_test)
+        if (stop_clock) |clock| clock.now() else io_mod.nanoTimestamp()
+    else
+        io_mod.nanoTimestamp();
+    const stop_at_ns: i64 = @intCast(std.math.clamp(now_ns + remaining_ns, std.math.minInt(i64), std.math.maxInt(i64)));
+    var result = indexer.scan(scan_allocator, facts.work_tree, .{ .candidate_cap = max_listed_paths, .stop_at_ns = stop_at_ns, .stop_clock = stop_clock }, cancel) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => {
             if (cancel) |flag| if (flag.load(.acquire)) return .cancelled;
@@ -4822,24 +4844,24 @@ test "capture store: a cancel during the untracked listing reports cancelled, no
 
 test "capture store: a running untracked scan is ended at the deadline by its stop time" {
     const SteppingStopClock = struct {
-        var reads: std.atomic.Value(u32) = .init(0);
-        var step_ns: std.atomic.Value(i64) = .init(0);
+        reads: std.atomic.Value(u32) = .init(0),
+        step_ns: i64,
         const base_ns: i64 = 1_000_000_000_000;
 
-        fn reset(per_read_step_ns: i64) void {
-            reads.store(0, .seq_cst);
-            step_ns.store(per_read_step_ns, .seq_cst);
-        }
-
-        fn now() i64 {
+        fn nowNs(raw: *anyopaque) i64 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
             // Call 0 is `listWithIndexer` deriving `stop_at_ns = base + remaining_ns`;
             // later calls come from `indexer.scan`'s stop-time checks while walking.
-            const call = reads.fetchAdd(1, .acq_rel);
-            return base_ns + @as(i64, call) * step_ns.load(.acquire);
+            const call = self.reads.fetchAdd(1, .acq_rel);
+            return base_ns + @as(i64, call) * self.step_ns;
         }
 
-        fn scanReads() u32 {
-            const total = reads.load(.acquire);
+        fn hook(self: *@This()) indexer.StopClock {
+            return .{ .context = self, .now_ns = nowNs };
+        }
+
+        fn scanReads(self: *const @This()) u32 {
+            const total = self.reads.load(.acquire);
             return if (total > 0) total - 1 else 0;
         }
     };
@@ -4870,30 +4892,28 @@ test "capture store: a running untracked scan is ended at the deadline by its st
     };
     var tracked: std.StringHashMapUnmanaged(Staged) = .empty;
 
-    const prev_clock = indexer.setStopClockForTest(SteppingStopClock.now);
-    defer _ = indexer.setStopClockForTest(prev_clock);
-
     // With time left (stationary clock), the indexer lists every file and
     // checks its stop time across the whole walk.
-    SteppingStopClock.reset(0);
+    var full_clock: SteppingStopClock = .{ .step_ns = 0 };
     var full_outcome: Outcome = .{ .status = .complete };
     const later: std.Io.Clock.Timestamp = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(60_000) });
-    const listed = try listUntracked(repos.arena, testing.allocator, ready, facts, null, .{ .deadline = later }, &tracked, &full_outcome);
+    const listed = try listUntrackedWithStopClock(repos.arena, testing.allocator, ready, facts, null, .{ .deadline = later }, &tracked, &full_outcome, full_clock.hook());
     try testing.expectEqual(file_count, listed.listed.files.len);
     try testing.expectEqual(@as(?Listing, .indexer), full_outcome.listing);
-    const full_reads = SteppingStopClock.scanReads();
+    const full_reads = full_clock.scanReads();
     try testing.expect(full_reads >= 64);
 
     // A deadline that passes while the scan runs: each stop-time check advances
-    // the clock by 6 s against a 60 s budget, so the scan passes 9 checks while
-    // walking entries and hits `stop_at_ns` on the 10th/11th check. Without the
-    // in-walk stop check, the 6 non-walk checks only reach 36 s < 60 s and the
-    // scan finishes and returns `.listed`.
-    SteppingStopClock.reset(6 * std.time.ns_per_s);
+    // the clock by 4 s against a 60 s budget, so the scan passes ~14 checks
+    // while walking entries and hits `stop_at_ns` on check 15 (leaving >20 s of
+    // jitter headroom above `>= 10` and >16 checks below `full_reads / 2`).
+    // Without the in-walk stop check, the 6 non-walk checks only reach
+    // 24 s < 60 s and the scan finishes and returns `.listed`.
+    var stop_clock: SteppingStopClock = .{ .step_ns = 4 * std.time.ns_per_s };
     var outcome: Outcome = .{ .status = .complete };
     const deadline: std.Io.Clock.Timestamp = .fromNow(testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(60_000) });
-    const stopped = try listUntracked(repos.arena, testing.allocator, ready, facts, null, .{ .deadline = deadline }, &tracked, &outcome);
-    const stopped_reads = SteppingStopClock.scanReads();
+    const stopped = try listUntrackedWithStopClock(repos.arena, testing.allocator, ready, facts, null, .{ .deadline = deadline }, &tracked, &outcome, stop_clock.hook());
+    const stopped_reads = stop_clock.scanReads();
     // `select` reports this as `untracked_timeout`.
     try testing.expect(stopped == .stopped);
     try testing.expect(outcome.listing == null);
