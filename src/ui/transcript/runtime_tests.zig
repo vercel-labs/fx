@@ -16246,3 +16246,852 @@ test "compact tool group spec: paint frame clears stale normal buffer recovery s
     try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
     try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
 }
+
+test "empty view replay stays behind live view on footer height change" {
+    const alloc = std.testing.allocator;
+    const committed_flow = "row-00\nrow-01\nrow-02\nrow-03\n";
+    const target_flow = committed_flow ++ "row-04\nrow-05\nrow-06\nrow-07\nrow-08\nrow-09\n";
+    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+    runtime.transcript_commit_state.stable.total_visual_rows = 4;
+
+    var source = try testSource(alloc, target_flow, 20);
+    defer source.deinit(alloc);
+    runtime.layout = transcriptTestLayout(20, 8, 3);
+    var metrics: Metrics = .{};
+    var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(alloc, &metrics, &source, .{ .top = 1, .bottom = 3 }, true);
+    defer prepared.deinit(alloc);
+
+    const facts = runtime.planTranscriptScrollForFrame(&prepared, true, false);
+    try std.testing.expect(facts.geometry_rebase);
+    try std.testing.expectEqual(@as(u32, 3), facts.semantic_rows);
+    try std.testing.expectEqual(@as(u32, 0), facts.semantic_progress_rows);
+    try std.testing.expect(!facts.recovery_tracks_semantic_progress);
+    try std.testing.expect(facts.history_behind_live_view);
+
+    var plan = testPaintPlan(&runtime, prepared.selection);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, facts.planned_rows);
+    var transition = try runtime.finalizeTranscriptTransitionForFrame(
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+        true,
+        false,
+    );
+    defer transition.deinit(alloc);
+    try std.testing.expectEqual(render_engine.frame_scroll_plan.FrameDocumentAppendClear{ .rows = 3 }, transition.document_append.clear);
+    runtime.consumeTranscriptTransition(alloc, &transition, .{
+        .bytes_written = 1,
+        .changed_cells = 1,
+        .full_repaint = true,
+        .terminal_scroll_rows_committed = 1,
+        .document_append_committed = false,
+        .committed_cursor_row = 1,
+        .committed_cursor_col = 1,
+        .shadow_state = .terminal_partial_write,
+        .cut = scrollCutForTest(),
+        .next_invalidation = .empty(),
+    });
+    const receipt = runtime.transcript_commit_state.recovering;
+    try std.testing.expectEqual(@as(u32, 4), receipt.accepted_visual_offset);
+    try std.testing.expectEqual(@as(u32, 0), receipt.remaining_semantic_progress_rows);
+    try std.testing.expect(!receipt.tracks_semantic_progress);
+    try std.testing.expect(receipt.history_behind_live_view);
+}
+
+test "empty view replay requires compatible range across displaced catchup and recovery" {
+    const alloc = std.testing.allocator;
+    const committed_flow = "row-00\nrow-01\nrow-02\nrow-03\n";
+    const target_flow = committed_flow ++ "row-04\nrow-05\nrow-06\nrow-07\nrow-08\nrow-09\n";
+
+    // Positive control: displaced footer history replay succeeds when layout matches.
+    {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        runtime.layout = transcriptTestLayout(20, 8, 3);
+        var metrics: Metrics = .{};
+        var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(alloc, &metrics, &source, .{ .top = 1, .bottom = 3 }, true);
+        defer prepared.deinit(alloc);
+        const facts = runtime.planTranscriptScrollForFrame(&prepared, true, true);
+        try std.testing.expect(facts.semantic_rows > 0);
+        try std.testing.expectEqual(@as(u16, 3), facts.planned_rows);
+    }
+
+    // Displaced footer history replay with empty view and layout mismatch.
+    {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        runtime.committed_frame_layout.layout_id +%= 1;
+
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        runtime.layout = transcriptTestLayout(20, 8, 3);
+        var metrics: Metrics = .{};
+        var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(alloc, &metrics, &source, .{ .top = 1, .bottom = 3 }, true);
+        defer prepared.deinit(alloc);
+        const facts = runtime.planTranscriptScrollForFrame(&prepared, true, true);
+        try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+        try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
+
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            true,
+            true,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(transition.history_catchup_pending);
+        try std.testing.expect(transition.history_settle_pending);
+    }
+
+    // history_catchup_pending and normal_buffer_recovery_pending when history == view == total
+    // and layout_id mismatches: frame 1 withholds, keeps live selection (does not stage stale
+    // history projection when clearing recovery), schedules one follow-up frame, and frame 2
+    // settles without spinning.
+    inline for (.{ true, false }) |is_catchup| {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        if (is_catchup) {
+            runtime.transcript_commit_state.stable.history_catchup_pending = true;
+        } else {
+            runtime.transcript_commit_state.stable.normal_buffer_recovery_pending = true;
+        }
+        runtime.committed_frame_layout.layout_id +%= 1;
+
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        const live_start_line = prepared.selection.start_line;
+        const facts = runtime.planTranscriptScroll(&prepared);
+        try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+        try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
+
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            false,
+            false,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(!transition.normal_buffer_recovery_pending);
+        try std.testing.expectEqual(live_start_line, transition.selection.start_line);
+        try std.testing.expect(transition.history_catchup_pending);
+        try std.testing.expect(transition.history_settle_pending);
+
+        runtime.consumeTranscriptTransition(alloc, &transition, .{
+            .bytes_written = 1,
+            .changed_cells = 1,
+            .full_repaint = true,
+            .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+            .document_append_committed = !transition.document_append.isEmpty(),
+            .committed_cursor_row = transition.cursor_row,
+            .committed_cursor_col = transition.cursor_col,
+            .shadow_state = .committed,
+            .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        });
+        try transcript_runtime.paintCommittedViewIntoShadowForTest(&runtime, if (transition.recovery_projection_deferred) transition.visual_offset else null);
+
+        // Frame 2: layout_id now matches, so catch-up runs and clears settle_pending.
+        var source2 = try testSource(alloc, target_flow, 20);
+        defer source2.deinit(alloc);
+        var prepared2 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source2);
+        defer prepared2.deinit(alloc);
+        const facts2 = runtime.planTranscriptScroll(&prepared2);
+        try std.testing.expect(facts2.semantic_rows > 0);
+        var plan2 = testPaintPlan(&runtime, prepared2.selection);
+        const scroll_plan2 = render_engine.frame_scroll_plan.merge(8, 1, 0, facts2.planned_rows);
+        var transition2 = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source2,
+            &prepared2,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan2),
+            &plan2,
+            scroll_plan2,
+            false,
+            false,
+        );
+        defer transition2.deinit(alloc);
+        try std.testing.expect(!transition2.history_settle_pending);
+    }
+
+    // Positive control: catch-up and recovery replay immediately when layout matches.
+    inline for (.{ true, false }) |is_catchup| {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        if (is_catchup) {
+            runtime.transcript_commit_state.stable.history_catchup_pending = true;
+        } else {
+            runtime.transcript_commit_state.stable.normal_buffer_recovery_pending = true;
+        }
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        const facts = runtime.planTranscriptScroll(&prepared);
+        try std.testing.expect(facts.semantic_rows > 0);
+    }
+}
+
+test "empty view replay keeps catchup pending across same-width height change" {
+    const alloc = std.testing.allocator;
+    const committed_flow = "row-00\nrow-01\nrow-02\nrow-03\n";
+    const target_flow = committed_flow ++ "row-04\nrow-05\nrow-06\nrow-07\nrow-08\nrow-09\n";
+    inline for (.{ false, true }) |had_recovery| {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        runtime.transcript_commit_state.stable.normal_buffer_recovery_pending = had_recovery;
+
+        runtime.layout = transcriptTestLayout(20, 7, 3);
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        const live_start_line = prepared.selection.start_line;
+        const facts = runtime.planTranscriptScroll(&prepared);
+        try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+        try std.testing.expect(facts.finality_hold);
+
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(7, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            false,
+            false,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(!transition.normal_buffer_recovery_pending);
+        try std.testing.expectEqual(live_start_line, transition.selection.start_line);
+        try std.testing.expect(transition.history_catchup_pending);
+        try std.testing.expect(transition.history_settle_pending);
+
+        runtime.consumeTranscriptTransition(alloc, &transition, .{
+            .bytes_written = 1,
+            .changed_cells = 1,
+            .full_repaint = true,
+            .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+            .document_append_committed = !transition.document_append.isEmpty(),
+            .committed_cursor_row = transition.cursor_row,
+            .committed_cursor_col = transition.cursor_col,
+            .shadow_state = .committed,
+            .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        });
+        try transcript_runtime.paintCommittedViewIntoShadowForTest(&runtime, if (transition.recovery_projection_deferred) transition.visual_offset else null);
+
+        // Frame 2: terminal_rows is now committed at 7; catch-up replays and stops spinning.
+        var source2 = try testSource(alloc, target_flow, 20);
+        defer source2.deinit(alloc);
+        var prepared2 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source2);
+        defer prepared2.deinit(alloc);
+        const facts2 = runtime.planTranscriptScroll(&prepared2);
+        try std.testing.expect(facts2.semantic_rows > 0);
+        var plan2 = testPaintPlan(&runtime, prepared2.selection);
+        const scroll_plan2 = render_engine.frame_scroll_plan.merge(7, 1, 0, facts2.planned_rows);
+        var transition2 = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source2,
+            &prepared2,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan2),
+            &plan2,
+            scroll_plan2,
+            false,
+            false,
+        );
+        defer transition2.deinit(alloc);
+        try std.testing.expect(!transition2.history_settle_pending);
+    }
+
+    // Persistently unmaterializable frame after commit does not spin.
+    {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+
+        runtime.layout = transcriptTestLayout(20, 7, 3);
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        const facts = runtime.planTranscriptScroll(&prepared);
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(7, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            false,
+            false,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(transition.history_settle_pending);
+        runtime.consumeTranscriptTransition(alloc, &transition, .{
+            .bytes_written = 1,
+            .changed_cells = 1,
+            .full_repaint = true,
+            .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+            .document_append_committed = !transition.document_append.isEmpty(),
+            .committed_cursor_row = transition.cursor_row,
+            .committed_cursor_col = transition.cursor_col,
+            .shadow_state = .committed,
+            .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        });
+        try transcript_runtime.paintCommittedViewIntoShadowForTest(&runtime, if (transition.recovery_projection_deferred) transition.visual_offset else null);
+
+        // While layout already matches, hold catch-up with fill_paused_for_open
+        // (unchanged source, no recovery_rebase, releasable rows remain): must not spin.
+        runtime.full_transcript_open_request = .{
+            .content_revision = runtime.notebook.full_transcript_content_revision,
+            .cols = runtime.layout.cols,
+            .anchor = runtime.full_transcript_page_anchor,
+        };
+        var source2 = try testSource(alloc, target_flow, 20);
+        defer source2.deinit(alloc);
+        var prepared2 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source2);
+        defer prepared2.deinit(alloc);
+        const facts2 = runtime.planTranscriptScroll(&prepared2);
+        try std.testing.expectEqual(@as(u32, 0), facts2.semantic_rows);
+        try std.testing.expect(!facts2.recovery_rebase);
+        var plan2 = testPaintPlan(&runtime, prepared2.selection);
+        const scroll_plan2 = render_engine.frame_scroll_plan.merge(7, 1, 0, facts2.planned_rows);
+        var transition2 = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source2,
+            &prepared2,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan2),
+            &plan2,
+            scroll_plan2,
+            false,
+            false,
+        );
+        defer transition2.deinit(alloc);
+        try std.testing.expect(transition2.history_catchup_pending);
+        try std.testing.expect(!transition2.history_settle_pending);
+    }
+}
+
+test "empty view replay wakes settle frame once finalizing tail unblocks prefix" {
+    const alloc = std.testing.allocator;
+    const committed_flow = "row-00\nrow-01\nrow-02\nrow-03\n";
+    const persistent_flow = committed_flow ++ "row-04\nrow-05\n";
+    const target_flow = persistent_flow ++ "row-06\nrow-07\nrow-08\nrow-09\n";
+    const tail_row_offset: usize = "row-00\nrow-01\nrow-02\n".len;
+    const tail_lines = [_]transcript_blocks.LineProvenance{
+        .unattributed,
+        .unattributed,
+        .unattributed,
+        .{ .entry = .{
+            .entry_id = transcript_store.tail_entry_id,
+            .entry_class = .assistant_turn,
+        } },
+    };
+
+    const AnchorMode = enum { catchup, recovery, plain };
+    inline for (.{ AnchorMode.catchup, AnchorMode.recovery, AnchorMode.plain }) |mode| {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        runtime.transcript_commit_state.stable.retention_identity.lines = try alloc.dupe(
+            transcript_blocks.LineProvenance,
+            &tail_lines,
+        );
+        switch (mode) {
+            .catchup => runtime.transcript_commit_state.stable.history_catchup_pending = true,
+            .recovery => runtime.transcript_commit_state.stable.normal_buffer_recovery_pending = true,
+            .plain => {},
+        }
+        runtime.render_requests.clearReason(.transcript);
+
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        const facts = runtime.planTranscriptScroll(&prepared);
+        try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+        try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
+        try std.testing.expect(!facts.recovery_rebase);
+        try std.testing.expect(!facts.geometry_rebase);
+        try std.testing.expect(facts.finality_hold);
+
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            false,
+            false,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(!transition.normal_buffer_recovery_pending);
+        try std.testing.expect(transition.history_catchup_pending);
+        try std.testing.expect(transition.history_settle_pending);
+
+        runtime.consumeTranscriptTransition(alloc, &transition, .{
+            .bytes_written = 1,
+            .changed_cells = 1,
+            .full_repaint = true,
+            .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+            .document_append_committed = !transition.document_append.isEmpty(),
+            .committed_cursor_row = transition.cursor_row,
+            .committed_cursor_col = transition.cursor_col,
+            .shadow_state = .committed,
+            .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        });
+        try std.testing.expect(runtime.render_requests.hasReason(.transcript));
+        try transcript_runtime.paintCommittedViewIntoShadowForTest(&runtime, if (transition.recovery_projection_deferred) transition.visual_offset else null);
+        runtime.render_requests.clearReason(.transcript);
+
+        var source2 = try testSource(alloc, target_flow, 20);
+        defer source2.deinit(alloc);
+        var prepared2 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source2);
+        defer prepared2.deinit(alloc);
+        const facts2 = runtime.planTranscriptScroll(&prepared2);
+        try std.testing.expectEqual(@as(u32, 2), facts2.semantic_rows);
+        var plan2 = testPaintPlan(&runtime, prepared2.selection);
+        const scroll_plan2 = render_engine.frame_scroll_plan.merge(8, 1, 0, facts2.planned_rows);
+        var transition2 = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source2,
+            &prepared2,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan2),
+            &plan2,
+            scroll_plan2,
+            false,
+            false,
+        );
+        defer transition2.deinit(alloc);
+        try std.testing.expect(!transition2.history_catchup_pending);
+        try std.testing.expect(!transition2.history_settle_pending);
+    }
+
+    // Negative control: an unfinalized tail on a persistent empty view (4, 6, 6)
+    // must not schedule follow-up frames across consecutive commits, whether
+    // finality.tail_start clamps release or is null.
+    inline for (.{ @as(?usize, tail_row_offset), @as(?usize, null) }) |tail_start| {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, persistent_flow, testSelection(6), 6, 1, 1, 1);
+        runtime.transcript_commit_state.stable.history_visual_offset = 4;
+        runtime.transcript_commit_state.stable.total_visual_rows = 6;
+        runtime.transcript_commit_state.stable.history_catchup_pending = true;
+        runtime.transcript_commit_state.stable.retention_identity.lines = try alloc.dupe(
+            transcript_blocks.LineProvenance,
+            &tail_lines,
+        );
+
+        for (0..2) |_| {
+            runtime.render_requests.clearReason(.transcript);
+            var source = try testSource(alloc, persistent_flow, 20);
+            defer source.deinit(alloc);
+            source.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, &tail_lines);
+            source.finality.tail_start = tail_start;
+            var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+            defer prepared.deinit(alloc);
+            try transcript_painter.reprojectPreparedTranscriptForVisualOffset(
+                alloc,
+                runtime.layout,
+                &prepared,
+                .{ .top = 1, .bottom = 4 },
+                6,
+            );
+            const facts = runtime.planTranscriptScroll(&prepared);
+            try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+            try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
+            try std.testing.expect(!facts.recovery_rebase);
+
+            var plan = testPaintPlan(&runtime, prepared.selection);
+            const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, facts.planned_rows);
+            var transition = try runtime.finalizeTranscriptTransitionForFrame(
+                alloc,
+                &source,
+                &prepared,
+                render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+                &plan,
+                scroll_plan,
+                false,
+                false,
+            );
+            defer transition.deinit(alloc);
+            try std.testing.expect(transition.history_catchup_pending);
+            try std.testing.expect(!transition.history_settle_pending);
+
+            runtime.consumeTranscriptTransition(alloc, &transition, .{
+                .bytes_written = 1,
+                .changed_cells = 1,
+                .full_repaint = true,
+                .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+                .document_append_committed = !transition.document_append.isEmpty(),
+                .committed_cursor_row = transition.cursor_row,
+                .committed_cursor_col = transition.cursor_col,
+                .shadow_state = .committed,
+                .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+            });
+            try std.testing.expectEqual(@as(u32, 4), try stableHistoryVisualOffsetForTest(&runtime));
+            try std.testing.expect(!runtime.render_requests.hasReason(.transcript));
+            try transcript_runtime.paintCommittedViewIntoShadowForTest(&runtime, if (transition.recovery_projection_deferred) transition.visual_offset else null);
+        }
+    }
+
+    // Negative control: a folded line at the replay boundary never wakes a
+    // settle frame, neither on no-tail growth nor when a tail disappears.
+    inline for (.{ false, true }) |has_tail| {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        if (has_tail) {
+            try installStableAnchorForTest(&runtime, alloc, persistent_flow, testSelection(6), 6, 1, 1, 1);
+            runtime.transcript_commit_state.stable.history_visual_offset = 4;
+            runtime.transcript_commit_state.stable.total_visual_rows = 6;
+            runtime.transcript_commit_state.stable.history_catchup_pending = true;
+            runtime.transcript_commit_state.stable.retention_identity.lines = try alloc.dupe(
+                transcript_blocks.LineProvenance,
+                &tail_lines,
+            );
+        } else {
+            try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+            runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        }
+        var source = try testSource(alloc, if (has_tail) persistent_flow else target_flow, 20);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        prepared.visible_lines.items[3] = .{ .folded_line = .{ .text = "row-03", .stream = .stdout } };
+        if (has_tail) {
+            try transcript_painter.reprojectPreparedTranscriptForVisualOffset(
+                alloc,
+                runtime.layout,
+                &prepared,
+                .{ .top = 1, .bottom = 4 },
+                6,
+            );
+        }
+        const facts = runtime.planTranscriptScroll(&prepared);
+        try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(8, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            false,
+            false,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(transition.history_catchup_pending);
+        try std.testing.expect(!transition.history_settle_pending);
+    }
+}
+
+test "empty view replay defers settle frame while full transcript open request is pending" {
+    const alloc = std.testing.allocator;
+    const committed_flow = "row-00\nrow-01\nrow-02\nrow-03\n";
+    const target_flow = committed_flow ++ "row-04\nrow-05\nrow-06\nrow-07\nrow-08\nrow-09\n";
+
+    // Frame-1 suppression for same-width height mismatch and displaced footer
+    // geometry rebase while a full-transcript open request is pending, then
+    // resume via cancelPendingFullTranscriptOpen.
+    const Case = enum { height_mismatch, geometry_rebase };
+    inline for (.{ Case.height_mismatch, Case.geometry_rebase }) |case| {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        const rows: u16 = switch (case) {
+            .height_mismatch => 7,
+            .geometry_rebase => 8,
+        };
+        const footer_changed = case == .geometry_rebase;
+        if (case == .geometry_rebase) {
+            runtime.committed_frame_layout.layout_id +%= 1;
+        }
+        runtime.layout = transcriptTestLayout(20, rows, 3);
+        runtime.full_transcript_open_request = .{
+            .content_revision = runtime.notebook.full_transcript_content_revision,
+            .cols = runtime.layout.cols,
+            .anchor = runtime.full_transcript_page_anchor,
+        };
+        runtime.render_requests.clearReason(.transcript);
+
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        var metrics: Metrics = .{};
+        var prepared = try runtime.prepareTranscriptSurfacePaintFromSourceForFrame(
+            alloc,
+            &metrics,
+            &source,
+            .{ .top = 1, .bottom = 3 },
+            footer_changed,
+        );
+        defer prepared.deinit(alloc);
+        const facts = runtime.planTranscriptScrollForFrame(&prepared, footer_changed, footer_changed);
+        try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+        try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
+        try std.testing.expect(!facts.recovery_rebase);
+        try std.testing.expectEqual(footer_changed, facts.geometry_rebase);
+
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(rows, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            footer_changed,
+            footer_changed,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(transition.history_catchup_pending);
+        try std.testing.expect(!transition.history_settle_pending);
+
+        runtime.consumeTranscriptTransition(alloc, &transition, .{
+            .bytes_written = 1,
+            .changed_cells = 1,
+            .full_repaint = true,
+            .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+            .document_append_committed = !transition.document_append.isEmpty(),
+            .committed_cursor_row = transition.cursor_row,
+            .committed_cursor_col = transition.cursor_col,
+            .shadow_state = .committed,
+            .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        });
+        try std.testing.expect(!runtime.render_requests.hasReason(.transcript));
+        try transcript_runtime.paintCommittedViewIntoShadowForTest(&runtime, if (transition.recovery_projection_deferred) transition.visual_offset else null);
+
+        try std.testing.expect(runtime.cancelPendingFullTranscriptOpen());
+        try std.testing.expect(runtime.full_transcript_open_request == null);
+        try std.testing.expect(runtime.render_requests.hasReason(.transcript));
+        runtime.render_requests.clearReason(.transcript);
+
+        var source2 = try testSource(alloc, target_flow, 20);
+        defer source2.deinit(alloc);
+        var prepared2 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source2);
+        defer prepared2.deinit(alloc);
+        const facts2 = runtime.planTranscriptScroll(&prepared2);
+        try std.testing.expect(facts2.semantic_rows > 0);
+        var plan2 = testPaintPlan(&runtime, prepared2.selection);
+        const scroll_plan2 = render_engine.frame_scroll_plan.merge(rows, 1, 0, facts2.planned_rows);
+        var transition2 = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source2,
+            &prepared2,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan2),
+            &plan2,
+            scroll_plan2,
+            false,
+            false,
+        );
+        defer transition2.deinit(alloc);
+        try std.testing.expect(!transition2.history_catchup_pending);
+        try std.testing.expect(!transition2.history_settle_pending);
+    }
+
+    // Opening and closing full transcript after suppression clears
+    // full_transcript_open_content_revision so restore reports .changed and
+    // requests a transcript frame to finish catch-up.
+    {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        runtime.notebook.full_transcript_content_revision = 7;
+        runtime.layout = transcriptTestLayout(20, 7, 3);
+        runtime.full_transcript_open_request = .{
+            .content_revision = runtime.notebook.full_transcript_content_revision,
+            .cols = runtime.layout.cols,
+            .anchor = runtime.full_transcript_page_anchor,
+        };
+        runtime.render_requests.clearReason(.transcript);
+
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        const facts = runtime.planTranscriptScroll(&prepared);
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(7, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            false,
+            false,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(transition.history_catchup_pending);
+        try std.testing.expect(!transition.history_settle_pending);
+
+        runtime.consumeTranscriptTransition(alloc, &transition, .{
+            .bytes_written = 1,
+            .changed_cells = 1,
+            .full_repaint = true,
+            .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+            .document_append_committed = !transition.document_append.isEmpty(),
+            .committed_cursor_row = transition.cursor_row,
+            .committed_cursor_col = transition.cursor_col,
+            .shadow_state = .committed,
+            .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        });
+        try std.testing.expect(!runtime.render_requests.hasReason(.transcript));
+        try transcript_runtime.paintCommittedViewIntoShadowForTest(&runtime, if (transition.recovery_projection_deferred) transition.visual_offset else null);
+
+        runtime.full_transcript_open_request = null;
+        try std.testing.expect(try runtime.setTranscriptPresentationDepth(alloc, .full));
+        try std.testing.expectEqual(@as(?u64, null), runtime.full_transcript_open_content_revision);
+        try std.testing.expect(runtime.fullTranscriptPrimaryRestore() == .changed);
+        runtime.render_requests.clearReason(.transcript);
+        try std.testing.expect(try runtime.setTranscriptPresentationDepth(alloc, .inline_mode));
+        try std.testing.expect(runtime.render_requests.hasReason(.transcript));
+
+        var source2 = try testSource(alloc, target_flow, 20);
+        defer source2.deinit(alloc);
+        var prepared2 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source2);
+        defer prepared2.deinit(alloc);
+        const facts2 = runtime.planTranscriptScroll(&prepared2);
+        try std.testing.expect(facts2.semantic_rows > 0);
+        var plan2 = testPaintPlan(&runtime, prepared2.selection);
+        const scroll_plan2 = render_engine.frame_scroll_plan.merge(7, 1, 0, facts2.planned_rows);
+        var transition2 = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source2,
+            &prepared2,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan2),
+            &plan2,
+            scroll_plan2,
+            false,
+            false,
+        );
+        defer transition2.deinit(alloc);
+        try std.testing.expect(!transition2.history_catchup_pending);
+        try std.testing.expect(!transition2.history_settle_pending);
+    }
+
+    // Control without a pending open request: after committing a same-width
+    // height change, a persistently unmaterializable frame with releasable
+    // rows remaining does not schedule another settle frame.
+    {
+        var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(20, 8, 4), .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        try installStableAnchorForTest(&runtime, alloc, committed_flow, testSelection(4), 4, 1, 1, 1);
+        runtime.transcript_commit_state.stable.total_visual_rows = 4;
+        runtime.layout = transcriptTestLayout(20, 7, 3);
+
+        var source = try testSource(alloc, target_flow, 20);
+        defer source.deinit(alloc);
+        var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+        defer prepared.deinit(alloc);
+        const facts = runtime.planTranscriptScroll(&prepared);
+        var plan = testPaintPlan(&runtime, prepared.selection);
+        const scroll_plan = render_engine.frame_scroll_plan.merge(7, 1, 0, facts.planned_rows);
+        var transition = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source,
+            &prepared,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+            &plan,
+            scroll_plan,
+            false,
+            false,
+        );
+        defer transition.deinit(alloc);
+        try std.testing.expect(transition.history_settle_pending);
+        runtime.consumeTranscriptTransition(alloc, &transition, .{
+            .bytes_written = 1,
+            .changed_cells = 1,
+            .full_repaint = true,
+            .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+            .document_append_committed = !transition.document_append.isEmpty(),
+            .committed_cursor_row = transition.cursor_row,
+            .committed_cursor_col = transition.cursor_col,
+            .shadow_state = .committed,
+            .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        });
+        try transcript_runtime.paintCommittedViewIntoShadowForTest(&runtime, if (transition.recovery_projection_deferred) transition.visual_offset else null);
+        runtime.render_requests.clearReason(.transcript);
+
+        var source2 = try testSource(alloc, target_flow, 20);
+        defer source2.deinit(alloc);
+        var prepared2 = try prepareTestSourceForCurrentArea(&runtime, alloc, &source2);
+        defer prepared2.deinit(alloc);
+        prepared2.visible_lines.items[3] = .{ .folded_line = .{ .text = "row-03", .stream = .stdout } };
+        const facts2 = runtime.planTranscriptScroll(&prepared2);
+        try std.testing.expectEqual(@as(u32, 0), facts2.semantic_rows);
+        try std.testing.expect(!facts2.recovery_rebase);
+        var plan2 = testPaintPlan(&runtime, prepared2.selection);
+        const scroll_plan2 = render_engine.frame_scroll_plan.merge(7, 1, 0, facts2.planned_rows);
+        var transition2 = try runtime.finalizeTranscriptTransitionForFrame(
+            alloc,
+            &source2,
+            &prepared2,
+            render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan2),
+            &plan2,
+            scroll_plan2,
+            false,
+            false,
+        );
+        defer transition2.deinit(alloc);
+        try std.testing.expect(runtime.full_transcript_open_request == null);
+        try std.testing.expect(transition2.history_catchup_pending);
+        try std.testing.expect(!transition2.history_settle_pending);
+        runtime.consumeTranscriptTransition(alloc, &transition2, .{
+            .bytes_written = 1,
+            .changed_cells = 1,
+            .full_repaint = true,
+            .terminal_scroll_rows_committed = scroll_plan2.terminal_scroll_rows,
+            .document_append_committed = !transition2.document_append.isEmpty(),
+            .committed_cursor_row = transition2.cursor_row,
+            .committed_cursor_col = transition2.cursor_col,
+            .shadow_state = .committed,
+            .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+        });
+        try std.testing.expect(!runtime.render_requests.hasReason(.transcript));
+    }
+}
