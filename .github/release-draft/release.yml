@@ -879,7 +879,7 @@ jobs:
     needs: check-version
     if: >-
       !cancelled() && (
-        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true' && needs.check-version.outputs.external == 'false') ||
+        (needs.check-version.result == 'success' && needs.check-version.outputs.needed == 'true') ||
         (inputs.action == 'pgso' && inputs.target == 'x86_64-linux') ||
         (inputs.mode == 'pgso' && inputs.target == 'x86_64-linux')
       )
