@@ -258,7 +258,8 @@ const EndHook = struct {
 /// A running child's current tool call, for status.
 const ChildCall = struct {
     child_id: []const u8,
-    call: live_metrics.Call,
+    call: ?live_metrics.Call = null,
+    activity: ?live_metrics.Activity = null,
 };
 
 pub const Owner = struct {
@@ -522,8 +523,12 @@ pub const Owner = struct {
         var calls: std.ArrayList(ChildCall) = .empty;
         for (self.slots.items) |slot| {
             if (slot.completion != .running) continue;
-            const call = slot.metrics.currentCall() orelse continue;
-            try calls.append(alloc, .{ .child_id = try alloc.dupe(u8, slot.child_id), .call = call });
+            const status = slot.metrics.currentStatus() orelse continue;
+            try calls.append(alloc, .{
+                .child_id = try alloc.dupe(u8, slot.child_id),
+                .call = status.call,
+                .activity = status.activity,
+            });
         }
         return calls.items;
     }
@@ -538,6 +543,19 @@ pub const Owner = struct {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
             if (slot.completion != .running) return;
             if (label) |text| slot.metrics.callStarted(call_id, text, now_ms) else slot.metrics.callEnded(call_id);
+            return;
+        }
+    }
+
+    /// Records the latest turn phase in `child_id`'s running turn, for a turn
+    /// whose events reach the host instead of the turn.
+    pub fn notePhase(self: *Owner, child_id: []const u8, step_id: u64, phase: types.TurnPhase, now_ms: i64) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
+            if (slot.completion != .running) return;
+            slot.metrics.notePhase(step_id, phase, now_ms);
             return;
         }
     }

@@ -5885,6 +5885,14 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Records a hosted subagent's latest turn phase on its host, for status.
+        pub fn noteChildTurnPhase(app: *App, agent: *AppAgent, update: types.TurnPhaseUpdate) void {
+            if (agent.role != .subagent) return;
+            const child = hostedOf(app, agent) orelse return;
+            const host = hostOf(app, child) orelse return;
+            host.noteChildPhase(child.id, update.step_id, update.phase);
+        }
+
         /// Keeps a child's terminal provider error for the parent.
         pub fn noteChildFailure(app: *App, agent: *AppAgent, status: types.RouteRecoveryStatus) void {
             if (status.kind != .terminal_provider_error) return;

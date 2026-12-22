@@ -2328,6 +2328,9 @@ pub fn Runtime(comptime App: type) type {
                         applyTurnTokenProgress(app, agent, update);
                     },
                     .turn_phase_update => |update| {
+                        if (comptime agents.hasAgentField(App, "child_run")) {
+                            app_agents_runtime.Runtime(App).noteChildTurnPhase(app, agent, update);
+                        }
                         applyTurnPhase(app, agent, update);
                     },
                     .diff_block => |payload| {
