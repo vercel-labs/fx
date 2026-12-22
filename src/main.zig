@@ -2199,9 +2199,11 @@ const App = struct {
             !self.shell.terminal_dimensions_invalid and
             !shell_runtime.resizeBlocksFrameCommit(&self.shell);
         const listing_pending = InputAppRuntime.fileListingHoldPending(self, app_permission_runtime.monotonicMillis());
+        const quiet_input_frame_due = self.terminal_input_runtime.takeQuietInputFrameDue();
         return .{
             .next_iteration_due = self.takeDrainContinuationDue() or
                 first_frame_ready or
+                (render_pending and quiet_input_frame_due) or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
                 self.screenAgent().session_persistence.session_picker_load.takePageFrameDue() or
                 (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
@@ -2228,6 +2230,10 @@ const App = struct {
                 SessionAppRuntime.draftWakeMs(self, io_mod.milliTimestamp())
             else
                 null,
+            .input_wake_ms = self.terminal_input_runtime.nextTerminalActionWakeMs(
+                io_mod.milliTimestamp(),
+                InputAppRuntime.terminalActionTimeoutMs(self, input_escape_timeout_ms),
+            ),
         };
     }
 
@@ -4606,6 +4612,10 @@ const App = struct {
             try RenderAppRuntime.applyThemeUpdateWithOrigin(self, update.light, update.rgb, update.from_launch_probe);
         }
         if (RenderAppRuntime.themeWritesHeld(self)) return;
+        // Defer terminal queries that elicit control-string replies (OSC 11)
+        // while a decision or auth surface is visible; `theme_dirty` coalesces
+        // updates and sends once when the surface closes (R1.8, R4.1).
+        if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return;
         if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
             // What a switch held during a paste or the probe, sent before the
             // read it left here, so the read's guess waits for the report.
@@ -4623,13 +4633,16 @@ const App = struct {
                 .response_fence => self.terminal.requestThemeResponseFence(),
                 .background => self.terminal.requestThemeBackground(),
             };
-            query_result catch |err| {
+            if (query_result) |_| {
+                self.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+            } else |err| {
+                self.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 self.terminal_input_runtime.terminal_theme_monitor.failQuery(now_ms);
                 debug_trace.logf("theme", "theme_query_failed kind={s} err={s}", .{
                     @tagName(request),
                     @errorName(err),
                 });
-            };
+            }
         }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeRearmRequest(now_ms)) {
             debug_trace.logf("theme", "theme_notifications_rearmed", .{});
@@ -4644,7 +4657,7 @@ const App = struct {
 
     fn collectBracketedPasteFacts(self: *App) void {
         if (!self.terminal_input_runtime.bracketed_paste_rearm.take(io_mod.milliTimestamp())) return;
-        self.terminal.enableBracketedPaste(self.terminal_input_runtime.paste_events_enabled) catch |err| {
+        self.terminal.enableBracketedPaste(self.terminal_input_runtime.pasteEventsActiveOnTerminal()) catch |err| {
             debug_trace.logf("input", "bracketed_paste_rearm_failed err={s}", .{@errorName(err)});
         };
     }
@@ -4924,6 +4937,7 @@ const App = struct {
         // Last: a picker that ended with no key, such as one whose agent
         // closed (`settleModelChoiceTarget`), gave its draft back above.
         self.syncSkillListToGivenBackDraft();
+        InputAppRuntime.syncDecisionPasteEvents(self);
     }
 
     /// Gives a subagent's question lent to main's prompt back to it, before
@@ -5301,6 +5315,7 @@ const App = struct {
         }
         _ = try InputAppRuntime.flushDeferredSessionInput(self, input_limits, max_prompt_history);
         if (self.should_exit) return;
+        InputAppRuntime.syncDecisionPasteEvents(self);
         if (!InputAppRuntime.holdFrameForFileListing(self, self.screenAgent(), app_permission_runtime.monotonicMillis())) try self.flushRequestedFrame();
         if (comptime !host_target.is_wasm) {
             try SessionAppRuntime.settlePendingLiveSessionTransition(self, self.screenAgent());
@@ -5451,6 +5466,9 @@ const App = struct {
             },
             .forward => |forwarded| {
                 const batch = forwarded.slice();
+                if (batch.len > 0 and batch[0] != 0x1b) {
+                    InputAppRuntime.adoptAbandonedControlString(self, now_ms);
+                }
                 for (batch, 0..) |forwarded_byte, index| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
                     if (self.should_exit) {
@@ -5460,6 +5478,7 @@ const App = struct {
                 }
             },
         }
+        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
     }
 
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
@@ -5505,7 +5524,10 @@ const App = struct {
                 self.alloc,
                 byte,
                 io_mod.milliTimestamp(),
-            )) return;
+            )) {
+                InputAppRuntime.adoptAbandonedControlString(self, io_mod.milliTimestamp());
+                return;
+            }
         }
 
         switch (ui_input.terminalInputOwner(
@@ -18396,6 +18418,89 @@ test "a saved-session rule prompt forgets what the screen showed and waits for i
         try std.testing.expectEqual(ApprovalScreenState{}, app.approval_screen);
         try std.testing.expect(app.shell.render_requests.hasReason(.modal));
         try std.testing.expect(!app.shell.render_requests.settledForApproval());
+    }
+}
+
+test "remembering an allow that a saved deny overrides refuses and names the deny to revoke" {
+    const alloc = std.testing.allocator;
+    const session_permission_state = @import("core/permissions/session_permission_state.zig");
+    const child_state = @import("core/subagent/child_state.zig");
+    var tp: child_state.TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    const arguments = "{\"action\":\"run\",\"command\":\"echo rule-fixture\",\"profile\":\"user\"}";
+    // The same command in a terminal: a deny remembered for the normal run refuses it too.
+    const terminal_arguments = "{\"action\":\"run\",\"command\":\"echo rule-fixture\",\"profile\":\"user\",\"tty\":true}";
+    const Case = enum { deny_in_every_shell, terminal_allow_under_deny, deny_under_the_same_key, deny_over_an_allow };
+    for ([_]Case{ .deny_in_every_shell, .terminal_allow_under_deny, .deny_under_the_same_key, .deny_over_an_allow }) |case| {
+        var fixture: EndsFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const agent = agents.screenAgentOf(app);
+        agent.session_persistence.v2 = tp.parent;
+        defer agent.session_persistence.v2 = null;
+        defer agent.session.deinit(alloc);
+        defer agent.approval_prompt.deinit(alloc);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const prepared = app.preparePermissionStateAction(agent, arena_state.allocator(), .{
+            .id = "remember-fixture",
+            .name = "shell",
+            .arguments_json = arguments,
+        }) catch |err| switch (err) {
+            error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+            else => return err,
+        };
+        try std.testing.expect(!prepared.keyFor(.deny).eql(prepared.keyFor(.allow)));
+        _ = try agent.session.applyPermissionEvent(alloc, .{ .set = .{
+            .key = switch (case) {
+                .deny_in_every_shell, .terminal_allow_under_deny => prepared.keyFor(.deny),
+                .deny_under_the_same_key, .deny_over_an_allow => prepared.keyFor(.allow),
+            },
+            .display_identity = "echo rule-fixture",
+            .decision = if (case == .deny_over_an_allow) .allow else .deny,
+            .expected_generation = null,
+        } });
+        var before = try agent.session.snapshotPermissionState(alloc);
+        defer before.deinit(alloc);
+        const saved_id = before.rules.items[0].id.value;
+        const notices_before = app.shell.notebook.entries.items.len;
+
+        try app.handleCommand(switch (case) {
+            .deny_over_an_allow => "/permissions remember deny shell " ++ arguments,
+            .terminal_allow_under_deny => "/permissions remember allow shell " ++ terminal_arguments,
+            .deny_in_every_shell, .deny_under_the_same_key => "/permissions remember allow shell " ++ arguments,
+        });
+
+        switch (case) {
+            // The deny refuses the command in every shell, so an allow for one shell would never apply, and
+            // would apply with no new question once the deny is revoked: fx saves nothing and says which rule to revoke.
+            .deny_in_every_shell, .terminal_allow_under_deny => {
+                try std.testing.expect(!agent.approval_prompt.isActive());
+                var after = try agent.session.snapshotPermissionState(alloc);
+                defer after.deinit(alloc);
+                try std.testing.expectEqual(@as(usize, 1), after.rules.items.len);
+                try std.testing.expectEqual(session_permission_state.Decision.deny, after.rules.items[0].decision);
+                try std.testing.expect(app.shell.notebook.entries.items.len > notices_before);
+                const entry = app.shell.notebook.entries.items[app.shell.notebook.entries.items.len - 1];
+                try std.testing.expect(entry == .semantic_notice);
+                const notice = entry.semantic_notice;
+                try std.testing.expectEqualStrings("permissions", notice.topic);
+                try std.testing.expectEqual(types.NoticeTone.warning, notice.tone);
+                var rule_buf: [64]u8 = undefined;
+                const rule_text = try std.mem.print(&rule_buf, "rule {d} ", .{saved_id});
+                try std.testing.expect(std.mem.find(u8, notice.body, rule_text) != null);
+                var revoke_buf: [64]u8 = undefined;
+                const revoke_text = try std.mem.print(&revoke_buf, "/permissions revoke {d}", .{saved_id});
+                try std.testing.expect(std.mem.find(u8, notice.body, revoke_text) != null);
+            },
+            // A rule under the same key is replaced, and a deny wins over an allow, so each still asks to confirm.
+            .deny_under_the_same_key, .deny_over_an_allow => {
+                try std.testing.expect(agent.approval_prompt.isActive());
+                try std.testing.expect(agent.approval_prompt.request.?.confirmation_only);
+            },
+        }
     }
 }
 

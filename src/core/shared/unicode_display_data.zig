@@ -15,7 +15,8 @@
 //! https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt
 //! SHA-256: 2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c
 //!
-//! Selected properties: East_Asian_Width W/F and A, General_Category Mn/Me, Emoji_Presentation,
+//! Selected properties: East_Asian_Width W/F (excluding Mn/Me) and A,
+//! General_Category Mn/Me, Emoji_Presentation,
 //! Emoji_Modifier, text/emoji variation bases, Emoji_Keycap_Sequence,
 //! RGI_Emoji_Flag_Sequence, RGI_Emoji_Tag_Sequence,
 //! RGI_Emoji_Modifier_Sequence, and RGI_Emoji_ZWJ_Sequence.
@@ -81,9 +82,10 @@ pub const wide_ranges = [_]Range{
     .{ .first = 0x2E80, .last = 0x2E99 },
     .{ .first = 0x2E9B, .last = 0x2EF3 },
     .{ .first = 0x2F00, .last = 0x2FD5 },
-    .{ .first = 0x2FF0, .last = 0x303E },
+    .{ .first = 0x2FF0, .last = 0x3029 },
+    .{ .first = 0x302E, .last = 0x303E },
     .{ .first = 0x3041, .last = 0x3096 },
-    .{ .first = 0x3099, .last = 0x30FF },
+    .{ .first = 0x309B, .last = 0x30FF },
     .{ .first = 0x3105, .last = 0x312F },
     .{ .first = 0x3131, .last = 0x318E },
     .{ .first = 0x3190, .last = 0x31E5 },
@@ -100,7 +102,7 @@ pub const wide_ranges = [_]Range{
     .{ .first = 0xFE68, .last = 0xFE6B },
     .{ .first = 0xFF01, .last = 0xFF60 },
     .{ .first = 0xFFE0, .last = 0xFFE6 },
-    .{ .first = 0x16FE0, .last = 0x16FE4 },
+    .{ .first = 0x16FE0, .last = 0x16FE3 },
     .{ .first = 0x16FF0, .last = 0x16FF6 },
     .{ .first = 0x17000, .last = 0x18CD5 },
     .{ .first = 0x18CFF, .last = 0x18D1E },

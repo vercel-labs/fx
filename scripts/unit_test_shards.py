@@ -52,9 +52,8 @@ from scripts.zig_imports import WHITESPACE, display, show_error, string_value
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
-CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-MACOS_YML = REPO_ROOT / ".github" / "workflows" / "macos.yml"
-TSAN_YML = REPO_ROOT / ".github" / "workflows" / "tsan.yml"
+PR_YML = REPO_ROOT / ".github" / "workflows" / "pr.yml"
+NIGHTLY_YML = REPO_ROOT / ".github" / "workflows" / "nightly.yml"
 IMPORTS_FILE = "unit_test_files.zig"
 # The run seconds of each group whose tests ran for MIN_LISTED_RUN_SECONDS or
 # more; a group it does not list runs in about no time. A few slow tests decide
@@ -741,10 +740,14 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
 
 # The unit job's branch for the other builds, up to its `fi`.
 _OTHER_BRANCH = re.compile(r'(?<![A-Za-z0-9_])if \[ "\$UNIT_SHARD" = other \]; then\n(?P<body>.*?)\n[ \t]*fi(?![A-Za-z0-9_])', re.S)
-# ci.yml's unit job, up to the next job, and its matrix entry for the other
+# pr.yml's unit job, up to the next job, and its matrix entry for the other
 # builds, so removing the entry, which drops their builds from CI, fails.
-_UNIT_JOB = re.compile(r"^  zig_mode:\n(?P<body>(?:(?:    [^\n]*)?\n)*)", re.M)
-_OTHER_ENTRY = re.compile(r'^[ \t]*- shard: other[ \t]*\n[ \t]+label: "other builds"[ \t]*$', re.M)
+_UNIT_JOB = re.compile(r"^  (?:unit|zig_mode):\n(?P<body>(?:(?:    [^\n]*)?\n)*)", re.M)
+_OTHER_ENTRY = re.compile(
+    r'^[ \t]*- (?:shard: other[ \t]*\n[ \t]+label: "other builds"|\{shard: other, label: "other builds"\})[ \t]*$',
+    re.M,
+)
+_WORKFLOW_JOB = re.compile(r"^  (?P<id>[A-Za-z0-9_-]+):\n(?P<body>(?:(?:    [^\n]*)?\n)*)", re.M)
 
 
 def outside_problems(
@@ -756,24 +759,24 @@ def outside_problems(
 ) -> list[str]:
     """Proves every OUTSIDE_FX_TESTS entry names a real build that `zig build
     test` runs and that reaches that file, and that CI runs those builds:
-    ci.yml's unit job has its `other` matrix entry, whose branch runs `zig build
+    pr.yml's unit job has its `other` matrix entry, whose branch runs `zig build
     test-other`, and build.zig makes that step from every build of `test` that
     `test-fx` lacks. By default it proves OUTSIDE_FX_TESTS and module_tests."""
     if outside is None:
         outside = OUTSIDE_FX_TESTS | module_tests(src)
     build_text = zig_text.read(BUILD_ZIG) if build_zig_text is None else build_zig_text
-    ci_text = CI_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
+    ci_text = PR_YML.read_text(encoding="utf-8") if ci_yml_text is None else ci_yml_text
     normalized_build = " ".join(_without_comments(build_text, _ZIG_COMMENT).split())
     ci_text = _without_comments(ci_text, _YAML_COMMENT)
     found: list[str] = []
 
     branch = _OTHER_BRANCH.search(ci_text)
     if branch is None or not any(step == "test-other" for step, _ in unit_test_commands(branch.group("body"))):
-        found.append(".github/workflows/ci.yml does not run `zig build test-other` on the unit job's other builds")
+        found.append(".github/workflows/pr.yml does not run `zig build test-other` on the unit job's other builds")
         return found
     job = _UNIT_JOB.search(ci_text)
     if job is None or _OTHER_ENTRY.search(job.group("body")) is None:
-        found.append('.github/workflows/ci.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix')
+        found.append('.github/workflows/pr.yml has no `- shard: other` entry, labeled "other builds", in the unit job\'s matrix')
         return found
     if not all(_has_snippet(normalized_build, snippet) for snippet in TEST_OTHER_SNIPPETS):
         found.append("build.zig does not make `test-other` from every build of `test` that `test-fx` lacks")
@@ -832,26 +835,33 @@ def unit_test_commands(text: str) -> list[tuple[str, str]]:
 
 
 def timeout_problems(workflows: dict[str, str] | None = None) -> list[str]:
-    """Proves that in each workflow every unit test command, the shards' and
+    """Proves that in each workflow job every unit test command, the shards' and
     the other builds', passes `--test-timeout` with one value, so a test that
     hangs in any of them is named and stopped while the rest run."""
     if workflows is None:
-        workflows = {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in (CI_YML, MACOS_YML, TSAN_YML)}
+        workflows = {path.relative_to(REPO_ROOT).as_posix(): path.read_text(encoding="utf-8") for path in (PR_YML, NIGHTLY_YML)}
     found: list[str] = []
     for name, text in workflows.items():
-        commands = [command for _, command in unit_test_commands(_without_comments(text, _YAML_COMMENT))]
-        if not commands:
+        clean = _without_comments(text, _YAML_COMMENT)
+        jobs = [(m.group("id"), m.group("body")) for m in _WORKFLOW_JOB.finditer(clean)] if "\njobs:" in clean or clean.startswith("jobs:") else []
+        scopes = [(f"{name} ({job_id})", body) for job_id, body in jobs] if jobs else [(name, clean)]
+        any_commands = False
+        for scope_name, body in scopes:
+            commands = [command for _, command in unit_test_commands(body)]
+            if not commands:
+                continue
+            any_commands = True
+            values: set[str] = set()
+            for command in commands:
+                timeout = _TEST_TIMEOUT.search(command)
+                if timeout is None:
+                    found.append(f"{scope_name}: `{command}` passes no --test-timeout")
+                else:
+                    values.add(timeout.group(1))
+            if len(values) > 1:
+                found.append(f"{scope_name}: its unit test commands pass different --test-timeout values ({', '.join(sorted(values))})")
+        if not any_commands:
             found.append(f'{name} runs no unit test command (`zig build "$step"` or `zig build test-other`)')
-            continue
-        values: set[str] = set()
-        for command in commands:
-            timeout = _TEST_TIMEOUT.search(command)
-            if timeout is None:
-                found.append(f"{name}: `{command}` passes no --test-timeout")
-            else:
-                values.add(timeout.group(1))
-        if len(values) > 1:
-            found.append(f"{name}: its unit test commands pass different --test-timeout values ({', '.join(sorted(values))})")
     return found
 
 

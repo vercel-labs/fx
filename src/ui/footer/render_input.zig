@@ -603,6 +603,10 @@ pub const RenderContext = struct {
     status_note: []const u8 = "",
     /// Whether the note says something failed, so it shows in the warning style.
     status_note_warns: bool = false,
+    /// When true, `status_note` may replace an approval's keys row on narrow
+    /// widths (used while orphan control-string discard is ignoring plain keys
+    /// so the recovery hint is never hidden, R3.8).
+    status_note_replaces_hint: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
     /// What runs out of sight, such as "1 subagent working · 2 monitors",

@@ -4448,6 +4448,14 @@ test "permission mode for action prefers child then live root then captured fall
     }
 }
 
+/// Traces the size and reason, never the text, when a note the person typed
+/// with their allow does not reach the model because the live authority check
+/// again refused the call or a new answer replaced it (`RULES.md` R3.8).
+fn traceDroppedPersonNote(step_ctx: TraceContext, call_id: []const u8, note: ?[]const u8, reason: []const u8) void {
+    const text = note orelse return;
+    debug_trace.eventf("subagent", "permission_note_dropped", step_ctx, "call_id={s} bytes={d} reason={s}", .{ call_id, text.len, reason });
+}
+
 fn rejectPermissionForLiveAuthority(
     outcome: *command_admission.PermissionOutcome,
 ) void {
@@ -19117,6 +19125,7 @@ fn processQueuedPromptLoop(
                     }) {
                         .resolved => |value| value,
                         .tool_failure => |failure| {
+                            traceDroppedPersonNote(step_ctx, tool_call.id, permission_result.feedback, "tool_failure");
                             permission_result = .{ .tool_failure = failure.model, .display_output = failure.display };
                             break;
                         },
@@ -19131,6 +19140,7 @@ fn processQueuedPromptLoop(
                                 "call_id={s} tool_name={s} generation={d} outcome=unavailable",
                                 .{ tool_call.id, tool_call.name, refreshed.authority.generation },
                             );
+                            traceDroppedPersonNote(step_ctx, tool_call.id, permission_result.feedback, "authority_unavailable");
                             rejectPermissionForLiveAuthority(&permission_result);
                         }
                         break;
@@ -19161,9 +19171,25 @@ fn processQueuedPromptLoop(
                         break :blk null;
                     };
                     if (maybe_revalidated == null or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
+                    // A note the person typed with their allow still answers this call when the
+                    // check again still allows it, so it reaches the model with the result.
+                    const person_note = permission_result.feedback;
                     permission_result = maybe_revalidated.?;
                     if (permission_result.human_approval.kind != .none) {
                         exact_human_approval = permission_result.human_approval;
+                    }
+                    if (permission_result.feedback == null and permission_result.tool_failure == null and
+                        !permission_result.decision.isDenied())
+                    {
+                        permission_result.feedback = person_note;
+                    } else if (person_note) |note| {
+                        const kept = if (permission_result.feedback) |feedback| feedback.ptr == note.ptr else false;
+                        if (!kept) traceDroppedPersonNote(
+                            step_ctx,
+                            tool_call.id,
+                            note,
+                            if (permission_result.tool_failure != null or permission_result.decision.isDenied()) "refused" else "answered_again",
+                        );
                     }
                 }
                 break :checked permission_result;

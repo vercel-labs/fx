@@ -50,7 +50,7 @@ def linted_scripts(ci: str) -> set[str]:
     the lines between its whole `scripts=(` and `)` lines, read only from that
     step's own `run:` script, so a copy of the list elsewhere in ci.yml does
     not stand in for it."""
-    script = run_script(workflow_step(workflow_job(ci, "lint-scripts"), SHELLCHECK_STEP), "        ")
+    script = run_script(workflow_step(workflow_job(ci, "shellcheck"), SHELLCHECK_STEP), "        ")
     start = re.search(r"(?m)^scripts=\($\n", script)
     if start is None:
         raise AssertionError("the Shellcheck step has no scripts=( line")
@@ -90,13 +90,13 @@ def check_file_scripts(repo: pathlib.Path = REPO_ROOT) -> set[str]:
 
 class ShellcheckListTests(unittest.TestCase):
     def test_ci_lints_every_script_a_workflow_calls(self) -> None:
-        linted = linted_scripts((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+        linted = linted_scripts((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"))
         self.assertEqual([], sorted(called_scripts() - linted))
 
     def test_ci_lints_every_script_an_arch_v2_check_file_runs(self) -> None:
         # A check file in ci/arch-v2/ runs
         # scripts/check-architecture-ratchet.sh, which no workflow names.
-        linted = linted_scripts((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+        linted = linted_scripts((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"))
         self.assertEqual([], sorted(check_file_scripts() - linted))
 
     def test_a_script_a_check_file_runs_is_found(self) -> None:
@@ -120,13 +120,13 @@ class ShellcheckListTests(unittest.TestCase):
         # The list is read from the Shellcheck step's own `scripts=(`, not
         # the first one in ci.yml, so a copy in an earlier job does not stand
         # in for it after a script drops out of it.
-        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        ci = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
         start = ci.index("          scripts=(\n")
         copy = ci[start : ci.index("          )\n", start) + len("          )\n")]
         dropped = "            scripts/check-agents-boundary.sh\n"
         self.assertIn(dropped, copy)
         broken = ci.replace(copy, copy.replace(dropped, "", 1), 1).replace(
-            "\n  lint-scripts:\n", f"\n  lint-copy:\n    runs-on: x\n    steps:\n      - run: |\n{copy}\n  lint-scripts:\n", 1
+            "\n  shellcheck:\n", f"\n  lint-copy:\n    runs-on: x\n    steps:\n      - run: |\n{copy}\n  shellcheck:\n", 1
         )
         self.assertIn(dropped, broken)
         self.assertIn("scripts/check-agents-boundary.sh", linted_scripts(ci))
@@ -155,7 +155,7 @@ class ShellcheckListTests(unittest.TestCase):
         )
 
     def test_every_linted_script_exists(self) -> None:
-        for script in sorted(linted_scripts((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))):
+        for script in sorted(linted_scripts((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"))):
             with self.subTest(script):
                 self.assertTrue((REPO_ROOT / script).is_file())
 

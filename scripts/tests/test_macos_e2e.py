@@ -15,7 +15,7 @@ from scripts.tests.test_ci_modules import ci_runs_module
 from scripts.tests.test_pgso_concurrency import concurrency, top_level_triggers
 from scripts.tests.workflow_text import WORKFLOWS, has_line, workflow_job, workflow_jobs, workflow_step
 
-WORKFLOW_PATH = WORKFLOWS / "macos-e2e.yml"
+WORKFLOW_PATH = WORKFLOWS / "nightly.yml"
 
 PASSED = {
     "gate": {"result": "success", "outputs": {"run": "true"}},
@@ -36,7 +36,11 @@ def workflow() -> str:
     return WORKFLOW_PATH.read_text(encoding="utf-8")
 
 
-def fake_gh(open_issues: list[dict[str, object]], runs: list[dict[str, object]] | None = None):
+def fake_gh(
+    open_issues: list[dict[str, object]],
+    runs: list[dict[str, object]] | None = None,
+    jobs_by_run: dict[int, list[dict[str, object]]] | None = None,
+):
     calls: list[tuple[list[str], str | None]] = []
 
     def gh(args, stdin):
@@ -45,6 +49,12 @@ def fake_gh(open_issues: list[dict[str, object]], runs: list[dict[str, object]] 
             return json.dumps(open_issues)
         if list(args[:2]) == ["run", "list"]:
             return json.dumps(runs or [])
+        if args and args[0] == "api":
+            path = args[-1]
+            for run_id, job_list in (jobs_by_run or {}).items():
+                if f"/runs/{run_id}/jobs" in path:
+                    return json.dumps([{"jobs": job_list}])
+            return json.dumps([{"jobs": [{"name": macos_e2e.BUILD_JOB, "conclusion": "success"}]}])
         return ""
 
     return gh, calls
@@ -83,12 +93,22 @@ class GateTests(unittest.TestCase):
         self.assertTrue(should_run("workflow_dispatch", COMMIT, runs, current_run_id=9))
 
     def test_gate_reads_only_finished_main_runs_of_this_workflow(self) -> None:
-        gh, calls = fake_gh([], [{"databaseId": 5, "headSha": COMMIT, "conclusion": "success"}])
+        gh, calls = fake_gh(
+            [],
+            [
+                {"databaseId": 6, "headSha": "b" * 40, "conclusion": "success"},
+                {"databaseId": 5, "headSha": COMMIT, "conclusion": "success"},
+            ],
+            jobs_by_run={
+                6: [{"name": macos_e2e.BUILD_JOB, "conclusion": "skipped"}],
+                5: [{"name": macos_e2e.BUILD_JOB, "conclusion": "success"}],
+            },
+        )
         runs = macos_e2e.finished_runs("vercel-labs/fx", gh)
-        self.assertEqual(1, len(runs))
+        self.assertEqual([{"databaseId": 5, "headSha": COMMIT, "conclusion": "success"}], runs)
         args = calls[0][0]
         self.assertEqual(["run", "list"], args[:2])
-        for flag, value in (("--workflow", "macos-e2e.yml"), ("--branch", "main"), ("--status", "completed")):
+        for flag, value in (("--workflow", "nightly.yml"), ("--branch", "main"), ("--status", "completed")):
             self.assertEqual(value, args[args.index(flag) + 1])
 
     def test_gate_writes_its_decision(self) -> None:
@@ -177,17 +197,17 @@ class WorkflowTests(unittest.TestCase):
 
     def test_never_cancels_a_running_pass(self) -> None:
         group, cancel = concurrency(self.workflow)
-        self.assertEqual("macos-e2e-${{ github.ref }}", group)
+        self.assertEqual("nightly-${{ github.ref }}-${{ github.event.schedule || 'dispatch' }}", group)
         self.assertEqual("false", cancel)
 
     def test_builds_once_on_linux_and_runs_every_shard_on_macos(self) -> None:
-        build = workflow_job(self.workflow, "build")
-        e2e = workflow_job(self.workflow, "e2e")
+        build = workflow_job(self.workflow, "macos-e2e-build")
+        e2e = workflow_job(self.workflow, "macos-e2e")
         self.assertTrue(has_line(build, "runs-on: ubuntu-24.04", "    "))
-        self.assertTrue(has_line(build, "if: needs.gate.outputs.run == 'true'", "    "))
+        self.assertTrue(has_line(build, "if: needs.macos-e2e-gate.outputs.run == 'true'", "    "))
         self.assertIn("zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe", build)
         self.assertTrue(has_line(e2e, "runs-on: macos-15", "    "))
-        self.assertTrue(has_line(e2e, "needs: build", "    "))
+        self.assertTrue(has_line(e2e, "needs: macos-e2e-build", "    "))
         self.assertTrue(has_line(e2e, 'FX_REQUIRE_TMUX: "1"', "      "))
         self.assertNotIn("zig build -D", e2e)
 
@@ -203,18 +223,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("pattern: macos-e2e-failed-*-attempt-${{ github.run_attempt }}", download)
 
     def test_report_needs_every_job_and_touches_the_issue_only_on_main(self) -> None:
-        report_job = workflow_job(self.workflow, "report")
-        self.assertTrue(has_line(report_job, "needs: [gate, build, e2e]", "    "))
-        self.assertTrue(has_line(report_job, "if: always()", "    "))
+        report_job = workflow_job(self.workflow, "macos-e2e-report")
+        self.assertTrue(has_line(report_job, "needs: [macos-e2e-gate, macos-e2e-build, macos-e2e]", "    "))
+        self.assertIn("always() &&", report_job)
         self.assertIn('if [ "$GITHUB_REF" != refs/heads/main ]; then\n            args+=(--preview)', report_job)
 
-    def test_only_the_report_job_may_write_issues(self) -> None:
+    def test_only_report_jobs_may_write_issues(self) -> None:
         for name, body in self.jobs.items():
+            if not name.startswith("macos-e2e"):
+                continue
             with self.subTest(name):
-                self.assertEqual(name == "report", "issues: write" in body)
+                self.assertEqual(name == "macos-e2e-report", "issues: write" in body)
 
     def test_ci_runs_this_test(self) -> None:
-        self.assertTrue(ci_runs_module("scripts.tests.test_macos_e2e"), "ci.yml must run this test")
+        self.assertTrue(ci_runs_module("scripts.tests.test_macos_e2e"), "pr.yml must run this test")
 
 
 if __name__ == "__main__":

@@ -90,6 +90,7 @@ pub const FrameTerminalTransition = union(enum) {
     none,
     restore_normal_screen: struct {
         mouse_tracking_active: bool,
+        kitty_keyboard_active: bool = false,
     },
 
     fn sequence(self: FrameTerminalTransition) []const u8 {
@@ -97,6 +98,7 @@ pub const FrameTerminalTransition = union(enum) {
             .none => "",
             .restore_normal_screen => |restore| ui_terminal.alternateScreenFrameRestoreSequence(
                 restore.mouse_tracking_active,
+                restore.kitty_keyboard_active,
             ),
         };
     }
@@ -137,6 +139,7 @@ const FrameCommitInput = struct {
     synchronized_update: bool,
     history_reset_uses_ris: bool = false,
     paste_events_enabled: bool = true,
+    paste_events_transition: ui_terminal.PasteEventsTransition = .none,
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: FrameTerminalTransition = .none,
@@ -628,7 +631,7 @@ fn flushProvisionalRelativeFrame(
     // When the provisional band already painted at the same height and no
     // screen transition, rows, cursor state, or theme defaults changed, emit nothing.
     if (old_band_rows > 0 and !force_full_band and !graduates_full_screen and old_band_rows == new_band_rows and
-        !colors_changed and cursorMatches(input.previous.*, target))
+        !colors_changed and input.paste_events_transition == .none and cursorMatches(input.previous.*, target))
     {
         var any_row_changed = false;
         var check_row: u16 = 1;
@@ -651,6 +654,9 @@ fn flushProvisionalRelativeFrame(
     // Leave any alternate screen (e.g. file approval) first so the terminal
     // restores the primary screen and primary cursor at `band_top + state.cursor_rel_row`.
     if (transition_seq.len > 0) try wire_frame.writer.writeAll(transition_seq);
+    if (input.paste_events_transition == .disable) {
+        try wire_frame.writer.writeAll(ui_terminal.paste_events_disable_with_fence_sequence);
+    }
 
     const primary_autowrap = if (input.prepared_movement) |m| m.post_movement.autowrap else input.previous.autowrap;
     var current_rel_row: u16 = if (old_band_rows > 0) state.cursor_rel_row else 0;
@@ -772,6 +778,9 @@ fn flushProvisionalRelativeFrame(
     }
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
+    if (input.paste_events_transition == .enable) {
+        try wire_frame.writer.writeAll(ui_terminal.paste_events_enable_sequence);
+    }
 
     const wire_frame_bytes = wire_frame.written();
     try build_checkpoint.poll(input.checkpoint);
@@ -969,7 +978,8 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         changed_cells == 0 and
         cursorMatches(previous_for_diff, target) and
         input.foreground() == input.previous.default_foreground and
-        input.background() == input.previous.default_background)
+        input.background() == input.previous.default_background and
+        input.paste_events_transition == .none)
     {
         debug_trace.logf(
             "frame_commit",
@@ -1238,6 +1248,9 @@ fn composeWireFrame(
     const prefix_start = wire_frame.written().len;
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026h");
     try wire_frame.writer.writeAll("\x1b[?25l");
+    if (input.paste_events_transition == .disable) {
+        try wire_frame.writer.writeAll(ui_terminal.paste_events_disable_with_fence_sequence);
+    }
     const prefix_len = wire_frame.written().len - prefix_start;
     try wire_frame.writer.writeAll(movement.bytes[movement.sync_prefix_offset..]);
 
@@ -1286,6 +1299,9 @@ fn composeWireFrame(
     try writeCursorPosition(&wire_frame.writer, target.*);
     if (input.synchronized_update) try wire_frame.writer.writeAll("\x1b[?2026l");
     if (target.cursor_visible) try wire_frame.writer.writeAll("\x1b[?25h");
+    if (input.paste_events_transition == .enable) {
+        try wire_frame.writer.writeAll(ui_terminal.paste_events_enable_sequence);
+    }
     return prefix_len;
 }
 
@@ -2291,7 +2307,7 @@ test "normal-screen transition precedes document movement in the prepared shadow
     );
     defer movement.deinit(std.testing.allocator);
 
-    const restore = ui_terminal.alternateScreenFrameRestoreSequence(true);
+    const restore = ui_terminal.alternateScreenFrameRestoreSequence(true, false);
     try std.testing.expectEqualStrings(
         restore,
         movement.bytes[movement.segments.terminal_transition.start..movement.segments.terminal_transition.end],
@@ -3070,6 +3086,7 @@ const TestFrameCommitOptions = struct {
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
     paste_events_enabled: bool = true,
+    paste_events_transition: ui_terminal.PasteEventsTransition = .none,
     screen_colors: ?ScreenColors = null,
     keep_terminal_background: bool = false,
     checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
@@ -3097,6 +3114,7 @@ fn flush_test_frame(
         .synchronized_update = options.synchronized_update orelse true,
         .history_reset_uses_ris = options.history_reset_uses_ris,
         .paste_events_enabled = options.paste_events_enabled,
+        .paste_events_transition = options.paste_events_transition,
         .scroll_plan = frame_scroll_plan.merge(
             plan.layout.rows,
             1,
@@ -3560,7 +3578,7 @@ test "normal-screen restore and inline repaint commit in one sink write" {
         const restore_start = std.mem.find(
             u8,
             sink.bytes.items,
-            ui_terminal.alternateScreenFrameRestoreSequence(true),
+            ui_terminal.alternateScreenFrameRestoreSequence(true, false),
         ) orelse return error.TestExpectedNormalScreenRestore;
         if (synchronized_update) {
             const sync_start = std.mem.find(u8, sink.bytes.items, "\x1b[?2026h") orelse
@@ -3647,7 +3665,7 @@ test "normal-screen restore preserves saved modes through reset replay" {
     const restore = std.mem.find(
         u8,
         sink.bytes.items,
-        ui_terminal.alternateScreenFrameRestoreSequence(true),
+        ui_terminal.alternateScreenFrameRestoreSequence(true, false),
     ) orelse return error.TestExpectedNormalScreenRestore;
     try std.testing.expect(sync_start < cursor_hide);
     try std.testing.expect(cursor_hide < reset_clear);
@@ -3715,7 +3733,7 @@ test "normal-screen restore partial write retries to the committed frame" {
     );
     defer movement.deinit(std.testing.allocator);
     const cut = "\x1b[?2026h".len + "\x1b[?25l".len +
-        ui_terminal.alternateScreenFrameRestoreSequence(true).len + 3;
+        ui_terminal.alternateScreenFrameRestoreSequence(true, false).len + 3;
     var failing_sink = TestSink{ .fail_after_prefix = cut };
     defer failing_sink.deinit(std.testing.allocator);
     const failed = try flush_test_frame(
@@ -7633,6 +7651,80 @@ test "scroll diff: screen_recolor combined with scroll recolors every shifted vi
         const cell = physical.cellAt(@intCast(r), 1).?;
         try std.testing.expectEqual(vt_emulator.Color{ .indexed = 75 }, cell.style.fg);
     }
+}
+
+test "frame paste events transition writes ?5522l before painted text and ?5522h after it in one write" {
+    const alloc = std.testing.allocator;
+    var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer shadow.deinit();
+    var target = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer target.deinit();
+    try target.feed("Allow?");
+
+    var disable_sink = TestSink{};
+    defer disable_sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &disable_sink, .{
+        .surface_shadow = target,
+        .paste_events_transition = .disable,
+    })).is_committed());
+    try std.testing.expectEqual(@as(usize, 1), disable_sink.write_calls);
+    const disable_pos = std.mem.find(u8, disable_sink.bytes.items, ui_terminal.paste_events_disable_with_fence_sequence) orelse return error.TestExpectedDisable;
+    const text_pos = std.mem.find(u8, disable_sink.bytes.items, "hi") orelse return error.TestExpectedText;
+    try std.testing.expect(disable_pos < text_pos);
+
+    var enable_sink = TestSink{};
+    defer enable_sink.deinit(alloc);
+    try std.testing.expect((try flush_test_frame(&shadow, &enable_sink, .{
+        .surface_shadow = target,
+        .paste_events_transition = .enable,
+    })).is_committed());
+    try std.testing.expectEqual(@as(usize, 1), enable_sink.write_calls);
+    const enable_pos = std.mem.find(u8, enable_sink.bytes.items, ui_terminal.paste_events_enable_sequence) orelse return error.TestExpectedEnable;
+    const sync_end = std.mem.find(u8, enable_sink.bytes.items, "\x1b[?2026l") orelse return error.TestExpectedSyncEnd;
+    try std.testing.expect(sync_end < enable_pos);
+
+    // Provisional first frame (before launch cursor reply) also writes ?5522l+DECRQM+DA1 before text and ?5522h after it.
+    var prov_shadow = try vt_emulator.Grid.init(alloc, 20, 4);
+    defer prov_shadow.deinit();
+    const prov_plan = cutTestPlan(20, 4, true);
+    var prov_surface = try frame_surface.FrameSurface.initFromShadow(alloc, prov_plan, prov_shadow);
+    defer prov_surface.deinit();
+    _ = try prov_surface.writeAnsiBand(1, 1, "Auth?", .transcript, .same_owner);
+    prov_surface.cursor_target = .{ .row = 2, .col = 1, .visible = true };
+    var prov_sink = TestSink{};
+    defer prov_sink.deinit(alloc);
+    var prov_metrics: Metrics = .{};
+    var provisional: ?ProvisionalRelativeState = .{};
+    try std.testing.expect((try flushFrame(.{
+        .previous = &prov_shadow,
+        .surface = &prov_surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(prov_plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .paste_events_transition = .disable,
+        .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(4, 1),
+        .sink = prov_sink.frameSink(),
+        .metrics = &prov_metrics,
+        .provisional_launch = &provisional,
+    })).is_committed());
+    const prov_dis = std.mem.find(u8, prov_sink.bytes.items, ui_terminal.paste_events_disable_with_fence_sequence) orelse return error.TestExpectedDisable;
+    const prov_txt = std.mem.find(u8, prov_sink.bytes.items, "Auth?") orelse return error.TestExpectedText;
+    try std.testing.expect(prov_dis < prov_txt);
+
+    prov_sink.bytes.clearRetainingCapacity();
+    try std.testing.expect((try flushFrame(.{
+        .previous = &prov_shadow,
+        .surface = &prov_surface,
+        .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(prov_plan, .{ .include_transcript = true }),
+        .synchronized_update = true,
+        .paste_events_transition = .enable,
+        .scroll_plan = frame_scroll_plan.FrameScrollPlan.none(4, 1),
+        .sink = prov_sink.frameSink(),
+        .metrics = &prov_metrics,
+        .provisional_launch = &provisional,
+    })).is_committed());
+    const prov_en = std.mem.find(u8, prov_sink.bytes.items, ui_terminal.paste_events_enable_sequence) orelse return error.TestExpectedEnable;
+    const prov_end = std.mem.find(u8, prov_sink.bytes.items, "\x1b[?2026l") orelse return error.TestExpectedSyncEnd;
+    try std.testing.expect(prov_end < prov_en);
 }
 
 test "provisional scroll rendering survives writer reallocation across autowrap reset" {
