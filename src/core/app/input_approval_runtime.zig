@@ -519,7 +519,7 @@ test "approval wheel keeps scrolling a committed command review after review syn
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
 }
 
-test "38-F2: submitExternalDecision withdraws answered approval before waking worker" {
+test "submitExternalDecision withdraws answered approval before waking worker" {
     const Event = enum { withdraw, submit };
     const OrderLog = struct {
         items: [4]Event = undefined,

@@ -1066,7 +1066,7 @@ test "a wait for a pending change counts its limit from the call, not from each 
     try std.testing.expect(!waker.gave_up.load(.seq_cst));
 }
 
-test "38-F2: withdrawChild removes only the matching worker_request_id" {
+test "withdrawChild removes only the matching worker_request_id" {
     const alloc = std.testing.allocator;
     var registry = Registry{ .alloc = alloc };
     defer registry.deinit();

@@ -3553,7 +3553,7 @@ test "a resolution completes while the route closes and reopens" {
     try std.testing.expect(finished);
 }
 
-test "38-F2: phaseTransition is a no-op when child is already in the target phase" {
+test "phaseTransition is a no-op when child is already in the target phase" {
     const alloc = std.testing.allocator;
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);

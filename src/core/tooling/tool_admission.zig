@@ -666,15 +666,11 @@ fn exactFileMutationMatchesPrior(
 ) bool {
     const prev_prepared = prev.prepared orelse return false;
     const curr_prepared = curr.prepared orelse return false;
-    if (!std.mem.eql(u8, prev.policy_targets.canonical_target_path, curr.policy_targets.canonical_target_path)) return false;
+    if (!prev.policy_targets.targetIdentityEql(curr.policy_targets)) return false;
+    if (!prev_prepared.policy_targets.targetIdentityEql(curr_prepared.policy_targets)) return false;
+    if (prev_prepared.kind != curr_prepared.kind) return false;
+    if (!std.mem.eql(u8, prev_prepared.tool_name, curr_prepared.tool_name)) return false;
     if (!std.mem.eql(u8, prev_prepared.target_path, curr_prepared.target_path)) return false;
-    if (prev.policy_targets.items.len != curr.policy_targets.items.len) return false;
-    for (prev.policy_targets.items, curr.policy_targets.items) |prev_item, curr_item| {
-        if (prev_item.kind != curr_item.kind) return false;
-        if (prev_item.disposition != curr_item.disposition) return false;
-        if (prev_item.path_end != curr_item.path_end) return false;
-        if (!std.meta.eql(prev_item.expected_identity, curr_item.expected_identity)) return false;
-    }
     const same_preimage = switch (prev_prepared.preimage) {
         .absent => curr_prepared.preimage == .absent,
         .present => |prev_present| switch (curr_prepared.preimage) {
@@ -2591,7 +2587,8 @@ fn requestPermissionOutcomeResolved(
                 break :cmd commandAuthorityFingerprint(expected).eql(.init(current));
             } else false,
             .file_mutation => false,
-            .ordinary, .vision_paths => true,
+            .ordinary => !command_call,
+            .vision_paths => true,
         };
         break :blk if (command_matches) approved.exact_grants else &.{};
     } else &.{};
@@ -17142,7 +17139,7 @@ test "automatic review refreshes once on refreshable 401 before prompting and sk
     }
 }
 
-test "38-F1: revalidation keeps exact approval for shell reload across mode toggle and rejects changed command, epoch, or deny" {
+test "revalidation keeps exact approval for shell reload across mode toggle and rejects changed command, epoch, or deny" {
     shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     const alloc = std.testing.allocator;
@@ -17284,7 +17281,7 @@ test "38-F1: revalidation keeps exact approval for shell reload across mode togg
     try std.testing.expectEqual(@as(usize, 5), recording.calls);
 }
 
-test "38-F1: revalidation keeps exact approval for PreToolUse hook ask on shell and file mutations and reprompts on change or deny" {
+test "revalidation keeps exact approval for PreToolUse hook ask on shell and file mutations and reprompts on change or deny" {
     shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     const alloc = std.testing.allocator;
@@ -17422,7 +17419,7 @@ test "38-F1: revalidation keeps exact approval for PreToolUse hook ask on shell 
     try std.testing.expectEqual(ToolPermissionDecision.policy_denied, file_denied.decision);
 }
 
-test "38-F1: revalidation keeps exact approval for control file across mode toggle and reprompts on change or deny" {
+test "revalidation keeps exact approval for control file across mode toggle and reprompts on change or deny" {
     const alloc = std.testing.allocator;
     var fx: ControlFileFixture = undefined;
     try fx.init(alloc);
@@ -17510,7 +17507,7 @@ test "38-F1: revalidation keeps exact approval for control file across mode togg
     try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
 }
 
-test "38-F1: revalidation keeps exact approval when mcpSavedDecision returns ask across mode toggle" {
+test "revalidation keeps exact approval when mcpSavedDecision returns ask across mode toggle" {
     const Catalog = struct {
         fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
             return true;
@@ -17589,4 +17586,78 @@ test "38-F1: revalidation keeps exact approval when mcpSavedDecision returns ask
         initial.human_approval,
     );
     try std.testing.expectEqual(ToolPermissionDecision.policy_denied, denied.decision);
+}
+
+test "revalidation reprompts when control-file ancestor inode or prepared kind changes" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/agents");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var person = RecordingPrompter{ .decision = .once };
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = fx.workspace;
+    input.permission_prompter = person.personPrompter();
+
+    const profile_call = try fx.call(arena, "cf-inode", ".fx/agents/loose/profile.json", "{\"description\":\"d\",\"permission_mode\":\"full-access\"}");
+    const initial = try requestPermissionOutcome(input, arena, profile_call, .yolo, &.{});
+    try std.testing.expectEqual(@as(usize, 1), person.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, initial.decision);
+
+    // Changing only prepared.kind must force a fresh prompt even when paths and content match.
+    var other_kind = initial.execution_authority.?;
+    other_kind.file_mutation.prepared.?.kind = if (other_kind.file_mutation.prepared.?.kind == .write) .edit else .write;
+    _ = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena,
+        profile_call,
+        .yolo,
+        &.{},
+        other_kind,
+        initial.human_approval,
+    );
+    try std.testing.expectEqual(@as(usize, 2), person.calls);
+
+    // Swapping an existing ancestor directory inode (keeping the old directory so the
+    // inode cannot be reused) must force a fresh prompt on revalidation.
+    try fx.tmp.dir.rename("home/.fx/agents", fx.tmp.dir, "home/.fx/agents-old", io_mod.getIo());
+    try fx.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/agents");
+    _ = try revalidateLiveActionPermissionOutcome(
+        input,
+        arena,
+        profile_call,
+        .yolo,
+        &.{},
+        initial.execution_authority.?,
+        initial.human_approval,
+    );
+    try std.testing.expectEqual(@as(usize, 3), person.calls);
+
+    // An `.ordinary` prior authority must not bypass fingerprint matching for a shell command.
+    var shell_prompter = RecordingPrompter{ .decision = .once };
+    var shell_input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    shell_input.permission_prompter = shell_prompter.prompter();
+    const reload_call: ToolCall = .{
+        .id = "reload-ordinary",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok > m.txt\",\"reload\":true}",
+    };
+    const shell_init = try requestPermissionOutcome(shell_input, arena, reload_call, .ask, &.{});
+    try std.testing.expectEqual(@as(usize, 1), shell_prompter.calls);
+    _ = try revalidateLiveActionPermissionOutcome(
+        shell_input,
+        arena,
+        reload_call,
+        .ask,
+        &.{},
+        .ordinary,
+        shell_init.human_approval,
+    );
+    try std.testing.expectEqual(@as(usize, 2), shell_prompter.calls);
 }
