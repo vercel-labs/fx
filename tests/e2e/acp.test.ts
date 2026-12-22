@@ -2104,6 +2104,74 @@ describe("ACP session pair rule, row by row against fx ask", () => {
     }
   }, 60_000);
 
+  // A new session saves the start model it runs only into a saved pair on AI
+  // Gateway: with `fx acp --provider gateway` (row X1) a session/load goes on
+  // with it, and under FX_PROVIDER=gateway, which no session keeps (row N6),
+  // the session keeps the settings' own pair, with or without Token Pass.
+  test("a new session saves the start model only into a saved AI Gateway pair", async () => {
+    const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+    const builtinDefault = "google/gemini-4-neon";
+    type Case = { name: string; args: string[]; env: Record<string, string>; localSettings: boolean; hasPass: boolean };
+    const cases: Case[] = [
+      { name: "X1 --provider gateway", args: ["--provider", "gateway"], env: {}, localSettings: false, hasPass: true },
+      { name: "X1 --provider gateway over a local settings provider", args: ["--provider", "gateway"], env: {}, localSettings: true, hasPass: true },
+      { name: "N6 FX_PROVIDER=gateway over a local settings provider, Token Pass", args: [], env: { FX_PROVIDER: "gateway" }, localSettings: true, hasPass: true },
+      { name: "N6 FX_PROVIDER=gateway over a local settings provider, no Token Pass", args: [], env: { FX_PROVIDER: "gateway" }, localSettings: true, hasPass: false },
+    ];
+    const results: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const { name, args, env: caseEnv, localSettings, hasPass } of cases) {
+      const root = createIsolatedRoot("fx-acp-token-pass-saved-pair-");
+      const gateway = startDynamicFakeGateway(() => finalText("SAVED_PAIR_OK"), {
+        models: tokenPassCatalog(hasPass),
+        usage: tokenPassCreditsReply(hasPass),
+        titleResponses: Array.from({ length: 4 }, () => finalText("Saved Pair Title")),
+      } as any);
+      try {
+        const local = {
+          provider: "local",
+          providers: { local: { protocol: "openai-chat-completions", base_url: `${gateway.baseUrl}/local/v1`, auth: { type: "none" }, model_metadata: { "local-model": { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } } } },
+          models: { local: "local-model" },
+        };
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ auto_upgrade: false, ...(localSettings ? local : {}) }));
+        const env = { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined };
+        const turn = async (savedId: string | null) => {
+          const acp = await AcpClient.create({ cwd: root.workspace, args: ["acp", ...(savedId ? [] : args)], env: savedId ? env : { ...env, ...caseEnv } });
+          try {
+            await acp.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+            const opened = await acp.request(savedId ? "session/load" : "session/new", { ...(savedId ? { sessionId: savedId } : {}), cwd: root.workspace, mcpServers: [] }) as any;
+            if (opened.error) throw new Error(JSON.stringify(opened));
+            const sessionId: string = savedId ?? opened.result.sessionId;
+            const shown = opened.result.configOptions.find((option: any) => option.id === "model").currentValue;
+            const since = gateway.requests.length;
+            const prompted = await acp.request("session/prompt", { sessionId, prompt: [{ type: "text", text: "Which model answers?" }] }) as any;
+            if (prompted.error) throw new Error(JSON.stringify(prompted));
+            const sent = gateway.requests.slice(since).map((request) => request.headers.get("ai-language-model-id"));
+            acp.endStdin();
+            await acp.waitForExit();
+            const prefs = (endedLogLines(root.home, sessionId).filter((line: any) => line.kind === "set" && line.key === "prefs").at(-1) as any).value;
+            return { sessionId, shown, sent, saved: `${prefs.provider?.name ?? prefs.provider}/${prefs.model}` };
+          } finally { await acp.close(); }
+        };
+        const startModel = hasPass ? tokenPassDefault : builtinDefault;
+        const created = await turn(null);
+        if (args.length > 0) {
+          // A load without the flag runs the pair the session saved.
+          const loaded = await turn(created.sessionId);
+          results[name] = { created: [created.shown, created.sent, created.saved], loaded: [loaded.shown, loaded.sent] };
+          expected[name] = { created: [startModel, [startModel], `gateway/${startModel}`], loaded: [startModel, [startModel]] };
+        } else {
+          results[name] = { created: [created.shown, created.sent, created.saved] };
+          expected[name] = { created: [startModel, [startModel], "local/local-model"] };
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+    expect(results).toEqual(expected);
+  }, 120_000);
+
   // Rows S1 to S24: a speed flag of `fx acp` sets the speed of every new
   // session, as it does for `fx ask`, also over the Token Pass start model,
   // which turns off only the speeds no flag set. Each flag runs over the
