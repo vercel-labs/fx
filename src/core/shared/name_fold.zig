@@ -10,6 +10,7 @@
 //! functions where a match grants something, such as a folder an allow covers: folding there would widen the grant.
 
 const std = @import("std");
+const wildcard = @import("wildcard.zig");
 
 const Mapping = struct { code_point: u21, ascii: []const u8 };
 
@@ -154,6 +155,53 @@ pub fn isInside(folder: []const u8, path: []const u8) bool {
     return restInside(folder, path) != null;
 }
 
+/// Whether `candidate` matches the permission-rule `pattern` with both compared as `eql` compares them: `*` matches
+/// any run of folded bytes, including none, and `?` matches one folded byte, as `wildcard.match` does for bytes as
+/// written. A `*` or `?` can take part of a letter that folds to several bytes (`s*` matches `ßx`), so it matches
+/// more than a file system would, which suits only checks that refuse, ask, or review. Use it only alongside the
+/// exact match, never in its place: folding drops ignorable code points and shortens some characters, so a `?`
+/// that counts bytes as written can match where it would not here.
+pub fn globMatch(pattern: []const u8, candidate: []const u8) bool {
+    var pattern_bytes: Folded = .{ .text = pattern };
+    var candidate_bytes: Folded = .{ .text = candidate };
+    var star: ?Folded = null;
+    var star_candidate: Folded = candidate_bytes;
+    while (true) {
+        var candidate_next = candidate_bytes;
+        const candidate_byte = candidate_next.next() orelse break;
+        var pattern_next = pattern_bytes;
+        if (pattern_next.next()) |pattern_byte| {
+            if (pattern_byte == '*') {
+                star = pattern_next;
+                star_candidate = candidate_bytes;
+                pattern_bytes = pattern_next;
+                continue;
+            }
+            if (pattern_byte == '?' or pattern_byte == candidate_byte) {
+                pattern_bytes = pattern_next;
+                candidate_bytes = candidate_next;
+                continue;
+            }
+        }
+        // Let the last `*` take one more candidate byte, and match the rest again.
+        pattern_bytes = star orelse return false;
+        _ = star_candidate.next();
+        candidate_bytes = star_candidate;
+    }
+    while (pattern_bytes.next()) |pattern_byte| {
+        if (pattern_byte != '*') return false;
+    }
+    return true;
+}
+
+/// Whether `candidate` is the folder a permission-rule pattern `<folder>/**` names, or inside it, with names compared
+/// as `eql` compares them. False for any other pattern, including a bare `/**`.
+pub fn directoryTreeMatches(pattern: []const u8, candidate: []const u8) bool {
+    if (!std.mem.endsWith(u8, pattern, "/**") or pattern.len == "/**".len) return false;
+    const folder = pattern[0 .. pattern.len - "/**".len];
+    return eql(folder, candidate) or isInside(folder, candidate);
+}
+
 /// Whether `text` ends with `suffix` with names compared as `eql` compares them: some tail of `text` that starts at a
 /// character boundary equals `suffix`. This fits only a suffix that no mapping's ASCII text can end partway into, such
 /// as `.git`; `x` + U+00DF ends with `ss` here but not with `s`.
@@ -228,6 +276,112 @@ test "no mapping holds a separator" {
         try std.testing.expect(mapping.ascii.len > 0);
         try std.testing.expect(std.mem.findScalar(u8, mapping.ascii, '/') == null);
         for (mapping.ascii) |byte| try std.testing.expect(byte < 0x80);
+    }
+}
+
+test "a pattern matches a candidate with both folded, and `*` and `?` keep their meaning" {
+    try std.testing.expect(globMatch("Secrets.env", "secrets.env"));
+    try std.testing.expect(globMatch("*.ENV", "config/local.env"));
+    try std.testing.expect(globMatch("secrets.env", "secret\u{17F}.env"));
+    try std.testing.expect(globMatch(".ssh/*", ".\u{DF}h/id"));
+    try std.testing.expect(globMatch("s?cret*", "SECRETS.ENV"));
+    try std.testing.expect(globMatch("*", ""));
+    try std.testing.expect(globMatch("a*b*c", "AxxBxxC"));
+    try std.testing.expect(!globMatch("secrets.env", "secrets.env.bak"));
+    try std.testing.expect(!globMatch("secrets.env", "\u{FF53}ecrets.env"));
+    try std.testing.expect(!globMatch("?", ""));
+    try std.testing.expect(!globMatch("a*b", "ac"));
+}
+
+test "every exact wildcard match of ASCII names is also a folded match, and they agree when nothing differs in case" {
+    const alphabet = "aA/*?";
+    const candidates = "aA/";
+    var pattern_buffer: [4]u8 = undefined;
+    var candidate_buffer: [4]u8 = undefined;
+    var pattern_len: usize = 0;
+    while (pattern_len <= 3) : (pattern_len += 1) {
+        var pattern_code: usize = 0;
+        while (pattern_code < std.math.pow(usize, alphabet.len, pattern_len)) : (pattern_code += 1) {
+            var code = pattern_code;
+            for (pattern_buffer[0..pattern_len]) |*byte| {
+                byte.* = alphabet[code % alphabet.len];
+                code /= alphabet.len;
+            }
+            const pattern = pattern_buffer[0..pattern_len];
+            var candidate_len: usize = 0;
+            while (candidate_len <= 3) : (candidate_len += 1) {
+                var candidate_code: usize = 0;
+                while (candidate_code < std.math.pow(usize, candidates.len, candidate_len)) : (candidate_code += 1) {
+                    var rest = candidate_code;
+                    for (candidate_buffer[0..candidate_len]) |*byte| {
+                        byte.* = candidates[rest % candidates.len];
+                        rest /= candidates.len;
+                    }
+                    const candidate = candidate_buffer[0..candidate_len];
+                    const exact = wildcard.match(pattern, candidate);
+                    const folded = globMatch(pattern, candidate);
+                    if (exact) try std.testing.expect(folded);
+                    const has_upper = std.mem.findScalar(u8, pattern, 'A') != null or std.mem.findScalar(u8, candidate, 'A') != null;
+                    if (!has_upper) try std.testing.expectEqual(exact, folded);
+                }
+            }
+        }
+    }
+}
+
+/// `text` folded into `buffer`, as `globMatch` reads it; for tests.
+fn foldedForTest(buffer: []u8, text: []const u8) []const u8 {
+    var bytes: Folded = .{ .text = text };
+    var len: usize = 0;
+    while (bytes.next()) |byte| : (len += 1) buffer[len] = byte;
+    return buffer[0..len];
+}
+
+test "a folded wildcard match is the byte wildcard match of the folded texts, over mapped letters, ignorables, and invalid bytes" {
+    const pieces = [_][]const u8{ "a", "S", "s", "/", "*", "?", "\u{DF}", "\u{17F}", "\u{212A}", "\u{FB03}", "\u{F029}", "\u{200B}", "\u{E9}", "\xC0", "\xE2\x80" };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    var pattern_buffer: [64]u8 = undefined;
+    var candidate_buffer: [64]u8 = undefined;
+    var folded_pattern: [64]u8 = undefined;
+    var folded_candidate: [64]u8 = undefined;
+    for (0..20_000) |_| {
+        var pattern_len: usize = 0;
+        for (0..random.uintLessThan(usize, 6)) |_| {
+            const piece = pieces[random.uintLessThan(usize, pieces.len)];
+            @memcpy(pattern_buffer[pattern_len..][0..piece.len], piece);
+            pattern_len += piece.len;
+        }
+        var candidate_len: usize = 0;
+        for (0..random.uintLessThan(usize, 6)) |_| {
+            var piece = pieces[random.uintLessThan(usize, pieces.len)];
+            if (std.mem.eql(u8, piece, "*") or std.mem.eql(u8, piece, "?")) piece = "a";
+            @memcpy(candidate_buffer[candidate_len..][0..piece.len], piece);
+            candidate_len += piece.len;
+        }
+        const pattern = pattern_buffer[0..pattern_len];
+        const candidate = candidate_buffer[0..candidate_len];
+        const expected = wildcard.match(foldedForTest(&folded_pattern, pattern), foldedForTest(&folded_candidate, candidate));
+        std.testing.expectEqual(expected, globMatch(pattern, candidate)) catch |err| {
+            std.debug.print("pattern {x} candidate {x}\n", .{ pattern, candidate });
+            return err;
+        };
+    }
+}
+
+test "a folder pattern matches the folder and what is inside it, folded" {
+    try std.testing.expect(directoryTreeMatches("Secrets/**", "secrets"));
+    try std.testing.expect(directoryTreeMatches("Secrets/**", "secrets/a/b"));
+    try std.testing.expect(directoryTreeMatches(".ssh/**", ".\u{DF}h/id"));
+    try std.testing.expect(!directoryTreeMatches("Secrets/**", "secretsx/a"));
+    try std.testing.expect(!directoryTreeMatches("/**", "/tmp"));
+    try std.testing.expect(!directoryTreeMatches("Secrets/*", "secrets/a"));
+}
+
+test "no mapping holds a wildcard" {
+    for (ascii_mappings) |mapping| {
+        try std.testing.expect(std.mem.findScalar(u8, mapping.ascii, '*') == null);
+        try std.testing.expect(std.mem.findScalar(u8, mapping.ascii, '?') == null);
     }
 }
 
