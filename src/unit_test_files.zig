@@ -978,6 +978,7 @@ test {
     _ = @import("ui/transcript/transcript_window_runtime_tests.zig");
     _ = @import("ui/transcript/transcript_window_shell.zig");
     _ = @import("ui/transcript/viewport_runtime.zig");
+    _ = @import("ui/transcript/writer.zig");
     _ = @import("usage/accounts.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/codex.zig");
