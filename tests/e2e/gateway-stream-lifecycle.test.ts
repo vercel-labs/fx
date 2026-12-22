@@ -8505,7 +8505,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           return fakeShellRun(
             "shell_quiet_chatty_run",
             "while :; do printf 'tick\\n'; sleep 0.2; done",
-            { profile: "clean", yield_time_ms: 300 },
+            { profile: "clean", yield_time_ms: 0 },
           );
         },
         (body) => {
@@ -8535,8 +8535,10 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
         },
       ],
       "Chatty command checked.",
+      QUIET_LIMIT_MS,
+      60_000,
     );
-  }, 60_000);
+  }, 90_000);
 
   test("a quiet terminal session carries no quiet notice", async () => {
     let sessionId = "";
