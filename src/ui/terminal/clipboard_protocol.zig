@@ -75,6 +75,37 @@ const ReplyStart = union(enum) {
     mode: ModeSupport,
 };
 
+/// Exact DECRPM (`CSI ? 5522 ; Ps $ y`) status value for mode 5522.
+const ModeReport = enum {
+    unrecognized, // Ps = 0
+    set, // Ps = 1
+    reset, // Ps = 2
+    permanently_set, // Ps = 3
+    permanently_reset, // Ps = 4
+
+    /// True when the report proves DEC mode 5522 is not active (`Ps = 2` reset
+    /// or `Ps = 0` not recognized) so unsolicited OSC 5522 paste events cannot
+    /// be generated after this point (R4.1).
+    pub fn confirmsDisabled(self: ModeReport) bool {
+        return self == .reset or self == .unrecognized;
+    }
+};
+
+/// Parses the exact `Ps` status of a complete `CSI ? 5522 ; Ps $ y` DECRPM.
+pub fn classifyModeReport(candidate: []const u8) ?ModeReport {
+    if (!std.mem.startsWith(u8, candidate, mode_report_prefix)) return null;
+    const rest = candidate[mode_report_prefix.len..];
+    if (rest.len != 3 or rest[1] != '$' or rest[2] != 'y') return null;
+    return switch (rest[0]) {
+        '0' => .unrecognized,
+        '1' => .set,
+        '2' => .reset,
+        '3' => .permanently_set,
+        '4' => .permanently_reset,
+        else => null,
+    };
+}
+
 /// Classifies terminal input that starts with ESC, as it grows one byte at a
 /// time.
 pub fn classifyReplyStart(candidate: []const u8) ReplyStart {

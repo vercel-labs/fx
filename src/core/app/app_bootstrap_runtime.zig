@@ -551,6 +551,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
+                if (app.terminal_input_runtime.terminal_launch_cursor.startup_da1_write_uncertain) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                } else if (app.terminal_input_runtime.terminal_launch_cursor.startup_da1_outstanding) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+                }
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
                 app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;

@@ -13,7 +13,9 @@ const tmux_interactive_mode_enable_sequence = "\x1b[>4;2m\x1b[?2004h\x1b[?7l";
 const bracketed_paste_enable_sequence = "\x1b[?2004h";
 pub const paste_events_enable_sequence = "\x1b[?5522h";
 pub const paste_events_disable_sequence = "\x1b[?5522l";
-pub const paste_events_disable_with_fence_sequence = paste_events_disable_sequence ++ theme_response_fence_query;
+const paste_events_mode_query_sequence = "\x1b[?5522$p";
+pub const paste_events_disable_with_fence_sequence =
+    paste_events_disable_sequence ++ paste_events_mode_query_sequence ++ theme_response_fence_query;
 
 /// Frame-attached DEC mode 5522 transition so paste-event suppression commits
 /// atomically with the frame that shows or hides a decision/auth surface

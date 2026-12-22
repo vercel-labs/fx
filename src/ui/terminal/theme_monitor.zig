@@ -123,12 +123,23 @@ pub const Monitor = struct {
     /// A clipboard request is open, so more reply starts are held
     /// (`clipboard_protocol.holdsReplyStart`). The input loop sets it before
     /// each byte (`expectClipboardReply`).
-    /// Remaining DA1 (`CSI c`) replies expected before the current
-    /// decision/auth surface's `?5522l` suppression fence is confirmed processed
-    /// by the terminal. Includes any theme DA1 already in flight when the
-    /// decision fence was sent so an earlier theme DA1 cannot clear it early
-    /// (R1.8, R4.1).
-    decision_fence_da1_remaining: u8 = 0,
+    /// Monotonic process-wide DA1 (`CSI c`) ledger (single owner, R1.8, R4.1).
+    /// `da1_sent` increments only after a write containing a DA1 query succeeds
+    /// and is NEVER decremented on query timeouts. `da1_received` increments on
+    /// each consumed DA1 reply while `da1_received < da1_sent` (stale replies
+    /// arriving at ledger 0 never underflow).
+    da1_sent: u64 = 0,
+    da1_received: u64 = 0,
+    /// Set if any write containing a DA1 query failed or was partial/cut so the
+    /// exact number of terminal-received DA1 queries is unknown (fail closed).
+    da1_ledger_unknown: bool = false,
+    /// Target `da1_sent` position for the active decision/auth surface's fence,
+    /// or null when no decision fence is pending.
+    decision_fence_target: ?u64 = null,
+    /// True when the immediately preceding reply before the fence DA1 was a
+    /// DECRPM for mode 5522 reporting reset (`Ps=2`) or unrecognized (`Ps=0`),
+    /// tagging our fence reply against stale external DA1 replies (R4.1).
+    decision_fence_decrpm_confirmed: bool = false,
     clipboard_reply_expected: bool = false,
     /// The image query waits for its answer (`expectImageReply`). A
     /// terminal that does not draw images never answers, so this can stay
@@ -360,34 +371,61 @@ pub const Monitor = struct {
         self.clipboard_reply_expected = expected;
     }
 
-    /// Marks that a decision/auth surface committed `\x1b[?5522l\x1b[c]`. Counts
-    /// any theme-monitor DA1 already in flight ahead of it so only the fence's
-    /// own DA1 reply closes the strict orphan window (R1.8, R4.1).
-    pub fn beginDecisionFence(self: *Monitor) void {
-        const prior_theme_da1: u8 = switch (self.query_state) {
-            .awaiting_response_fence, .awaiting_background => 1,
-            else => 0,
-        };
-        self.decision_fence_da1_remaining = 1 + prior_theme_da1;
-        debug_trace.logf("theme", "decision_fence_started da1_remaining={d}", .{self.decision_fence_da1_remaining});
+    /// Records that a write containing a DA1 (`CSI c`) query succeeded in this
+    /// process. Never forgotten on query timeout (R1.8, R4.1).
+    pub fn noteDa1Sent(self: *Monitor) void {
+        self.da1_sent += 1;
     }
 
+    /// Records that a write containing a DA1 query failed or was partial/cut,
+    /// making the process DA1 ledger unknown so decision surfaces fail closed.
+    pub fn noteDa1WriteUncertain(self: *Monitor) void {
+        self.da1_ledger_unknown = true;
+        debug_trace.logf("theme", "da1_ledger_unknown", .{});
+    }
+
+    /// Marks that a decision/auth surface committed `\x1b[?5522l\x1b[?5522$p\x1b[c]`.
+    /// Records the exact monotonic ledger position so earlier unconsumed DA1
+    /// queries (including timed-out theme queries, startup DA1, or prior
+    /// decision surfaces) cannot prematurely clear this fence (R1.8, R4.1).
+    pub fn beginDecisionFence(self: *Monitor) void {
+        self.da1_sent += 1;
+        self.decision_fence_target = self.da1_sent;
+        self.decision_fence_decrpm_confirmed = false;
+        debug_trace.logf(
+            "theme",
+            "decision_fence_started target={d} received={d} unknown={}",
+            .{ self.da1_sent, self.da1_received, self.da1_ledger_unknown },
+        );
+    }
+
+    /// Clears the active decision-surface fence target when the surface closes.
+    /// Does NOT alter `da1_sent` or `da1_received`, so any still-unconsumed DA1
+    /// from this surface remains accounted for by future surfaces.
     pub fn clearDecisionFence(self: *Monitor) void {
-        self.decision_fence_da1_remaining = 0;
+        self.decision_fence_target = null;
+        self.decision_fence_decrpm_confirmed = false;
     }
 
     pub fn decisionFencePending(self: *const Monitor) bool {
-        return self.decision_fence_da1_remaining > 0;
+        return self.decision_fence_target != null;
     }
 
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
         if (!self.enabled) return forwardByte(byte);
-        if (self.candidate_len == 0 and byte != 0x1b) return forwardByte(byte);
+        if (self.candidate_len == 0 and byte != 0x1b) {
+            self.decision_fence_decrpm_confirmed = false;
+            return forwardByte(byte);
+        }
         if (self.candidate_len == 1 and byte == 0x1b) {
+            self.decision_fence_decrpm_confirmed = false;
             self.candidate_deadline_ms = self.loneEscapeCandidateDeadlineMs(now_ms);
             return forwardByte(byte);
         }
-        if (self.candidate_len == self.candidate.len) return self.forwardCandidateWith(byte);
+        if (self.candidate_len == self.candidate.len) {
+            self.decision_fence_decrpm_confirmed = false;
+            return self.forwardCandidateWith(byte);
+        }
 
         const clipboard_start = clipboard_replies and
             clipboard_protocol.replyStartIsCertain(self.candidate[0..self.candidate_len]);
@@ -406,11 +444,13 @@ pub const Monitor = struct {
             io_mod.addMillis(now_ms, response_idle_timeout_ms);
         if (std.mem.eql(u8, candidate, dark_response)) {
             self.candidate_len = 0;
+            self.decision_fence_decrpm_confirmed = false;
             self.queueRefresh(false);
             return .consumed;
         }
         if (std.mem.eql(u8, candidate, light_response)) {
             self.candidate_len = 0;
+            self.decision_fence_decrpm_confirmed = false;
             self.queueRefresh(true);
             return .consumed;
         }
@@ -429,11 +469,16 @@ pub const Monitor = struct {
                 .packet => {
                     self.candidate_len = 0;
                     self.candidate_deadline_ms = 0;
+                    self.decision_fence_decrpm_confirmed = false;
                     return .clipboard_packet;
                 },
                 .mode => |support| {
+                    const report = clipboard_protocol.classifyModeReport(candidate);
                     self.candidate_len = 0;
                     self.candidate_deadline_ms = 0;
+                    if (self.decision_fence_target != null) {
+                        self.decision_fence_decrpm_confirmed = if (report) |r| r.confirmsDisabled() else false;
+                    }
                     return .{ .clipboard_mode = support };
                 },
             }
@@ -447,11 +492,13 @@ pub const Monitor = struct {
             .other => {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                self.decision_fence_decrpm_confirmed = false;
                 return .consumed;
             },
             .supported, .unsupported => |reply| {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                self.decision_fence_decrpm_confirmed = false;
                 self.image_reply_expected = false;
                 return .{ .image_support = reply == .supported };
             },
@@ -462,11 +509,20 @@ pub const Monitor = struct {
             .complete => {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                const decrpm_ok = self.decision_fence_decrpm_confirmed;
+                self.decision_fence_decrpm_confirmed = false;
                 self.finishResponseFence();
-                if (self.decision_fence_da1_remaining > 0) {
-                    self.decision_fence_da1_remaining -= 1;
-                    if (self.decision_fence_da1_remaining == 0) {
-                        debug_trace.logf("theme", "decision_fence_cleared", .{});
+                if (self.da1_received < self.da1_sent) {
+                    self.da1_received += 1;
+                }
+                if (self.decision_fence_target) |target| {
+                    if (!self.da1_ledger_unknown and self.da1_received >= target and decrpm_ok) {
+                        self.decision_fence_target = null;
+                        debug_trace.logf(
+                            "theme",
+                            "decision_fence_cleared received={d} target={d}",
+                            .{ self.da1_received, target },
+                        );
                     }
                 }
                 return .consumed;
@@ -501,6 +557,7 @@ pub const Monitor = struct {
             if (theme_protocol.parseOsc11Response(candidate)) |background| {
                 self.candidate_len = 0;
                 self.candidate_deadline_ms = 0;
+                self.decision_fence_decrpm_confirmed = false;
                 switch (self.query_state) {
                     .awaiting_background => |*query| {
                         query.background = .{
@@ -513,6 +570,7 @@ pub const Monitor = struct {
                 return .consumed;
             }
         }
+        self.decision_fence_decrpm_confirmed = false;
         return self.forwardCandidate();
     }
 

@@ -30693,17 +30693,32 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         try std.testing.expect(!app.terminal_input_runtime.orphanDiscardHintActive());
     }
 
-    // 7. DA1 response fence bounds the strict window:
-    //    (a) After split DA1 reply (`\x1b[` + `?1;2c`) clears the fence, a new
-    //        `Alt+]` + `"2"` approves normally like `main` (no orphan, no hint).
-    //    (b) With no DA1 reply, the surface stays strict (fail closed).
-    //    (c) If theme_monitor already had a DA1 in flight, 2 DA1s are required.
-    //    (d) Under tmux with no outstanding fx query, no strict window is needed.
+    // 7. Process-wide DA1 ledger + DECRPM (`CSI ? 5522 ; Ps $ y`) fence tag (vuln-314):
+    //    (a) Stale DA1 arriving at ledger 0 is ignored (no underflow).
+    //    (b) Split DECRPM (`Ps=2` reset or `Ps=0` unrecognized) immediately before
+    //        split DA1 clears the fence -> `Alt+]` + `"2"` approves like `main`.
+    //    (c) DECRQM unanswered (DA1 only) or `Ps=1` (still set) stays strict.
+    //    (d) Stale timed-out theme DA1 arriving after the approval fence does NOT
+    //        clear the fence; the approval's own DECRPM+DA1 clears it.
+    //    (e) Two decision surfaces in a row where surface #1 closes before its DA1
+    //        arrives: surface #1's late reply cannot clear surface #2's fence.
+    //    (f) Startup DA1 outstanding at first approval is accounted for.
+    //    (g) Partial/failed write (`noteDa1WriteUncertain`) keeps current and
+    //        future surfaces fail-closed.
+    //    (h) Under tmux with no outstanding fx query, no strict window is needed.
     {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
+        const now = io_mod.milliTimestamp();
+
+        // (a) Stale DA1 at ledger 0 never underflows or breaks later fences.
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now);
+        try std.testing.expectEqual(@as(u64, 0), monitor.da1_sent);
+        try std.testing.expectEqual(@as(u64, 0), monitor.da1_received);
+
+        // (b) Split DECRPM (`\x1b[?5522;2$y`) + split DA1 (`\x1b[?1;2c`) clears fence.
         try installRoutingCommandApproval(&app);
         showRoutingApproval(&app);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
@@ -30711,16 +30726,15 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         try std.testing.expect(monitor.decisionFencePending());
         try std.testing.expect(Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), null));
 
-        // Split DA1 fence reply across two chunks consumes cleanly and clears strict window.
-        const now = io_mod.milliTimestamp();
-        for ("\x1b[") |b| try std.testing.expect(monitor.feed(b, now) == .pending);
-        for ("?1;2") |b| try std.testing.expect(monitor.feed(b, now + 5) == .pending);
-        try std.testing.expect(monitor.feed('c', now + 5) == .consumed);
+        for ("\x1b[?55") |b| try std.testing.expect(monitor.feed(b, now + 1) == .pending);
+        for ("22;2$") |b| try std.testing.expect(monitor.feed(b, now + 2) == .pending);
+        try std.testing.expect(monitor.feed('y', now + 2) == .clipboard_mode);
+        for ("\x1b[") |b| try std.testing.expect(monitor.feed(b, now + 3) == .pending);
+        for ("?1;2") |b| try std.testing.expect(monitor.feed(b, now + 4) == .pending);
+        try std.testing.expect(monitor.feed('c', now + 4) == .consumed);
         try std.testing.expect(!monitor.decisionFencePending());
         try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), null));
 
-        // Now Alt+] followed by '2' acts like main (no orphan, no hint, '2' approves).
-        // (Force TMUX=null via direct check; if running inside tmux, strict is already false.)
         if (io_mod.getenv("TMUX") == null) {
             try feedRoutingBytes(&app, "\x1b]");
             try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(&app, inputLimitsForApp(RoutingFakeApp), 100);
@@ -30730,24 +30744,83 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         }
     }
     {
-        // Theme monitor DA1 coexistence: when theme_monitor already awaits a
-        // background DA1 fence, decision fence requires 2 DA1 replies.
+        // (c) DECRQM unanswered (DA1 only) AND DECRPM Ps=1 (still enabled) stay strict.
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
         const now = io_mod.milliTimestamp();
-        monitor.query_state = .{ .awaiting_background = .{ .started_ms = now, .deadline_ms = now + 500 } };
         try installRoutingCommandApproval(&app);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
         app.terminal_input_runtime.commitPasteEventsTransition(.disable);
-        try std.testing.expectEqual(@as(u8, 2), monitor.decision_fence_da1_remaining);
+
+        // DA1 without DECRPM -> stays strict!
         for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 5);
         try std.testing.expect(monitor.decisionFencePending());
-        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 10);
+
+        // Ps=1 (still set) + DA1 -> stays strict!
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        for ("\x1b[?5522;1$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 10);
+        try std.testing.expect(monitor.decisionFencePending());
+
+        // Ps=0 (mode unrecognized by terminal) + DA1 -> clears fence!
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        for ("\x1b[?5522;0$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 15);
+        try std.testing.expect(!monitor.decisionFencePending());
+    }
+    {
+        // (d) vuln-314: timed-out theme DA1 arrives after approval opens -> STILL strict!
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        monitor.start();
+        const now = io_mod.milliTimestamp();
+        // Theme query sent and recorded in process ledger, then timed out (`query_state -> .idle`).
+        monitor.query_state = .{ .awaiting_background = .{ .started_ms = now, .deadline_ms = now + 500 } };
+        monitor.noteDa1Sent();
+        monitor.poll(now + 1_000);
+        try std.testing.expect(monitor.query_state == .idle);
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_sent);
+
+        try installRoutingCommandApproval(&app);
+        Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        try std.testing.expectEqual(@as(?u64, 2), monitor.decision_fence_target);
+
+        // Stale theme DA1 arrives -> received=1 < target=2 -> STILL strict!
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_010);
+        try std.testing.expect(monitor.decisionFencePending());
+        try std.testing.expectEqual(@as(u64, 1), monitor.da1_received);
+
+        // Real fence reply (DECRPM Ps=2 + DA1) arrives -> received=2 >= target=2 -> clears!
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_020);
         try std.testing.expect(!monitor.decisionFencePending());
 
-        // Under tmux with no fx query outstanding, no strict window is needed.
+        // (e) Two decision surfaces in a row: #1 closes before its DA1 arrives.
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable); // surface #1 -> target=3
+        app.terminal_input_runtime.commitPasteEventsTransition(.enable); // surface #1 closed, DA1 #3 still in flight!
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable); // surface #2 -> target=4
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_030); // #1's late reply -> received=3 < 4
+        try std.testing.expect(monitor.decisionFencePending());
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_040); // #2's own reply -> received=4 >= 4
+        try std.testing.expect(!monitor.decisionFencePending());
+
+        // (f) Startup DA1 outstanding at first approval is counted too.
+        monitor.noteDa1Sent(); // startup DA1 -> sent=5
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable); // approval -> target=6
+        for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_050); // startup DA1 -> received=5 < 6
+        try std.testing.expect(monitor.decisionFencePending());
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_060); // approval -> received=6 >= 6
+        try std.testing.expect(!monitor.decisionFencePending());
+
+        // (g) Partial/failed DA1 write marks ledger unknown -> current & future stay strict!
+        monitor.noteDa1WriteUncertain();
+        app.terminal_input_runtime.commitPasteEventsTransition(.disable);
+        for ("\x1b[?5522;2$y\x1b[?1;2c") |b| _ = monitor.feed(b, now + 1_070);
+        try std.testing.expect(monitor.decisionFencePending());
+
+        // (h) Under tmux with no fx query outstanding, no strict window is needed.
+        monitor.clearDecisionFence();
         monitor.query_state = .idle;
         try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
     }

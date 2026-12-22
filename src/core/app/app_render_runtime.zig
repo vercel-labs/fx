@@ -346,7 +346,7 @@ fn buildPendingCardProjection(
 fn orphanDiscardHintShown(app: anytype) bool {
     const App = @TypeOf(app.*);
     if (comptime !@hasField(App, "terminal_input_runtime")) return false;
-    return app.terminal_input_runtime.orphan_discard_hint_shown;
+    return app.terminal_input_runtime.orphanDiscardHintActive();
 }
 
 fn statusNoteText(app: anytype) []const u8 {
@@ -682,10 +682,13 @@ pub fn Runtime(comptime App: type) type {
                 .waiting => {},
                 .write_query => {
                     debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
-                    app.terminal.requestThemeBackground() catch |err| {
+                    if (app.terminal.requestThemeBackground()) |_| {
+                        monitor.noteDa1Sent();
+                    } else |err| {
                         debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
+                        monitor.noteDa1WriteUncertain();
                         monitor.failQuery(now_ms);
-                    };
+                    }
                 },
             }
             if (!may_ask) {
@@ -2537,6 +2540,10 @@ pub fn Runtime(comptime App: type) type {
                         &app.shell,
                     ),
                 }
+            } else if (paste_events_transition == .disable and result.bytes_written > 0) {
+                if (comptime @hasField(App, "terminal_input_runtime")) {
+                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                }
             }
             if (result.is_committed() and presentation_commits_transcript) {
                 restore_footer_prepare_state = false;
@@ -2709,7 +2716,7 @@ pub fn Runtime(comptime App: type) type {
                     return failApprovalScreen(app, agent, request.id, err);
                 if (orphan_hint.len > 0 and app.shell.layout.rows > 0) {
                     var row_buf: [256]u8 = undefined;
-                    const suffix = std.fmt.bufPrint(
+                    const suffix = std.mem.print(
                         &row_buf,
                         "\x1b[{d};1H{s}  {s}{s}\x1b[K",
                         .{ app.shell.layout.rows, ui_render.dim_style, orphan_hint, ui_render.reset_style },
@@ -2725,12 +2732,25 @@ pub fn Runtime(comptime App: type) type {
             // once it takes bytes again (`writeScreenFrame`), so a screen
             // larger than one write still reaches it whole. The request
             // stays open: a busy terminal never decides it (R3.8).
-            const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen_bytes) catch |err|
+            const painted = app.shell.writeScreenFrame(app.alloc, &app.metrics, screen_bytes) catch |err| {
+                if (paste_events_transition == .disable) {
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                    }
+                }
                 return failApprovalScreen(app, agent, request.id, err);
-            if (painted == .cut) return .{
-                .shadow_state = .terminal_partial_write,
-                .animation_visible = false,
             };
+            if (painted == .cut) {
+                if (paste_events_transition == .disable) {
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                    }
+                }
+                return .{
+                    .shadow_state = .terminal_partial_write,
+                    .animation_visible = false,
+                };
+            }
             if (comptime @hasField(App, "terminal_input_runtime")) {
                 app.terminal_input_runtime.commitPasteEventsTransition(paste_events_transition);
             }

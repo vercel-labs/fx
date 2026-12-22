@@ -866,7 +866,7 @@ pub const Runtime = struct {
     const orphan_control_string_hint = "Ignoring terminal data. Press an arrow key to continue.";
 
     pub fn orphanDiscardHintText(self: *const Runtime) []const u8 {
-        return if (self.orphan_discard_hint_shown) orphan_control_string_hint else "";
+        return if (self.orphanDiscardHintActive()) orphan_control_string_hint else "";
     }
 
     pub fn clearOrphanControlString(self: *Runtime, reason: []const u8) bool {

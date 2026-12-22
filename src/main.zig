@@ -4688,13 +4688,16 @@ const App = struct {
                 .response_fence => self.terminal.requestThemeResponseFence(),
                 .background => self.terminal.requestThemeBackground(),
             };
-            query_result catch |err| {
+            if (query_result) |_| {
+                self.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+            } else |err| {
+                self.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 self.terminal_input_runtime.terminal_theme_monitor.failQuery(now_ms);
                 debug_trace.logf("theme", "theme_query_failed kind={s} err={s}", .{
                     @tagName(request),
                     @errorName(err),
                 });
-            };
+            }
         }
         if (self.terminal_input_runtime.terminal_theme_monitor.takeRearmRequest(now_ms)) {
             debug_trace.logf("theme", "theme_notifications_rearmed", .{});
