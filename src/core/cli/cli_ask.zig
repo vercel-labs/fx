@@ -4807,9 +4807,11 @@ fn updateFinalOutput(ctx: *AskContext, finished: *const types.FinishedPrompt) !v
         return;
     }
 
-    const next_source: ?[]const u8 = if (finished.synthetic_empty == .none and hasNonWhitespaceByte(turn.assistant))
-        turn.assistant
-    else if (is_synthetic_all and ctx.final_source.items.len == 0 and hasNonWhitespaceByte(turn.assistant))
+    const wants_source = finished.synthetic_empty == .none or
+        (is_synthetic_all and ctx.final_source.items.len == 0);
+    // When `presentation_text` is null, `turn.assistant` is `text`, already checked above.
+    const next_source: ?[]const u8 = if (wants_source and
+        (finished.presentation_text == null or try presentation.hasVisibleCompletedPresentation(ctx.alloc, turn.assistant)))
         turn.assistant
     else
         null;
@@ -13889,6 +13891,10 @@ test "CLI final output handles synthetic empty, backtick whitespace, fenced seam
 
         try Helper.pushCompleted(&ctx, "", "revised", .none);
         try std.testing.expectEqualStrings("T1\n\nDone.\n\nDraft v1\n\nJoined real\n\nrevised", ctx.final_output.items);
+        try std.testing.expectEqualStrings("Draft v1", ctx.final_source.items);
+
+        try Helper.pushCompleted(&ctx, "I'm fx\n` `", "KEEP", .none);
+        try std.testing.expectEqualStrings("T1\n\nDone.\n\nDraft v1\n\nJoined real\n\nrevised\n\nKEEP", ctx.final_output.items);
         try std.testing.expectEqualStrings("Draft v1", ctx.final_source.items);
     }
 

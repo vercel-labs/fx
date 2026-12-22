@@ -741,22 +741,21 @@ fn classifySteeringGuidance(guidance: []const worker_runtime.SteeringMessage) St
     return .child_only;
 }
 
-fn hasVisibleBytes(bytes: []const u8) bool {
-    return std.mem.trim(u8, bytes, " \t\r\n").len > 0;
-}
-
 /// Captures a completed reply before a child-only mid-turn report continues
-/// the turn. When a prior Stop hook already retained a non-synthetic candidate,
-/// folds it ahead of `reply` with `joinVisibleSegments` so the original
-/// `T1\nT2\n\nT3` ordering holds. Leaves `stop_state` unchanged on OOM.
+/// the turn. When `reply` normalizes to whitespace, returns early without
+/// appending or clearing `stop_state.retained_candidate`. When a prior Stop
+/// hook already retained a non-synthetic, visible candidate, folds it ahead of
+/// `reply` with `joinVisibleSegments` so the original `T1\nT2\n\nT3` ordering
+/// holds. Leaves `stop_state` unchanged on OOM.
 fn retainJoinedReply(
     arena: Allocator,
     joined_replies: *std.ArrayList([]const u8),
     stop_state: *CommonStopState,
     reply: []const u8,
 ) Allocator.Error!void {
+    if (!try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, reply)) return;
     const entry: []const u8 = if (stop_state.retained_candidate) |retained|
-        if (!stop_state.retained_candidate_is_synthetic)
+        if (!stop_state.retained_candidate_is_synthetic and try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, retained))
             try hooks.prompt.joinVisibleSegments(arena, retained, reply)
         else
             reply
@@ -793,7 +792,7 @@ fn withJoinedReplies(
     }
     if (!(synthetic_empty_step and !has_prior_retained)) {
         const current = terminal_text.presentation orelse terminal_text.history;
-        if (hasVisibleBytes(current)) {
+        if (try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, current)) {
             try runtime_assistant_stream.appendParagraphSegment(arena, &combined, current);
         }
     }
@@ -895,7 +894,7 @@ fn continue_steering_after_stop(
     try append_steering_guidance(arena, within_turn_suffix, guidance);
     if (guidance_kind == .child_only and !stop_state.retained_candidate_is_synthetic) {
         if (stop_state.retained_candidate) |retained| {
-            if (hasVisibleBytes(retained)) {
+            if (try runtime_assistant_stream.hasVisibleCompletedPresentation(arena, retained)) {
                 try joined_replies.append(arena, retained);
             }
         }
@@ -20339,7 +20338,7 @@ fn processQueuedPromptLoop(
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
                 const steering_kind = try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, terminal_history.?, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model);
                 if (steering_kind != .none) {
-                    if (steering_kind == .child_only and hasVisibleBytes(raw_final)) {
+                    if (steering_kind == .child_only) {
                         try retainJoinedReply(arena, &joined_replies, stop_state, raw_final);
                     }
                     try endReply(deps);

@@ -4936,6 +4936,28 @@ test "child-only joined steering preserves completed replies and marks synthetic
             .expected_assistant = "Done.",
             .expected_synthetic = .none,
         },
+        // Segments that normalize to whitespace are not retained across joins.
+        .{
+            .completions = &.{ .{ .content = "` `" }, .{ .content = "", .finish_reason = .stop } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = null,
+            .expected_assistant = "Done.",
+            .expected_synthetic = .all,
+        },
+        .{
+            .completions = &.{ .{ .content = "` `" }, .{ .content = "AFTER" } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = null,
+            .expected_assistant = "AFTER",
+            .expected_synthetic = .none,
+        },
+        .{
+            .completions = &.{ .{ .content = "KEEP" }, .{ .content = "I'm fx\n` `" } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "KEEP",
+            .expected_assistant = "I'm fx\n` `",
+            .expected_synthetic = .none,
+        },
     };
 
     for (cases) |case| {

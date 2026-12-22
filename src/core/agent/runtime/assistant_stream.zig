@@ -1436,6 +1436,34 @@ pub fn textForCompletedPresentation(raw_text: []const u8, normalized_text: []con
     return normalized_text;
 }
 
+fn hasNonWhitespaceByte(bytes: []const u8) bool {
+    for (bytes) |byte| {
+        if (!std.ascii.isWhitespace(byte)) return true;
+    }
+    return false;
+}
+
+/// Returns whether `raw_text` contains any non-whitespace ASCII byte after
+/// completed-presentation normalization (`textForCompletedPresentation`).
+pub fn hasVisibleCompletedPresentation(alloc: Allocator, raw_text: []const u8) Allocator.Error!bool {
+    if (!hasNonWhitespaceByte(raw_text)) return false;
+    const normalized = try normalizeAssistantTextForDisplay(alloc, raw_text);
+    defer alloc.free(normalized);
+    return hasNonWhitespaceByte(textForCompletedPresentation(raw_text, normalized));
+}
+
+test "hasVisibleCompletedPresentation rejects strings that normalize to whitespace" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, ""));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, " \t\n"));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, "\x0b\x0c"));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, "` `"));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, "`` ``"));
+    try std.testing.expect(!try hasVisibleCompletedPresentation(alloc, "I'm fx\n` `"));
+    try std.testing.expect(try hasVisibleCompletedPresentation(alloc, "```   ```"));
+    try std.testing.expect(try hasVisibleCompletedPresentation(alloc, "Hello"));
+}
+
 /// Appends `segment` to `out`, keeping the first segment verbatim and joining
 /// later segments with a single blank line after trimming `\r`/`\n` at the seam.
 /// Leaves `out` unchanged if allocation fails.
