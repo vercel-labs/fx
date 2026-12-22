@@ -71,9 +71,20 @@ pub const Pattern = struct {
 
     /// Compiles a borrowed pattern. Caller owns any allocated slices and releases them with deinit.
     pub fn compile(alloc: Allocator, raw: []const u8) CompileError!Pattern {
+        return compileWithAnchor(alloc, raw, false);
+    }
+
+    /// Compiles a borrowed pattern anchored to the search root even when `raw`
+    /// (or an expanded brace alternative) contains no `/`, without mutating `raw`
+    /// or shortening `max_pattern_bytes`.
+    pub fn compileAnchored(alloc: Allocator, raw: []const u8) CompileError!Pattern {
+        return compileWithAnchor(alloc, raw, true);
+    }
+
+    fn compileWithAnchor(alloc: Allocator, raw: []const u8, anchored: bool) CompileError!Pattern {
         if (raw.len > max_pattern_bytes) return error.PatternTooLong;
 
-        const has_path_separator = std.mem.findScalar(u8, raw, '/') != null;
+        const has_path_separator = anchored or std.mem.findScalar(u8, raw, '/') != null;
         if (try expandBraces(alloc, raw)) |expanded| {
             defer alloc.free(expanded);
             var initialized: usize = 0;
@@ -86,7 +97,7 @@ pub const Pattern = struct {
             }
 
             for (expanded) |item| {
-                const alt_has_slash = std.mem.findScalar(u8, item, '/') != null;
+                const alt_has_slash = anchored or std.mem.findScalar(u8, item, '/') != null;
                 const alt_segments = if (alt_has_slash) try splitSegments(alloc, item) else &.{};
                 alternatives[initialized] = .{
                     .raw = item,
@@ -908,6 +919,115 @@ test "glob pattern cleans up brace expansion allocations on OOM and repeated dei
     }
 }
 
+fn compileAnchoredAndDeinitTwice(alloc: Allocator, raw: []const u8) !void {
+    var compiled = Pattern.compileAnchored(alloc, raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.PatternTooLong, error.TooManyBraceExpansions => return,
+    };
+    compiled.deinit(alloc);
+    compiled.deinit(alloc);
+}
+
+test "glob pattern compileAnchored anchors slash-free patterns and brace alternatives" {
+    const alloc = std.testing.allocator;
+
+    {
+        var pat = try Pattern.compileAnchored(alloc, "*.zig");
+        defer pat.deinit(alloc);
+        try std.testing.expect(pat.has_path_separator);
+        try std.testing.expect(pat.matchesPath("a.zig"));
+        try std.testing.expect(!pat.matchesPath("sub/a.zig"));
+        try std.testing.expectEqual(@as(?usize, 1), pat.maxDepth());
+        try std.testing.expect(!pat.matchesBasename("a.zig"));
+    }
+
+    {
+        var pat = try Pattern.compileAnchored(alloc, "**");
+        defer pat.deinit(alloc);
+        try std.testing.expect(pat.has_path_separator);
+        try std.testing.expect(pat.matchesPath("a"));
+        try std.testing.expect(pat.matchesPath("a/b"));
+        try std.testing.expectEqual(@as(?usize, null), pat.maxDepth());
+        try std.testing.expect(!pat.matchesBasename("a"));
+    }
+
+    {
+        var pat = try Pattern.compileAnchored(alloc, "**foo*");
+        defer pat.deinit(alloc);
+        try std.testing.expectEqual(@as(?usize, 1), pat.maxDepth());
+        try std.testing.expect(pat.matchesPath("xfooy"));
+        try std.testing.expect(!pat.matchesPath("sub/xfooy"));
+    }
+
+    {
+        var pat = try Pattern.compileAnchored(alloc, "{a,b}");
+        defer pat.deinit(alloc);
+        try std.testing.expect(pat.has_path_separator);
+        try std.testing.expectEqual(@as(?usize, 1), pat.maxDepth());
+        try std.testing.expect(pat.matchesPath("a"));
+        try std.testing.expect(pat.matchesPath("b"));
+        try std.testing.expect(!pat.matchesPath("sub/a"));
+        try std.testing.expect(!pat.matchesBasename("a"));
+    }
+
+    {
+        var pat = try Pattern.compileAnchored(alloc, "{a/b,c}");
+        defer pat.deinit(alloc);
+        try std.testing.expectEqual(@as(?usize, 2), pat.maxDepth());
+        for (pat.alternatives) |alt| try std.testing.expect(alt.has_path_separator);
+        try std.testing.expect(pat.matchesPath("a/b"));
+        try std.testing.expect(pat.matchesPath("c"));
+        try std.testing.expect(!pat.matchesPath("sub/c"));
+        try std.testing.expect(!pat.matchesPath("sub/a/b"));
+    }
+
+    {
+        var pat = try Pattern.compileAnchored(alloc, "{./a,b}");
+        defer pat.deinit(alloc);
+        try std.testing.expectEqual(@as(?usize, 1), pat.maxDepth());
+        try std.testing.expect(pat.matchesPath("a"));
+        try std.testing.expect(pat.matchesPath("b"));
+        try std.testing.expect(!pat.matchesPath("sub/a"));
+        try std.testing.expect(!pat.matchesPath("sub/b"));
+    }
+
+    {
+        var pat = try Pattern.compileAnchored(alloc, "{,}");
+        defer pat.deinit(alloc);
+        try std.testing.expect(!pat.matchesPath("a"));
+    }
+
+    {
+        const accepted = try alloc.alloc(u8, max_pattern_bytes);
+        defer alloc.free(accepted);
+        @memset(accepted, 'a');
+        var pat = try Pattern.compileAnchored(alloc, accepted);
+        defer pat.deinit(alloc);
+        try std.testing.expectEqual(@as(?usize, 1), pat.maxDepth());
+        try std.testing.expect(pat.matchesPath(accepted));
+
+        const rejected = try alloc.alloc(u8, max_pattern_bytes + 1);
+        defer alloc.free(rejected);
+        @memset(rejected, 'a');
+        try std.testing.expectError(error.PatternTooLong, Pattern.compileAnchored(alloc, rejected));
+    }
+
+    const oom_cases = [_][]const u8{
+        "",
+        "*.zig",
+        "**",
+        "{a,b}",
+        "{a/b,c}",
+        "{./a,b}",
+        "{,}",
+        "{a,a}{b,b}",
+        "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}",
+    };
+    for (oom_cases) |raw| {
+        try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, compileAnchoredAndDeinitTwice, .{raw});
+    }
+}
+
 const glob_pattern_compile_buffer_bytes: usize = max_pattern_bytes + 64;
 
 fn fuzzGlobPatternCompile(_: void, smith: *std.testing.Smith) !void {
@@ -953,6 +1073,23 @@ fn fuzzGlobPatternCompile(_: void, smith: *std.testing.Smith) !void {
     }
     for ([_][]const u8{ "", "a", "src/main.zig", "app/users/[id]/page.tsx", ".github/ci.yml" }) |sample| {
         try std.testing.expectEqual(compiled.matchesPath(sample), compiled.matchesPath(sample));
+    }
+
+    var anchored = try Pattern.compileAnchored(alloc, pattern);
+    defer anchored.deinit(alloc);
+
+    try std.testing.expect(anchored.has_path_separator);
+    try std.testing.expectEqual(compiled.alternatives.len, anchored.alternatives.len);
+    try expectNoAdjacentDoubleStars(anchored.segments);
+    for (anchored.alternatives) |alt| {
+        try std.testing.expect(alt.has_path_separator);
+        try expectNoAdjacentDoubleStars(alt.segments);
+    }
+    _ = anchored.maxDepth();
+    try std.testing.expect(!anchored.matchesBasename(candidate));
+    try std.testing.expectEqual(anchored.matchesPath(candidate), anchored.matchesPath(candidate));
+    for ([_][]const u8{ "", "a", "src/main.zig", "app/users/[id]/page.tsx", ".github/ci.yml" }) |sample| {
+        try std.testing.expectEqual(anchored.matchesPath(sample), anchored.matchesPath(sample));
     }
 }
 

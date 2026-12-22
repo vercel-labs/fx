@@ -2348,6 +2348,11 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   expect(fxChildEnv({ FX_TEST_RECOVERY_RETRY_BUDGET_MS: "1500" }, { inherited }).FX_TEST_RECOVERY_RETRY_BUDGET_MS).toBe("1500");
   // A developer's routing and reviewer model stay out of a test's fx.
   expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["FX_PROVIDER_ORDER", "FX_PROVIDER_STRICT", "FX_REVIEW_MODEL"]));
+  // SSH session variables stay out unless a test sets them on purpose.
+  expect(DEFAULT_UNSET_ENV_KEYS).toEqual(expect.arrayContaining(["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]));
+  expect(
+    fxChildEnv({ SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22" }, { inherited }).SSH_CONNECTION,
+  ).toBe("203.0.113.7 52144 198.51.100.9 22");
   expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 

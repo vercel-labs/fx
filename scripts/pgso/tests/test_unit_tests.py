@@ -3,7 +3,9 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tempfile
 import types
@@ -59,13 +61,14 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual("unit-tests.bc", self.paths.bitcode.name)
         self.assertEqual(("aarch64-linux", "x86_64-linux", "aarch64-macos"), unit_tests.TARGETS)
 
-    def test_every_function_is_marked_minsize_before_the_profile_use_passes(self) -> None:
+    def test_every_function_is_marked_minsize_and_cold_before_the_profile_use_passes(self) -> None:
         argv = unit_tests.optimize_argv(self.toolchain(), self.paths)
 
         self.assertEqual(
             (
                 str(self.root / "opt"),
                 "-force-attribute=minsize",
+                "-force-attribute=cold",
                 f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
                 str(self.paths.bitcode),
                 "-o",
@@ -73,7 +76,60 @@ class TransformedUnitTestsTests(unittest.TestCase):
             ),
             argv,
         )
-        self.assertFalse(any("profile" in item for item in argv[1:3]))
+        self.assertFalse(any("profile" in item for item in argv[1:4]))
+
+    def test_x86_64_unit_test_flags_actually_run_machine_outliner_under_conservative_pgo(self) -> None:
+        llvm_bin = pathlib.Path(os.environ.get("FX_PGSO_LLVM_BIN", "/opt/homebrew/opt/llvm@22/bin"))
+        llvm_as = llvm_bin / "llvm-as"
+        opt = llvm_bin / "opt"
+        llc = llvm_bin / "llc"
+        if not (llvm_as.is_file() and opt.is_file() and llc.is_file()):
+            self.skipTest("pinned LLVM 22 tools are not installed")
+
+        ir = (
+            'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+            'target triple = "x86_64-unknown-linux-musl"\n'
+            "declare void @sink(i64, i64, i64, i64) noinline\n"
+            + "".join(
+                f"define i64 @f{i}(i64 %a, i64 %b) noinline {{\n"
+                "  %x = add i64 %a, 11\n"
+                "  %y = mul i64 %x, 3\n"
+                "  %z = xor i64 %y, %b\n"
+                "  %w = sub i64 %z, 7\n"
+                "  call void @sink(i64 %x, i64 %y, i64 %z, i64 %w)\n"
+                f"  %r = add i64 %w, {i}\n"
+                "  ret i64 %r\n"
+                "}\n"
+                for i in range(1, 5)
+            )
+        )
+        ll_path = self.root / "x86_outliner.ll"
+        ll_path.write_text(ir, encoding="utf-8")
+        self.paths.bitcode.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.profile_use_base_bitcode.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([str(llvm_as), str(ll_path), "-o", str(self.paths.bitcode)], check=True)
+
+        x86_toolchain = types.SimpleNamespace(
+            opt=opt,
+            llc=llc,
+            tools=linux.Tools(ld_lld=self.root / "ld.lld", readelf=self.root / "llvm-readelf"),
+            platform=linux.X86_64,
+            target=linux.X86_64.TARGET,
+        )
+        subprocess.run(unit_tests.optimize_argv(x86_toolchain, self.paths), check=True)
+
+        # Point object_argv at the optimized bitcode and emit text assembly so we can
+        # verify MachineOutliner actually outlines under -enable-machine-outliner=conservative-pgo.
+        self.paths.profile_use_bitcode.write_bytes(self.paths.profile_use_base_bitcode.read_bytes())
+        asm_path = self.root / "x86_outliner.s"
+        obj_argv = list(unit_tests.object_argv(x86_toolchain, self.paths))
+        obj_argv[obj_argv.index("-filetype=obj")] = "-filetype=asm"
+        obj_argv[-1] = str(asm_path)
+        subprocess.run(obj_argv, check=True)
+
+        asm = asm_path.read_text(encoding="utf-8")
+        self.assertIn("OUTLINED_FUNCTION_", asm)
+        self.assertIn("callq\tOUTLINED_FUNCTION_", asm)
 
     def test_the_object_uses_the_fx_candidate_code_generation(self) -> None:
         argv = unit_tests.object_argv(self.toolchain(), self.paths)
@@ -332,6 +388,24 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(["b", "c"], summary["first_attempt"]["failed_tests"])
         warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
         self.assertEqual(["::warning title=Unit tests passed only on retry::b, c\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
+
+    def test_cancelled_unit_test_run_is_never_retried_into_a_pass(self) -> None:
+        from unittest import mock
+
+        from scripts.pgso.runner import PipelineCancelled
+
+        calls = 0
+
+        def run_once(*_args: object) -> dict[str, int]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise PipelineCancelled("pipeline cancelled by SIGTERM")
+            return {"passed": 2, "skipped": 0, "failed": 0}
+
+        with mock.patch.object(unit_tests, "_run_once", run_once), self.assertRaises(PipelineCancelled):
+            unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual(1, calls)
 
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"

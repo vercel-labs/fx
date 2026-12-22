@@ -10,6 +10,7 @@ const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const gateway_base_url = @import("../shared/gateway_base_url.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
@@ -1069,8 +1070,11 @@ pub fn loadMergedSettingsDetailedFor(
                 break :blk settings_store.PrimaryLoad.absent;
             };
             defer primary.deinit(alloc);
+            const is_active_home = if (io_mod.homeDir()) |env_home| std.mem.eql(u8, env_home, home) else false;
             switch (primary) {
-                .absent => {},
+                .absent => {
+                    if (is_active_home) gateway_endpoint.seedFromProfileValue(null);
+                },
                 .invalid => {
                     prompt_history_store_allowed = false;
                     try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
@@ -1100,6 +1104,8 @@ pub fn loadMergedSettingsDetailedFor(
                         try diagnostics.append(alloc, .{ .layer = .user, .cause = .malformed_settings });
                         user_root.?.deinit();
                         user_root = null;
+                    } else if (is_active_home) {
+                        gateway_endpoint.seedFromProfileValue(user_root.?.value);
                     }
                 },
             }

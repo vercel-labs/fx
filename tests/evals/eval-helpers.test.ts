@@ -69,9 +69,23 @@ describe("eval helpers", () => {
     expect(plain.set).toEqual({ FX_SOUND: "0" });
     expect(new Set(plain.unset)).toEqual(new Set(DEFAULT_UNSET_ENV_KEYS));
 
-    const own = fxEnvChanges({ FX_SOUND: "1", AI_GATEWAY_API_KEY: "test-key", EXTRA: "x", FX_HOME: undefined });
-    expect(own.set).toEqual({ FX_SOUND: "1", AI_GATEWAY_API_KEY: "test-key", EXTRA: "x" });
+    const own = fxEnvChanges({
+      FX_SOUND: "1",
+      AI_GATEWAY_API_KEY: "test-key",
+      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
+      EXTRA: "x",
+      FX_HOME: undefined,
+    });
+    expect(own.set).toEqual({
+      FX_SOUND: "1",
+      AI_GATEWAY_API_KEY: "test-key",
+      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
+      EXTRA: "x",
+    });
     expect(own.unset).not.toContain("AI_GATEWAY_API_KEY");
+    expect(own.unset).not.toContain("SSH_CONNECTION");
+    expect(own.unset).toContain("SSH_CLIENT");
+    expect(own.unset).toContain("SSH_TTY");
     expect(own.unset).toContain("FX_HOME");
 
     const silent = fxEnvChanges({ FX_SOUND: undefined });

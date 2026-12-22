@@ -74,6 +74,7 @@ pub fn contextHistoryRange(
                     entry.completed_tool_names = &.{};
                     entry.cancelled_command = null;
                     entry.cancelled_wait = null;
+                    entry.cancelled_pending_calls = &.{};
                 },
                 .compacted_summary => unreachable,
             }

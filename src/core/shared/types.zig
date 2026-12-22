@@ -2830,6 +2830,16 @@ pub const ImageAttachment = struct {
     pub fn droppedFromSession(self: ImageAttachment) bool {
         return self.inline_data == null and self.snapshot_path == null and self.blob_path == null and self.snapshot_sha256 != null;
     }
+
+    /// The file the model may open for this image, or null: a session's
+    /// blob (D89), otherwise the snapshot of an image not held inline.
+    /// Inline bytes without a blob own the image, and a snapshot beside them
+    /// lasts only as long as the process.
+    pub fn savedPath(self: ImageAttachment) ?[]const u8 {
+        if (self.blob_path) |path| return path;
+        if (self.inline_data != null) return null;
+        return self.snapshot_path;
+    }
 };
 
 /// An image capture replaced with a smaller JPEG copy.
@@ -4090,6 +4100,10 @@ pub const InterruptedHistoryTurn = struct {
     cancelled_command: ?CancelledCommandPresentation = null,
     /// Set only when `tool_call` is that wait.
     cancelled_wait: ?CancelledWaitPresentation = null,
+    /// Remaining calls of the cancelled step that never ran because the user
+    /// cancelled the turn. Presentation-only: replay shows their cancelled rows
+    /// beside `tool_call` so resume matches live; model history never sends them.
+    cancelled_pending_calls: []ToolCall = &.{},
     terminal_reason: InterruptedTerminalReason = .cancelled,
     cancellation_origin: CancellationOrigin = .turn,
     /// Steering stopped the request, not the task. An in-flight compaction
@@ -4164,6 +4178,14 @@ pub const FinishedPromptProjection = enum {
     assistant_text,
 };
 
+/// Whether a finished prompt carries the runtime's synthetic empty-reply
+/// placeholder (`"Done."`) instead of model-written text. In-memory only.
+pub const SyntheticEmpty = enum {
+    none,
+    history_only,
+    all,
+};
+
 pub const SnapshotFileOwnership = struct {
     /// Shared lifetime for snapshot files after worker completion. Copies must
     /// retain/release; accepted history transfers deletion responsibility.
@@ -4197,6 +4219,9 @@ pub const FinishedPrompt = struct {
     /// the turn's end capture is taken, so the commit writes only this
     /// turn's captures however late it runs; 0 when it has none.
     capture_turn: u64 = 0,
+    /// Whether this finish used the synthetic empty-reply placeholder instead
+    /// of model-written text. In-memory only; never persisted.
+    synthetic_empty: SyntheticEmpty = .none,
     /// The worker's id of the turn this finishes, so the host knows which
     /// turn's end it saved; 0 when unknown.
     turn_id: u64 = 0,
@@ -4477,6 +4502,7 @@ pub fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
                 freeCancelledCommandPresentation(alloc, presentation);
             }
             if (entry.cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
+            freeToolCallSlice(alloc, entry.cancelled_pending_calls);
         },
     }
 }
@@ -4597,6 +4623,9 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 null;
             errdefer if (cancelled_wait) |presentation| freeCancelledWaitPresentation(alloc, presentation);
 
+            const cancelled_pending_calls = try dupeToolCallSlice(alloc, entry.cancelled_pending_calls);
+            errdefer freeToolCallSlice(alloc, cancelled_pending_calls);
+
             const execution = try dupeExecutionMemory(alloc, entry.execution);
             errdefer freeExecutionMemory(alloc, execution);
             const saved_execution = if (entry.saved_execution) |saved| try dupeExecutionMemory(alloc, saved) else null;
@@ -4609,6 +4638,7 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .execution = execution,
                 .cancelled_command = cancelled_command,
                 .cancelled_wait = cancelled_wait,
+                .cancelled_pending_calls = cancelled_pending_calls,
                 .terminal_reason = entry.terminal_reason,
                 .cancellation_origin = entry.cancellation_origin,
                 .steering_handoff = entry.steering_handoff,
@@ -4674,6 +4704,7 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
         .terminal_outcome = finished.terminal_outcome,
         .snapshot_file_ownership = finished.snapshot_file_ownership,
         .capture_turn = finished.capture_turn,
+        .synthetic_empty = finished.synthetic_empty,
         .turn_id = finished.turn_id,
     };
 }
@@ -5885,11 +5916,13 @@ test "HistoryTurn helpers duplicate and free owned turns" {
         } },
         .terminal_projection = .assistant_text,
         .terminal_outcome = .completed,
+        .synthetic_empty = .history_only,
         .presentation_text = try alloc.dupe(u8, "Earlier reply.\nI stopped here."),
     };
     const finished_copy = try dupeFinishedPrompt(alloc, finished_original);
     try std.testing.expectEqual(FinishedPromptProjection.assistant_text, finished_copy.terminal_projection);
     try std.testing.expectEqual(@as(?TurnPresentationOutcome, .completed), finished_copy.terminal_outcome);
+    try std.testing.expectEqual(SyntheticEmpty.history_only, finished_copy.synthetic_empty);
     try std.testing.expectEqualStrings(finished_original.presentation_text.?, finished_copy.presentation_text.?);
     try std.testing.expect(finished_original.presentation_text.?.ptr != finished_copy.presentation_text.?.ptr);
     freeFinishedPrompt(alloc, finished_copy);
