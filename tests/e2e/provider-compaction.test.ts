@@ -765,7 +765,11 @@ describe("provider compaction", () => {
       expect(first.code).toBe(0);
       const sessionId: string = first.json.session_id;
       for (let turn = 2; turn <= 7; turn += 1) {
-        if (turn === 7) contextWindow = 45_000;
+        if (turn === 7) {
+          contextWindow = 45_000;
+          // Drop the 400k catalog copy saved by turns 1 to 6 so turn 7 reads the smaller window live.
+          rmSync(join(home, ".fx", "model-catalog"), { recursive: true, force: true });
+        }
         const compact = turn >= 6 ? { FX_AUTO_COMPACT_PERCENT: "10" } : {};
         const next = await ask({ ...env, ...compact }, cwd, root, `t${turn}`, ["--resume", sessionId, "--effort", "low"], `TURN ${turn} Continue.`);
         expect(next.code).toBe(0);

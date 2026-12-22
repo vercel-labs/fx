@@ -169,10 +169,27 @@ const CatalogSource = enum { none, disk_copy, live };
 /// loads abandoned past `discardForExit` never UAF and stale loads never overwrite disk.
 const CopyGeneration = struct {
     refs: std.atomic.Value(u32) = .init(1),
-    value: std.atomic.Value(u64) = .init(0),
+    /// Latest resolver generation; plain `u64` guarded by `save_mutex` because
+    /// wasm32 lacks 64-bit atomics.
+    value: u64 = 0,
     save_mutex: std.Io.Mutex = .init,
     /// Highest generation durably written to disk; guarded by `save_mutex`.
     last_written: u64 = 0,
+
+    fn load(self: *CopyGeneration) u64 {
+        const io = io_mod.getIo();
+        self.save_mutex.lockUncancelable(io);
+        defer self.save_mutex.unlock(io);
+        return self.value;
+    }
+
+    fn store(self: *CopyGeneration, value: u64) void {
+        const io = io_mod.getIo();
+        self.save_mutex.lockUncancelable(io);
+        defer self.save_mutex.unlock(io);
+        self.value = value;
+    }
+
     fn release(self: *CopyGeneration, alloc: Allocator) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) alloc.destroy(self);
     }
@@ -214,9 +231,10 @@ pub const CapabilityResolver = struct {
     latest_generation: u64 = 0,
     /// Guards `pending_load`, `abandoned_loads`, `latest_generation`,
     /// `copy_generation`, `CatalogLoad.waiters`, and `CatalogLoad.claiming`.
-    /// Strict lock order: `load_mutex -> adoption_mutex`. `CopyGeneration.save_mutex`
-    /// is a leaf lock, never nested with `load_mutex` or `adoption_mutex`.
-    /// Never held across `waitLoadPoll`, `thread.join`, or I/O.
+    /// Strict lock order: `load_mutex -> adoption_mutex` and
+    /// `load_mutex -> CopyGeneration.save_mutex` (`save_mutex` is a strict leaf
+    /// lock, never nested with `adoption_mutex` or acquired before `load_mutex`).
+    /// Never held across `waitLoadPoll`, `thread.join`, or network I/O.
     load_mutex: std.Io.Mutex = .init,
 
     pub fn deinit(self: *CapabilityResolver, alloc: Allocator) void {
@@ -396,7 +414,7 @@ pub const CapabilityResolver = struct {
     fn retainCopyGenerationLocked(self: *CapabilityResolver, alloc: Allocator) Allocator.Error!*CopyGeneration {
         const gen = self.copy_generation orelse blk: {
             const created = try alloc.create(CopyGeneration);
-            created.* = .{ .value = .init(self.latest_generation) };
+            created.* = .{ .value = self.latest_generation };
             self.copy_generation = created;
             break :blk created;
         };
@@ -406,7 +424,7 @@ pub const CapabilityResolver = struct {
 
     fn nextGenerationLocked(self: *CapabilityResolver) u64 {
         self.latest_generation += 1;
-        if (self.copy_generation) |gen| gen.value.store(self.latest_generation, .release);
+        if (self.copy_generation) |gen| gen.store(self.latest_generation);
         return self.latest_generation;
     }
 
@@ -1180,7 +1198,7 @@ const CatalogLoad = struct {
     fn run(self: *CatalogLoad, alloc: Allocator) void {
         self.result = model_catalog.fetchWithPublicFallback(self.provider, alloc, self.input);
         if (self.copy_home) |home| {
-            if (!self.cancel_requested.load(.seq_cst) and self.copy_generation.?.value.load(.acquire) <= self.generation) {
+            if (!self.cancel_requested.load(.seq_cst) and self.copy_generation.?.load() <= self.generation) {
                 if (encodeCatalogCopy(alloc, self.provider, self.input.endpoint, self.input.access, &self.result)) |copy| {
                     defer alloc.free(copy.bytes);
                     writeCatalogCopy(alloc, home, &copy, self.generation, self.copy_generation.?, &self.cancel_requested);
@@ -1240,10 +1258,11 @@ fn encodeCatalogCopy(alloc: Allocator, provider: model_catalog.Provider, endpoin
 
 fn writeCatalogCopy(alloc: Allocator, home: []const u8, copy: *const EncodedCopy, generation: u64, copy_gen: *CopyGeneration, cancel_requested: ?*const std.atomic.Value(bool)) void {
     if (comptime !disk_copies_supported) return;
-    if (copy_gen.value.load(.acquire) > generation) return;
-    copy_gen.save_mutex.lockUncancelable(io_mod.getIo());
-    defer copy_gen.save_mutex.unlock(io_mod.getIo());
-    if (copy_gen.value.load(.acquire) > generation or copy_gen.last_written >= generation) return;
+    if (cancel_requested) |flag| if (flag.load(.seq_cst)) return;
+    const io = io_mod.getIo();
+    copy_gen.save_mutex.lockUncancelable(io);
+    defer copy_gen.save_mutex.unlock(io);
+    if (copy_gen.value > generation or copy_gen.last_written >= generation) return;
     if (cancel_requested) |flag| if (flag.load(.seq_cst)) return;
     model_catalog_cache.writeBytes(alloc, home, &copy.name, copy.bytes) catch |err| {
         debug_trace.logf("gateway", "model catalog copy not saved err={s}", .{@errorName(err)});
@@ -2878,7 +2897,7 @@ test "CapabilityResolver waits live over disk_copy and skips saving invalid, can
     const enc2 = encodeCatalogCopy(alloc, provider, "/v1/models", access, &res2).?;
     defer alloc.free(enc2.bytes);
 
-    var copy_gen: CopyGeneration = .{ .value = .init(2) };
+    var copy_gen: CopyGeneration = .{ .value = 2 };
     var cancelled = std.atomic.Value(bool).init(true);
     writeCatalogCopy(alloc, home, &enc2, 2, &copy_gen, &cancelled);
     try std.testing.expect((try model_catalog_cache.read(alloc, home, &name)) == null);
@@ -2894,7 +2913,7 @@ test "CapabilityResolver waits live over disk_copy and skips saving invalid, can
     // Even while copy_gen.value is still 1 (e.g. L2 spawned before nextGenerationLocked),
     // once gen=2 is written, last_written blocks stale gen=1 from overwriting it.
     try model_catalog_cache.writeBytes(alloc, home, &name, enc1.bytes);
-    var race_gen: CopyGeneration = .{ .value = .init(1) };
+    var race_gen: CopyGeneration = .{ .value = 1 };
     writeCatalogCopy(alloc, home, &enc2, 2, &race_gen, null);
     try std.testing.expectEqual(@as(u64, 2), race_gen.last_written);
     writeCatalogCopy(alloc, home, &enc1, 1, &race_gen, null);
