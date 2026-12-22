@@ -461,7 +461,7 @@ test "a subagent at work and one waiting for an approval get the same refusal fo
         .instructions = "New rules.",
     } });
     defer request.deinit(alloc);
-    // `status` says "waiting for an approval" for the second phase, and
+    // `status` says "waiting for your approval" for the second phase, and
     // "waiting for the user's answer" for a running subagent that has asked
     // (`Runtime.ChildState`). `plan` refuses instructions in both phases, so
     // the sentence says busy, which is true of each, not working.

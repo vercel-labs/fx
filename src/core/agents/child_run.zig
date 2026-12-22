@@ -7,6 +7,7 @@ const child_env = @import("../child_env/child_env.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const subagent_authority = @import("../subagent/authority.zig");
 const credentials = @import("../auth/credentials.zig");
+const permission_prompter = @import("../permissions/permission_prompter.zig");
 const subagent_execution = @import("../subagent/execution.zig");
 const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
@@ -42,6 +43,10 @@ pub const ChildRun = struct {
     /// the finished turn and routes approvals to main's approval registry.
     /// Borrowed until `finish`.
     turn: ?*subagent_execution.TurnContext = null,
+    /// Routes tool approvals to the parent host when `turn` is null (for a turn
+    /// the user typed on the subagent's screen, a hand-off, or a wake from the
+    /// subagent's own child). Borrowed from the owning `ChildAgent`.
+    own_approval_prompter: ?permission_prompter.Prompter = null,
     /// Where the slot thread waits for the run to end. Borrowed until `finish`.
     completion: ?*Completion = null,
     /// The provider's last terminal error in this run, reported to the parent

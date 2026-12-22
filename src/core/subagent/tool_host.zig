@@ -1581,17 +1581,8 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         if (self.pending.items.len > 0 or self.busy.items.len == 0) return false;
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        var lock = self.managed.state_store.acquireLock();
-        defer lock.release();
-        var registry = self.managed.state_store.load(arena.allocator()) catch |err| {
-            debug_trace.logf("mailbox", "approval wait check failed err={s}", .{@errorName(err)});
-            return false;
-        };
         for (self.busy.items) |id| {
-            const child = registry.findById(id) orelse return false;
-            if (child.phase != .awaiting_approval) return false;
+            if (!self.approvals.hasPendingForChild(id)) return false;
         }
         return true;
     }
@@ -2852,6 +2843,10 @@ pub const Runtime = struct {
             break :blk self.turn_works.swapRemove(index);
         };
         defer work.deinit(self.alloc);
+        _ = self.approvals.invalidateChild(work.child_id) catch |err| blk: {
+            debug_trace.logf("mailbox", "user work approval invalidate failed child={s} err={s}", .{ work.child_id, @errorName(err) });
+            break :blk 0;
+        };
         var posted = self.finishTurnWork(work, outcome, reply);
         if (end_test_controls.settleArmed()) end_test_controls.holdBeforeSettle(child_id);
         // Runs after the lock below is released: a closing child's close is
@@ -3166,7 +3161,7 @@ pub const Runtime = struct {
 
         fn label(self: ChildState) []const u8 {
             return switch (self) {
-                .awaiting_approval => "waiting for an approval",
+                .awaiting_approval => "waiting for your approval",
                 .awaiting_answer => "waiting for the user's answer",
                 .working => "working",
                 .interrupted => "interrupted",
@@ -3215,22 +3210,31 @@ pub const Runtime = struct {
         return waits.items;
     }
 
-    /// Under `admission_mutex`. `waits` is what `userWaitsLocked` returned
-    /// while the lock was held.
-    fn childStateLocked(self: *const Runtime, child: child_state.Child, waits: []const managed_owner.Owner.UserWaiting) ChildState {
+    fn hasChildId(ids: []const []const u8, child_id: []const u8) bool {
+        for (ids) |id| if (std.mem.eql(u8, id, child_id)) return true;
+        return false;
+    }
+
+    /// Under `admission_mutex`. `waits` is what `userWaitsLocked` returned and
+    /// `pending_approvals` is what `self.approvals.pendingChildIds` returned,
+    /// both read before taking the state-store lock. Approval state comes only
+    /// from `self.approvals` so `status` and `approve` always agree (`R1.8`).
+    fn childStateLocked(
+        self: *const Runtime,
+        child: child_state.Child,
+        waits: []const managed_owner.Owner.UserWaiting,
+        pending_approvals: []const []const u8,
+    ) ChildState {
         // The registry holds a work that nothing runs: an end could not be
         // recorded. Nothing starts or ends it, and its messages are refused,
         // until a restart clears it.
         const open = child.phase == .running or child.phase == .awaiting_approval;
         if (open and !self.isBusyLocked(child.id) and !self.inTurnWorkLocked(child.id)) return .refusing;
-        if (child.phase == .awaiting_approval) return .awaiting_approval;
-        if (self.isBusyLocked(child.id)) {
-            // A wait counts only while the child works, so one a turn's end
-            // left behind could not outlast it.
-            for (waits) |entry| if (std.mem.eql(u8, entry.child_id, child.id)) return switch (entry.wait) {
-                .approval => .awaiting_approval,
-                .question => .awaiting_answer,
-            };
+        if (hasChildId(pending_approvals, child.id)) return .awaiting_approval;
+        if (self.isBusyLocked(child.id) or self.inTurnWorkLocked(child.id)) {
+            // A question wait counts only while the child works, so one a
+            // turn's end left behind could not outlast it.
+            for (waits) |entry| if (std.mem.eql(u8, entry.child_id, child.id) and entry.wait == .question) return .awaiting_answer;
             return .working;
         }
         return switch (child.phase) {
@@ -3252,6 +3256,7 @@ pub const Runtime = struct {
     fn idleOthers(self: *Runtime, alloc: Allocator, except_child_id: []const u8) ![]const IdleEntry {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
+        const pending_approvals = try self.approvals.pendingChildIds(alloc);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         const registry = try self.managed.state_store.load(alloc);
@@ -3262,7 +3267,7 @@ pub const Runtime = struct {
             if (self.closingIndexLocked(child.id) != null or self.hasPendingLocked(child.id)) continue;
             // A child that waits for the user is busy, so it is not idle
             // whichever way it waits.
-            if (self.childStateLocked(child, &.{}) != .idle) continue;
+            if (self.childStateLocked(child, &.{}, pending_approvals) != .idle) continue;
             try entries.append(alloc, .{ .name = name, .purpose = child.purpose });
         }
         return entries.items;
@@ -3323,6 +3328,7 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         const waits = try self.userWaitsLocked(alloc);
+        const pending_approvals = try self.approvals.pendingChildIds(alloc);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         const registry = try self.managed.state_store.load(alloc);
@@ -3332,7 +3338,7 @@ pub const Runtime = struct {
             if (self.closingIndexLocked(child.id) != null) continue;
             try rows.append(alloc, .{
                 .name = name,
-                .state = self.childStateLocked(child, waits).noteLabel(kind),
+                .state = self.childStateLocked(child, waits, pending_approvals).noteLabel(kind),
                 .outcome = if (child.last_outcome) |outcome| @tagName(outcome) else null,
                 .purpose = child.purpose,
             });
@@ -3359,6 +3365,7 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         const waits = try self.userWaitsLocked(a);
+        const pending_approvals = try self.approvals.pendingChildIds(a);
         var lock = self.managed.state_store.acquireLock();
         defer lock.release();
         var registry = try self.managed.state_store.load(a);
@@ -3372,7 +3379,7 @@ pub const Runtime = struct {
                 if (std.mem.eql(u8, item.child_id, child.id)) waiting += 1;
             }
             if (listed > 0) out.writer.writeByte('\n') catch return error.OutOfMemory;
-            out.writer.print("{s}: {s}", .{ name, self.childStateLocked(child, waits).label() }) catch return error.OutOfMemory;
+            out.writer.print("{s}: {s}", .{ name, self.childStateLocked(child, waits, pending_approvals).label() }) catch return error.OutOfMemory;
             if (self.isBusyLocked(child.id)) for (calls) |entry| {
                 if (!std.mem.eql(u8, entry.child_id, child.id)) continue;
                 out.writer.print(", in {s} for ", .{entry.call.label()}) catch return error.OutOfMemory;
@@ -4117,6 +4124,67 @@ pub const Runtime = struct {
     /// owner, who was told of it and has not answered it.
     pub fn approvalWaitsNoted(self: *Runtime, child_id: []const u8, request_id: u64) bool {
         return self.approvals.waitsNoted(child_id, request_id);
+    }
+
+    /// Whether a person answers prompts at the root of this host's tree.
+    pub fn personAtRoot(self: *const Runtime) bool {
+        return self.managed.person_at_root;
+    }
+
+    /// Routes a tool approval from a subagent turn its parent did not start
+    /// (such as a turn typed on the subagent's screen) through this host's
+    /// registry and parent note hook.
+    pub fn requestTurnApproval(
+        self: *Runtime,
+        alloc: Allocator,
+        child_id: []const u8,
+        worker: *worker_runtime.WorkerRuntime,
+        request: permission_request.PermissionRequest,
+        call: types.ToolCall,
+        review: ?*const @import("../output/diff.zig").FileReview,
+        grant_offer: ?[]const types.PermissionGrant,
+    ) !permission_request.OwnedPermissionResponse {
+        var gate = approval_registry.WorkerGate.init(worker);
+        defer gate.closeAndWait();
+
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+
+        var work_id: ?[]const u8 = null;
+        var work_opened = false;
+        var child_name: ?[]const u8 = null;
+        {
+            self.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer self.admission_mutex.unlock(io_mod.getIo());
+            if (self.findTurnWorkLocked(child_id)) |index| {
+                const work = self.turn_works.items[index];
+                work_id = try a.dupe(u8, work.work_id);
+                work_opened = work.opened;
+            }
+            var lock = self.managed.state_store.acquireLock();
+            defer lock.release();
+            var registry = try self.managed.state_store.load(a);
+            if (registry.findById(child_id)) |child| {
+                if (child.agentName()) |name| child_name = try a.dupe(u8, name);
+            }
+        }
+        const resolved_work_id = work_id orelse try a.print("fxown:{d}", .{worker.activeTurnId()});
+        return execution.TurnContext.requestRoutedPermission(.{
+            .alloc = self.alloc,
+            .worker = worker,
+            .live_authority = &self.authority_resolver,
+            .approval_registry = &self.approvals,
+            .worker_route = gate.workerRoute(),
+            .child_id = child_id,
+            .child_name = child_name,
+            .work_id = resolved_work_id,
+            .phase_context = &self.managed,
+            .phase_fn = managed_owner.Owner.phaseTransition,
+            .update_phase = work_opened,
+            .approval_note_context = self,
+            .approval_note_fn = noteApprovalHook,
+        }, alloc, request, call, review, grant_offer);
     }
 
     /// Tells the owner, as child `child_id`'s own message, that it waits on
@@ -11820,7 +11888,7 @@ fn expectNoWaitingLabel(runtime: *Runtime, arena: Allocator) !void {
 fn expectAskEnds(kind: AskKind, end: AskEnd) !void {
     const alloc = std.testing.allocator;
     var host: HostedAskHost = undefined;
-    try host.init(if (kind == .permission) .permission else .question);
+    try host.init(if (kind == .permission) .parent_approval else .question);
     defer host.deinit();
     const runtime = host.runtime;
     const arena = host.arena();
@@ -11829,8 +11897,17 @@ fn expectAskEnds(kind: AskKind, end: AskEnd) !void {
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "ask" } }, "call-1", null);
     try waitForBlockedOnUser(hosted);
     const child_id = try reviewerId(runtime, arena);
+    if (kind == .permission) {
+        const deadline = test_wait_limit.toDeadline(io_mod.getIo());
+        while (!runtime.approvals.hasPendingForChild(child_id)) {
+            const seen = runtime.approvals.pendingRevision();
+            if (runtime.approvals.hasPendingForChild(child_id)) break;
+            runtime.approvals.waitForPendingChange(seen, deadline) catch
+                return waitRanOut(error.ApprovalNeverPending, "the child registered its approval");
+        }
+    }
     const label = switch (kind) {
-        .permission => "reviewer: waiting for an approval, reports final",
+        .permission => "reviewer: waiting for your approval, reports final",
         .question => "reviewer: waiting for the user's answer, reports final",
     };
     const waiting = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-2", null);
@@ -11918,7 +11995,7 @@ test "status says a subagent waits for the user's answer, and not once fx quits"
 
 test "only the subagent that waits for the user says so" {
     var host: HostedAskHost = undefined;
-    try host.init(.permission);
+    try host.init(.parent_approval);
     defer host.deinit();
     const runtime = host.runtime;
     const arena = host.arena();
@@ -11929,9 +12006,17 @@ test "only the subagent that waits for the user says so" {
     try waitUntilQuiet(runtime);
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "ask" } }, "call-2", null);
     try waitForBlockedOnUser(hosted);
+    const reviewer_id = try reviewerId(runtime, arena);
+    const deadline = test_wait_limit.toDeadline(io_mod.getIo());
+    while (!runtime.approvals.hasPendingForChild(reviewer_id)) {
+        const seen = runtime.approvals.pendingRevision();
+        if (runtime.approvals.hasPendingForChild(reviewer_id)) break;
+        runtime.approvals.waitForPendingChange(seen, deadline) catch
+            return waitRanOut(error.ApprovalNeverPending, "reviewer registered its approval");
+    }
     const status = try callTool(runtime, arena, .{ .status = .{} }, "call-3", null);
     try expectHas(status, "builder: idle");
-    try expectHas(status, "reviewer: waiting for an approval");
+    try expectHas(status, "reviewer: waiting for your approval");
     try decideWaitingPermission(hosted, .once);
     try waitUntilQuiet(runtime);
 }
@@ -11942,7 +12027,30 @@ fn askThread(worker: *worker_runtime.WorkerRuntime, returned: *std.Io.Event) voi
     response.deinit();
 }
 
-test "a turn the user typed on a hosted subagent's screen shows its wait too" {
+const RoutedAskArgs = struct {
+    runtime: *Runtime,
+    child_id: []const u8,
+    worker: *worker_runtime.WorkerRuntime,
+    decision: ?types.ToolPermissionDecision = null,
+    returned: std.Io.Event = .unset,
+
+    fn run(self: *RoutedAskArgs) void {
+        defer self.returned.set(io_mod.getIo());
+        var response = self.runtime.requestTurnApproval(
+            std.testing.allocator,
+            self.child_id,
+            self.worker,
+            .{ .label = "Run it?" },
+            .{ .id = "call-1", .name = "shell", .arguments_json = "{}" },
+            null,
+            null,
+        ) catch return;
+        defer response.deinit();
+        self.decision = response.decision;
+    }
+};
+
+test "a turn the user typed on a hosted subagent's screen routes its approval to main and clears on answer" {
     const alloc = std.testing.allocator;
     var host: HostedAskHost = undefined;
     try host.init(.nothing);
@@ -11955,28 +12063,149 @@ test "a turn the user typed on a hosted subagent's screen shows its wait too" {
     try waitUntilQuiet(runtime);
     const child_id = try reviewerId(runtime, arena);
 
-    // The user types on the child's screen, and its tool call asks.
+    // The user types on the child's screen, and its tool call asks via requestTurnApproval.
     try std.testing.expect(hosted.beginDirectProcessing(9));
     const work_id = runtime.beginUserWork(alloc, child_id, hosted, null).?;
     defer alloc.free(work_id);
+    var args = RoutedAskArgs{ .runtime = runtime, .child_id = child_id, .worker = hosted };
+    var thread = try TestThread.start(.with(hosted, worker_runtime.WorkerRuntime.requestStop), RoutedAskArgs.run, .{&args});
+    defer thread.end();
+    const deadline = test_wait_limit.toDeadline(io_mod.getIo());
+    while (!runtime.approvals.hasPendingForChild(child_id)) {
+        const seen = runtime.approvals.pendingRevision();
+        if (runtime.approvals.hasPendingForChild(child_id)) break;
+        runtime.approvals.waitForPendingChange(seen, deadline) catch
+            return waitRanOut(error.ApprovalNeverPending, "typed turn approval registered");
+    }
+    const waiting = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-2", null);
+    try expectHas(waiting, "reviewer: waiting for your approval");
+
+    // Main denies the approval on the user-typed turn.
+    const denied = try callTool(runtime, arena, .{ .deny = .{ .agent = "reviewer", .message = "not needed" } }, "call-3", null);
+    try expectHas(denied, "Refused reviewer's request");
+    const asked = testing_event.setInTime(&args.returned);
+    if (asked) thread.join() else thread.end();
+    try std.testing.expect(asked);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), args.decision);
+    try std.testing.expect(!runtime.approvals.hasPendingForChild(child_id));
+
+    // A second answer reports nothing waiting, status says working, and persisted phase is running.
+    const second = try callTool(runtime, arena, .{ .approve = .{ .agent = "reviewer" } }, "call-4", null);
+    try expectHas(second, "reviewer has no approval request waiting.");
+    const answered = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-5", null);
+    try expectHas(answered, "reviewer: working");
+    var reg = try runtime.managed.state_store.load(arena);
+    try std.testing.expectEqual(child_state.Phase.running, reg.findById(child_id).?.phase);
+
+    runtime.endUserWork(child_id, work_id, .completed, "done");
+    hosted.finishProcessing();
+    try waitUntilQuiet(runtime);
+    const ended = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-6", null);
+    try expectHas(ended, "reviewer: idle");
+}
+
+test "a person-only worker approval not in the registry does not make status claim waiting for your approval" {
+    const alloc = std.testing.allocator;
+    var host: HostedAskHost = undefined;
+    try host.init(.nothing);
+    defer host.deinit();
+    const runtime = host.runtime;
+    const arena = host.arena();
+    const hosted = &host.hosted;
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+
+    try std.testing.expect(hosted.beginDirectProcessing(10));
+    const work_id = runtime.beginUserWork(alloc, child_id, hosted, null).?;
+    defer alloc.free(work_id);
     var returned: std.Io.Event = .unset;
-    // A wait that does not end is stopped, so the test fails instead of hanging.
     var thread = try TestThread.start(.with(hosted, worker_runtime.WorkerRuntime.requestStop), askThread, .{ hosted, &returned });
     defer thread.end();
     try waitForBlockedOnUser(hosted);
-    const waiting = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-2", null);
-    try expectHas(waiting, "reviewer: waiting for an approval");
+    const status = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-2", null);
+    try expectHas(status, "reviewer: working");
+    try expectNotWaiting(status);
     try decideWaitingPermission(hosted, .once);
     const asked = testing_event.setInTime(&returned);
     if (asked) thread.join() else thread.end();
     try std.testing.expect(asked);
-    const answered = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-3", null);
-    try expectHas(answered, "reviewer: working");
     runtime.endUserWork(child_id, work_id, .completed, "done");
     hosted.finishProcessing();
     try waitUntilQuiet(runtime);
-    const ended = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-4", null);
-    try expectHas(ended, "reviewer: idle");
+}
+
+test "a user-typed turn approval works when main approves and cleans up on cancel or before work opens" {
+    const alloc = std.testing.allocator;
+    var host: HostedAskHost = undefined;
+    try host.init(.nothing);
+    defer host.deinit();
+    const runtime = host.runtime;
+    const arena = host.arena();
+    const hosted = &host.hosted;
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+
+    // Case 1: approve before `beginUserWork` opens (update_phase = false path).
+    {
+        try std.testing.expect(hosted.beginDirectProcessing(11));
+        defer hosted.finishProcessing();
+        var args = RoutedAskArgs{ .runtime = runtime, .child_id = child_id, .worker = hosted };
+        var thread = try TestThread.start(.with(hosted, worker_runtime.WorkerRuntime.requestStop), RoutedAskArgs.run, .{&args});
+        defer thread.end();
+        const deadline = test_wait_limit.toDeadline(io_mod.getIo());
+        while (!runtime.approvals.hasPendingForChild(child_id)) {
+            const seen = runtime.approvals.pendingRevision();
+            if (runtime.approvals.hasPendingForChild(child_id)) break;
+            runtime.approvals.waitForPendingChange(seen, deadline) catch
+                return waitRanOut(error.ApprovalNeverPending, "unopened typed turn approval registered");
+        }
+        const status = try callTool(runtime, arena, .{ .status = .{ .agent = "reviewer" } }, "call-2", null);
+        try expectHas(status, "reviewer: waiting for your approval");
+        const Allow = struct {
+            fn check(_: *anyopaque, _: Allocator, _: types.ToolCall) anyerror!?[]const u8 {
+                return null;
+            }
+        };
+        var dummy: u8 = 0;
+        const approved = try runtime.answerApproval(arena, "reviewer", .once, null, .{ .context = &dummy, .check_fn = Allow.check });
+        try expectHas(approved.body, "Allowed reviewer's request");
+        const asked = testing_event.setInTime(&args.returned);
+        if (asked) thread.join() else thread.end();
+        try std.testing.expect(asked);
+        try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), args.decision);
+        try std.testing.expect(!runtime.approvals.hasPendingForChild(child_id));
+    }
+
+    // Case 2: user cancels a typed turn while approval waits -> binding withdrawn and phase returns to running.
+    {
+        try std.testing.expect(hosted.beginDirectProcessing(12));
+        defer hosted.finishProcessing();
+        const work_id = runtime.beginUserWork(alloc, child_id, hosted, 12).?;
+        defer alloc.free(work_id);
+        var args = RoutedAskArgs{ .runtime = runtime, .child_id = child_id, .worker = hosted };
+        var thread = try TestThread.start(.with(hosted, worker_runtime.WorkerRuntime.requestStop), RoutedAskArgs.run, .{&args});
+        defer thread.end();
+        const deadline = test_wait_limit.toDeadline(io_mod.getIo());
+        while (!runtime.approvals.hasPendingForChild(child_id)) {
+            const seen = runtime.approvals.pendingRevision();
+            if (runtime.approvals.hasPendingForChild(child_id)) break;
+            runtime.approvals.waitForPendingChange(seen, deadline) catch
+                return waitRanOut(error.ApprovalNeverPending, "typed turn approval registered before cancel");
+        }
+        hosted.cancelApprovalTurn();
+        const asked = testing_event.setInTime(&args.returned);
+        if (asked) thread.join() else thread.end();
+        try std.testing.expect(asked);
+        try std.testing.expect(!runtime.approvals.hasPendingForChild(child_id));
+        var reg = try runtime.managed.state_store.load(arena);
+        try std.testing.expectEqual(child_state.Phase.running, reg.findById(child_id).?.phase);
+        runtime.endUserWork(child_id, work_id, .cancelled, "");
+    }
+    try waitUntilQuiet(runtime);
 }
 
 /// The team note for rows in every state `Runtime.ChildState` has but `refusing`, as a note
@@ -11997,7 +12226,7 @@ test "a row of a kept team note that waits says when the wait was true, and one 
     const kept = try teamNoteForEveryState(alloc, .kept);
     defer alloc.free(kept);
     try std.testing.expectEqualStrings(team_head ++
-        "\n- writer: waiting for an approval when this turn started. For: You write src/out.txt." ++
+        "\n- writer: waiting for your approval when this turn started. For: You write src/out.txt." ++
         "\n- asker: waiting for the user's answer when this turn started, last work completed. For: You ask the user." ++
         "\n- runner: working." ++
         "\n- and 1 more; status lists every one.\n" ++ team_guidance, kept);
@@ -12005,13 +12234,13 @@ test "a row of a kept team note that waits says when the wait was true, and one 
     const fresh = try teamNoteForEveryState(alloc, .fresh);
     defer alloc.free(fresh);
     try std.testing.expectEqualStrings(team_head ++
-        "\n- writer: waiting for an approval. For: You write src/out.txt." ++
+        "\n- writer: waiting for your approval. For: You write src/out.txt." ++
         "\n- asker: waiting for the user's answer, last work completed. For: You ask the user." ++
         "\n- runner: working." ++
         "\n- and 1 more; status lists every one.\n" ++ team_guidance, fresh);
 
     // `status` names the state the same way for both kinds of note.
-    try std.testing.expectEqualStrings("waiting for an approval", Runtime.ChildState.awaiting_approval.label());
+    try std.testing.expectEqualStrings("waiting for your approval", Runtime.ChildState.awaiting_approval.label());
     try std.testing.expectEqualStrings("waiting for the user's answer", Runtime.ChildState.awaiting_answer.label());
 }
 
@@ -12027,17 +12256,25 @@ test "a kept team note says a subagent waited when the turn started after the wa
     // A first work ends, so the row has a last outcome, and the second waits.
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-1", null);
     try waitUntilQuiet(runtime);
-    host.fixture.asks = .permission;
+    host.fixture.asks = .parent_approval;
     // Only a message that starts with "ask" makes a run wait on the user.
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "ask again" } }, "call-2", null);
     try waitForBlockedOnUser(hosted);
+    const reviewer_id = try reviewerId(runtime, arena);
+    const deadline = test_wait_limit.toDeadline(io_mod.getIo());
+    while (!runtime.approvals.hasPendingForChild(reviewer_id)) {
+        const seen = runtime.approvals.pendingRevision();
+        if (runtime.approvals.hasPendingForChild(reviewer_id)) break;
+        runtime.approvals.waitForPendingChange(seen, deadline) catch
+            return waitRanOut(error.ApprovalNeverPending, "reviewer registered its approval");
+    }
 
     const turn = (try runtime.teamNote(alloc, 7)).?;
     defer alloc.free(turn);
-    try expectHas(turn, "\n- reviewer: waiting for an approval when this turn started, last work completed.");
+    try expectHas(turn, "\n- reviewer: waiting for your approval when this turn started, last work completed.");
     const fresh = (try runtime.teamNote(alloc, 0)).?;
     defer alloc.free(fresh);
-    try expectHas(fresh, "\n- reviewer: waiting for an approval, last work completed.");
+    try expectHas(fresh, "\n- reviewer: waiting for your approval, last work completed.");
 
     try decideWaitingPermission(hosted, .once);
     try waitUntilQuiet(runtime);
@@ -16161,6 +16398,29 @@ test "the waiting loop answers the fallback after a request is marked noted" {
     try std.testing.expectEqual(@as(?Runtime.TreeWake, .approvals_unanswered), result);
 }
 
+test "subagent approval status says working after answer even while persisted phase is awaiting approval" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+    const alloc = std.testing.allocator;
+    try t.register("run touch marker");
+    try t.runtime.busy.append(alloc, try alloc.dupe(u8, "child-1"));
+    var children = try t.runtime.managed.state_store.load(t.arena());
+    const child = children.findById("child-1") orelse return error.TestUnexpectedResult;
+    child.phase = .awaiting_approval;
+    try t.runtime.managed.state_store.save(t.arena(), children);
+
+    const waiting = try callTool(t.runtime, t.arena(), .{ .status = .{ .agent = "reviewer" } }, "call-1", null);
+    try expectHas(waiting, "reviewer: waiting for your approval");
+    try std.testing.expect(t.runtime.onlyApprovalWaits());
+
+    try std.testing.expect((try t.runtime.approvals.resolve("approval-1", "child-1", .once, null, 2)) == .accepted);
+    const after = try callTool(t.runtime, t.arena(), .{ .status = .{ .agent = "reviewer" } }, "call-2", null);
+    try expectHas(after, "reviewer: working");
+    try expectNotWaiting(after);
+    try std.testing.expect(!t.runtime.onlyApprovalWaits());
+}
+
 /// Holds a parent's stop inside its admission section, so a test can prove the
 /// approval note never waits for that mutex.
 const AdmissionHold = struct {
@@ -17743,9 +18003,7 @@ test "Store.load OOM callers keep safe fallbacks and emit trace diagnostics" {
             while (runtime.busy.items.len > 0) runtime.alloc.free(runtime.busy.pop().?);
         }
 
-        shot.armRange(0, 1);
         try std.testing.expect(!runtime.onlyApprovalWaits());
-        shot.disarm();
 
         var idle_arena_state = std.heap.ArenaAllocator.init(shot.allocator());
         defer idle_arena_state.deinit();
@@ -17763,7 +18021,6 @@ test "Store.load OOM callers keep safe fallbacks and emit trace diagnostics" {
         defer trace_file.close(io_mod.getIo());
         const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
         defer alloc.free(trace);
-        try std.testing.expect(std.mem.find(u8, trace, "approval wait check failed err=OutOfMemory") != null);
         try std.testing.expect(std.mem.find(u8, trace, "event=idle_unknown child=") != null);
     }
 

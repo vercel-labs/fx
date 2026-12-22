@@ -11,9 +11,10 @@
 (*                                                                         *)
 (* The person's spec: the request goes to main, which answers `approve` or *)
 (* `deny` under its own permissions, as in Part 1. It still                *)
-(* shows on the subagent's own screen, so the person can answer there; a   *)
-(* turn the person typed on that screen stays with the person; main's      *)
-(* screen no longer borrows the request; the footer and the agent list stop *)
+(* shows on the subagent's own screen, so the person can answer there;     *)
+(* turns the person typed on that screen also route to main, while a       *)
+(* command's `fx mcp call` stays with the person; main's screen no longer  *)
+(* borrows a parent-routed request; the footer and the agent list stop     *)
 (* saying the subagent needs the person for it.                            *)
 (*                                                                         *)
 (* Design = "trial" is the reverted step 3b: the turn's prompter for a     *)
@@ -35,11 +36,12 @@
 (* `NoStaleLent` the rule that no screen holds a request that stopped       *)
 (* waiting (map M1.3a). `a` breaks the first and the trial the second.      *)
 (*                                                                         *)
-(* `Ask` is requestChildPermission and registerApproval                    *)
-(* (src/core/subagent/execution.zig:495-537, :621-653): a run the parent   *)
-(* started registers and waits on the child's own worker                  *)
-(* (worker_runtime.zig:3274); a turn the person typed has no `turn`        *)
-(* (app_agent_runtime.zig:1660-1676) and registers nothing. `PostNote` is  *)
+(* `Ask` is requestRoutedPermission and registerRoutedApproval             *)
+(* (src/core/subagent/execution.zig): every subagent tool approval,        *)
+(* whether started by main or typed by the person on the child's screen,   *)
+(* registers and waits on the child's own worker; only a command's         *)
+(* `fx mcp call` (`ApprovalPrompt.any_time`, modeled by `person_only`)     *)
+(* stays with the person and registers nothing. `PostNote` is              *)
 (* noteChildApproval (tool_host.zig:2587-2610) and `MarkNoted` is          *)
 (* markNoted (approval_registry.zig:373-378). `NoteFails` is a note that   *)
 (* cannot be posted: Part 1 refuses the request at once                    *)
@@ -91,10 +93,11 @@ VARIABLES
   freed,      \* whether the tool call freed the review memory its prompt borrowed
   queued,     \* design b: main's answer waiting in the loop: "none", "allow", "deny"
   policy,     \* main's own check for each call: "allow" or "refuse"
-  typed,      \* kids whose request stays with the person: a turn the person
-              \* typed on their own screen, or a command's `fx mcp call`, which
-              \* asks on the kid's own worker even in a run the parent started
-              \* (app_agent_runtime.zig mcpCallPrompter, ApprovalPrompt.any_time)
+  person_only, \* kids whose request stays with the person: a command's
+               \* `fx mcp call`, which asks on the kid's own worker even in a
+               \* run the parent started (app_agent_runtime.zig
+               \* mcpCallPrompter, ApprovalPrompt.any_time). Subagent tool
+               \* calls, including turns the person typed, route to main.
   mail,       \* notes posted and not yet taken by main
   posted,     \* notes posted whose request is not yet marked noted
   seen,       \* notes main's turns took
@@ -106,7 +109,7 @@ VARIABLES
   screen_took \* for an answer a screen submitted, the worker it reached:
               \* "none", "owner" (the request's own) or "screen" (any other)
 
-vars == <<kid, req, decision, answers, shown, freed, queued, policy, typed, mail,
+vars == <<kid, req, decision, answers, shown, freed, queued, policy, person_only, mail,
           posted, seen, main, lent, authorized, noPending, lost, screen_took>>
 
 \* A request the registry holds, which main's answer can find. It outlives the
@@ -122,10 +125,11 @@ WaitingOnWorker(k) == kid[k] = "waiting" /\ decision[k] = "none"
 ShownFromWorker(k) ==
   IF WaitingOnWorker(k) /\ lent # k THEN "prompt" ELSE "none"
 
-\* Whether a child registers its request: a parent-started run's tool call does;
-\* a turn the person typed, and a command's `fx mcp call` in any run, do not.
-\* `note_typed` plants the defect of registering one.
-RegistersChild(k) == k \notin typed \/ Mutant = "note_typed"
+\* Whether a child registers its request: every subagent tool call does
+\* (whether main started the turn or the person typed it); only a command's
+\* `fx mcp call` (`person_only`) does not. `note_typed` plants the defect of
+\* registering a person-only request.
+RegistersChild(k) == k \notin person_only \/ Mutant = "note_typed"
 
 \* Whether a person's answer takes the binding away. Design b does it in the
 \* loop's own step; a and a2 do it a step later, and main's thread may resolve
@@ -134,10 +138,9 @@ Withdraws == Design \in {"a", "a2", "b", "c"} /\ Mutant # "no_withdraw"
 
 \* Whether a waiting request may be lent to an instance's screen. The trial lent
 \* any waiting request; a, a2 and b lend only one that stays with the person (a
-\* typed turn's, or a command's `fx mcp call`: app_agents_runtime.zig
-\* parentRoutedApproval), and `lend_routed` plants the defect of lending a
-\* parent-routed one.
-Lendable(k) == Design = "trial" \/ Mutant = "lend_routed" \/ k \in typed
+\* command's `fx mcp call`: app_agents_runtime.zig parentRoutedApproval), and
+\* `lend_routed` plants the defect of lending a parent-routed one.
+Lendable(k) == Design = "trial" \/ Mutant = "lend_routed" \/ k \in person_only
 
 \* Whether the app reads k's request as one that stays with the person
 \* (app_agents_runtime.zig parentRoutedApproval). A command's `fx mcp call`
@@ -145,7 +148,7 @@ Lendable(k) == Design = "trial" \/ Mutant = "lend_routed" \/ k \in typed
 \* prompt, so the app reads the mark where the prompt is now
 \* (subagentApproval). `flag_left_behind` plants the defect of reading it
 \* from the kid's own prompt, which a lend empties.
-StaysWithPerson(k) == k \in typed /\ (lent # k \/ Mutant # "flag_left_behind")
+StaysWithPerson(k) == k \in person_only /\ (lent # k \/ Mutant # "flag_left_behind")
 
 \* What `reportSubagentStatus` says of k: blocked on the person while a screen
 \* shows its request and the request stays with the person.
@@ -171,7 +174,7 @@ TypeOK ==
   /\ freed \in [Kids -> BOOLEAN]
   /\ queued \in [Kids -> {"none", "allow", "deny"}]
   /\ policy \in [Kids -> {"allow", "refuse"}]
-  /\ typed \subseteq Kids
+  /\ person_only \subseteq Kids
   /\ mail \subseteq Kids
   /\ posted \subseteq Kids
   /\ seen \subseteq Kids
@@ -191,7 +194,7 @@ Init ==
   /\ freed = [k \in Kids |-> FALSE]
   /\ queued = [k \in Kids |-> "none"]
   /\ policy \in [Kids -> {"allow", "refuse"}]
-  /\ typed \in SUBSET Kids
+  /\ person_only \in SUBSET Kids
   /\ mail = {}
   /\ posted = {}
   /\ seen = {}
@@ -203,9 +206,9 @@ Init ==
   /\ screen_took = [k \in Kids |-> "none"]
 
 \* `requestChildPermission` and `registerApproval`: the subagent's call needs
-\* approval. A run the parent started registers the exact call, and the request
-\* waits on the child's own worker. A turn the person typed registers nothing,
-\* so the request stays on the child's own screen.
+\* approval. Every subagent tool call (parent-started or typed) registers the exact call,
+\* and the request waits on the child's own worker. Only a person-only request
+\* (`fx mcp call`) registers nothing, so it stays on the child's own screen.
 Ask(k) ==
   /\ kid[k] = "working"
   /\ req[k] = "none"
@@ -216,7 +219,7 @@ Ask(k) ==
   /\ IF RegistersChild(k)
        THEN req' = [req EXCEPT ![k] = "registered"]
        ELSE req' = req
-  /\ UNCHANGED <<decision, answers, shown, freed, queued, policy, typed, mail,
+  /\ UNCHANGED <<decision, answers, shown, freed, queued, policy, person_only, mail,
                  posted, seen, main, lent, authorized, noPending, screen_took,
                  lost>>
 
@@ -228,7 +231,7 @@ RegisterFailsFull(k) ==
   /\ kid[k] = "working"
   /\ req[k] = "none"
   /\ kid' = [kid EXCEPT ![k] = "refused"]
-  /\ UNCHANGED <<req, decision, answers, shown, freed, queued, policy, typed,
+  /\ UNCHANGED <<req, decision, answers, shown, freed, queued, policy, person_only,
                  mail, posted, seen, main, lent, authorized, screen_took,
                  noPending, lost>>
 
@@ -242,7 +245,7 @@ PostNote(k) ==
   /\ posted' = posted \cup {k}
   /\ mail' = mail \cup {k}
   /\ UNCHANGED <<kid, req, decision, answers, shown, freed, queued, policy,
-                 typed, seen, main, lent, authorized, noPending, lost,
+                 person_only, seen, main, lent, authorized, noPending, lost,
                  screen_took>>
 
 \* `markNoted`: the note went out, so the binding counts as noted. It is marked
@@ -254,7 +257,7 @@ MarkNoted(k) ==
   /\ k \in posted
   /\ req' = [req EXCEPT ![k] = "noted"]
   /\ posted' = posted \ {k}
-  /\ UNCHANGED <<kid, decision, answers, shown, freed, queued, policy, typed,
+  /\ UNCHANGED <<kid, decision, answers, shown, freed, queued, policy, person_only,
                  mail, seen, main, lent, authorized, noPending, screen_took,
                  lost>>
 
@@ -280,13 +283,13 @@ NoteFails(k) ==
        ELSE /\ req' = [req EXCEPT ![k] = "none"]
             /\ posted' = posted \ {k}
             /\ UNCHANGED <<decision, answers, shown, lent, screen_took>>
-  /\ UNCHANGED <<kid, freed, queued, policy, typed, mail, seen, main,
+  /\ UNCHANGED <<kid, freed, queued, policy, person_only, mail, seen, main,
                  authorized, noPending, lost, screen_took>>
 
 \* `lendPrompt` and `lendApproval`: the instance on screen borrows the child's
 \* prompt, which swaps it away from the child's own screen
 \* (app_agents_runtime.zig:1270-1274). The trial lent any waiting request; a,
-\* a2 and b lend only a turn the person typed.
+\* a2, b and c lend only a person-only request (`fx mcp call`).
 Lend(k) ==
   /\ lent = "none"
   /\ shown[k] = "prompt"
@@ -294,7 +297,7 @@ Lend(k) ==
   /\ Lendable(k)
   /\ lent' = k
   /\ shown' = [shown EXCEPT ![k] = "none"]
-  /\ UNCHANGED <<kid, req, decision, answers, freed, queued, policy, typed,
+  /\ UNCHANGED <<kid, req, decision, answers, freed, queued, policy, person_only,
                  mail, posted, seen, main, authorized, noPending, screen_took,
                  lost>>
 
@@ -305,7 +308,7 @@ ReturnLend ==
   /\ lent # "none"
   /\ lent' = "none"
   /\ shown' = [k \in Kids |-> IF lent = k THEN ShownFromWorker(k) ELSE shown[k]]
-  /\ UNCHANGED <<kid, req, decision, answers, freed, queued, policy, typed,
+  /\ UNCHANGED <<kid, req, decision, answers, freed, queued, policy, person_only,
                  mail, posted, seen, main, authorized, noPending, screen_took,
                  lost>>
 
@@ -315,7 +318,7 @@ ReturnLend ==
 Sync(k) ==
   /\ shown[k] # ShownFromWorker(k)
   /\ shown' = [shown EXCEPT ![k] = ShownFromWorker(k)]
-  /\ UNCHANGED <<kid, req, decision, answers, freed, queued, policy, typed,
+  /\ UNCHANGED <<kid, req, decision, answers, freed, queued, policy, person_only,
                  mail, posted, seen, main, lent, authorized, screen_took,
                  noPending, lost>>
 
@@ -328,7 +331,7 @@ TakeMail ==
   /\ seen' = seen \cup mail
   /\ mail' = {}
   /\ UNCHANGED <<kid, req, decision, answers, shown, freed, queued, policy,
-                 typed, posted, lent, authorized, noPending, lost,
+                 person_only, posted, lent, authorized, noPending, lost,
                  screen_took>>
 
 \* `answerApproval` on main's thread: approve runs the subagent's exact call
@@ -367,7 +370,7 @@ MainAnswer(k, d) ==
         /\ UNCHANGED <<req, decision, answers, authorized, screen_took,
                        noPending>>
   /\ posted' = posted \ {k}
-  /\ UNCHANGED <<kid, shown, freed, queued, policy, typed, mail, seen, main,
+  /\ UNCHANGED <<kid, shown, freed, queued, policy, person_only, mail, seen, main,
                  lent, screen_took>>
 
 \* Design b: main's answer is handed to the loop, which is the one writer of
@@ -380,7 +383,7 @@ MainPost(k, d) ==
   /\ kid[k] = "waiting"
   /\ queued[k] = "none"
   /\ queued' = [queued EXCEPT ![k] = d]
-  /\ UNCHANGED <<kid, req, decision, answers, shown, freed, policy, typed,
+  /\ UNCHANGED <<kid, req, decision, answers, shown, freed, policy, person_only,
                  mail, posted, seen, main, lent, authorized, noPending,
                  screen_took, lost>>
 
@@ -406,7 +409,7 @@ LoopApply(k) ==
   /\ shown' = [shown EXCEPT ![k] = "none"]
   /\ lent' = IF lent = k THEN "none" ELSE lent
   /\ posted' = posted \ {k}
-  /\ UNCHANGED <<kid, freed, policy, typed, mail, seen, main, screen_took,
+  /\ UNCHANGED <<kid, freed, policy, person_only, mail, seen, main, screen_took,
                  lost>>
 
 \* The person's answer in a and a2 takes the binding away a step later, so
@@ -418,7 +421,7 @@ Withdraw(k) ==
   /\ decision[k] # "none"
   /\ req' = [req EXCEPT ![k] = "none"]
   /\ posted' = posted \ {k}
-  /\ UNCHANGED <<kid, decision, answers, shown, freed, queued, policy, typed,
+  /\ UNCHANGED <<kid, decision, answers, shown, freed, queued, policy, person_only,
                  mail, seen, main, lent, authorized, noPending, screen_took,
                  lost>>
 
@@ -440,7 +443,7 @@ PersonAnswerChild(k, d) ==
             /\ posted' = posted \ {k}
        ELSE /\ req' = req
             /\ posted' = posted
-  /\ UNCHANGED <<kid, freed, queued, policy, typed, mail, seen, main, lent,
+  /\ UNCHANGED <<kid, freed, queued, policy, person_only, mail, seen, main, lent,
                  noPending, lost>>
 
 \* The person answers the copy lent to main's screen: the loop clears the copy
@@ -460,7 +463,7 @@ PersonAnswerMain(k, d) ==
             /\ posted' = posted \ {k}
        ELSE /\ req' = req
             /\ posted' = posted
-  /\ UNCHANGED <<kid, freed, queued, policy, typed, mail, seen, main, noPending,
+  /\ UNCHANGED <<kid, freed, queued, policy, person_only, mail, seen, main, noPending,
                  lost>>
 
 \* `failApprovalScreen` (app_render_runtime.zig): the screen showing this
@@ -489,7 +492,7 @@ ScreenFails(k) ==
                       /\ posted' = posted \ {k}
                  ELSE /\ req' = req
                       /\ posted' = posted
-  /\ UNCHANGED <<kid, freed, queued, policy, typed, mail, seen, main,
+  /\ UNCHANGED <<kid, freed, queued, policy, person_only, mail, seen, main,
                  authorized, noPending, lost>>
 
 \* The child's worker resumes: an allowed action runs, a denied one does not.
@@ -498,7 +501,7 @@ Resume(k) ==
   /\ decision[k] # "none"
   /\ kid' = [kid EXCEPT ![k] = IF decision[k] = "allow" THEN "ran" ELSE "refused"]
   /\ decision' = [decision EXCEPT ![k] = "none"]
-  /\ UNCHANGED <<req, answers, shown, freed, queued, policy, typed, mail,
+  /\ UNCHANGED <<req, answers, shown, freed, queued, policy, person_only, mail,
                  posted, seen, main, lent, authorized, noPending, screen_took,
                  lost>>
 
@@ -511,7 +514,7 @@ Free(k) ==
   /\ ~freed[k]
   /\ FreesWhenDone(k)
   /\ freed' = [freed EXCEPT ![k] = TRUE]
-  /\ UNCHANGED <<kid, req, decision, answers, shown, queued, policy, typed,
+  /\ UNCHANGED <<kid, req, decision, answers, shown, queued, policy, person_only,
                  mail, posted, seen, main, lent, authorized, noPending,
                  screen_took, lost>>
 
@@ -528,7 +531,7 @@ Stop(k) ==
   /\ lent' = IF lent = k THEN "none" ELSE lent
   /\ queued' = [queued EXCEPT ![k] = "none"]
   /\ noPending' = IF queued[k] = "none" THEN noPending ELSE noPending \cup {k}
-  /\ UNCHANGED <<decision, answers, shown, freed, policy, typed, seen, main,
+  /\ UNCHANGED <<decision, answers, shown, freed, policy, person_only, seen, main,
                  authorized, lost, screen_took>>
 
 \* The child's turn ends or is cancelled (RULES.md R2.4): its request is
@@ -542,7 +545,7 @@ ChildTurnEnds(k) ==
   /\ lent' = IF lent = k THEN "none" ELSE lent
   /\ queued' = [queued EXCEPT ![k] = "none"]
   /\ noPending' = IF queued[k] = "none" THEN noPending ELSE noPending \cup {k}
-  /\ UNCHANGED <<decision, answers, shown, freed, policy, typed, seen, main,
+  /\ UNCHANGED <<decision, answers, shown, freed, policy, person_only, seen, main,
                  authorized, lost, screen_took>>
 
 \* Main ends its turn.
@@ -550,7 +553,7 @@ EndTurn ==
   /\ main = "turn"
   /\ main' = "idle"
   /\ UNCHANGED <<kid, req, decision, answers, shown, freed, queued, policy,
-                 typed, mail, posted, seen, lent, authorized, noPending,
+                 person_only, mail, posted, seen, lent, authorized, noPending,
                  screen_took, lost>>
 
 \* Every subagent is settled and main has no mail: the behavior is over.
@@ -591,10 +594,10 @@ NoStalePrompt == \A k \in Kids : (shown[k] = "prompt" \/ lent = k) => (~freed[k]
 \* request no longer waits (`noPending`) and is never applied.
 AnswerOnce == \A k \in Kids : answers[k] <= 1
 
-\* A request whose turn the person typed is never noted to main, and so never
-\* answered by main.
-TypedStaysWithPerson ==
-  \A k \in typed : k \notin posted /\ k \notin mail /\ k \notin seen
+\* A person-only request (a command's `fx mcp call`) is never noted to main,
+\* and so never answered by main.
+PersonOnlyStaysWithPerson ==
+  \A k \in person_only : k \notin posted /\ k \notin mail /\ k \notin seen
 
 \* An action runs only when main's own check allowed it, or the person allowed
 \* it (RULES.md R4.3, with the person added).
@@ -604,16 +607,17 @@ Authority == \A k \in Kids : kid[k] = "ran" => k \in authorized
 \* still waits.
 NoLostApprove == lost = {}
 
-\* In designs a and b main's screen never shows a parent-routed request: only a
-\* turn the person typed may be lent. The trial lent any waiting request.
+\* In designs a, a2, b and c main's screen never shows a parent-routed request:
+\* only a person-only request (`fx mcp call`) may be lent. The trial lent any
+\* waiting request.
 NoPersonPromptForParentRouted ==
-  Design = "trial" \/ (\A k \in Kids : lent = k => k \in typed)
+  Design = "trial" \/ (\A k \in Kids : lent = k => k \in person_only)
 
 \* While a screen shows a request, its own or main's lent copy, the subagent's
 \* status says it is blocked on the person exactly when the request stays with
 \* the person: one main answers never is, and a lent one still is.
 BlockedWhileShown ==
-  \A k \in Kids : (shown[k] = "prompt" \/ lent = k) => (ReportsBlocked(k) <=> k \in typed)
+  \A k \in Kids : (shown[k] = "prompt" \/ lent = k) => (ReportsBlocked(k) <=> k \in person_only)
 
 \* A screen that cannot open denies its request on the worker that owns it. The
 \* screen's own worker may hold a different request, or none, so an answer

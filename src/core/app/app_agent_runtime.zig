@@ -396,14 +396,17 @@ pub fn Runtime(comptime App: type) type {
                 .disabled;
             // A child's `subagent` calls go to its own host, which the tool
             // context already holds, as main's go to main's.
-            // A run main started asks through its turn, so the request is
-            // registered and main is told; it still waits on this child's own
-            // worker, whose screen shows it too. A turn the person typed has no
-            // turn of main's, so it keeps the worker's prompter and stays with
+            // Every tool approval in a subagent routes to its parent host,
+            // whether the parent started the turn (`run.turn`) or the user
+            // typed it (`run.own_approval_prompter`). It still waits on this
+            // child's own worker, whose screen shows it too. A command's
+            // `fx mcp call` replaces this in `ownMcpCallContext` and stays with
             // the person (`tests/tla/subagent/TuiParentApproval.tla`
-            // TypedStaysWithPerson).
+            // PersonOnlyStaysWithPerson).
             if (run.turn) |turn| {
-                if (run.startedByParent()) ctx.permission_prompter = turn.permissionPrompter();
+                ctx.permission_prompter = turn.permissionPrompter();
+            } else if (run.own_approval_prompter) |prompter| {
+                ctx.permission_prompter = prompter;
             }
             ctx.interactive = false;
             // Its questions go to its parent, never to the user
@@ -5436,6 +5439,79 @@ test "a command's fx mcp call of main reviews with main's sign-in and its accoun
     try std.testing.expectEqualStrings("main-key", built.ctx.api_key);
     try std.testing.expectEqualStrings("acct_main", built.ctx.account_id orelse "");
     try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.ctx.permission_prompter.?.context);
+}
+
+test "subagent child run without parent work id routes approvals through its turn" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    var turn: subagent_execution.TurnContext = undefined;
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .turn = &turn,
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    const ctx = try testToolContext(&app);
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&turn)), ctx.permission_prompter.?.context);
+}
+
+test "subagent child run without a slot turn uses own approval prompter while fx mcp call stays with the person" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    const Stub = struct {
+        fn request(
+            _: *anyopaque,
+            _: Allocator,
+            _: permission_request.PermissionRequest,
+            _: types.ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const types.PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            return error.Cancelled;
+        }
+    };
+    var marker: u8 = 0;
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .own_approval_prompter = .{ .context = @ptrCast(&marker), .request_fn = Stub.request, .parent_checks = true },
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    const ctx = try testToolContext(&app);
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(&marker)), ctx.permission_prompter.?.context);
+    try std.testing.expect(ctx.permission_prompter.?.parent_checks);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const built = try Runtime(FakeApp).ownMcpCallContext(&app, app.agent(), arena_state.allocator(), ctx);
+    try std.testing.expectEqual(@as(*anyopaque, @ptrCast(app.agent())), built.ctx.permission_prompter.?.context);
+    try std.testing.expect(built.ctx.permission_prompter.?.person_answers);
 }
 
 test "a command's fx mcp call keeps its own copy of the turn's settings" {
