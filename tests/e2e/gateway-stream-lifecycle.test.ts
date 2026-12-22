@@ -21213,3 +21213,786 @@ test("fx ask --json joins a completed answer with a delivery=joined report and s
     }
   }
 }, 90_000);
+
+describe("parallel tool batch execution", () => {
+  const CREDITS_DISCARD_URL = "http://127.0.0.1:9/coding-agent/v1/credits";
+  const TRACE_SCOPES = "tool,permission,subagent,worker";
+
+  type ParallelTraceEvent = {
+    index: number;
+    phase: "start" | "finish";
+    kind: string;
+    count: number;
+    turnId: string | null;
+    stepId: string | null;
+    line: string;
+  };
+
+  function parallelEnv(
+    root: FixtureRoot,
+    gateway: GatewayFixture,
+    tracePath: string,
+  ): Record<string, string | undefined> {
+    return {
+      ...fixtureEnv(root, gateway, tracePath),
+      FX_HOME: join(root.home, ".fx"),
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+      FX_TEST_GATEWAY_CREDITS_URL: CREDITS_DISCARD_URL,
+      FX_TRACE_SCOPES: TRACE_SCOPES,
+    };
+  }
+
+  function startToolGateway(respond: (body: string) => Response | Promise<Response>): GatewayFixture {
+    return startDynamicFakeGateway(respond, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+  }
+
+  function toolCallsReply(calls: Array<{ id: string; name: string; input: unknown }>): Response {
+    return fakeGatewaySse([
+      ...calls.map((call) => ({
+        type: "tool-call",
+        toolCallId: call.id,
+        toolName: call.name,
+        input: call.input,
+      })),
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }
+
+  function isChildRequest(body: string): boolean {
+    return !gatewayRequest(body).tools.some((tool) => tool.name === "subagent");
+  }
+
+  function rawToolResult(body: string, callId: string): Record<string, unknown> {
+    const parts = gatewayRequest(body).prompt.flatMap((message) =>
+      Array.isArray(message.content) ? message.content : []
+    ) as Array<Record<string, unknown>>;
+    const result = parts.find((part) => part.type === "tool-result" && part.toolCallId === callId);
+    if (!result) throw new Error(`Missing tool result for ${callId}`);
+    return result;
+  }
+
+  function toolResultType(body: string, callId: string): unknown {
+    const output = rawToolResult(body, callId).output;
+    return output && typeof output === "object" ? (output as Record<string, unknown>).type : undefined;
+  }
+
+  function readTrace(tracePath: string): string {
+    return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+  }
+
+  function readParallelEvents(tracePath: string): ParallelTraceEvent[] {
+    const events: ParallelTraceEvent[] = [];
+    const lines = readTrace(tracePath).split("\n");
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index]!;
+      const match = /\[tool\] event=parallel_tool_group_(start|finish)\b[^\n]*\bkind=(\S+) count=(\d+)\b/.exec(line);
+      if (!match) continue;
+      events.push({
+        index,
+        phase: match[1] as "start" | "finish",
+        kind: match[2]!,
+        count: Number(match[3]),
+        turnId: /\bturn_id=(\S+)/.exec(line)?.[1] ?? null,
+        stepId: /\bstep_id=(\S+)/.exec(line)?.[1] ?? null,
+        line,
+      });
+    }
+    return events;
+  }
+
+  function expectOrderedGroupPair(events: ParallelTraceEvent[], kind: string): { starts: number[]; finishes: number[] } {
+    const starts = events.filter((event) => event.phase === "start" && event.kind === kind);
+    const finishes = events.filter((event) => event.phase === "finish" && event.kind === kind);
+    if (starts.length === 1 && finishes.length === 1) {
+      const start = starts[0]!;
+      const finish = finishes[0]!;
+      expect(start.index).toBeLessThan(finish.index);
+      if (start.turnId !== null && finish.turnId !== null) {
+        expect(finish.turnId).toBe(start.turnId);
+      }
+      if (start.stepId !== null && finish.stepId !== null) {
+        expect(finish.stepId).toBe(start.stepId);
+      }
+    }
+    return {
+      starts: starts.map((event) => event.count),
+      finishes: finishes.map((event) => event.count),
+    };
+  }
+
+  function expectSingleParallelGroup(tracePath: string, kind: string, count: number): void {
+    const events = readParallelEvents(tracePath);
+    const { starts, finishes } = expectOrderedGroupPair(events, kind);
+    expect(starts).toEqual([count]);
+    expect(finishes).toEqual([count]);
+    expect(events).toHaveLength(2);
+  }
+
+  function expectLiveAuthorityDenied(body: string, traceText: string, callId: string, secret: string): void {
+    const result = rawToolResult(body, callId);
+    expect(result.output).toEqual({ type: "error-text", value: "Not executed" });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    const lines = traceText.split("\n");
+    expect(
+      lines.some((line) =>
+        line.includes("[subagent] event=live_authority_rejected") &&
+        line.includes(`call_id=${callId}`) &&
+        line.includes("outcome=denied")
+      ),
+    ).toBe(true);
+    expect(
+      lines.some((line) => line.includes("event=execution_start") && line.includes(`call_id=${callId}`)),
+    ).toBe(false);
+  }
+
+  async function runFlattenedSubagentBatch(
+    mode: "yolo" | "auto" | "ask",
+    label: string,
+    calls: Array<{ id: string; input: Record<string, unknown> }>,
+  ): Promise<ParallelTraceEvent[]> {
+    const root = createFixtureRoot(`flat-sub-${label}-${mode}`);
+    const tracePath = join(root.root, "trace.log");
+    let step2Body: string | null = null;
+    const gateway = startToolGateway((body) => {
+      if (hasCurrentToolResult(body, calls[0]!.id)) {
+        step2Body = body;
+        return fakeGatewayFinalText(`FLAT_SUBAGENT_DONE_${mode}`);
+      }
+      return toolCallsReply(calls.map((call) => ({ id: call.id, name: "subagent", input: call.input })));
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", `--${mode}`, "--", "Run subagent calls."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(0);
+      expect(step2Body).not.toBeNull();
+      const traceLines = readTrace(tracePath).split("\n");
+      for (const call of calls) {
+        const agent = typeof call.input.agent === "string" ? call.input.agent : null;
+        expect(toolResultType(step2Body!, call.id)).toBe(agent ? "error-text" : "text");
+        if (agent) {
+          expect(toolResultOutput(step2Body!, call.id)).toContain(agent);
+        } else {
+          expect(toolResultOutput(step2Body!, call.id)).toContain("No subagents yet.");
+        }
+        expect(
+          traceLines.some((line) => line.includes("event=execution_start") && line.includes(`call_id=${call.id}`)),
+        ).toBe(true);
+      }
+      return readParallelEvents(tracePath);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }
+
+  test("root executes clean read-only batch in parallel in auto and yolo modes", async () => {
+    for (const mode of ["auto", "yolo"] as const) {
+      const root = createFixtureRoot(`root-ro-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const files = [
+        ["r1", "a.txt", `ROOT_${mode.toUpperCase()}_ALPHA`],
+        ["r2", "b.txt", `ROOT_${mode.toUpperCase()}_BRAVO`],
+        ["r3", "c.txt", `ROOT_${mode.toUpperCase()}_CHARLIE`],
+        ["r4", "d.txt", `ROOT_${mode.toUpperCase()}_DELTA`],
+      ] as const;
+      for (const [, name, content] of files) {
+        writeFileSync(join(root.workspace, name), `${content}\n`);
+      }
+
+      let step2Body: string | null = null;
+      const gateway = startToolGateway((body) => {
+        if (hasCurrentToolResult(body, "r1")) {
+          step2Body = body;
+          return fakeGatewayFinalText(`ROOT_OK_${mode}`);
+        }
+        return toolCallsReply(files.map(([id, name]) => ({ id, name: "read_file", input: { path: name } })));
+      });
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", `--${mode}`, "--", "Read all four files."], {
+          cwd: root.workspace,
+          env: parallelEnv(root, gateway, tracePath),
+          timeoutMs: 20_000,
+        });
+        expect(result.code).toBe(0);
+        expect(gateway.requests).toHaveLength(2);
+        expect(step2Body).not.toBeNull();
+        expectSingleParallelGroup(tracePath, "read_only", 4);
+        for (const [id, , content] of files) {
+          expect(toolResultType(step2Body!, id)).toBe("text");
+          expect(toolResultOutput(step2Body!, id)).toContain(content);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 45_000);
+
+  test("ask mode keeps root read-only batch serial", async () => {
+    const root = createFixtureRoot("root-ask-serial");
+    const tracePath = join(root.root, "trace.log");
+    const files = [
+      ["a1", "a.txt", "ASK_SERIAL_ALPHA"],
+      ["a2", "b.txt", "ASK_SERIAL_BRAVO"],
+      ["a3", "c.txt", "ASK_SERIAL_CHARLIE"],
+      ["a4", "d.txt", "ASK_SERIAL_DELTA"],
+    ] as const;
+    for (const [, name, content] of files) {
+      writeFileSync(join(root.workspace, name), `${content}\n`);
+    }
+
+    let step2Body: string | null = null;
+    const gateway = startToolGateway((body) => {
+      if (hasCurrentToolResult(body, "a1")) {
+        step2Body = body;
+        return fakeGatewayFinalText("ASK_SERIAL_DONE");
+      }
+      return toolCallsReply(files.map(([id, name]) => ({ id, name: "read_file", input: { path: name } })));
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "--ask", "--", "Read all four files."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(0);
+      expect(step2Body).not.toBeNull();
+      expect(readParallelEvents(tracePath)).toHaveLength(0);
+      for (const [id, , content] of files) {
+        expect(toolResultType(step2Body!, id)).toBe("text");
+        expect(toolResultOutput(step2Body!, id)).toContain(content);
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("ask mode keeps child subagent read-only batch serial", async () => {
+    const root = createFixtureRoot("child-ask-serial");
+    const tracePath = join(root.root, "trace.log");
+    const files = [
+      ["ca_ask_1", "a.txt", "CHILD_ASK_ALPHA"],
+      ["ca_ask_2", "b.txt", "CHILD_ASK_BRAVO"],
+      ["ca_ask_3", "c.txt", "CHILD_ASK_CHARLIE"],
+      ["ca_ask_4", "d.txt", "CHILD_ASK_DELTA"],
+    ] as const;
+    for (const [, name, content] of files) {
+      writeFileSync(join(root.workspace, name), `${content}\n`);
+    }
+
+    let childStep2Body: string | null = null;
+    let reportSeen = false;
+    const gateway = startToolGateway((body) => {
+      if (isChildRequest(body)) {
+        if (hasCurrentToolResult(body, "ca_ask_1")) {
+          childStep2Body = body;
+          return fakeGatewayFinalText("CHILD_ASK_SERIAL_DONE");
+        }
+        return toolCallsReply(files.map(([id, name]) => ({ id, name: "read_file", input: { path: name } })));
+      }
+      if (allReports(body).length > 0) {
+        reportSeen = true;
+        return fakeGatewayFinalText("ROOT_ASK_SERIAL_DONE");
+      }
+      if (hasCurrentToolResult(body, "spawn_ask_child")) {
+        return fakeGatewayFinalText("ROOT_ASK_SERIAL_WAIT");
+      }
+      return toolCallsReply([
+        {
+          id: "spawn_ask_child",
+          name: "subagent",
+          input: { action: "message", agent: "worker", message: "Read a.txt through d.txt." },
+        },
+      ]);
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--ask", "--", "Delegate reading four files."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(reportSeen).toBe(true);
+      expect(childStep2Body).not.toBeNull();
+      expect(parseAskJson(result.stdout).tool_calls.map((call) => call.name)).toEqual(["subagent"]);
+      for (const [id, , content] of files) {
+        expect(toolResultType(childStep2Body!, id)).toBe("text");
+        expect(toolResultOutput(childStep2Body!, id)).toContain(content);
+      }
+      expect(readParallelEvents(tracePath)).toHaveLength(0);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("legacy request-wrapped subagent status calls run in parallel", async () => {
+    for (const mode of ["ask", "auto", "yolo"] as const) {
+      const root = createFixtureRoot(`legacy-sub-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      let step2Body: string | null = null;
+      const gateway = startToolGateway((body) => {
+        if (hasCurrentToolResult(body, "legacy_s1")) {
+          step2Body = body;
+          return fakeGatewayFinalText(`LEGACY_STATUS_DONE_${mode}`);
+        }
+        return toolCallsReply([
+          { id: "legacy_s1", name: "subagent", input: { request: { action: "status" } } },
+          { id: "legacy_s2", name: "subagent", input: { request: { action: "status" } } },
+        ]);
+      });
+
+      try {
+        const result = await runFx(["ask", "--json", `--${mode}`, "--", "Check subagent status twice."], {
+          cwd: root.workspace,
+          env: parallelEnv(root, gateway, tracePath),
+          timeoutMs: 20_000,
+        });
+        expect(result.code).toBe(0);
+        expect(step2Body).not.toBeNull();
+        expect(toolResultType(step2Body!, "legacy_s1")).toBe("text");
+        expect(toolResultType(step2Body!, "legacy_s2")).toBe("text");
+        expectSingleParallelGroup(tracePath, "subagent", 2);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
+  test("subagent obeys configured read deny rule inside a batch", async () => {
+    for (const mode of ["auto", "ask"] as const) {
+      const root = createFixtureRoot(`child-deny-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const okContent = `CHILD_DENY_OK_${mode.toUpperCase()}`;
+      const secret = `CHILD_DENY_SECRET_${mode.toUpperCase()}_DO_NOT_LEAK`;
+      writeFileSync(join(root.workspace, "ok.txt"), `${okContent}\n`);
+      writeFileSync(join(root.workspace, "blocked.txt"), `${secret}\n`);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { read: { "blocked.txt": "deny" } } }),
+      );
+
+      let childStep2Body: string | null = null;
+      let reportSeen = false;
+      const gateway = startToolGateway((body) => {
+        if (isChildRequest(body)) {
+          if (hasCurrentToolResult(body, "child_ok")) {
+            childStep2Body = body;
+            return fakeGatewayFinalText("CHILD_DENY_DONE");
+          }
+          return toolCallsReply([
+            { id: "child_ok", name: "read_file", input: { path: "ok.txt" } },
+            { id: "child_blocked", name: "read_file", input: { path: "blocked.txt" } },
+          ]);
+        }
+        if (allReports(body).length > 0) {
+          reportSeen = true;
+          return fakeGatewayFinalText("ROOT_DENY_DONE");
+        }
+        if (hasCurrentToolResult(body, "spawn_deny_child")) {
+          return fakeGatewayFinalText("ROOT_DENY_WAIT");
+        }
+        return toolCallsReply([
+          {
+            id: "spawn_deny_child",
+            name: "subagent",
+            input: { action: "message", agent: "worker", message: "Read ok.txt and blocked.txt." },
+          },
+        ]);
+      });
+
+      try {
+        const result = await runFx(["ask", "--json", `--${mode}`, "--", "Delegate reading ok.txt and blocked.txt."], {
+          cwd: root.workspace,
+          env: parallelEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        });
+        expect(result.code).toBe(0);
+        expect(reportSeen).toBe(true);
+        expect(childStep2Body).not.toBeNull();
+        expect(toolResultType(childStep2Body!, "child_ok")).toBe("text");
+        expect(toolResultOutput(childStep2Body!, "child_ok")).toContain(okContent);
+        const traceText = readTrace(tracePath);
+        expectLiveAuthorityDenied(childStep2Body!, traceText, "child_blocked", secret);
+        for (const request of [
+          ...gateway.requests,
+          ...gateway.classifierRequests,
+          ...gateway.confirmationRequests,
+          ...gateway.evaluationRequests,
+          ...gateway.titleRequests,
+        ]) {
+          expect(request.body).not.toContain(secret);
+        }
+        if (mode === "ask") {
+          expect(readParallelEvents(tracePath)).toHaveLength(0);
+        }
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
+  test("mixed read-only and shell subagent batch executes cleanly", async () => {
+    for (const mode of ["auto", "yolo"] as const) {
+      const root = createFixtureRoot(`child-trailing-${mode}`);
+      const tracePath = join(root.root, "trace.log");
+      const content = `TRAILING_READ_${mode.toUpperCase()}`;
+      writeFileSync(join(root.workspace, "a.txt"), `${content}\n`);
+
+      let childStep2Body: string | null = null;
+      let reportSeen = false;
+      const gateway = startToolGateway((body) => {
+        if (isChildRequest(body)) {
+          if (hasCurrentToolResult(body, "trail_read")) {
+            childStep2Body = body;
+            return fakeGatewayFinalText("CHILD_TRAILING_DONE");
+          }
+          return toolCallsReply([
+            { id: "trail_read", name: "read_file", input: { path: "a.txt" } },
+            { id: "trail_shell", name: "shell", input: { action: "run", command: "echo hi" } },
+          ]);
+        }
+        if (allReports(body).length > 0) {
+          reportSeen = true;
+          return fakeGatewayFinalText("ROOT_TRAILING_DONE");
+        }
+        if (hasCurrentToolResult(body, "spawn_trailing_child")) {
+          return fakeGatewayFinalText("ROOT_TRAILING_WAIT");
+        }
+        return toolCallsReply([
+          {
+            id: "spawn_trailing_child",
+            name: "subagent",
+            input: { action: "message", agent: "worker", message: "Read a.txt and echo hi." },
+          },
+        ]);
+      });
+
+      try {
+        const result = await runFx(["ask", "--json", `--${mode}`, "--", "Delegate read plus shell."], {
+          cwd: root.workspace,
+          env: parallelEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        });
+        expect(result.code).toBe(0);
+        expect(reportSeen).toBe(true);
+        expect(childStep2Body).not.toBeNull();
+        expect(toolResultType(childStep2Body!, "trail_read")).toBe("text");
+        expect(toolResultOutput(childStep2Body!, "trail_read")).toContain(content);
+        const shellOut = shellResult(childStep2Body!, "trail_shell");
+        expect(shellOut.exit_code).toBe(0);
+        expect(shellOut.output_delta).toContain("hi");
+        expect(readParallelEvents(tracePath)).toHaveLength(0);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }
+  }, 60_000);
+
+  test("flattened subagent calls targeting the same agent stay serial", async () => {
+    for (const mode of ["yolo", "auto", "ask"] as const) {
+      const events = await runFlattenedSubagentBatch(mode, "same-target", [
+        { id: "same_s1", input: { action: "status", agent: "worker-a" } },
+        { id: "same_s2", input: { action: "status", agent: "worker-a" } },
+      ]);
+      expect(events).toHaveLength(0);
+    }
+  }, 60_000);
+
+  test("child subagent runs read-only batch in parallel in yolo mode", async () => {
+    const root = createFixtureRoot("child-yolo-ro");
+    const tracePath = join(root.root, "trace.log");
+    const files = [
+      ["cr1", "a.txt", "CHILD_YOLO_ALPHA"],
+      ["cr2", "b.txt", "CHILD_YOLO_BRAVO"],
+      ["cr3", "c.txt", "CHILD_YOLO_CHARLIE"],
+      ["cr4", "d.txt", "CHILD_YOLO_DELTA"],
+    ] as const;
+    for (const [, name, content] of files) {
+      writeFileSync(join(root.workspace, name), `${content}\n`);
+    }
+
+    let childStep2Body: string | null = null;
+    let reportSeen = false;
+    const gateway = startToolGateway((body) => {
+      if (isChildRequest(body)) {
+        if (hasCurrentToolResult(body, "cr1")) {
+          childStep2Body = body;
+          return fakeGatewayFinalText("CHILD_YOLO_DONE");
+        }
+        return toolCallsReply(files.map(([id, name]) => ({ id, name: "read_file", input: { path: name } })));
+      }
+      if (allReports(body).length > 0) {
+        reportSeen = true;
+        return fakeGatewayFinalText("ROOT_YOLO_DONE");
+      }
+      if (hasCurrentToolResult(body, "spawn_yolo_child")) {
+        return fakeGatewayFinalText("ROOT_YOLO_WAIT");
+      }
+      return toolCallsReply([
+        {
+          id: "spawn_yolo_child",
+          name: "subagent",
+          input: { action: "message", agent: "worker", message: "Read a.txt through d.txt." },
+        },
+      ]);
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--yolo", "--", "Delegate reading four files."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(reportSeen).toBe(true);
+      expect(childStep2Body).not.toBeNull();
+      expect(parseAskJson(result.stdout).tool_calls.map((call) => call.name)).toEqual(["subagent"]);
+      for (const [id, , content] of files) {
+        expect(toolResultType(childStep2Body!, id)).toBe("text");
+        expect(toolResultOutput(childStep2Body!, id)).toContain(content);
+      }
+      expectSingleParallelGroup(tracePath, "read_only", 4);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("child subagent runs read-only batch in parallel in auto mode while enforcing live authority", async () => {
+    const root = createFixtureRoot("child-auto-auth");
+    const tracePath = join(root.root, "trace.log");
+    const secret = "CHILD_AUTO_SECRET_MUST_NOT_LEAK";
+    const allowed = [
+      ["ca1", "a.txt", "CHILD_AUTO_ALPHA"],
+      ["ca2", "b.txt", "CHILD_AUTO_BRAVO"],
+      ["ca3", "c.txt", "CHILD_AUTO_CHARLIE"],
+    ] as const;
+    for (const [, name, content] of allowed) {
+      writeFileSync(join(root.workspace, name), `${content}\n`);
+    }
+    writeFileSync(join(root.workspace, "blocked.txt"), `${secret}\n`);
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { read: { "blocked.txt": "deny" } } }),
+    );
+
+    let childStep2Body: string | null = null;
+    let reportSeen = false;
+    const gateway = startToolGateway((body) => {
+      if (isChildRequest(body)) {
+        if (hasCurrentToolResult(body, "ca1")) {
+          childStep2Body = body;
+          return fakeGatewayFinalText("CHILD_AUTO_AUTH_DONE");
+        }
+        return toolCallsReply([
+          { id: "ca1", name: "read_file", input: { path: "a.txt" } },
+          { id: "ca_blocked", name: "read_file", input: { path: "blocked.txt" } },
+          { id: "ca2", name: "read_file", input: { path: "b.txt" } },
+          { id: "ca3", name: "read_file", input: { path: "c.txt" } },
+        ]);
+      }
+      if (allReports(body).length > 0) {
+        reportSeen = true;
+        return fakeGatewayFinalText("ROOT_AUTO_AUTH_DONE");
+      }
+      if (hasCurrentToolResult(body, "spawn_auto_auth_child")) {
+        return fakeGatewayFinalText("ROOT_AUTO_AUTH_WAIT");
+      }
+      return toolCallsReply([
+        {
+          id: "spawn_auto_auth_child",
+          name: "subagent",
+          input: { action: "message", agent: "worker", message: "Read three files and blocked.txt." },
+        },
+      ]);
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--", "Delegate reading files with deny rule."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 30_000,
+      });
+      expect(result.code).toBe(0);
+      expect(reportSeen).toBe(true);
+      expect(childStep2Body).not.toBeNull();
+      expect(parseAskJson(result.stdout).tool_calls.map((call) => call.name)).toEqual(["subagent"]);
+      for (const [id, , content] of allowed) {
+        expect(toolResultType(childStep2Body!, id)).toBe("text");
+        expect(toolResultOutput(childStep2Body!, id)).toContain(content);
+      }
+      const traceText = readTrace(tracePath);
+      expectLiveAuthorityDenied(childStep2Body!, traceText, "ca_blocked", secret);
+      for (const request of [
+        ...gateway.requests,
+        ...gateway.classifierRequests,
+        ...gateway.confirmationRequests,
+        ...gateway.evaluationRequests,
+        ...gateway.titleRequests,
+      ]) {
+        expect(request.body).not.toContain(secret);
+      }
+      expectSingleParallelGroup(tracePath, "read_only", 3);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("first-touch scoped rules do not serialize a pure read-only batch", async () => {
+    const root = createFixtureRoot("scoped-agents-parallel");
+    const tracePath = join(root.root, "trace.log");
+    const scopedRule = "SCOPED_RULE_PARALLEL_SENTINEL";
+    mkdirSync(join(root.workspace, "sub"), { recursive: true });
+    writeFileSync(join(root.workspace, "sub", "AGENTS.md"), `${scopedRule}\n`);
+    const files = [
+      ["sc1", "root_a.txt", "SCOPED_ROOT_ALPHA"],
+      ["sc2", "root_b.txt", "SCOPED_ROOT_BRAVO"],
+      ["sc3", "sub/c.txt", "SCOPED_SUB_CHARLIE"],
+      ["sc4", "sub/d.txt", "SCOPED_SUB_DELTA"],
+    ] as const;
+    for (const [, relPath, content] of files) {
+      writeFileSync(join(root.workspace, relPath), `${content}\n`);
+    }
+
+    let step2Body: string | null = null;
+    const gateway = startToolGateway((body) => {
+      if (hasCurrentToolResult(body, "sc1")) {
+        step2Body = body;
+        return fakeGatewayFinalText("SCOPED_BATCH_DONE");
+      }
+      return toolCallsReply(files.map(([id, relPath]) => ({ id, name: "read_file", input: { path: relPath } })));
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "--yolo", "--", "Read root and sub files."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(0);
+      expect(step2Body).not.toBeNull();
+      for (const [id, , content] of files) {
+        expect(toolResultType(step2Body!, id)).toBe("text");
+        expect(toolResultOutput(step2Body!, id)).toContain(content);
+      }
+      for (const id of ["sc1", "sc2", "sc3"] as const) {
+        expect(toolResultOutput(step2Body!, id)).not.toContain("<scoped-rules");
+      }
+      const lastResult = toolResultOutput(step2Body!, "sc4");
+      expect(lastResult).toContain('<scoped-rules from="sub/AGENTS.md" scope="sub">');
+      expect(lastResult).toContain(scopedRule);
+      expectSingleParallelGroup(tracePath, "read_only", 4);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("all-failing pre-execution read-only batch does not emit unpaired finish trace", async () => {
+    const root = createFixtureRoot("all-fail-preexec");
+    const tracePath = join(root.root, "trace.log");
+    const urls = [
+      ["wf1", "http://127.0.0.1:9/blocked-1"],
+      ["wf2", "http://127.0.0.1:9/blocked-2"],
+      ["wf3", "http://127.0.0.1:9/blocked-3"],
+      ["wf4", "http://127.0.0.1:9/blocked-4"],
+    ] as const;
+
+    let step2Body: string | null = null;
+    const gateway = startToolGateway((body) => {
+      if (hasCurrentToolResult(body, "wf1")) {
+        step2Body = body;
+        return fakeGatewayFinalText("ALL_FAIL_PREEXEC_DONE");
+      }
+      return toolCallsReply(urls.map(([id, url]) => ({ id, name: "web_fetch", input: { url } })));
+    });
+
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "--yolo", "--", "Fetch loopback URLs."], {
+        cwd: root.workspace,
+        env: parallelEnv(root, gateway, tracePath),
+        timeoutMs: 20_000,
+      });
+      expect(result.code).toBe(0);
+      expect(step2Body).not.toBeNull();
+      const traceText = readTrace(tracePath);
+      const traceLines = traceText.split("\n");
+      for (const [id] of urls) {
+        expect(toolResultType(step2Body!, id)).toBe("error-text");
+        expect(traceLines.some((line) => line.includes("event=execution_start") && line.includes(`call_id=${id}`))).toBe(false);
+      }
+      const events = readParallelEvents(tracePath);
+      const starts = events.filter((event) => event.phase === "start");
+      const finishes = events.filter((event) => event.phase === "finish");
+      expect(starts).toHaveLength(0);
+      expect(finishes).toHaveLength(starts.length);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("flattened subagent calls run in parallel only for unconflicting targets", async () => {
+    const modes = ["yolo", "auto", "ask"] as const;
+    const cases = [
+      {
+        label: "same",
+        calls: [
+          { id: "flat_m1", input: { action: "status", agent: "worker-a" } },
+          { id: "flat_m2", input: { action: "status", agent: "worker-a" } },
+        ],
+        expected: { starts: [] as number[], finishes: [] as number[], total: 0 },
+      },
+      {
+        label: "unaddressed",
+        calls: [
+          { id: "flat_u1", input: { action: "status" } },
+          { id: "flat_u2", input: { action: "status" } },
+        ],
+        expected: { starts: [2], finishes: [2], total: 2 },
+      },
+      {
+        label: "distinct",
+        calls: [
+          { id: "flat_d1", input: { action: "status", agent: "worker-a" } },
+          { id: "flat_d2", input: { action: "status", agent: "worker-b" } },
+        ],
+        expected: { starts: [2], finishes: [2], total: 2 },
+      },
+    ] as const;
+    const observed: Record<string, { starts: number[]; finishes: number[]; total: number }> = {};
+    const expected: Record<string, { starts: number[]; finishes: number[]; total: number }> = {};
+    for (const mode of modes) {
+      for (const entry of cases) {
+        const events = await runFlattenedSubagentBatch(mode, entry.label, [...entry.calls]);
+        const key = `${mode}:${entry.label}`;
+        observed[key] = { ...expectOrderedGroupPair(events, "subagent"), total: events.length };
+        expected[key] = {
+          starts: [...entry.expected.starts],
+          finishes: [...entry.expected.finishes],
+          total: entry.expected.total,
+        };
+      }
+    }
+    expect(observed).toEqual(expected);
+  }, 90_000);
+});
