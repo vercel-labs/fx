@@ -7,11 +7,6 @@ const shortcuts = @import("shortcuts.zig");
 const paste_framing = @import("../../core/input/paste_framing.zig");
 
 const mouse_report_escape_timeout_ms: i64 = 250;
-/// Maximum disambiguation window for a bare Escape byte (`stage == 1`).
-/// Keeps legacy Esc within one 60 fps frame (~12-15 ms) while still combining
-/// Alt+key or CSI sequences split across adjacent reads; multi-byte sequences
-/// (`stage >= 2`) keep the full caller `timeout_ms` (30 ms).
-pub const bare_escape_timeout_ms: i64 = 12;
 
 pub fn pasteByteIngress(byte: u8) input_action.TerminalInputIngress {
     return .{ .event = .{ .paste_byte = byte } };
@@ -33,6 +28,9 @@ pub const Decoder = struct {
     /// A legacy mouse report whose column or row byte was an Esc, which the
     /// next byte decides (`feedAfterX10Escape`).
     x10_escape: X10Escape = .none,
+    /// Set when flushing a double bare Escape (`\x1b\x1b`) so the replayed
+    /// second `0x1b` emits `.escape` immediately without waiting another timeout.
+    pending_double_escape: bool = false,
 
     const X10Escape = enum { none, column, row };
 
@@ -149,6 +147,13 @@ pub const Decoder = struct {
                 return ingress;
             }
             self.late_marker = .{};
+        }
+        if (self.pending_double_escape) {
+            self.pending_double_escape = false;
+            if (byte == 0x1b) {
+                appendAction(&ingress, .escape, false, null);
+                return ingress;
+            }
         }
         if (self.alt_string_replay.give_back) |at| {
             if (byte == self.alt_string_replay.buf[at]) {
@@ -273,6 +278,15 @@ pub const Decoder = struct {
 
             if (byte == 0x1b and escape_parser.isBareEscapeStage(self.stage)) {
                 self.started_ms = context.now_ms;
+                if (escape_parser.isDoubleBareEscapeStage(prior_stage)) {
+                    // Third (or later) consecutive raw ESC: emit the oldest ESC
+                    // immediately while keeping `\x1b\x1b` pending for Option+arrow
+                    // or double-Esc flush (F-T7224-01, R3.8).
+                    const was_cancel_pending = self.cancel_pending;
+                    self.cancel_pending = context.cancel_pending;
+                    appendAction(&ingress, .escape, was_cancel_pending, null);
+                    return ingress;
+                }
                 self.cancel_pending = context.cancel_pending;
                 ingress.discarded = .before_byte;
                 return ingress;
@@ -316,7 +330,7 @@ pub const Decoder = struct {
     }
 
     /// Whether the pending sequence is a lone bare Escape byte (`stage == 1`).
-    pub fn isBareEscapePending(self: *const Decoder) bool {
+    fn isBareEscapePending(self: *const Decoder) bool {
         return escape_parser.isBareEscapeStage(self.stage);
     }
 
@@ -473,9 +487,14 @@ pub const Decoder = struct {
         }
 
         const was_cancel_pending = self.cancel_pending;
+        const was_double = escape_parser.isDoubleBareEscapeStage(self.stage);
         self.reset();
         self.late_marker = LateMarker.open(0, now_ms);
         appendAction(&ingress, .escape, was_cancel_pending, null);
+        if (was_double) {
+            self.pending_double_escape = true;
+            ingress.replay_byte_after_routing = 0x1b;
+        }
         return ingress;
     }
 
@@ -588,7 +607,7 @@ pub const Decoder = struct {
         } else if (escape_parser.controlByteFeatureAction(byte)) |resolved| {
             appendAction(ingress, resolved, false, null);
         } else {
-            appendRaw(ingress, byte, null);
+            appendReplayedControlStringRaw(ingress, byte);
         }
         if (at + 1 < replay.len) {
             replay.give_back = at + 1;
@@ -630,6 +649,17 @@ fn appendRaw(
         .composer_shortcut = shortcuts.fromControlByte(byte),
     } });
     ingress.chord = chord;
+}
+
+fn appendReplayedControlStringRaw(
+    ingress: *input_action.TerminalInputIngress,
+    byte: u8,
+) void {
+    ingress.setEvent(.{ .raw = .{
+        .byte = byte,
+        .composer_shortcut = shortcuts.fromControlByte(byte),
+        .from_control_string_replay = true,
+    } });
 }
 
 fn appendAction(
@@ -1583,27 +1613,27 @@ test "unterminated replies and Alt introducer follow-ups never drop user typing"
     }
 }
 
-test "bare Escape reports exact wake deadline and keeps multi-byte CSI on the full timeout" {
+test "bare Escape reports exact wake deadline, keeps 30 ms timeout for split chords, and emits both Escapes on rapid double-Esc" {
     var decoder = Decoder{};
     try std.testing.expect(!decoder.isBareEscapePending());
-    try std.testing.expect(decoder.nextFlushWakeMs(100, bare_escape_timeout_ms) == null);
+    try std.testing.expect(decoder.nextFlushWakeMs(100, 30) == null);
 
-    // Lone ESC reports bare-escape state and exact remaining ms until bare_escape_timeout_ms.
+    // Lone ESC reports bare-escape state and exact remaining ms until timeout.
     _ = decoder.feed(0x1b, .{ .now_ms = 100, .paste_active = false, .cancel_pending = false });
     try std.testing.expect(decoder.isBareEscapePending());
-    try std.testing.expectEqual(@as(?i32, bare_escape_timeout_ms), decoder.nextFlushWakeMs(100, bare_escape_timeout_ms));
-    try std.testing.expectEqual(@as(?i32, 4), decoder.nextFlushWakeMs(100 + bare_escape_timeout_ms - 4, bare_escape_timeout_ms));
-    try std.testing.expectEqual(@as(?i32, 0), decoder.nextFlushWakeMs(100 + bare_escape_timeout_ms, bare_escape_timeout_ms));
+    try std.testing.expectEqual(@as(?i32, 30), decoder.nextFlushWakeMs(100, 30));
+    try std.testing.expectEqual(@as(?i32, 4), decoder.nextFlushWakeMs(126, 30));
+    try std.testing.expectEqual(@as(?i32, 0), decoder.nextFlushWakeMs(130, 30));
 
-    // A split arrow sequence (`ESC`, then `[A` 5 ms later) still decodes cleanly as Up.
-    const bracket = decoder.feed('[', .{ .now_ms = 105, .paste_active = false, .cancel_pending = false });
+    // A split arrow sequence (`ESC`, then `[A` 25 ms later) still decodes cleanly as Up.
+    const bracket = decoder.feed('[', .{ .now_ms = 125, .paste_active = false, .cancel_pending = false });
     try std.testing.expect(bracket.event == null);
     try std.testing.expect(!decoder.isBareEscapePending());
-    try std.testing.expectEqual(@as(?i32, 30), decoder.nextFlushWakeMs(105, 30));
-    const up = decoder.feed('A', .{ .now_ms = 105, .paste_active = false, .cancel_pending = false });
+    try std.testing.expectEqual(@as(?i32, 30), decoder.nextFlushWakeMs(125, 30));
+    const up = decoder.feed('A', .{ .now_ms = 125, .paste_active = false, .cancel_pending = false });
     try std.testing.expect(up.event != null);
     try std.testing.expectEqual(input_action.Action.cursor_up, up.event.?.action.action);
-    try std.testing.expect(decoder.nextFlushWakeMs(105, 30) == null);
+    try std.testing.expect(decoder.nextFlushWakeMs(125, 30) == null);
 
     // A bare Escape that already waited upstream (e.g. theme_monitor idle timeout)
     // flushes immediately via `flushPendingBareEscape` without colliding with a second Esc.
@@ -1612,4 +1642,32 @@ test "bare Escape reports exact wake deadline and keeps multi-byte CSI on the fu
     try std.testing.expect(immediate.event != null);
     try std.testing.expectEqual(input_action.Action.escape, immediate.event.?.action.action);
     try std.testing.expect(!decoder.isBareEscapePending());
+
+    // F-T7224-01: rapid double-Esc (`\x1b\x1b`) emits BOTH Escape actions on flush
+    // while `\x1b\x1b[D` still decodes as Option+Left (word_left).
+    decoder.reset();
+    _ = decoder.feed(0x1b, .{ .now_ms = 300, .paste_active = false, .cancel_pending = false });
+    _ = decoder.feed(0x1b, .{ .now_ms = 302, .paste_active = false, .cancel_pending = false });
+    const first_esc = decoder.flush(332, 30, false);
+    try std.testing.expectEqual(input_action.Action.escape, first_esc.event.?.action.action);
+    try std.testing.expectEqual(@as(?u8, 0x1b), first_esc.replay_byte_after_routing);
+    const second_esc = decoder.feedReplay(0x1b, .{ .now_ms = 332, .paste_active = false, .cancel_pending = false });
+    try std.testing.expectEqual(input_action.Action.escape, second_esc.event.?.action.action);
+    try std.testing.expect(second_esc.replay_byte_after_routing == null);
+
+    // Triple rapid ESC emits on the 3rd byte and emits two more on flush.
+    decoder.reset();
+    _ = decoder.feed(0x1b, .{ .now_ms = 400, .paste_active = false, .cancel_pending = false });
+    _ = decoder.feed(0x1b, .{ .now_ms = 401, .paste_active = false, .cancel_pending = false });
+    const third_emit = decoder.feed(0x1b, .{ .now_ms = 402, .paste_active = false, .cancel_pending = false });
+    try std.testing.expectEqual(input_action.Action.escape, third_emit.event.?.action.action);
+
+    // `\x1b\x1b[D` still decodes as Option+Left (word_left move shortcut).
+    decoder.reset();
+    _ = decoder.feed(0x1b, .{ .now_ms = 500, .paste_active = false, .cancel_pending = false });
+    _ = decoder.feed(0x1b, .{ .now_ms = 500, .paste_active = false, .cancel_pending = false });
+    _ = decoder.feed('[', .{ .now_ms = 500, .paste_active = false, .cancel_pending = false });
+    const opt_left = decoder.feed('D', .{ .now_ms = 500, .paste_active = false, .cancel_pending = false });
+    try std.testing.expectEqual(input_action.Action.composer_shortcut, std.meta.activeTag(opt_left.event.?.action.action));
+    try std.testing.expectEqual(input_action.MoveKind.word_left, opt_left.event.?.action.action.composer_shortcut.move.kind);
 }

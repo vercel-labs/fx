@@ -1298,10 +1298,9 @@ pub fn Runtime(comptime App: type) type {
         /// sequence at its delivery's end ends only after its event routes,
         /// so a decision's hold still covers an Esc in that delivery.
         pub fn terminalActionTimeoutMs(app: *const App, escape_timeout_ms: i64) i64 {
-            const base_timeout_ms = app.terminal_input_runtime.terminalActionBaseTimeoutMs(escape_timeout_ms);
             return app.input_runtime.late_paste.sequenceTimeoutMs(
                 app.terminal_input_runtime.pendingTerminalActionMayStartPaste(),
-                base_timeout_ms,
+                escape_timeout_ms,
             );
         }
 
@@ -2003,6 +2002,23 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeInterrupt(app, "raw_input");
             }
 
+            // Replayed bytes from an unclosed or malformed control string
+            // (`OSC`/`DCS`/`APC`/`PM`/`SOS`) must never answer an auth picker
+            // or any decision/confirmation prompt (R4.1, R3.8); they remain
+            // text only when the composer or a search filter owns input.
+            if (raw.from_control_string_replay) {
+                if (comptime runtime_profile.allows(App, .native_auth)) {
+                    if (authPickerShows(app, agent)) {
+                        debug_trace.logf("input", "dropped replayed control-string byte surface=auth_picker", .{});
+                        return;
+                    }
+                }
+                if (decisionSurfaceActiveForReplayGuard(app, agent)) {
+                    debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});
+                    return;
+                }
+            }
+
             // Ctrl-Z arrives as raw byte 26 (ISIG disabled); kitty remaps here too.
             if (byte == 26) {
                 try app.suspendToJobControl();
@@ -2431,6 +2447,25 @@ pub fn Runtime(comptime App: type) type {
                 try app.applyReadyUpgradeShortcut(agent);
             }
             return true;
+        }
+
+        /// Whether any decision, approval, question, or confirmation surface
+        /// currently owns raw bytes, so replayed control-string bytes must be
+        /// dropped rather than answering it (R4.1).
+        fn decisionSurfaceActiveForReplayGuard(app: *App, agent: *AppAgent) bool {
+            if (agentsMenuActive(app)) return false;
+            if (agent.question_prompt.isActive()) return true;
+            if (comptime agents.hasAgentField(App, "wait_card_prompt")) {
+                if (agent.wait_card_prompt.isActive()) return true;
+            }
+            if (approvalOwnsCurrentSurface(app, agent)) return true;
+            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+                if (mcpHostMenuActive(app) and app.mcp.host_menu.screen != .list) return true;
+            }
+            if (forkMenuAsking(agent)) return true;
+            if (pickerRowAsks(agent)) return true;
+            if (activeCompactCommandMenu(app) != null) return true;
+            return false;
         }
 
         fn routeActiveModalInput(
@@ -30115,5 +30150,69 @@ test "active paste fast path reconciles file picker, model picker, and restored 
         const fc = &app.input_runtime.picker.draft.file_completion;
         try std.testing.expect(fc.active);
         try std.testing.expectEqualStrings("src/main", fc.raw_query[0..fc.raw_len]);
+    }
+}
+
+test "fragmented OSC 5522 control-string replay cannot approve command or file approvals or answer question prompts" {
+    const alloc = std.testing.allocator;
+    const fragmented_osc5522 = "\x1b]5522;type=read:pw=abc";
+
+    // 1. Rendered command approval: digit '2' in OSC 5522 header must NOT select Always.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installRoutingCommandApproval(&app);
+        showRoutingApproval(&app);
+
+        try feedRoutingBytes(&app, fragmented_osc5522);
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(
+            &app,
+            inputLimitsForApp(RoutingFakeApp),
+            100,
+        );
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+
+    // 2. Rendered file approval: digit '2' in OSC 5522 header must NOT approve.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try installReadyRoutingFileApproval(&app);
+
+        try feedRoutingBytes(&app, fragmented_osc5522);
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(
+            &app,
+            inputLimitsForApp(RoutingFakeApp),
+            100,
+        );
+        try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+        try std.testing.expect(app.agent().approval_prompt.isActive());
+    }
+
+    // 3. Active question prompt: digits '5'/'2' in OSC 5522 header must NOT select or submit.
+    {
+        const opts = [_]types.QuestionOption{
+            .{ .label = "Alpha", .description = null },
+            .{ .label = "Beta", .description = null },
+            .{ .label = "Gamma", .description = null },
+        };
+        const entries = [_]types.QuestionBatchEntry{
+            .{ .question = "Continue?", .options = &opts },
+        };
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try app.agent().question_prompt.syncFrom(alloc, &entries);
+        app.agent().question_prompt.entries.items[0].choice_index = 0;
+
+        try feedRoutingBytes(&app, fragmented_osc5522);
+        try Runtime(RoutingFakeApp).settlePendingControlStringAtDeliveryEnd(
+            &app,
+            inputLimitsForApp(RoutingFakeApp),
+            100,
+        );
+        try std.testing.expectEqual(@as(u8, 0), currentQuestionChoiceForRoutingTest(&app.agent().question_prompt));
+        try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_answer_len);
+        try std.testing.expect(app.agent().question_prompt.isActive());
     }
 }

@@ -28,7 +28,6 @@ const visual_layout = @import("visual_layout.zig");
 const escape_parser = @import("escape_parser.zig");
 const shortcuts = @import("shortcuts.zig");
 const terminal_action_decoder = @import("terminal_action_decoder.zig");
-pub const bare_escape_timeout_ms = terminal_action_decoder.bare_escape_timeout_ms;
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const ImageBlocks = kill_ring.ImageBlocks;
@@ -130,7 +129,8 @@ fn withApprovalInput(
         .raw => |raw| input_action.TerminalInputEvent{ .raw = .{
             .byte = raw.byte,
             .composer_shortcut = raw.composer_shortcut,
-            .approval_action = approvalActionFromRawByte(raw.byte),
+            .approval_action = if (raw.from_control_string_replay) null else approvalActionFromRawByte(raw.byte),
+            .from_control_string_replay = raw.from_control_string_replay,
         } },
         .action => |decoded| input_action.TerminalInputEvent{ .action = .{
             .action = decoded.action,
@@ -252,10 +252,11 @@ fn withQuestionInput(
             .byte = raw.byte,
             .composer_shortcut = raw.composer_shortcut,
             .approval_action = raw.approval_action,
-            .question_action = questionActionFromRawByte(
+            .question_action = if (raw.from_control_string_replay) null else questionActionFromRawByte(
                 raw.byte,
                 freeform_selected,
             ),
+            .from_control_string_replay = raw.from_control_string_replay,
         } },
         .action => |decoded| input_action.TerminalInputEvent{ .action = .{
             .action = decoded.action,
@@ -753,13 +754,6 @@ pub const Runtime = struct {
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
         return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
-    }
-
-    pub fn terminalActionBaseTimeoutMs(self: *const Runtime, escape_timeout_ms: i64) i64 {
-        return if (self.terminal_action_decoder.isBareEscapePending())
-            @min(escape_timeout_ms, bare_escape_timeout_ms)
-        else
-            escape_timeout_ms;
     }
 
     pub fn nextTerminalActionWakeMs(self: *const Runtime, now_ms: i64, timeout_ms: i64) ?i32 {

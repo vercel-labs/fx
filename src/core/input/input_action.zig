@@ -113,6 +113,10 @@ pub const RawTerminalInput = struct {
     composer_shortcut: ?ShortcutAction = null,
     approval_action: ?approval_decision.Action = null,
     question_action: ?question_prompt.Action = null,
+    /// True when this byte was replayed from an unclosed/malformed control
+    /// string (`OSC`/`DCS`/`APC`/`PM`/`SOS`) give-back rather than a direct
+    /// user keystroke. Decision prompts and pickers must ignore it (R4.1).
+    from_control_string_replay: bool = false,
 };
 
 /// A decoded terminal action plus the state captured when its leading Escape

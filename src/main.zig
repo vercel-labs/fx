@@ -5556,9 +5556,6 @@ const App = struct {
         const self: *App = @ptrCast(@alignCast(ctx));
         try self.terminal_input_runtime.markDeferredSessionDeliveryEpoch(self.alloc);
         defer self.terminal_input_runtime.noteDeliverySettled();
-        if (self.terminal_input_runtime.terminal_theme_monitor.settleLoneEscapeAtDeliveryEnd()) {
-            try self.handleAfterThemeMonitorByte(0x1b);
-        }
         try InputAppRuntime.settleLatePasteAtDeliveryEnd(self);
         try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
             self,
