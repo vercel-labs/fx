@@ -219,6 +219,7 @@ pub const Snapshot = struct {
     monitor_result: ?monitor_capture.Result = null,
     output_truncated: bool,
     output_incomplete: bool = false,
+    prior_output_truncated: bool = false,
     duration_ms: ?u64 = null,
     output_file: ?[]u8 = null,
     output_framed_bytes: usize = 0,
@@ -501,6 +502,7 @@ const Entry = struct {
     stderr_bytes: usize = 0,
     output_truncated: bool = false,
     output_incomplete: bool = false,
+    ever_output_truncated: bool = false,
     /// When the entry was made, and when its command last printed: its
     /// start until then. Guarded by `mutex`.
     started_ms: i64 = 0,
@@ -803,6 +805,7 @@ const Entry = struct {
             self.output.appendSliceAssumeCapacity(rest);
         }
         self.output_truncated = true;
+        self.ever_output_truncated = true;
     }
 
     /// The output not yet delivered, counted as the command printed it,
@@ -1464,6 +1467,15 @@ pub const Runtime = struct {
         entry.mutex.lockUncancelable(zio);
         defer entry.mutex.unlock(zio);
         try applyTtyUpdateLocked(entry, input);
+    }
+
+    pub fn markOutputTruncated(self: *Runtime, execution_id: []const u8) void {
+        const entry = self.acquireEntry(execution_id) orelse return;
+        defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        entry.ever_output_truncated = true;
+        entry.mutex.unlock(zio);
     }
 
     pub fn retainedTerminalSnapshot(
@@ -2205,6 +2217,7 @@ pub const Runtime = struct {
                     if (metadata) |value| value.truncated else false,
                 .output_incomplete = entry.output_incomplete or
                     if (metadata) |value| value.output_incomplete else false,
+                .prior_output_truncated = entry.ever_output_truncated,
                 .duration_ms = if (metadata) |value| value.duration_ms else null,
                 .output_file = output_file,
                 .output_framed_bytes = entry.output_framed_bytes,
@@ -2457,6 +2470,7 @@ fn applyTtyUpdateLocked(entry: *Entry, input: TtyUpdate) !void {
     }
     try entry.appendBoundedOutput(input.output);
     entry.output_truncated = entry.output_truncated or input.output_incomplete;
+    if (input.output_incomplete) entry.ever_output_truncated = true;
     entry.output_incomplete = entry.output_incomplete or input.output_incomplete;
     if (input.error_name) |error_name| {
         entry.error_name = try entry.arena.allocator().dupe(u8, error_name);
@@ -4214,6 +4228,87 @@ test "delivery reservation pins a tombstone across capacity eviction" {
             ids[1][0..lengths[1]],
         ),
     );
+}
+
+test "prior_output_truncated persists across delivery, incomplete refresh, and tombstones" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // Unknown IDs are ignored.
+    runtime.markOutputTruncated("missing-execution");
+
+    // markOutputTruncated survives delivery commit into tombstone.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-mark-trunc",
+            .command = "tty-mark",
+            .state = .running,
+            .output = "part1\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(!p1.snapshot.prior_output_truncated);
+        runtime.markOutputTruncated("tty-mark-trunc");
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-mark-trunc",
+            .command = "tty-mark",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "part2\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(!p2.snapshot.output_truncated);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try std.testing.expect(p2.snapshot.output_file != null);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+
+        var retained = (try runtime.retainedTerminalSnapshot(alloc, "tty-mark-trunc")).?;
+        defer retained.deinit(alloc);
+        try std.testing.expect(retained.snapshot.prior_output_truncated);
+        try std.testing.expect(retained.snapshot.output_file != null);
+        try runtime.commitDelivery(retained.snapshot.execution_id, retained.reservation_id);
+    }
+
+    // applyTtyUpdateLocked with output_incomplete sets prior_output_truncated.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-incomplete-trunc",
+            .command = "tty-incomplete",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        try runtime.refreshTty(.{
+            .execution_id = "tty-incomplete-trunc",
+            .command = "tty-incomplete",
+            .state = .running,
+            .output = "gap\n",
+            .output_incomplete = true,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-incomplete-trunc",
+            .command = "tty-incomplete",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "end\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+    }
 }
 
 test "terminal tombstone retains raw output behind an opaque replay handle" {
