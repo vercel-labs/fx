@@ -26503,8 +26503,11 @@ describe("acp: model-independent", () => {
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
-          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
+          // Hold main's note turn until fx answers the cancel or load so the
+          // note turn cannot finish before fx processes 7502 and move writer's
+          // pending approval to the client early.
           const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
+          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           expect(stopped.responses.get(7501).result.stopReason).toBe("cancelled");
           expect(stopped.responses.get(7502).error).toBeUndefined();
           expect(stopped.messages.some((message: any) => message.method === "session/request_permission")).toBe(false);
