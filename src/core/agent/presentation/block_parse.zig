@@ -1,5 +1,10 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const tu = @import("text_util.zig");
+
+/// Test-only counter of byte inspections performed by pending-line lookahead
+/// classification so regression tests can pin O(N) complexity directly.
+pub var test_lookahead_byte_steps: usize = 0;
 
 pub const CodeFence = struct {
     marker: u8,
@@ -121,29 +126,58 @@ pub fn isSetextCandidate(line: []const u8) bool {
         parseSetextUnderline(line) == null;
 }
 
-/// Whether `prefix` of the next open line could still become a setext heading
-/// underline (`===` / `---`) or a definition marker (`: ...`) that depends on
-/// `pending_top_level_line`. Once false, the completed pending line can commit
-/// immediately instead of staying held behind the open line's provisional tail.
-pub fn couldWaitOnPendingTopLevelLine(prefix: []const u8) bool {
-    if (prefix.len == 0) return true;
-    if (prefix[0] == ':') return true;
-    var level: ?usize = null;
-    for (prefix) |byte| {
-        if (byte == ' ' or byte == '\t' or byte == '\r') continue;
-        const next_level: usize = switch (byte) {
-            '=' => 1,
-            '-' => 2,
-            else => return false,
+/// Incremental O(1)-per-byte classifier for whether the open line could still
+/// become a setext heading underline (`===` / `---`) or a definition marker
+/// (`: ...`) that depends on `pending_top_level_line`. Once ruled out, the
+/// completed pending line can commit immediately instead of staying held
+/// behind the open line's provisional tail.
+pub const PendingLineLookahead = enum {
+    /// No bytes seen on the current open line yet.
+    empty,
+    /// Only `' '`, `'\t'`, or `'\r'` seen so far (still eligible for `===`/`---`).
+    whitespace,
+    /// First byte was `':'` (definition marker candidate; stays eligible until `\n`).
+    definition,
+    /// At least one `'='` seen, plus optional `' '`/`'\t'`/`'\r'`.
+    setext_eq,
+    /// At least one `'-'` seen, plus optional `' '`/`'\t'`/`'\r'`.
+    setext_dash,
+    /// Ruled out; pending top-level line can flush immediately.
+    ruled_out,
+
+    pub fn advance(self: PendingLineLookahead, byte: u8) PendingLineLookahead {
+        if (builtin.is_test) test_lookahead_byte_steps += 1;
+        return switch (self) {
+            .empty => switch (byte) {
+                ':' => .definition,
+                ' ', '\t', '\r' => .whitespace,
+                '=' => .setext_eq,
+                '-' => .setext_dash,
+                else => .ruled_out,
+            },
+            .whitespace => switch (byte) {
+                ' ', '\t', '\r' => .whitespace,
+                '=' => .setext_eq,
+                '-' => .setext_dash,
+                else => .ruled_out,
+            },
+            .definition => .definition,
+            .setext_eq => switch (byte) {
+                ' ', '\t', '\r', '=' => .setext_eq,
+                else => .ruled_out,
+            },
+            .setext_dash => switch (byte) {
+                ' ', '\t', '\r', '-' => .setext_dash,
+                else => .ruled_out,
+            },
+            .ruled_out => .ruled_out,
         };
-        if (level) |existing| {
-            if (existing != next_level) return false;
-        } else {
-            level = next_level;
-        }
     }
-    return true;
-}
+
+    pub fn couldWait(self: PendingLineLookahead) bool {
+        return self != .ruled_out;
+    }
+};
 
 pub fn definitionMarkerBody(line: []const u8) ?[]const u8 {
     if (line.len < 2 or line[0] != ':') return null;
