@@ -207,6 +207,8 @@ pub const AdmissionRequest = struct {
     /// Where the command ran, so Resume holds when the placement changed.
     placement: ?saved.Placement = null,
     placement_profile: ?[]const u8 = null,
+    /// Where it started, so a Resume that approves it holds in another one.
+    workspace_root: ?[]const u8 = null,
 
     pub fn definition(self: AdmissionRequest) saved.Entry {
         return .{
@@ -220,6 +222,7 @@ pub const AdmissionRequest = struct {
             .start_args_json = self.start_args_json,
             .placement = self.placement,
             .placement_profile = self.placement_profile,
+            .workspace_root = self.workspace_root,
         };
     }
 
@@ -227,7 +230,8 @@ pub const AdmissionRequest = struct {
         return self.kind == other.kind and std.mem.eql(u8, self.body, other.body) and
             std.mem.eql(u8, self.label, other.label) and optionalSliceEql(self.current_every, other.current_every) and
             optionalSliceEql(self.until_pattern, other.until_pattern) and optionalSliceEql(self.start_args_json, other.start_args_json) and
-            self.placement == other.placement and optionalSliceEql(self.placement_profile, other.placement_profile);
+            self.placement == other.placement and optionalSliceEql(self.placement_profile, other.placement_profile) and
+            optionalSliceEql(self.workspace_root, other.workspace_root);
     }
 
     pub fn deinit(self: AdmissionRequest, alloc: Allocator) void {
@@ -1021,7 +1025,6 @@ pub const Registry = struct {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.items.items.len >= max_monitors) return error.TooManyMonitors;
 
         const minted_num = if (self.next_id == 0) 1 else self.next_id;
         var id_buf: [32]u8 = undefined;
@@ -1032,6 +1035,10 @@ pub const Registry = struct {
 
         var item = try buildItem(self.alloc, spec, exec_id, every_ms, config, false);
         errdefer freeItem(self.alloc, &item);
+        var copies: usize = 0;
+        for (self.items.items) |*old| copies += @intFromBool(isHeldCopy(old, definitionView(&item)));
+        // A start reports errors in its own request (`every`, `until`) before the limit, which counts the held copies it replaces.
+        if (self.items.items.len - copies >= max_monitors) return error.TooManyMonitors;
         item.in_flight = in_flight;
         // Every start reaches here only after its permission check passed.
         item.approved = true;
@@ -1039,6 +1046,17 @@ pub const Registry = struct {
         errdefer mem_utils.free(alloc, caller_id);
 
         try self.items.append(self.alloc, item);
+        var index = self.items.items.len - 1;
+        while (copies > 0 and index > 0) {
+            index -= 1;
+            const old = &self.items.items[index];
+            if (!isHeldCopy(old, definitionView(&self.items.items[self.items.items.len - 1]))) continue;
+            debug_trace.logf("monitor", "event=drop id={s} reason=replaced_by_start", .{traceId(old.id)});
+            const removed = self.items.orderedRemove(index);
+            freeItem(self.alloc, &removed);
+            copies -= 1;
+            self.menu_revision +%= 1;
+        }
         if (definition.id.len == 0) self.next_id = minted_num +| 1;
         if (self.legacy_record) {
             debug_trace.logf("monitor", "event=record_replaced reason=legacy id={s}", .{traceId(minted_id)});
@@ -1093,6 +1111,24 @@ pub const Registry = struct {
         if (number +| 1 > self.next_id) self.next_id = number +| 1;
         if (active_stream) self.version += 1;
         self.menu_revision +%= 1;
+    }
+
+    /// Whether a start of `definition` fits under the limit, where the held
+    /// copies it would replace do not count: the same rule `start` applies, so
+    /// a tool can ask before it spawns anything. A tool asks before admission
+    /// settles the placement, so this ignores it; `start` matches it exactly.
+    pub fn fitsStart(self: *Registry, definition: saved.Entry) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var copies: usize = 0;
+        for (self.items.items) |*old| {
+            var probe = definition;
+            probe.placement = if (old.placement) |p| toSavedPlacement(p) else null;
+            probe.placement_profile = old.placement_profile;
+            copies += @intFromBool(isHeldCopy(old, probe));
+        }
+        return self.items.items.len - copies < max_monitors;
     }
 
     /// Marks restored monitor `id` as one fx approved, once its saved
@@ -1622,6 +1658,9 @@ pub const Registry = struct {
         item.pause_reason = null;
         item.paused = false;
         item.held = false;
+        // Only a person's Resume in `/monitor` gets here, so it approves the
+        // monitor, and the save this change triggers writes its approval.
+        item.approved = true;
         if (item.kind != .stream) {
             if (item.next_run_ms) |next_ms| {
                 item.next_run_ms = schedule_mod.advanceNext(now_ms, next_ms, item.every_ms);
@@ -3065,7 +3104,30 @@ fn requestForItem(item: *const Item) AdmissionRequest {
         .until_pattern = item.until_pattern,
         .placement = if (item.placement) |placement| toSavedPlacement(placement) else null,
         .placement_profile = item.placement_profile,
+        .workspace_root = item.workspace_root,
     };
+}
+
+/// The definition `item` runs, borrowing its text.
+fn definitionView(item: *const Item) saved.Entry {
+    return .{
+        .kind = item.kind,
+        .label = item.label,
+        .command = item.command,
+        .until = item.until_pattern,
+        .every = item.every_text,
+        .prompt = item.prompt,
+        .workspace_root = item.workspace_root,
+        .placement = if (item.placement) |p| toSavedPlacement(p) else null,
+        .placement_profile = item.placement_profile,
+    };
+}
+
+/// Whether `old` is a copy of `new` that fx holds and never approved, such as
+/// one an older fx started: `new`, which fx approved, replaces it.
+fn isHeldCopy(old: *const Item, new: saved.Entry) bool {
+    return !old.approved and old.held and old.paused and !old.stopping and old.exec_id.len == 0 and
+        saved.sameDefinition(definitionView(old), new);
 }
 
 fn optionalSliceEql(a: ?[]const u8, b: ?[]const u8) bool {
@@ -4245,6 +4307,96 @@ test "monitor recovery: only a monitor fx started, or one whose approval a reope
     const change = (try registry.takeChange(alloc)).?;
     defer change.deinit(alloc);
     try std.testing.expectEqualSlices(bool, &.{ true, true }, change.approved);
+}
+
+test "monitor recovery: a start replaces only a held entry fx never approved with the same definition, whatever its label" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const unapproved = saved.defaultPauseReason(.unapproved);
+    const held: saved.Entry = .{ .id = "mon-1", .kind = .scheduled_command, .label = "old", .command = "echo ok", .every = "5m", .next_run_ms = 5, .workspace_root = "/tmp", .placement = .local };
+    try registry.restoreEntry(held, null, unapproved);
+    var other = held;
+    other.id = "mon-2";
+    other.command = "echo other";
+    try registry.restoreEntry(other, null, unapproved);
+    var approved = held;
+    approved.id = "mon-3";
+    try registry.restoreEntry(approved, null, saved.defaultPauseReason(.policy_denied));
+    registry.markApproved("mon-3");
+    var by_person = held;
+    by_person.id = "mon-4";
+    by_person.paused = true;
+    try registry.restoreEntry(by_person, null, "paused");
+    var moved = held;
+    moved.id = "mon-5";
+    moved.workspace_root = "/elsewhere";
+    try registry.restoreEntry(moved, null, unapproved);
+    try registry.restoreEntry(.{ .id = "mon-6", .kind = .reminder, .label = "old", .every = "1d", .prompt = "Check", .next_run_ms = 5, .workspace_root = "/tmp" }, null, unapproved);
+
+    // Neither a pause nor a queued Resume approves an entry.
+    const paused = try registry.pause(alloc, "mon-2");
+    defer paused.deinit(alloc);
+    try std.testing.expectEqual(QueueResumeResult.queued, try registry.queueResume("mon-1"));
+    for ([_][]const u8{ "mon-1", "mon-2", "mon-5", "mon-6" }) |id| try std.testing.expect(!registry.isApproved(id));
+
+    const sched_id = try registry.start(alloc, .{ .label = "new", .command = "echo ok", .every = "5m", .workspace_root = "/tmp" }, .{ .scheduled_command = testRunConfig() }, 1000);
+    defer alloc.free(sched_id);
+    const rem_id = try registry.start(alloc, .{ .label = "fresh", .prompt = "Check", .every = "1d", .workspace_root = "/tmp" }, .{ .reminder = "{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"Check\",\"label\":\"fresh\"}" }, 1000);
+    defer alloc.free(rem_id);
+
+    const change = (try registry.takeChange(alloc)).?;
+    defer change.deinit(alloc);
+    var ids: [8][]const u8 = undefined;
+    for (change.entries, 0..) |entry, i| ids[i] = entry.id;
+    const want = [_][]const u8{ "mon-2", "mon-3", "mon-4", "mon-5", "mon-7", "mon-8" };
+    try std.testing.expectEqual(want.len, change.entries.len);
+    for (want, ids[0..want.len]) |expected, got| try std.testing.expectEqualStrings(expected, got);
+    try std.testing.expectEqualStrings("mon-7", sched_id);
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, true, true }, change.approved);
+}
+
+test "monitor limit: a start at the limit reports its own bad every or until first, refuses a valid start, and still replaces a held copy" {
+    const alloc = std.testing.allocator;
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    var ids: [max_monitors][]u8 = undefined;
+    var filled: usize = 0;
+    defer for (ids[0..filled]) |id| alloc.free(id);
+    while (filled < max_monitors) : (filled += 1) {
+        var prompt_buf: [32]u8 = undefined;
+        const prompt = try std.mem.print(&prompt_buf, "Check {d}", .{filled});
+        ids[filled] = try registry.addReminder(alloc, "r", prompt, "1d", 86_400_000, 900_000, null);
+    }
+    const too_long = try alloc.alloc(u8, regex.max_pattern_bytes + 1);
+    defer alloc.free(too_long);
+    @memset(too_long, 'a');
+
+    try std.testing.expectError(error.InvalidSchedule, registry.start(alloc, .{ .label = "s", .command = "echo ok", .every = "soon", .workspace_root = "/tmp" }, .{ .scheduled_command = testRunConfig() }, 1000));
+    try std.testing.expectError(error.InvalidUntil, registry.start(alloc, .{ .label = "w", .command = "tail -f x", .until = "(" }, .{ .stream = "exec-1" }, 1000));
+    try std.testing.expectError(error.UntilTooLong, registry.start(alloc, .{ .label = "w", .command = "tail -f x", .until = too_long }, .{ .stream = "exec-1" }, 1000));
+    try std.testing.expectError(error.TooManyMonitors, registry.start(alloc, .{ .label = "w", .command = "tail -f x" }, .{ .stream = "exec-1" }, 1000));
+    try std.testing.expectEqual(@as(usize, max_monitors), registry.totalCount());
+    for (ids[0..filled]) |id| try std.testing.expect(registry.isApproved(id));
+
+    // At the limit, a start that replaces a held copy fx never approved fits.
+    var full: Registry = .{ .alloc = alloc };
+    defer full.deinit();
+    try full.restoreEntry(.{ .id = "mon-1", .kind = .scheduled_command, .label = "old", .command = "echo ok", .every = "5m", .next_run_ms = 5, .workspace_root = "/tmp", .placement = .local }, null, saved.defaultPauseReason(.unapproved));
+    var others: [max_monitors - 1][]u8 = undefined;
+    var added: usize = 0;
+    defer for (others[0..added]) |id| alloc.free(id);
+    while (added < others.len) : (added += 1) {
+        var prompt_buf: [32]u8 = undefined;
+        const prompt = try std.mem.print(&prompt_buf, "Check {d}", .{added});
+        others[added] = try full.addReminder(alloc, "r", prompt, "1d", 86_400_000, 900_000, null);
+    }
+    try std.testing.expectEqual(@as(usize, max_monitors), full.totalCount());
+    const replaced = try full.start(alloc, .{ .label = "new", .command = "echo ok", .every = "5m", .workspace_root = "/tmp" }, .{ .scheduled_command = testRunConfig() }, 1000);
+    defer alloc.free(replaced);
+    try std.testing.expectEqual(@as(usize, max_monitors), full.totalCount());
+    try std.testing.expect(!full.contains("mon-1"));
+    try std.testing.expect(full.isApproved(replaced));
 }
 
 test "monitor recovery: a monitor fx holds on reopen is saved as running, and one the person paused stays paused" {

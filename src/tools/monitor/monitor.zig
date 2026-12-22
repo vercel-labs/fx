@@ -214,7 +214,9 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
 }
 
 fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    if (registry.totalCount() >= monitor.max_monitors) return .{
+    // `decode` already refused a bad request; ask about the limit before a
+    // shell starts. A held copy this start replaces does not count.
+    if (!registry.fitsStart(startDefinition(ctx, input))) return .{
         .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
     };
     if (input.prompt.len > 0) return callStartReminder(ctx, registry, input);
@@ -289,6 +291,7 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
 
 fn startDefinition(ctx: tool_dispatch.DispatchContext, input: *const Input) monitor.saved.Entry {
     return .{
+        .kind = if (input.prompt.len > 0) .reminder else if (input.every.len > 0) .scheduled_command else .stream,
         .command = input.command,
         .label = input.label,
         .until = if (input.until.len > 0) input.until else null,
@@ -834,6 +837,63 @@ test "list and stop work on the registry, and stop of an unknown id fails" {
     defer refused.deinit(alloc);
     try std.testing.expect(refused == .failure);
     try std.testing.expect(registry.contains("mon-1"));
+}
+
+test "a start at the monitor limit reports its own bad every or until first, refuses another monitor, and replaces a held copy of the same one" {
+    const alloc = std.testing.allocator;
+    var registry: monitor.Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    try registry.restoreEntry(.{ .id = "mon-1", .kind = .reminder, .label = "old", .every = "1d", .prompt = "Check backups", .next_run_ms = 5, .workspace_root = "/tmp" }, null, monitor.saved.defaultPauseReason(.unapproved));
+    var ids: [monitor.max_monitors - 1][]u8 = undefined;
+    var filled: usize = 0;
+    defer for (ids[0..filled]) |id| alloc.free(id);
+    while (filled < ids.len) : (filled += 1) {
+        var prompt_buf: [32]u8 = undefined;
+        const prompt = try std.mem.print(&prompt_buf, "Check {d}", .{filled});
+        ids[filled] = try registry.addReminder(alloc, "r", prompt, "1d", 86_400_000, 900_000, null);
+    }
+    try std.testing.expectEqual(@as(usize, monitor.max_monitors), registry.totalCount());
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .monitors = &registry, .workspace_root = "/tmp" };
+
+    // The agent's own request fails on its own error, whatever the limit.
+    const too_long = text_utils.repeat("a", regex.max_pattern_bytes + 1);
+    const own_errors = [_]struct { args: []const u8, needle: []const u8 }{
+        .{ .args = "{\"action\":\"start\",\"every\":\"10s\",\"command\":\"echo hi\"}", .needle = "30s and 30d" },
+        .{ .args = "{\"action\":\"start\",\"command\":\"tail -f log\",\"until\":\"(\"}", .needle = "is never closed" },
+        .{ .args = "{\"action\":\"start\",\"command\":\"tail -f log\",\"until\":\"" ++ too_long ++ "\"}", .needle = "longer than 1024 bytes" },
+    };
+    for (own_errors) |case| {
+        switch (try decode(ctx, case.args)) {
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestExpectedFailure;
+            },
+            .failure => |text| {
+                defer alloc.free(text);
+                try std.testing.expect(std.mem.find(u8, text, case.needle) != null);
+            },
+        }
+    }
+
+    // A valid start of another monitor meets the limit, and nothing is removed.
+    const other = try testDecode("{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"Check releases\"}");
+    defer other.deinit(alloc);
+    const refused = try call(ctx, other);
+    defer refused.deinit(alloc);
+    try std.testing.expect(refused == .failure);
+    try std.testing.expect(std.mem.find(u8, refused.failure, "monitor limit reached") != null);
+    try std.testing.expectEqual(@as(usize, monitor.max_monitors), registry.totalCount());
+    try std.testing.expect(registry.contains("mon-1"));
+
+    // The same monitor under a new label replaces the held copy fx never approved.
+    const same = try testDecode("{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"Check backups\",\"label\":\"new\"}");
+    defer same.deinit(alloc);
+    const started = try call(ctx, same);
+    defer started.deinit(alloc);
+    try std.testing.expect(started == .success);
+    try std.testing.expect(std.mem.find(u8, started.success, "started as a reminder") != null);
+    try std.testing.expect(!registry.contains("mon-1"));
+    try std.testing.expectEqual(@as(usize, monitor.max_monitors), registry.totalCount());
 }
 
 test "the session id comes from a running shell result" {
