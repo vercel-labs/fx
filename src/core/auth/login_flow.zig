@@ -3822,6 +3822,7 @@ const TeamPickerRawMode = struct {
         }
 
         try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, raw);
+        // Best-effort bracketed-paste enable: if stdout hangs up, the next frame write surfaces the error.
         writeStdout("\x1b[?2004h") catch {};
         self.active = true;
         return self;
@@ -3829,6 +3830,7 @@ const TeamPickerRawMode = struct {
 
     fn disable(self: *TeamPickerRawMode) void {
         if (!self.active) return;
+        // Best-effort cleanup on exit: terminal may already be gone during hangup/cancel.
         writeStdout("\x1b[?2004l") catch {};
         io_mod.setTerminalMode(std.posix.STDIN_FILENO, self.original) catch {};
         self.active = false;
