@@ -2830,6 +2830,16 @@ pub const ImageAttachment = struct {
     pub fn droppedFromSession(self: ImageAttachment) bool {
         return self.inline_data == null and self.snapshot_path == null and self.blob_path == null and self.snapshot_sha256 != null;
     }
+
+    /// The file the model may open for this image, or null: a session's
+    /// blob (D89), otherwise the snapshot of an image not held inline.
+    /// Inline bytes without a blob own the image, and a snapshot beside them
+    /// lasts only as long as the process.
+    pub fn savedPath(self: ImageAttachment) ?[]const u8 {
+        if (self.blob_path) |path| return path;
+        if (self.inline_data != null) return null;
+        return self.snapshot_path;
+    }
 };
 
 /// An image capture replaced with a smaller JPEG copy.

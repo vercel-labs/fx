@@ -36,6 +36,7 @@ const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -552,7 +553,7 @@ fn turnsFrom(arena: Allocator, history: []const types.HistoryTurn, append_messag
         var user: []const u8 = "";
         var author: types.MessageAuthor = .user;
         if (projected.len > 0 and projected[0].role == .user and projected[0].context_origin == .user_turn and !projected[0].restored_steering) {
-            user = projected[0].content orelse "";
+            user = try userText(arena, projected[0]);
             author = projected[0].author;
             projected = projected[1..];
         }
@@ -580,7 +581,7 @@ fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message:
         // summarizer's messages (D93).
         .system => {},
         .user => if (message.context_origin == .user_turn) {
-            try items.append(arena, .{ .user = content });
+            try items.append(arena, .{ .user = try userText(arena, message) });
         } else if (content.len > 0) {
             try items.append(arena, .{ .note = if (message.permission_feedback)
                 try arena.print("Permission feedback: {s}", .{content})
@@ -602,6 +603,32 @@ fn appendItems(arena: Allocator, items: *std.ArrayList(summarize.Item), message:
             .answers = if (message.user_answer) try questionAnswers(arena, content) else &.{},
         } }),
     }
+}
+
+/// A user message as the compaction keeps it: its text, with a note for
+/// each image it carried. The images leave the conversation with the turn,
+/// so the note tells the model one was there and where the session saved
+/// it. Another agent's message keeps its frame first, so it is never shown
+/// as the user's (`checkpoint.agentOpener`).
+fn userText(arena: Allocator, message: types.ChatMessage) Allocator.Error![]const u8 {
+    const content = message.content orelse "";
+    if (message.images.len == 0) return content;
+    var notes: std.Io.Writer.Allocating = .init(arena);
+    for (message.images) |image| writeImageNote(&notes.writer, image) catch return error.OutOfMemory;
+    const written = notes.written();
+    if (agent_frame.isFrame(content)) return std.mem.concat(arena, u8, &.{ content, "\n", written[0 .. written.len - 1] });
+    return std.mem.concat(arena, u8, &.{ written, content });
+}
+
+fn writeImageNote(writer: *std.Io.Writer, image: types.ImageAttachment) std.Io.Writer.Error!void {
+    try writer.print("[There was an image here (Image #{d}), ", .{image.id});
+    const path = image.savedPath() orelse return writer.writeAll("not saved.]\n");
+    // Quoted as in the note each request gives while the image is sent
+    // (`image_attachments.noteAttachmentLocations`): a home folder can hold
+    // spaces or brackets.
+    try writer.writeAll("saved at ");
+    try text_utils.writeJsonCompact(path, writer);
+    try writer.writeAll("; read_file it to see it again.]\n");
 }
 
 /// The user's answers in a question tool's result. None when the result does
@@ -1138,6 +1165,21 @@ test "a message fx sent the model on its own is a note for the summary, never th
     try std.testing.expectEqualStrings("None of the requested images were read by Vision.", items.items[0].note);
     try std.testing.expectEqualStrings("Continue the turn. fx hook context:\nverify", items.items[1].note);
     try std.testing.expectEqualStrings("use the staging key", items.items[2].user);
+}
+
+test "an image's note goes after another agent's frame, so its message is never the user's" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var images = [_]types.ImageAttachment{.{ .id = 3, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .snapshot_path = @constCast("/Users/example/snap ]x.png") }};
+    const note = "[There was an image here (Image #3), saved at \"/Users/example/snap ]x.png\"; read_file it to see it again.]";
+    try std.testing.expectEqualStrings(note ++ "\nlook", try userText(arena, .{ .role = .user, .content = "look", .images = &images }));
+    const report = agent_frame.report_header ++ "{}";
+    const framed = try userText(arena, .{ .role = .user, .content = report, .images = &images });
+    try std.testing.expectEqualStrings(report ++ "\n" ++ note, framed);
+    try std.testing.expectEqualStrings("Subagent report", checkpoint.agentOpener(framed).?);
+    // A message without images is its text, unchanged.
+    try std.testing.expectEqualStrings("look", try userText(arena, .{ .role = .user, .content = "look" }));
 }
 
 /// The handle of a tool's whole output that fx saved separately, when the
