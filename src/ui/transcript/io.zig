@@ -226,15 +226,24 @@ pub const OwedBytes = struct {
     }
 
     fn consumeFrame(self: *OwedBytes, written: usize) void {
-        self.feedHeld(self.framePending()[0..written]);
-        self.frame_offset += written;
-        if (self.frame_buf) |frame| {
-            if (self.frame_offset >= frame.len) self.clearFrame();
-        }
+        self.consumeFrameWithoutNoting(written);
         self.noteState();
     }
 
+    fn consumeFrameWithoutNoting(self: *OwedBytes, written: usize) void {
+        self.feedHeld(self.framePending()[0..written]);
+        self.frame_offset += written;
+        if (self.frame_buf) |frame| {
+            if (self.frame_offset >= frame.len) self.clearFrameWithoutNoting();
+        }
+    }
+
     fn clearFrame(self: *OwedBytes) void {
+        self.clearFrameWithoutNoting();
+        self.noteState();
+    }
+
+    fn clearFrameWithoutNoting(self: *OwedBytes) void {
         self.dropHeld();
         if (self.frame_buf) |frame| {
             if (self.frame_alloc) |alloc| alloc.free(frame);
@@ -242,7 +251,6 @@ pub const OwedBytes = struct {
         self.frame_buf = null;
         self.frame_alloc = null;
         self.frame_offset = 0;
-        self.noteState();
     }
 
     /// Queues `bytes` after everything owed. A state report first takes the
@@ -315,6 +323,10 @@ pub const OwedBytes = struct {
 
     fn consume(self: *OwedBytes, written: usize) void {
         defer self.noteState();
+        self.consumeWithoutNoting(written);
+    }
+
+    fn consumeWithoutNoting(self: *OwedBytes, written: usize) void {
         @memmove(self.buf[0 .. self.len - written], self.buf[written..self.len]);
         self.len -= written;
         var left = written;
@@ -386,7 +398,7 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
             if (frame_written > 0) {
                 record_tape.recordStdout(frame_owed[0..frame_written]);
                 metrics.ansi_bytes += frame_written;
-                shell.terminal_owed.consumeFrame(frame_written);
+                shell.terminal_owed.consumeFrameWithoutNoting(frame_written);
                 owed_sent_total += frame_written;
                 left -= frame_written;
             }
@@ -394,7 +406,7 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
             if (control_written > 0) {
                 record_tape.recordStdout(control_owed[0..control_written]);
                 metrics.ansi_bytes += control_written;
-                shell.terminal_owed.consume(control_written);
+                shell.terminal_owed.consumeWithoutNoting(control_written);
                 owed_sent_total += control_written;
                 left -= control_written;
             }
@@ -402,6 +414,7 @@ pub fn writeFrameBytes(shell: anytype, metrics: *Metrics, bytes: []const u8) ter
                 logOwedBytesSent(shell, owed_sent_total);
                 owed_sent_total = 0;
                 debug_trace.logf("terminal", "owed bytes drained", .{});
+                shell.terminal_owed.noteState();
             }
         }
         accepted_bytes += left;
@@ -1490,6 +1503,46 @@ test "fx traces one terminal_state line for a write that took no byte and for an
     const report = std.mem.find(u8, trace, "terminal_state owed_bytes=21 blocked=true") orelse return error.TestUnexpectedResult;
     const free = std.mem.find(u8, trace, "terminal_state owed_bytes=0 blocked=false") orelse return error.TestUnexpectedResult;
     try std.testing.expect(blocked < report and report < free);
+}
+
+test "owed bytes sent and drained are traced before terminal_state reports owed_bytes=0" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "drain-order.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "terminal");
+
+    var file = try tmp.dir.createFile(std.testing.io, "tty.log", .{ .read = true });
+    defer file.close(io_mod.getIo());
+    var tty = TestTty{ .file = file, .budget = 4 };
+    var shell = BusyShell{ .stdout_file = file, .test_tty = &tty };
+    defer shell.terminal_owed.deinit();
+    var metrics: Metrics = .{};
+
+    const frame = "FRAME_HEAD_AND_TAIL!";
+    try std.testing.expect(writeFrameBytes(&shell, &metrics, frame) == .partial);
+    try std.testing.expect(shell.terminal_owed.oweFrameTail(alloc, frame[4..]));
+    tty.budget = 6;
+    try drainOwedBytes(&shell, &metrics);
+    tty.budget = 1024;
+    try drainOwedBytes(&shell, &metrics);
+    debug_trace.shutdown();
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    const partial_sent = std.mem.find(u8, trace, "owed bytes sent bytes=6 remaining=10") orelse return error.TestUnexpectedResult;
+    const partial_state = std.mem.find(u8, trace, "terminal_state owed_bytes=10 blocked=true") orelse return error.TestUnexpectedResult;
+    const sent = std.mem.find(u8, trace, "owed bytes sent bytes=10 remaining=0") orelse return error.TestUnexpectedResult;
+    const drained = std.mem.find(u8, trace, "owed bytes drained") orelse return error.TestUnexpectedResult;
+    const free = std.mem.find(u8, trace, "terminal_state owed_bytes=0 blocked=false") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(partial_sent < partial_state and partial_state < sent and sent < drained and drained < free);
 }
 
 test "the traced terminal state follows each partial and full drain of the queue and the frame tail" {

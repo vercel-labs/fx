@@ -2035,6 +2035,11 @@ pub fn Runtime(comptime App: type) type {
         /// signs in for the subagent that waits, never for what the screen
         /// waits for.
         pub fn agentWaitsForSignIn(app: *App, agent: *AppAgent) bool {
+            if (comptime @hasField(@TypeOf(agent.*), "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting")) {
+                    if (agent.worker.recoverySignInWaiting()) return true;
+                }
+            }
             if (agent == agents.screenAgentOf(app)) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForSignIn();
@@ -6899,4 +6904,25 @@ test "monitor activity: instanceState reports monitoring with lower priority tha
     try std.testing.expect(agent.monitors.remove(mon_id));
     agent.finished_unseen = false;
     try std.testing.expectEqual(InstanceState.idle, instanceState(&agent, false, .done, .live));
+}
+
+test "agentWaitsForSignIn sees a hidden worker's sign-in wait before its status event drains" {
+    const FakeApp = struct {
+        main_agent: agents.Agent = .{},
+        other_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*ChildAgent) = .empty,
+        main_screen: ScreenSlot = .{},
+        screen_owner: ?*agents.Agent = null,
+        shell: struct {} = .{},
+    };
+    var app: FakeApp = .{};
+    app.screen_owner = &app.other_agent;
+    defer app.main_agent.worker.deinit(std.testing.allocator);
+    defer app.other_agent.worker.deinit(std.testing.allocator);
+
+    try std.testing.expect(!Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
+    app.main_agent.worker.setRecoverySignInWaiting(true);
+    try std.testing.expect(Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
+    app.main_agent.worker.requestRecoveryContinue();
+    try std.testing.expect(!Runtime(FakeApp).agentWaitsForSignIn(&app, &app.main_agent));
 }

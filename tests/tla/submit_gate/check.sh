@@ -45,16 +45,6 @@
 # resume sends the prompts it gave back on its own. Every run ends once its
 # prompts and crashes are used up, so these configs pass -deadlock.
 #
-# The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
-# pin locks hold back", "/new while a prompt waits for a skill refresh says
-# the prompt was not sent", "a prompt sent while another waits for a skill
-# refresh shows as queued and reaches the model after it", "a prompt that
-# waits for a skill refresh reaches the model while another instance is on
-# screen", "Ctrl+C on a prompt that waits for a skill refresh lets the prompt
-# held behind it go", and "/close on an instance whose prompts wait for a skill
-# refresh says on the instance left that they were not sent" in
-# tests/e2e/mods.test.ts run the real binary through the adopted phase.
-#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 

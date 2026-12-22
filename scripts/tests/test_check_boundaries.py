@@ -55,9 +55,6 @@ NAMED_FILES = (
     "src/core/workspace/grep_search.zig",
     "src/tools/filesystem/glob_files.zig",
     "src/tools/filesystem/grep_files.zig",
-    "src/core/mods/store.zig",
-    "src/core/mods/pins.zig",
-    "src/core/mods/manifest.zig",
     "src/core/tooling/toolbox.zig",
     "src/core/shared/net_proxy.zig",
     "src/core/shared/ipv6_loopback.zig",
@@ -390,8 +387,7 @@ class BoundaryCheckTests(unittest.TestCase):
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
         # The tree asks git before any rule path is checked, so every rule
-        # shows git's error,
-        # mods-store too, which reads the files it names without git.
+        # shows git's error, including rules that read named files without git.
         for name in sorted(check_boundaries.RULES):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
@@ -410,7 +406,7 @@ class BoundaryCheckTests(unittest.TestCase):
         # The callers' command substitution dropped the line break and
         # entered a folder that is not there.
         repo = Repo(self, "repo\n")
-        for name in (*FRONT_DOORS, "mods-store"):
+        for name in FRONT_DOORS:
             with self.subTest(name):
                 result = repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
@@ -449,10 +445,10 @@ class BoundaryCheckTests(unittest.TestCase):
 
     def test_a_file_a_rule_names_that_is_gone_fails_the_check(self) -> None:
         # A rule about a file that moved would check nothing.
-        (self.repo.path / "src" / "core" / "mods" / "pins.zig").unlink()
-        result = self.repo.check("mods-store")
+        (self.repo.path / "src" / "core" / "regex" / "regex.zig").unlink()
+        result = self.repo.check("hooks")
         self.assertEqual(2, result.returncode, result.stderr)
-        self.assertIn(b"src/core/mods/pins.zig is named in a boundary rule but is not in the tree", result.stderr)
+        self.assertIn(b"src/core/regex/regex.zig is named in a boundary rule but is not in the tree", result.stderr)
 
     def test_a_place_a_reach_rule_bans_that_is_gone_fails_the_check(self) -> None:
         # A banned file or folder that moved leaves the rule nothing to
@@ -640,9 +636,9 @@ class OwnImportsTests(unittest.TestCase):
         outside = tempfile.TemporaryDirectory()
         self.addCleanup(outside.cleanup)
         (pathlib.Path(outside.name) / "outside.zig").write_text("")
-        for name in (*OWN_ONLY, "mods-store"):
-            folder = FRONT_DOORS[name][0] if name in FRONT_DOORS else "src/core/mods"
-            source = "src/core/mods/store.zig" if name == "mods-store" else f"{folder}/a.zig"
+        for name in OWN_ONLY:
+            folder = FRONT_DOORS[name][0]
+            source = f"{folder}/a.zig"
             with self.subTest(name):
                 repo = Repo(self)
                 repo.write({source: 'const out = @import("out.zig");\n'})
@@ -654,14 +650,14 @@ class OwnImportsTests(unittest.TestCase):
                 self.assertEqual(1, result.returncode, result.stderr)
                 self.assertIn(f'{source}:1:@import("out.zig")'.encode(), result.stderr)
 
-    def test_the_mod_store_check_reads_each_target_whole(self) -> None:
+    def test_the_hooks_check_reads_each_target_whole(self) -> None:
         repo = Repo(self)
-        repo.write({"src/core/mods/store.zig": 'const p = @import("pins.zig");\n'})
-        self.assertEqual(0, repo.check("mods-store").returncode)
-        repo.write({"src/core/mods/store.zig": r'const p = @import("std:1:@import(\"pins.zig");' + "\n"})
-        result = repo.check("mods-store")
+        repo.write({"src/core/regex/regex.zig": 'const std = @import("std");\n'})
+        self.assertEqual(0, repo.check("hooks").returncode)
+        repo.write({"src/core/regex/regex.zig": r'const r = @import("std:1:@import(\"regex.zig");' + "\n"})
+        result = repo.check("hooks")
         self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn(b'src/core/mods/store.zig:1:@import("std:1:@import("pins.zig")', result.stderr)
+        self.assertIn(b'src/core/regex/regex.zig:1:@import("std:1:@import("regex.zig")', result.stderr)
 
     def test_hooks_may_import_only_the_std_only_regex_front_door(self) -> None:
         repo = Repo(self)
@@ -2035,8 +2031,6 @@ class CallRulesBelowTheFirstTestTests(unittest.TestCase):
             ("session-log-writer", "DoorScan", "src/core/session_manager"),
             # The field's owner, as in the same rule's Scan of the field.
             ("turn-settings", "FieldSwitchScan", "src/core/agent/worker_runtime.zig"),
-            # The mod store's three files may import each other.
-            ("mods-store", "OwnImports", "src/core/mods/store.zig"),
         }
         run = {
             check_boundaries.Scan: check_boundaries.scan,

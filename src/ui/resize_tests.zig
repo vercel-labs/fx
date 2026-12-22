@@ -87,6 +87,7 @@ pub const Harness = struct {
     /// Footer frames read the transcript through the frame cache, as the
     /// app's frames do, instead of preparing it again.
     cached_frame_source: bool = false,
+    next_terminal_transition: render_engine.terminal_diff.FrameTerminalTransition = .none,
 
     pub fn init(alloc: Allocator, cols: u16, rows: u16, footer_rows: u16) !Harness {
         var tmp = std.testing.tmpDir(.{});
@@ -724,6 +725,8 @@ fn commitTestFrame(
     const resize_commit =
         shell_runtime.pendingResizeFrameCommit(&h.shell, false);
     var counters: render_engine.frame_builder.TraceCounters = .{};
+    const terminal_transition = h.next_terminal_transition;
+    h.next_terminal_transition = .none;
     const result = try render_engine.frame_builder.buildAndFlushFrame(
         h.alloc,
         &h.shell,
@@ -732,6 +735,7 @@ fn commitTestFrame(
             .plan = plan,
             .body = .transcript,
             .transcript_body = transcript_body,
+            .terminal_transition = terminal_transition,
             .scroll_plan = scroll_plan,
             .document_append = document_append,
             .proven_clear_floor = if (transition) |value| value.clear_floor else 0,
@@ -8486,6 +8490,187 @@ test "a terminal that never answers the launch cursor query leaves fx at the foo
     try std.testing.expectEqual(@as(usize, h.shell.layout.content_bottom - 2), try emptyRowsBelowShellLine(&h, &launch));
 }
 
+test "provisional first frame draws before the launch cursor answer, then reanchors right below the shell line with no stale rows" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    const shell_line = "$ fx";
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    try h.vt.feed(shell_line ++ "\r\n");
+
+    // First frame draws provisionally relative to the shell cursor without waiting for CPR.
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    try std.testing.expectEqual(@as(u16, 0), try flushCountingScrolls(&h));
+
+    // Late CPR arrives reporting row 2: settles onto physical row 2 with zero scroll and zero stale rows.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 2));
+    try std.testing.expectEqual(@as(u16, 2), h.shell.owned_top_row);
+    try h.renderTranscriptFrame();
+    try std.testing.expectEqual(@as(u16, 0), try flushCountingScrolls(&h));
+
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    try h.vt.rowTextTrimmed(1, &row_text);
+    try std.testing.expectEqualStrings(shell_line, row_text.items);
+
+    row_text.clearRetainingCapacity();
+    try h.vt.rowTextTrimmed(2, &row_text);
+    try std.testing.expect(std.mem.find(u8, row_text.items, "Run /help for commands") != null);
+
+    var row: u16 = 19;
+    while (row <= h.shell.layout.rows) : (row += 1) {
+        row_text.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &row_text);
+        try std.testing.expectEqualStrings("", row_text.items);
+    }
+}
+
+test "provisional first frame does not overwrite shell lines near the bottom of the screen" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    for (1..21) |i| {
+        const line = try h.alloc.print("SHELL-{d}\r\n", .{i});
+        defer h.alloc.free(line);
+        try h.vt.feed(line);
+    }
+
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+
+    // Every shell line from SHELL-19 and SHELL-20 must survive (not overwritten by provisional paint).
+    try expectGridContains(&h, "SHELL-19");
+    try expectGridContains(&h, "SHELL-20");
+
+    // Late CPR reports row 21: settles cleanly onto the true physical row without losing any shell line.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 21));
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+    try expectGridContains(&h, "SHELL-19");
+    try expectGridContains(&h, "SHELL-20");
+    try expectGridContains(&h, "Run /help for commands");
+}
+
+test "sending a prompt during provisional launch keeps zero blank rows when late CPR arrives" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+    h.vt.cursor_row = 1;
+    h.vt.cursor_col = 1;
+    for (1..6) |i| {
+        const line = try h.alloc.print("SHELL-{d}\r\n", .{i});
+        defer h.alloc.free(line);
+        try h.vt.feed(line);
+    }
+
+    try h.shell.initProvisionalLaunchViewport(&h.metrics, ui_render.welcome_message_reserved_rows);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Run /help for commands\n", .welcome);
+    try h.renderTranscriptFrame();
+    _ = try flushCountingScrolls(&h);
+
+    // User submits a prompt and receives a reply before the late CPR arrives.
+    const prompt = try h.alloc.dupe(u8, "hello before cpr");
+    _ = try h.shell.appendUserTurnOwned(h.alloc, .{ .text = prompt, .images = &.{} });
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "T1-ANSWER-OK\n", .subagent_status);
+    try h.renderTranscriptFrame();
+    const scrolled = try flushCountingScrolls(&h);
+
+    // Late CPR reports row 6: fx must sit right below SHELL-5 with 0 empty rows.
+    try std.testing.expect(h.shell.settleProvisionalLaunchWithRow(&h.metrics, 6));
+    try std.testing.expectEqual(@as(u16, 6), h.shell.owned_top_row);
+    try h.renderTranscriptFrame();
+    const scrolled2 = try flushCountingScrolls(&h);
+    try std.testing.expectEqual(@as(u16, 0), scrolled + scrolled2);
+
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(h.alloc);
+    try h.vt.rowTextTrimmed(5, &row_text);
+    try std.testing.expectEqualStrings("SHELL-5", row_text.items);
+    row_text.clearRetainingCapacity();
+    try h.vt.rowTextTrimmed(6, &row_text);
+    try std.testing.expect(std.mem.find(u8, row_text.items, "Run /help for commands") != null);
+}
+
+test "closing a full-screen approval while launch is provisional preserves shell lines and normal view" {
+    const alloc = std.testing.allocator;
+    // Test both n=5 (room below shell) and n=20 (near bottom of 80x24 terminal).
+    for ([_]usize{ 5, 20 }) |shell_lines| {
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+
+        try h.vt.feed("\x1b[1;1H");
+        for (1..shell_lines + 1) |i| {
+            const line = try alloc.print("SHELL-{d}\r\n", .{i});
+            defer alloc.free(line);
+            try h.vt.feed(line);
+        }
+
+        try h.shell.initProvisionalLaunchViewport(&h.metrics, 2);
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "fx v0.0.21 · Run /help for commands\n", .subagent_status);
+        const prompt = try alloc.dupe(u8, "edit file");
+        _ = try h.shell.appendUserTurnOwned(alloc, .{ .text = prompt, .images = &.{} });
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        // Enter full-screen file approval (alternate screen + mouse tracking).
+        const enter_alt = "\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[H\x1b[2JDIFF APPROVAL SCREEN";
+        try h.vt.feed(enter_alt);
+        if (h.shell.shadow_vt) |shadow| try shadow.feed(enter_alt);
+        h.shell.screenChanged();
+
+        // Confirm approval: closes inline via `restore_normal_screen` transition
+        // while `provisional_launch` is still active (unresolved launch cursor).
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Writing an edit for notes.txt\n", .subagent_status);
+        h.next_terminal_transition = .{ .restore_normal_screen = .{ .mouse_tracking_active = true } };
+        try h.renderTranscriptFrame();
+        try h.flush();
+        h.shell.screenChanged();
+
+        // Subsequent frame updates with completion + answer (still provisional).
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "● Edited notes.txt +1/-1\n", .subagent_status);
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "EDIT-DONE\n", .subagent_status);
+        try h.renderTranscriptFrame();
+        try h.flush();
+
+        try std.testing.expect(h.vt.saved_normal_screen == null);
+
+        var snap: std.ArrayList(u8) = .empty;
+        defer snap.deinit(alloc);
+        try h.vt.snapshot(&snap);
+
+        // For n=5, every SHELL-1..5 stays intact above fx on the visible screen.
+        if (shell_lines == 5) {
+            for (1..6) |i| {
+                var row_text: std.ArrayList(u8) = .empty;
+                defer row_text.deinit(alloc);
+                try h.vt.rowTextTrimmed(@intCast(i), &row_text);
+                var want_buf: [16]u8 = undefined;
+                const want = try std.mem.print(&want_buf, "SHELL-{d}", .{i});
+                try std.testing.expectEqualStrings(want, row_text.items);
+            }
+        } else {
+            // For n=20, SHELL-20 must never be overwritten; every visible shell
+            // row above the welcome line must be a SHELL-* line in order.
+            const welcome_pos = std.mem.find(u8, snap.items, "Run /help for commands") orelse return error.TestMissingWelcome;
+            const shell20_pos = std.mem.find(u8, snap.items, "SHELL-20") orelse return error.TestMissingShell20;
+            try std.testing.expect(shell20_pos < welcome_pos);
+        }
+
+        // Normal view order preserved: prompt -> Writing -> Edited -> EDIT-DONE.
+        const prompt_pos = std.mem.find(u8, snap.items, "edit file") orelse return error.TestMissingPrompt;
+        const writing_pos = std.mem.find(u8, snap.items, "Writing an edit for notes.txt") orelse return error.TestMissingWriting;
+        const edited_pos = std.mem.find(u8, snap.items, "Edited notes.txt +1/-1") orelse return error.TestMissingEdited;
+        const done_pos = std.mem.find(u8, snap.items, "EDIT-DONE") orelse return error.TestMissingDone;
+        try std.testing.expect(prompt_pos < writing_pos);
+        try std.testing.expect(writing_pos < edited_pos);
+        try std.testing.expect(edited_pos < done_pos);
+    }
+}
+
 test "settled resize reflows recorded entries instead of a poisoned cache" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 48, 16, 4);
@@ -10181,7 +10366,7 @@ test "slash main page renders title categories selection and a more row" {
     try expectGridNotContains(&h, "Commands ");
     try expectGridContains(&h, "commands");
     try expectGridNotContains(&h, "type to filter");
-    try expectGridContains(&h, "↓ 41 more");
+    try expectGridContains(&h, "↓ 40 more");
     try expectGridContains(&h, "/help");
     try expectGridContains(&h, "General");
     try expectGridContains(&h, "↑↓ navigate     enter use     esc close");
@@ -10190,7 +10375,7 @@ test "slash main page renders title categories selection and a more row" {
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
-    try expectGridContains(&h, "↓ 39 more");
+    try expectGridContains(&h, "↓ 38 more");
 
     input.inputResetState().clearCurrent(alloc);
     try input.edit_state.input.appendSlice(alloc, "/permissions ");
@@ -11543,19 +11728,31 @@ test "shrink preserves wrapped line content across visual rows" {
     try std.testing.expect(found_tail);
 }
 
-test "compact file diffs retain their gutter and color after resize" {
+test "file diffs stay hidden in normal view and retain their gutter and color in Ctrl+O after resize" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 86, 22, 4);
     defer h.deinit();
+    var terminal = shell_runtime.TerminalState{};
 
     const source =
         "\x1b]9050;23\x07" ++
         "\x1b[38;5;252m  │ 3 + MUTATION_NEW_MARKER with a deliberately long replacement value that must wrap correctly in the diff preview\x1b[0m\n" ++
         "\x1b]9051;23\x07";
     try h.shell.initViewport(&h.metrics, 1);
+    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "● Edited notes.md +1\n", .tool_status);
     _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, source, .diff_block);
     try h.renderTranscriptFrame();
     try h.flush();
+
+    // Normal (compact) view never draws diff_block bodies (UI-4.5).
+    try std.testing.expectError(error.TestExpectedGridText, findRowContaining(&h, "MUTATION_NEW_MARKER"));
+
+    // Ctrl+O shows the full diff and keeps its gutter and color across resize (UI-5.4).
+    try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try std.testing.expect(h.shell.fullTranscriptActive());
 
     try h.driveResize(64, 22, 4, true);
 
@@ -11565,6 +11762,7 @@ test "compact file diffs retain their gutter and color after resize" {
     try expectGridContains(&h, "diff preview");
     const continuation = h.vt.cellAt(addition_row + 1, 9) orelse return error.TestMissingDiffContinuation;
     try std.testing.expect(continuation.style.fg.eql(.{ .indexed = 252 }));
+    try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
 }
 
 test "replay_viewport wipes content below the viewport band" {
@@ -20180,4 +20378,542 @@ test "closing Ctrl+O after resize debounce settles and from launch row 1 restore
     for (cases) |case| {
         try expectFullTranscriptCloseAfterResizeRestoresInlineView(case);
     }
+}
+
+test "mutated streaming tail on screen bottom reaches scrollback whole instead of truncated" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "prompt\n", .unknown_raw);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    // Feed real streaming markdown ending mid-token inside `[L00004`, which
+    // renders provisionally without `[` (`  L00004`) on the bottom row.
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.push(
+        alloc,
+        "[L00001] Line 00001 of a long streamed reply with steady text content and trailing tail.\n" ++
+            "[L00002] Line 00002 of a long streamed reply with steady text content and trailing tail.\n" ++
+            "[L00003] Line 00003 of a long streamed reply with steady text content and trailing tail.\n" ++
+            "[L00004",
+        &committed,
+    );
+    if (committed.items.len > 0) {
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+        committed.clearRetainingCapacity();
+    }
+    try applyProvisionalTail(&h, &processor);
+    try fillFrame(&h, &screen, &input, &approval);
+    const after_first = h.shell.transcriptCommitDiagnostic();
+    errdefer std.debug.print(
+        "after_first: visual={d} history={d} total={d} area={d}\n",
+        .{ after_first.visual_offset, after_first.history_visual_offset, after_first.total_visual_rows, h.shell.committed_frame_layout.transcript_area.height() },
+    );
+
+    // Complete L00004 and add enough lines so the next viewport top equals the
+    // previous total_visual_rows (`!history_beyond_screen`) while the tail row
+    // mutated from `  L00004` to `  [L00004] ...`.
+    var rest: std.ArrayList(u8) = .empty;
+    defer rest.deinit(alloc);
+    try rest.appendSlice(alloc, "] Line 00004 of a long streamed reply with steady text content and trailing tail.\n");
+    for (0..9) |offset| {
+        const i = 5 + offset;
+        var buf: [128]u8 = undefined;
+        try rest.appendSlice(alloc, try std.mem.print(
+            &buf,
+            "[L{d:0>5}] Line {d:0>5} of a long streamed reply with steady text content and trailing tail.\n",
+            .{ i, i },
+        ));
+    }
+    try rest.appendSlice(alloc, "[L00099] short tail");
+    try processor.push(alloc, rest.items, &committed);
+    if (committed.items.len > 0) {
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, committed.items);
+        committed.clearRetainingCapacity();
+    }
+    try applyProvisionalTail(&h, &processor);
+    try fillFrame(&h, &screen, &input, &approval);
+    const after_second = h.shell.transcriptCommitDiagnostic();
+    errdefer std.debug.print(
+        "after_second: visual={d} history={d} total={d} append={d} scroll={d}\n",
+        .{ after_second.visual_offset, after_second.history_visual_offset, after_second.total_visual_rows, h.last_frame.document_append_bytes, h.last_frame.committed_scroll_rows },
+    );
+    try std.testing.expectEqual(after_first.total_visual_rows, after_second.visual_offset);
+    try h.shell.freezeAssistantTail(alloc, "done");
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 20) return error.TestFillNeverFinished;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    var rows = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &rows);
+    var found_complete = false;
+    for (rows.items) |row| {
+        if (std.mem.find(u8, row, "[L00004] Line 00004 of a long streamed reply") != null) {
+            found_complete = true;
+        }
+        try std.testing.expect(!std.mem.eql(u8, std.mem.trim(u8, row, " "), "L00004"));
+    }
+    try std.testing.expect(found_complete);
+}
+
+test "partial streaming prefix on screen bottom reaches scrollback whole when screen proof fails" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "prompt\n", .unknown_raw);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    // Fill the viewport and stop mid-line on the bottom row (`  partial`).
+    _ = try h.shell.streamAssistantChunk(
+        alloc,
+        &h.metrics,
+        "row 01\nrow 02\nrow 03\nrow 04\nrow 05\nrow 06\nrow 07\nrow 08\npartial",
+    );
+    try fillFrame(&h, &screen, &input, &approval);
+
+    // Simulate screen proof unavailability (e.g. shadow stale / feed budget /
+    // pending input) while extending the partial line and advancing past the
+    // viewport.
+    h.shell.render_requests.pending_shadow_stale_from = 1;
+    _ = try h.shell.streamAssistantChunk(
+        alloc,
+        &h.metrics,
+        " completed tail\nrow 10\nrow 11\nrow 12\nrow 13\nrow 14\nrow 15\nrow 16\nrow 17\nrow 18\nrow 19\nrow 20\n",
+    );
+    try fillFrame(&h, &screen, &input, &approval);
+    try h.shell.freezeAssistantTail(alloc, "done");
+    try fillFrame(&h, &screen, &input, &approval);
+
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 20) return error.TestFillNeverFinished;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    var rows = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &rows);
+    var found_complete = false;
+    for (rows.items) |row| {
+        if (std.mem.find(u8, row, "partial completed tail") != null) {
+            found_complete = true;
+        }
+        try std.testing.expect(!std.mem.eql(u8, std.mem.trim(u8, row, " "), "partial"));
+    }
+    try std.testing.expect(found_complete);
+}
+
+test "closing Ctrl+O after job-control resume while streaming writes every line in order to scrollback and view" {
+    const app_lifecycle = @import("../core/app/app_lifecycle.zig");
+    const alloc = std.testing.allocator;
+    const line_count: usize = 40;
+    const sizes = [_][2]u16{ .{ 80, 24 }, .{ 100, 30 } };
+
+    for (sizes) |size| {
+        const cols = size[0];
+        const rows_count = size[1];
+        var h = try Harness.init(alloc, cols, rows_count, 4);
+        defer h.deinit();
+        var screen = try FillScrollback.init(cols, rows_count);
+        defer screen.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+
+        // Seed shell output above fx and initial streamed line 1 before Ctrl+O.
+        try screen.feed("SHELL_BEFORE_1\r\nSHELL_BEFORE_2\r\n");
+        try h.shell.initViewport(&h.metrics, 3);
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "STREAM_LINE_01\n", .unknown_raw);
+        try fillFrame(&h, &screen, &input, &approval);
+
+        // Open Ctrl+O while only line 1 has been written to the primary screen.
+        var terminal = shell_runtime.TerminalState{};
+        try app_lifecycle.openFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+        try capturePhysicalFrameInto(&h, &screen);
+        try std.testing.expect(terminal.fullTranscriptScreenActive());
+
+        // Simulate Ctrl+Z (leave alt screen + shell output during suspend) then
+        // fg (reanchor primary viewport below shell cursor + restore Ctrl+O).
+        const suspended_owner = terminal.alternate_screen_owner;
+        try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.full_transcript, suspended_owner);
+        try h.shell.writeTerminalBytes(&h.metrics, "\x1b[?1049l");
+        terminal.alternate_screen_owner = .none;
+        h.shell.screenChanged();
+        try capturePhysicalFrameInto(&h, &screen);
+        try screen.feed("\r\nSHELL_DURING_SUSPEND\r\n");
+        try h.shell.reanchorAfterJobControlResume(&h.metrics, rows_count);
+        try h.shell.writeTerminalBytes(&h.metrics, "\x1b[?1049h\x1b[2J\x1b[H");
+        terminal.alternate_screen_owner = .full_transcript;
+        h.shell.screenChanged();
+        try capturePhysicalFrameInto(&h, &screen);
+
+        // Lines 2..40 finish streaming while the restored Ctrl+O stays open.
+        for (2..line_count + 1) |i| {
+            var line_buf: [32]u8 = undefined;
+            const line = try std.mem.print(&line_buf, "STREAM_LINE_{d:0>2}\n", .{i});
+            _ = try h.shell.appendRawTranscriptEntryClassified(alloc, line, .unknown_raw);
+        }
+
+        // Close Ctrl+O and pump inline frames until history catch-up finishes.
+        try app_lifecycle.closeFullTranscript(alloc, &terminal, &h.shell, &h.metrics);
+        try capturePhysicalFrameInto(&h, &screen);
+        try fillFrame(&h, &screen, &input, &approval);
+        var pump: usize = 0;
+        while (!try fillWritten(&h)) : (pump += 1) {
+            if (pump >= 16) return error.TestRowsNeverWritten;
+            try fillFrame(&h, &screen, &input, &approval);
+        }
+
+        var all = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+        defer freeFillRows(alloc, &all);
+
+        var shell_before_seen = false;
+        var shell_during_idx: ?usize = null;
+        for (all.items, 0..) |row, idx| {
+            if (std.mem.find(u8, row, "SHELL_BEFORE_1") != null) shell_before_seen = true;
+            if (std.mem.find(u8, row, "SHELL_DURING_SUSPEND") != null) shell_during_idx = idx;
+        }
+        try std.testing.expect(shell_before_seen);
+        const after_suspend = shell_during_idx orelse return error.TestMissingShellDuringSuspend;
+
+        // Every line STREAM_LINE_01..40 must appear once, in exact order, after the suspend marker.
+        var found: usize = 0;
+        for (all.items[after_suspend + 1 ..]) |row| {
+            if (std.mem.find(u8, row, "STREAM_LINE_") == null) continue;
+            var want_buf: [32]u8 = undefined;
+            const want = try std.mem.print(&want_buf, "STREAM_LINE_{d:0>2}", .{found + 1});
+            try std.testing.expectEqualStrings(want, row);
+            found += 1;
+        }
+        try std.testing.expectEqual(line_count, found);
+    }
+}
+
+test "reply finish: long reply append skips scrolled-off shadow feeds and keeps turn-end screen proof O(screen)" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "initial line\n", .unknown_raw);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..1200) |i| {
+        try reply.print(alloc, "Line {d:04}: the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, reply.items);
+
+    const append_offset = try h.file.length(io_mod.getIo());
+    const append_fed_before = vt_emulator.test_fed_bytes;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    const append_fed = vt_emulator.test_fed_bytes - append_fed_before;
+    try h.flush();
+    const append_bytes = try readEmittedSince(&h, append_offset);
+    defer alloc.free(append_bytes);
+
+    // Frame 1 defers the ~87 KiB burst to history catch-up and paints only the
+    // visible screen without feeding scrolled-off reply bytes through the VT.
+    if (append_fed >= 8 * 1024) {
+        std.debug.print("append frame fed {d} bytes for a {d}-byte frame\n", .{ append_fed, append_bytes.len });
+        return error.TestUnexpectedResult;
+    }
+
+    // Drain catch-up slices and verify each scrolled-off slice skips shadow
+    // re-feeds via DocumentSkip (fed < 2 * emitted wire bytes).
+    var catchup_frames: usize = 0;
+    while (h.shell.transcriptCommitDiagnostic().state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        catchup_frames < 16) : (catchup_frames += 1)
+    {
+        const slice_offset = try h.file.length(io_mod.getIo());
+        const slice_fed_before = vt_emulator.test_fed_bytes;
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        const slice_fed = vt_emulator.test_fed_bytes - slice_fed_before;
+        try h.flush();
+        const slice_bytes = try readEmittedSince(&h, slice_offset);
+        defer alloc.free(slice_bytes);
+        if (slice_fed >= 2 * slice_bytes.len) {
+            std.debug.print("catchup slice fed {d} bytes for a {d}-byte frame\n", .{ slice_fed, slice_bytes.len });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    // Turn-end frame appends only the 1-line summary; screenProofWire and
+    // projection resume must start at the viewport-top FlowBoundary instead of
+    // feeding the ~90 KiB reply again.
+    _ = try h.shell.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 500 });
+    const summary_fed_before = vt_emulator.test_fed_bytes;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    const summary_fed = vt_emulator.test_fed_bytes - summary_fed_before;
+    try h.flush();
+    if (summary_fed >= 16 * 1024) {
+        std.debug.print("turn-end summary frame fed {d} bytes for a {d}-byte reply\n", .{ summary_fed, append_bytes.len });
+        return error.TestUnexpectedResult;
+    }
+    try expectGridContains(&h, "Line 1199");
+}
+
+test "long reply burst: large append paints live viewport first and drains scrollback in bounded slices" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(80, 24);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "initial line\n", .unknown_raw);
+    try fillFrame(&h, &screen, &input, &approval);
+
+    const line_count: usize = 1200;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..line_count) |i| {
+        try reply.print(alloc, "Line {d:04}: the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, reply.items);
+
+    const frame1_offset = try h.file.length(io_mod.getIo());
+    try fillFrame(&h, &screen, &input, &approval);
+    const frame1_bytes = try readEmittedSince(&h, frame1_offset);
+    defer alloc.free(frame1_bytes);
+
+    // Frame 1 must paint the live bottom viewport immediately without
+    // blocking on the entire ~80 KiB scrollback write (RULES.md UI-3.5).
+    try std.testing.expect(frame1_bytes.len < 8 * 1024);
+    try expectGridContains(&h, "Line 1199");
+    try std.testing.expect(h.shell.transcriptCommitDiagnostic().state == .stable);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    // Final tail line arriving while catch-up is owed must paint immediately
+    // without waiting behind a scrollback slice (live_update_yield).
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "RENDER_END_MARK\n");
+    const tail_frame_offset = try h.file.length(io_mod.getIo());
+    const history_before_tail = h.shell.transcript_commit_state.stable.history_visual_offset;
+    try fillFrame(&h, &screen, &input, &approval);
+    const tail_frame_bytes = try readEmittedSince(&h, tail_frame_offset);
+    defer alloc.free(tail_frame_bytes);
+    try std.testing.expectEqual(history_before_tail, h.shell.transcript_commit_state.stable.history_visual_offset);
+    try std.testing.expect(tail_frame_bytes.len < 8 * 1024);
+    try expectGridContains(&h, "RENDER_END_MARK");
+
+    // Input arriving between slices must yield the slice (KeyBeforeSlices).
+    h.shell.render_requests.input_awaits_frame = true;
+    const key_frame_offset = try h.file.length(io_mod.getIo());
+    const history_before_key = h.shell.transcript_commit_state.stable.history_visual_offset;
+    try fillFrame(&h, &screen, &input, &approval);
+    const key_frame_bytes = try readEmittedSince(&h, key_frame_offset);
+    defer alloc.free(key_frame_bytes);
+    h.shell.render_requests.input_awaits_frame = false;
+    try std.testing.expectEqual(history_before_key, h.shell.transcript_commit_state.stable.history_visual_offset);
+    try std.testing.expect(key_frame_bytes.len < 8 * 1024);
+
+    // Drain remaining scrollback slices to completion.
+    var frames: usize = 0;
+    while (h.shell.transcript_commit_state.stable.history_catchup_pending and frames < 32) : (frames += 1) {
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+    try std.testing.expect(frames >= 1);
+
+    // Every reply line must appear exactly once, in exact order, across
+    // native scrollback plus the visible screen.
+    var all = try screen.allRows(alloc, h.shell.layout.content_bottom);
+    defer freeFillRows(alloc, &all);
+    var found: usize = 0;
+    for (all.items) |row| {
+        const trimmed = std.mem.trimStart(u8, row, " ");
+        if (!std.mem.startsWith(u8, trimmed, "Line ")) continue;
+        var want_buf: [32]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "Line {d:04}:", .{found});
+        try std.testing.expect(std.mem.startsWith(u8, trimmed, want));
+        found += 1;
+    }
+    try std.testing.expectEqual(line_count, found);
+    try expectGridContains(&h, "Line 1199");
+}
+
+test "mid-stream wide resize live frame does not duplicate heading already in scrollback" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 20, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    const initial =
+        "# [M01] Streaming Markdown Architecture Overview\n\n" ++
+        "This reply exercises headings, lists, links, and scrollback while streaming.\n\n" ++
+        "## [M02] Core Components & Links\n\n" ++
+        "- [M03] Line three wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M04] Line four wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M05] Line five wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M06] Line six wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M07] Line seven wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M08] Line eight wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M09] Line nine wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M10] Line ten wraps past sixty columns at narrow width so scrollback grows.\n";
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, initial);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    while (h.shell.transcriptCommitDiagnostic().history_visual_offset <
+        h.shell.transcriptCommitDiagnostic().visual_offset)
+    {
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+    }
+
+    // Confirm [M01] scrolled off the 60x20 screen into scrollback (>= 6 rows),
+    // while at 80x24 the whole reply unwraps into <= 20 body rows (natural offset 0).
+    try std.testing.expect(h.shell.transcriptCommitDiagnostic().history_visual_offset >= 6);
+    try expectGridNotContains(&h, "[M01]");
+
+    // Widen 60x20 -> 80x24 mid-stream (pulling 4 rows back: delta=-4, so >=2 rows
+    // including [M01] remain in scrollback!). Live frame must not repaint [M01] on screen.
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "- [M11] Live chunk arriving during widen.");
+    const wide = layoutFor(80, 24, 4);
+    try h.vt.resize(80, 24);
+    h.shell.pending_resize_observation = .{
+        .layout = wide,
+        .apply_after_ms = 0,
+        .expected_row = null,
+        .result = .{ .measured = -4 },
+        .phase = .live,
+    };
+    h.shell.resize_history_row_delta = -4;
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, wide, false);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    try expectGridNotContains(&h, "[M01]");
+}
+
+test "mid-drain wide resize does not duplicate headings or drop rows after settled reset" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 20, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(60, 20);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    h.shell.inline_burst_defer_bytes = 512;
+    h.shell.history_slice_bytes = 1024;
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const line_count: usize = 80;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    try reply.appendSlice(alloc, "# [M01] Paced Drain Resize Heading\n\n");
+    for (0..line_count) |i| {
+        try reply.print(alloc, "- [R{d:03}] Wrapping row past sixty columns so both widths reflow.\n", .{i});
+    }
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, reply.items);
+
+    // Frame 1 paints the live bottom viewport with catch-up still pending.
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    // Drain one bounded slice so [M01] is committed into scrollback while more
+    // catch-up slices remain pending.
+    try fillFrame(&h, &screen, &input, &approval);
+    try std.testing.expect(h.shell.transcript_commit_state.stable.history_catchup_pending);
+    try std.testing.expect(h.shell.transcriptCommitDiagnostic().history_visual_offset >= 6);
+    try expectGridNotContains(&h, "[M01]");
+
+    // Widen 60x20 -> 80x24 mid-drain while another live chunk arrives: live
+    // frame must not duplicate [M01] onto the visible screen.
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "- [R_TAIL] Final chunk during widen.\n");
+    const wide = layoutFor(80, 24, 4);
+    try h.vt.resize(80, 24);
+    try screen.grid.resize(80, 24);
+    h.shell.pending_resize_observation = .{
+        .layout = wide,
+        .apply_after_ms = 0,
+        .expected_row = null,
+        .result = .{ .measured = -4 },
+        .phase = .live,
+    };
+    h.shell.resize_history_row_delta = -4;
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, wide, false);
+    try fillFrame(&h, &screen, &input, &approval);
+    try expectGridNotContains(&h, "[M01]");
+    const light_commit = shell_runtime.pendingResizeFrameCommit(&h.shell, true);
+    shell_runtime.acknowledgeResizeFrameCommit(&h.shell, light_commit);
+
+    // Settle the resize and drain any remaining slices to completion.
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, wide, true);
+    try fillFrame(&h, &screen, &input, &approval);
+    const settle_commit = shell_runtime.pendingResizeFrameCommit(&h.shell, true);
+    shell_runtime.acknowledgeResizeFrameCommit(&h.shell, settle_commit);
+    var drain_frames: usize = 0;
+    while (h.shell.transcript_commit_state == .stable and
+        h.shell.transcript_commit_state.stable.history_catchup_pending and
+        drain_frames < 32) : (drain_frames += 1)
+    {
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+    try std.testing.expect(!h.shell.transcript_commit_state.stable.history_catchup_pending);
+
+    // Verify [M01] and every [R000]..[R079] row appear once, in exact order.
+    var all = try screen.allRows(alloc, h.shell.layout.content_bottom);
+    defer freeFillRows(alloc, &all);
+    var m01_count: usize = 0;
+    var found: usize = 0;
+    var tail_count: usize = 0;
+    for (all.items) |row| {
+        if (std.mem.find(u8, row, "[M01]") != null) m01_count += 1;
+        if (std.mem.find(u8, row, "[R_TAIL]") != null) tail_count += 1;
+        if (std.mem.find(u8, row, "[R") != null and std.mem.find(u8, row, "[R_TAIL]") == null) {
+            var want_buf: [16]u8 = undefined;
+            const want = try std.mem.print(&want_buf, "[R{d:03}]", .{found});
+            try std.testing.expect(std.mem.find(u8, row, want) != null);
+            found += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), m01_count);
+    try std.testing.expectEqual(line_count, found);
+    try std.testing.expectEqual(@as(usize, 1), tail_count);
 }

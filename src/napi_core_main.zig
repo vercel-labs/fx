@@ -33,6 +33,14 @@ const builtin_modes = @import("builtins/modes.zig");
 const c = @import("node_api");
 
 const Allocator = std.mem.Allocator;
+
+/// In coverage builds only, omit Zig's default 256 KiB thread-local alternate
+/// signal stack so `libfx.node`'s TLS segment stays tiny enough for `dlopen`
+/// alongside LLVM's `initialexec` `__sancov_lowest_stack` relocation (including
+/// loading two copies in one process). Normal builds keep Zig's default options.
+pub const std_options: std.Options = if (build_options.coverage) .{
+    .signal_stack_size = null,
+} else .{};
 const max_drain_bytes = 1024 * 1024;
 const max_input_bytes = 8 * 1024 * 1024;
 const max_output_bytes = 8 * 1024 * 1024;

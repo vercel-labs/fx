@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 
@@ -66,6 +67,13 @@ pub const Lines = struct {
     visual_rows: []u16,
 };
 
+const RecentLines = struct {
+    cols: u16,
+    prefix_hash: u64,
+    alloc: Allocator,
+    lines: Lines,
+};
+
 pub const FrozenPrefix = struct {
     slots: [@typeInfo(Mode).@"enum".field_names.len]?Slot = @splat(null),
     /// Preparations that resumed, that found no valid slot, and captures,
@@ -73,9 +81,17 @@ pub const FrozenPrefix = struct {
     hits: u64 = 0,
     misses: u64 = 0,
     captures: u64 = 0,
+    /// Incremental wrap cache for a growing committed `.assistant_turn` entry,
+    /// cleared once the finished turn is captured into the frozen prefix.
+    assistant_wrap_cache: assistant_wrap.AssistantWrapCache = .{},
+    /// Complete-line index of the previous prepared source while a reply is
+    /// still growing past `slots[.prepared]`, so streaming and turn-end
+    /// preparations measure only newly appended lines.
+    recent_lines: ?RecentLines = null,
 
     pub fn deinit(self: *FrozenPrefix) void {
         for (&self.slots) |*slot| clear(slot);
+        self.clearStreamingCaches();
     }
 
     /// The slot for `mode` when it covers at most `limit` entries and they
@@ -156,6 +172,88 @@ pub const FrozenPrefix = struct {
 
     pub fn discard(self: *FrozenPrefix, mode: Mode) void {
         clear(&self.slots[@backingInt(mode)]);
+        if (mode == .prepared) self.clearStreamingCaches();
+    }
+
+    pub fn clearStreamingCaches(self: *FrozenPrefix) void {
+        self.assistant_wrap_cache.clear();
+        if (self.recent_lines) |recent| {
+            recent.alloc.free(recent.lines.starts);
+            recent.alloc.free(recent.lines.visual_rows);
+            self.recent_lines = null;
+        }
+    }
+
+    /// Returns the longest cached line index valid for `bytes` at `cols`,
+    /// preferring `recent_lines` when it extends past `slot_lines` and matches
+    /// the leading bytes by content hash.
+    pub fn linesForBytes(
+        self: *const FrozenPrefix,
+        bytes: []const u8,
+        cols: u16,
+        slot_lines: ?*const Lines,
+    ) ?*const Lines {
+        if (self.recent_lines) |*recent| {
+            const min_end = if (slot_lines) |lines_ptr| lines_ptr.complete_end else 0;
+            if (recent.cols == cols and
+                recent.lines.complete_end > min_end and
+                recent.lines.complete_end <= bytes.len and
+                bytesHash(bytes[0..recent.lines.complete_end]) == recent.prefix_hash)
+            {
+                return &recent.lines;
+            }
+        }
+        return slot_lines;
+    }
+
+    /// Minimum complete-line bytes past the frozen prefix slot before caching
+    /// `recent_lines`, avoiding cache allocations for tiny incremental tails.
+    const recent_lines_min_suffix_bytes: usize = 4096;
+
+    /// Caches the complete lines of `bytes` (up to its last newline) so the
+    /// next streaming or turn-end preparation measures only lines appended
+    /// after them. Does nothing when the frozen prefix slot already covers them
+    /// or the suffix past the slot is small.
+    pub fn attachRecentLines(
+        self: *FrozenPrefix,
+        bytes: []const u8,
+        cols: u16,
+        starts: []const usize,
+        visual_rows: []const u16,
+        alloc: Allocator,
+    ) !void {
+        const last_newline = std.mem.findScalarLast(u8, bytes, '\n') orelse return;
+        const complete_end = last_newline + 1;
+        const slot_end = if (self.lines(.prepared)) |slot_lines| slot_lines.complete_end else 0;
+        if (complete_end <= slot_end or complete_end - slot_end < recent_lines_min_suffix_bytes) return;
+        const hash = bytesHash(bytes[0..complete_end]);
+        if (self.recent_lines) |recent| {
+            if (recent.cols == cols and
+                recent.lines.complete_end == complete_end and
+                hash == recent.prefix_hash)
+            {
+                return;
+            }
+        }
+        var count: usize = 0;
+        while (count < starts.len and starts[count] < complete_end) count += 1;
+        const owned_starts = try alloc.dupe(usize, starts[0..count]);
+        errdefer alloc.free(owned_starts);
+        const owned_rows = try alloc.dupe(u16, visual_rows[0..count]);
+        if (self.recent_lines) |old| {
+            old.alloc.free(old.lines.starts);
+            old.alloc.free(old.lines.visual_rows);
+        }
+        self.recent_lines = .{
+            .cols = cols,
+            .prefix_hash = hash,
+            .alloc = alloc,
+            .lines = .{
+                .complete_end = complete_end,
+                .starts = owned_starts,
+                .visual_rows = owned_rows,
+            },
+        };
     }
 
     fn clear(slot: *?Slot) void {

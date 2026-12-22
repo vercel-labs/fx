@@ -342,7 +342,6 @@ fn secretChange(options: Options, experiment: experiments.Experiment, problem: *
     const enabled = parseSwitch(options.value.?) orelse return invalid(problem, "true or false");
     var patch: settings_store.UserSettingsPatch = .{};
     switch (experiment) {
-        .mods => patch.experimental_mods = enabled,
         .inline_tool_images => patch.experimental_inline_tool_images = enabled,
         .child_cooperation => patch.experimental_child_cooperation = enabled,
         .remove_env_secrets => patch.experimental_remove_env_secrets = enabled,
@@ -555,7 +554,7 @@ pub fn themeWarning(alloc: Allocator, patch: settings_store.UserSettingsPatch) !
     defer arena_state.deinit();
     const files = switch (try themes.checkName(arena_state.allocator(), value.named)) {
         .files => |files| files,
-        .missing, .shipped, .in_two_mods => return null,
+        .missing, .shipped => return null,
     };
     // A sibling for the other mode that does not load leaves that mode
     // with fx's own colors.
@@ -1972,13 +1971,11 @@ test "a run's --config refuses sandbox_team and sandbox_project while keeping ex
 
 test "config set and unset change the secret experiments without naming them anywhere" {
     var problem: WriteProblem = .none;
-    for ([_][:0]const u8{ "experimental.mods", "experimental.inline_tool_images", "experimental.child_cooperation", "experimental.remove_env_secrets", "experimental.provider_usage", "experimental.live_steering" }) |key| {
+    for ([_][:0]const u8{ "experimental.inline_tool_images", "experimental.child_cooperation", "experimental.remove_env_secrets", "experimental.provider_usage", "experimental.live_steering" }) |key| {
         const options = try parseForTest(&.{ "set", key, "true" });
         const set = try change(options, &problem);
         try std.testing.expect(set.value.?.bool);
-        const switched = if (std.mem.eql(u8, key, "experimental.mods"))
-            set.patch.experimental_mods
-        else if (std.mem.eql(u8, key, "experimental.inline_tool_images"))
+        const switched = if (std.mem.eql(u8, key, "experimental.inline_tool_images"))
             set.patch.experimental_inline_tool_images
         else if (std.mem.eql(u8, key, "experimental.child_cooperation"))
             set.patch.experimental_child_cooperation
@@ -1998,9 +1995,9 @@ test "config set and unset change the secret experiments without naming them any
         // Completion offers only settable keys, and hints name only `Writable`.
         try std.testing.expect(!settable(key));
     }
-    const off = try change(try parseForTest(&.{ "set", "experimental.mods", "off" }), &problem);
-    try std.testing.expectEqual(false, off.patch.experimental_mods.?);
-    try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "mods") == null);
+    const off = try change(try parseForTest(&.{ "set", "experimental.inline_tool_images", "off" }), &problem);
+    try std.testing.expectEqual(false, off.patch.experimental_inline_tool_images.?);
+    try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "inline_tool_images") == null);
     try std.testing.expect(std.mem.find(u8, ownerHint("experimental"), "google") == null);
 }
 
@@ -2014,7 +2011,7 @@ test "the retired experimental.google is an unknown setting, as any retired key 
 
 test "a run's --config refuses the secret experiments" {
     const alloc = std.testing.allocator;
-    for ([_][]const u8{"experimental.mods=true"}) |arg| {
+    for ([_][]const u8{"experimental.inline_tool_images=true"}) |arg| {
         var problem: OverrideProblem = .none;
         try std.testing.expectError(error.InvalidConfigOverride, parseOverride(arg, &problem));
         const message = try formatOverrideProblem(alloc, problem);

@@ -405,6 +405,15 @@ test "assistant presentation event clone owns nested payloads" {
     block_source[0] = 'b';
     try std.testing.expectEqualStrings("zig", block.code_block.language);
     try std.testing.expectEqualStrings("zig", block.code_block.code);
+    try std.testing.expect(block.code_block.last_line_has_lf);
+
+    var open_block = try (CodeBlockPayload{
+        .language = @constCast("zig"),
+        .code = &block_source,
+        .last_line_has_lf = false,
+    }).clone(alloc);
+    defer open_block.deinit(alloc);
+    try std.testing.expect(!open_block.last_line_has_lf);
 
     var table = try parseTablePayload(alloc, "| Name |\n|---|\n| api |\n");
     defer table.deinit(alloc);
@@ -466,6 +475,7 @@ pub const MarkdownProcessor = struct {
     in_code_block: bool = false,
     /// Set for fenced blocks; null while inside an indented code block.
     code_fence: ?bp.CodeFence = null,
+    code_last_line_has_lf: bool = false,
     in_pipe_block: bool = false,
     pipe_last_line_has_lf: bool = false,
     active_blockquote: ?bp.BlockquotePrefix = null,
@@ -509,6 +519,7 @@ pub const MarkdownProcessor = struct {
         self.open_ordered_items.clearAndFree(alloc);
         self.in_code_block = false;
         self.code_fence = null;
+        self.code_last_line_has_lf = false;
         self.in_pipe_block = false;
         self.pipe_last_line_has_lf = false;
         self.active_blockquote = null;
@@ -525,6 +536,7 @@ pub const MarkdownProcessor = struct {
             .file_links = self.file_links,
             .in_code_block = self.in_code_block,
             .code_fence = self.code_fence,
+            .code_last_line_has_lf = self.code_last_line_has_lf,
             .in_pipe_block = self.in_pipe_block,
             .pipe_last_line_has_lf = self.pipe_last_line_has_lf,
             .active_blockquote = self.active_blockquote,
@@ -962,8 +974,10 @@ pub const MarkdownProcessor = struct {
         completion: ?*const payload.CodeBlockCompletion,
     ) !void {
         if (completion != null) {
+            if (!line_has_lf and line.len == 0) return;
             try self.code_buf.appendSlice(alloc, line);
             try self.code_buf.append(alloc, '\n');
+            self.code_last_line_has_lf = line_has_lf;
             return;
         }
         try self.processLine(alloc, line, line_has_lf, out);
@@ -1084,6 +1098,7 @@ pub const MarkdownProcessor = struct {
         defer {
             self.code_buf.clearRetainingCapacity();
             self.code_language.clearRetainingCapacity();
+            self.code_last_line_has_lf = false;
         }
 
         const sink = completion orelse return;
@@ -1093,6 +1108,7 @@ pub const MarkdownProcessor = struct {
         var block = payload.CodeBlockPayload{
             .language = language.?,
             .code = code,
+            .last_line_has_lf = self.code_buf.items.len == 0 or self.code_last_line_has_lf,
         };
         language = null;
         var delivered = false;
@@ -6884,5 +6900,39 @@ test "live open line handles split UTF-8, combining marks, invalid bytes, CR, an
         }
         try commitCollect(alloc, &processor, null, &events);
         try expectSameEvents(alloc, whole.items, events.items);
+    }
+}
+
+test "provisional code block tracks open line termination and skips empty open indent" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        chunks: []const []const u8,
+        code: []const u8,
+        last_line_has_lf: bool,
+    };
+    const cases = [_]Case{
+        .{ .chunks = &.{ "  ```python\n", "  " }, .code = "", .last_line_has_lf = true },
+        .{ .chunks = &.{ "  ```python\n  a\n", "  " }, .code = "a\n", .last_line_has_lf = true },
+        .{ .chunks = &.{"```python\n\n"}, .code = "\n", .last_line_has_lf = true },
+        .{ .chunks = &.{"```python\na"}, .code = "a\n", .last_line_has_lf = false },
+    };
+    for (cases) |case| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        for (case.chunks) |chunk| try commitCollect(alloc, &processor, chunk, &committed);
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try std.testing.expectEqual(@as(usize, 1), tail.items.len);
+        const block = switch (tail.items[0]) {
+            .code_block => |cb| cb,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqualStrings("python", block.language);
+        try std.testing.expectEqualStrings(case.code, block.code);
+        try std.testing.expectEqual(case.last_line_has_lf, block.last_line_has_lf);
     }
 }

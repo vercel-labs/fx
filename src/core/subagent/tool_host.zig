@@ -438,20 +438,28 @@ pub const ModelOverrideResolver = struct {
     }
 };
 
+/// What a parent's check of a subagent's waiting call decided. An allow
+/// carries the note the person typed with their answer on the parent's
+/// prompt, if any, and only that: it reaches the subagent as the person's own
+/// permission feedback, as a note on a root prompt does. A refusal carries why.
+/// Text in either is owned by the check's arena.
+pub const ApprovalVerdict = union(enum) {
+    allow: ?[]const u8,
+    deny: []const u8,
+};
+
 /// Checks a subagent's waiting call as if the parent made it, under the
 /// parent's own permission mode, rules, grants, reviewer and prompter.
-/// Null means allowed; otherwise the reason it was refused, owned by `arena`.
 const ApprovalCheck = struct {
     context: *anyopaque,
-    check_fn: *const fn (*anyopaque, Allocator, types.ToolCall) anyerror!?[]const u8,
+    check_fn: *const fn (*anyopaque, Allocator, types.ToolCall) anyerror!ApprovalVerdict,
 };
 
 /// Checks an unanswered subagent approval request against the host's
 /// permission path (`agent` is the child's name or id for the card).
-/// Null means allowed; otherwise the denial reason, owned by `arena`.
 const UnansweredApprovalCheck = struct {
     context: *anyopaque,
-    check_fn: *const fn (*anyopaque, Allocator, []const u8, types.ToolCall) anyerror!?[]const u8,
+    check_fn: *const fn (*anyopaque, Allocator, []const u8, types.ToolCall) anyerror!ApprovalVerdict,
 };
 
 /// What a child reads when an ACP prompt is cancelled while asking the
@@ -600,6 +608,11 @@ pub const Runtime = struct {
     /// What each child that worked used since `trackUsage`, for a run that
     /// reports it (`fx ask --json`). Off for every other host. Guards itself.
     usage_ledger: usage_ledger.Ledger = .{},
+    /// Set by ACP `reloadActiveSession` while cancelling the active prompt so
+    /// `askUnansweredApprovals` and `answerApproval` leave waiting approvals
+    /// unresolved for `interruptApprovalWaits` instead of waking children with
+    /// a cancel denial (`tests/tla/subagent/ParentApproval.tla` `ReloadCancel`).
+    interrupting_approval_waits: std.atomic.Value(bool) = .init(false),
 
     /// A host over a parent whose children live in its log (D22), returned
     /// only after abandoned child work has been recovered. Borrows
@@ -725,6 +738,20 @@ pub const Runtime = struct {
     /// to the copy.
     pub fn usageSnapshot(self: *Runtime, alloc: Allocator) Allocator.Error![]usage_ledger.Entry {
         return self.usage_ledger.snapshot(alloc);
+    }
+
+    /// Marks the start of a reload interrupt sequence before cancelling the
+    /// active prompt, so cancelled client permission checks leave waiting
+    /// subagents unresolved for `interruptApprovalWaits` instead of waking
+    /// them with a denial (`tests/tla/subagent/ParentApproval.tla` `ReloadCancel`).
+    pub fn beginInterruptingApprovalWaits(self: *Runtime) void {
+        self.interrupting_approval_waits.store(true, .seq_cst);
+    }
+
+    /// Clears the flag set by `beginInterruptingApprovalWaits` once reload
+    /// interruption finishes.
+    pub fn endInterruptingApprovalWaits(self: *Runtime) void {
+        self.interrupting_approval_waits.store(false, .seq_cst);
     }
 
     /// Ends the turns of the children that wait on an approval, as a quit
@@ -1612,6 +1639,13 @@ pub const Runtime = struct {
         var gone: usize = 0;
         var cancelled = if (cancel) |flag| flag.load(.seq_cst) else false;
         for (request_ids) |request_id| {
+            if (cancel) |flag| if (flag.load(.seq_cst)) {
+                cancelled = true;
+            };
+            if (cancelled and self.interrupting_approval_waits.load(.seq_cst)) {
+                debug_trace.eventf("mailbox", "approvals_left_for_interrupt", .{}, "owner={s} reason=reload_interrupt", .{self.ownerName()});
+                break;
+            }
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             const a = arena.allocator();
@@ -1627,6 +1661,10 @@ pub const Runtime = struct {
             };
 
             const outcome = decideUnansweredApproval(cancel, &cancelled, check, a, agent, pending.call);
+            if (cancelled and self.interrupting_approval_waits.load(.seq_cst)) {
+                debug_trace.eventf("mailbox", "approvals_left_for_interrupt", .{}, "owner={s} agent={s} reason=reload_interrupt", .{ self.ownerName(), agent });
+                break;
+            }
 
             const resolution = self.approvals.resolve(
                 pending.request_id,
@@ -1680,15 +1718,15 @@ pub const Runtime = struct {
             return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
         }
         var reason_tag: []const u8 = "allow";
-        const denial = check.check_fn(check.context, arena, agent, call) catch |err| blk: {
+        const verdict = check.check_fn(check.context, arena, agent, call) catch |err| blk: {
             if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
                 cancelled.* = true;
                 reason_tag = "cancelled";
-                break :blk unanswered_cancelled_approval_feedback;
+                break :blk ApprovalVerdict{ .deny = unanswered_cancelled_approval_feedback };
             }
             debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
             reason_tag = "check_error";
-            break :blk unchecked_approval_feedback;
+            break :blk ApprovalVerdict{ .deny = unchecked_approval_feedback };
         };
         if (cancel) |flag| if (flag.load(.seq_cst)) {
             cancelled.* = true;
@@ -1696,10 +1734,11 @@ pub const Runtime = struct {
         if (cancelled.*) {
             return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
         }
-        if (denial) |why| {
-            return .{ .decision = .deny, .feedback = why, .reason_tag = if (std.mem.eql(u8, reason_tag, "allow")) "deny" else reason_tag };
-        }
-        return .{ .decision = .once, .feedback = null, .reason_tag = reason_tag };
+        return switch (verdict) {
+            .deny => |why| .{ .decision = .deny, .feedback = why, .reason_tag = if (std.mem.eql(u8, reason_tag, "allow")) "deny" else reason_tag },
+            // The person's note on the allow goes to the subagent with it.
+            .allow => |note| .{ .decision = .once, .feedback = note, .reason_tag = reason_tag },
+        };
     }
 
     /// How trace lines name this host's owner: `main` for a root host, as the
@@ -3443,16 +3482,31 @@ pub const Runtime = struct {
         // reviewer. The request can end meanwhile, which `resolve` reports.
         var unchecked = approval_check == null;
         var denial: ?[]const u8 = null;
+        // The note the person typed with their allow on main's check, which
+        // goes to the subagent with the allow.
+        var allow_note: ?[]const u8 = null;
         if (decision != .deny) {
             if (approval_check) |check| {
-                denial = check.check_fn(check.context, a, pending.call) catch |err| blk: {
+                const verdict = check.check_fn(check.context, a, pending.call) catch |err| blk: {
                     debug_trace.logf("subagent", "approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
                     unchecked = true;
-                    break :blk null;
+                    // Not an allow: `unchecked` refuses the request below, with no note.
+                    break :blk ApprovalVerdict{ .allow = null };
                 };
+                switch (verdict) {
+                    .allow => |note| allow_note = note,
+                    .deny => |why| denial = why,
+                }
             }
         }
         if (decision != .deny and (unchecked or denial != null)) {
+            if (self.interrupting_approval_waits.load(.seq_cst)) {
+                debug_trace.eventf("subagent", "approval_answer_dropped", .{}, "agent={s} reason=reload_interrupt", .{agent});
+                return self.encodeManaged(alloc, .{
+                    .ok = true,
+                    .result = try a.print("{s}'s request: {s} is no longer waiting.", .{ agent, label }),
+                });
+            }
             const reason = denial orelse unchecked_approval_feedback;
             const resolution = self.approvals.resolve(
                 pending.request_id,
@@ -3497,7 +3551,7 @@ pub const Runtime = struct {
             pending.request_id,
             pending.child_id,
             decision,
-            feedback,
+            if (decision == .deny) feedback else allow_note,
             if (decision == .deny) .parent_denied else null,
             io_mod.milliTimestamp(),
         ) catch |err| switch (err) {
@@ -15820,6 +15874,23 @@ test "approve runs the parent's own check, and its allow lets the request run" {
     try std.testing.expectEqualStrings("", t.worker.feedbackText());
 }
 
+test "approve passes the person's note on the parent's check to the subagent with the allow" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.register("run touch marker");
+    var check = FakeApprovalCheck{
+        .expected_name = "write_file",
+        .expected_arguments = "{\"path\":\"parent-approved.txt\"}",
+        .note = "write it under the scratch folder",
+    };
+
+    const result = try t.runtime.answerApproval(t.arena(), "reviewer", .once, null, check.hook());
+    try expectAnswerHas(result.body, "Allowed reviewer's request: run touch marker.");
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
+    try std.testing.expectEqualStrings("write it under the scratch folder", t.worker.feedbackText());
+}
+
 test "approve refuses the request when the parent's own check refuses it" {
     var t: ApprovalFixture = undefined;
     try t.init();
@@ -15875,15 +15946,18 @@ const FakeApprovalCheck = struct {
     expected_name: []const u8,
     expected_arguments: []const u8,
     verdict: ?[]const u8 = null,
+    /// The person's note on an allow.
+    note: ?[]const u8 = null,
     fail: bool = false,
     saw_call: bool = false,
 
-    fn check(raw: *anyopaque, _: Allocator, call: types.ToolCall) anyerror!?[]const u8 {
+    fn check(raw: *anyopaque, _: Allocator, call: types.ToolCall) anyerror!ApprovalVerdict {
         const self: *FakeApprovalCheck = @ptrCast(@alignCast(raw));
         self.saw_call = std.mem.eql(u8, call.name, self.expected_name) and
             std.mem.eql(u8, call.arguments_json, self.expected_arguments);
         if (self.fail) return error.ReviewUnavailable;
-        return self.verdict;
+        if (self.verdict) |why| return .{ .deny = why };
+        return .{ .allow = self.note };
     }
 
     fn hook(self: *FakeApprovalCheck) ApprovalCheck {
@@ -16187,10 +16261,10 @@ test "an answer whose request ends during the check says it is no longer waiting
     const Check = struct {
         approvals: *approval_registry.Registry,
 
-        fn check(raw: *anyopaque, _: Allocator, _: types.ToolCall) anyerror!?[]const u8 {
+        fn check(raw: *anyopaque, _: Allocator, _: types.ToolCall) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.approvals.withdraw("approval-1");
-            return null;
+            return .{ .allow = null };
         }
 
         fn hook(self: *@This()) ApprovalCheck {
@@ -16336,6 +16410,31 @@ test "a close cancels the child's turn before it refuses the request the child w
     try expectCancelBeforeRefusal(.close);
 }
 
+test "an unanswered approval the person allows with a note while the prompt is cancelled carries the cancel, not the note" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.register("run touch marker");
+    t.runtime.approvals.markNoted("approval-1");
+
+    // The person allows it with a note, and the prompt is cancelled as the answer comes back.
+    const Check = struct {
+        cancel: *std.atomic.Value(bool),
+
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.cancel.store(true, .seq_cst);
+            return .{ .allow = "only touch the marker file" };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var check = Check{ .cancel = &cancel };
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{ .context = &check, .check_fn = Check.ask });
+    try std.testing.expectEqual(@as(usize, 1), resolved);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), t.worker.decision);
+    try std.testing.expectEqualStrings(unanswered_cancelled_approval_feedback, t.worker.feedbackText());
+}
+
 test "askUnansweredApprovals resolves each noted approval through the check and logs it" {
     var t: ApprovalFixture = undefined;
     try t.init();
@@ -16385,16 +16484,17 @@ test "askUnansweredApprovals resolves each noted approval through the check and 
         saw_reviewer: bool = false,
         saw_planner: bool = false,
 
-        fn ask(raw: *anyopaque, arena: Allocator, agent: []const u8, call: types.ToolCall) anyerror!?[]const u8 {
+        fn ask(raw: *anyopaque, arena: Allocator, agent: []const u8, call: types.ToolCall) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             if (std.mem.eql(u8, agent, "reviewer") and std.mem.eql(u8, call.id, "call-1")) {
                 self.saw_reviewer = true;
-                return null;
+                // The person allowed it with a note on the card.
+                return .{ .allow = "only touch the marker file" };
             }
             if (std.mem.eql(u8, agent, "planner") and std.mem.eql(u8, call.id, "call-2")) {
                 self.saw_planner = true;
-                return try arena.dupe(u8, "Permission denied by user");
+                return .{ .deny = try arena.dupe(u8, "Permission denied by user") };
             }
             return error.TestUnexpectedResult;
         }
@@ -16419,7 +16519,7 @@ test "askUnansweredApprovals resolves each noted approval through the check and 
     try std.testing.expect(check.saw_reviewer);
     try std.testing.expect(check.saw_planner);
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
-    try std.testing.expectEqualStrings("", t.worker.feedbackText());
+    try std.testing.expectEqualStrings("only touch the marker file", t.worker.feedbackText());
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker2.decision);
     try std.testing.expectEqualStrings("Permission denied by user", worker2.feedbackText());
     // The unnoted request stays pending and untouched.
@@ -16445,6 +16545,66 @@ test "askUnansweredApprovals resolves each noted approval through the check and 
     try expectAnswerHas(worker3.feedbackText(), "The prompt was cancelled before this request was answered.");
 }
 
+test "askUnansweredApprovals leaves waiting requests unresolved when reload interrupts approvals" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    const Check = struct {
+        cancel: *std.atomic.Value(bool),
+        runtime: *Runtime,
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            // Simulate ACP `reloadActiveSession` setting the reload flag and
+            // cancelling the outbound `session/request_permission` while the
+            // check is blocked waiting on the client.
+            self.runtime.beginInterruptingApprovalWaits();
+            self.cancel.store(true, .seq_cst);
+            return .{ .deny = "User denied permission." };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var check = Check{ .cancel = &cancel, .runtime = t.runtime };
+
+    // Cancelled during client check under reload: request stays pending for
+    // `interruptApprovalWaits` instead of waking the child with `.deny`.
+    const resolved_mid = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 0), resolved_mid);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expect(t.worker.decision == null);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-1")) != null);
+
+    // Pre-cancelled under reload: still leaves the request pending without
+    // calling the check again.
+    const resolved_pre = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 0), resolved_pre);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expect(t.worker.decision == null);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-1")) != null);
+
+    // Once reload ends, a normal `session/cancel` still denies the pending request.
+    t.runtime.endInterruptingApprovalWaits();
+    const resolved_cancel = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 1), resolved_cancel);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), t.worker.decision);
+    try expectAnswerHas(t.worker.feedbackText(), "The prompt was cancelled before this request was answered.");
+}
+
 test "askUnansweredApprovals stops on non-RequestNotFound resolve error without looping" {
     var t: ApprovalFixture = undefined;
     try t.init();
@@ -16462,12 +16622,12 @@ test "askUnansweredApprovals stops on non-RequestNotFound resolve error without 
         approvals: *approval_registry.Registry,
         calls: usize = 0,
 
-        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             if (self.calls >= 3) {
                 self.approvals.withdraw("approval-1");
-                return null;
+                return .{ .allow = null };
             }
             return error.OutOfMemory;
         }
@@ -16517,7 +16677,7 @@ test "askUnansweredApprovals only asks approvals noted on entry and leaves new o
         worker2: *ApprovalWorker,
         calls: usize = 0,
 
-        fn ask(raw: *anyopaque, _: Allocator, agent: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+        fn ask(raw: *anyopaque, _: Allocator, agent: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             if (std.mem.eql(u8, agent, "reviewer")) {
@@ -16534,7 +16694,7 @@ test "askUnansweredApprovals only asks approvals noted on entry and leaves new o
                 );
                 _ = self.runtime.noteChildApproval("child-2", "planner", "write two");
                 self.runtime.approvals.markNoted("approval-2");
-                return null;
+                return .{ .allow = null };
             }
             return error.TestUnexpectedResult;
         }
