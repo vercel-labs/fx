@@ -460,7 +460,7 @@ pub fn run(
     );
     // This engine never gives a child subagents of its own, so main
     // started every child it runs.
-    const child_system_prompt = try childSystemPrompt(
+    const child_prompt = try childPrompt(
         arena,
         profile,
         config.system_prompt,
@@ -506,7 +506,8 @@ pub fn run(
             },
         },
         .{
-            .system_prompt = child_system_prompt,
+            .system_prompt = child_prompt.system_prompt,
+            .subagent_context = child_prompt.subagent_context,
             .model_prompt_overlay = config.model_prompt_overlay,
             .skill_catalog = config.skill_catalog,
             .toolbox_behind = child_behind,
@@ -587,31 +588,40 @@ pub fn childProfile(resolver: ?*authority_mod.Resolver, child_id: ?[]const u8) ?
 /// the agent that started it, `main` unless that is another subagent.
 pub const Role = struct { name: []const u8, parent: []const u8 };
 
-/// A child's system prompt: `base`, or its profile's prompt in its place or
-/// added to it, then what it is and who started it, whatever its profile,
-/// then the run's `<subagent_instructions>` overlay.
-pub fn childSystemPrompt(
+/// A child's prompt split at the cache boundary: `system_prompt` is shared by
+/// every child in the same profile (before breakpoint 1), while
+/// `subagent_context` carries its name, parent, and `<subagent_instructions>`
+/// overlay (after breakpoint 2).
+const ChildPrompt = struct {
+    system_prompt: []const u8,
+    subagent_context: []const u8,
+};
+
+pub fn childPrompt(
     alloc: Allocator,
     profile: ?*const profiles.Profile,
     base: []const u8,
     role: Role,
     overlay: []const u8,
-) Allocator.Error![]const u8 {
-    const base_prompt = if (profile) |value| try profiles.systemPrompt(alloc, value, base) else base;
-    const with_role = try alloc.print(
-        "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
+) Allocator.Error!ChildPrompt {
+    const system_prompt = if (profile) |value| try profiles.systemPrompt(alloc, value, base) else base;
+    const role_block = try alloc.print(
+        "<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
             "ends, your output becomes your report, which reaches it on its own unless it asked to hear only of " ++
             "failures. To message it sooner, for example when the " ++
             "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
             "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
             "them to it, and its answer comes back as a message.\n</subagent_role>",
-        .{ base_prompt, role.name, role.parent, role.parent, role.parent },
+        .{ role.name, role.parent, role.parent, role.parent },
     );
-    if (overlay.len == 0) return with_role;
-    return alloc.print(
-        "{s}\n\n<subagent_instructions>\n{s}\n</subagent_instructions>",
-        .{ with_role, overlay },
-    );
+    const subagent_context = if (overlay.len == 0)
+        role_block
+    else
+        try alloc.print(
+            "{s}\n\n<subagent_instructions>\n{s}\n</subagent_instructions>",
+            .{ role_block, overlay },
+        );
+    return .{ .system_prompt = system_prompt, .subagent_context = subagent_context };
 }
 
 /// Which built-in tools a child is shown. MCP and dynamic tools follow its
@@ -1485,7 +1495,7 @@ fn pushLiveOutputChunk(
     ) });
 }
 
-test "a child's system prompt names it and who started it, then wraps the run's overlay" {
+test "childPrompt names a child and who started it in subagent_context, then wraps the run's overlay" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const role: Role = .{ .name = "reviewer", .parent = "main" };
@@ -1495,24 +1505,27 @@ test "a child's system prompt names it and who started it, then wraps the run's 
         "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
         "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
         "them to it, and its answer comes back as a message.\n</subagent_role>";
+    const plain = try childPrompt(arena.allocator(), null, "base prompt", role, "");
+    try std.testing.expectEqualStrings("base prompt", plain.system_prompt);
+    try std.testing.expectEqualStrings(expected_role, plain.subagent_context);
+    const overlaid = try childPrompt(arena.allocator(), null, "base prompt", role, "be brief");
+    try std.testing.expectEqualStrings("base prompt", overlaid.system_prompt);
     try std.testing.expectEqualStrings(
-        "base prompt\n\n" ++ expected_role,
-        try childSystemPrompt(arena.allocator(), null, "base prompt", role, ""),
-    );
-    try std.testing.expectEqualStrings(
-        "base prompt\n\n" ++ expected_role ++ "\n\n<subagent_instructions>\nbe brief\n</subagent_instructions>",
-        try childSystemPrompt(arena.allocator(), null, "base prompt", role, "be brief"),
+        expected_role ++ "\n\n<subagent_instructions>\nbe brief\n</subagent_instructions>",
+        overlaid.subagent_context,
     );
 }
 
-test "a profile that replaces the system prompt still leaves a child its role" {
+test "childPrompt with a profile that replaces the system prompt still leaves a child its role" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const profile: profiles.Profile = .{ .name = "review", .description = "", .source = .home, .prompt = "Review only.", .prompt_mode = .replace };
-    const prompt = try childSystemPrompt(arena.allocator(), &profile, "base prompt", .{ .name = "helper", .parent = "lead" }, "");
-    try std.testing.expect(std.mem.startsWith(u8, prompt, "Review only.\n\n<subagent_role>\n"));
-    try std.testing.expect(std.mem.find(u8, prompt, "You are the subagent \"helper\", started by \"lead\".") != null);
-    try std.testing.expect(std.mem.find(u8, prompt, "base prompt") == null);
+    const prompt = try childPrompt(arena.allocator(), &profile, "base prompt", .{ .name = "helper", .parent = "lead" }, "");
+    try std.testing.expectEqualStrings("Review only.", prompt.system_prompt);
+    try std.testing.expect(std.mem.startsWith(u8, prompt.subagent_context, "<subagent_role>\n"));
+    try std.testing.expect(std.mem.find(u8, prompt.subagent_context, "You are the subagent \"helper\", started by \"lead\".") != null);
+    try std.testing.expect(std.mem.find(u8, prompt.system_prompt, "base prompt") == null);
+    try std.testing.expect(std.mem.find(u8, prompt.subagent_context, "base prompt") == null);
 }
 
 test "a yielded command that prints after its subagent's run returns never reaches the run's context" {
@@ -1928,6 +1941,20 @@ const RoutedChildForTest = struct {
     run_error: ?execution.ServiceError = null,
     rule_calls: usize = 0,
     rule_saw_raw_transport: bool = false,
+    capture_alloc: ?Allocator = null,
+    captured_instructions: std.ArrayList(CapturedInstruction) = .empty,
+
+    const CapturedInstruction = struct {
+        content: []u8,
+        cache_breakpoint: bool,
+    };
+
+    fn deinitCaptured(self: *RoutedChildForTest) void {
+        const alloc = self.capture_alloc orelse return;
+        for (self.captured_instructions.items) |item| alloc.free(item.content);
+        self.captured_instructions.deinit(alloc);
+        self.captured_instructions = .empty;
+    }
 
     fn secret(self: *const RoutedChildForTest) []const u8 {
         return self.secret_buf[0..self.secret_len];
@@ -1941,6 +1968,16 @@ const RoutedChildForTest = struct {
         const bytes = request.credential.secret() orelse "";
         self.secret_len = @min(bytes.len, self.secret_buf.len);
         @memcpy(self.secret_buf[0..self.secret_len], bytes[0..self.secret_len]);
+        if (self.capture_alloc) |alloc| {
+            for (request.instructions) |instruction| {
+                const content = try alloc.dupe(u8, instruction.content orelse "");
+                errdefer alloc.free(content);
+                try self.captured_instructions.append(alloc, .{
+                    .content = content,
+                    .cache_breakpoint = instruction.cache_breakpoint,
+                });
+            }
+        }
         return .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
     }
 
@@ -2008,6 +2045,11 @@ const RoutedChildCase = struct {
     rule: ?RouteCredential = null,
     /// When the parent's credential is due for a refresh; null when never.
     credential_refresh_after_ms: ?i64 = null,
+    child_name: ?[]const u8 = null,
+    system_prompt: []const u8 = "",
+    model_prompt_overlay: ?[]const u8 = null,
+    overlay: []const u8 = "",
+    capture_instructions: bool = false,
 };
 
 /// A refresh time long past, so the parent's credential is due now.
@@ -2143,6 +2185,7 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
     };
     turn.live_authority = &resolver;
     turn.child_id = "routed-child";
+    turn.child_name = case.child_name;
     var admission = try domain.captureAdmission(alloc, .{
         .parent_id = parent.parent.id(),
         .source_id = parent.parent.id(),
@@ -2152,7 +2195,8 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .provider = provider,
     });
     defer admission.deinit(alloc);
-    var observed: RoutedChildForTest = .{};
+    var observed: RoutedChildForTest = .{ .capture_alloc = if (case.capture_instructions) alloc else null };
+    errdefer observed.deinitCaptured();
     const fake_stream: @import("../gateway/provider_set.zig").Bundle = .{
         .agent_stream = .{ .context = &observed, .stream_fn = RoutedChildForTest.stream },
     };
@@ -2210,7 +2254,8 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
             .configured_fn = RoutedChildForTest.configuredBundle,
             .configured_context = &observed,
         },
-        .system_prompt = "",
+        .system_prompt = case.system_prompt,
+        .model_prompt_overlay = case.model_prompt_overlay,
         .context_registry = registry,
         .context_enabled = false,
         .route_credential = case.rule orelse if (case.host_rule) host_rule.rule() else null,
@@ -2220,6 +2265,7 @@ fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
         .id = @constCast("routed-message"),
         .source_id = @constCast("parent"),
         .content = @constCast("hello"),
+        .system_prompt_overlay = @constCast(case.overlay),
         .created_at_ms = 0,
     };
     const outcome = run(config, &turn, message, admission, &cancel) catch |err| switch (err) {
@@ -2336,6 +2382,48 @@ test "a child whose route credential fails names the error and sends nothing" {
         try std.testing.expectEqualStrings(expected, failure.view());
         try std.testing.expectEqual(@as(usize, 0), observed.requests);
     }
+}
+
+test "agent_adapter places sibling subagent role and instructions unmarked after BP2" {
+    var first = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "anthropic/claude-sonnet-4.6",
+        .host_rule = true,
+        .child_name = "alpha",
+        .system_prompt = "shared base prompt",
+        .model_prompt_overlay = "shared model overlay",
+        .overlay = "be brief",
+        .capture_instructions = true,
+    });
+    defer first.deinitCaptured();
+    var second = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "anthropic/claude-sonnet-4.6",
+        .host_rule = true,
+        .child_name = "beta",
+        .system_prompt = "shared base prompt",
+        .model_prompt_overlay = "shared model overlay",
+        .overlay = "be thorough",
+        .capture_instructions = true,
+    });
+    defer second.deinitCaptured();
+
+    const a = first.captured_instructions.items;
+    const b = second.captured_instructions.items;
+    try std.testing.expect(a.len >= 3);
+    try std.testing.expect(b.len >= 3);
+    try std.testing.expectEqualStrings("shared base prompt", a[0].content);
+    try std.testing.expect(a[0].cache_breakpoint);
+    try std.testing.expectEqualStrings("shared model overlay", a[1].content);
+    try std.testing.expect(a[1].cache_breakpoint);
+    try std.testing.expectEqualStrings(a[0].content, b[0].content);
+    try std.testing.expectEqualStrings(a[1].content, b[1].content);
+    try std.testing.expect(!a[2].cache_breakpoint);
+    try std.testing.expect(!b[2].cache_breakpoint);
+    try std.testing.expect(std.mem.find(u8, a[2].content, "You are the subagent \"alpha\", started by \"main\".") != null);
+    try std.testing.expect(std.mem.find(u8, a[2].content, "<subagent_instructions>\nbe brief\n</subagent_instructions>") != null);
+    try std.testing.expect(std.mem.find(u8, b[2].content, "You are the subagent \"beta\", started by \"main\".") != null);
+    try std.testing.expect(std.mem.find(u8, b[2].content, "<subagent_instructions>\nbe thorough\n</subagent_instructions>") != null);
 }
 
 test "noteCallActivity records live call start time on the awake clock" {
