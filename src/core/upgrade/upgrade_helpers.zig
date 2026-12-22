@@ -2538,17 +2538,33 @@ test "fetchTargetFromExecutable parses stable and dev stdout, rejects errors, an
     defer alloc.free(big_path);
     try std.testing.expectError(error.FetchFailed, fetchTargetFromExecutable(alloc, big_path, .stable, .{}));
 
-    // 4. Cancellation stops and reaps the child promptly.
-    try writeExec(tmp.dir, "hang.sh", "#!/bin/sh\nsleep 30\n");
+    // 4. Cancellation stops and reaps the child promptly once it has started.
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const ready_fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "ready.fifo" });
+    defer alloc.free(ready_fifo);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(ready_fifo.ptr, 0o600));
+    const hang_script = try fmt_rt.allocPrint(
+        alloc,
+        "#!/bin/sh\nprintf '1' > '{s}'\nsleep 30\n",
+        .{ready_fifo},
+    );
+    defer alloc.free(hang_script);
+    try writeExec(tmp.dir, "hang.sh", hang_script);
     const hang_path = try std.Io.Dir.path.join(alloc, &.{ root, "hang.sh" });
     defer alloc.free(hang_path);
     var cancel = std.atomic.Value(bool).init(false);
     var stopper = try io.concurrent(struct {
-        fn trigger(flag: *std.atomic.Value(bool)) void {
-            io_mod.sleep(60 * std.time.ns_per_ms);
+        fn trigger(zio: Io, fifo_path: []const u8, flag: *std.atomic.Value(bool)) void {
+            const file = std.Io.Dir.openFileAbsolute(zio, fifo_path, .{}) catch return;
+            defer file.close(zio);
+            var byte: [1]u8 = undefined;
+            var r = file.reader(zio, &byte);
+            _ = r.interface.readSliceShort(&byte) catch {};
             flag.store(true, .release);
         }
-    }.trigger, .{&cancel});
+    }.trigger, .{ io, ready_fifo, &cancel });
     defer stopper.cancel(io);
     const started_ms = io_mod.awakeMilliTimestamp();
     try std.testing.expectError(
