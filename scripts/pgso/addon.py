@@ -56,7 +56,7 @@ from scripts.pgso.qualify import percentile
 from scripts import zig_verbose
 from scripts.zig_imports import display
 from scripts.pgso.repository_copy import repository_copy
-from scripts.pgso.runner import cancellation_guard, emit_progress, error_with_notes, hermetic_environment, run_checked
+from scripts.pgso.runner import PipelineCancelled, cancellation_guard, emit_progress, error_with_notes, hermetic_environment, run_checked
 from scripts.pgso.toolchain import llvm_profile_runtime, require_llvm_version
 
 
@@ -821,7 +821,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with cancellation_guard():
             return _run_command(arguments)
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped line on stderr, not a traceback.

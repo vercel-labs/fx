@@ -1,10 +1,13 @@
 """fx's Zig unit tests, built through PGSO transforms and differentially checked against ReleaseSafe.
 
 Builds both the plain ReleaseSafe unit test executable (`zig build install-test`)
-and the PGSO-transformed unit test executable (every function marked `minsize`,
-outlined in four parts, custom IR size passes, code generation, and relinking)
-on Linux (aarch64/x86_64) and macOS (aarch64), runs both, and requires exact
-parity of exit code, summary counts, and every per-test outcome.
+and the PGSO-transformed unit test executable (every function marked `minsize`
+and `cold` so the size-only paths, the AArch64 homogeneous prologue and epilogue,
+and both outliners including the x86_64 `conservative-pgo` MachineOutliner reach
+as much code as they can, outlined in four parts, custom IR size passes, code
+generation, and relinking) on Linux (aarch64/x86_64) and macOS (aarch64), runs
+both, and requires exact parity of exit code, summary counts, and every per-test
+outcome.
 """
 from __future__ import annotations
 
@@ -56,9 +59,11 @@ TARGETS = (linux.ARM64.TARGET, linux.X86_64.TARGET, macos.TARGET)
 OUTLINE_PARTS = 4
 
 # The fx candidate's profile-use passes without the profile, after every
-# function is marked `minsize`.
+# function is marked `minsize` and `cold` so x86_64 `conservative-pgo`
+# MachineOutliner outlines the transformed unit tests too.
 OPTIMIZE_FLAGS = (
     "-force-attribute=minsize",
+    "-force-attribute=cold",
     f"-passes=forceattrs,{PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
