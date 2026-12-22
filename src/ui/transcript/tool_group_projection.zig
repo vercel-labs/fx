@@ -3408,6 +3408,10 @@ const StoryRow = struct {
     shown: bool = false,
     detail: ?*const ToolDetailRecord,
     identity: StoryIdentity,
+    /// When a call was painted before project-instruction deferral, the
+    /// identity it had while pending so its reissued call can replace the row
+    /// in place without shrinking the live group or counting the hold as a run.
+    deferred_identity: StoryIdentity = .{},
     /// How many calls share the row.
     count: usize = 1,
     /// Calls the model is still writing, included in count but not in the diff.
@@ -7123,7 +7127,48 @@ fn collectStoryRows(
                 } else run_row.identity = identity;
                 break :new run_row;
             };
-            try rows.append(scratch, .{ .entry = entry, .entry_id = entry_id, .detail = detail, .identity = identity, .shown = shown, .count = 0, .status_index = status_index });
+            // A painted deferred row keeps its slot while the group waits for
+            // project instructions (`ToolRows.tla` LinesNeverShrink). When the
+            // model reissues the matching call, replace that placeholder row in
+            // place so live output matches resume and the hold does not count.
+            const is_deferred = if (detail) |record| record.outcome == .deferred else false;
+            if (!is_deferred and identity.kind != .single) {
+                for (rows.items) |*row| {
+                    const row_detail = row.detail orelse continue;
+                    if (row_detail.outcome != .deferred or row.deferred_identity.kind == .single) continue;
+                    const matches_deferred = sharesStoryRow(row.deferred_identity, identity) or
+                        (identity.kind == .edit and row.deferred_identity.kind == .edit and
+                            identity.alias.len > 0 and std.mem.eql(u8, row.deferred_identity.alias, identity.alias)) or
+                        (identity.kind == .session and row.deferred_identity.kind == .session and
+                            std.mem.eql(u8, row.deferred_identity.key, identity.key));
+                    if (!matches_deferred) continue;
+                    row.* = .{
+                        .entry = entry,
+                        .entry_id = entry_id,
+                        .detail = detail,
+                        .identity = identity,
+                        .shown = row.shown,
+                        .count = 0,
+                        .status_index = status_index,
+                    };
+                    break :new row;
+                }
+            }
+            const deferred_identity: StoryIdentity = if (is_deferred) blk: {
+                var as_pending = detail.?.*;
+                as_pending.outcome = null;
+                break :blk try liveIdentity(scratch, entry, &as_pending, details, output_sources);
+            } else .{};
+            try rows.append(scratch, .{
+                .entry = entry,
+                .entry_id = entry_id,
+                .detail = detail,
+                .identity = identity,
+                .deferred_identity = deferred_identity,
+                .shown = shown,
+                .count = 0,
+                .status_index = status_index,
+            });
             break :new &rows.items[rows.items.len - 1];
         };
         target.count += 1;
@@ -15276,6 +15321,74 @@ test "a deferred call gets no row and does not count as a run" {
     var held = try build(alloc, entries[0..1], details[0..1], 100);
     defer held.deinit(alloc);
     try std.testing.expectEqualStrings("● Reading project instructions before continuing", std.mem.trimEnd(u8, held.entry_actions.items[0].override.bytes, "\n"));
+}
+
+test "a reissued call replaces a painted deferred row in place without counting it as a run" {
+    const alloc = std.testing.allocator;
+    const read_args = "{\"path\":\"nested/input.txt\"}";
+    const cmd_args = "{\"request\":{\"action\":\"run\",\"command\":\"printf 'payload\\\\n' > output.txt\",\"cwd\":\"nested\"}}";
+    const fail_args = "{\"request\":{\"action\":\"run\",\"command\":\"printf 'ordinary-failure-control\\\\n'; exit 7\"}}";
+
+    // Frame 1: read ran while the effectful shell call was painted pending,
+    // marking compact_row_shown = true on both rows before deferral arrived.
+    const f1_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Read nested/input.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing to run printf 'payload\\n' > output.txt\n", .class = .tool_status } },
+    };
+    const f1_details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .completed, .compact_row_shown = true },
+        .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_args), .outcome = null, .compact_row_shown = true },
+    };
+    const f1 = try groupTextForTest(alloc, &f1_entries, &f1_details);
+    defer alloc.free(f1);
+    const f1_lines = std.mem.count(u8, f1, "\n") + 1;
+
+    // Frame 2: the pending shell call is deferred for project instructions.
+    // Because its row was already painted, it stays in place (no line shrink).
+    const f2_entries = [_]TranscriptEntry{
+        f1_entries[0],
+        .{ .raw_bytes = .{ .id = 2, .bytes = "↻ Reading project instructions before continuing: printf 'payload\\n' > output.txt\n", .class = .tool_status } },
+    };
+    const f2_details = [_]ToolDetailRecord{
+        f1_details[0],
+        .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_args), .outcome = .deferred, .compact_row_shown = true },
+    };
+    const f2 = try groupTextForTest(alloc, &f2_entries, &f2_details);
+    defer alloc.free(f2);
+    const f2_lines = std.mem.count(u8, f2, "\n") + 1;
+    try std.testing.expect(f2_lines >= f1_lines);
+
+    // Frame 3: step 2 reissues the read and the command, plus a failing command.
+    // The reissued command replaces the painted deferred row in place so live
+    // output matches resume: no deferral row, no ×2, and no line shrink.
+    const f3_entries = [_]TranscriptEntry{
+        f2_entries[0],
+        f2_entries[1],
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Read nested/input.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "● Ran printf 'payload\\n' > output.txt\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 5, .bytes = "● Exited 7 printf 'ordinary-failure-control\\n'; exit 7\n", .class = .tool_status } },
+    };
+    const f3_details = [_]ToolDetailRecord{
+        f2_details[0],
+        f2_details[1],
+        .{ .entry_id = 3, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .completed },
+        .{ .entry_id = 4, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(cmd_args), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
+        .{ .entry_id = 5, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(fail_args), .outcome = .failed, .command_process_presentation = .{ .exit_code = 7 } },
+    };
+    const f3 = try groupTextForTest(alloc, &f3_entries, &f3_details);
+    defer alloc.free(f3);
+    const f3_lines = std.mem.count(u8, f3, "\n") + 1;
+    try std.testing.expect(f3_lines >= f2_lines);
+    try std.testing.expect(std.mem.find(u8, f3, "Reading project instructions before continuing") == null);
+    try std.testing.expect(std.mem.find(u8, f3, "×2") == null);
+    try std.testing.expect(std.mem.find(u8, f3, "Ran printf 'payload\\n' > output.txt") != null);
+
+    // Live output with compact_row_shown=true matches resumed output (compact_row_shown=false).
+    var resumed_details = f3_details;
+    for (&resumed_details) |*d| d.compact_row_shown = false;
+    const resumed = try groupTextForTest(alloc, &f3_entries, &resumed_details);
+    defer alloc.free(resumed);
+    try std.testing.expectEqualStrings(resumed, f3);
 }
 
 test "commands one after the other share a row, and reads show the file by name" {
