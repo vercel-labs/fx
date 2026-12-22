@@ -31,15 +31,17 @@
 # - The 02:07 UTC schedule runs every suite once a day during the shadow weeks
 #   and after the switch.
 # - The extra sub-daily schedules (`17 1,4,19 * * *` for macOS E2E,
-#   `47 */6 * * *` for macOS arm64 stale PGSO, and `17 */2 * * *` for Linux
-#   arm64 stale PGSO) run only when `vars.FX_NEW_CI == 'true'`, so during the
-#   shadow weeks each suite runs once a day beside the old workflows, and after
-#   the switch at full frequency so nothing runs less often than today.
-# - Every step or job that writes outside the run (opening, commenting on, or
-#   closing GitHub issues; staging, receiving, confirming, or discarding the
-#   release inbox draft for external builds; pruning stale binary-size caches)
-#   also runs only when `vars.FX_NEW_CI == 'true'`. The checks themselves still
-#   run during the shadow weeks.
+#   `47 */6 * * *` for macOS arm64 stale PGSO, and
+#   `17 0,4,6,8,10,12,14,16,18,20,22 * * *` for Linux arm64 stale PGSO, skipping
+#   02:xx because `7 2 * * *` already runs it) run only when
+#   `vars.FX_NEW_CI == 'true'`.
+# - Release dry-run jobs (`dry-run-*`) and their issue/inbox side effects stay
+#   gated on `vars.FX_NEW_RELEASE == 'true'` until the release switch removes
+#   `release-dry-run.yml`; manual `suite=release-dry-run` still runs the builds
+#   and checks without touching the issue or release inbox.
+# - Every other step or job that writes outside the run (opening, commenting
+#   on, or closing GitHub issues; pruning stale binary-size caches) runs only
+#   when `vars.FX_NEW_CI == 'true'`.
 name: Nightly
 
 on:
@@ -51,8 +53,8 @@ on:
     - cron: "17 1,4,19 * * *"
     # Stale-profile PGSO macOS arm64 (4x/day)
     - cron: "47 */6 * * *"
-    # Stale-profile PGSO Linux arm64 (12x/day)
-    - cron: "17 */2 * * *"
+    # Stale-profile PGSO Linux arm64 (11 sub-daily runs; skips 02:xx since 02:07 runs it)
+    - cron: "17 0,4,6,8,10,12,14,16,18,20,22 * * *"
   workflow_dispatch:
     inputs:
       suite:
@@ -1013,7 +1015,7 @@ jobs:
   pgso-stale-linux-arm64-decide:
     name: Decide whether this commit needs a stale PGSO check (Linux arm64)
     if: >-
-      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 */2 * * *' && vars.FX_NEW_CI == 'true'))) ||
+      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 0,4,6,8,10,12,14,16,18,20,22 * * *' && vars.FX_NEW_CI == 'true'))) ||
       (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'pgso-stale'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1267,8 +1269,8 @@ jobs:
   dry-run-select:
     name: Select the commit to build (release dry run)
     if: >-
-      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'release-dry-run' || inputs.external_builds))
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *' && vars.FX_NEW_RELEASE == 'true') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && vars.FX_NEW_RELEASE == 'true') || inputs.suite == 'release-dry-run' || inputs.external_builds))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1346,7 +1348,7 @@ jobs:
   dry-run-stage-external:
     name: Create the temporary upload draft
     needs: dry-run-select
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_CI == 'true'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_RELEASE == 'true'
     environment: dry-run-inbox
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1367,7 +1369,7 @@ jobs:
 
   dry-run-receive-linux-x86_64:
     needs: [dry-run-select, dry-run-stage-external]
-    if: needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_CI == 'true'
+    if: needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_RELEASE == 'true'
     permissions:
       contents: write
     uses: ./.github/workflows/receive-pgso.yml
@@ -1377,7 +1379,7 @@ jobs:
 
   dry-run-receive-macos-arm64:
     needs: [dry-run-select, dry-run-stage-external]
-    if: needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_CI == 'true'
+    if: needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_RELEASE == 'true'
     permissions:
       contents: write
     uses: ./.github/workflows/receive-pgso.yml
@@ -1607,7 +1609,7 @@ jobs:
 
   dry-run-confirm-external:
     name: Confirm all four dry-run results
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.external_builds && vars.FX_NEW_CI == 'true'
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.external_builds && vars.FX_NEW_RELEASE == 'true'
     needs:
       - dry-run-select
       - dry-run-build-linux-aarch64
@@ -1639,7 +1641,7 @@ jobs:
   dry-run-discard-staging:
     name: Remove the temporary upload draft
     needs: [dry-run-stage-external, dry-run-confirm-external]
-    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.external_builds && vars.FX_NEW_CI == 'true' && needs.dry-run-confirm-external.result == 'success'
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.external_builds && vars.FX_NEW_RELEASE == 'true' && needs.dry-run-confirm-external.result == 'success'
     environment: dry-run-inbox
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -1670,8 +1672,8 @@ jobs:
     # A manual external rehearsal does not describe the nightly builders.
     if: >-
       always() && github.ref == 'refs/heads/main' && !inputs.external_builds && (
-        (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-        (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'release-dry-run'))
+        (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *' && vars.FX_NEW_RELEASE == 'true') ||
+        (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && vars.FX_NEW_RELEASE == 'true') || inputs.suite == 'release-dry-run'))
       )
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1682,7 +1684,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Open, update, or close the dry run issue
-        if: vars.FX_NEW_CI == 'true'
+        if: vars.FX_NEW_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}

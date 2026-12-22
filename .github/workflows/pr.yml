@@ -3518,18 +3518,18 @@ jobs:
         with:
           fetch-depth: 0
 
-      # A pull request measures its merge commit against the merge commit's
-      # first parent, main as the merge has it (scripts/ci-diff-base.sh). The
-      # base the pull request recorded lags behind once main moves, and a
-      # delta from it would include main's own changes. A push to main
-      # compares the new main commit with the main commit before it.
+      # A pull request or merge queue commit measures its head against its
+      # diff base (scripts/ci-diff-base.sh): the merge commit's first parent
+      # on a pull request, or merge_group.base_sha on a merge queue entry. A
+      # push to main compares the new main commit with the main commit before
+      # it.
       - name: Name the base commit
         shell: bash
         env:
           PUSH_BEFORE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_EVENT_NAME" = merge_group ]; then
             base="$(scripts/ci-diff-base.sh)"
           else
             base="$PUSH_BEFORE"

@@ -31,7 +31,7 @@ from scripts.zig_imports import show_error
 
 REPOSITORY = "vercel-labs/fx"
 WEIGHTS = pathlib.Path(__file__).resolve().parents[1] / "tests" / "e2e" / "ci-shard-weights.json"
-SHARD_JOB = "E2E ("
+SHARD_JOB = re.compile(r"^E2E \(\d+/\d+\)$")
 GH_SECONDS = 120
 DEFAULT_RUNS = 5
 
@@ -170,8 +170,9 @@ def fetch(folder: pathlib.Path, count: int) -> None:
     """Saves the E2E shard logs of the newest `count` green pushes to main."""
     listed = json.loads(_gh("api", f"repos/{REPOSITORY}/actions/workflows/pr.yml/runs?branch=main&event=push&status=success&per_page={count}"))
     for run in listed["workflow_runs"][:count]:
-        jobs = json.loads(_gh("api", f"repos/{REPOSITORY}/actions/runs/{run['id']}/jobs?per_page=100&filter=latest"))["jobs"]
-        shards = [job for job in jobs if job["name"].startswith(SHARD_JOB) and job["conclusion"] == "success"]
+        pages = json.loads(_gh("api", "--paginate", "--slurp", f"repos/{REPOSITORY}/actions/runs/{run['id']}/jobs?per_page=100&filter=latest"))
+        jobs = [job for page in pages for job in page["jobs"]]
+        shards = [job for job in jobs if SHARD_JOB.fullmatch(job["name"]) and job["conclusion"] == "success"]
         target = folder / str(run["id"])
         target.mkdir(parents=True, exist_ok=True)
         for job in shards:

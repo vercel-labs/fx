@@ -3193,7 +3193,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "set -euo pipefail\nif [ \"$GITHUB_EVENT_NAME\" = pull_request ]; then\n  base=\"$(scripts/ci-diff-base.sh)\"\nelse\n  base=\"$PUSH_BEFORE\"\nfi\n[[ \"$base\" =~ ^[0-9a-f]{40}$ ]]\necho \"BASE_SHA=$base\" >> \"$GITHUB_ENV\""
+      "run": "set -euo pipefail\nif [ \"$GITHUB_EVENT_NAME\" = pull_request ] || [ \"$GITHUB_EVENT_NAME\" = merge_group ]; then\n  base=\"$(scripts/ci-diff-base.sh)\"\nelse\n  base=\"$PUSH_BEFORE\"\nfi\n[[ \"$base\" =~ ^[0-9a-f]{40}$ ]]\necho \"BASE_SHA=$base\" >> \"$GITHUB_ENV\""
     },
     {
       "job": "binary-size",

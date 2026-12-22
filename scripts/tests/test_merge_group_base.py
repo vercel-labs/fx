@@ -252,6 +252,32 @@ class MergeGroupBaseTests(unittest.TestCase):
                 self.assertRegex(script, r'(?m)^[ \t]*base="\$\(scripts/ci-diff-base\.sh\)"$')
                 self.assertNotRegex(re.sub(r"(?m)^[ \t]*#.*$", "", script), r"HEAD\^1")
 
+    def test_binary_size_name_the_base_commit_uses_ci_diff_base_on_merge_group(self) -> None:
+        queue = self.queue_two_pull_requests()
+        script = run_block((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"), "      - name: Name the base commit\n")
+        clone = self.root / "clone-binary-size"
+        subprocess.run(["git", "clone", "-q", "--branch", queue, self.origin, clone], check=True)
+        if (clone / "scripts").exists():
+            shutil.rmtree(clone / "scripts")
+        (clone / "scripts").symlink_to(REPO_ROOT / "scripts", target_is_directory=True)
+        event_path = clone / "event.json"
+        event_path.write_text(json.dumps({"merge_group": {"base_sha": self.base_sha}}), encoding="utf-8")
+        github_env = clone / "github-env"
+        github_env.write_text("", encoding="utf-8")
+        env = dict(os.environ)
+        env.update(
+            {
+                "GITHUB_EVENT_NAME": "merge_group",
+                "GITHUB_EVENT_PATH": str(event_path),
+                "GITHUB_ENV": str(github_env),
+                "PUSH_BEFORE": "",
+            }
+        )
+        result = subprocess.run(["bash", "-c", script], cwd=clone, env=env, capture_output=True, text=True)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn(f"BASE_SHA={self.base_sha}", github_env.read_text(encoding="utf-8").splitlines())
+        shutil.rmtree(clone)
+
 
 if __name__ == "__main__":
     unittest.main()
