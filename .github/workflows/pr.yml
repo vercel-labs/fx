@@ -22,13 +22,21 @@ on:
   push:
     branches: [main]
   merge_group:
-  # labeled/unlabeled rerun the plan for label-chosen groups (such as macos or
-  # ci:tla-mcp-call); edited reruns arch-v2's PR text check.
+  # Run on code changes and reopen only. PR text edits run in arch-v2-text.yml
+  # and plan-changing labels run via pr-label.yml so unrelated edits or labels
+  # never cancel a running run or post a skipped required CI check on the same
+  # commit.
   pull_request:
-    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+    types: [opened, synchronize, reopened]
+  workflow_call:
+    inputs:
+      label_trigger:
+        description: True when called from pr-label.yml after a plan-changing label event
+        type: boolean
+        default: false
 
 concurrency:
-  group: pr-${{ github.ref }}
+  group: ${{ inputs.label_trigger && format('pr-label-run-{0}', github.ref) || format('pr-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 permissions:

@@ -1836,9 +1836,15 @@ class WiringTests(unittest.TestCase):
 
     def test_the_workflow_runs_the_runner_on_every_open_pull_request(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
+        arch_text = (REPO_ROOT / ".github" / "workflows" / "arch-v2-text.yml").read_text(encoding="utf-8")
+        pr_label = (REPO_ROOT / ".github" / "workflows" / "pr-label.yml").read_text(encoding="utf-8")
         job = workflow.split("\n  arch-v2:\n", 1)[1].split("\n  macos-compile:\n", 1)[0]
         self.assertIn("    name: arch-v2\n", job)
-        self.assertIn("types: [opened, synchronize, reopened, edited, labeled, unlabeled]", workflow)
+        self.assertIn("types: [opened, synchronize, reopened]", workflow)
+        self.assertIn("types: [edited]", arch_text)
+        self.assertIn('python3 "$runner/ci/arch-v2/run.py" ci', arch_text)
+        self.assertIn("types: [labeled, unlabeled]", pr_label)
+        self.assertIn("uses: ./.github/workflows/pr.yml", pr_label)
         self.assertIn("if: github.event_name == 'pull_request' && github.event.pull_request.state == 'open'\n", job)
         self.assertIn('python3 "$runner/ci/arch-v2/run.py" ci', job)
         self.assertIn('--tree "$GITHUB_WORKSPACE"', job)
