@@ -1499,15 +1499,26 @@ pub const Runtime = struct {
     /// only noted approvals left for this owner to answer. While mail is on its
     /// way, or a child's approval is registered but not yet marked noted, it
     /// looks again every `handoff_recheck_ms`.
-    fn awaitPost(self: *Runtime, worker: *worker_runtime.WorkerRuntime) WaitOutcome {
+    fn awaitPost(
+        self: *Runtime,
+        worker: *worker_runtime.WorkerRuntime,
+        cancel: ?*const std.atomic.Value(bool),
+    ) WaitOutcome {
         const recheck: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(handoff_recheck_ms), .clock = .awake } };
+        const external_cancel = cancel != null and cancel != &worker.worker_cancel_requested;
         while (self.mailOnTheWay() or (self.onlyApprovalWaits() and !self.approvals.allPendingNoted(self.root_id))) {
+            if (cancel) |flag| if (flag.load(.seq_cst)) return .{ .wake = .stopped };
             if (worker.waitForPostOrNudgeTimeout(recheck)) |wake| return .{ .wake = wake };
         }
+        if (cancel) |flag| if (flag.load(.seq_cst)) return .{ .wake = .stopped };
         if (self.nothingCanArrive(worker)) return .quiet;
         if (self.onlyNotedApprovalsRemain(worker)) return .approvals_waiting;
         end_test_controls.noteWaitBlocking();
-        return .{ .wake = worker.waitForPostOrNudge() };
+        if (!external_cancel) return .{ .wake = worker.waitForPostOrNudge() };
+        while (true) {
+            if (cancel.?.load(.seq_cst)) return .{ .wake = .stopped };
+            if (worker.waitForPostOrNudgeTimeout(cancel_poll)) |wake| return .{ .wake = wake };
+        }
     }
 
     pub const TreeWake = enum { mail, quiet, stopped, approvals_unanswered };
@@ -3000,6 +3011,7 @@ pub const Runtime = struct {
     /// caller is stopped. Returns at once when nothing can still arrive.
     fn waitForMail(self: *Runtime, alloc: Allocator, options: ExecuteOptions) !ManagedExecutionResult {
         const worker = options.caller_worker orelse return self.refuse(alloc, .wait_unavailable);
+        if (options.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
         if (try self.holdForUserAnswer(options)) {
             debug_trace.eventf("mailbox", "wait_skipped", .{}, "agent={s} reason=user_answer_owed", .{self.ownerName()});
             return self.encodeManaged(alloc, .{ .ok = true, .result = answer_owed });
@@ -3021,7 +3033,7 @@ pub const Runtime = struct {
         defer roster_arena.deinit();
         const waited_for = try self.roster(roster_arena.allocator(), true);
         debug_trace.eventf("mailbox", "wait_begin", .{}, "agent={s}", .{self.ownerName()});
-        const wake = switch (self.awaitPost(worker)) {
+        const wake = switch (self.awaitPost(worker, options.cancel_flag)) {
             .quiet => {
                 debug_trace.eventf("mailbox", "wait_end", .{}, "agent={s} reason=quiet", .{self.ownerName()});
                 return self.encodeManaged(alloc, .{ .ok = true, .result = nothing_can_arrive, .subagents = waited_for });
@@ -3032,6 +3044,7 @@ pub const Runtime = struct {
             },
             .wake => |value| value,
         };
+        if (options.cancel_flag) |flag| if (flag.load(.seq_cst)) return error.Cancelled;
         // Mail joins the owner's running turn only where the host marks its
         // turns; elsewhere, as in ACP, it starts the next one, and the owner
         // must end this turn to read it (`tests/tla/subagent/MainMail.tla`
@@ -10312,6 +10325,98 @@ test "a wait that the restart's nudge ended says so even when the restart is put
 
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
+}
+
+fn runWaitWithCancel(
+    runtime: *Runtime,
+    arena: Allocator,
+    invocation_id: []const u8,
+    worker: *worker_runtime.WorkerRuntime,
+    cancel: *std.atomic.Value(bool),
+) !ManagedExecutionResult {
+    var request = try model_contract.validateRequest(std.testing.allocator, .wait);
+    defer request.deinit(std.testing.allocator);
+    return runtime.executeManaged(arena, &request, .{
+        .caller_id = runtime.root_id,
+        .invocation_id = invocation_id,
+        .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+        .cancel_flag = cancel,
+        .caller_worker = worker,
+    });
+}
+
+fn expectBlockedWaitCancelledByExternalFlag(nudge: bool) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", &worker);
+    try waitForRuns(&fixture, 1);
+    defer {
+        fixture.release.set(io_mod.getIo());
+        waitUntilQuiet(runtime) catch {};
+    }
+
+    const CancelWait = struct {
+        runtime: *Runtime,
+        worker: *worker_runtime.WorkerRuntime,
+        cancel: *std.atomic.Value(bool),
+        err: ?anyerror = null,
+        body: ?[]u8 = null,
+        done: std.Io.Event = .unset,
+
+        fn run(self: *@This()) void {
+            defer self.done.set(io_mod.getIo());
+            var wait_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer wait_arena.deinit();
+            if (runWaitWithCancel(self.runtime, wait_arena.allocator(), "call-2", self.worker, self.cancel)) |result| {
+                self.body = std.testing.allocator.dupe(u8, result.body) catch null;
+            } else |e| {
+                self.err = e;
+            }
+        }
+    };
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var waiting = CancelWait{
+        .runtime = runtime,
+        .worker = &worker,
+        .cancel = &cancel,
+    };
+    defer if (waiting.body) |b| alloc.free(b);
+    WaitBlocking.arm();
+    defer WaitBlocking.disarm();
+    var thread = try TestThread.start(.with(&worker, worker_runtime.WorkerRuntime.requestCancel), CancelWait.run, .{&waiting});
+    defer thread.end();
+    WaitBlocking.blocked.waitTimeout(io_mod.getIo(), test_wait_limit) catch return waitRanOut(error.WaitNeverBlocked, "the wait was about to block");
+    cancel.store(true, .seq_cst);
+    if (nudge) worker.nudgeWaiter();
+    waiting.done.waitTimeout(io_mod.getIo(), test_wait_limit) catch return waitRanOut(error.WaitIgnoredCancel, "wait to return after external cancel_flag was set");
+    thread.join();
+    if (waiting.body) |b| std.debug.print("wait returned body instead of Cancelled: {s}\n", .{b});
+    try std.testing.expectEqual(@as(?anyerror, error.Cancelled), waiting.err);
+    try std.testing.expect(!worker.worker_cancel_requested.load(.seq_cst));
+    try std.testing.expectError(error.Cancelled, runWaitWithCancel(runtime, arena, "call-3", &worker, &cancel));
+}
+
+test "wait returns error.Cancelled when an external cancel_flag is set without waking worker" {
+    try expectBlockedWaitCancelledByExternalFlag(false);
+}
+
+test "wait returns error.Cancelled when nudgeWaiter follows an external cancel_flag" {
+    try expectBlockedWaitCancelledByExternalFlag(true);
 }
 
 /// A report sink that keeps each report in a hand-off until the test gives
