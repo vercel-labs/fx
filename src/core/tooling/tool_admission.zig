@@ -4264,18 +4264,20 @@ pub fn commandStateKeyForContext(
     );
 }
 
-/// `command` keyed by the command text alone, with no profile: how fx keyed a
-/// captured run in a clean or user profile before saved rules named the
-/// profile, and the key a remembered deny saves under now, so it refuses the
-/// command in every profile (`PreparedPermissionStateAction.deny_key`). Null
-/// when the run's key never named a profile. A rule under this key cannot tell
-/// which profile it was given for, so only its deny decides (`RULES.md` R3.5).
+/// `command` keyed by the command text alone, as a captured run with no
+/// profile or shell: how fx keyed a captured run in a clean or user profile
+/// before saved rules named the profile, and the key a remembered deny saves
+/// under now, for a captured run and for a terminal run alike, so it refuses
+/// the command in every profile, with any shell, captured or in a terminal
+/// (`PreparedPermissionStateAction.deny_key`). Null when the run's key never
+/// named a profile or shell. A rule under this key cannot tell which profile,
+/// shell, or mode it was given for, so only its deny decides (`RULES.md` R3.5).
 fn unprofiledCommandContext(command: command_admission.CommandContext) ?command_admission.CommandContext {
-    if (command.execution_mode != .captured) return null;
     return switch (command.environment) {
         .clean, .user => blk: {
             var unprofiled = command;
             unprofiled.environment = .legacy;
+            unprofiled.execution_mode = .captured;
             break :blk unprofiled;
         },
         .legacy, .workspace_clean => null,
@@ -4552,10 +4554,11 @@ fn commandPermissionIdentityForContext(
 
 pub const PreparedPermissionStateAction = struct {
     key: session_permission_state.RuleKey,
-    /// The key a remembered deny saves under. For a captured command run in a
-    /// clean or user profile it names no profile, so the deny refuses the
-    /// command in every profile and with any login shell (`savedCommandDeny`);
-    /// an allow stays bound to the profile it was given for.
+    /// The key a remembered deny saves under. For a command run in a clean or
+    /// user profile, captured or in a terminal, it names no profile, shell, or
+    /// mode, so the deny refuses the command in every profile, with any shell,
+    /// and in both modes (`savedCommandDeny`); an allow stays bound to the
+    /// profile, shell, and mode it was given for.
     deny_key: session_permission_state.RuleKey,
     display_identity: []const u8,
 
@@ -10764,6 +10767,90 @@ test "a remembered command deny refuses the command in every shell profile" {
         };
     }
     try std.testing.expectEqual(@as(usize, 0), recording.calls);
+}
+
+test "a remembered command deny refuses the command run in a terminal too, in any shell, and a terminal deny refuses a normal run" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    var recording = RecordingPrompter{};
+    input.permission_prompter = recording.prompter();
+    const call = struct {
+        fn of(id: []const u8, arguments_json: []const u8) ToolCall {
+            return .{ .id = id, .name = "shell", .arguments_json = arguments_json };
+        }
+    }.of;
+    const captured_user = call("captured-user", "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"profile\":\"user\"}");
+    const captured_clean = call("captured-clean", "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"profile\":\"clean\"}");
+    const tty_default = call("tty-default", "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"tty\":true}");
+    const tty_clean = call("tty-clean", "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"tty\":true,\"profile\":\"clean\"}");
+    const tty_bash = call("tty-bash", "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/bash\"}}");
+    const tty_zsh = call("tty-zsh", "{\"action\":\"run\",\"command\":\"touch denied.txt\",\"tty\":true,\"shell\":{\"kind\":\"executable\",\"path\":\"/bin/zsh\"}}");
+    for ([_]ToolCall{ captured_user, tty_bash, tty_zsh }) |probe| {
+        _ = runCommandContext(input, arena, probe) catch |err| switch (err) {
+            error.MissingLoginShell, error.UnsupportedShell => return error.SkipZigTest,
+            else => return err,
+        };
+    }
+    const saved = struct {
+        fn state(state_alloc: Allocator, key: session_permission_state.RuleKey, decision: session_permission_state.Decision) !session_permission_state.State {
+            var empty: session_permission_state.State = .{};
+            defer empty.deinit(state_alloc);
+            var applied = try session_permission_state.apply(state_alloc, empty, .{ .set = .{
+                .key = key,
+                .display_identity = "touch denied.txt",
+                .decision = decision,
+                .expected_generation = null,
+            } });
+            return applied.takeApplied() orelse error.TestExpectedAppliedState;
+        }
+    };
+
+    // A deny remembered for a normal run and one remembered for a terminal run save under one key.
+    const captured_deny = (try preparePermissionStateAction(input, arena, captured_user)).keyFor(.deny);
+    const tty_deny = (try preparePermissionStateAction(input, arena, tty_bash)).keyFor(.deny);
+    try std.testing.expectEqualStrings(captured_deny.canonical, tty_deny.canonical);
+    try std.testing.expectEqualSlices(u8, &captured_deny.digest, &tty_deny.digest);
+
+    // A deny remembered for a normal run, and one remembered for a terminal run in one shell, each refuse the
+    // command in both modes and in every shell, with no prompt.
+    for ([_]ToolCall{ captured_user, tty_bash }) |remembered| {
+        const prepared = try preparePermissionStateAction(input, arena, remembered);
+        var state = try saved.state(alloc, prepared.keyFor(.deny), .deny);
+        defer state.deinit(alloc);
+        input.session_permission_state = &state;
+        for ([_]ToolCall{ captured_user, captured_clean, tty_default, tty_clean, tty_bash, tty_zsh }) |attempt| {
+            const outcome = try requestPermissionOutcome(input, arena, attempt, .ask, &.{});
+            std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision) catch |err| {
+                std.debug.print("remembered {s} attempt {s}\n", .{ remembered.id, attempt.id });
+                return err;
+            };
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+
+    // An allow stays bound to the mode and shell it was given for.
+    {
+        const prepared = try preparePermissionStateAction(input, arena, tty_bash);
+        var state = try saved.state(alloc, prepared.keyFor(.allow), .allow);
+        defer state.deinit(alloc);
+        input.session_permission_state = &state;
+        const exact = try requestPermissionOutcome(input, arena, tty_bash, .ask, &.{});
+        try std.testing.expectEqual(ToolPermissionDecision.once, exact.decision);
+        try std.testing.expectEqual(@as(usize, 0), recording.calls);
+        for ([_]ToolCall{ tty_zsh, captured_user }) |attempt| {
+            const before = recording.calls;
+            _ = try requestPermissionOutcome(input, arena, attempt, .ask, &.{});
+            std.testing.expect(recording.calls != before) catch |err| {
+                std.debug.print("allow approved {s}\n", .{attempt.id});
+                return err;
+            };
+        }
+    }
 }
 
 test "hook allow approves a shell call once with no prompt" {
