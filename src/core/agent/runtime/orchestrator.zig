@@ -8646,6 +8646,17 @@ fn waitForUser(
         send = try request_recovery.failed(.{ .kind = .too_long });
     };
     if (send != null) return .resend;
+    // Dekker with `continueSignInWaiters`: `request_recovery.failed` above
+    // already published `recovery_sign_in_waiting = true` before this read. If
+    // another instance's sign-in persisted a new login and cleared
+    // `saved_token_digest` right before we entered sign-in wait, take it now
+    // instead of waiting `sign_in_check_ms` or leaving a second sign-in open.
+    if (kind == .sign_in) if (request_recovery.sign_in_renewed) |renewed| if (renewed.check(renewed.ctx)) {
+        if (try request_recovery.userContinue() != null) {
+            if (deps.stored_sign_in_resumed) |resumed| resumed(deps.ctx);
+            return .resend;
+        }
+    };
     if (kind == .quota) if (deps.ask_out_of_credits) |ask| {
         const choice = try ask(deps.ctx);
         debug_trace.logf("recovery", "out of credits choice={s}", .{@tagName(choice)});
