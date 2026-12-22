@@ -1649,6 +1649,20 @@ pub fn awakeMilliTimestamp() i64 {
     return @intCast(@divFloor(ts.nanoseconds, 1_000_000));
 }
 
+/// Milliseconds on the monotonic boot clock, which keeps advancing while the
+/// machine sleeps (mapped to monotonic on WASI), held at the ends of `i64`.
+/// Use for intervals, cooldowns, and deadlines that must survive wall-clock
+/// jumps and system sleep.
+pub noinline fn bootMilliTimestamp() i64 {
+    return fileTimeMs(std.Io.Timestamp.now(getIo(), .boot));
+}
+
+test "bootMilliTimestamp is monotonic" {
+    const first = bootMilliTimestamp();
+    const second = bootMilliTimestamp();
+    try std.testing.expect(second >= first);
+}
+
 pub fn writeFileAtomic(alloc: std.mem.Allocator, path: []const u8, text: []const u8) !void {
     e2eFailIfDurableMutationAttempted();
     const maybe_existing_permissions = existingFilePermissions(path);

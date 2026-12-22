@@ -655,7 +655,7 @@ const App = struct {
     /// start of a reply, such as a lone Esc, go back to input.
     fn endHeldTerminalReplies(self: *Self) !void {
         self.noteOwnBackground();
-        InputAppRuntime.pollThemeMonitor(self, io_mod.milliTimestamp());
+        InputAppRuntime.pollThemeMonitor(self, io_mod.bootMilliTimestamp());
         const probe = &self.terminal_input_runtime.native_clear_probe;
         if (probe.active() or probe.awaitingLateResponse()) try self.collectNativeClearProbeFacts();
     }
@@ -2040,9 +2040,10 @@ const App = struct {
         defer self.program_status.invalidate();
         defer AgentsAppRuntime.invalidateSubagentStatus(self);
         try SessionAppRuntime.suspendToJobControl(self, footer_rows);
-        // The suspend restore turned theme notifications off, and the theme
-        // may have changed while fx was stopped.
-        self.terminal_input_runtime.terminal_theme_monitor.requestRearm();
+        // The suspend restore turned theme notifications and focus reporting
+        // off, and the theme may have changed while fx was stopped.
+        self.noteOwnBackground();
+        self.terminal_input_runtime.terminal_theme_monitor.noteResume();
     }
 
     pub fn ensurePromptCredential(self: *App, agent: *agents.Agent) !bool {
@@ -4654,10 +4655,24 @@ const App = struct {
         self.terminal_input_runtime.terminal_theme_monitor.noteOwnBackground(own_background);
     }
 
+    pub fn decisionOrAuthSurfaceVisible(self: *App) bool {
+        return InputAppRuntime.decisionOrAuthSurfaceVisible(self);
+    }
+
+    pub fn requestThemeManualRefresh(self: *App) void {
+        self.noteOwnBackground();
+        self.terminal_input_runtime.terminal_theme_monitor.requestManualRefresh();
+    }
+
+    pub fn notePromptSubmittedForTheme(self: *App) void {
+        self.terminal_input_runtime.terminal_theme_monitor.notePromptSubmitted(io_mod.bootMilliTimestamp());
+    }
+
     fn collectThemeFacts(self: *App) !void {
+        const boot_now_ms = io_mod.bootMilliTimestamp();
         const now_ms = io_mod.milliTimestamp();
         self.noteOwnBackground();
-        InputAppRuntime.pollThemeMonitor(self, now_ms);
+        InputAppRuntime.pollThemeMonitor(self, boot_now_ms);
         if (!self.sessionPickerOpenHoldsTheme()) {
             // The theme `/theme` chose during the hold, first, so the check
             // of the settings it saved finds it showing.
@@ -4667,66 +4682,29 @@ const App = struct {
             app_theme_runtime.Runtime(App).collect(self, now_ms);
         }
 
-        // A configured light|dark pin (FX_THEME or the settings "theme" key)
-        // locks the variant; keep owning protocol bytes (monitor started) but
-        // never query or apply live theme updates. Custom theme files stay
-        // live: updates re-resolve the theme pair.
+        const monitor = &self.terminal_input_runtime.terminal_theme_monitor;
+        // A configured light|dark|off pin locks the variant; keep owning
+        // protocol bytes and still plan so a deferred focus-reporting disable
+        // drains once a write hold ends, while discarding settled updates.
         if (ui_render.themeInputLocked()) {
-            _ = self.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate();
-            return;
-        }
-
-        if (self.sessionPickerOpenHoldsTheme()) {
-            self.terminal_input_runtime.terminal_theme_monitor.holdSettledUpdate("session_picker_open");
-        } else if (self.terminal_input_runtime.terminal_theme_monitor.takeSettledUpdate()) |update| {
+            monitor.notePinned(true);
+            _ = monitor.takeSettledUpdate();
+        } else if (self.sessionPickerOpenHoldsTheme()) {
+            monitor.holdSettledUpdate("session_picker_open");
+        } else if (monitor.takeSettledUpdate()) |update| {
             debug_trace.logf("theme", "theme_update_settled light={s} rgb={s}", .{
                 if (update.light) "true" else "false",
                 if (update.rgb == null) "fallback" else "terminal",
             });
             try RenderAppRuntime.applyThemeUpdateWithOrigin(self, update.light, update.rgb, update.from_launch_probe);
         }
-        if (RenderAppRuntime.themeWritesHeld(self)) return;
+
         // Defer terminal queries that elicit control-string replies (OSC 11)
-        // while a decision or auth surface is visible; `theme_dirty` coalesces
-        // updates and sends once when the surface closes (R1.8, R4.1).
-        if (InputAppRuntime.decisionOrAuthSurfaceVisible(self)) return;
-        if (self.terminal_input_runtime.terminal_theme_monitor.takeHeldSchemeRequest()) {
-            // What a switch held during a paste or the probe, sent before the
-            // read it left here, so the read's guess waits for the report.
-            debug_trace.logf("theme", "theme_held_writes_sent", .{});
-            self.terminal.enableThemeNotifications() catch |err| {
-                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
-            };
-            self.terminal.requestThemeColorScheme() catch |err| {
-                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
-            };
-        }
-        if (self.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now_ms)) |request| {
-            debug_trace.logf("theme", "theme_query_requested kind={s}", .{@tagName(request)});
-            const query_result = switch (request) {
-                .response_fence => self.terminal.requestThemeResponseFence(),
-                .background => self.terminal.requestThemeBackground(),
-            };
-            if (query_result) |_| {
-                self.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
-            } else |err| {
-                self.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
-                self.terminal_input_runtime.terminal_theme_monitor.failQuery(now_ms);
-                debug_trace.logf("theme", "theme_query_failed kind={s} err={s}", .{
-                    @tagName(request),
-                    @errorName(err),
-                });
-            }
-        }
-        if (self.terminal_input_runtime.terminal_theme_monitor.takeRearmRequest(now_ms)) {
-            debug_trace.logf("theme", "theme_notifications_rearmed", .{});
-            self.terminal.enableThemeNotifications() catch |err| {
-                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
-            };
-            self.terminal.requestThemeColorScheme() catch |err| {
-                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
-            };
-        }
+        // while a write hold or decision/auth surface is visible; `Monitor`
+        // preserves pending intent and sends once clear (R1.8, R3.8, R4.1).
+        const writes_held = RenderAppRuntime.themeWritesHeld(self) or InputAppRuntime.decisionOrAuthSurfaceVisible(self);
+        const action = monitor.plan(boot_now_ms, .{ .writes_held = writes_held });
+        app_theme_runtime.Runtime(App).executeAction(self, action, boot_now_ms);
     }
 
     fn collectBracketedPasteFacts(self: *App) void {
@@ -5526,22 +5504,23 @@ const App = struct {
     }
 
     fn handleThemeMonitorByte(self: *App, byte: u8) !void {
-        const now_ms = io_mod.milliTimestamp();
+        const boot_now_ms = io_mod.bootMilliTimestamp();
+        const wall_now_ms = io_mod.milliTimestamp();
         const monitor = &self.terminal_input_runtime.terminal_theme_monitor;
         if (comptime !host_target.is_wasm) {
             monitor.expectClipboardReply(self.terminal_input_runtime.terminal_clipboard_reader.pending());
         }
         self.noteOwnBackground();
-        switch (monitor.feed(byte, now_ms)) {
+        switch (monitor.feed(byte, boot_now_ms)) {
             .pending, .consumed => {
                 if (monitor.takeResponseFence()) self.noteLaunchCursorFence();
             },
             // The WebAssembly hosts never ask for the clipboard.
             .clipboard_packet => if (comptime !host_target.is_wasm) {
-                self.terminal_input_runtime.terminal_clipboard_reader.beginPacket(self.alloc, now_ms);
+                self.terminal_input_runtime.terminal_clipboard_reader.beginPacket(self.alloc, wall_now_ms);
             },
             .clipboard_mode => |support| if (comptime !host_target.is_wasm) {
-                self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, now_ms);
+                self.terminal_input_runtime.terminal_clipboard_reader.noteModeReport(self.alloc, support, wall_now_ms);
             },
             .image_support => |draws| if (comptime experiment_build.included) {
                 debug_trace.logf("terminal", "image query answered draws={}", .{draws});
@@ -5550,7 +5529,7 @@ const App = struct {
             .forward => |forwarded| {
                 const batch = forwarded.slice();
                 if (batch.len > 0 and batch[0] != 0x1b) {
-                    InputAppRuntime.adoptAbandonedControlString(self, now_ms);
+                    InputAppRuntime.adoptAbandonedControlString(self, wall_now_ms);
                 }
                 for (batch, 0..) |forwarded_byte, index| {
                     try self.handleAfterThemeMonitorByte(forwarded_byte);
@@ -5561,7 +5540,7 @@ const App = struct {
                 }
             },
         }
-        InputAppRuntime.adoptAbandonedControlString(self, now_ms);
+        InputAppRuntime.adoptAbandonedControlString(self, wall_now_ms);
     }
 
     pub fn loopHandleByte(ctx: *anyopaque, byte: u8) !void {
@@ -5613,15 +5592,18 @@ const App = struct {
             }
         }
 
+        const paste_after_end = InputAppRuntime.terminalPasteAfterEndMarker(self);
         switch (ui_input.terminalInputOwner(
             &self.terminal_input_runtime.terminal_theme_monitor,
             InputAppRuntime.terminalPasteActive(self),
+            paste_after_end,
         )) {
             .theme_monitor => {
                 try self.handleThemeMonitorByte(byte);
                 return;
             },
             .paste => {
+                if (!paste_after_end) self.terminal_input_runtime.terminal_theme_monitor.notePasteBodyByte();
                 const routed = try self.routeActivePasteTransportByte(byte);
                 std.debug.assert(routed);
                 return;
@@ -6502,7 +6484,7 @@ test "inside tmux, a report read right after a frame set fx's background is drop
     monitor.start();
     monitor.report_follows_background = true;
     for ("\x1b[?997;1n") |byte| try app.handleThemeMonitorByte(byte);
-    try std.testing.expect(monitor.takeQueryRequest(io_mod.milliTimestamp()) == null);
+    try std.testing.expect(monitor.plan(io_mod.bootMilliTimestamp(), .{}).probe == .none);
     try std.testing.expect(monitor.takeSettledUpdate() == null);
 }
 
@@ -6830,8 +6812,6 @@ test "a switch held by a paste or the probe reads the terminal's background befo
             .probe => _ = probe.settle(),
         }
         try app.collectThemeFacts();
-        for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
-        try app.collectThemeFacts();
         try flushFrameForTest(&app);
         // The query is out, and only then may a frame give the terminal
         // holly's color: the terminal answers in order.
@@ -6904,8 +6884,8 @@ test "a frame during a paste or the probe keeps the terminal's background, and t
         app.shell.render_requests.request(.first_frame);
         try flushFrameForTest(&app);
 
-        // A switch held by a paste, whose read the loop starts once the
-        // paste ends: its fence goes out.
+        // A switch held by a paste, whose combined read goes out once the
+        // paste ends.
         app.input_runtime.paste.begin(.composer, 1024);
         try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
         try app.collectThemeFacts();
@@ -6920,7 +6900,7 @@ test "a frame during a paste or the probe keeps the terminal's background, and t
             .paste => app.input_runtime.paste.begin(.composer, 1024),
             .probe => try probe.begin(alloc, 1, 'x'),
         }
-        monitor.poll(io_mod.milliTimestamp() + 60_000);
+        monitor.poll(io_mod.bootMilliTimestamp() + 60_000);
         try app.collectThemeFacts();
         try flushFrameForTest(&app);
         var buffer: [64 * 1024]u8 = undefined;
@@ -7218,11 +7198,12 @@ test "the /new scrollback handoff keeps the terminal's background while a switch
     try std.testing.expectEqualStrings("holly-dark", shared_theme.current().name);
     try flushFrameForTest(&app);
     app.input_runtime.paste.resetWithTrace(.session_reset);
-    // The paste ends, and the loop writes the read's fence.
-    try app.collectThemeFacts();
-    try std.testing.expect(monitor.query_state == .awaiting_response_fence);
+    // The paste ends; before the loop's next pass emits the 1-step probe, the
+    // read still owes the terminal's background.
+    try std.testing.expect(monitor.probe == .idle);
+    try std.testing.expect(monitor.keepsTerminalBackground());
 
-    // The pasted /new runs before the fence answers, and its handoff writes
+    // The pasted /new runs before the probe goes out, and its handoff writes
     // a frame that keeps the background the terminal has.
     var buffer: [64 * 1024]u8 = undefined;
     const before_new = try written_file.readPositionalAll(io, &buffer, 0);
@@ -7231,10 +7212,10 @@ test "the /new scrollback handoff keeps the terminal's background while a switch
     try std.testing.expect(try written_file.readPositionalAll(io, &buffer, 0) > before_new);
     try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
 
-    // The fence answers, and the query goes out before any frame gives the
-    // terminal holly's color.
-    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    // The combined query goes out before any frame gives the terminal holly's
+    // color.
     try app.collectThemeFacts();
+    try std.testing.expect(monitor.probe == .awaiting_fence);
     try flushFrameForTest(&app);
     const written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
     const query_at = std.mem.find(u8, written, ui_terminal.theme_background_query_with_fence) orelse return error.TestExpectedBackgroundQuery;
@@ -7309,9 +7290,6 @@ test "a loop pass that gives the background back keeps it for the owed read when
     // A dark terminal answers the read of a switch to holly-dark, and fx
     // gives it holly's background.
     try tmp.dir.writeFile(io, .{ .sub_path = ".fx/settings.json", .data = "{\"theme\":\"holly-dark\"}" });
-    try app.collectThemeFacts();
-    try app.collectThemeFacts();
-    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
     try app.collectThemeFacts();
     for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
     try app.collectThemeFacts();
@@ -7421,19 +7399,98 @@ test "a /new handoff that is the first frame to keep the terminal's background o
     try app.collectThemeFacts();
     try std.testing.expectEqualStrings("holly-dark", shared_theme.current().name);
     app.input_runtime.paste.resetWithTrace(.session_reset);
-    try app.collectThemeFacts();
-    try std.testing.expect(monitor.query_state == .awaiting_response_fence);
+    try std.testing.expect(monitor.probe == .idle);
+    try std.testing.expect(monitor.keepsTerminalBackground());
     try std.testing.expect(!monitor.background_kept);
 
     try app.newSession(app.screenAgent());
     try std.testing.expectEqual(@as(?u24, null), app.shell.shadow_vt.?.default_background);
 
-    // The fence answers and the query goes out: the read no longer needs the
-    // terminal's background, so fx owes it the theme's.
-    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    // The combined query goes out: the read no longer needs the terminal's
+    // background, so fx owes it the theme's.
     try app.collectThemeFacts();
+    try std.testing.expect(monitor.probe == .awaiting_fence);
     try std.testing.expect(!monitor.keepsTerminalBackground());
     try std.testing.expect(monitor.takeBackgroundRelease());
+}
+
+test "deferred focus-reporting disable drains when pinned during a write hold and then unheld" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    shared_theme.setSource(null, .none);
+    ui_render.initTheme(false, null);
+
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    monitor.start();
+    monitor.configure(.{ .report_follows_background = false, .fallback_allowed = true });
+    monitor.noteLaunchBackgroundQuerySent(null, io_mod.bootMilliTimestamp());
+    monitor.holdSchemeRequest();
+    // OSC 11 + DA1 closes the launch probe with OSC 11 supported; the next pass
+    // drains the held scheme request as a DA1-fenced `.scheme` probe.
+    for ("\x1b]11;rgb:0000/0000/0000\x07\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    // Bare DA1 marks mode 2031 unsupported while OSC 11 stays supported, so
+    // the next pass enables DEC mode 1004 focus reporting.
+    for ("\x1b[?1;2c") |byte| try app.handleThemeMonitorByte(byte);
+    try app.collectThemeFacts();
+    try std.testing.expect(monitor.focus_reporting_enabled);
+    var buffer: [64 * 1024]u8 = undefined;
+    var written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, ui_terminal.focus_reporting_enable_sequence));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, written, ui_terminal.focus_reporting_disable_sequence));
+
+    // Pin while a paste write hold is active: zero focus-disable bytes go out.
+    app.input_runtime.paste.begin(.composer, 1024);
+    _ = try app.applyThemeSetting("off");
+    try std.testing.expect(monitor.pinned);
+    try app.collectThemeFacts();
+    try std.testing.expect(monitor.focus_reporting_enabled);
+    written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, written, ui_terminal.focus_reporting_disable_sequence));
+
+    // Once the hold ends, collectThemeFacts still plans while pinned and drains
+    // the deferred disable sequence exactly once.
+    app.input_runtime.paste.resetWithTrace(.session_reset);
+    try app.collectThemeFacts();
+    try app.collectThemeFacts();
+    try std.testing.expect(!monitor.focus_reporting_enabled);
+    written = buffer[0..try written_file.readPositionalAll(io, &buffer, 0)];
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, written, ui_terminal.focus_reporting_disable_sequence));
 }
 
 test "poll timeout stays active 8 ms while session picker loads" {

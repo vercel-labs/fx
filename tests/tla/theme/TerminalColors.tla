@@ -80,13 +80,19 @@ CONSTANTS
                      \* report, which no design here can tell apart (open)
     Kinds,           \* the terminals to check: "app" reports its own appearance, as
                      \* the fx app's Ghostty does; "tmux" derives every report from
-                     \* the pane's background, which fx's OSC 11 changes
+                     \* the pane's background, which fx's OSC 11 changes; "poll"
+                     \* ignores DEC 2031 and uses OSC 11 polling with DEC 1004 focus
+                     \* reporting, as Terminal.app does
     Faults,          \* allow kill -9, suspend, fx's own RIS, and a query the terminal
                      \* never answers
     PreviewOn,       \* the /theme list shows the highlighted theme on screen before a choice
     PreviewEndRestores, \* the end of a preview gives the screen the setting's theme again
     SwitchRead,      \* "now": a switch out of a pin writes its background query before
                      \* its frame; "deferred": the loop asks after the frame
+    RestoreModesOnRis, \* a RIS frame re-enables focus reporting inside the same write
+    DisableFocusOnExit, \* every controlled exit and suspend writes DEC 1004l
+    ResetWorks,      \* OSC 111 resets the terminal's background (TRUE for BEL; FALSE models
+                     \* Terminal.app ignoring ST-terminated OSC 111)
     MaxSwitches, MaxFlips, MaxRearms
 
 Colors == {"c1", "c2"}
@@ -128,10 +134,14 @@ VARIABLES
                  \* started: "none", "dark", or "light"
     read_due,    \* a "deferred" switch left its read to the loop
     early,       \* a guess settled while the terminal could still answer
+    focus_on,    \* fx expects DEC 1004 focus reporting to be enabled (poll kind only)
+    term_focus,  \* the terminal currently has DEC 1004 focus reporting enabled
     switches, flips, rearms, faults
 
+focus_vars == <<focus_on, term_focus>>
+
 vars == <<kind, was_owned, notif_echo, fx, name, preview, want, shadow, term_bg, term_light, toTerm, toFx,
-          noted_known, noted_light, noted_bg, notif, lost, guess, read_due, early, switches, flips,
+          noted_known, noted_light, noted_bg, notif, lost, guess, read_due, early, focus_vars, switches, flips,
           rearms, faults>>
 
 Owned == shadow # "none"
@@ -162,8 +172,9 @@ TypeOK ==
     /\ noted_bg \in Colors \cup {"own", "unknown"}
     /\ notif \in {"none", "dark", "light"}
     /\ lost \in 0..2
-    /\ kind \in {"app", "tmux"} /\ was_owned \in BOOLEAN /\ notif_echo \in BOOLEAN
+    /\ kind \in {"app", "tmux", "poll"} /\ was_owned \in BOOLEAN /\ notif_echo \in BOOLEAN
     /\ guess \in {"none", "dark", "light"} /\ read_due \in BOOLEAN /\ early \in BOOLEAN
+    /\ focus_on \in BOOLEAN /\ term_focus \in BOOLEAN
 
 Init ==
     /\ kind \in Kinds
@@ -172,6 +183,8 @@ Init ==
     /\ fx = "running"
     /\ term_light \in BOOLEAN
     /\ term_bg = "own"
+    /\ focus_on = (kind = "poll")
+    /\ term_focus = (kind = "poll")
     \* The startup probe runs before fx writes any color, so it reads the
     \* terminal's own background (theme_detection.zig detectTheme).
     /\ noted_known \in (IF StartUnknown THEN BOOLEAN ELSE {TRUE})
@@ -205,11 +218,12 @@ ReadOnSwitch ==
     /\ IF SwitchRead = "now"
          THEN /\ was_owned' = Owned
               /\ read_due' = FALSE
-              /\ toTerm' = (IF Owned THEN toTerm ELSE Append(toTerm, Query))
-                               \o <<Msg("scheme_query", "none", FALSE)>>
+              /\ toTerm' = toTerm
+                               \o (IF DropsReports THEN <<>> ELSE <<Msg("scheme_query", "none", FALSE)>>)
+                               \o (IF Owned THEN <<>> ELSE <<Query>>)
          ELSE /\ was_owned' = was_owned
               /\ read_due' = TRUE
-              /\ toTerm' = Append(toTerm, Msg("scheme_query", "none", FALSE))
+              /\ toTerm' = IF DropsReports THEN toTerm ELSE Append(toTerm, Msg("scheme_query", "none", FALSE))
 
 Switch(n) ==
     /\ fx = "running" /\ switches < MaxSwitches
@@ -219,7 +233,7 @@ Switch(n) ==
     /\ switches' = switches + 1
     /\ IF LeavesPin THEN ReadOnSwitch ELSE UNCHANGED <<was_owned, toTerm, guess, read_due>>
     /\ UNCHANGED <<lost, kind, notif_echo, fx, shadow, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, flips, rearms, faults, early>>
+                   noted_known, noted_light, noted_bg, notif, flips, rearms, faults, early, focus_vars>>
 
 \* The /theme list shows theme n on screen without choosing it: frames give
 \* the terminal n's background, fx reads nothing from the terminal, and the
@@ -231,7 +245,7 @@ Preview(n) ==
     /\ want' = Resolve(n, GuessLight)
     /\ switches' = switches + 1
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, shadow, term_bg, term_light, toTerm, toFx,
-                   noted_known, noted_light, noted_bg, notif, flips, rearms, faults, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, flips, rearms, faults, guess, read_due, early, focus_vars>>
 
 \* Esc, an edit that hides the list, or a move back to the theme in use: the
 \* screen shows the setting's theme again (stopShowing).
@@ -240,7 +254,7 @@ EndPreview ==
     /\ preview' = "none"
     /\ want' = IF PreviewEndRestores THEN Resolve(name, GuessLight) ELSE want
     /\ UNCHANGED <<lost, kind, was_owned, notif_echo, fx, name, shadow, term_bg, term_light, toTerm, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early, focus_vars>>
 
 \* A frame gives the terminal what the theme wants when the shadow says it
 \* has another. A frame cut before the color is the same as no frame: the
@@ -252,7 +266,7 @@ Frame ==
          ELSE toTerm' = Append(toTerm, Msg("set", want, FALSE))
     /\ shadow' = want
     /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early, focus_vars>>
 
 \* fx looks at the shadow before it asks the terminal anything
 \* (main.zig collectThemeFacts). When its background is gone, it reads the
@@ -262,7 +276,7 @@ Observe ==
     /\ was_owned' = Owned
     /\ toTerm' = IF was_owned /\ ReadOnRelease THEN Append(toTerm, Msg("query", "none", FALSE)) ELSE toTerm
     /\ UNCHANGED <<preview, lost, kind, notif_echo, fx, name, want, shadow, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early, focus_vars>>
 
 \* fx learned the terminal's mode: the shown theme follows it.
 Settle(light, bg) ==
@@ -285,27 +299,27 @@ FxReadScheme ==
                 /\ toTerm' = toTerm
                 /\ UNCHANGED <<preview, lost, kind, was_owned, fx, name, want, shadow, term_bg, term_light,
                                noted_known, noted_light, noted_bg, switches, flips, rearms,
-                               faults, guess, read_due, early>>
+                               faults, guess, read_due, early, focus_vars>>
            [] DropsReports ->
                 \* tmux read fx's own color for this report, so it changes nothing.
                 /\ toTerm' = toTerm
                 /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
                                term_light, noted_known, noted_light, noted_bg, notif, switches,
-                               flips, rearms, faults, guess, read_due, early>>
+                               flips, rearms, faults, guess, read_due, early, focus_vars>>
            [] Owned /\ ~QueryWhileOwned ->
                 \* The terminal would answer with fx's own color, so fx takes
                 \* the report's mode and asks nothing.
                 /\ Settle(r.light, IF r.v \in Colors THEN r.v ELSE noted_bg)
                 /\ toTerm' = toTerm
                 /\ UNCHANGED <<preview, lost, kind, was_owned, fx, name, shadow, term_bg, term_light, switches,
-                               flips, rearms, faults, read_due, early>>
+                               flips, rearms, faults, read_due, early, focus_vars>>
            [] OTHER ->
                 /\ notif' = IF r.light THEN "light" ELSE "dark"
                 /\ notif_echo' = (r.v \in Colors)
                 /\ toTerm' = Append(toTerm, Query)
                 /\ UNCHANGED <<preview, lost, kind, was_owned, fx, name, want, shadow, term_bg, term_light,
                                noted_known, noted_light, noted_bg, switches, flips, rearms,
-                               faults, guess, read_due, early>>
+                               faults, guess, read_due, early, focus_vars>>
 
 Echo(r) ==
     CASE TagAt = "send" -> r.owned
@@ -320,14 +334,14 @@ FxReadBackground ==
            THEN IF notif = "none"
                   THEN UNCHANGED <<preview, lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg,
                                    term_light, toTerm, noted_known, noted_light, noted_bg, notif,
-                                   switches, flips, rearms, faults, guess, read_due, early>>
+                                   switches, flips, rearms, faults, guess, read_due, early, focus_vars>>
                   \* A color stands for "read from fx's own background".
                   ELSE /\ Settle(notif = "light", IF notif_echo THEN "c1" ELSE noted_bg)
                        /\ UNCHANGED <<preview, lost, kind, was_owned, fx, name, shadow, term_bg, term_light,
-                                      toTerm, switches, flips, rearms, faults, read_due, early>>
+                                      toTerm, switches, flips, rearms, faults, read_due, early, focus_vars>>
            ELSE /\ Settle(r.light, r.v)
                 /\ UNCHANGED <<preview, lost, kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm,
-                               switches, flips, rearms, faults, read_due, early>>
+                               switches, flips, rearms, faults, read_due, early, focus_vars>>
 
 \* A query the terminal never answers reaches its deadline once no bytes
 \* wait unread (app_input_runtime.zig pollThemeMonitor), and the waiting
@@ -342,7 +356,7 @@ FxGiveUp ==
               /\ UNCHANGED <<preview, noted_known, noted_light, noted_bg, want, guess>>
          ELSE Settle(notif = "light", IF notif_echo THEN "c1" ELSE noted_bg)
     /\ UNCHANGED <<preview, kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm, toFx,
-                   switches, flips, rearms, faults, read_due, early>>
+                   switches, flips, rearms, faults, read_due, early, focus_vars>>
 
 \* COLORFGBG's guess settles at its read's deadline, once the terminal has
 \* nothing left to answer (theme_monitor.zig settleNotificationFallback).
@@ -351,7 +365,7 @@ FxGuessDeadline ==
     /\ toTerm = <<>> /\ toFx = <<>>
     /\ Settle(guess = "light", noted_bg)
     /\ UNCHANGED <<preview, lost, kind, was_owned, fx, name, shadow, term_bg, term_light, toTerm, toFx,
-                   switches, flips, rearms, faults, read_due, early>>
+                   switches, flips, rearms, faults, read_due, early, focus_vars>>
 
 \* The loop asks for the read a "deferred" switch left it, right after it
 \* looked at the shadow (main.zig collectThemeFacts). By then the switch's
@@ -372,55 +386,77 @@ FxAskDeferred ==
               UNCHANGED <<preview, toTerm, noted_known, noted_light, noted_bg, want, notif, notif_echo, guess,
                           early>>
     /\ UNCHANGED <<preview, lost, kind, was_owned, fx, name, shadow, term_bg, term_light, toFx,
-                   switches, flips, rearms, faults>>
+                   switches, flips, rearms, faults, focus_vars>>
 
 \* fx turns the color-scheme report on again and asks for it (CSI ?996n).
 Rearm ==
-    /\ fx = "running" /\ was_owned = Owned /\ rearms < MaxRearms /\ ~DropsReports
+    /\ kind # "poll" /\ fx = "running" /\ was_owned = Owned /\ rearms < MaxRearms /\ ~DropsReports
     /\ toTerm' = Append(toTerm, Msg("scheme_query", "none", FALSE))
     /\ rearms' = rearms + 1
     /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light,
-                   toFx, noted_known, noted_light, noted_bg, notif, switches, flips, faults, guess, read_due, early>>
+                   toFx, noted_known, noted_light, noted_bg, notif, switches, flips, faults, guess, read_due, early, focus_vars>>
+
+\* On a non-notifying terminal, focus-in, prompt submit, or the periodic timer
+\* sends an OSC 11 probe while fx shows no background of its own.
+PollFocus ==
+    /\ kind = "poll" /\ fx = "running" /\ was_owned = Owned /\ ~Owned /\ rearms < MaxRearms
+    /\ toTerm' = Append(toTerm, Query)
+    /\ rearms' = rearms + 1
+    /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, term_light,
+                   toFx, noted_known, noted_light, noted_bg, notif, switches, flips, faults, guess, read_due, early, focus_vars>>
 
 Exit ==
     /\ fx = "running"
     /\ fx' = "exited"
-    /\ toTerm' = IF ResetOnExit THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
+    /\ focus_on' = FALSE
+    /\ toTerm' = toTerm
+                     \o (IF ResetOnExit THEN <<Msg("reset", "none", FALSE)>> ELSE <<>>)
+                     \o (IF focus_on /\ DisableFocusOnExit THEN <<Msg("focus_off", "none", FALSE)>> ELSE <<>>)
     /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early, term_focus>>
 
 Kill ==
     /\ Faults /\ fx \in {"running", "suspended"}
     /\ fx' = "killed"
     /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toTerm,
                    toFx, noted_known, noted_light, noted_bg, notif, switches, flips, rearms,
-                   faults, guess, read_due, early>>
+                   faults, guess, read_due, early, focus_vars>>
 
 Suspend ==
     /\ Faults /\ fx = "running" /\ faults < 1
     /\ fx' = "suspended"
-    /\ toTerm' = IF ResetOnSuspend THEN Append(toTerm, Msg("reset", "none", FALSE)) ELSE toTerm
+    /\ focus_on' = FALSE
+    /\ toTerm' = toTerm
+                     \o (IF ResetOnSuspend THEN <<Msg("reset", "none", FALSE)>> ELSE <<>>)
+                     \o (IF focus_on /\ DisableFocusOnExit THEN <<Msg("focus_off", "none", FALSE)>> ELSE <<>>)
     /\ shadow' = IF ForgetOnSuspend THEN "none" ELSE shadow
     /\ faults' = faults + 1
     /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, name, want, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early, term_focus>>
 
 \* Resume asks for the color scheme again, since the suspend turned the
-\* report off and the terminal may have flipped meanwhile.
+\* report off and the terminal may have flipped meanwhile. On a poll terminal,
+\* resume re-enables focus reporting and probes OSC 11 when unowned.
 Resume ==
     /\ fx = "suspended"
     /\ fx' = "running"
-    /\ toTerm' = IF DropsReports THEN toTerm ELSE Append(toTerm, Msg("scheme_query", "none", FALSE))
+    /\ focus_on' = (kind = "poll")
+    /\ toTerm' = toTerm
+                     \o (IF kind = "poll" THEN <<Msg("focus_on", "none", FALSE)>> ELSE <<>>)
+                     \o (IF DropsReports THEN <<>>
+                         ELSE IF kind = "poll" THEN (IF Owned THEN <<>> ELSE <<Query>>)
+                         ELSE <<Msg("scheme_query", "none", FALSE)>>)
     /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, name, want, shadow, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, faults, guess, read_due, early, term_focus>>
 
-\* fx's own RIS (ESC c) starts a frame, which then sets the theme's
-\* background again in the same write, or gives back the one fx set
-\* (terminal_diff.zig composeWireFrame, colorAfterReset).
+\* fx's own RIS (ESC c) starts a frame, which then restores active theme modes
+\* and sets the theme's background again in the same write, or gives back the
+\* one fx set (terminal_diff.zig appendFrameReset, colorAfterReset).
 AfterRis ==
-    IF want # "none" THEN <<Msg("set", want, FALSE)>>
-    ELSE IF ResetAfterRis /\ shadow # "none" THEN <<Msg("reset", "none", FALSE)>>
-    ELSE <<>>
+    (IF focus_on /\ RestoreModesOnRis THEN <<Msg("focus_on", "none", FALSE)>> ELSE <<>>)
+        \o (IF want # "none" THEN <<Msg("set", want, FALSE)>>
+            ELSE IF ResetAfterRis /\ shadow # "none" THEN <<Msg("reset", "none", FALSE)>>
+            ELSE <<>>)
 
 Ris ==
     /\ Faults /\ fx = "running" /\ faults < 1
@@ -428,7 +464,7 @@ Ris ==
     /\ shadow' = want
     /\ faults' = faults + 1
     /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, fx, name, want, term_bg, term_light, toFx,
-                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early, focus_vars>>
 
 ---------------------------------------------------------------------------
 \* The terminal
@@ -445,16 +481,21 @@ TermRead ==
     /\ toTerm # <<>>
     /\ toTerm' = Tail(toTerm)
     /\ LET m == Head(toTerm) IN
-         CASE m.k = "set" -> /\ term_bg' = m.c /\ toFx' = Notify(term_bg, m.c) /\ faults' = faults /\ lost' = lost
-           [] m.k = "reset" -> /\ term_bg' = "own" /\ toFx' = Notify(term_bg, "own") /\ faults' = faults /\ lost' = lost
+         CASE m.k = "set" ->
+                /\ term_bg' = m.c /\ toFx' = Notify(term_bg, m.c)
+                /\ UNCHANGED <<faults, lost, term_focus>>
+           [] m.k = "reset" ->
+                /\ LET nextBg == IF ResetWorks THEN "own" ELSE term_bg IN
+                     /\ term_bg' = nextBg /\ toFx' = Notify(term_bg, nextBg)
+                /\ UNCHANGED <<faults, lost, term_focus>>
            \* tmux keeps fx's color over RIS, as xterm, VTE, and kitty do; the fx
-           \* app's terminal may drop it.
+           \* app's terminal may drop it. RIS wipes DEC 1004 focus reporting.
            [] m.k = "ris" ->
-                /\ faults' = faults /\ lost' = lost
+                /\ faults' = faults /\ lost' = lost /\ term_focus' = FALSE
                 /\ \E bg \in (IF kind = "tmux" THEN {term_bg} ELSE {term_bg, "own"}) :
                        /\ term_bg' = bg /\ toFx' = Notify(term_bg, bg)
            [] m.k = "query" ->
-                /\ term_bg' = term_bg
+                /\ term_bg' = term_bg /\ term_focus' = term_focus
                 /\ \/ /\ toFx' = Append(toFx, Reply("bg", term_bg,
                                                     IF term_bg = "own" THEN term_light ELSE ThemeLight[term_bg],
                                                     m.owned))
@@ -464,28 +505,34 @@ TermRead ==
                    \/ /\ Faults /\ kind = "tmux" /\ faults < 1
                       /\ toFx' = toFx /\ faults' = faults + 1 /\ lost' = 1
            [] m.k = "scheme_query" ->
-                /\ term_bg' = term_bg
-                /\ toFx' = IF fx \in {"exited", "killed"} THEN toFx ELSE Append(toFx, Report(term_bg))
+                /\ term_bg' = term_bg /\ term_focus' = term_focus
+                /\ toFx' = IF kind = "poll" \/ fx \in {"exited", "killed"}
+                             THEN toFx ELSE Append(toFx, Report(term_bg))
                 /\ faults' = faults /\ lost' = lost
+           [] m.k = "focus_on" ->
+                /\ term_focus' = TRUE /\ UNCHANGED <<term_bg, toFx, faults, lost>>
+           [] m.k = "focus_off" ->
+                /\ term_focus' = FALSE /\ UNCHANGED <<term_bg, toFx, faults, lost>>
     /\ UNCHANGED <<preview, kind, was_owned, notif_echo, fx, name, want, shadow, term_light, noted_known,
-                   noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early>>
+                   noted_light, noted_bg, notif, switches, flips, rearms, guess, read_due, early, focus_on>>
 
 \* The person flips the terminal between light and dark. While fx runs, the
-\* report tells it; tmux tells only when the pane shows its own background.
+\* report tells it; tmux tells only when the pane shows its own background;
+\* a poll terminal sends no automatic report.
 TermFlip ==
     /\ flips < MaxFlips
     /\ term_light' = ~term_light
-    /\ toFx' = IF fx = "running" /\ (kind = "app" \/ term_bg = "own")
+    /\ toFx' = IF fx = "running" /\ (kind = "app" \/ (kind = "tmux" /\ term_bg = "own"))
                  THEN Append(toFx, Reply("scheme", "own", ~term_light, FALSE)) ELSE toFx
     /\ flips' = flips + 1
     /\ UNCHANGED <<preview, lost, kind, was_owned, notif_echo, fx, name, want, shadow, term_bg, toTerm,
-                   noted_known, noted_light, noted_bg, notif, switches, rearms, faults, guess, read_due, early>>
+                   noted_known, noted_light, noted_bg, notif, switches, rearms, faults, guess, read_due, early, focus_vars>>
 
 Next ==
     \/ \E n \in Names : Switch(n)
     \/ \E n \in Names : Preview(n)
     \/ EndPreview
-    \/ Frame \/ Observe \/ FxReadScheme \/ FxReadBackground \/ FxGiveUp \/ Rearm
+    \/ Frame \/ Observe \/ FxReadScheme \/ FxReadBackground \/ FxGiveUp \/ Rearm \/ PollFocus
     \/ FxGuessDeadline \/ FxAskDeferred
     \/ Exit \/ Kill \/ Suspend \/ Resume \/ Ris
     \/ TermRead \/ TermFlip
@@ -531,10 +578,11 @@ Shows == (fx = "running" /\ Quiet) => term_bg = (IF want = "none" THEN "own" ELS
 
 \* With nothing in flight, fx knows the terminal's real mode: always in the
 \* app, and in tmux once fx shows no background of its own, as tmux tells
-\* nothing of the outer terminal while the pane shows fx's. A terminal that
-\* left a query unanswered may have kept a flip from fx.
+\* nothing of the outer terminal while the pane shows fx's. A poll terminal
+\* does not push flips until the next probe, and a terminal that left a query
+\* unanswered may have kept a flip from fx.
 Follows ==
-    (fx = "running" /\ toFx = <<>> /\ toTerm = <<>> /\ notif = "none" /\ noted_known /\ lost = 0
+    (fx = "running" /\ kind # "poll" /\ toFx = <<>> /\ toTerm = <<>> /\ notif = "none" /\ noted_known /\ lost = 0
         /\ was_owned = Owned /\ (kind = "app" \/ ~Owned))
         => noted_light = term_light
 
@@ -547,5 +595,14 @@ GuessLast == ~early
 \* once it ends.
 WantFollowsShown == want = Resolve(Shown, GuessLight)
 
-Invariants == TypeOK /\ GivesBack /\ NoOwnEcho /\ OneMode /\ Shows /\ Follows /\ GuessLast /\ WantFollowsShown
+\* Once fx's frame is out, the terminal has focus reporting enabled whenever
+\* fx expects it, including after fx's own RIS.
+FocusRestoredAfterRis == (fx = "running" /\ toTerm = <<>>) => (term_focus = focus_on)
+
+\* Every controlled exit and suspend leaves focus reporting disabled.
+FocusOffOnExit == (fx \in {"exited", "suspended"} /\ toTerm = <<>>) => ~term_focus
+
+Invariants ==
+    /\ TypeOK /\ GivesBack /\ NoOwnEcho /\ OneMode /\ Shows /\ Follows
+    /\ GuessLast /\ WantFollowsShown /\ FocusRestoredAfterRis /\ FocusOffOnExit
 =============================================================================

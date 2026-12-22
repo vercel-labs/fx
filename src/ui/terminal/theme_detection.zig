@@ -108,7 +108,7 @@ fn queryTerminalBackground(terminal_state: *shell_runtime.TerminalState, launch:
         if (launch) |owner| owner.startup_da1_write_uncertain = true;
         return null;
     };
-    return readBackgroundReplyUntilDeadline(terminal_state, io_mod.milliTimestamp() + 200, launch);
+    return readBackgroundReplyUntilDeadline(terminal_state, io_mod.addMillis(io_mod.bootMilliTimestamp(), 200), launch);
 }
 
 /// As many bytes as the launch cursor can hold: the probe hands on every
@@ -118,7 +118,7 @@ const read_max_bytes = launch_cursor.max_handed_bytes;
 
 /// The longest fence the probe looks for at the end of what it read: room
 /// for a full device attributes list.
-const max_fence_bytes = 192;
+const max_fence_bytes = theme_protocol.max_fence_bytes;
 
 fn readBackgroundReplyUntilDeadline(
     terminal_state: *shell_runtime.TerminalState,
@@ -196,8 +196,8 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
         // that came in time was only read late. The loop ends when none wait.
         const ready = terminal_state.pollInput(0) catch break;
         if (!ready.readable and !ready.closed() and read.len > 0) read.delivery_ends.set(read.len - 1);
-        const now_ms = io_mod.milliTimestamp();
-        const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
+        const now_ms = io_mod.bootMilliTimestamp();
+        const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(@min(deadline_ms -| now_ms, std.math.maxInt(i32)));
         const poll = if (ready.readable or ready.closed()) ready else terminal_state.pollInput(remaining_ms) catch break;
         if (poll.closed()) break;
         if (!poll.readable) {
@@ -320,7 +320,7 @@ test "the background probe waits again when a read after a ready poll would bloc
     try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
 
-    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, null) orelse return error.TestUnexpectedResult;
+    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.bootMilliTimestamp() + 10_000, null) orelse return error.TestUnexpectedResult;
     try std.testing.expect(background.light);
 }
 
@@ -359,7 +359,7 @@ test "a terminal that answers the theme probe but not the cursor query ends the 
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());
 
-    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
+    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.bootMilliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!launch.waiting());
     try std.testing.expectEqual(launch_cursor.Miss.fence_first, launch.miss.?);
     try std.testing.expectEqualStrings("k", launch.heldBytes());
@@ -379,7 +379,7 @@ test "a background probe takes a key that waited as the type-ahead's paste ended
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());
 
-    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
+    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.bootMilliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
     // "e" joined the paste as text; the reply is the probe's own.
     try std.testing.expectEqualStrings("\x1b[200~ab\ne\x1b[201~", launch.heldBytes());
     var ends: [4]u8 = undefined;
@@ -482,7 +482,7 @@ test "a background probe ends no delivery at a reply or a fence a paste holds, s
         var launch: launch_cursor.LaunchCursor = .{};
         launch.noteAsked(io_mod.milliTimestamp());
 
-        _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch);
+        _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.bootMilliTimestamp() + 200, &launch);
         try std.testing.expectEqualStrings(case.held, launch.heldBytes());
         var ends: [8]u8 = undefined;
         try std.testing.expectEqualStrings(case.ends, testDeliveryEnds(&launch, &ends));
@@ -507,7 +507,7 @@ test "a background probe that stops at the fence holds the bytes ready after it,
         var launch: launch_cursor.LaunchCursor = .{};
         launch.noteAsked(io_mod.milliTimestamp());
 
-        try std.testing.expect((readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch) orelse return error.TestUnexpectedResult).light);
+        try std.testing.expect((readBackgroundReplyUntilDeadline(&terminal, io_mod.bootMilliTimestamp() + 200, &launch) orelse return error.TestUnexpectedResult).light);
         // A key that waits after the fence may be the rest of the same write, so it joins the paste's delivery.
         try std.testing.expectEqualStrings(if (after.len == 0) "\x1b[200~PASTE_A\x1b[201~" else "\x1b[200~PASTE_A\x1b[201~z", launch.heldBytes());
         var ends: [8]u8 = undefined;
@@ -543,9 +543,9 @@ test "the startup background query ends at its deadline when nothing waits" {
     };
     var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.bootMilliTimestamp();
     try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0, null));
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.bootMilliTimestamp() - started < 1_000);
 }
 
 test "the startup background query reads at most its buffer past its deadline" {
@@ -583,7 +583,7 @@ test "a background probe finds its reply and its fence after a paste that came f
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());
 
-    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 200, &launch) orelse return error.TestUnexpectedResult;
+    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.bootMilliTimestamp() + 200, &launch) orelse return error.TestUnexpectedResult;
     try std.testing.expect(background.light);
     try std.testing.expectEqual(@as(u16, 2), launch.position.?.row);
     // Nothing but the paste is left for the input loop, so no reply follows its end.
@@ -651,7 +651,7 @@ test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives"
     defer thread.join();
 
     // The old code fails, because it stopped at the wake.
-    const bg = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + shell_runtime.test_winch.poll_timeout_ms, null) orelse return error.TestUnexpectedResult;
+    const bg = readBackgroundReplyUntilDeadline(&terminal, io_mod.bootMilliTimestamp() + shell_runtime.test_winch.poll_timeout_ms, null) orelse return error.TestUnexpectedResult;
     try std.testing.expect(bg.light);
 }
 

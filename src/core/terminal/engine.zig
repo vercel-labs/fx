@@ -6869,6 +6869,22 @@ test "OSC 10 sets the default text color the grid records, OSC 110 clears it, an
     try testing.expectEqual(@as(?u24, 0x010203), grid.default_foreground);
 }
 
+test "BEL-terminated OSC 110 and OSC 111 clear default terminal colors" {
+    var grid = try Grid.init(testing.allocator, 10, 2);
+    defer grid.deinit();
+    try grid.feed("\x1b]10;#c80df5\x1b\\\x1b]11;#0b3d0b\x1b\\");
+    try testing.expectEqual(@as(?u24, 0xc80df5), grid.default_foreground);
+    try testing.expectEqual(@as(?u24, 0x0b3d0b), grid.default_background);
+
+    try grid.feed("\x1b]110\x07");
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try testing.expectEqual(@as(?u24, 0x0b3d0b), grid.default_background);
+
+    try grid.feed("\x1b]111\x07");
+    try testing.expectEqual(@as(?u24, null), grid.default_foreground);
+    try testing.expectEqual(@as(?u24, null), grid.default_background);
+}
+
 test "rowsMatch is false for a row outside either grid, row 0 included" {
     var a = try Grid.init(std.testing.allocator, 4, 2);
     defer a.deinit();

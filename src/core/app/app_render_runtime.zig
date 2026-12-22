@@ -47,6 +47,7 @@ const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
 const render_request = @import("../../ui/render_request.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 const theme_monitor = @import("../../ui/terminal/theme_monitor.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
@@ -55,6 +56,7 @@ const session_child_store = @import("../session/session_child_store.zig");
 const session_commands = @import("../session/session_commands.zig");
 const render_engine = @import("../../ui/render_engine.zig");
 const app_theme_preview_runtime = @import("app_theme_preview_runtime.zig");
+const app_theme_runtime = @import("app_theme_runtime.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const shimmer_runtime = @import("../../ui/transcript/shimmer_runtime.zig");
@@ -146,13 +148,13 @@ const SurfaceFrameShell = struct {
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
     history_reset_uses_ris: bool,
     frame_presentation: render_engine.frame_builder.FramePresentation,
-    paste_events_enabled: bool,
+    ris_modes: ui_terminal.RisModes,
 
     fn init(
         output: *transcript_runtime.TranscriptRuntime,
         invalidation_owner: *transcript_runtime.TranscriptRuntime,
         committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
-        paste_events_enabled: bool,
+        ris_modes: ui_terminal.RisModes,
     ) SurfaceFrameShell {
         return .{
             .output = output,
@@ -161,7 +163,7 @@ const SurfaceFrameShell = struct {
             .committed_frame_layout = committed_frame_layout,
             .history_reset_uses_ris = output.history_reset_uses_ris,
             .frame_presentation = output.frame_presentation,
-            .paste_events_enabled = paste_events_enabled,
+            .ris_modes = ris_modes,
         };
     }
 
@@ -618,8 +620,24 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             const needs_update = ui_render.themeNeedsUpdate(light, rgb);
             ui_render.noteTerminalMode(light);
-            if (!needs_update) return;
+            if (!needs_update) {
+                debug_trace.logf("theme", "theme_update_skipped light={s} rgb={s}", .{
+                    if (light) "true" else "false",
+                    if (rgb == null) "fallback" else "terminal",
+                });
+                return;
+            }
             _ = try redrawInThemeFromWithOrigin(app, light, rgb, shared_theme.currentSource(), false, from_launch_probe);
+            debug_trace.logf("theme", "theme_update_applied light={s} rgb={s}", .{
+                if (light) "true" else "false",
+                if (rgb == null) "fallback" else "terminal",
+            });
+        }
+
+        fn syncPinnedToMonitor(app: *App) void {
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                app.terminal_input_runtime.terminal_theme_monitor.notePinned(shared_theme.variantPinned());
+            }
         }
 
         /// Applies a `theme` setting value now, as `/theme` does: `light` or
@@ -637,12 +655,16 @@ pub fn Runtime(comptime App: type) type {
             switch (if (value) |text| themes.parseValue(text) orelse .fx else .fx) {
                 inline .light, .dark => |_, tag| {
                     shared_theme.setSource(null, if (tag == .light) .light else .dark);
+                    errdefer syncPinnedToMonitor(app);
                     _ = try redrawInThemeFrom(app, tag == .light, rgb, prior_source, true);
+                    syncPinnedToMonitor(app);
                     return false;
                 },
                 .off => {
                     shared_theme.setSource(null, .off);
+                    errdefer syncPinnedToMonitor(app);
                     _ = try redrawInThemeFrom(app, terminalLight(), rgb, prior_source, true);
+                    syncPinnedToMonitor(app);
                     return false;
                 },
                 .named => |name| {
@@ -685,46 +707,30 @@ pub fn Runtime(comptime App: type) type {
             const unanswered = if (shared_theme.terminalLight() == null) ui_render.environmentTerminalMode() else null;
             if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return unanswered;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
-            const now_ms = io_mod.milliTimestamp();
-            const may_ask = !themeWritesHeld(app);
+            // Nothing reads the terminal's replies, so fx asks it nothing.
+            if (!monitor.enabled) return unanswered;
             // A frame since the loop last looked can hold fx's background,
             // and a query after it would read fx's color.
             if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
-            switch (monitor.startBackgroundRead(unanswered, may_ask, now_ms)) {
-                // Nothing reads the terminal's replies, so fx asks it nothing,
-                // as the loop never rearms such a monitor.
-                .not_started => return unanswered,
-                .waiting => {},
-                .write_query => {
-                    debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
-                    if (app.terminal.requestThemeBackground()) |_| {
-                        monitor.noteDa1Sent();
-                    } else |err| {
-                        debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
-                        monitor.noteDa1WriteUncertain();
-                        monitor.failQuery(now_ms);
-                    }
-                },
-            }
+            const input_held = themeWritesHeld(app);
+            const decision_or_auth = if (comptime @hasDecl(App, "decisionOrAuthSurfaceVisible"))
+                app.decisionOrAuthSurfaceVisible()
+            else
+                false;
+            const may_ask = !input_held and !decision_or_auth;
             if (!may_ask) {
-                // A reply would go into the paste or the probe (R3.8), so fx
-                // writes no theme byte now. Once they end, the loop turns the
-                // notifications on and asks for the color scheme, and then
-                // writes the read's query (`main.zig` `collectThemeFacts`).
-                debug_trace.logf("theme", "theme_writes_held reason=input_hold", .{});
-                monitor.holdSchemeRequest();
-                return null;
+                // A reply would go into the paste, the probe, or a visible
+                // decision/auth surface (R1.8, R3.8, R4.1), so fx writes no
+                // theme byte now. Once they end, the loop turns notifications
+                // on and writes the read's query (`main.zig` `collectThemeFacts`).
+                debug_trace.logf("theme", "theme_writes_held reason={s}", .{
+                    if (input_held) "input_hold" else "decision_or_auth_surface",
+                });
             }
-            // A request a switch held during an earlier hold goes out now,
-            // so the loop does not send it again, as it would once a pin
-            // that came back in the hold ends.
-            _ = monitor.takeHeldSchemeRequest();
-            app.terminal.enableThemeNotifications() catch |err| {
-                debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
-            };
-            app.terminal.requestThemeColorScheme() catch |err| {
-                debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
-            };
+            monitor.notePinExit(unanswered, !may_ask);
+            const boot_now_ms = io_mod.bootMilliTimestamp();
+            const action = monitor.plan(boot_now_ms, .{ .writes_held = !may_ask });
+            app_theme_runtime.Runtime(App).executeAction(app, action, boot_now_ms);
             return null;
         }
 
@@ -771,7 +777,9 @@ pub fn Runtime(comptime App: type) type {
         /// terminal's only once the redraw holds, since a failed one puts the
         /// pin back with the theme it leaves on screen.
         fn redrawLeavingPin(app: *App, settled: ?bool, rgb: ?ui_render.TerminalRgb, prior_source: shared_theme.Source) !bool {
+            errdefer syncPinnedToMonitor(app);
             const shown = try redrawInThemeFrom(app, settled orelse terminalLight(), rgb, prior_source, true);
+            if (shared_theme.variantPinned()) syncPinnedToMonitor(app);
             if (settled) |light| {
                 if (!shared_theme.variantPinned()) ui_render.noteTerminalMode(light);
             }
@@ -2487,10 +2495,15 @@ pub fn Runtime(comptime App: type) type {
             const frame_diff_trace = debug_trace.isScopeEnabled("frame_diff");
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
-            const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
-                app.terminal_input_runtime.pasteEventsActiveOnTerminal()
-            else
-                true;
+            const ris_modes: ui_terminal.RisModes = if (comptime @hasField(App, "terminal_input_runtime")) blk: {
+                const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+                const pinned = ui_render.themeInputLocked();
+                break :blk .{
+                    .paste_events = app.terminal_input_runtime.pasteEventsActiveOnTerminal(),
+                    .theme_notifications = !pinned and monitor.enabled,
+                    .focus_reporting = monitor.focus_reporting_enabled and monitor.wantsFocusReporting(pinned),
+                };
+            } else .{};
             const paste_events_transition = if (comptime @hasField(App, "terminal_input_runtime"))
                 app.terminal_input_runtime.pendingPasteEventsTransition(io_mod.getenv("TMUX"))
             else
@@ -2503,7 +2516,7 @@ pub fn Runtime(comptime App: type) type {
                 &app.shell,
                 presentation_shell,
                 active_committed_layout,
-                paste_events_enabled,
+                ris_modes,
             );
             const keep_terminal_background = keepsTerminalBackground(app);
             const result = try render_engine.frame_builder.buildAndFlushFrame(
@@ -2762,7 +2775,6 @@ pub fn Runtime(comptime App: type) type {
             const screen_bytes: []const u8 = if (paste_events_transition == .disable or
                 (orphan_hint.len > 0 and app.shell.layout.rows > 0))
             blk: {
-                const ui_terminal = @import("../../ui/terminal/terminal.zig");
                 if (paste_events_transition == .disable) {
                     wrapped_bytes.appendSlice(app.alloc, ui_terminal.paste_events_disable_with_fence_sequence) catch |err|
                         return failApprovalScreen(app, agent, request.id, err);
@@ -3962,19 +3974,44 @@ const ThemeQueryTerminal = struct {
     notification_enables: u8 = 0,
     scheme_queries: u8 = 0,
     background_queries: u8 = 0,
+    fence_queries: u8 = 0,
+    focus_enables: u8 = 0,
+    focus_disables: u8 = 0,
     /// Whether writing the background query fails, as on a terminal that
     /// went away.
     background_query_fails: bool = false,
 
-    pub fn enableThemeNotifications(self: *ThemeQueryTerminal) !void {
-        self.notification_enables += 1;
-    }
-
-    pub fn requestThemeColorScheme(self: *ThemeQueryTerminal) !void {
-        self.scheme_queries += 1;
-    }
-
     pub fn requestThemeBackground(self: *ThemeQueryTerminal) !void {
+        self.background_queries += 1;
+        if (self.background_query_fails) return error.BrokenPipe;
+    }
+
+    pub fn requestThemeResponseFence(self: *ThemeQueryTerminal) !void {
+        self.fence_queries += 1;
+    }
+
+    pub fn enableFocusReporting(self: *ThemeQueryTerminal) !void {
+        self.focus_enables += 1;
+    }
+
+    pub fn disableFocusReporting(self: *ThemeQueryTerminal) !void {
+        self.focus_disables += 1;
+    }
+
+    pub fn requestThemeRearm(self: *ThemeQueryTerminal, include_scheme_query: bool) !void {
+        self.notification_enables += 1;
+        if (include_scheme_query) self.scheme_queries += 1;
+    }
+
+    pub fn requestThemeScheme(self: *ThemeQueryTerminal, include_scheme_query: bool) !void {
+        self.notification_enables += 1;
+        if (include_scheme_query) self.scheme_queries += 1;
+        self.fence_queries += 1;
+    }
+
+    pub fn requestThemeSchemeAndBackground(self: *ThemeQueryTerminal, include_scheme_query: bool) !void {
+        self.notification_enables += 1;
+        if (include_scheme_query) self.scheme_queries += 1;
         self.background_queries += 1;
         if (self.background_query_fails) return error.BrokenPipe;
     }
@@ -4072,10 +4109,10 @@ fn finishPinExitRead(app: *PinExitTestApp, replies: []const u8) !void {
     const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
     const fence = "\x1b[?1;2c";
     // The switch timed its read on the clock.
-    const now = io_mod.milliTimestamp();
+    const now = io_mod.bootMilliTimestamp();
     // The switch wrote the query itself, so the loop asks nothing more.
     try std.testing.expectEqual(@as(u8, 1), app.terminal.background_queries);
-    try std.testing.expect(monitor.takeQueryRequest(now) == null);
+    try std.testing.expectEqual(theme_monitor.WireProbe.none, monitor.plan(now, .{}).probe);
     for (replies) |byte| _ = monitor.feed(byte, now);
     for (fence) |byte| _ = monitor.feed(byte, now);
     // Well past the query's deadline.
@@ -4124,6 +4161,7 @@ const PinExitTestApp = struct {
         shared_theme.setSource(null, pin);
         var app: PinExitTestApp = .{};
         app.terminal_input_runtime.terminal_theme_monitor.start();
+        app.terminal_input_runtime.terminal_theme_monitor.notePinned(true);
         return app;
     }
 
@@ -4171,14 +4209,14 @@ test "a switch out of a pinned theme during a paste or the native clear probe wr
             .probe => _ = probe.settle(),
         }
         // The loop's pass after the hold (`main.zig` `collectThemeFacts`):
-        // what the switch held first, and then the read.
+        // what the switch held goes out with the read in one combined probe.
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
-        const now = io_mod.milliTimestamp();
-        try std.testing.expect(monitor.takeHeldSchemeRequest());
-        try std.testing.expect(!monitor.takeHeldSchemeRequest());
-        try std.testing.expectEqual(theme_monitor.QueryRequest.response_fence, monitor.takeQueryRequest(now).?);
-        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
-        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        const now = io_mod.bootMilliTimestamp();
+        const action = monitor.plan(now, .{});
+        try std.testing.expect(action.sent_held_scheme);
+        try std.testing.expectEqual(theme_monitor.WireProbe.scheme_and_background, action.probe);
+        try std.testing.expect(action.include_scheme_query);
+        try std.testing.expectEqual(theme_monitor.WireProbe.none, monitor.plan(now, .{}).probe);
         for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
         try std.testing.expect(!monitor.takeSettledUpdate().?.light);
     }
@@ -4218,13 +4256,13 @@ test "a switch whose query cannot be written while a paste's switch holds its sc
         try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
         try std.testing.expect(monitor.takeSettledUpdate() == null);
 
-        // No report comes, so the loop reads the terminal for the guess.
+        // No report comes, so the loop retries the combined read for the guess.
         app.terminal.background_query_fails = false;
-        const now = io_mod.milliTimestamp();
-        try std.testing.expect(!monitor.takeHeldSchemeRequest());
-        try std.testing.expectEqual(@as(?theme_monitor.QueryRequest, .response_fence), monitor.takeQueryRequest(now));
-        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
-        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        const now = io_mod.bootMilliTimestamp();
+        const action = monitor.plan(now, .{});
+        try std.testing.expect(!action.sent_held_scheme);
+        try std.testing.expectEqual(theme_monitor.WireProbe.scheme_and_background, action.probe);
+        try std.testing.expect(action.include_scheme_query);
         if (terminal_answers) {
             for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
             try std.testing.expect(!monitor.takeSettledUpdate().?.light);
@@ -4389,7 +4427,7 @@ test "a switch out of a pinned theme looks at what the terminal shows before it 
         try std.testing.expectEqual(queries, app.terminal.background_queries);
         // The report still answers, so the mode is the terminal's.
         try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
-        const now = io_mod.milliTimestamp();
+        const now = io_mod.bootMilliTimestamp();
         for ("\x1b[?997;2n") |byte| _ = app.terminal_input_runtime.terminal_theme_monitor.feed(byte, now);
         // Well past the read's deadline.
         app.terminal_input_runtime.terminal_theme_monitor.poll(now + 10_000);
@@ -4448,15 +4486,24 @@ test "a switch out of a pinned theme into a pair with its own background reads t
         background_queries: u8 = 0,
         fence_queries: u8 = 0,
         scheme_queries: u8 = 0,
-        pub fn enableThemeNotifications(_: *@This()) !void {}
-        pub fn requestThemeColorScheme(self: *@This()) !void {
-            self.scheme_queries += 1;
-        }
+        pub fn enableFocusReporting(_: *@This()) !void {}
+        pub fn disableFocusReporting(_: *@This()) !void {}
         pub fn requestThemeBackground(self: *@This()) !void {
             self.background_queries += 1;
         }
         pub fn requestThemeResponseFence(self: *@This()) !void {
             self.fence_queries += 1;
+        }
+        pub fn requestThemeRearm(self: *@This(), include_scheme_query: bool) !void {
+            if (include_scheme_query) self.scheme_queries += 1;
+        }
+        pub fn requestThemeScheme(self: *@This(), include_scheme_query: bool) !void {
+            if (include_scheme_query) self.scheme_queries += 1;
+            self.fence_queries += 1;
+        }
+        pub fn requestThemeSchemeAndBackground(self: *@This(), include_scheme_query: bool) !void {
+            if (include_scheme_query) self.scheme_queries += 1;
+            self.background_queries += 1;
         }
     };
     const TestApp = struct {
@@ -4479,10 +4526,8 @@ test "a switch out of a pinned theme into a pair with its own background reads t
             monitor.noteOwnBackground(shared_theme.current().background != null);
             monitor.poll(now_ms);
             if (monitor.takeSettledUpdate()) |update| try Runtime(@This()).applyThemeUpdate(self, update.light, update.rgb);
-            if (monitor.takeQueryRequest(now_ms)) |request| switch (request) {
-                .response_fence => try self.terminal.requestThemeResponseFence(),
-                .background => try self.terminal.requestThemeBackground(),
-            };
+            const action = monitor.plan(now_ms, .{});
+            app_theme_runtime.Runtime(@This()).executeAction(self, action, now_ms);
         }
 
         /// The terminal answers each query fx wrote, in order: its own
@@ -4508,7 +4553,7 @@ test "a switch out of a pinned theme into a pair with its own background reads t
     for ([_]Case{
         .{ .name = "dark terminal, stale light COLORFGBG", .colorfgbg = "0;15", .background = dark_reply, .report = null, .light = false },
         .{ .name = "light terminal, no COLORFGBG", .colorfgbg = null, .background = light_reply, .report = null, .light = true },
-        .{ .name = "dark report 30 ms late, no background reply, stale light COLORFGBG", .colorfgbg = "0;15", .background = null, .report = "\x1b[?997;1n", .light = false },
+        .{ .name = "dark report before fence, no background reply, stale light COLORFGBG", .colorfgbg = "0;15", .background = null, .report = "\x1b[?997;1n", .light = false },
     }) |case| {
         errdefer std.debug.print("case {s}\n", .{case.name});
         var env = std.process.Environ.Map.init(alloc);
@@ -4531,24 +4576,24 @@ test "a switch out of a pinned theme into a pair with its own background reads t
 
         try std.testing.expect(try Runtime(TestApp).applyThemeSetting(&app, "holly-dark"));
         // The switch timed its read on the clock. The frame with holly's
-        // background is out; then the terminal's replies come, a report 30
-        // ms after the switch, and the deadline.
-        const now = io_mod.milliTimestamp();
+        // background is out; then the terminal's replies arrive in FIFO order
+        // (any solicited color-scheme report before the trailing DA1 fence).
+        const now = io_mod.bootMilliTimestamp();
         try app.tick(now + 1);
-        app.answer(case.background, now + 2);
-        try app.tick(now + 3);
         if (case.report) |report| {
-            for (report) |byte| _ = app.terminal_input_runtime.terminal_theme_monitor.feed(byte, now + 30);
+            for (report) |byte| _ = app.terminal_input_runtime.terminal_theme_monitor.feed(byte, now + 2);
         }
-        try app.tick(now + 31);
+        app.answer(case.background, now + 3);
+        try app.tick(now + 4);
         try app.tick(now + 10_000);
         try app.tick(now + 10_001);
         app.answer(case.background, now + 10_002);
         try app.tick(now + 10_003);
         try app.tick(now + 20_000);
-        // The read ended: nothing waits.
+        // The read ended: nothing waits (before the 30 s periodic rearm).
+        try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.probe == .idle);
         try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.due(now + 30_000));
-        try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.takeQueryRequest(now + 30_000) == null);
+        try std.testing.expectEqual(theme_monitor.WireProbe.none, app.terminal_input_runtime.terminal_theme_monitor.plan(now + 20_000, .{}).probe);
 
         try std.testing.expectEqual(case.light, shared_theme.current().light);
         try std.testing.expect(shared_theme.current().background != null);
@@ -4737,7 +4782,6 @@ test "pending prompt commits at narrow widths and renders after resize" {
 }
 
 test "launch at 1 to 4 rows draws composer, commits prompts, and restores full view on resize" {
-    const ui_terminal = @import("../../ui/terminal/terminal.zig");
     const alloc = std.testing.allocator;
     const cases = [_]struct { cols: u16, rows: u16 }{
         .{ .cols = 80, .rows = 1 },

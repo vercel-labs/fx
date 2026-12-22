@@ -328,8 +328,8 @@ function withoutWhitespace(text: string): string {
 
 const THEME_BACKGROUND = "\x1b]11;#0b3d0b\x1b\\";
 const THEME_FOREGROUND = "\x1b]10;#f4f0e0\x1b\\";
-const BACKGROUND_RESET = "\x1b]111\x1b\\";
-const FOREGROUND_RESET = "\x1b]110\x1b\\";
+const BACKGROUND_RESET = "\x1b]111\x07";
+const FOREGROUND_RESET = "\x1b]110\x07";
 
 /// An interactive shell in a tmux server of the test's own, whose raw output
 /// goes to a file, with a theme that sets the text color and the background
@@ -3869,7 +3869,7 @@ describe("fx ask presentation", () => {
       const output = raw();
       const setColor = output.indexOf("\x1b]10;#c80df5\x1b\\");
       const prompt = output.indexOf("Approve?");
-      const resetColor = output.lastIndexOf("\x1b]110\x1b\\");
+      const resetColor = output.lastIndexOf("\x1b]110\x07");
       expect(setColor).toBeGreaterThanOrEqual(0);
       expect(prompt).toBeGreaterThan(setColor);
       expect(resetColor).toBeGreaterThan(prompt);

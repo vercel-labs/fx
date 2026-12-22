@@ -263,6 +263,8 @@
     {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
     {"name": "input_escape_parser", "module": "fx", "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes", "iterations": 300000},
     {"name": "glob_pattern_compile", "module": "fx", "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes", "iterations": 200000},
-    {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000}
+    {"name": "grep_context_stream", "module": "fx", "test": "grep context streaming matches whole-buffer output and stays bounded and terminal-safe across chunk sizes for fuzzed bytes", "iterations": 200000},
+    {"name": "theme_protocol_parse", "module": "fx", "test": "theme_protocol decodes or refuses OSC 11 and DA1 replies without panic on fuzzed bytes", "iterations": 300000},
+    {"name": "theme_protocol_monitor", "module": "fx", "test": "the theme monitor stays bounded across OSC 11, 997, DA1, and focus replies on fuzzed terminal input", "iterations": 200000}
   ]
 }

@@ -2825,9 +2825,25 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
             return;
         }
     }
-    const named_applied = try app.applyThemeSetting(parsed.text());
+    const named_applied = try applyUserThemeChoice(app, parsed);
     try saveThemeChoice(app, parsed);
     try reportThemeApplied(app, parsed, named_applied);
+}
+
+fn applyUserThemeChoice(app: anytype, parsed: themes.Value) !bool {
+    const App = @TypeOf(app.*);
+    if (!shared_theme.variantPinned() and (parsed == .fx or parsed == .named)) {
+        if (std.mem.eql(u8, parsed.text(), themes.markedValue())) {
+            if (comptime @hasDecl(App, "requestThemeManualRefresh")) app.requestThemeManualRefresh();
+            return parsed == .named;
+        }
+        if (parsed == .named and std.mem.eql(u8, parsed.text(), themes.activeValue())) {
+            const applied = try app.applyThemeSetting(parsed.text());
+            if (comptime @hasDecl(App, "requestThemeManualRefresh")) app.requestThemeManualRefresh();
+            return applied;
+        }
+    }
+    return app.applyThemeSetting(parsed.text());
 }
 
 /// Applies the theme `/theme` chose while a finalize held the theme, once
@@ -2851,7 +2867,7 @@ pub fn applyHeldThemeChoice(app: anytype) !void {
         return;
     }
     debug_trace.logf("theme", "event=theme_choice_applied", .{});
-    const named_applied = try app.applyThemeSetting(parsed.text());
+    const named_applied = try applyUserThemeChoice(app, parsed);
     try reportThemeApplied(app, parsed, named_applied);
 }
 

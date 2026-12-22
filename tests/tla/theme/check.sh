@@ -44,6 +44,7 @@ tlc_verdicts "$@" <<CHECKS
 TerminalColors design-a -
 TerminalColors design-b -
 TerminalColors design-a-preview -
+TerminalColors design-a-poll -
 TerminalColors current-no-reset GivesBack
 TerminalColors current-echo NoOwnEcho
 TerminalColors current-program-mode OneMode
@@ -59,10 +60,14 @@ TerminalColors mutant-echo-waits NoOwnEcho
 TerminalColors mutant-no-read-on-release Follows
 TerminalColors mutant-switch-read-after-frame GuessLast
 TerminalColors mutant-preview-keeps-want WantFollowsShown
+TerminalColors mutant-poll-ris-drops-focus FocusRestoredAfterRis
+TerminalColors mutant-poll-no-exit-focus-off FocusOffOnExit
+TerminalColors mutant-poll-st-reset-ignored GivesBack
 TerminalColors witness-echo-after-release NoOwnEcho
 TerminalColors simulate-ideal simulate $sim
 TerminalColors simulate-nonideal simulate $sim
 ThemeReads reads-design -
+ThemeReads reads-fallback -
 ThemeReads reads-mutant-write-in-hold WritesHeld
 ThemeReads reads-mutant-clear-dirty-before-wait NoStaleSettle
 ThemeReads reads-mutant-keep-dirty-after-same DirtyHasReason
@@ -73,4 +78,10 @@ ThemeReads reads-mutant-paint-over-owed-read ReadsTerminal
 ThemeReads reads-mutant-bg-in-hold WritesHeld
 ThemeReads reads-mutant-clear-dirty-with-no-guess ReadDone
 ThemeReads reads-mutant-guess-over-held-read GuessLast
+ThemeReads reads-mutant-da1-before-996 CapabilitiesSound
+ThemeReads reads-mutant-timeout-marks-unsupported TimeoutNeverMarksUnsupported
+ThemeReads reads-mutant-focus-leaks-on-pin FocusOnlyInFallback
+ThemeReads reads-mutant-focus-in-hold WritesHeld
+ThemeReads reads-mutant-solicited-drops-bg ReadsTerminal
+ThemeReads reads-mutant-two-fences AtMostOneFenceInFlight
 CHECKS

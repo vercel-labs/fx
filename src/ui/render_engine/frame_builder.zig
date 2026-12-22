@@ -103,10 +103,10 @@ pub fn buildAndFlushFrame(
     const repaint_window = frameRepaintWindow(plan, options.transcript_body);
     logFrameBuildPlan(plan, options);
 
-    const paste_events_enabled = if (@hasField(@TypeOf(shell.*), "paste_events_enabled"))
-        shell.paste_events_enabled
+    const ris_modes = if (@hasField(@TypeOf(shell.*), "ris_modes"))
+        shell.ris_modes
     else
-        true;
+        ui_terminal.RisModes{};
 
     var movement = try terminal_diff.prepareTerminalMovementForFrame(
         alloc,
@@ -123,10 +123,10 @@ pub fn buildAndFlushFrame(
             options.proven_clear_floor,
         ),
         options.terminal_transition,
-        terminal_diff.FrameReset.fromPlanWithPasteEvents(
+        terminal_diff.FrameReset.fromPlanWithModes(
             plan.reset_terminal,
             shell.history_reset_uses_ris,
-            paste_events_enabled,
+            ris_modes,
         ),
         shell.frame_presentation,
     );
@@ -158,7 +158,7 @@ pub fn buildAndFlushFrame(
         .repaint_window = repaint_window,
         .synchronized_update = plan.synchronized_update,
         .history_reset_uses_ris = shell.history_reset_uses_ris,
-        .paste_events_enabled = paste_events_enabled,
+        .ris_modes = ris_modes,
         .paste_events_transition = options.paste_events_transition,
         .scroll_plan = options.scroll_plan,
         .document_append = options.document_append,

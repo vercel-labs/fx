@@ -25,15 +25,45 @@ const bracketed_and_paste_events_enable_sequence = "\x1b[?2004h\x1b[?5522h";
 pub const theme_notification_enable_sequence = "\x1b[?2031h";
 pub const theme_notification_disable_sequence = "\x1b[?2031l";
 pub const theme_color_scheme_query = "\x1b[?996n";
+pub const focus_reporting_enable_sequence = "\x1b[?1004h";
+pub const focus_reporting_disable_sequence = "\x1b[?1004l";
 const theme_background_query = "\x1b]11;?\x1b\\";
 pub const theme_response_fence_query = "\x1b[c";
 pub const theme_background_query_with_fence = theme_background_query ++ theme_response_fence_query;
 /// Returns the terminal's default text color to its own, after a theme set
-/// one with `writeForeground`.
-pub const foreground_reset_sequence = "\x1b]110\x1b\\";
+/// one with `writeForeground`. Uses BEL termination (no trailing semicolon).
+pub const foreground_reset_sequence = "\x1b]110\x07";
 /// Returns the terminal's background to its own, after a theme set one with
-/// `writeBackground`.
-pub const background_reset_sequence = "\x1b]111\x1b\\";
+/// `writeBackground`. Uses BEL termination (no trailing semicolon).
+pub const background_reset_sequence = "\x1b]111\x07";
+
+/// Turns theme notifications on and, when `include_scheme_query` is true, asks
+/// for the current color scheme without a trailing response fence.
+pub fn themeSchemeOnlySequence(include_scheme_query: bool) []const u8 {
+    return if (include_scheme_query)
+        theme_notification_enable_sequence ++ theme_color_scheme_query
+    else
+        theme_notification_enable_sequence;
+}
+
+/// Turns theme notifications on, optionally asks for the current color scheme,
+/// and ends with a primary device attributes fence in one slice.
+pub fn themeSchemeProbeSequence(include_scheme_query: bool) []const u8 {
+    return if (include_scheme_query)
+        theme_notification_enable_sequence ++ theme_color_scheme_query ++ theme_response_fence_query
+    else
+        theme_notification_enable_sequence ++ theme_response_fence_query;
+}
+
+/// Turns theme notifications on, optionally asks for the current color scheme,
+/// asks for the terminal's background, and ends with a response fence in one
+/// slice.
+pub fn themeCombinedProbeSequence(include_scheme_query: bool) []const u8 {
+    return if (include_scheme_query)
+        theme_notification_enable_sequence ++ theme_color_scheme_query ++ theme_background_query_with_fence
+    else
+        theme_notification_enable_sequence ++ theme_background_query_with_fence;
+}
 
 /// What gives the terminal its own text color and background back, for the
 /// ones a theme gave it.
@@ -110,6 +140,22 @@ pub fn interactiveModeEnableSequenceWithPasteEvents(tmux: ?[]const u8, paste_eve
         interactive_mode_enable_sequence
     else
         interactive_mode_enable_without_paste_events_sequence;
+}
+
+/// Terminal private modes restored inside the same write right after a full
+/// terminal reset (`RIS`, `\x1bc`).
+pub const RisModes = struct {
+    paste_events: bool = true,
+    theme_notifications: bool = false,
+    focus_reporting: bool = false,
+};
+
+/// Writes the private mode enables restored immediately after `RIS` (`\x1bc`),
+/// so a reset never clears keyboard, paste, or active theme reporting modes.
+pub fn writeRisModeRestore(writer: *std.Io.Writer, modes: RisModes) std.Io.Writer.Error!void {
+    try writer.writeAll(interactiveModeEnableSequenceWithPasteEvents(null, modes.paste_events));
+    if (modes.theme_notifications) try writer.writeAll(theme_notification_enable_sequence);
+    if (modes.focus_reporting) try writer.writeAll(focus_reporting_enable_sequence);
 }
 
 pub fn bracketedPasteRearmSequence(tmux: ?[]const u8, paste_events_enabled: bool) []const u8 {
@@ -301,10 +347,52 @@ test "background sets the terminal's background or returns it" {
 }
 
 test "the theme colors reset names only the colors a theme set" {
+    try std.testing.expectEqualStrings("\x1b]110\x07", foreground_reset_sequence);
+    try std.testing.expectEqualStrings("\x1b]111\x07", background_reset_sequence);
     try std.testing.expectEqualStrings("", themeColorsResetSequence(false, false));
     try std.testing.expectEqualStrings(foreground_reset_sequence, themeColorsResetSequence(true, false));
     try std.testing.expectEqualStrings(background_reset_sequence, themeColorsResetSequence(false, true));
     try std.testing.expectEqualStrings(foreground_reset_sequence ++ background_reset_sequence, themeColorsResetSequence(true, true));
+}
+
+test "theme probe and focus sequences emit exact single-slice payloads" {
+    try std.testing.expectEqualStrings("\x1b[?1004h", focus_reporting_enable_sequence);
+    try std.testing.expectEqualStrings("\x1b[?1004l", focus_reporting_disable_sequence);
+    try std.testing.expectEqualStrings("\x1b[?2031h", themeSchemeOnlySequence(false));
+    try std.testing.expectEqualStrings("\x1b[?2031h\x1b[?996n", themeSchemeOnlySequence(true));
+    try std.testing.expectEqualStrings("\x1b[?2031h\x1b[c", themeSchemeProbeSequence(false));
+    try std.testing.expectEqualStrings("\x1b[?2031h\x1b[?996n\x1b[c", themeSchemeProbeSequence(true));
+    try std.testing.expectEqualStrings("\x1b[?2031h\x1b]11;?\x1b\\\x1b[c", themeCombinedProbeSequence(false));
+    try std.testing.expectEqualStrings("\x1b[?2031h\x1b[?996n\x1b]11;?\x1b\\\x1b[c", themeCombinedProbeSequence(true));
+}
+
+test "writeRisModeRestore emits interactive modes and optional theme modes" {
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try writeRisModeRestore(&writer, .{});
+    try std.testing.expectEqualStrings(interactive_mode_enable_sequence, writer.buffered());
+
+    writer = .fixed(&buf);
+    try writeRisModeRestore(&writer, .{ .paste_events = false });
+    try std.testing.expectEqualStrings(interactive_mode_enable_without_paste_events_sequence, writer.buffered());
+
+    writer = .fixed(&buf);
+    try writeRisModeRestore(&writer, .{ .theme_notifications = true });
+    try std.testing.expectEqualStrings(interactive_mode_enable_sequence ++ "\x1b[?2031h", writer.buffered());
+
+    writer = .fixed(&buf);
+    try writeRisModeRestore(&writer, .{ .theme_notifications = true, .focus_reporting = true });
+    try std.testing.expectEqualStrings(
+        interactive_mode_enable_sequence ++ "\x1b[?2031h\x1b[?1004h",
+        writer.buffered(),
+    );
+
+    writer = .fixed(&buf);
+    try writeRisModeRestore(&writer, .{ .paste_events = false, .focus_reporting = true });
+    try std.testing.expectEqualStrings(
+        interactive_mode_enable_without_paste_events_sequence ++ "\x1b[?1004h",
+        writer.buffered(),
+    );
 }
 
 test "foreground sets the terminal's default text color or returns it" {

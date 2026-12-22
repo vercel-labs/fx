@@ -26,6 +26,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const shared_io = @import("../shared/io.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -549,45 +550,45 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
+                const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
-                app.terminal_input_runtime.terminal_theme_monitor.start();
+                monitor.start();
+                // tmux answers the color-scheme report from its pane's
+                // background, which fx's own OSC 11 sets.
+                monitor.configure(.{
+                    .report_follows_background = shared_io.getenv("TMUX") != null,
+                    .fallback_allowed = (comptime !host_target.is_wasm) and !terminal_env.colorDisabled(),
+                });
                 if (startup.theme_background_probe_write_uncertain or
                     app.terminal_input_runtime.terminal_launch_cursor.startup_da1_write_uncertain)
                 {
-                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
+                    monitor.noteDa1WriteUncertain();
                 } else if (startup.theme_background_probe_asked) {
-                    app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, shared_io.milliTimestamp());
+                    monitor.noteLaunchBackgroundQuerySent(null, shared_io.bootMilliTimestamp());
                 } else if (app.terminal_input_runtime.terminal_launch_cursor.startup_da1_outstanding) {
-                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
+                    monitor.noteDa1Sent();
                 }
-                // tmux answers the color-scheme report from its pane's
-                // background, which fx's own OSC 11 sets.
-                app.terminal_input_runtime.terminal_theme_monitor.report_follows_background = shared_io.getenv("TMUX") != null;
                 // A terminal that only names itself kitty or Ghostty may have
                 // inherited the name: only its answer turns tool images on.
                 if (comptime experiment_build.included and @hasField(App, "tool_image_display")) {
                     if (app.tool_image_display != null) {
-                        app.terminal_input_runtime.terminal_theme_monitor.expectImageReply();
+                        monitor.expectImageReply();
                         app.terminal.requestImageSupport() catch |err| {
                             debug_trace.logf("terminal", "image query failed err={t}", .{err});
                         };
                     }
                 }
                 if (startup.theme_monitor_enabled) {
-                    if (startup.theme_background_probe_asked) {
-                        // Send mode 2031 and the color-scheme query once the
-                        // launch background probe's DA1 fence (or deadline)
-                        // finishes, keeping the terminal's launch replies in
-                        // order without blocking the first frame.
-                        app.terminal_input_runtime.terminal_theme_monitor.holdSchemeRequest();
-                    } else {
-                        app.terminal.enableThemeNotifications() catch |err| {
-                            debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
-                        };
-                        app.terminal.requestThemeColorScheme() catch |err| {
-                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
-                        };
-                    }
+                    monitor.notePinned(false);
+                    // Defer mode 2031 and the color-scheme query to `Monitor.plan`
+                    // + `executeAction` so they go out after any launch background
+                    // probe's DA1 fence (or deadline), or on the first
+                    // `collectThemeFacts` pass when no launch probe was asked
+                    // (updating `noteDa1Sent()` when DA1 is included, or emitting
+                    // `.rearm` without DA1 when `!fallback_allowed`).
+                    monitor.holdSchemeRequest();
+                } else {
+                    monitor.notePinned(true);
                 }
             }
             var prompt_history_unavailable = false;

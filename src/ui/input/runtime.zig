@@ -53,9 +53,10 @@ const TerminalInputOwner = enum {
 pub fn terminalInputOwner(
     monitor: *const theme_monitor.Monitor,
     paste_active: bool,
+    paste_after_end: bool,
 ) TerminalInputOwner {
-    if (monitor.ownsInput()) return .theme_monitor;
-    if (paste_active) return .paste;
+    if (monitor.enabled and (monitor.hasPendingInput() or monitor.decisionFencePending())) return .theme_monitor;
+    if (paste_active and !(paste_after_end and monitor.enabled and monitor.hasOutstandingFence())) return .paste;
     if (monitor.enabled) return .theme_monitor;
     return .fx_input;
 }
@@ -372,28 +373,57 @@ test "terminal input carries typed question decisions and focused edits" {
     );
 }
 
-test "terminal reply ownership precedes active paste transport" {
+test "terminal reply ownership yields to active paste except for pending prefixes and decision fences" {
     var monitor = theme_monitor.Monitor{};
     monitor.start();
 
-    try std.testing.expect(monitor.takeQueryRequest(0) == null);
+    try std.testing.expectEqual(theme_monitor.WireProbe.none, monitor.plan(0, .{}).probe);
     for ("\x1b[?997;1n") |byte| _ = monitor.feed(byte, 1);
-    try std.testing.expectEqual(
-        theme_monitor.QueryRequest.response_fence,
-        monitor.takeQueryRequest(1000).?,
-    );
-    try std.testing.expectEqual(
-        TerminalInputOwner.theme_monitor,
-        terminalInputOwner(&monitor, true),
-    );
+    try std.testing.expectEqual(theme_monitor.WireProbe.fence, monitor.plan(1_000, .{}).probe);
+    // An in-flight query alone does not steal newly starting bytes from a paste body.
+    try std.testing.expectEqual(TerminalInputOwner.paste, terminalInputOwner(&monitor, true, false));
+    // Once past the paste end marker, an outstanding fence routes coalesced replies back to the monitor.
+    try std.testing.expectEqual(TerminalInputOwner.theme_monitor, terminalInputOwner(&monitor, true, true));
+    try std.testing.expectEqual(TerminalInputOwner.theme_monitor, terminalInputOwner(&monitor, false, false));
 
-    for ("\x1b[?1;2;4c") |byte| {
-        try std.testing.expect(monitor.feed(byte, 1001) != .forward);
-    }
-    try std.testing.expectEqual(
-        TerminalInputOwner.paste,
-        terminalInputOwner(&monitor, true),
-    );
+    // An already-started reply prefix still finishes before returning to paste.
+    for ("\x1b[?1;2;") |byte| try std.testing.expectEqual(.pending, monitor.feed(byte, 1_001));
+    try std.testing.expectEqual(TerminalInputOwner.theme_monitor, terminalInputOwner(&monitor, true, false));
+    for ("4c") |byte| try std.testing.expect(monitor.feed(byte, 1_002) != .forward);
+    try std.testing.expectEqual(TerminalInputOwner.paste, terminalInputOwner(&monitor, true, false));
+    try std.testing.expectEqual(TerminalInputOwner.paste, terminalInputOwner(&monitor, true, true));
+
+    // OSC 11 discard resync yields to paste, while its trailing ESC wait stays owned.
+    for ("\x1b]11;rgba") |byte| _ = monitor.feed(byte, 1_003);
+    try std.testing.expect(!monitor.hasPendingInput());
+    try std.testing.expectEqual(TerminalInputOwner.paste, terminalInputOwner(&monitor, true, false));
+    try std.testing.expectEqual(.pending, monitor.feed(0x1b, 1_004));
+    try std.testing.expect(monitor.hasPendingInput());
+    try std.testing.expectEqual(TerminalInputOwner.theme_monitor, terminalInputOwner(&monitor, true, false));
+    try std.testing.expectEqual(.consumed, monitor.feed('\\', 1_005));
+    try std.testing.expectEqual(TerminalInputOwner.paste, terminalInputOwner(&monitor, true, false));
+
+    // A pending decision fence stays owned even while paste is active so DA1 is counted.
+    monitor.beginDecisionFence();
+    try std.testing.expect(monitor.decisionFencePending());
+    try std.testing.expect(!monitor.hasPendingInput());
+    try std.testing.expectEqual(TerminalInputOwner.theme_monitor, terminalInputOwner(&monitor, true, false));
+    monitor.clearDecisionFence();
+    // Inside paste body it yields again; after end marker the unmatched DA1 keeps the monitor watching.
+    try std.testing.expectEqual(TerminalInputOwner.paste, terminalInputOwner(&monitor, true, false));
+    try std.testing.expectEqual(TerminalInputOwner.theme_monitor, terminalInputOwner(&monitor, true, true));
+}
+
+test "runtime reports whether held launch bytes wait to drain" {
+    var runtime = Runtime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.hasHeldLaunchBytes());
+    runtime.terminal_launch_cursor.feedBytes("ab");
+    try std.testing.expect(runtime.hasHeldLaunchBytes());
+    try std.testing.expectEqual(@as(?u8, 'a'), runtime.takeDeferredTerminalInputByte());
+    try std.testing.expect(runtime.hasHeldLaunchBytes());
+    try std.testing.expectEqual(@as(?u8, 'b'), runtime.takeDeferredTerminalInputByte());
+    try std.testing.expect(!runtime.hasHeldLaunchBytes());
 }
 
 test "approval bytes translate to typed decision actions" {
@@ -919,6 +949,12 @@ pub const Runtime = struct {
     /// that delivery before the next byte, as after a read.
     pub fn takeLaunchDeliveryEnd(self: *Runtime) bool {
         return self.terminal_launch_cursor.takeDeliveryEnd();
+    }
+
+    /// Whether unread bytes captured during launch still wait to drain ahead
+    /// of live terminal input.
+    pub fn hasHeldLaunchBytes(self: *const Runtime) bool {
+        return self.terminal_launch_cursor.heldBytes().len > 0;
     }
 
     /// The input loop settled a delivery. Once it read every byte held at

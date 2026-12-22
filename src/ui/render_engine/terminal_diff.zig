@@ -104,28 +104,27 @@ pub const FrameTerminalTransition = union(enum) {
     }
 };
 
-pub const FrameReset = enum {
+pub const FrameReset = union(enum) {
     none,
     clear,
-    ris,
-    ris_without_paste_events,
+    ris: ui_terminal.RisModes,
 
     pub fn fromPlan(reset_terminal: bool, history_reset_uses_ris: bool) FrameReset {
-        return fromPlanWithPasteEvents(reset_terminal, history_reset_uses_ris, true);
+        return fromPlanWithModes(reset_terminal, history_reset_uses_ris, .{});
     }
 
-    pub fn fromPlanWithPasteEvents(
+    pub fn fromPlanWithModes(
         reset_terminal: bool,
         history_reset_uses_ris: bool,
-        paste_events_enabled: bool,
+        modes: ui_terminal.RisModes,
     ) FrameReset {
         if (!reset_terminal) return .none;
         if (!history_reset_uses_ris) return .clear;
-        return if (paste_events_enabled) .ris else .ris_without_paste_events;
+        return .{ .ris = modes };
     }
 
     fn isRis(self: FrameReset) bool {
-        return self == .ris or self == .ris_without_paste_events;
+        return self == .ris;
     }
 };
 
@@ -138,7 +137,7 @@ const FrameCommitInput = struct {
     repaint_window: paint_plan.FrameRepaintWindow,
     synchronized_update: bool,
     history_reset_uses_ris: bool = false,
-    paste_events_enabled: bool = true,
+    ris_modes: ui_terminal.RisModes = .{},
     paste_events_transition: ui_terminal.PasteEventsTransition = .none,
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
@@ -380,7 +379,7 @@ pub const PreparedTerminalMovement = struct {
             self.target_cols != target_cols or
             !std.meta.eql(self.scroll_rows, expected_rows) or
             !std.meta.eql(self.terminal_transition, terminal_transition) or
-            self.reset != reset or
+            !std.meta.eql(self.reset, reset) or
             self.presentation != presentation or
             self.reset.isRis() != (self.sync_prefix_offset > 0) or
             self.sync_prefix_offset > self.bytes.len or
@@ -914,10 +913,10 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     if (input.document_append.reset_replay and !input.surface.plan.reset_terminal) {
         return error.InvalidFrameScrollPlan;
     }
-    const reset = FrameReset.fromPlanWithPasteEvents(
+    const reset = FrameReset.fromPlanWithModes(
         input.surface.plan.reset_terminal,
         input.history_reset_uses_ris,
-        input.paste_events_enabled,
+        input.ris_modes,
     );
     var local_movement: ?PreparedTerminalMovement = null;
     defer if (local_movement) |*movement| movement.deinit(alloc);
@@ -1448,7 +1447,7 @@ test "a theme's foreground is sent until a whole frame commits it, never without
             .plan = reset_plan,
             .surface_shadow = targets[3],
             .history_reset_uses_ris = true,
-            .paste_events_enabled = paste_events,
+            .ris_modes = .{ .paste_events = paste_events },
         })).is_committed());
         try std.testing.expect(std.mem.find(u8, sink.bytes.items, osc10) != null);
         try std.testing.expectEqual(@as(?u24, 0xc80df5), shadow.default_foreground);
@@ -1545,7 +1544,7 @@ test "a frame with a background theme sets the terminal's background, and a them
     const holly = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\", \"background\": \"#0b3d0b\" }", .{});
     const plain = try shared_theme.parse(arena.allocator(), "{ \"type\": \"dark\" }", .{});
     const osc11 = "\x1b]11;#0b3d0b\x1b\\";
-    const osc111 = "\x1b]111\x1b\\";
+    const osc111 = "\x1b]111\x07";
 
     var shadow = try vt_emulator.Grid.init(alloc, 8, 4);
     defer shadow.deinit();
@@ -2585,13 +2584,13 @@ fn appendFrameReset(
     if (reset == .none) return 0;
     const start = bytes.written().len;
     var sync_prefix_offset: usize = 0;
-    if (reset.isRis()) {
-        try bytes.writer.writeAll("\x1bc");
-        try bytes.writer.writeAll(ui_terminal.interactiveModeEnableSequenceWithPasteEvents(
-            null,
-            reset == .ris,
-        ));
-        sync_prefix_offset = bytes.written().len;
+    switch (reset) {
+        .none, .clear => {},
+        .ris => |modes| {
+            try bytes.writer.writeAll("\x1bc");
+            try ui_terminal.writeRisModeRestore(&bytes.writer, modes);
+            sync_prefix_offset = bytes.written().len;
+        },
     }
     // The only history clear fx sends, in tmux too. 2J comes first because
     // tmux with scroll-on-clear moves the cleared screen into its history,
@@ -3085,7 +3084,7 @@ const TestFrameCommitOptions = struct {
     prepared_movement: ?*const PreparedTerminalMovement = null,
     synchronized_update: ?bool = null,
     history_reset_uses_ris: bool = false,
-    paste_events_enabled: bool = true,
+    ris_modes: ui_terminal.RisModes = .{},
     paste_events_transition: ui_terminal.PasteEventsTransition = .none,
     screen_colors: ?ScreenColors = null,
     keep_terminal_background: bool = false,
@@ -3113,7 +3112,7 @@ fn flush_test_frame(
         ),
         .synchronized_update = options.synchronized_update orelse true,
         .history_reset_uses_ris = options.history_reset_uses_ris,
-        .paste_events_enabled = options.paste_events_enabled,
+        .ris_modes = options.ris_modes,
         .paste_events_transition = options.paste_events_transition,
         .scroll_plan = frame_scroll_plan.merge(
             plan.layout.rows,
@@ -3295,7 +3294,7 @@ test "a diff frame of two bands closes a link the terminal holds once" {
         .repaint_window = window,
         .synchronized_update = true,
         .history_reset_uses_ris = false,
-        .paste_events_enabled = true,
+        .ris_modes = .{},
         .scroll_plan = frame_scroll_plan.merge(plan.layout.rows, 1, 0, 0),
         .document_append = .{},
         .terminal_transition = .none,
@@ -3343,7 +3342,7 @@ test "a diff frame of two bands keeps a held style on its later band while it cl
         .repaint_window = window,
         .synchronized_update = true,
         .history_reset_uses_ris = false,
-        .paste_events_enabled = true,
+        .ris_modes = .{},
         .scroll_plan = frame_scroll_plan.merge(plan.layout.rows, 1, 0, 0),
         .document_append = .{},
         .terminal_transition = .none,
@@ -3800,7 +3799,7 @@ test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup"
     seed.autowrap = false;
     try seed.feed("normal\x1b[?1049happroval");
 
-    for ([_]FrameReset{ .clear, .ris }) |reset| {
+    for ([_]FrameReset{ .clear, .{ .ris = .{} } }) |reset| {
         var plan = testPlan();
         plan.reset_terminal = true;
         var uninterrupted = try cloneAuthoritativeShadow(alloc, &seed, 8, 4);
@@ -3827,7 +3826,7 @@ test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup"
             .document_append = document_append,
             .terminal_transition = transition,
             .prepared_movement = &movement,
-            .history_reset_uses_ris = reset == .ris,
+            .history_reset_uses_ris = reset.isRis(),
         });
         try std.testing.expect(complete.is_committed());
         const restore = std.mem.find(u8, sink.bytes.items, ui_terminal.alternate_screen_leave_sequence).?;
@@ -3837,7 +3836,7 @@ test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup"
         try std.testing.expect(std.mem.startsWith(u8, sink.bytes.items[content_end..], "\x1b[?7l"));
         const append_end = content_end + "\x1b[?7l".len;
         try std.testing.expect(restore < clear and clear < document);
-        if (reset == .ris) {
+        if (reset.isRis()) {
             const ris = std.mem.find(u8, sink.bytes.items, "\x1bc").?;
             const sync = std.mem.find(u8, sink.bytes.items, "\x1b[?2026h").?;
             try std.testing.expect(restore < ris and ris < sync and sync < clear);
@@ -3868,7 +3867,7 @@ test "a cut anywhere in a normal-screen reset replay ends fx, after its cleanup"
                 .document_append = document_append,
                 .terminal_transition = transition,
                 .prepared_movement = &movement,
-                .history_reset_uses_ris = reset == .ris,
+                .history_reset_uses_ris = reset.isRis(),
             });
             // This sink cannot keep the cut frame's tail, and the next frame
             // would replay the whole flow again, so a cut redraw ends fx; the
@@ -4472,7 +4471,7 @@ test "flushFrame RIS omits paste events when disabled" {
         .repaint_window = paint_plan.FrameRepaintWindow.fromPlan(surface.plan, .{ .include_transcript = true }),
         .synchronized_update = true,
         .history_reset_uses_ris = true,
-        .paste_events_enabled = false,
+        .ris_modes = .{ .paste_events = false },
         .scroll_plan = testScrollPlan(0),
         .sink = sink.frameSink(),
         .metrics = &metrics,
@@ -4484,6 +4483,89 @@ test "flushFrame RIS omits paste events when disabled" {
         ui_terminal.interactiveModeEnableSequenceWithPasteEvents(null, false),
     ) != null);
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[?5522h") == null);
+}
+
+test "RIS restores requested theme and focus modes before sync_prefix_offset and omits them by default" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(std.meta.eql(
+        FrameReset.fromPlan(true, true),
+        FrameReset.fromPlanWithModes(true, true, .{}),
+    ));
+
+    const cases = [_]ui_terminal.RisModes{
+        .{},
+        .{ .theme_notifications = true },
+        .{ .focus_reporting = true },
+        .{ .paste_events = false, .theme_notifications = true, .focus_reporting = true },
+    };
+    for (cases) |modes| {
+        var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+        defer previous.deinit();
+        try previous.feed("\x1b[1;1Hshell");
+
+        var movement = try prepareTerminalMovementForFrame(
+            alloc,
+            &previous,
+            .{},
+            0,
+            0,
+            8,
+            4,
+            0,
+            .none,
+            FrameReset.fromPlanWithModes(true, true, modes),
+            .styled,
+        );
+        defer movement.deinit(alloc);
+
+        try std.testing.expect(movement.sync_prefix_offset > 0);
+        const prefix = movement.bytes[0..movement.sync_prefix_offset];
+        const suffix = movement.bytes[movement.sync_prefix_offset..];
+        const ris = std.mem.find(u8, prefix, "\x1bc") orelse return error.TestExpectedRis;
+        try std.testing.expect(std.mem.find(u8, suffix, "\x1b[?2031h") == null);
+        try std.testing.expect(std.mem.find(u8, suffix, "\x1b[?1004h") == null);
+
+        if (modes.theme_notifications) {
+            const theme_on = std.mem.find(u8, prefix, "\x1b[?2031h") orelse return error.TestExpectedThemeNotifications;
+            try std.testing.expect(ris < theme_on);
+        } else {
+            try std.testing.expect(std.mem.find(u8, prefix, "\x1b[?2031h") == null);
+        }
+
+        if (modes.focus_reporting) {
+            const focus_on = std.mem.find(u8, prefix, "\x1b[?1004h") orelse return error.TestExpectedFocusReporting;
+            try std.testing.expect(ris < focus_on);
+        } else {
+            try std.testing.expect(std.mem.find(u8, prefix, "\x1b[?1004h") == null);
+        }
+
+        var plan = testPlan();
+        plan.reset_terminal = true;
+        var sink = TestSink{};
+        defer sink.deinit(alloc);
+        try std.testing.expect((try flush_test_frame(&previous, &sink, .{
+            .plan = plan,
+            .surface_shadow = movement.post_movement,
+            .prepared_movement = &movement,
+            .synchronized_update = true,
+            .history_reset_uses_ris = true,
+            .ris_modes = modes,
+        })).is_committed());
+
+        const sync_begin = std.mem.find(u8, sink.bytes.items, "\x1b[?2026h") orelse return error.TestExpectedSyncBegin;
+        if (modes.theme_notifications) {
+            const theme_on = std.mem.find(u8, sink.bytes.items, "\x1b[?2031h") orelse return error.TestExpectedThemeNotifications;
+            try std.testing.expect(theme_on < sync_begin);
+        } else {
+            try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[?2031h") == null);
+        }
+        if (modes.focus_reporting) {
+            const focus_on = std.mem.find(u8, sink.bytes.items, "\x1b[?1004h") orelse return error.TestExpectedFocusReporting;
+            try std.testing.expect(focus_on < sync_begin);
+        } else {
+            try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[?1004h") == null);
+        }
+    }
 }
 
 test "flushFrame emits terminal scroll inside synchronized frame bytes" {

@@ -1286,6 +1286,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                     display_skill_tokens,
                 );
             if (try composerKeepsPrompt(app, admission)) return;
+            if (comptime @hasDecl(App, "notePromptSubmittedForTheme")) app.notePromptSubmittedForTheme();
             if (own_turn) app.openSubagentTurnWork(admittedTurnId(agents.screenAgentOf(app), admission));
             commitStableExtractedImageIds(app, agents.screenAgentOf(app), extracted.images);
             commitRemappedImageIds(app, agents.screenAgentOf(app), visual_text.next_image_id);

@@ -69,13 +69,35 @@ CONSTANTS
                   \*   "guess_over_held_read": a read's deadline settles a switch's guess
                   \*     while the read that switch's hold left to the loop is still
                   \*     owed, as after the loop sent the held scheme request
+                  \*   "da1_before_996": a switch writes the DA1 fence ahead of the scheme
+                  \*     request, so a reporting terminal is marked unsupported
+                  \*   "timeout_marks_unsupported": a probe timeout marks an unknown
+                  \*     capability unsupported
+                  \*   "focus_leaks_on_pin": entering a pin leaves focus reporting enabled
+                  \*   "focus_in_hold": focus reporting toggles during an input hold
+                  \*   "solicited_drops_bg": a solicited 997 reply of the opposite mode
+                  \*     settles instead of the OSC 11 reply in the same fenced probe
+                  \*   "two_fences": a fallback probe fires while another fence is out
     MaxSwitches, MaxFlips, MaxHolds,
-    MaxBgs        \* how many times fx gives the terminal its background or gives it back
+    MaxBgs,       \* how many times fx gives the terminal its background or gives it back
+    FallbackEnabled, \* model capability discovery, focus reporting, pinning, and timeouts
+    MaxFallbacks  \* how many fallback probes or probe timeouts may occur
 
 Modes == {"dark", "light"}
+Caps == {"unknown", "supported", "unsupported"}
 Mode(light) == IF light THEN "light" ELSE "dark"
 Msg(k, old) == [k |-> k, old |-> old]
 Answer(k, m) == [k |-> k, m |-> m]
+CountKind(seq, k) ==
+    LET RECURSIVE Go(_)
+        Go(i) == IF i > Len(seq) THEN 0
+                 ELSE (IF seq[i].k = k THEN 1 ELSE 0) + Go(i + 1)
+    IN Go(1)
+KeepKinds(seq, kinds) ==
+    LET RECURSIVE Go(_)
+        Go(i) == IF i > Len(seq) THEN <<>>
+                 ELSE (IF seq[i].k \in kinds THEN <<seq[i]>> ELSE <<>>) \o Go(i + 1)
+    IN Go(1)
 
 VARIABLES
     term_light,   \* the terminal's mode, of its background and of its reports
@@ -83,9 +105,9 @@ VARIABLES
     toTerm,       \* what fx wrote that the terminal has not read
     toFx,         \* what the terminal sent that fx has not read
     hold,         \* a paste or the native clear probe holds fx's input
-    q,            \* the read: "idle", "fence" (a fence out), "ready" (its answer came),
-                  \* "bg" (a background query out), or "report" (fx asked nothing, as the
-                  \* terminal shows fx's background, and a guess waits for a report)
+    q,            \* the read: "idle", "fence" (a drain fence out), "ready" (its answer
+                  \* came), "bg" (a background query out), "scheme" (a scheme fence out),
+                  \* or "report" (fx asked nothing, and a guess waits for a report)
     bg_reply,     \* the reply the query out got: "none" or a mode
     dirty,        \* theme_dirty: the read must be done again
     notif,        \* notification_light: the mode of a report that waits, or "none"
@@ -106,17 +128,34 @@ VARIABLES
                   \* fx has not given it back since, so fx asks nothing by design
     reports,      \* the terminal sends the color-scheme reports it is asked for
     hold_read,    \* a switch during a hold left its read to the loop, which has not done it
+    cap_scheme,   \* discovered DEC 2031 support: unknown, supported, or unsupported
+    cap_osc11,    \* discovered OSC 11 support: unknown, supported, or unsupported
+    scheme_fenced, \* the fence in flight also fences a 996n request
+    soliciting,   \* a solicited 997 reply from the current combined probe is still expected
+    rearm_seen,   \* term_light seen at TermRead(Rearm) right before a combined Query
+    pinned,       \* theme is pinned (light, dark, or off)
+    focus_on,     \* focus reporting (DEC 1004) is currently enabled
+    fallback_due, \* a fallback OSC 11 probe (focus-in, submit, periodic) is pending
+    fallbacks,    \* fallback triggers fired so far
+    timeouts,     \* probe timeouts with a dropped fence so far
+    timeout_marked, \* a timeout wrongly marked an unknown capability unsupported
     switches, flips, holds, bgs
 
 bg_vars == <<own_bg, term_own, own_at_switch, reports, bgs>>
+fb_vars == <<cap_scheme, cap_osc11, scheme_fenced, soliciting, rearm_seen,
+             pinned, focus_on, fallback_due, fallbacks, timeouts, timeout_marked>>
+cap_vars == <<cap_scheme, cap_osc11, timeout_marked>>
 
 vars == <<term_light, notif_on, toTerm, toFx, hold, q, bg_reply, dirty, notif, reread, rearm_due,
           pending, shown, wrote_in_hold, last_report, stale_settle, answers, early, guess_due, switches, flips,
-          holds, bg_vars, hold_read>>
+          holds, bg_vars, hold_read, fb_vars>>
+
+WantsFocus == FallbackEnabled /\ ~pinned /\ cap_scheme = "unsupported" /\ cap_osc11 = "supported"
+FallbackActive == WantsFocus /\ ~own_bg
 
 TypeOK ==
     /\ term_light \in BOOLEAN /\ notif_on \in BOOLEAN /\ hold \in BOOLEAN
-    /\ q \in {"idle", "fence", "ready", "bg", "report"}
+    /\ q \in {"idle", "fence", "ready", "bg", "scheme", "report"}
     /\ bg_reply \in Modes \cup {"none"} /\ notif \in Modes \cup {"none"}
     /\ pending \in Modes \cup {"none"} /\ shown \in Modes \cup {"none"}
     /\ dirty \in BOOLEAN /\ reread \in BOOLEAN /\ rearm_due \in BOOLEAN /\ wrote_in_hold \in BOOLEAN
@@ -124,6 +163,12 @@ TypeOK ==
     /\ answers \in BOOLEAN /\ early \in BOOLEAN /\ guess_due \in BOOLEAN
     /\ own_bg \in BOOLEAN /\ term_own \in BOOLEAN /\ own_at_switch \in BOOLEAN /\ reports \in BOOLEAN
     /\ bgs \in 0..MaxBgs /\ hold_read \in BOOLEAN
+    /\ cap_scheme \in Caps /\ cap_osc11 \in Caps
+    /\ scheme_fenced \in BOOLEAN /\ soliciting \in BOOLEAN
+    /\ rearm_seen \in Modes \cup {"none"}
+    /\ pinned \in BOOLEAN /\ focus_on \in BOOLEAN /\ fallback_due \in BOOLEAN
+    /\ fallbacks \in 0..MaxFallbacks /\ timeouts \in 0..MaxFallbacks
+    /\ timeout_marked \in BOOLEAN
 
 Init ==
     /\ term_light \in BOOLEAN
@@ -137,6 +182,10 @@ Init ==
     /\ guess_due = FALSE
     /\ own_bg = FALSE /\ term_own = FALSE /\ own_at_switch = FALSE
     /\ switches = 0 /\ flips = 0 /\ holds = 0 /\ bgs = 0 /\ hold_read = FALSE
+    /\ cap_scheme = "unknown" /\ cap_osc11 = "unknown"
+    /\ scheme_fenced = FALSE /\ soliciting = FALSE /\ rearm_seen = "none"
+    /\ pinned = FALSE /\ focus_on = FALSE /\ fallback_due = FALSE
+    /\ fallbacks = 0 /\ timeouts = 0 /\ timeout_marked = FALSE
 
 Query == Msg("query", Mode(term_light))
 Fence == Msg("fence", "none")
@@ -153,11 +202,14 @@ GiveBackBg == Msg("giveback", "none")
 SwitchOut ==
     /\ switches < MaxSwitches
     /\ switches' = switches + 1
-    /\ shown' = (IF pending # "none" THEN pending ELSE shown) /\ pending' = "none"
+    /\ shown' = (IF pending # "none" /\ ~pinned THEN pending ELSE shown) /\ pending' = "none"
+    /\ pinned' = FALSE
+    /\ fallback_due' = FALSE
+    /\ notif' = (IF pinned THEN "none" ELSE notif)
     /\ guess_due' \in BOOLEAN
     /\ IF hold
          THEN /\ dirty' = TRUE /\ reread' = TRUE /\ hold_read' = TRUE
-              /\ UNCHANGED <<q, bg_reply>>
+              /\ UNCHANGED <<q, bg_reply, scheme_fenced, soliciting>>
               /\ CASE Variant = "write_in_hold" ->
                         /\ toTerm' = Append(toTerm, Rearm) /\ wrote_in_hold' = TRUE
                         /\ rearm_due' = rearm_due
@@ -168,41 +220,98 @@ SwitchOut ==
                         /\ UNCHANGED <<toTerm, wrote_in_hold>>
          ELSE \* It sends the request at once, also one an earlier switch held,
               \* so the loop owes none (app_render_runtime.zig watchTerminalMode).
-              /\ rearm_due' = FALSE
               /\ UNCHANGED wrote_in_hold
-              /\ CASE q \in {"bg", "fence"} ->
+              /\ CASE q \in {"bg", "fence", "scheme"} ->
                         \* A read is out: it answers this one too, and the mark of a
                         \* report newer than its reply, or of a read owed since, stays.
-                        /\ dirty' = (IF Variant = "clear_dirty_before_wait" /\ q = "bg" THEN FALSE ELSE dirty)
-                        /\ UNCHANGED <<q, bg_reply, reread, hold_read>>
-                        /\ toTerm' = Append(toTerm, Rearm)
+                        /\ IF FallbackEnabled
+                             THEN /\ rearm_due' = TRUE
+                                  /\ dirty' = (IF ~own_bg /\ q = "bg" THEN TRUE ELSE dirty)
+                                  /\ reread' = TRUE
+                                  /\ UNCHANGED <<q, bg_reply, hold_read, toTerm, scheme_fenced, soliciting>>
+                             ELSE /\ rearm_due' = FALSE
+                                  /\ dirty' = (IF Variant = "clear_dirty_before_wait" /\ q = "bg" THEN FALSE ELSE dirty)
+                                  /\ UNCHANGED <<q, bg_reply, reread, hold_read, scheme_fenced, soliciting>>
+                                  /\ toTerm' = Append(toTerm, Rearm)
                    [] own_bg ->
-                        \* A query would read fx's color, so the guess waits for a
-                        \* report until the read's deadline.
+                        \* A query would read fx's color, so fx asks only for the scheme.
+                        /\ rearm_due' = FALSE
                         /\ dirty' = FALSE /\ reread' = FALSE /\ hold_read' = FALSE
-                        /\ q' = "report" /\ bg_reply' = "none"
-                        /\ toTerm' = Append(toTerm, Rearm)
+                        /\ bg_reply' = "none" /\ soliciting' = FALSE
+                        /\ IF FallbackEnabled
+                             THEN /\ q' = "scheme" /\ scheme_fenced' = TRUE
+                                  /\ toTerm' = toTerm \o (IF Variant = "da1_before_996"
+                                                          THEN <<Fence, Rearm>>
+                                                          ELSE <<Rearm, Fence>>)
+                             ELSE /\ q' = "report" /\ scheme_fenced' = FALSE
+                                  /\ toTerm' = Append(toTerm, Rearm)
                    [] OTHER ->
-                        \* Its read does the one a hold or a give-back left too.
+                        \* Its read does the one a hold or a give-back left too, with DA1 last.
+                        /\ rearm_due' = FALSE
                         /\ dirty' = FALSE /\ reread' = FALSE /\ hold_read' = FALSE
                         /\ q' = "bg" /\ bg_reply' = "none"
-                        /\ toTerm' = toTerm \o <<Query, Fence, Rearm>>
+                        /\ scheme_fenced' = FallbackEnabled
+                        /\ IF Variant = "da1_before_996"
+                             THEN /\ soliciting' = FALSE
+                                  /\ toTerm' = toTerm \o <<Query, Fence, Rearm>>
+                             ELSE /\ soliciting' = TRUE
+                                  /\ toTerm' = toTerm \o <<Rearm, Query, Fence>>
     /\ own_at_switch' = own_bg
-    /\ UNCHANGED <<term_light, notif_on, toFx, hold, notif, flips, holds, last_report, stale_settle,
-                   answers, early, own_bg, term_own, reports, bgs>>
+    /\ UNCHANGED <<term_light, notif_on, toFx, hold, flips, holds, last_report, stale_settle,
+                   answers, early, own_bg, term_own, reports, bgs,
+                   cap_vars, rearm_seen, focus_on, fallbacks, timeouts>>
+
+\* Switching into a pinned theme locks out fallback probes and disables focus
+\* reporting immediately unless a hold defers the write.
+PinEnter ==
+    /\ FallbackEnabled /\ ~pinned /\ fallbacks < MaxFallbacks
+    /\ pinned' = TRUE
+    /\ pending' = "none"
+    /\ fallback_due' = FALSE
+    /\ dirty' = (IF hold_read THEN dirty ELSE FALSE)
+    /\ reread' = (IF hold_read THEN reread ELSE FALSE)
+    /\ soliciting' = FALSE
+    /\ focus_on' = (IF hold \/ Variant = "focus_leaks_on_pin" THEN focus_on ELSE FALSE)
+    /\ fallbacks' = fallbacks + 1
+    /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, hold, q, bg_reply, notif, rearm_due, shown,
+                   wrote_in_hold, last_report, stale_settle, answers, early, guess_due,
+                   switches, flips, holds, bg_vars, hold_read,
+                   cap_vars, scheme_fenced, rearm_seen, timeouts>>
 
 \* One pass of the loop sends what a switch held before the read's fence or
 \* query, so the report comes ahead of the read's deadline.
 HeldFirst == Variant = "held_after_read" \/ ~rearm_due
 
 LoopHeld ==
-    /\ ~hold /\ rearm_due
+    /\ ~hold /\ ~pinned /\ rearm_due
     /\ Variant = "held_after_read" => (~dirty /\ q = "idle")
     /\ rearm_due' = FALSE
     /\ toTerm' = Append(toTerm, Rearm)
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, q, bg_reply, dirty, notif, reread, pending, shown,
                    wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars, hold_read>>
+                   bg_vars, hold_read, fb_vars>>
+
+\* Shared settlement when a read ends without an OSC 11 reply.
+SettleUnanswered ==
+    /\ notif' = "none"
+    /\ LET owed == hold_read /\ Variant # "clear_dirty_with_no_guess" IN
+       CASE pinned ->
+              /\ dirty' = owed /\ guess_due' = FALSE
+              /\ UNCHANGED <<pending, early>>
+         [] notif # "none" ->
+              /\ pending' = notif /\ dirty' = owed /\ guess_due' = FALSE
+              /\ UNCHANGED early
+         [] guess_due /\ (rearm_due \/ (hold_read /\ Variant # "guess_over_held_read"))
+                      /\ Variant # "held_after_read" ->
+              /\ dirty' = TRUE
+              /\ UNCHANGED <<pending, early, guess_due>>
+         [] guess_due ->
+              \E guess \in Modes :
+                /\ pending' = guess /\ dirty' = owed /\ guess_due' = FALSE
+                /\ early' = (early \/ rearm_due \/ hold_read)
+         [] OTHER ->
+              /\ dirty' = owed
+              /\ UNCHANGED <<pending, early, guess_due>>
 
 \* While the terminal shows fx's background a query would read fx's color, so
 \* fx asks nothing (theme_monitor.zig settleWithoutAsking): a report that
@@ -218,17 +327,18 @@ SettleWithoutAsking ==
     /\ UNCHANGED <<toTerm, bg_reply>>
 
 LoopFence ==
-    /\ ~hold /\ q = "idle" /\ dirty /\ HeldFirst
+    /\ ~hold /\ ~pinned /\ q = "idle" /\ dirty /\ HeldFirst
     /\ IF own_bg
          THEN SettleWithoutAsking
          ELSE /\ q' = "fence" /\ reread' = FALSE /\ hold_read' = FALSE
               /\ toTerm' = Append(toTerm, Fence)
               /\ UNCHANGED <<bg_reply, dirty, notif, pending, guess_due>>
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, rearm_due, shown,
-                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, bg_vars>>
+                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, bg_vars,
+                   fb_vars>>
 
 LoopQuery ==
-    /\ ~hold /\ q = "ready" /\ HeldFirst
+    /\ ~hold /\ ~pinned /\ q = "ready" /\ HeldFirst
     /\ IF own_bg
          THEN SettleWithoutAsking
          ELSE /\ q' = "bg" /\ bg_reply' = "none" /\ dirty' = FALSE
@@ -237,15 +347,54 @@ LoopQuery ==
               /\ toTerm' = toTerm \o <<Query, Fence>> /\ hold_read' = FALSE
               /\ UNCHANGED <<notif, reread, pending, guess_due>>
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, rearm_due, shown,
-                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, bg_vars>>
+                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, bg_vars,
+                   fb_vars>>
+
+\* Sync DEC 1004 focus reporting when entering fallback mode (or during a hold
+\* in the planted focus_in_hold mutant).
+LoopFocus ==
+    /\ FallbackEnabled
+    /\ (Variant = "focus_in_hold" \/ ~hold)
+    /\ focus_on # WantsFocus
+    /\ focus_on' = WantsFocus
+    /\ wrote_in_hold' = (wrote_in_hold \/ hold)
+    /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, hold, q, bg_reply, dirty, notif, reread, rearm_due,
+                   pending, shown, last_report, stale_settle, answers, early, guess_due,
+                   switches, flips, holds, bg_vars, hold_read,
+                   cap_vars, scheme_fenced, soliciting, rearm_seen, pinned, fallback_due, fallbacks, timeouts>>
+
+\* A focus-in, prompt submit, or periodic timer queues a 1-step OSC 11 check.
+FallbackTrigger ==
+    /\ FallbackActive /\ fallbacks < MaxFallbacks /\ ~fallback_due
+    /\ (Variant = "two_fences" \/ q = "idle")
+    /\ fallback_due' = TRUE
+    /\ fallbacks' = fallbacks + 1
+    /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, hold, q, bg_reply, dirty, notif, reread, rearm_due,
+                   pending, shown, wrote_in_hold, last_report, stale_settle, answers, early, guess_due,
+                   switches, flips, holds, bg_vars, hold_read,
+                   cap_vars, scheme_fenced, soliciting, rearm_seen, pinned, focus_on, timeouts>>
+
+LoopFallback ==
+    /\ FallbackEnabled /\ ~hold /\ ~pinned /\ fallback_due /\ ~own_bg /\ HeldFirst
+    /\ (Variant = "two_fences" \/ q = "idle")
+    /\ fallback_due' = FALSE
+    /\ q' = "bg" /\ bg_reply' = "none"
+    /\ scheme_fenced' = FALSE /\ soliciting' = FALSE
+    /\ toTerm' = toTerm \o <<Query, Fence>>
+    /\ UNCHANGED <<term_light, notif_on, toFx, hold, dirty, notif, reread, rearm_due, pending, shown,
+                   wrote_in_hold, last_report, stale_settle, answers, early, guess_due,
+                   switches, flips, holds, bg_vars, hold_read,
+                   cap_vars, rearm_seen, pinned, focus_on, fallbacks, timeouts>>
 
 \* A read of the terminal's own background is owed and its query is not out
 \* yet (theme_monitor.zig keepsTerminalBackground). A mark set while a query
 \* is out owes a second read: FxRead drops that query's reply for it, and the
 \* loop asks again.
 ReadWaitsToAsk ==
-    \/ q \in {"fence", "ready"}
-    \/ dirty /\ (q = "idle" \/ (q = "bg" /\ Variant # "paint_over_owed_read"))
+    ~pinned /\ (
+        \/ q \in {"fence", "ready"}
+        \/ (dirty \/ fallback_due) /\ (q = "idle" \/ (q \in {"bg", "scheme"} /\ Variant # "paint_over_owed_read"))
+    )
 
 \* A frame gives the terminal the theme's background. It keeps the
 \* terminal's own while a read waits to ask: once the query is out, the
@@ -261,7 +410,7 @@ FrameBg ==
     /\ wrote_in_hold' = (wrote_in_hold \/ hold)
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, q, bg_reply, dirty, notif, reread, rearm_due, pending,
                    shown, switches, flips, holds, last_report, stale_settle, answers, early,
-                   guess_due, term_own, own_at_switch, reports, hold_read>>
+                   guess_due, term_own, own_at_switch, reports, hold_read, fb_vars>>
 
 \* fx gives its background back (OSC 111), which marks the read
 \* (theme_monitor.zig noteOwnBackground), at any time, also while the session
@@ -274,50 +423,59 @@ GiveBack ==
     /\ own_bg' = FALSE /\ bgs' = bgs + 1 /\ own_at_switch' = FALSE
     /\ toTerm' = Append(toTerm, GiveBackBg)
     /\ wrote_in_hold' = (wrote_in_hold \/ hold)
-    /\ dirty' = TRUE /\ reread' = TRUE
+    /\ dirty' = (IF pinned THEN dirty ELSE TRUE)
+    /\ reread' = (IF pinned THEN reread ELSE TRUE)
     /\ q' = (IF q = "report" THEN "idle" ELSE q)
     /\ UNCHANGED <<term_light, notif_on, toFx, hold, bg_reply, notif, rearm_due, pending, shown,
                    switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   term_own, reports, hold_read>>
+                   term_own, reports, hold_read, fb_vars>>
 
 LoopApply ==
     /\ pending # "none"
-    /\ shown' = pending /\ pending' = "none"
+    /\ shown' = (IF pinned THEN shown ELSE pending) /\ pending' = "none"
     /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, hold, q, bg_reply, dirty, notif, reread, rearm_due,
                    wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars, hold_read>>
+                   bg_vars, hold_read, fb_vars>>
 
 \* The read's deadline passes with no reply, or, for a read that asked
 \* nothing, with no report yet: everything on the wire has come, as the
 \* deadline is long next to a terminal's answer. The report that waits
-\* settles (the code settles it as soon as it comes, which ends the same),
-\* else the guess a switch left, which COLORFGBG gives and can be wrong.
+\* settles, else the guess a switch left, which COLORFGBG gives and can be wrong.
 Deadline ==
     /\ q \in {"bg", "report"} /\ bg_reply = "none" /\ toTerm = <<>> /\ toFx = <<>>
-    /\ q' = "idle" /\ notif' = "none"
-    \* The read a switch during a hold left to the loop stays owed until the
-    \* loop starts it (theme_monitor.zig read_held).
-    /\ LET owed == hold_read /\ Variant # "clear_dirty_with_no_guess" IN
-       CASE notif # "none" ->
-              /\ pending' = notif /\ dirty' = owed /\ guess_due' = FALSE
-              /\ UNCHANGED early
-         [] guess_due /\ (rearm_due \/ (hold_read /\ Variant # "guess_over_held_read"))
-                      /\ Variant # "held_after_read" ->
-              \* The report the held request asks for can still answer, and so
-              \* can the read a held switch left to the loop, so the guess waits
-              \* for the read the loop does, also once it sent that request
-              \* (theme_monitor.zig settleNotificationFallback).
-              /\ dirty' = TRUE
-              /\ UNCHANGED <<pending, early, guess_due>>
-         [] guess_due ->
-              \E guess \in Modes :
-                /\ pending' = guess /\ dirty' = owed /\ guess_due' = FALSE
-                /\ early' = (early \/ rearm_due \/ hold_read)
-         [] OTHER ->
-              /\ dirty' = owed
-              /\ UNCHANGED <<pending, early, guess_due>>
+    /\ q' = "idle"
+    /\ scheme_fenced' = FALSE /\ soliciting' = FALSE
+    /\ SettleUnanswered
     /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, hold, bg_reply, reread, rearm_due, shown,
-                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, bg_vars, hold_read>>
+                   wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, bg_vars, hold_read,
+                   cap_vars, rearm_seen, pinned, focus_on, fallback_due, fallbacks, timeouts>>
+
+\* A fenced probe times out without its DA1 fence (RTT past 1,000 ms or DA1
+\* dropped in a paste suffix). Capabilities stay unknown rather than flipping
+\* to unsupported.
+Timeout ==
+    /\ FallbackEnabled /\ timeouts < MaxFallbacks /\ q \in {"bg", "scheme", "fence"}
+    /\ timeouts' = timeouts + 1
+    /\ toTerm' = KeepKinds(toTerm, {"rearm", "ownbg", "giveback"})
+    /\ toFx' = KeepKinds(toFx, {"report", "sol_report"})
+    /\ q' = "idle" /\ bg_reply' = "none"
+    /\ scheme_fenced' = FALSE /\ soliciting' = FALSE /\ rearm_seen' = "none"
+    /\ IF Variant = "timeout_marks_unsupported"
+         THEN /\ cap_osc11' = (IF q = "bg" /\ cap_osc11 = "unknown" THEN "unsupported" ELSE cap_osc11)
+              /\ cap_scheme' = (IF scheme_fenced /\ cap_scheme = "unknown" THEN "unsupported" ELSE cap_scheme)
+              /\ timeout_marked' = (timeout_marked
+                                    \/ (q = "bg" /\ cap_osc11 = "unknown")
+                                    \/ (scheme_fenced /\ cap_scheme = "unknown"))
+              /\ focus_on' = (IF q = "bg" /\ cap_osc11 = "unknown" THEN FALSE ELSE focus_on)
+         ELSE UNCHANGED <<cap_vars, focus_on>>
+    /\ IF q \in {"bg", "scheme"}
+         THEN SettleUnanswered
+         ELSE /\ dirty' = (hold_read /\ Variant # "clear_dirty_with_no_guess")
+              /\ notif' = "none" /\ guess_due' = FALSE
+              /\ UNCHANGED <<pending, early>>
+    /\ UNCHANGED <<term_light, notif_on, hold, reread, rearm_due, shown, wrote_in_hold,
+                   switches, flips, holds, last_report, stale_settle, answers, bg_vars, hold_read,
+                   pinned, fallback_due, fallbacks>>
 
 \* A hold starts with nothing on the wire, so every reply it could catch is
 \* one that fx wrote during it.
@@ -326,13 +484,16 @@ HoldStart ==
     /\ hold' = TRUE /\ holds' = holds + 1
     /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, q, bg_reply, dirty, notif, reread, rearm_due,
                    pending, shown, wrote_in_hold, switches, flips, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars, hold_read>>
+                   bg_vars, hold_read, fb_vars>>
 
 HoldEnd ==
     /\ hold /\ hold' = FALSE
+    /\ focus_on' = (IF ~FallbackEnabled \/ WantsFocus \/ Variant = "focus_leaks_on_pin"
+                    THEN focus_on ELSE FALSE)
     /\ UNCHANGED <<term_light, notif_on, toTerm, toFx, q, bg_reply, dirty, notif, reread, rearm_due,
                    pending, shown, wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars, hold_read>>
+                   bg_vars, hold_read,
+                   cap_vars, scheme_fenced, soliciting, rearm_seen, pinned, fallback_due, fallbacks, timeouts>>
 
 FxRead ==
     /\ ~hold /\ toFx # <<>>
@@ -340,36 +501,84 @@ FxRead ==
     /\ LET r == Head(toFx) IN
          CASE r.k = "reply" ->
                 /\ bg_reply' = (IF q = "bg" THEN r.m ELSE bg_reply)
-                /\ UNCHANGED <<q, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read>>
+                /\ cap_osc11' = (IF FallbackEnabled THEN "supported" ELSE cap_osc11)
+                /\ soliciting' = (IF q = "bg" THEN FALSE ELSE soliciting)
+                /\ UNCHANGED <<q, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read, early,
+                               cap_scheme, timeout_marked, scheme_fenced, focus_on, fallback_due>>
            [] r.k = "fence" /\ q = "fence" ->
-                /\ q' = "ready"
-                /\ UNCHANGED <<bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read>>
+                /\ q' = (IF pinned THEN "idle" ELSE "ready")
+                /\ UNCHANGED <<bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read, early,
+                               cap_vars, scheme_fenced, soliciting, focus_on, fallback_due>>
            [] r.k = "fence" /\ q = "bg" /\ bg_reply # "none" ->
-                /\ q' = "idle" /\ bg_reply' = "none" /\ UNCHANGED last_report
-                /\ IF dirty /\ notif # bg_reply
-                     \* A newer report, or a read owed since, wins over the reply.
-                     THEN UNCHANGED <<dirty, notif, pending, stale_settle, guess_due, hold_read>>
-                     ELSE /\ pending' = bg_reply /\ notif' = "none" /\ guess_due' = FALSE
+                /\ q' = "idle" /\ bg_reply' = "none" /\ UNCHANGED <<last_report, early, timeout_marked, cap_osc11, focus_on>>
+                /\ cap_scheme' = (IF FallbackEnabled /\ scheme_fenced /\ cap_scheme = "unknown"
+                                  THEN "unsupported" ELSE cap_scheme)
+                /\ scheme_fenced' = FALSE /\ soliciting' = FALSE
+                /\ CASE pinned ->
+                          /\ fallback_due' = FALSE
+                          /\ UNCHANGED <<dirty, notif, pending, stale_settle, guess_due, hold_read>>
+                     [] Variant = "solicited_drops_bg" /\ notif # "none" /\ notif # bg_reply ->
+                          /\ pending' = notif /\ notif' = "none" /\ guess_due' = FALSE
+                          /\ dirty' = FALSE /\ hold_read' = FALSE /\ fallback_due' = FALSE
+                          /\ UNCHANGED stale_settle
+                     [] dirty /\ notif # bg_reply ->
+                          \* A newer report, or a read owed since, wins over the reply.
+                          /\ UNCHANGED <<dirty, notif, pending, stale_settle, guess_due, hold_read, fallback_due>>
+                     [] OTHER ->
+                          /\ pending' = bg_reply /\ notif' = "none" /\ guess_due' = FALSE
                           /\ dirty' = (IF Variant = "keep_dirty_after_same" THEN dirty ELSE FALSE)
-                          \* The reply reads the terminal's own background, so it
-                          \* also ends a read a switch during a hold left to the
-                          \* loop (theme_monitor.zig finishResponseFence). A hold
-                          \* starts with nothing on the wire, so here the model
-                          \* never has one.
+                          /\ fallback_due' = FALSE
                           /\ hold_read' = FALSE
                           /\ stale_settle' = (stale_settle \/ last_report \notin {"none", bg_reply})
-           [] r.k = "report" ->
-                /\ last_report' = r.m
-                \* A report of the waiting update's mode leaves it.
-                /\ IF pending = r.m
-                     THEN UNCHANGED <<q, bg_reply, dirty, notif, pending>>
-                     ELSE /\ pending' = (IF pending = r.m THEN pending ELSE "none")
-                          /\ notif' = r.m /\ dirty' = TRUE
-                          /\ UNCHANGED <<q, bg_reply>>
-                /\ UNCHANGED <<stale_settle, guess_due, hold_read>>
-           [] OTHER -> UNCHANGED <<q, bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read>>
+           [] r.k = "fence" /\ q = "bg" /\ bg_reply = "none" ->
+                \* Bare DA1 closes the OSC 11 probe immediately without waiting for the deadline.
+                /\ q' = "idle" /\ bg_reply' = "none"
+                /\ cap_osc11' = (IF FallbackEnabled THEN "unsupported" ELSE cap_osc11)
+                /\ cap_scheme' = (IF FallbackEnabled /\ scheme_fenced /\ cap_scheme = "unknown"
+                                  THEN "unsupported" ELSE cap_scheme)
+                /\ focus_on' = (IF FallbackEnabled THEN FALSE ELSE focus_on)
+                /\ scheme_fenced' = FALSE /\ soliciting' = FALSE
+                /\ SettleUnanswered
+                /\ UNCHANGED <<last_report, stale_settle, hold_read, timeout_marked, fallback_due>>
+           [] r.k = "fence" /\ q = "scheme" ->
+                /\ q' = "idle" /\ bg_reply' = "none"
+                /\ cap_scheme' = (IF FallbackEnabled /\ scheme_fenced /\ cap_scheme = "unknown"
+                                  THEN "unsupported" ELSE cap_scheme)
+                /\ scheme_fenced' = FALSE /\ soliciting' = FALSE
+                /\ IF ~pinned /\ ~own_bg /\ (dirty \/ hold_read \/ fallback_due)
+                     THEN UNCHANGED <<dirty, notif, pending, guess_due, early>>
+                     ELSE SettleUnanswered
+                /\ UNCHANGED <<last_report, stale_settle, hold_read, cap_osc11, timeout_marked, focus_on, fallback_due>>
+           [] r.k \in {"report", "sol_report"} ->
+                /\ cap_scheme' = (IF FallbackEnabled THEN "supported" ELSE cap_scheme)
+                /\ focus_on' = (IF FallbackEnabled THEN FALSE ELSE focus_on)
+                /\ fallback_due' = (IF FallbackEnabled THEN FALSE ELSE fallback_due)
+                /\ CASE pinned ->
+                          /\ soliciting' = FALSE
+                          /\ UNCHANGED <<q, bg_reply, dirty, notif, pending, last_report>>
+                     [] q = "bg" /\ soliciting ->
+                          \* First report in a combined probe is solicited: keep as fallback
+                          \* without marking dirty or overwriting last_report.
+                          /\ soliciting' = FALSE
+                          /\ notif' = r.m
+                          /\ UNCHANGED <<q, bg_reply, dirty, pending, last_report>>
+                     [] OTHER ->
+                          \* fx cannot distinguish "sol_report" from "report" on the wire,
+                          \* so protocol state updates identically; ghost last_report only
+                          \* records reports that reflect a terminal background mode.
+                          /\ soliciting' = soliciting
+                          /\ last_report' = (IF r.k = "report" THEN r.m ELSE last_report)
+                          \* A report of the waiting update's mode leaves it.
+                          /\ IF pending = r.m
+                               THEN UNCHANGED <<q, bg_reply, dirty, notif, pending>>
+                               ELSE /\ pending' = "none"
+                                    /\ notif' = r.m /\ dirty' = TRUE
+                                    /\ UNCHANGED <<q, bg_reply>>
+                /\ UNCHANGED <<stale_settle, guess_due, hold_read, early, cap_osc11, timeout_marked, scheme_fenced>>
+           [] OTHER -> UNCHANGED <<q, bg_reply, dirty, notif, pending, last_report, stale_settle, guess_due, hold_read, early,
+                                   cap_vars, scheme_fenced, soliciting, focus_on, fallback_due>>
     /\ UNCHANGED <<term_light, notif_on, toTerm, hold, reread, rearm_due, shown, wrote_in_hold,
-                   switches, flips, holds, answers, early, bg_vars>>
+                   switches, flips, holds, answers, bg_vars, rearm_seen, pinned, fallbacks, timeouts>>
 
 ---------------------------------------------------------------------------
 \* The terminal
@@ -377,30 +586,53 @@ FxRead ==
 TermRead ==
     /\ toTerm # <<>>
     /\ toTerm' = Tail(toTerm)
-    /\ LET m == Head(toTerm) IN
+    /\ LET m == Head(toTerm)
+           nextIsQuery == Tail(toTerm) # <<>> /\ Head(Tail(toTerm)).k = "query"
+       IN
          CASE m.k = "query" /\ ~answers ->
-                UNCHANGED <<toFx, notif_on, term_own>>
+                /\ rearm_seen' = "none"
+                /\ UNCHANGED <<toFx, notif_on, term_own>>
            [] m.k = "query" /\ term_own ->
                 \* It shows fx's background, and a theme's can be of either mode.
-                \E answer \in Modes :
-                    /\ toFx' = Append(toFx, Answer("reply", answer)) /\ UNCHANGED <<notif_on, term_own>>
+                /\ rearm_seen' = "none"
+                /\ \E answer \in Modes :
+                     /\ toFx' = Append(toFx, Answer("reply", answer)) /\ UNCHANGED <<notif_on, term_own>>
            [] m.k = "query" ->
-                \E answer \in {m.old, Mode(term_light)} :
-                    /\ toFx' = Append(toFx, Answer("reply", answer)) /\ UNCHANGED <<notif_on, term_own>>
+                \* A query in the same combined write cannot return a mode strictly
+                \* older than what Rearm observed just before it.
+                /\ rearm_seen' = "none"
+                /\ \E answer \in (IF rearm_seen # "none" THEN {rearm_seen, Mode(term_light)}
+                                  ELSE {m.old, Mode(term_light)}) :
+                     /\ toFx' = Append(toFx, Answer("reply", answer)) /\ UNCHANGED <<notif_on, term_own>>
            [] m.k = "fence" ->
+                /\ rearm_seen' = "none"
                 /\ toFx' = Append(toFx, Answer("fence", "none")) /\ UNCHANGED <<notif_on, term_own>>
            [] m.k = "ownbg" ->
-                /\ term_own' = TRUE /\ UNCHANGED <<toFx, notif_on>>
+                /\ term_own' = TRUE /\ UNCHANGED <<toFx, notif_on, rearm_seen>>
            [] m.k = "giveback" ->
-                /\ term_own' = FALSE /\ UNCHANGED <<toFx, notif_on>>
+                /\ term_own' = FALSE /\ UNCHANGED <<toFx, notif_on, rearm_seen>>
            [] OTHER ->
                 \* The request turns the notifications on, also in a terminal
-                \* that never sends a report.
+                \* that never sends a report. When a combined OSC 11 query follows
+                \* on a terminal that answers OSC 11, a single-theme terminal may
+                \* report an opposite solicited mode (gated on answers and no prior
+                \* unread report so OSC 11 still settles the true background).
                 /\ notif_on' = TRUE /\ UNCHANGED term_own
-                /\ toFx' = (IF reports THEN Append(toFx, Answer("report", Mode(term_light))) ELSE toFx)
+                /\ rearm_seen' = (IF nextIsQuery THEN Mode(term_light) ELSE rearm_seen)
+                /\ IF reports
+                     THEN LET allowOpposite ==
+                                  /\ FallbackEnabled /\ answers /\ ~term_own /\ nextIsQuery
+                                  /\ flips = 0
+                                  /\ CountKind(toFx, "report") + CountKind(toFx, "sol_report") = 0
+                          IN \E rep \in (IF allowOpposite THEN Modes ELSE {Mode(term_light)}) :
+                               toFx' = Append(toFx, Answer(
+                                   IF rep = Mode(term_light) THEN "report" ELSE "sol_report",
+                                   rep))
+                     ELSE toFx' = toFx
     /\ UNCHANGED <<term_light, hold, q, bg_reply, dirty, notif, reread, rearm_due, pending, shown,
                    wrote_in_hold, switches, flips, holds, last_report, stale_settle, answers, early, guess_due,
-                   own_bg, own_at_switch, reports, bgs, hold_read>>
+                   own_bg, own_at_switch, reports, bgs, hold_read,
+                   cap_vars, scheme_fenced, soliciting, pinned, focus_on, fallback_due, fallbacks, timeouts>>
 
 TermFlip ==
     /\ flips < MaxFlips
@@ -409,10 +641,12 @@ TermFlip ==
     /\ toFx' = (IF notif_on /\ reports THEN Append(toFx, Answer("report", Mode(~term_light))) ELSE toFx)
     /\ UNCHANGED <<notif_on, toTerm, hold, q, bg_reply, dirty, notif, reread, rearm_due, pending, shown,
                    wrote_in_hold, switches, holds, last_report, stale_settle, answers, early, guess_due,
-                   bg_vars, hold_read>>
+                   bg_vars, hold_read, fb_vars>>
 
 Next ==
-    \/ SwitchOut \/ LoopHeld \/ LoopFence \/ LoopQuery \/ LoopApply \/ Deadline
+    \/ SwitchOut \/ PinEnter \/ LoopHeld \/ LoopFence \/ LoopQuery
+    \/ LoopFocus \/ FallbackTrigger \/ LoopFallback
+    \/ LoopApply \/ Deadline \/ Timeout
     \/ FrameBg \/ GiveBack
     \/ HoldStart \/ HoldEnd
     \/ FxRead \/ TermRead \/ TermFlip
@@ -422,14 +656,16 @@ Spec == Init /\ [][Next]_vars
 ---------------------------------------------------------------------------
 \* Rules
 
-Quiet == ~hold /\ toTerm = <<>> /\ toFx = <<>> /\ q = "idle" /\ ~dirty /\ pending = "none" /\ ~rearm_due
+Quiet ==
+    /\ ~hold /\ toTerm = <<>> /\ toFx = <<>> /\ q = "idle"
+    /\ ~dirty /\ ~fallback_due /\ pending = "none" /\ ~rearm_due
 
 \* fx writes no theme byte while a hold holds its input (RULES.md R3.8).
 WritesHeld == ~wrote_in_hold
 
 \* What a switch held is sent once the hold ends: with nothing left to do,
 \* the terminal has turned its reports on.
-HeldSent == (Quiet /\ switches > 0) => notif_on
+HeldSent == (Quiet /\ ~pinned /\ switches > 0) => notif_on
 
 \* The mark stands only while a report waits, a read is owed, or a read is
 \* out, so a read that is done asks nothing more.
@@ -448,10 +684,10 @@ GuessLast == ~early
 \* a hold left to it (theme_monitor.zig settleNotificationFallback keeps the
 \* mark while the guess waits for the request the switch held or for the
 \* read it left).
-ReadDone == Quiet => ~hold_read
+ReadDone == (Quiet /\ ~pinned) => ~hold_read
 
 \* With nothing left to do and the reports on, fx shows the terminal's mode.
-Follows == (Quiet /\ notif_on /\ reports /\ shown # "none") => shown = Mode(term_light)
+Follows == (Quiet /\ ~pinned /\ timeouts = 0 /\ notif_on /\ reports /\ shown # "none") => shown = Mode(term_light)
 
 \* A switch reads the terminal's own background, also when a hold made it
 \* wait: with nothing left to do, fx shows the mode of a terminal that
@@ -459,5 +695,25 @@ Follows == (Quiet /\ notif_on /\ reports /\ shown # "none") => shown = Mode(term
 \* needed. Only a switch that came while the terminal already showed fx's
 \* background, so that fx could ask nothing, may end on the guess.
 ReadsTerminal ==
-    (Quiet /\ answers /\ flips = 0 /\ switches > 0 /\ ~own_at_switch) => shown = Mode(term_light)
+    (Quiet /\ ~pinned /\ timeouts = 0 /\ answers /\ flips = 0 /\ switches > 0 /\ ~own_at_switch)
+        => shown = Mode(term_light)
+
+\* At most one DA1 fence is in flight between fx and the terminal.
+AtMostOneFenceInFlight == CountKind(toTerm, "fence") + CountKind(toFx, "fence") <= 1
+
+\* Discovered capabilities never contradict the terminal's true behavior.
+CapabilitiesSound ==
+    /\ (cap_scheme = "supported") => reports
+    /\ (cap_scheme = "unsupported") => ~reports
+    /\ (cap_osc11 = "supported") => answers
+    /\ (cap_osc11 = "unsupported") => ~answers
+
+\* A probe timeout leaves unknown capabilities unknown.
+TimeoutNeverMarksUnsupported == ~timeout_marked
+
+\* Outside an input hold, focus reporting stays enabled only in fallback mode.
+FocusOnlyInFallback == (~hold /\ focus_on) => WantsFocus
+
+\* Fallback probes are queued only while fallback mode is active and unpinned.
+NoIdleSpam == fallback_due => (FallbackEnabled /\ ~pinned /\ cap_scheme = "unsupported" /\ cap_osc11 = "supported")
 ==============================================================================

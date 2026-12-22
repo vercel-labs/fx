@@ -2338,9 +2338,35 @@ test "fx ask sets a theme's background and gives the terminal its own back at th
         var bytes: [64 * 1024]u8 = undefined;
         const written = bytes[0..try output.readPositionalAll(io_mod.getIo(), &bytes, 0)];
         const set = std.mem.find(u8, written, "\x1b]11;#0b3d0b\x1b\\") orelse return error.TestExpectedBackground;
-        const reset = std.mem.findLast(u8, written, "\x1b]111\x1b\\") orelse return error.TestExpectedBackgroundReset;
+        const reset = std.mem.findLast(u8, written, "\x1b]111\x07") orelse return error.TestExpectedBackgroundReset;
         try std.testing.expect(reset > set);
     }
+}
+
+test "fx ask shell leaves RIS theme and focus reporting disabled" {
+    try std.testing.expect(!@hasField(TranscriptRuntime, "ris_modes"));
+
+    const alloc = std.testing.allocator;
+    var previous = try vt_emulator.Grid.init(alloc, 8, 4);
+    defer previous.deinit();
+    var movement = try render_engine.terminal_diff.prepareTerminalMovementForFrame(
+        alloc,
+        &previous,
+        .{},
+        0,
+        0,
+        8,
+        4,
+        0,
+        .none,
+        render_engine.terminal_diff.FrameReset.fromPlanWithModes(true, true, ui_terminal.RisModes{}),
+        .styled,
+    );
+    defer movement.deinit(alloc);
+
+    try std.testing.expect(std.mem.find(u8, movement.bytes, "\x1bc") != null);
+    try std.testing.expect(std.mem.find(u8, movement.bytes, "\x1b[?2031h") == null);
+    try std.testing.expect(std.mem.find(u8, movement.bytes, "\x1b[?1004h") == null);
 }
 
 test "fx ask gives the terminal its own text color back after an outside prompt" {

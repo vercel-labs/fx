@@ -25,7 +25,6 @@ export type AllowRule = {
 export const allowlist: AllowRule[] = [
   rule("src/ui/transcript/io.zig", "writeFrameBytes", /stdio_write/, "frame_commit", "normal interactive frame delivery"),
   rule("src/ui/transcript/runtime.zig", "<top-level>", /stdio_acquisition/, "interactive_terminal_owner", "stored interactive stdout handle"),
-  rule("src/ui/shell_runtime.zig", "enableThemeNotifications", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal theme notification control"),
   rule("src/ui/shell_runtime.zig", "enableBracketedPaste", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal bracketed paste control"),
   rule("src/ui/shell_runtime.zig", "disablePasteEvents", /stdio_(?:acquisition|write)/, "initialization_teardown", "terminal paste events session disable"),
   rule("src/core/app/app_lifecycle.zig", "abnormalExitHandlerWithRestore", /(?:fixed_descriptor|raw_fd_write)/, "crash_recovery", "async-signal-safe terminal restoration"),
@@ -35,7 +34,7 @@ export const allowlist: AllowRule[] = [
   rule("src/ui/shell_runtime.zig", "ensureInteractive", /fixed_descriptor/, "terminal_probe", "TTY capability probe"),
   rule("src/ui/shell_runtime.zig", "(?:query|requestResize)CursorPosition", /stdio_(?:acquisition|write)/, "terminal_probe", "cursor-position query"),
   rule("src/ui/shell_runtime.zig", "askLaunchCursor", /stdio_(?:acquisition|write)/, "terminal_probe", "launch cursor-position query before the shell has a writer"),
-  rule("src/ui/shell_runtime.zig", "(?:requestThemeColorScheme|requestThemeResponseFence|requestThemeBackground)", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal theme query"),
+  rule("src/ui/shell_runtime.zig", "writeThemeControl", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal theme control and probe writes"),
   rule("src/ui/shell_runtime.zig", "requestClipboardImage", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal clipboard image request"),
   rule("src/ui/shell_runtime.zig", "requestImageSupport", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal image support query"),
   rule("src/ui/shell_runtime.zig", "requestClipboardPasteRead", /stdio_(?:acquisition|write)/, "terminal_probe", "terminal clipboard paste-event read request"),

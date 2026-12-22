@@ -11,6 +11,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const themes = @import("../themes/themes.zig");
 const ui_render = @import("../../ui/render.zig");
+const theme_monitor = @import("../../ui/terminal/theme_monitor.zig");
 const profile_shortcuts = @import("../config/profile_shortcuts.zig");
 const settings_store = @import("../config/settings_store.zig");
 
@@ -79,11 +80,87 @@ const HeldChoice = struct {
 
 pub fn Runtime(comptime App: type) type {
     return struct {
+        /// Executes the wire writes planned by `Monitor.plan` in order: focus
+        /// reporting first, then the theme probe. Never returns an error so the
+        /// probe always executes or reports failure back to the monitor.
+        pub fn executeAction(app: *App, action: theme_monitor.Action, now_ms: i64) void {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            switch (action.focus_mode) {
+                .unchanged => {},
+                .enable => {
+                    if (app.terminal.enableFocusReporting()) {
+                        monitor.noteFocusModeWritten(true);
+                    } else |err| {
+                        debug_trace.logf("theme", "theme_focus_reporting_enable_failed err={s}", .{@errorName(err)});
+                    }
+                },
+                .disable => {
+                    if (app.terminal.disableFocusReporting()) {
+                        monitor.noteFocusModeWritten(false);
+                    } else |err| {
+                        debug_trace.logf("theme", "theme_focus_reporting_disable_failed err={s}", .{@errorName(err)});
+                    }
+                },
+            }
+            if (action.sent_held_scheme) {
+                debug_trace.logf("theme", "theme_held_writes_sent", .{});
+            }
+            switch (action.probe) {
+                .none => return,
+                .rearm => {
+                    debug_trace.logf("theme", "theme_notifications_rearmed", .{});
+                    app.terminal.requestThemeRearm(action.include_scheme_query) catch |err| {
+                        debug_trace.logf("theme", "theme_notifications_rearm_failed err={s}", .{@errorName(err)});
+                    };
+                },
+                .fence => {
+                    debug_trace.logf("theme", "theme_query_requested kind=response_fence", .{});
+                    if (app.terminal.requestThemeResponseFence()) {
+                        monitor.noteDa1Sent();
+                    } else |err| {
+                        monitor.noteDa1WriteUncertain();
+                        monitor.failQuery(now_ms);
+                        debug_trace.logf("theme", "theme_query_failed kind=response_fence err={s}", .{@errorName(err)});
+                    }
+                },
+                .background => {
+                    debug_trace.logf("theme", "theme_query_requested kind=background", .{});
+                    if (app.terminal.requestThemeBackground()) {
+                        monitor.noteDa1Sent();
+                    } else |err| {
+                        monitor.noteDa1WriteUncertain();
+                        monitor.failQuery(now_ms);
+                        debug_trace.logf("theme", "theme_query_failed kind=background err={s}", .{@errorName(err)});
+                    }
+                },
+                .scheme => {
+                    debug_trace.logf("theme", "theme_query_requested kind=scheme", .{});
+                    if (app.terminal.requestThemeScheme(action.include_scheme_query)) {
+                        monitor.noteDa1Sent();
+                    } else |err| {
+                        monitor.noteDa1WriteUncertain();
+                        monitor.failQuery(now_ms);
+                        debug_trace.logf("theme", "theme_query_failed kind=scheme err={s}", .{@errorName(err)});
+                    }
+                },
+                .scheme_and_background => {
+                    debug_trace.logf("theme", "theme_query_requested kind=background reason=combined", .{});
+                    if (app.terminal.requestThemeSchemeAndBackground(action.include_scheme_query)) {
+                        monitor.noteDa1Sent();
+                    } else |err| {
+                        monitor.noteDa1WriteUncertain();
+                        monitor.failQuery(now_ms);
+                        debug_trace.logf("theme", "theme_query_failed kind=background reason=combined err={s}", .{@errorName(err)});
+                    }
+                },
+            }
+        }
+
         /// Runs on the loop's tick, at most every `check_interval_ms`.
         pub fn collect(app: *App, now_ms: i64) void {
             const state = &app.theme_sync;
             if (now_ms < state.next_check_ms) return;
-            state.next_check_ms = now_ms + check_interval_ms;
+            state.next_check_ms = io_mod.addMillis(now_ms, check_interval_ms);
             followSettings(app) catch |err| {
                 debug_trace.logf("theme", "theme_settings_check_failed err={s}", .{@errorName(err)});
             };

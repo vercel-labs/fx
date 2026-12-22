@@ -537,16 +537,16 @@ pub const TerminalState = struct {
         try stdout_file.writeStreamingAll(io_mod.getIo(), seq);
     }
 
-    pub fn enableThemeNotifications(self: TerminalState) !void {
-        if (self.writeThroughShell(ui_terminal.theme_notification_enable_sequence)) |written| return written;
+    fn writeThemeControl(self: TerminalState, bytes: []const u8) !void {
+        if (comptime builtin.is_test) {
+            if (self.test_write_sink) |sink| {
+                try sink.writeAll(bytes);
+                return;
+            }
+        }
+        if (self.writeThroughShell(bytes)) |written| return written;
         var stdout_file = std.Io.File.stdout();
-        try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_notification_enable_sequence);
-    }
-
-    pub fn requestThemeColorScheme(self: TerminalState) !void {
-        if (self.writeThroughShell(ui_terminal.theme_color_scheme_query)) |written| return written;
-        var stdout_file = std.Io.File.stdout();
-        try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_color_scheme_query);
+        try stdout_file.writeStreamingAll(io_mod.getIo(), bytes);
     }
 
     /// Asks the terminal whether it draws images (`image_protocol.query`).
@@ -557,15 +557,31 @@ pub const TerminalState = struct {
     }
 
     pub fn requestThemeResponseFence(self: TerminalState) !void {
-        if (self.writeThroughShell(ui_terminal.theme_response_fence_query)) |written| return written;
-        var stdout_file = std.Io.File.stdout();
-        try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_response_fence_query);
+        return self.writeThemeControl(ui_terminal.theme_response_fence_query);
     }
 
     pub fn requestThemeBackground(self: TerminalState) !void {
-        if (self.writeThroughShell(ui_terminal.theme_background_query_with_fence)) |written| return written;
-        var stdout_file = std.Io.File.stdout();
-        try stdout_file.writeStreamingAll(io_mod.getIo(), ui_terminal.theme_background_query_with_fence);
+        return self.writeThemeControl(ui_terminal.theme_background_query_with_fence);
+    }
+
+    pub fn enableFocusReporting(self: TerminalState) !void {
+        return self.writeThemeControl(ui_terminal.focus_reporting_enable_sequence);
+    }
+
+    pub fn disableFocusReporting(self: TerminalState) !void {
+        return self.writeThemeControl(ui_terminal.focus_reporting_disable_sequence);
+    }
+
+    pub fn requestThemeRearm(self: TerminalState, include_scheme_query: bool) !void {
+        return self.writeThemeControl(ui_terminal.themeSchemeOnlySequence(include_scheme_query));
+    }
+
+    pub fn requestThemeScheme(self: TerminalState, include_scheme_query: bool) !void {
+        return self.writeThemeControl(ui_terminal.themeSchemeProbeSequence(include_scheme_query));
+    }
+
+    pub fn requestThemeSchemeAndBackground(self: TerminalState, include_scheme_query: bool) !void {
+        return self.writeThemeControl(ui_terminal.themeCombinedProbeSequence(include_scheme_query));
     }
 
     /// Asks the terminal for the clipboard image (`clipboard_protocol`).

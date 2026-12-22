@@ -1329,11 +1329,16 @@ pub fn Runtime(comptime App: type) type {
             app.terminal_input_runtime.enterOrphanForIntroducer(allow_bel, now);
         }
 
+        /// Applies the theme monitor's reply deadlines. Like an escape
+        /// sequence, a reply whose rest waits unread was only read late, so a
+        /// due deadline waits while terminal bytes or held launch bytes wait.
+        /// `now` is a monotonic boot timestamp (`bootMilliTimestamp`);
+        /// abandoned control strings are adopted on the wall clock (`milliTimestamp`).
         pub fn pollThemeMonitor(app: *App, now: i64) void {
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
-            if (monitor.due(now) and terminalInputWaiting(app)) return;
+            if (monitor.due(now) and (terminalInputWaiting(app) or app.terminal_input_runtime.hasHeldLaunchBytes())) return;
             monitor.poll(now);
-            adoptAbandonedControlString(app, now);
+            adoptAbandonedControlString(app, io_mod.milliTimestamp());
         }
 
         /// Reconciles DEC mode 5522 desired suppression state and orphan
@@ -1558,6 +1563,10 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn terminalPasteActive(app: *const App) bool {
             return app.input_runtime.paste.active();
+        }
+
+        pub fn terminalPasteAfterEndMarker(app: *const App) bool {
+            return app.input_runtime.paste.afterEndMarker();
         }
 
         fn terminalIngressCancelsPendingFullTranscriptOpen(
@@ -24174,11 +24183,11 @@ test "an Esc right after the late end marker of a paste that stalled over /fork'
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             monitor.enabled = true;
             for ("tail1\x1b[201~") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
-            try std.testing.expect(monitor.feed(0x1b, io_mod.milliTimestamp()) == .pending);
+            try std.testing.expect(monitor.feed(0x1b, io_mod.bootMilliTimestamp()) == .pending);
             try Runtime(RoutingFakeApp).settleTerminalPasteDeliveryEpochWithLimits(&app, app.agent(), inputLimitsForApp(RoutingFakeApp));
             // The drop waits for the Esc, which came in its end marker's delivery.
             try std.testing.expect(app.input_runtime.late_paste.holdsDecisionPaste());
-            monitor.poll(io_mod.milliTimestamp() + 60_000);
+            monitor.poll(io_mod.bootMilliTimestamp() + 60_000);
             const esc = monitor.takeDeferredByte().?;
             try std.testing.expect(monitor.consumeDeferredInputDispatch());
             try feedRoutingBytes(&app, &.{esc});
@@ -30558,7 +30567,7 @@ test "fragmented OSC 5522 control-string replay cannot approve command or file a
         showRoutingApproval(&app);
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
-        const now = io_mod.milliTimestamp();
+        const now = io_mod.bootMilliTimestamp();
         for ("\x1b]11;rgb:") |byte| _ = monitor.feed(byte, now - 100);
         Runtime(RoutingFakeApp).pollThemeMonitor(&app, now);
         try feedRoutingBytes(&app, "2345/5678/9abc\x1b\\");
@@ -30671,7 +30680,7 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         defer app.deinit();
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
-        const now = io_mod.milliTimestamp();
+        const now = io_mod.bootMilliTimestamp();
         for ("\x1b]") |byte| _ = monitor.feed(byte, now);
         try std.testing.expect(monitor.hasPendingInput());
 
@@ -30709,10 +30718,11 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         showRoutingApproval(&app);
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
-        const now = io_mod.milliTimestamp();
+        const boot_now = io_mod.bootMilliTimestamp();
+        const wall_now = io_mod.milliTimestamp();
         for ("\x1b]11;rgb:\x1b[?1;2c") |byte| {
-            _ = monitor.feed(byte, now);
-            Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+            _ = monitor.feed(byte, boot_now);
+            Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, wall_now);
         }
         try std.testing.expect(!monitor.hasPendingInput());
         try feedRoutingBytes(&app, "2345/5678/9abc\x1b\\");
@@ -30726,18 +30736,19 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         showRoutingApproval(&app);
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
-        const now = io_mod.milliTimestamp();
-        for ("\x1b]55") |byte| _ = monitor.feed(byte, now);
-        switch (monitor.feed('2', now)) {
+        const boot_now = io_mod.bootMilliTimestamp();
+        const wall_now = io_mod.milliTimestamp();
+        for ("\x1b]55") |byte| _ = monitor.feed(byte, boot_now);
+        switch (monitor.feed('2', boot_now)) {
             .forward => |forwarded| {
                 if (forwarded.slice().len > 0 and forwarded.slice()[0] != 0x1b) {
-                    Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+                    Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, wall_now);
                 }
                 try feedRoutingBytes(&app, forwarded.slice());
             },
             else => {},
         }
-        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, now);
+        Runtime(RoutingFakeApp).adoptAbandonedControlString(&app, wall_now);
         try feedRoutingBytes(&app, ";type=read\x1b\\");
         try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
         try std.testing.expect(app.agent().approval_prompt.isActive());
@@ -30766,14 +30777,15 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         defer app.deinit();
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
-        const now = io_mod.milliTimestamp();
-        for ("\x1b]") |byte| _ = monitor.feed(byte, now - stall_ms);
+        const boot_now = io_mod.bootMilliTimestamp();
+        const wall_now = io_mod.milliTimestamp();
+        for ("\x1b]") |byte| _ = monitor.feed(byte, boot_now - stall_ms);
 
         try installRoutingCommandApproval(&app);
         showRoutingApproval(&app);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
         // Simulate stall_ms elapsed since introducer capture.
-        app.terminal_input_runtime.enterOrphanForIntroducer(true, now - stall_ms);
+        app.terminal_input_runtime.enterOrphanForIntroducer(true, wall_now - stall_ms);
         try std.testing.expect(!app.terminal_input_runtime.orphan_discard_hint_shown);
 
         try feedRoutingBytes(&app, "5522;type=read:pw=abc");
@@ -30820,7 +30832,7 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         defer app.deinit();
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
-        const now = io_mod.milliTimestamp();
+        const now = io_mod.bootMilliTimestamp();
 
         // (a) Stale DA1 at ledger 0 never underflows or breaks later fences.
         for ("\x1b[?1;2c") |b| _ = monitor.feed(b, now);
@@ -30858,7 +30870,7 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         defer app.deinit();
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
-        const now = io_mod.milliTimestamp();
+        const now = io_mod.bootMilliTimestamp();
         try installRoutingCommandApproval(&app);
         Runtime(RoutingFakeApp).syncDecisionPasteEventsWithTmux(&app, null);
         app.terminal_input_runtime.commitPasteEventsTransition(.disable);
@@ -30883,12 +30895,13 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         defer app.deinit();
         const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
         monitor.start();
-        const now = io_mod.milliTimestamp();
-        // Theme query sent and recorded in process ledger, then timed out (`query_state -> .idle`).
-        monitor.query_state = .{ .awaiting_background = .{ .started_ms = now, .deadline_ms = now + 500 } };
+        const now = io_mod.bootMilliTimestamp();
+        // Theme query sent and recorded in process ledger, then timed out (`probe -> .idle`).
+        monitor.notePinExit(null, false);
+        _ = monitor.plan(now, .{});
         monitor.noteDa1Sent();
         monitor.poll(now + 1_000);
-        try std.testing.expect(monitor.query_state == .idle);
+        try std.testing.expect(monitor.probe == .idle);
         try std.testing.expectEqual(@as(u64, 1), monitor.da1_sent);
 
         try installRoutingCommandApproval(&app);
@@ -30931,7 +30944,7 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
 
         // (h) Under tmux with no fx query outstanding, no strict window is needed.
         monitor.clearDecisionFence();
-        monitor.query_state = .idle;
+        monitor.probe = .idle;
         try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
     }
 }

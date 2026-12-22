@@ -1660,7 +1660,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         const written = Buffer.concat(stdoutFrames(tape).map((frame) => frame.payload)).toString("latin1");
         const set = written.indexOf("\x1b]11;#0b3d0b\x1b\\");
         const reply = written.lastIndexOf("HOLLY_REPLY_OK");
-        const reset = written.indexOf("\x1b]111\x1b\\");
+        const reset = written.indexOf("\x1b]111\x07");
         // Set once before the reply, kept through the turn, given back at the end.
         expect(set).toBeGreaterThanOrEqual(0);
         expect(reply).toBeGreaterThan(set);

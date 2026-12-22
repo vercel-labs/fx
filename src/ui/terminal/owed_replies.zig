@@ -22,10 +22,10 @@ const theme_protocol = @import("theme_protocol.zig");
 
 /// Where a background reply starts, as the background probe finds it
 /// (`theme_detection.backgroundReplySpan`).
-const background_reply_prefix = "\x1b]11;";
+const background_reply_prefix = theme_protocol.osc11_certain_prefix;
 /// The longest background reply or fence that a match keeps: the room the
 /// background probe had for them before it read as much as the hold takes.
-const max_sequence_bytes = 192;
+const max_sequence_bytes = theme_protocol.max_fence_bytes;
 
 pub const Owed = struct {
     /// The answer to the launch cursor query. The cursor wait stopped at a

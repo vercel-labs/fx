@@ -12171,7 +12171,7 @@ test "a replayed terminal shows a theme's background while it is on screen and i
     try h.flush();
     const switched = try readEmittedSince(&h, before_switch);
     defer alloc.free(switched);
-    try std.testing.expect(std.mem.find(u8, switched, "\x1b]111\x1b\\") != null);
+    try std.testing.expect(std.mem.find(u8, switched, "\x1b]111\x07") != null);
 }
 
 test "theme reset retints fx entries and replays the retained transcript once" {
