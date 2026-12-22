@@ -2633,6 +2633,7 @@ pub fn Runtime(comptime App: type) type {
                     &footer_frame,
                     if (footer_measurement) |*measurement| measurement else null,
                 );
+                presentation_shell.recordCommittedPrimaryCleanupOffset();
                 presentation_shell.shimmer_active = frame_ctx.activity_result.painted;
                 presentation_shell.shimmer_is_overlay = frame_ctx.activity_result.overlay;
                 presentation_shell.loading_marker_active = footer_frame.composed.loading_marker_visible;
@@ -3065,6 +3066,7 @@ pub fn Runtime(comptime App: type) type {
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
                 .owed_output_handle = if (comptime @hasDecl(App, "loopOwedOutputHandle")) App.loopOwedOutputHandle else null,
                 .collected_delivery_ended = if (comptime @hasDecl(App, "loopCollectedDeliveryEnded")) App.loopCollectedDeliveryEnded else null,
+                .close_signal_pending = if (comptime @hasDecl(App, "loopCloseSignalPending")) App.loopCloseSignalPending else null,
             };
         }
     };
