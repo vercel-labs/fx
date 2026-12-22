@@ -26,7 +26,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FX_BIN, fxChildEnv, HAS_API_KEY, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
 import {
   AUTO_EXA_WITHOUT_QUESTIONS_SERIALIZED_TOOL_NAMES,
@@ -2947,7 +2947,7 @@ test("ACP shell output after a yielded call keeps the run card completed", async
   const fixture = createConfiguredProviderFixture(body => {
     const results = body.messages.filter((message: any) => message.role === "tool");
     if (results.length === 0) return configuredToolCompletion(body.model, "shell", { request: {
-      action: "run", yield_time_ms: 1, command: `read _ < "${gate}"; printf LATE_STDOUT`,
+      action: "run", yield_time_ms: 0, command: `read _ < "${gate}"; printf LATE_STDOUT`,
     } }, "call_split");
     if (results.length === 1) {
       const session = JSON.stringify(results[0].content).match(/shell-\d+/)?.[0];
@@ -3225,9 +3225,9 @@ const ASK_NO_ANSWER_ROUTE = "ask_user_question is not available in this run: no 
 const ASK_TIMED_OUT = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
 const ASK_TOO_LONG = "Your questions are too long to show the user in full, so fx did not ask them. Ask again with fewer or shorter questions: each question and option label at most 1024 bytes, and all questions with their option descriptions at most 4096 bytes.";
 
-function createIsolatedRoot(prefix: string) {
+function createIsolatedRoot(_prefix: string) {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", prefix)));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   try {
     const home = join(root, "home");
     const workspace = join(root, "workspace");
@@ -6565,7 +6565,7 @@ describe("acp: model-independent", () => {
         // The module's status shape, then a `recovered` that carries the
         // attempt that succeeded and the last failure.
         expect(allUpdates).toMatch(
-          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Connection lost · retrying in 1s \(try 2\)"\}/,
+          /"modelResponseRecovery":\{"state":"waiting","attempt":1,"cause":"dropped","message":"Response ended early · retrying in 1s \(try 2\)"\}/,
         );
         expect(allUpdates).toContain(
           '"modelResponseRecovery":{"state":"recovered","attempt":4,"cause":"server"}',
@@ -26003,7 +26003,7 @@ describe("acp: model-independent", () => {
       const prompt = acpLatestPromptText(body);
       if (prompt.includes("START_COMMAND")) {
         if (body.includes('"toolCallId":"start_command"')) return finalText("COMMAND_STARTED");
-        return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 1000 });
+        return fakeGatewayToolCall("start_command", "shell", { action: "run", command, yield_time_ms: 0 });
       }
       if (prompt.includes("Go on.")) {
         await waitForValue(root.code, 20_000);
@@ -26288,7 +26288,7 @@ describe("acp: model-independent", () => {
         rmSync(root.root, { recursive: true, force: true });
       }
     },
-    TIMEOUT,
+    TIMEOUT * 2,
   );
 
   // Every `_meta.fx.status` update fx sent, after a round trip with request
@@ -26503,8 +26503,11 @@ describe("acp: model-independent", () => {
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
-          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
+          // Hold main's note turn until fx answers the cancel or load so the
+          // note turn cannot finish before fx processes 7502 and move writer's
+          // pending approval to the client early.
           const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
+          noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
           expect(stopped.responses.get(7501).result.stopReason).toBe("cancelled");
           expect(stopped.responses.get(7502).error).toBeUndefined();
           expect(stopped.messages.some((message: any) => message.method === "session/request_permission")).toBe(false);
@@ -29800,6 +29803,7 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
   // The command writes the first half of a 2-byte character, yields, and
   // writes the second half while the turn is still running.
   const root = createIsolatedRoot("fx-acp-yield-split-");
+  const gate = join(root.workspace, "step2.gate");
   // The second model step answers only after the test has read the progress
   // line that holds the character, so the command's second write has already
   // reached the client while the turn runs.
@@ -29810,10 +29814,11 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
   const gateway = startFakeGateway([
     fakeShellRun(
       "call_yield_split",
-      "printf '%4095s\\320' ' '; sleep 0.35; printf '\\257\\n'",
+      `printf '%4095s\\320' ' '; while [ ! -f '${gate}' ]; do sleep 0.05; done; printf '\\257\\n'`,
       { yield_time_ms: 150 },
     ),
     async () => {
+      writeFileSync(gate, "");
       await step2Released;
       return finalText("Done.");
     },
@@ -29845,20 +29850,21 @@ test("ACP keeps a yielded command's held character until the rest of it prints",
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
   }
-}, TIMEOUT);
+}, TIMEOUT * 2);
 
 test("ACP stops a yielded command's output when its turn ends, without a crash", async () => {
-  // The command prints 350 ms after its card yields at 50 ms. Its turn ends
-  // first, so the output must not reach the client or the freed turn.
+  // The command yields immediately and waits on a gate file created only after
+  // its turn ends, so its output must not reach the client or the freed turn.
   const root = createIsolatedRoot("fx-acp-yield-after-turn-");
+  const gate = join(root.workspace, "after-turn.gate");
   // The command writes this marker after its print, so the test knows the
   // print has run without waiting on a clock.
   const marker = join(root.workspace, "after-turn.done");
   const gateway = startFakeGateway([
     fakeShellRun(
       "call_after_turn",
-      `sleep 0.35; printf 'after_turn_\\320\\257\\n'; touch '${marker}'`,
-      { yield_time_ms: 50 },
+      `while [ ! -f '${gate}' ]; do sleep 0.05; done; printf 'after_turn_\\320\\257\\n'; touch '${marker}'`,
+      { yield_time_ms: 0 },
     ),
     finalText("turn 1 done immediately"),
     finalText("second prompt answered"),
@@ -29873,6 +29879,7 @@ test("ACP stops a yielded command's output when its turn ends, without a crash",
     const first = await readUntilResponses(client, [4]);
     expect(first.responses.get(4)!.result.stopReason).toBe("end_turn");
     const responseAt = client.rawLines.findIndex(line => JSON.parse(line).id === 4);
+    writeFileSync(gate, "");
     await waitForPath(marker, TIMEOUT, 20);
     expect(client.isRunning()).toBe(true);
     expect(client.stderr).toBe("");

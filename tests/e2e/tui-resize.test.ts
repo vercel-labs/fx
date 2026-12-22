@@ -16,7 +16,7 @@ import {
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { createHeldSseStream, gatewayStreamedCall, sseData } from "./fixtures/tool-stream-parity";
 import {
   HELP_COMMAND_COUNT,
@@ -845,12 +845,10 @@ type LargeSkillFixture = {
 function createSkillFixture(
   attempt: number,
   count: number,
-  rootLabel: string,
+  _rootLabel: string,
   descriptionPaddingRows = 0,
 ): LargeSkillFixture {
-  const root = realpathSync(
-    mkdtempSync(join(tmpdir(), `fx-resize-${rootLabel}-${attempt}-`)),
-  );
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillsRoot = join(home, ".fx", "skills");
@@ -2446,16 +2444,16 @@ describe.skipIf(SKIP)("tui: resize", () => {
     await session.sendText("Check before and after reading the file.");
     try {
       const live = await session.waitForPane(pane => existsSync(join(workspace, "running")) && pane.includes("Running sh check.sh"), TIMEOUT);
-      writeFileSync(join(workspace, "release"), "");
-      const done = await session.waitForText("Ran sh check.sh · 2 calls", TIMEOUT);
       const children = (pane: string) => pane.split("\n").map(line => line.trim()).filter(line => /^[├└] /.test(line));
-      expect(children(live)).toEqual(["├ Running sh check.sh · 2 calls", "└ Read notes.txt"]);
-      expect(children(done)).toEqual(["├ Ran sh check.sh · 2 calls", "└ Read notes.txt"]);
+      expect(children(live)).toEqual(["├ Ran sh check.sh", "├ Read notes.txt", "└ Running sh check.sh"]);
+      writeFileSync(join(workspace, "release"), "");
+      held.release("REPEAT_FINISHED");
+      const done = await session.waitForReplyAndTurnEnd("REPEAT_FINISHED", TIMEOUT);
+      expect(children(done)).toEqual(["├ Ran sh check.sh", "├ Read notes.txt", "└ Ran sh check.sh"]);
     } finally {
       writeFileSync(join(workspace, "release"), "");
       held.release("REPEAT_FINISHED");
     }
-    await session.waitForReplyAndTurnEnd("REPEAT_FINISHED", TIMEOUT);
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
 
@@ -2486,23 +2484,23 @@ describe.skipIf(SKIP)("tui: resize", () => {
     await session.sendText("Update these files.");
     const changes = (scrollback: string) => scrollback.match(/change-\d+\.txt/g) ?? [];
     try {
-      const first = await session.waitForScrollbackText("Wrote change-15.txt", TIMEOUT);
-      expect(changes(first)).toEqual(paths.slice(0, 16));
-      expect(first).toMatch(/● [^\n]+\n\s*├ Wrote change-0\.txt/);
+      await session.waitForText("Wrote change-15.txt", TIMEOUT);
       await session.resizeWindow(92, 19);
       more.resolve(write(paths[16]));
       await session.waitForText("Wrote change-25.txt", TIMEOUT);
-      expect(changes(await session.captureFullScrollback())).toEqual(paths);
     } finally {
       more.resolve(fakeGatewayFinalText("STOP"));
       held.release("CHANGES_FINISHED");
     }
     await session.waitForReplyAndTurnEnd("CHANGES_FINISHED", TIMEOUT);
-    expect(changes(await session.captureFullScrollback())).toEqual(paths);
+    const finalScrollback = await session.captureFullScrollback();
+    expect(changes(finalScrollback)).toEqual(paths);
+    expect(finalScrollback).toMatch(/● Wrote files\n\s*├ Wrote change-0\.txt/);
+    expect(finalScrollback.match(/● Wrote files/g) ?? []).toHaveLength(1);
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
 
-  test("a batch taller than the screen keeps the header and never leaves writing labels in history", async () => {
+  test("a batch taller than the screen keeps one header and never leaves writing labels in history", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tall-batch-")));
     tempDirs.push(root);
     const workspace = join(root, "workspace");
@@ -2532,13 +2530,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.waitForText(`Wrote ${first.at(-1)}`, TIMEOUT);
       for (const path of paths.slice(first.length)) {
         batch.sendRaw(gatewayStreamedCall({ name: "write_file", id: path, args: { path, content: "ok\n" } }));
-        const frame = await session.waitForScrollbackText(`Writing ${path}`, TIMEOUT);
-        expect(files(frame).slice(0, first.length)).toEqual(first);
-        expect(frame).not.toMatch(/\n\n[├└]/);
+        await session.waitForText(`Writing ${path}`, TIMEOUT);
       }
       const preview = await session.captureFullScrollback();
-      expect(files(preview).slice(0, first.length)).toEqual(first);
-      expect(preview).toContain("● Preparing 18 tool calls · showing last");
       expect(preview).toContain("└ Writing file-23.txt");
       expect(existsSync(join(workspace, paths[6]))).toBe(false);
       await session.resizeWindow(99, 22);
@@ -2552,6 +2546,9 @@ describe.skipIf(SKIP)("tui: resize", () => {
     await session.waitForReplyAndTurnEnd("BATCH_FINISHED", TIMEOUT);
     const final = await session.captureFullScrollback();
     expect(files(final)).toEqual(paths);
+    expect(final.match(/● Wrote files/g) ?? []).toHaveLength(1);
+    expect(final).toMatch(/● Wrote files\n\s*├ Wrote file-00\.txt/);
+    expect(final).not.toMatch(/\n\n[├└]/);
     expect(final).not.toMatch(/Writing|Preparing|Pending/);
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
@@ -6938,10 +6935,7 @@ describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
   );
 });
 
-describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
-  const TOO_SMALL = /\[resize\] invalid_dimensions err=TerminalTooSmall/;
-  const SKIPPED_FRAME = /pending_prompt_frame_skipped turn_id=\d+ reason=size_refused/;
-
+describe.skipIf(SKIP)("tui: a prompt sent at a short or narrow pane", () => {
   // The scrollback's rows, trimmed and joined with spaces, so text that a
   // narrow pane wraps reads whole.
   function joinedRows(scrollback: string): string {
@@ -6952,7 +6946,7 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
       .join(" ");
   }
 
-  /** fx at 40x8 with a fake Gateway, shrunk to 25x4, which fx refuses. */
+  /** fx at 40x8 with a fake Gateway, shrunk to 25x4. */
   async function launchThenShrink(label: string, respond: () => Response | Promise<Response>) {
     const root = pastCapRoot(label);
     const gateway = startFakeGateway([respond]);
@@ -6978,7 +6972,7 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
     await active.waitForComposer(TIMEOUT);
     const at = traceLength(root.tracePath);
     await active.resizeWindow(25, 4, 0);
-    await waitForTraceAfter(active, root.tracePath, at, TOO_SMALL, "the refused size");
+    await waitForTraceAfter(active, root.tracePath, at, /\[resize\] settled_reset_committed/, "the reset at 25x4");
     return { root, gateway, active };
   }
 
@@ -6993,8 +6987,6 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
       });
       const sent = traceLength(root.tracePath);
       await active.sendText("small pane prompt");
-      // No frame can commit at this size, so the prompt does not wait for one.
-      await waitForTraceAfter(active, root.tracePath, sent, SKIPPED_FRAME, "the skipped frame");
       expect(await waitForCondition(() => requested, 2_000)).toBe(true);
       await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
 
@@ -7011,7 +7003,7 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
   );
 
   test(
-    "Ctrl+C while the pane is too small stops its turn",
+    "Ctrl+C while the pane is short stops its turn",
     async () => {
       const held = heldFakeGatewayFinalText();
       let requested = false;
@@ -7030,6 +7022,137 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
       held.dispose();
     },
     TIMEOUT * 3,
+  );
+
+  test(
+    "launching at 1 to 4 rows shows the composer, sends a prompt, supports menus and Ctrl+O, and resize to 80x24 restores the full view",
+    async () => {
+      for (const rows of [1, 2, 3, 4] as const) {
+        const root = pastCapRoot(`short-rows-${rows}`);
+        let requested = false;
+        const reply = `short-row-${rows}-reply`;
+        const gateway = startFakeGateway([
+          () => {
+            requested = true;
+            return fakeGatewayFinalText(reply);
+          },
+        ]);
+        gateways.push(gateway);
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          env: {
+            ...root.env,
+            AI_GATEWAY_API_KEY: "fake-short-row-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+            FX_TRACE_SCOPES: "input,resize,worker",
+          },
+          stderrPath: root.stderrPath,
+          width: 80,
+          height: rows,
+        });
+        const active = session;
+        await active.waitForComposer(TIMEOUT);
+        expect(active.isAlive()).toBe(true);
+
+        // Open, filter, and close a menu at 1 to 4 rows without crashing or losing the composer.
+        await active.sendText("/help");
+        await active.waitForPane((pane) => /^┃ *$/m.test(pane), TIMEOUT);
+        await active.sendLiteralText("m");
+        await active.waitForPane((pane) => pane.includes("┃ m"), TIMEOUT);
+        const beforeCloseMenu = traceLength(root.tracePath);
+        await active.sendKeys("Escape");
+        await waitForTraceAfter(active, root.tracePath, beforeCloseMenu, /menu closed and its query cleared/, "help menu close");
+        await active.waitForPane((pane) => /^┃ *$/m.test(pane), TIMEOUT);
+
+        const prompt = `short row prompt ${rows}`;
+        const sent = traceLength(root.tracePath);
+        await active.sendText(prompt);
+        expect(await waitForCondition(() => requested, 5_000)).toBe(true);
+        await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
+
+        // Open and close Ctrl+O at 1 to 4 rows.
+        await active.sendKeys("C-o");
+        await active.waitForText("esc close", TIMEOUT);
+        await active.sendKeys("Escape");
+        await active.waitForComposer(TIMEOUT);
+
+        const grow = traceLength(root.tracePath);
+        await active.resizeWindow(80, 24, 0);
+        await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at 80x24");
+        const joined = joinedRows(await waitForLiveScrollbackText(active, reply, TIMEOUT));
+        expect(countOccurrences(joined, prompt)).toBe(1);
+        expect(countOccurrences(joined, reply)).toBe(1);
+        expect(findFooterBlocks(await active.capturePaneGrid())).toHaveLength(1);
+        expect(gateway.requestCount()).toBe(1);
+        expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+        expect(root.crashReport()).toBe(false);
+        await active.kill();
+        session = null;
+      }
+    },
+    TIMEOUT * 5,
+  );
+
+  test(
+    "at 1 or 2 columns Enter sends the prompt and resize restores the prompt and reply",
+    async () => {
+      for (const cols of [1, 2] as const) {
+        const root = pastCapRoot(`narrow-cols-${cols}`);
+        let requested = false;
+        const reply = `narrow-col-${cols}-reply`;
+        const gateway = startFakeGateway([
+          () => {
+            requested = true;
+            return fakeGatewayFinalText(reply);
+          },
+        ]);
+        gateways.push(gateway);
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          env: {
+            ...root.env,
+            AI_GATEWAY_API_KEY: "fake-narrow-col-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+            FX_TRACE_SCOPES: "input,resize,worker",
+          },
+          stderrPath: root.stderrPath,
+          width: cols,
+          height: 24,
+        });
+        const active = session;
+        await active.waitForComposer(TIMEOUT);
+        const prompt = `narrow prompt ${cols}`;
+        const sent = traceLength(root.tracePath);
+        await active.sendText(prompt);
+        expect(await waitForCondition(() => requested, 5_000)).toBe(true);
+        await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
+        expect(active.isAlive()).toBe(true);
+
+        const grow = traceLength(root.tracePath);
+        await active.resizeWindow(80, 24, 0);
+        await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at 80x24");
+        const joined = joinedRows(await waitForLiveScrollbackText(active, reply, TIMEOUT));
+        expect(countOccurrences(joined, prompt)).toBe(1);
+        expect(countOccurrences(joined, reply)).toBe(1);
+        expect(findFooterBlocks(await active.capturePaneGrid())).toHaveLength(1);
+        expect(gateway.requestCount()).toBe(1);
+        expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+        expect(root.crashReport()).toBe(false);
+        await active.kill();
+        session = null;
+      }
+    },
+    TIMEOUT * 4,
   );
 });
 

@@ -17,7 +17,7 @@ import { userInfo } from "node:os";
 import { join } from "node:path";
 import { latestTraceReportPath, readTraceReport } from "./trace-report";
 import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope, stopBusyReader } from "./busy-terminal";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { EVAL_ERROR_PREFIX } from "./shell-eval-error";
 import { waitForCondition, waitForFileState } from "./fixtures/shared-helpers";
 import {
@@ -93,7 +93,7 @@ afterEach(async () => {
 
 function createRoot() {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-e2e-ask-presentation-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   roots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -1669,8 +1669,11 @@ describe("fx ask presentation", () => {
           .split("\n")
           .map((line) => line.trimEnd())
           .filter((line) => /^[●├└] /.test(line));
-        // Both run the same script, so one row counts them.
-        expect({ width, rows }).toEqual({ width, rows: ["● Running sh send.sh · 2 calls"] });
+        // Distinct commands keep one row per call in call order (UI-4.2, UI-4.7).
+        expect({ width, rows }).toEqual({
+          width,
+          rows: ["● Ran commands ✓", "├ Running sh send.sh", "└ Running sh send.sh"],
+        });
       }
     },
     TIMEOUT * 2,
@@ -1686,7 +1689,7 @@ describe("fx ask presentation", () => {
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 60`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 60`, yield_time_ms: 0 }),
         fakeGatewayToolCall("check_sleep", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 200 }),
         fakeGatewayToolCall("stop_sleep", "shell", { action: "stop", session_id: "shell-1" }),
         fakeGatewayFinalText("The sleep is stopped."),
@@ -1724,7 +1727,7 @@ describe("fx ask presentation", () => {
       const secret = "FAKEVALUE" + "1234567890".repeat(5);
       const root = createRoot();
       const gateway = startFakeGateway([
-        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 120`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 120`, yield_time_ms: 0 }),
         fakeGatewayToolCall("check_null", "shell", { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 }),
         fakeGatewayToolCall("check_empty", "shell", { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 }),
         fakeGatewayToolCall("stop_text_null", "shell", { action: "stop", session_id: "shell-1", command: "null" }),
@@ -4752,8 +4755,9 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
   // old row numbers, which no choice of fx's can undo; only frames that
   // never draw finished rows at fixed rows would.
   test("a resize after the stopped terminal took its cut frame keeps every row once and in order", async () => {
-    const rows = 400;
-    const ask = await startBusyAsk({ held: true });
+    const maxBeforeResize = 2000;
+    const afterResizeRows = 200;
+    const ask = await startBusyAsk({ held: true, rows: maxBeforeResize + afterResizeRows });
     const reply = ask.held!;
     let stopped = false;
     try {
@@ -4763,16 +4767,26 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       stoppedServers.push(ask.serverPid);
       const { stoppedAt } = await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
       stopped = true;
-      for (const chunk of rowChunks(21, rows / 2)) reply.send(chunk);
+      // Send chunks until the stopped terminal's PTY buffer actually backs up
+      // (a diffed scroll frame is much smaller than a full repaint, so 180 rows
+      // can fit inside Linux's kernel PTY buffer without hitting WouldBlock).
+      let sentBeforeResize = 20;
+      while (sentBeforeResize < maxBeforeResize && mostOwedSince(ask.trace(), stoppedAt) === 0) {
+        const nextEnd = Math.min(sentBeforeResize + 200, maxBeforeResize);
+        for (const chunk of rowChunks(sentBeforeResize + 1, nextEnd)) reply.send(chunk);
+        sentBeforeResize = nextEnd;
+        await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, 500);
+      }
       expect(await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, TIMEOUT)).toBe(true);
       process.kill(ask.serverPid, "SIGCONT");
       stopped = false;
       // The terminal read the last frame before the window changes: fx owes
       // it nothing, and the screen shows the last row that frame drew.
       expect(await waitForCondition(() => !owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
-      await ask.session.waitForText(busyRow(rows / 2), TIMEOUT);
+      await ask.session.waitForText(busyRow(sentBeforeResize), TIMEOUT);
       await ask.session.resizeWindow(60, 14);
-      for (const chunk of rowChunks(rows / 2 + 1, rows)) reply.send(chunk);
+      const totalRows = sentBeforeResize + afterResizeRows;
+      for (const chunk of rowChunks(sentBeforeResize + 1, totalRows)) reply.send(chunk);
       reply.end();
       const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
         timeoutMs: TIMEOUT * 2,
@@ -4781,7 +4795,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       expect(exit?.trim()).toBe("0");
       expect(readFileSync(ask.files.stderr, "utf8")).toBe("");
       await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT);
-      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: rows }, (_, i) => i + 1));
+      expect(rowsShown(await ask.session.captureFullScrollback())).toEqual(Array.from({ length: totalRows }, (_, i) => i + 1));
     } finally {
       if (stopped) process.kill(ask.serverPid, "SIGCONT");
     }
@@ -5050,6 +5064,81 @@ describe("fx ask's late probe answers and pasted text", () => {
   afterEach(async () => {
     for (const pty of ptys.splice(0)) await pty.dispose();
   });
+
+  test("assistant file links resolve a source location without changing the label", async () => {
+    const { root, home, workspace } = createShortRoot();
+    const folder = "packages/next/src/server/route-modules";
+    const path = `${folder}/route-module.ts`;
+    mkdirSync(join(workspace, folder), { recursive: true });
+    writeFileSync(join(workspace, path), "\n".repeat(899));
+    writeFileSync(join(workspace, "a #%é.ts"), "");
+    writeFileSync(join(workspace, "run.command"), "");
+    writeFileSync(join(root, "outside.ts"), "");
+    symlinkSync("../outside.ts", join(workspace, "escape.ts"));
+    symlinkSync("run.command", join(workspace, "alias.ts"));
+    const gateway = startFakeGateway([fakeGatewayFinalText(
+      `[RouteModule.prepare()](${path}#L899) [column](${path}:42:8) [range](${path}#L42-L58)\n` +
+      `[absolute](${workspace}/${path}) [uri](file://${workspace}/${path}#L7)\n` +
+      "[spaces](<a #%é.ts>) [encoded](a%20%23%25%C3%A9.ts#L5)\n" +
+      "[unsafe](alias.ts) [escape](escape.ts) [missing](missing.ts) [web](https://example.com/#L42)",
+    )]);
+    gateways.push(gateway);
+    const dir = join(root, "pty");
+    mkdirSync(dir);
+    const pty = await PtySession.launch({
+      bin: FX_BIN, args: ["ask", "--no-save", "show links"], cwd: workspace, dir,
+      env: ptyAskEnv(home, gateway, join(root, "trace.log")),
+    });
+    ptys.push(pty);
+    await answerProbe(pty);
+    await exitsZero(pty);
+    const output = pty.output();
+    expect(output).toContain("RouteModule.prepare()");
+    const targets = [...output.matchAll(/\x1b\]8;[^;]*;([^\x1b\x07]+)/g)].map(match => match[1]);
+    const file = `file://${workspace}/${path}`;
+    const special = `file://${workspace}/a%20%23%25%C3%A9.ts`;
+    expect(new Set(targets)).toEqual(new Set([
+      `${file}#899`, `${file}#42:8`, `${file}#42`, file, `${file}#7`,
+      special, `${special}#5`, "https://example.com/#L42",
+    ]));
+    expect(output).toContain("alias.ts");
+    expect(output).toContain("missing.ts");
+  }, TIMEOUT);
+
+  test("assistant file links survive a saved reply, restart and terminal resize", async () => {
+    const { root, home, workspace } = createShortRoot();
+    writeFileSync(join(workspace, "app.ts"), "// source line\n".repeat(60));
+    const reply = "[jump](app.ts:42:8) [range](app.ts#L42-L58)";
+    const gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+    gateways.push(gateway);
+    const options = { cwd: workspace, env: gatewayEnv(home, gateway) };
+    const result = await runFx(["ask", "--json", "show links"], options);
+    expect(result.code, result.stderr).toBe(0);
+    const saved = JSON.parse(result.stdout);
+    expect(saved.output).toContain(reply);
+    const dir = join(root, "pty");
+    mkdirSync(dir);
+    const pty = await PtySession.launch({
+      bin: FX_BIN, args: ["--resume", saved.session_id], cwd: workspace, dir,
+      env: { ...ptyAskEnv(home, gateway, join(root, "trace.log")), TERM_PROGRAM: "vscode" },
+    });
+    ptys.push(pty);
+    const file = `file://${workspace}/app.ts`;
+    const linked = (text: string) => text.includes(`${file}#42:8`) && text.includes(`${file}#42:1-58.1`);
+    expect(await pty.waitForOutput(linked, TIMEOUT)).toBe(true);
+    const before = pty.output().length;
+    pty.resize(48, 20);
+    // The PTY is not the controlling terminal, so also send the resize notification.
+    process.kill(pty.pid, "SIGWINCH");
+    expect(await pty.waitForOutput(output => linked(output.slice(before)), TIMEOUT)).toBe(true);
+    const full = pty.output().length;
+    pty.write("\x0f");
+    expect(await pty.waitForOutput(output => linked(output.slice(full)), TIMEOUT)).toBe(true);
+    pty.write("\x1b");
+    expect(await pty.waitForOutput(output => output.slice(full).includes("\x1b[?1049l"), TIMEOUT)).toBe(true);
+    pty.write("\x04");
+    await exitsZero(pty);
+  }, TIMEOUT * 3);
 
   /// The environment of fx ask on a test terminal: only these names reach it.
   function ptyAskEnv(home: string, gateway: ReturnType<typeof startFakeGateway>, trace: string): Record<string, string> {

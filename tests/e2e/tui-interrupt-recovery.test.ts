@@ -1618,6 +1618,52 @@ while :; do sleep 1; done
     expect(statSync(join(lab.home, ".fx")).mode & 0o777).toBe(0o700);
   }, TIMEOUT * 2);
 
+  // A large pasted block in a saved draft reopens collapsed as a placeholder
+  // instead of expanded inline, advances the next paste id, and sends its full
+  // backing text on submit.
+  test("a saved draft with a large paste reopens collapsed and submits the full text", async () => {
+    const lab = startDraftLab("fx-draft-paste-", [fakeGatewayFinalText("PASTE_RESTORE_REPLY_5285")]);
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, remainOnExit: true, width: 110, height: 30, env: lab.env });
+    await session.waitForStableComposer(TIMEOUT);
+
+    const lines = ["PASTE_HEAD_5285"];
+    for (let i = 2; i <= 144; i += 1) lines.push(`line_${i}_${"x".repeat(60)}`);
+    lines.push("PASTE_TAIL_5285");
+    const largePaste = lines.join("\n");
+
+    await session.sendLiteral("check ");
+    await session.pasteText(largePaste);
+    await session.waitForText("[Pasted text #1, 145 lines]", TIMEOUT);
+    await session.sendLiteral(" done");
+    await waitForCondition(() => lab.newDraft().includes("PASTE_TAIL_5285") && lab.newDraft().includes(" done"), "the saved paste draft");
+
+    const saved = JSON.parse(lab.newDraft());
+    expect(saved.v).toBe(1);
+    expect(saved.text).toBe(`check ${largePaste} done`);
+    expect(saved.pastes).toEqual([{ start: "check ".length, end: "check ".length + largePaste.length }]);
+    await killPane(session);
+
+    session = await TmuxSession.create({ cwd: lab.workspace, isolated: true, width: 110, height: 30, env: lab.env });
+    await session.waitForText("check [Pasted text #1, 145 lines] done", TIMEOUT);
+    const reopenedPane = await session.capturePane();
+    expect(reopenedPane).not.toContain("PASTE_HEAD_5285");
+    expect(reopenedPane).not.toContain("PASTE_TAIL_5285");
+
+    // A follow-up large paste gets #2 rather than colliding with the restored #1.
+    const secondPaste = `SECOND_PASTE_5285_${"y".repeat(1100)}`;
+    await session.sendLiteral(" ");
+    await session.pasteText(secondPaste);
+    await session.waitForText("[Pasted text #2, 1 line]", TIMEOUT);
+
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("PASTE_RESTORE_REPLY_5285", TIMEOUT);
+    const sentBody = gateway!.requests.at(-1)!.body;
+    expect(sentBody).toContain("PASTE_HEAD_5285");
+    expect(sentBody).toContain("PASTE_TAIL_5285");
+    expect(sentBody).toContain("SECOND_PASTE_5285_");
+    await waitForCondition(() => lab.newDraft() === "", "the draft's removal after submit");
+  }, TIMEOUT * 3);
+
   // Release QA: the request left fx before the prompt reached the session log,
   // so a hard stop in that gap lost a prompt the model already had. The fake
   // gateway kills fx the moment the request arrives.

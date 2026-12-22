@@ -834,11 +834,22 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "WriteFailed", "connection dropped" },
         .{ "EndOfStream", "connection closed" },
         .{ "HttpConnectionClosing", "connection closed" },
+        .{ "SocketUnconnected", "connection closed" },
         .{ "ConnectionResetByPeer", "connection reset" },
         .{ "ConnectionRefused", "connection refused" },
         .{ "ConnectionTimedOut", "connection timed out" },
         .{ "ConnectionSetupTimedOut", "connection took too long to open" },
+        .{ "LocalAddressGone", "network changed" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
+        .{ "TlsConnectionTruncated", "secure connection ended early" },
+        .{ "TlsAlert", "secure connection closed with an alert" },
+        .{ "TlsBadRecordMac", "corrupted secure reply" },
+        .{ "TlsBadLength", "secure connection error" },
+        .{ "TlsDecodeError", "secure connection error" },
+        .{ "TlsRecordOverflow", "secure connection error" },
+        .{ "TlsUnexpectedMessage", "secure connection error" },
+        .{ "TlsIllegalParameter", "secure connection error" },
+        .{ "TlsSequenceOverflow", "secure connection error" },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "ProxyAuthenticationRequired", "the proxy rejected its credentials (407); check the user and password in HTTPS_PROXY" },
@@ -847,11 +858,15 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "StreamStalled", "stream stalled" },
         .{ "UnknownHostName", "cannot resolve host" },
         .{ "NameServerFailure", "DNS lookup failed" },
+        .{ "NoAddressReturned", "DNS returned no address" },
         .{ "NetworkUnreachable", "network unreachable" },
         .{ "NetworkDown", "network is down" },
         .{ "HostUnreachable", "host unreachable" },
+        .{ "SummaryUnreachable", "couldn't reach the provider to compact the conversation" },
         .{ "NetworkInterrupted", "network interrupted" },
         .{ "StreamInterrupted", "stream interrupted" },
+        .{ "HttpChunkTruncated", "response ended early" },
+        .{ "HttpChunkInvalid", "unreadable reply" },
         .{ "InvalidGatewaySseEvent", "unreadable reply" },
         .{ "InvalidOpenAICodexSseEvent", "unreadable reply" },
         .{ "InvalidXaiGrokSseEvent", "unreadable reply" },
@@ -893,6 +908,15 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
 test "knownErrorText gives fx's phrase for an error name and null for a name it has none for" {
     try std.testing.expectEqualStrings("DNS lookup failed", knownErrorText("NameServerFailure").?);
     try std.testing.expectEqualStrings("cannot resolve host", knownErrorText("UnknownHostName").?);
+    try std.testing.expectEqualStrings("DNS returned no address", knownErrorText("NoAddressReturned").?);
+    try std.testing.expectEqualStrings("connection closed", knownErrorText("SocketUnconnected").?);
+    try std.testing.expectEqualStrings("network changed", knownErrorText("LocalAddressGone").?);
+    try std.testing.expectEqualStrings("response ended early", knownErrorText("HttpChunkTruncated").?);
+    try std.testing.expectEqualStrings("unreadable reply", knownErrorText("HttpChunkInvalid").?);
+    try std.testing.expectEqualStrings("secure connection ended early", knownErrorText("TlsConnectionTruncated").?);
+    try std.testing.expectEqualStrings("secure connection closed with an alert", knownErrorText("TlsAlert").?);
+    try std.testing.expectEqualStrings("corrupted secure reply", knownErrorText("TlsBadRecordMac").?);
+    try std.testing.expectEqualStrings("secure connection error", knownErrorText("TlsDecodeError").?);
     try std.testing.expectEqualStrings(tls_roots.unusable_file_text, knownErrorText("SslCertFileUnusable").?);
     try std.testing.expect(knownErrorText("OAuthRequestFailed") == null);
     try std.testing.expect(knownErrorText("a provider's own message") == null);
@@ -1144,7 +1168,7 @@ pub const RouteRecoveryStatus = struct {
         return std.mem.print(buf, "⚠ {s} · {s}", .{ cause, action }) catch "⚠ Model response failed";
     }
 
-    fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
+    pub fn causeDisplayName(cause: ModelRecoveryCause) []const u8 {
         return switch (cause) {
             .network_interrupted => "Network interrupted",
             .connectivity_lost => "Connection lost",
@@ -2213,6 +2237,11 @@ pub const ModelCallRecord = struct {
     /// (`full_transcript_metadata.stepModelCalls`). False in records an
     /// older fx saved.
     showed_text: bool = false,
+    /// Whether this call ran or started a provider-executed tool, whose
+    /// `input_tokens` can sum across internal provider steps rather than
+    /// measure the single request fx sent. Null in records an older fx saved;
+    /// a resume then inspects the tool step at `after_tool_step_count`.
+    provider_executed_tools: ?bool = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -2898,6 +2927,11 @@ pub const ChatMessage = struct {
     /// A person's opening prompt, not a report or a resume note. Only for
     /// request presentation, never permission authority or saved data.
     human_prompt: bool = false,
+    /// Who wrote the message that opened a turn (`context_origin =
+    /// .user_turn`). Another agent's report or message is not the user's
+    /// words: a compaction summarizes it instead of keeping it word for
+    /// word. In-memory only; never sent to a provider or saved.
+    author: MessageAuthor = .user,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt
@@ -3542,6 +3576,13 @@ pub const ProviderCompletionDisposition = enum {
     /// can tell the turn from one fx left out of the history.
     kept_failure,
 };
+
+pub fn hasProviderExecutedCall(tool_calls: []const ToolCall) bool {
+    for (tool_calls) |call| {
+        if (call.provenance == .provider_executed) return true;
+    }
+    return false;
+}
 
 pub fn allToolCallsProviderExecuted(tool_calls: []const ToolCall) bool {
     if (tool_calls.len == 0) return false;

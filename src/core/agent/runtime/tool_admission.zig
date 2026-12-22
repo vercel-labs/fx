@@ -1246,7 +1246,10 @@ fn classifyPermissionTarget(hooks: *const AgentRuntimeDeps, arena: Allocator, ca
     const target = hooks.permission_target_for_call(hooks.ctx, arena, call, advertised_dynamic_tool_names) catch |err| {
         return if (err == error.PathOutsideWorkspace) "true" else "unknown";
     };
-    const path_part = if (std.mem.find(u8, target, "::")) |sep| target[0..sep] else target;
+    const path_part = if (permissions.commandTargetParts(target)) |parts|
+        permissions.commandTargetCwd(arena, parts.written_cwd) catch return "unknown"
+    else
+        target;
     if (!std.Io.Dir.path.isAbsolute(path_part)) return "not_path";
     return if (pathing.pathInside(workspace_root, path_part)) "false" else "true";
 }

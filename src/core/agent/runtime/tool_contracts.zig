@@ -118,6 +118,10 @@ pub const ToolExecutionResult = struct {
     deferred_tool_completion: ?DeferredToolCompletion = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     result_commit: ?result_commit.Token = null,
+    /// Set when the tool returned early because new steering arrived (for
+    /// example a `shell` call returning running with `steering_notice`), so
+    /// the orchestrator defers remaining unexecuted calls in the same batch.
+    yielded_for_steering: bool = false,
 };
 
 test "tool result retains one memory payload across preparation" {
@@ -154,6 +158,10 @@ pub const ToolExecutionRequest = struct {
     skill_locations: ?*const skill_contract.Locations = null,
     call_allocator: Allocator,
     result_allocator: Allocator,
+    /// Optional owner for `CommittedFileHandoff` (preview, preimage, and full
+    /// view). When null, `file_mutation_execution` allocates the handoff on
+    /// `result_allocator` so direct callers keep the result-scoped contract.
+    handoff_allocator: ?Allocator = null,
     call: ToolCall,
     authority: command_admission.ToolExecutionAuthority,
     credential: types.CredentialLease = .{ .direct = .{} },
@@ -204,6 +212,9 @@ pub const ToolExecutionRequest = struct {
     /// call's trace rows link to that reply's `network_call`; 0 when unknown.
     trace_turn_id: u64 = 0,
     trace_step_id: u64 = 0,
+    /// True when a later ready call in the same assistant batch is still slated
+    /// to execute, letting `shell` skip its solo-run yield floor.
+    has_trailing_ready_call: bool = false,
 };
 
 pub const DiffEntryPayload = diff.DiffEntryPayload;

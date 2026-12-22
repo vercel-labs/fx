@@ -231,11 +231,9 @@ pub fn prepareParallelResult(
         &prepared.memory,
         execution.tool_result_memory,
     );
-    // The parallel run's attempts are deinitialized when this scope exits,
-    // but history keeps prepared.memory. ArenaAllocator.free genuinely
-    // reclaims most-recent and dedicated-chunk allocations, so the
-    // attempt-owned slices must be transferred into the history arena
-    // before that deinit runs.
+    // ParallelBatchScope releases `parallel_run_arena` when the parallel group
+    // exits, while history keeps `prepared.memory` on the turn arena. Transfer
+    // attempt-owned slices into `arena` before that batch arena is freed.
     prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
     try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
     return prepared;
@@ -473,6 +471,7 @@ pub fn processCommittedFileResult(
     var prepared_memory = result_memory;
     prepared_memory.committed_file_presentation = runtime_execution_memory.captureCommittedFilePresentation(
         history_allocator,
+        presentation_allocator,
         handoff,
     ) catch |err| blk: {
         debug_trace.logf(
@@ -892,4 +891,78 @@ test "malformed argument rejections never escalate through the identical failure
         try std.testing.expectEqualStrings(rejected_output, message.content.?);
     }
     try std.testing.expectEqual(@as(usize, 0), escalation.counts.items.len);
+}
+
+test "prepareParallelResult copies tool images once and keeps store scratch off the turn arena" {
+    const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
+    const session_child_store = @import("../../session/session_child_store.zig");
+    const tool_image_display = @import("../../images/tool_image_display.zig");
+    const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+
+    const png = try tool_image_display.testPng(alloc, 320, 180, 64 * 1024);
+    defer alloc.free(png);
+    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    defer alloc.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, png);
+    const mime = try alloc.dupe(u8, "image/png");
+    defer alloc.free(mime);
+    const images = [_]types.ToolImage{.{ .data = encoded, .mime_type = mime }};
+    const call: ToolCall = .{ .id = "call_par_img", .name = "read_file", .arguments_json = "{\"path\":\"frame.png\"}" };
+    const execution: ToolExecutionResult = .{
+        .model_output = "<path>frame.png</path>",
+        .tool_result_memory = .{ .tool_images = &images },
+    };
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var saved_turn = TurnArena.init();
+    defer saved_turn.deinit();
+    const saved = try prepareParallelResult(
+        saved_turn.allocator(),
+        .{
+            .system_prompt = "",
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .agent_step_limit = 1,
+            .cancel_flag = &cancel,
+            .session_child_capability = &capability,
+        },
+        tool_result_limits.min_configured_tool_result_bytes,
+        call,
+        execution,
+    );
+    try std.testing.expect(saved.memory.tool_image_handle != null);
+    try std.testing.expectEqual(@as(usize, 1), saved.memory.tool_images.len);
+    try std.testing.expect(saved.memory.tool_images[0].data.ptr != encoded.ptr);
+    try std.testing.expectEqualStrings(encoded, saved.memory.tool_images[0].data);
+    // Only the single arena copy of the image lands on the turn arena; store
+    // serialization scratch stays off the turn arena.
+    try std.testing.expect(saved_turn.requested_bytes < encoded.len + 4096);
+
+    // Without a session store, the inline image is still copied into the turn arena.
+    var unsaved_turn = TurnArena.init();
+    defer unsaved_turn.deinit();
+    const unsaved = try prepareParallelResult(
+        unsaved_turn.allocator(),
+        .{
+            .system_prompt = "",
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .agent_step_limit = 1,
+            .cancel_flag = &cancel,
+        },
+        tool_result_limits.min_configured_tool_result_bytes,
+        call,
+        execution,
+    );
+    try std.testing.expect(unsaved.memory.tool_image_handle == null);
+    try std.testing.expectEqual(@as(usize, 1), unsaved.memory.tool_images.len);
+    try std.testing.expect(unsaved.memory.tool_images[0].data.ptr != encoded.ptr);
 }

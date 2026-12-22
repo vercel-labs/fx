@@ -34,6 +34,7 @@ const io_mod = @import("../shared/io.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const own_draft = @import("../input/own_draft.zig");
+const pasted_blocks = @import("../input/pasted_blocks.zig");
 const draft_saver = @import("../session/draft_saver.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -1464,6 +1465,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            agent.session_persistence.history_ran_here = true;
         }
 
         /// The preferences `agent`'s JS-host session has saved, or null when
@@ -3038,7 +3040,7 @@ pub fn Runtime(comptime App: type) type {
                 self.* = .{
                     .alloc = app.alloc,
                     .projection = projection,
-                    .labels = .{ .workspace_root = app.workspace_root },
+                    .labels = .{ .workspace_root = app.workspace_root, .file_links = &task.file_links },
                     .display = display,
                     .first_diff_id = agent.next_diff_id,
                 };
@@ -3132,6 +3134,7 @@ pub fn Runtime(comptime App: type) type {
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
             agent.session_persistence.v2 = v2;
+            agent.session_persistence.history_ran_here = task.ran_only_here and !task.request.fork;
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
             setSavedCallsRoot(app, if (task.ran_only_here) app.workspace_root else null);
@@ -3159,7 +3162,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     try session_display_metadata.deriveFromHistory(app.alloc, resumed.state.history);
                 defer display.deinit(app.alloc);
-                var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+                var labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root, .file_links = &task.file_links };
                 defer labels.deinit(app.alloc);
                 var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
                 _ = try replayWithResumeNotice(app, agent, &sink, &display, pickedNotice(task), resumed.state.history, &labels);
@@ -3428,7 +3431,8 @@ pub fn Runtime(comptime App: type) type {
             // A saved call's path relative to its workspace names a file here
             // only when the session never ran elsewhere. A fork's turns can
             // come from another session's workspace.
-            setSavedCallsRoot(app, if (notice != .fork and try v2.ranOnlyIn(app.workspace_root)) app.workspace_root else null);
+            agent.session_persistence.history_ran_here = notice != .fork and try v2.ranOnlyIn(app.workspace_root);
+            setSavedCallsRoot(app, if (agent.session_persistence.history_ran_here) app.workspace_root else null);
             defer setSavedCallsRoot(app, null);
             try hydrateResumedSession(app, agent, resumed.state, &display, notice, resume_model);
             enableSessionStores(app, agent);
@@ -3522,6 +3526,21 @@ pub fn Runtime(comptime App: type) type {
             return saver.takeOpenedInputs();
         }
 
+        /// Milliseconds until `collectDraft` has work to do, or null when the
+        /// loop can sleep. Mirrors `collectDraft`'s guards so the loop never
+        /// polls with a 0 ms timeout when no save can start, such as while a
+        /// secret entry holds the composer or after a move fails (R3.9).
+        pub fn draftWakeMs(app: *App, now_ms: i64) ?i32 {
+            if (comptime !keepsDrafts()) return null;
+            const agent = &app.main_agent;
+            const v2 = agent.session_persistence.v2 orelse return null;
+            const saver = &agent.session_persistence.draft;
+            if (saver.busy()) return saver.wakeMs(now_ms);
+            if (saver.bindsAnother(v2.draftKey())) return null;
+            if (ownDraftHolder(app) == null) return null;
+            return saver.wakeMs(now_ms);
+        }
+
         /// Keeps the main conversation's unsent text in its session's draft
         /// file, off the input path (`draft_saver.zig`), and puts a kept
         /// draft back in the box once its session opens. Only the window
@@ -3549,30 +3568,32 @@ pub fn Runtime(comptime App: type) type {
                 if (own_draft.boxIsOwn(holder)) {
                     // The saver keeps the draft until the box holds it: a
                     // failed copy is tried again, and no save replaces it.
-                    restoreDraft(app, kept) catch |err| {
-                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.len, @errorName(err) });
+                    restoreDraft(app, kept.text, kept.pastes) catch |err| {
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.text.len, @errorName(err) });
                         return;
                     };
-                    saver.alloc.free(saver.takeOffered().?);
+                    saver.takeOffered().?.deinit(saver.alloc);
                 }
             }
             const holder = ownDraftHolder(app) orelse return;
             const revision = own_draft.revision(holder);
             if (saver.needsNote(revision)) {
-                const text = own_draft.text(app.alloc, holder) catch |err| {
+                const draft = own_draft.read(app.alloc, holder) catch |err| {
                     debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                    if (saver.saveDue(now_ms)) saver.noteReadFailed();
                     return;
                 };
-                defer app.alloc.free(text);
-                saver.note(revision, text, heldInputs(agent, v2), now_ms);
+                defer draft.deinit(app.alloc);
+                saver.note(revision, draft.text, draft.pastes, heldInputs(agent, v2), now_ms);
             }
             if (!saver.saveDue(now_ms)) return;
-            const text = own_draft.text(app.alloc, holder) catch |err| {
+            const draft = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                saver.noteReadFailed();
                 return;
             };
-            defer app.alloc.free(text);
-            saver.startSave(text, heldInputs(agent, v2), max_bytes, now_ms);
+            defer draft.deinit(app.alloc);
+            saver.startSave(draft.text, draft.pastes, heldInputs(agent, v2), max_bytes, now_ms);
         }
 
         /// Tells the person that a prompt a turn gave back could not go in
@@ -3693,27 +3714,90 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Puts a kept draft back in the box: in place of an empty box, or
-        /// after what the person typed meanwhile, so neither is lost. When
-        /// both do not fit in the box, the person's typing stays and a note
-        /// says the kept draft did not come back (R3.8).
-        pub fn restoreDraft(app: *App, text: []const u8) !void {
+        /// after what the person typed meanwhile, so neither is lost. Valid
+        /// paste ranges are restored as `[Pasted text #N ...]` placeholders
+        /// with registered pasted blocks. When both do not fit in the box, the
+        /// person's typing stays and a note says the kept draft did not come
+        /// back (R3.8).
+        pub fn restoreDraft(app: *App, text: []const u8, pastes: []const entity_spans.ByteRange) !void {
             const input = &app.input_runtime;
             const existing_len = input.edit_state.input.items.len;
+            const max_bytes = App.input_limits.composer_bytes;
             if (existing_len == 0 and input.entities.pasted_blocks.items.len == 0) {
-                try input.textReplacementState().replace(app.alloc, text);
+                var collapsed = try pasted_blocks.collapseRanges(
+                    app.alloc,
+                    text,
+                    pastes,
+                    0,
+                    input.entities.next_paste_id,
+                );
+                defer collapsed.deinit(app.alloc);
+                if (collapsed.blocks.items.len == 0 or collapsed.raw.items.len > max_bytes) {
+                    try input.textReplacementState().replace(app.alloc, text);
+                } else {
+                    try input.entities.pasted_blocks.ensureUnusedCapacity(app.alloc, collapsed.blocks.items.len);
+                    try input.textReplacementState().replace(app.alloc, collapsed.raw.items);
+                    for (collapsed.blocks.items) |block| {
+                        input.entities.registerPastedBlockAssumeCapacity(block);
+                    }
+                    collapsed.blocks.clearRetainingCapacity();
+                    input.entities.next_paste_id = collapsed.next_id;
+                }
             } else {
-                _ = input.edit_state.setCursor(existing_len);
-                const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, text });
+                const expanded_added = std.math.add(usize, own_draft.separator.len, text.len) catch {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                };
+                if (!input.insertionState().canInsert(expanded_added, max_bytes)) {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                }
+                const base_raw_offset = std.math.add(usize, existing_len, own_draft.separator.len) catch {
+                    debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
+                    try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
+                    return;
+                };
+                var collapsed = try pasted_blocks.collapseRanges(
+                    app.alloc,
+                    text,
+                    pastes,
+                    base_raw_offset,
+                    input.entities.next_paste_id,
+                );
+                defer collapsed.deinit(app.alloc);
+                const use_collapsed = collapsed.blocks.items.len > 0 and
+                    input.insertionState().canInsert(
+                        std.math.add(usize, own_draft.separator.len, collapsed.raw.items.len) catch max_bytes + 1,
+                        max_bytes,
+                    );
+                const body = if (use_collapsed) collapsed.raw.items else text;
+                const suffix = try std.mem.concat(app.alloc, u8, &.{ own_draft.separator, body });
                 defer app.alloc.free(suffix);
-                const inserted = try input.insertionState().insertSliceBounded(app.alloc, suffix, App.input_limits.composer_bytes);
+                if (use_collapsed) {
+                    try input.entities.pasted_blocks.ensureUnusedCapacity(app.alloc, collapsed.blocks.items.len);
+                }
+                _ = input.edit_state.setCursor(existing_len);
+                const inserted = try input.insertionState().insertLiteralSliceBounded(app.alloc, suffix, max_bytes);
                 if (inserted == .limit_exceeded) {
                     debug_trace.logf("draft", "event=restore_dropped bytes={d} reason=input_limit", .{text.len});
                     try status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = draft_did_not_fit });
                     return;
                 }
+                if (use_collapsed) {
+                    for (collapsed.blocks.items) |block| {
+                        input.entities.registerPastedBlockAssumeCapacity(block);
+                    }
+                    collapsed.blocks.clearRetainingCapacity();
+                    input.entities.next_paste_id = collapsed.next_id;
+                    if (comptime @hasDecl(@TypeOf(app.input_runtime), "historyBoundary")) {
+                        input.historyBoundary(app.alloc);
+                    }
+                }
             }
             if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
-            debug_trace.logf("draft", "event=restored bytes={d} appended={}", .{ text.len, existing_len > 0 });
+            debug_trace.logf("draft", "event=restored bytes={d} pastes={d} appended={}", .{ text.len, pastes.len, existing_len > 0 });
         }
 
         /// The exit keeps the person's last text itself, after any write
@@ -3728,18 +3812,18 @@ pub fn Runtime(comptime App: type) type {
             // Held inputs the box cannot name stay in the log for the next open.
             const holder = ownDraftHolder(app) orelse return;
             // Before the join: the open's read of a kept draft can end only now.
-            const untaken = saver.settleForExit() orelse "";
-            const own = own_draft.text(app.alloc, holder) catch |err| {
+            const untaken = saver.settleForExit() orelse draft_saver.OfferedView{ .text = "", .pastes = &.{} };
+            const own = own_draft.read(app.alloc, holder) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer app.alloc.free(own);
-            const last = own_draft.join(app.alloc, own, untaken) catch |err| {
+            defer own.deinit(app.alloc);
+            const last = own_draft.join(app.alloc, own.view(), .{ .text = untaken.text, .pastes = untaken.pastes }) catch |err| {
                 debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
                 return;
             };
-            defer app.alloc.free(last);
-            saver.flushForExit(last, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
+            defer last.deinit(app.alloc);
+            saver.flushForExit(last.text, last.pastes, heldInputs(agent, v2), App.input_limits.composer_bytes, io_mod.milliTimestamp());
             withdrawHeldInputs(agent, v2, .kept);
         }
 
@@ -4380,7 +4464,10 @@ pub fn Runtime(comptime App: type) type {
             const previous_provider = provider_runtime.providerOf(app, agent);
             try restoreResumedAgentState(app, agent, state, resume_model);
 
+            var targets: assistant_presentation.FileTargets = .{};
+            defer targets.deinit(app.alloc);
             var historical_labels = HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+            if (agent.session_persistence.history_ran_here) historical_labels.file_links = &targets;
             defer historical_labels.deinit(app.alloc);
 
             if (comptime @hasDecl(App, "beginResumeProjection")) {
@@ -6304,12 +6391,18 @@ pub fn Runtime(comptime App: type) type {
                 app.terminal_input_runtime.paste_events_enabled
             else
                 true;
+            const resume_cursor = if (comptime @hasField(App, "terminal_input_runtime") and
+                @hasField(@FieldType(App, "terminal_input_runtime"), "terminal_launch_cursor"))
+                &app.terminal_input_runtime.terminal_launch_cursor
+            else
+                null;
             return app_lifecycle.suspendToJobControl(
                 &app.terminal,
                 &app.shell,
                 &app.metrics,
                 footer_rows,
                 paste_events_enabled,
+                resume_cursor,
             );
         }
 
@@ -6886,6 +6979,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             workspace_root: []const u8,
+            file_links: ?*assistant_presentation.FileTargets = null,
             map: collections.StringArrayMap(Label) = .empty,
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
@@ -7081,7 +7175,7 @@ pub fn Runtime(comptime App: type) type {
             // ends no turn.
             const end = if (back == 1) cache.held_start else cache.starts.items[back - 2];
             const reader = try v2.cycleReader(std.heap.c_allocator);
-            try read.start(reader, .{ .back = back, .start = start, .end = end, .generation = generation });
+            try read.start(reader, .{ .link_root = if (agent.session_persistence.history_ran_here) app.workspace_root else "", .back = back, .start = start, .end = end, .generation = generation });
             debug_trace.logf("full_transcript_cache", "archive_read_started back={d} generation={d} find_us={d}", .{
                 back,
                 generation,
@@ -7169,6 +7263,7 @@ pub fn Runtime(comptime App: type) type {
             const cache = &agent.session_persistence.transcript_archive_boundaries;
             const replay: *ArchiveReplay = if (task.replay) |held| @ptrCast(@alignCast(held.state)) else blk: {
                 const created = try ArchiveReplay.create(app, back);
+                created.labels.file_links = &task.file_links;
                 task.replay = .{ .state = created, .deinit_fn = ArchiveReplay.destroy };
                 break :blk created;
             };
@@ -7317,6 +7412,7 @@ pub fn Runtime(comptime App: type) type {
                         has_prior_turns: bool = false,
 
                         pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
+                            if (self.labels.file_links) |targets| session_persistence.prepareHistoryLinks(targets, self.app.alloc, self.labels.workspace_root, turn);
                             return replayHistoryToSinkIncremental(self.app, self.agent, self.sink, &.{turn}, &self.has_prior_turns, self.labels);
                         }
 
@@ -7472,7 +7568,7 @@ pub fn Runtime(comptime App: type) type {
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
                         try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant.len > 0) {
-                            try writeAssistantHistoryMarkdownToSink(app, sink, entry.assistant);
+                            try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, entry.assistant);
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
                         if (entry.execution.turn_summary) |summary| {
@@ -7490,7 +7586,7 @@ pub fn Runtime(comptime App: type) type {
                         const final_calls = full_transcript_metadata.stepModelCalls(entry.execution.model_calls, entry.execution.tool_steps.len);
                         try writeModelCallNotices(sink, final_calls, .before);
                         if (entry.assistant) |assistant| {
-                            if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
+                            if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
                         var wrote_cancelled_call = false;
@@ -7751,6 +7847,7 @@ pub fn Runtime(comptime App: type) type {
                 try writePersistedSteeringAtBoundary(
                     app,
                     sink,
+                    labels,
                     execution.steering,
                     &steering_index,
                     step_index,
@@ -7758,7 +7855,7 @@ pub fn Runtime(comptime App: type) type {
                 const calls = full_transcript_metadata.stepModelCalls(execution.model_calls, step_index);
                 try writeModelCallNotices(sink, calls, .before);
                 if (step.assistant) |assistant| {
-                    if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, assistant);
+                    if (assistant.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, assistant);
                 }
                 try writeModelCallNotices(sink, calls, .after);
 
@@ -7788,7 +7885,7 @@ pub fn Runtime(comptime App: type) type {
             while (steering_index < execution.steering.len) : (steering_index += 1) {
                 const steering = execution.steering[steering_index];
                 if (steering.assistant_prefix) |prefix| {
-                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, prefix);
+                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (steering.text.len == 0 or isRecoveryPrompt(steering.text)) continue;
                 try writeSavedSteering(sink, steering.text);
@@ -7863,6 +7960,7 @@ pub fn Runtime(comptime App: type) type {
         fn writePersistedSteeringAtBoundary(
             app: *App,
             sink: anytype,
+            labels: *HistoricalSessionLabels,
             steering: []const types.PersistedSteering,
             index: *usize,
             tool_step_count: usize,
@@ -7872,7 +7970,7 @@ pub fn Runtime(comptime App: type) type {
             {
                 const item = steering[index.*];
                 if (item.assistant_prefix) |prefix| {
-                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, prefix);
+                    if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (item.text.len > 0 and !isRecoveryPrompt(item.text)) {
                     try writeSavedSteering(sink, item.text);
@@ -8574,15 +8672,16 @@ pub fn Runtime(comptime App: type) type {
 
         fn writeAssistantHistoryMarkdown(app: *App, text: []const u8) !void {
             var sink = LiveHistorySink(App){ .app = app };
-            return writeAssistantHistoryMarkdownToSink(app, &sink, text);
+            return writeAssistantHistoryMarkdownToSink(app, &sink, null, text);
         }
 
         fn writeAssistantHistoryMarkdownToSink(
             app: *App,
             sink: anytype,
+            targets: ?*const assistant_presentation.FileTargets,
             text: []const u8,
         ) !void {
-            var processor = assistant_presentation.MarkdownProcessor{};
+            var processor = assistant_presentation.MarkdownProcessor{ .file_links = targets };
             defer processor.deinit(app.alloc);
             var out: std.ArrayList(u8) = .empty;
             defer out.deinit(app.alloc);
@@ -8688,6 +8787,7 @@ pub fn Runtime(comptime App: type) type {
             disableSubagentHost(app, agent);
             v2.close();
             agent.session_persistence.v2 = null;
+            agent.session_persistence.history_ran_here = false;
             return handoff;
         }
 

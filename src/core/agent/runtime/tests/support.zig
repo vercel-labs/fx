@@ -237,6 +237,9 @@ pub const FakeCompletion = struct {
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
     cancel_during_tool_stream: bool = false,
+    /// Confirmed price receipt kept on `attempt_evidence.stopped_receipt` when
+    /// `stream_error_after_chunks` ends the stream.
+    stopped_receipt: ?session_usage.Receipt = null,
     /// Set while this request is on the wire, before its answer, as when
     /// the user signs in during a resend.
     set_before_answer: ?*std.atomic.Value(bool) = null,
@@ -484,6 +487,7 @@ pub const FakeGateway = struct {
         }
         if (completion.cancel_after_chunks) request.cancel_flag.store(true, .seq_cst);
         if (completion.stream_error_after_chunks) |err| {
+            if (completion.stopped_receipt) |receipt| request.attempt_evidence.stopped_receipt = receipt;
             recordNetworkFailureEvidence(request, err);
             return err;
         }
@@ -640,6 +644,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
+    /// Usage reports sent to `deps.report_usage` (the context meter path).
+    reported_usages: std.ArrayList(types.Usage) = .empty,
     /// Who billed each recorded reply, its strings owned, or null for usage
     /// tied to no request.
     recorded_sources: std.ArrayList(?session_usage.Source) = .empty,
@@ -1155,6 +1161,7 @@ pub const FakeAgentRuntimeDeps = struct {
 
     pub fn deinit(self: *FakeAgentRuntimeDeps) void {
         self.recorded_usages.deinit(self.alloc);
+        self.reported_usages.deinit(self.alloc);
         for (self.recorded_sources.items) |recorded| if (recorded) |source| {
             self.alloc.free(source.provider);
             if (source.request_id) |id| self.alloc.free(id);
@@ -1332,6 +1339,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .format_tool_execution_error = formatError,
             .record_tool_call_rejected = recordRejected,
             .record_tool_call_failed = recordFailed,
+            .report_usage = reportCapturedUsage,
             .report_inner_tool_usage = reportCapturedInnerToolUsage,
             .cache_warmer = self.cache_warmer,
             .record_usage = if (self.record_usages) recordUsage else null,
@@ -2424,6 +2432,11 @@ pub const FakeAgentRuntimeDeps = struct {
         return self.committed_publication_report;
     }
 
+    fn reportCapturedUsage(raw: *anyopaque, usage: types.Usage) void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.reported_usages.append(self.alloc, usage) catch return;
+    }
+
     fn reportCapturedInnerToolUsage(raw: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.inner_usage_names.append(self.alloc, self.alloc.dupe(u8, tool_name) catch return) catch return;
@@ -2438,7 +2451,7 @@ pub const FakeAgentRuntimeDeps = struct {
         errdefer self.alloc.free(provider);
         const request_id: ?[]const u8 = if (source.request_id) |id| try self.alloc.dupe(u8, id) else null;
         errdefer if (request_id) |id| self.alloc.free(id);
-        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id });
+        try self.recorded_sources.append(self.alloc, .{ .provider = provider, .billing = source.billing, .request_id = request_id, .price = source.price });
     }
 
     fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8, _: debug_trace.TraceContext) !void {

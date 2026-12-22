@@ -3,6 +3,7 @@
 //! filters by name still compiles each file's tests (scripts/unit_test_shards.py).
 
 test {
+    _ = @import("acp/acp_decode_fuzz.zig");
     _ = @import("acp/catalog_update.zig");
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/command_output_text.zig");
@@ -264,6 +265,7 @@ test {
     _ = @import("core/execution/router.zig");
     _ = @import("core/execution/yield_test_controls.zig");
     _ = @import("core/feedback/runtime.zig");
+    _ = @import("core/file_links/file_links.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/flight_recorder/format.zig");
     _ = @import("core/flight_recorder/gaps.zig");
@@ -602,6 +604,7 @@ test {
     _ = @import("core/shared/message.zig");
     _ = @import("core/shared/mod_program.zig");
     _ = @import("core/shared/model_context_encoding.zig");
+    _ = @import("core/shared/name_fold.zig");
     _ = @import("core/shared/net_connect.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/open_job.zig");

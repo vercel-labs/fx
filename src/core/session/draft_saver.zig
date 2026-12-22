@@ -10,11 +10,30 @@
 
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
+const entity_spans = @import("../shared/entity_spans.zig");
 const io_mod = @import("../shared/io.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const draft_file = @import("draft_file.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// A draft read back from disk, waiting for the box to take it. Owns both
+/// slices (`deinit`).
+pub const Offered = struct {
+    text: []u8,
+    pastes: []entity_spans.ByteRange,
+
+    pub fn deinit(self: Offered, alloc: Allocator) void {
+        alloc.free(self.text);
+        alloc.free(self.pastes);
+    }
+};
+
+/// A borrowed view of an offered draft (`settleForExit`).
+pub const OfferedView = struct {
+    text: []const u8,
+    pastes: []const entity_spans.ByteRange,
+};
 
 /// How long the box stays unchanged before its text is written.
 pub const quiet_ms: i64 = 300;
@@ -60,11 +79,12 @@ const Task = struct {
         open: Open,
     };
 
-    /// Text to keep in a folder, with the unsent inputs it holds; neither
-    /// removes its draft. Owned.
+    /// Text to keep in a folder, with its paste ranges and the unsent inputs it
+    /// holds; neither removes its draft. Owned.
     const Write = struct {
         place: Place,
         text: []const u8,
+        pastes: []const entity_spans.ByteRange,
         inputs: []const u64,
         /// Whether the saver holds the folder's lock already.
         locked: bool,
@@ -98,7 +118,9 @@ const Task = struct {
                 errdefer alloc.free(place.folder);
                 const text = try alloc.dupe(u8, write.text);
                 errdefer alloc.free(text);
-                task.job = .{ .save = .{ .place = place, .text = text, .inputs = try alloc.dupe(u64, write.inputs), .locked = write.locked } };
+                const pastes = try alloc.dupe(entity_spans.ByteRange, write.pastes);
+                errdefer alloc.free(pastes);
+                task.job = .{ .save = .{ .place = place, .text = text, .pastes = pastes, .inputs = try alloc.dupe(u64, write.inputs), .locked = write.locked } };
             },
             .open => |open| {
                 const place = try copyPlace(alloc, open.place);
@@ -113,7 +135,7 @@ const Task = struct {
     fn run(self: *Task) void {
         defer self.done.store(true, .release);
         switch (self.job) {
-            .save => |write| save(self.alloc, write.place, write.locked, &self.lock, .{ .text = write.text, .inputs = write.inputs }, self.max_bytes, self.now_ms) catch |err| {
+            .save => |write| save(self.alloc, write.place, write.locked, &self.lock, .{ .text = write.text, .pastes = write.pastes, .inputs = write.inputs }, self.max_bytes, self.now_ms) catch |err| {
                 self.failure = err;
             },
             .open => |*open| self.openFolder(open) catch |err| {
@@ -153,6 +175,7 @@ const Task = struct {
             .save => |write| {
                 self.alloc.free(write.place.folder);
                 self.alloc.free(write.text);
+                self.alloc.free(write.pastes);
                 self.alloc.free(write.inputs);
             },
             .open => |*open| {
@@ -345,7 +368,7 @@ pub const DraftSaver = struct {
     /// Whether the folder's open task finished, so this process may write.
     ready: bool = false,
     /// Owned: the draft read back, until the box takes it (`takeOffered`).
-    offered: ?[]u8 = null,
+    offered: ?Offered = null,
     /// Owned: the unsent inputs the folder's draft named when it opened,
     /// until the caller takes them (`takeOpenedInputs`).
     opened_inputs: ?[]u64 = null,
@@ -353,8 +376,8 @@ pub const DraftSaver = struct {
     lock: ?io_mod.TimedAdvisoryLock = null,
     /// The box's revision at the last `note` (`own_draft.revision`).
     noted_revision: ?u64 = null,
-    /// What the box held at its last change, with the unsent inputs it held,
-    /// and when it changed.
+    /// What the box held at its last change, with its paste ranges and the
+    /// unsent inputs it held, and when it changed.
     seen_hash: u64 = empty_hash,
     changed_ms: i64 = 0,
     /// What the draft file holds, as far as this process knows.
@@ -375,10 +398,17 @@ pub const DraftSaver = struct {
     /// How often the loop looks at a task that runs.
     const task_check_ms: i32 = 8;
 
-    fn hashOf(text: []const u8, inputs: []const u64) u64 {
+    fn hashOf(text: []const u8, pastes: []const entity_spans.ByteRange, inputs: []const u64) u64 {
         if (text.len == 0 and inputs.len == 0) return empty_hash;
+        const kept_pastes = pastes[0..@min(pastes.len, draft_file.max_pastes)];
         var hasher = std.hash.Wyhash.init(1);
+        const lengths = [_]usize{ text.len, kept_pastes.len, inputs.len };
+        hasher.update(std.mem.sliceAsBytes(&lengths));
         hasher.update(text);
+        for (kept_pastes) |range| {
+            const pair = [_]usize{ range.start, range.end };
+            hasher.update(std.mem.sliceAsBytes(&pair));
+        }
         hasher.update(std.mem.sliceAsBytes(inputs));
         return hasher.final() | 2;
     }
@@ -407,11 +437,11 @@ pub const DraftSaver = struct {
         self.noted_revision = null;
     }
 
-    /// Notes what the box holds now: `text` at `box_revision`, which holds
-    /// the text of the unsent inputs `inputs`.
-    pub fn note(self: *DraftSaver, box_revision: u64, text: []const u8, inputs: []const u64, now_ms: i64) void {
+    /// Notes what the box holds now: `text` and `pastes` at `box_revision`,
+    /// which holds the text of the unsent inputs `inputs`.
+    pub fn note(self: *DraftSaver, box_revision: u64, text: []const u8, pastes: []const entity_spans.ByteRange, inputs: []const u64, now_ms: i64) void {
         self.noted_revision = box_revision;
-        const hash = hashOf(text, inputs);
+        const hash = hashOf(text, pastes, inputs);
         if (hash == self.seen_hash) return;
         self.seen_hash = hash;
         // A sent or cleared box removes the draft at once, so a crash right
@@ -441,13 +471,23 @@ pub const DraftSaver = struct {
         return self.writeWaits() and now_ms - self.changed_ms >= quiet_ms;
     }
 
-    /// Starts writing `text`, the box's text at its last note, with the
-    /// unsent inputs it holds, on a task. Both are copied. A write that
-    /// cannot start waits for the next change.
-    pub fn startSave(self: *DraftSaver, text: []const u8, inputs: []const u64, max_bytes: usize, now_ms: i64) void {
-        if (!self.writeWaits() or hashOf(text, inputs) != self.seen_hash) return;
+    /// Notes that the current text could not be read for a save, so the loop
+    /// waits for the next change instead of trying again on every tick.
+    pub fn noteReadFailed(self: *DraftSaver) void {
+        self.failed_hash = self.seen_hash;
+    }
+
+    /// Starts writing `text` and `pastes`, the box's draft at its last note,
+    /// with the unsent inputs it holds, on a task. All slices are copied. A
+    /// write that cannot start waits for the next change.
+    pub fn startSave(self: *DraftSaver, text: []const u8, pastes: []const entity_spans.ByteRange, inputs: []const u64, max_bytes: usize, now_ms: i64) void {
+        if (!self.writeWaits()) return;
+        if (hashOf(text, pastes, inputs) != self.seen_hash) {
+            self.forgetNote();
+            return;
+        }
         const place = self.place orelse return;
-        self.startTask(.{ .save = .{ .place = place, .text = text, .inputs = inputs, .locked = self.lock != null } }, max_bytes, now_ms) catch |err| {
+        self.startTask(.{ .save = .{ .place = place, .text = text, .pastes = pastes, .inputs = inputs, .locked = self.lock != null } }, max_bytes, now_ms) catch |err| {
             debug_trace.logf("draft", "event=save_not_started bytes={d} inputs={d} err={s}", .{ text.len, inputs.len, @errorName(err) });
             self.failed_hash = self.seen_hash;
             return;
@@ -468,27 +508,28 @@ pub const DraftSaver = struct {
     /// only now can have read. The exit keeps it after the person's own
     /// text, as the box shows both (`flushForExit`). Borrowed from the saver
     /// until `flushForExit` or `deinit`.
-    pub fn settleForExit(self: *DraftSaver) ?[]const u8 {
+    pub fn settleForExit(self: *DraftSaver) ?OfferedView {
         if (self.task) |task| self.finish(task);
-        return self.offered;
+        const offered = self.offered orelse return null;
+        return .{ .text = offered.text, .pastes = offered.pastes };
     }
 
-    /// The exit's own write: waits for a task that runs, then keeps `text`,
-    /// with the unsent inputs it holds, on this thread, so the last words
-    /// typed survive the exit. Null `text` leaves the file as it is. A kept
-    /// draft the box has not taken belongs in `text` (`settleForExit`): what
-    /// this keeps replaces it.
-    pub fn flushForExit(self: *DraftSaver, text: ?[]const u8, inputs: []const u64, max_bytes: usize, now_ms: i64) void {
+    /// The exit's own write: waits for a task that runs, then keeps `text` and
+    /// `pastes`, with the unsent inputs it holds, on this thread, so the last
+    /// words typed survive the exit. Null `text` leaves the file as it is. A
+    /// kept draft the box has not taken belongs in `text` (`settleForExit`):
+    /// what this keeps replaces it.
+    pub fn flushForExit(self: *DraftSaver, text: ?[]const u8, pastes: []const entity_spans.ByteRange, inputs: []const u64, max_bytes: usize, now_ms: i64) void {
         if (self.task) |task| self.finish(task);
         const last = text orelse return;
         const place = self.place orelse return;
-        if (!self.ready or hashOf(last, inputs) == self.kept_hash) return;
-        save(self.alloc, place, self.lock != null, &self.lock, .{ .text = last, .inputs = inputs }, max_bytes, now_ms) catch |err| {
+        if (!self.ready or hashOf(last, pastes, inputs) == self.kept_hash) return;
+        save(self.alloc, place, self.lock != null, &self.lock, .{ .text = last, .pastes = pastes, .inputs = inputs }, max_bytes, now_ms) catch |err| {
             debug_trace.logf("draft", "event=exit_save_failed bytes={d} inputs={d} err={s}", .{ last.len, inputs.len, @errorName(err) });
             self.kept_inputs.clearRetainingCapacity();
             return;
         };
-        self.kept_hash = hashOf(last, inputs);
+        self.kept_hash = hashOf(last, pastes, inputs);
         self.keepInputs(inputs);
     }
 
@@ -529,11 +570,11 @@ pub const DraftSaver = struct {
         self.* = .{ .alloc = self.alloc, .task = task, .place = .{ .folder = folder, .kind = place.kind }, .bound_key = key };
     }
 
-    /// The draft read back for the box, once. Caller owns it, from `alloc`.
-    pub fn takeOffered(self: *DraftSaver) ?[]u8 {
-        const text = self.offered orelse return null;
+    /// The draft read back for the box, once. Caller owns it (`deinit`).
+    pub fn takeOffered(self: *DraftSaver) ?Offered {
+        const offered = self.offered orelse return null;
         self.offered = null;
-        return text;
+        return offered;
     }
 
     /// The unsent inputs the folder's draft named when it opened, once.
@@ -572,7 +613,7 @@ pub const DraftSaver = struct {
     /// Frees what the saver owns besides a task.
     fn release(self: *DraftSaver) void {
         if (self.place) |place| self.alloc.free(place.folder);
-        if (self.offered) |text| self.alloc.free(text);
+        if (self.offered) |offered| offered.deinit(self.alloc);
         if (self.opened_inputs) |inputs| self.alloc.free(inputs);
         self.kept_inputs.deinit(self.alloc);
         if (self.lock) |*lock| lock.release();
@@ -620,7 +661,7 @@ pub const DraftSaver = struct {
                     // The next change, or the exit, writes again.
                     self.kept_hash = unknown_hash;
                     self.kept_inputs.clearRetainingCapacity();
-                    self.failed_hash = hashOf(write.text, write.inputs);
+                    self.failed_hash = hashOf(write.text, write.pastes, write.inputs);
                 } else {
                     self.failed_hash = null;
                     self.keepInputs(write.inputs);
@@ -635,11 +676,16 @@ pub const DraftSaver = struct {
                 self.lock = task.lock;
                 task.lock = null;
                 if (task.loaded) |kept| {
-                    self.kept_hash = hashOf(kept.text, kept.inputs);
+                    self.kept_hash = hashOf(kept.text, kept.pastes, kept.inputs);
                     self.keepInputs(kept.inputs);
                     // A draft that names inputs but holds no text, as one the
                     // person cleared, offers no text to the box.
-                    if (kept.text.len > 0) self.offered = kept.text else self.alloc.free(kept.text);
+                    if (kept.text.len > 0) {
+                        self.offered = .{ .text = kept.text, .pastes = kept.pastes };
+                    } else {
+                        self.alloc.free(kept.text);
+                        self.alloc.free(kept.pastes);
+                    }
                     self.opened_inputs = kept.inputs;
                     task.loaded = null;
                 }
@@ -713,9 +759,9 @@ fn expectDraft(expected: ?[]const u8, place: Place) !void {
 
 /// Types `text` and lets the box be still until its write ends.
 fn typeAndKeep(saver: *DraftSaver, revision: u64, text: []const u8, now_ms: i64) !void {
-    saver.note(revision, text, &.{}, now_ms);
+    saver.note(revision, text, &.{}, &.{}, now_ms);
     try testing.expect(saver.saveDue(now_ms + quiet_ms));
-    saver.startSave(text, &.{}, test_max_bytes, now_ms + quiet_ms);
+    saver.startSave(text, &.{}, &.{}, test_max_bytes, now_ms + quiet_ms);
     try testing.expect(saver.task != null);
     settle(saver);
 }
@@ -742,17 +788,17 @@ test "a change is written only after the box is still, a send removes the draft,
     // A start that keeps nothing makes nothing.
     try testing.expectError(error.FileNotFound, root.tmp.dir.statFile(testing.io, "home/.fx", .{}));
 
-    saver.note(1, "hel", &.{}, 1_000);
+    saver.note(1, "hel", &.{}, &.{}, 1_000);
     try testing.expect(!saver.saveDue(1_100));
     try testing.expect(saver.saveDue(1_000 + quiet_ms));
-    saver.startSave("hel", &.{}, test_max_bytes, 1_000 + quiet_ms);
+    saver.startSave("hel", &.{}, &.{}, test_max_bytes, 1_000 + quiet_ms);
     try testing.expect(saver.task != null);
-    saver.flushForExit("hello", &.{}, test_max_bytes, 2_000);
+    saver.flushForExit("hello", &.{}, &.{}, test_max_bytes, 2_000);
     try expectDraft("hello", place);
 
     // The other window's first write finds the folder kept, and it stops.
-    other.note(1, "not mine", &.{}, 2_100);
-    other.startSave("not mine", &.{}, test_max_bytes, 2_100 + quiet_ms);
+    other.note(1, "not mine", &.{}, &.{}, 2_100);
+    other.startSave("not mine", &.{}, &.{}, test_max_bytes, 2_100 + quiet_ms);
     settle(&other);
     try testing.expect(!other.ready);
     try expectDraft("hello", place);
@@ -763,9 +809,9 @@ test "a change is written only after the box is still, a send removes the draft,
     settle(&third);
     try testing.expect(!third.ready and third.offered == null);
 
-    saver.note(2, "", &.{}, 3_000);
+    saver.note(2, "", &.{}, &.{}, 3_000);
     try testing.expect(saver.saveDue(3_000));
-    saver.startSave("", &.{}, test_max_bytes, 3_000);
+    saver.startSave("", &.{}, &.{}, test_max_bytes, 3_000);
     settle(&saver);
     try expectDraft(null, place);
 }
@@ -784,7 +830,7 @@ test "the loop wakes when the box has been still long enough, and a failed write
     settle(&saver);
     try testing.expectEqual(@as(?i32, null), saver.wakeMs(10));
 
-    saver.note(1, "draft", &.{}, 1_000);
+    saver.note(1, "draft", &.{}, &.{}, 1_000);
     try testing.expectEqual(@as(?i32, quiet_ms), saver.wakeMs(1_000));
     try testing.expectEqual(@as(?i32, quiet_ms - 100), saver.wakeMs(1_100));
     try testing.expectEqual(@as(?i32, 0), saver.wakeMs(1_000 + quiet_ms + 50));
@@ -794,12 +840,12 @@ test "the loop wakes when the box has been still long enough, and a failed write
     // The draft folder is gone: the write fails once, and the loop does not
     // try it again until the box changes.
     try std.Io.Dir.cwd().deleteTree(io_mod.getIo(), folder);
-    saver.startSave("draft", &.{}, test_max_bytes, 1_000 + quiet_ms);
+    saver.startSave("draft", &.{}, &.{}, test_max_bytes, 1_000 + quiet_ms);
     try testing.expect(saver.task != null);
     settle(&saver);
     try testing.expectEqual(@as(?i32, null), saver.wakeMs(5_000));
     try testing.expect(!saver.saveDue(5_000));
-    saver.note(2, "draft 2", &.{}, 6_000);
+    saver.note(2, "draft 2", &.{}, &.{}, 6_000);
     try testing.expectEqual(@as(?i32, quiet_ms), saver.wakeMs(6_000));
 }
 
@@ -814,15 +860,38 @@ test "a write that cannot start waits for the next change instead of trying on e
     defer saver.deinit();
     try saver.rebind(1, .{ .folder = folder, .kind = .saved_session }, test_max_bytes, 0);
     settle(&saver);
-    saver.note(1, "draft", &.{}, 1_000);
+    saver.note(1, "draft", &.{}, &.{}, 1_000);
     once.fail_index = once.index;
-    saver.startSave("draft", &.{}, test_max_bytes, 1_000 + quiet_ms);
+    saver.startSave("draft", &.{}, &.{}, test_max_bytes, 1_000 + quiet_ms);
     try testing.expect(once.induced);
     try testing.expect(saver.task == null);
     try testing.expectEqual(@as(?i32, null), saver.wakeMs(1_000 + quiet_ms));
     try testing.expect(!saver.saveDue(9_000));
-    saver.note(2, "draft 2", &.{}, 9_000);
+    saver.note(2, "draft 2", &.{}, &.{}, 9_000);
     try testing.expectEqual(@as(?i32, quiet_ms), saver.wakeMs(9_000));
+}
+
+test "a draft whose read fails waits for the next change, and a stale save hash re-notes" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+    try saver.rebind(1, .{ .folder = folder, .kind = .saved_session }, test_max_bytes, 0);
+    settle(&saver);
+    saver.note(1, "draft", &.{}, &.{}, 1_000);
+    try testing.expectEqual(@as(?i32, 0), saver.wakeMs(1_000 + quiet_ms));
+    saver.noteReadFailed();
+    try testing.expectEqual(@as(?i32, null), saver.wakeMs(1_000 + quiet_ms));
+    try testing.expect(!saver.saveDue(1_000 + quiet_ms));
+
+    saver.note(2, "draft 2", &.{}, &.{}, 2_000);
+    try testing.expect(!saver.needsNote(2));
+    saver.startSave("other text", &.{}, &.{}, test_max_bytes, 2_000 + quiet_ms);
+    try testing.expect(!saver.busy());
+    try testing.expect(saver.needsNote(2));
 }
 
 test "a kept draft is neither removed nor overwritten before the box takes it" {
@@ -839,19 +908,19 @@ test "a kept draft is neither removed nor overwritten before the box takes it" {
     settle(&saver);
     try testing.expect(saver.offered != null);
     // The box is still empty: nothing is written while the draft waits for it.
-    saver.note(1, "", &.{}, 200);
+    saver.note(1, "", &.{}, &.{}, 200);
     try testing.expectEqual(@as(?i32, null), saver.wakeMs(10_000));
     try testing.expect(!saver.saveDue(10_000));
-    saver.startSave("", &.{}, test_max_bytes, 10_000);
+    saver.startSave("", &.{}, &.{}, test_max_bytes, 10_000);
     try testing.expect(saver.task == null);
     try expectDraft("kept words", place);
 
     // The box takes it: it then holds what the file holds.
     const offered = saver.takeOffered().?;
-    defer testing.allocator.free(offered);
-    saver.note(2, offered, &.{}, 10_100);
+    defer offered.deinit(testing.allocator);
+    saver.note(2, offered.text, offered.pastes, &.{}, 10_100);
     try testing.expect(!saver.saveDue(20_000));
-    saver.flushForExit(offered, &.{}, test_max_bytes, 20_000);
+    saver.flushForExit(offered.text, offered.pastes, &.{}, test_max_bytes, 20_000);
     try expectDraft("kept words", place);
 }
 
@@ -867,9 +936,9 @@ test "the exit waits for an open that still reads, and gets the kept draft it re
     defer saver.deinit();
     try saver.rebind(1, place, test_max_bytes, 100);
     try testing.expect(saver.busy());
-    try testing.expectEqualStrings("kept words", saver.settleForExit().?);
+    try testing.expectEqualStrings("kept words", saver.settleForExit().?.text);
     try testing.expect(!saver.busy());
-    saver.flushForExit("kept words", &.{}, test_max_bytes, 200);
+    saver.flushForExit("kept words", &.{}, &.{}, test_max_bytes, 200);
     try expectDraft("kept words", place);
 }
 
@@ -893,9 +962,9 @@ test "a kept draft that cannot be read is neither shown nor written over" {
     try testing.expect(once.induced);
     try testing.expect(!saver.ready and saver.offered == null);
 
-    saver.note(1, "typed", &.{}, 200);
+    saver.note(1, "typed", &.{}, &.{}, 200);
     try testing.expect(!saver.saveDue(10_000));
-    saver.flushForExit("typed", &.{}, test_max_bytes, 10_000);
+    saver.flushForExit("typed", &.{}, &.{}, test_max_bytes, 10_000);
     try expectDraft("kept words", place);
 }
 
@@ -952,7 +1021,7 @@ test "a move waits for a task that runs, and never waits on it" {
     var saver: DraftSaver = .{ .alloc = testing.allocator };
     defer saver.deinit();
     // A task that has not ended, and that nothing would wake.
-    const task = try Task.create(testing.allocator, .{ .save = .{ .place = place, .text = "draft", .inputs = &.{}, .locked = false } }, test_max_bytes, 0);
+    const task = try Task.create(testing.allocator, .{ .save = .{ .place = place, .text = "draft", .pastes = &.{}, .inputs = &.{}, .locked = false } }, test_max_bytes, 0);
     saver.task = task;
     try testing.expectError(error.TaskRunning, saver.rebind(1, place, test_max_bytes, 0));
     saver.collect();
@@ -1089,12 +1158,12 @@ test "a write that names given-back inputs reports them only once it lands, and 
     try testing.expectEqual(@as(?[]u64, null), saver.takeOpenedInputs());
 
     // The box took a prompt back: the same text, now with its input.
-    saver.note(1, "fix the login", &.{}, 1_000);
+    saver.note(1, "fix the login", &.{}, &.{}, 1_000);
     saver.forgetNote();
     try testing.expect(saver.needsNote(1));
-    saver.note(1, "fix the login", &.{7}, 1_010);
+    saver.note(1, "fix the login", &.{}, &.{7}, 1_010);
     try testing.expect(saver.saveDue(1_010 + quiet_ms));
-    saver.startSave("fix the login", &.{7}, test_max_bytes, 1_010 + quiet_ms);
+    saver.startSave("fix the login", &.{}, &.{7}, test_max_bytes, 1_010 + quiet_ms);
     try testing.expect(saver.busy());
     try testing.expectEqual(@as(usize, 0), saver.keptInputs().len);
     settle(&saver);
@@ -1111,8 +1180,8 @@ test "a write that names given-back inputs reports them only once it lands, and 
     try testing.expectEqualSlices(u64, &.{7}, inputs);
     try testing.expectEqual(@as(?[]u64, null), reopened.takeOpenedInputs());
     const offered = reopened.takeOffered().?;
-    defer testing.allocator.free(offered);
-    try testing.expectEqualStrings("fix the login", offered);
+    defer offered.deinit(testing.allocator);
+    try testing.expectEqualStrings("fix the login", offered.text);
 }
 
 test "a given-back prompt the person cleared is kept as a draft with no text until the log withdraws it" {
@@ -1127,9 +1196,9 @@ test "a given-back prompt the person cleared is kept as a draft with no text unt
     try saver.rebind(1, place, test_max_bytes, 0);
     settle(&saver);
     // A cleared box with an input it held is written at once.
-    saver.note(1, "", &.{9}, 1_000);
+    saver.note(1, "", &.{}, &.{9}, 1_000);
     try testing.expect(saver.saveDue(1_000));
-    saver.startSave("", &.{9}, test_max_bytes, 1_000);
+    saver.startSave("", &.{}, &.{9}, test_max_bytes, 1_000);
     settle(&saver);
     try testing.expectEqualSlices(u64, &.{9}, saver.keptInputs());
     const kept = (try readDraft(place)).?;
@@ -1142,16 +1211,16 @@ test "a given-back prompt the person cleared is kept as a draft with no text unt
     defer reopened.deinit();
     try reopened.rebind(2, place, test_max_bytes, 1_500);
     settle(&reopened);
-    try testing.expectEqual(@as(?[]u8, null), reopened.offered);
+    try testing.expect(reopened.offered == null);
     const inputs = reopened.takeOpenedInputs().?;
     defer testing.allocator.free(inputs);
     try testing.expectEqualSlices(u64, &.{9}, inputs);
 
     // The log withdrew it: the next write removes the draft.
     saver.forgetNote();
-    saver.note(1, "", &.{}, 2_000);
+    saver.note(1, "", &.{}, &.{}, 2_000);
     try testing.expect(saver.saveDue(2_000));
-    saver.startSave("", &.{}, test_max_bytes, 2_000);
+    saver.startSave("", &.{}, &.{}, test_max_bytes, 2_000);
     settle(&saver);
     try testing.expectEqual(@as(usize, 0), saver.keptInputs().len);
     try expectDraft(null, place);
@@ -1168,13 +1237,48 @@ test "the exit's write names the inputs the box holds" {
     defer saver.deinit();
     try saver.rebind(1, place, test_max_bytes, 0);
     settle(&saver);
-    saver.note(1, "given back", &.{3}, 100);
-    saver.flushForExit("given back", &.{3}, test_max_bytes, 150);
+    saver.note(1, "given back", &.{}, &.{3}, 100);
+    saver.flushForExit("given back", &.{}, &.{3}, test_max_bytes, 150);
     try testing.expectEqualSlices(u64, &.{3}, saver.keptInputs());
     const kept = (try readDraft(place)).?;
     defer kept.deinit(testing.allocator);
     try testing.expectEqualStrings("given back", kept.text);
     try testing.expectEqualSlices(u64, &.{3}, kept.inputs);
+}
+
+test "paste ranges are hashed, saved, and restored through reopen and exit" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+    const place: Place = .{ .folder = folder, .kind = .saved_session };
+    const ranges = [_]entity_spans.ByteRange{.{ .start = 4, .end = 15 }};
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+    try saver.rebind(1, place, test_max_bytes, 0);
+    settle(&saver);
+    // Same text without vs with paste ranges produces a distinct hash and triggers a save.
+    saver.note(1, "see pasted text", &.{}, &.{}, 1_000);
+    saver.startSave("see pasted text", &.{}, &.{}, test_max_bytes, 1_000 + quiet_ms);
+    settle(&saver);
+    saver.note(2, "see pasted text", &ranges, &.{}, 2_000);
+    try testing.expect(saver.saveDue(2_000 + quiet_ms));
+    saver.startSave("see pasted text", &ranges, &.{}, test_max_bytes, 2_000 + quiet_ms);
+    settle(&saver);
+
+    var reopened: DraftSaver = .{ .alloc = testing.allocator };
+    defer reopened.deinit();
+    try reopened.rebind(2, place, test_max_bytes, 3_000);
+    const settled = reopened.settleForExit().?;
+    try testing.expectEqualStrings("see pasted text", settled.text);
+    try testing.expectEqualSlices(entity_spans.ByteRange, &ranges, settled.pastes);
+    const offered = reopened.takeOffered().?;
+    defer offered.deinit(testing.allocator);
+    try testing.expectEqualSlices(entity_spans.ByteRange, &ranges, offered.pastes);
+    // Noting the exact restored text and paste ranges does not trigger a rewrite.
+    reopened.note(3, offered.text, offered.pastes, &.{}, 3_100);
+    try testing.expect(!reopened.saveDue(9_000));
 }
 
 test "held inputs belong to one session's log, and only those a draft names leave" {

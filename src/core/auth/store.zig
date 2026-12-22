@@ -337,6 +337,26 @@ pub fn lock(dir: *io_mod.VerifiedDir, name: []const u8, place: []const u8, rule:
     };
 }
 
+/// Like `lock`, but stops waiting early with `error.Cancelled` once
+/// `cancel_flag` is set (such as at a process-exit handover deadline).
+pub fn lockCancellable(
+    dir: *io_mod.VerifiedDir,
+    name: []const u8,
+    place: []const u8,
+    rule: Rule,
+    lock_name: []const u8,
+    wait_ms: u64,
+    cancel_flag: *const std.atomic.Value(bool),
+) !Locked {
+    return .{
+        .dir = dir,
+        .name = name,
+        .place = place,
+        .rule = rule,
+        .lock = try io_mod.acquireTimedAdvisoryLockCancellable(dir, lock_name, wait_ms, cancel_flag),
+    };
+}
+
 /// The facts of `name` in `dir` from its own stat, without following a
 /// symlink, or null when there is none.
 fn factsAt(dir: std.Io.Dir, name: []const u8) ?FileFacts {

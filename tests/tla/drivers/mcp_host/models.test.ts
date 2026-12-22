@@ -5,20 +5,39 @@
 // StoreLockBudget's and RefreshLease's traces are checked against rules, not
 // steps, so their known-bad traces VIOLATE the rule they break.
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { artifacts } from "../lib/context";
 import { runModels } from "./model";
 import { save } from "./driver";
+import { runTlc, tlaDir } from "./tlc";
 import { checkTrace, type TraceRecord } from "./trace";
 
-// CI checks the catalog in two model parts beside the drivers part, because SignIn alone is half of the TLC time: FX_MCP_HOST_MODELS=SignIn runs
-// that model, and FX_MCP_HOST_MODELS=-SignIn runs every other. Unset, one run checks them all.
+// CI checks the catalog in parts beside the drivers job, because SignIn alone
+// is half of the TLC time:
+//   - FX_MCP_HOST_MODELS=SignIn runs full SignIn (nightly and ci.yml);
+//   - FX_MCP_HOST_MODELS=SignIn:accept|refuse|fail|refuse-unrenewed runs one of
+//     the four disjoint SignIn.stress partitions in pr.yml (SignIn:accept also
+//     runs SignIn's smoke, mutants, findings, repair, and partition proof);
+//   - FX_MCP_HOST_MODELS=-SignIn runs every other model and the bridge controls.
+// Unset, one run checks all 18 models with their full stress configs.
 const part = process.env.FX_MCP_HOST_MODELS;
+const SIGNIN_PARTS = [
+  { name: "accept", op: "FirstAccept", cfg: "SignIn.stress-accept.cfg" },
+  { name: "refuse", op: "FirstRefuse", cfg: "SignIn.stress-refuse.cfg" },
+  { name: "fail", op: "FirstFail", cfg: "SignIn.stress-fail.cfg" },
+  { name: "refuse-unrenewed", op: "FirstRefuseUnrenewed", cfg: "SignIn.stress-refuse-unrenewed.cfg" },
+] as const;
+const SIGNIN_PART_FILTERS = SIGNIN_PARTS.map((p) => `SignIn:${p.name}`);
+const ALLOWED_PARTS = [undefined, "SignIn", "-SignIn", ...SIGNIN_PART_FILTERS];
 const SIGNIN = { smoke: 1, stress: 1, findings: 5, repairs: 1 };
-const expected = (all: number, signin: number) => (part === undefined ? all : part === "SignIn" ? signin : all - signin);
+const isSignInFullOrFirstPart = part === "SignIn" || part === "SignIn:accept";
+const isSignInStressOnlyPart = SIGNIN_PART_FILTERS.slice(1).includes(part ?? "");
+const expected = (all: number, signin: number, stressOnly = 0) =>
+  part === undefined ? all : isSignInFullOrFirstPart ? signin : isSignInStressOnlyPart ? stressOnly : all - signin;
 
 test("TLC: every model's smoke and stress pass, every planted bug is caught, stated-property findings and repair witnesses hold", async () => {
-  expect([undefined, "SignIn", "-SignIn"]).toContain(part);
+  expect(ALLOWED_PARTS).toContain(part);
   const results = await runModels(join(artifacts, "tlc"), part);
   save(join(artifacts, "gate-summary.json"), results.map(({ module, label, kind, verdict, expected, distinct, exit }) => ({ module, label, kind, verdict, expected, distinct, exit })));
   expect(results.filter((r) => r.verdict === "FAIL").map((r) => r.label)).toEqual([]);
@@ -26,9 +45,9 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   // SharedLogins, SubagentAccess, UrlRetry, MixedBuilds, StoreLockBudget,
   // RefreshLease, ErrorData, ConfigEdit, McpRules, Connect, SharedServers, OwnerWake,
   // HostSwap and MenuSelection joined the four.
-  expect(count("smoke", "PASS")).toBe(expected(18, SIGNIN.smoke));
-  expect(count("stress", "PASS")).toBe(expected(18, SIGNIN.stress));
-  expect(count("mutant", "CAUGHT")).toBe(results.filter((r) => r.kind === "mutant").length);
+  expect(count("smoke", "PASS")).toBe(expected(18, SIGNIN.smoke, 0));
+  expect(count("stress", "PASS")).toBe(expected(18, SIGNIN.stress, 1));
+  expect(count("mutant", "CAUGHT")).toBe(isSignInStressOnlyPart ? 0 : results.filter((r) => r.kind === "mutant").length);
   // Credentials' two findings and its repair witness became the code.
   // HostLifecycle's OneProcessPerServer did too: it
   // is now an invariant its smoke and stress configs check, leases included,
@@ -57,10 +76,55 @@ test("TLC: every model's smoke and stress pass, every planted bug is caught, sta
   // MenuSelection's two are the /mcp menu before the fix (a tool filter that keeps no tool,
   // or tools that load after it, leave a choice selected) and the design fx does not use
   // (one index kept past the choices, which a login that adds a choice moves onto it).
-  expect(count("finding", "FINDING")).toBe(expected(20, SIGNIN.findings));
+  expect(count("finding", "FINDING")).toBe(expected(20, SIGNIN.findings, 0));
   // ConfigEdit's is the running terminal app's reload of a changed config (ConfigEdit.reload.cfg).
-  expect(count("repair", "PASS")).toBe(expected(4, SIGNIN.repairs));
-}, 1_800_000);
+  expect(count("repair", "PASS")).toBe(expected(4, SIGNIN.repairs, 0));
+  // Above one stress config's 30 minute limit in model.ts, and below the
+  // 40 minute limit of its CI job, so a slow run fails here with a message.
+}, 39 * 60_000);
+
+// Proves that partitioning SignIn's Init by ck[1].srv \in FirstAnswers covers
+// the exact same reachable states as the full config (zero overlap, zero loss)
+// and that the four SignIn.stress-*.cfg files differ from SignIn.stress.cfg
+// only by their FirstAnswers <- First... override.
+test.skipIf(part !== undefined && !isSignInFullOrFirstPart)(
+  "TLC: SignIn FirstAnswers partitions Init with exact state count",
+  async () => {
+    const out = join(artifacts, "tlc-signin-partition");
+    const smokeCfg = readFileSync(join(tlaDir, "SignIn.cfg"), "utf8");
+    const full = await runTlc({ outDir: out, label: "SignIn-smoke-full", module: "SignIn", cfgText: smokeCfg });
+    expect(full.exit).toBe(0);
+    expect(full.completed).toBe(true);
+    expect(full.queued).toBe(0);
+    expect(full.distinct).toBeGreaterThan(0);
+
+    let sum = 0;
+    for (const p of SIGNIN_PARTS) {
+      const partCfg = smokeCfg.replace(/^CONSTANTS\s*$/m, `CONSTANTS\n    FirstAnswers <- ${p.op}`);
+      const run = await runTlc({ outDir: out, label: `SignIn-smoke-${p.name}`, module: "SignIn", cfgText: partCfg });
+      expect(run.exit).toBe(0);
+      expect(run.completed).toBe(true);
+      expect(run.queued).toBe(0);
+      expect(run.distinct).toBeGreaterThan(0);
+      sum += run.distinct!;
+    }
+    expect(sum).toBe(full.distinct!);
+
+    const normalize = (text: string) =>
+      text
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith("\\*"));
+    const stressLines = normalize(readFileSync(join(tlaDir, "SignIn.stress.cfg"), "utf8"));
+    for (const p of SIGNIN_PARTS) {
+      const lines = normalize(readFileSync(join(tlaDir, p.cfg), "utf8"));
+      const override = `FirstAnswers <- ${p.op}`;
+      expect(lines.filter((line) => line === override).length).toBe(1);
+      expect(lines.filter((line) => line !== override)).toEqual(stressLines);
+    }
+  },
+  5 * 60_000,
+);
 
 const controls: { name: string; module: string; constants: Record<string, never> | Record<string, unknown>; good: TraceRecord[]; bad: TraceRecord[]; badAt: number }[] = [
   {

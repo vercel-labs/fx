@@ -15,6 +15,7 @@ const io_mod = @import("../../shared/io.zig");
 const continuation = @import("../../continuation/continuation.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const diff_mod = @import("../../output/diff.zig");
+const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
 const text_utils = @import("../../shared/text_utils.zig");
@@ -1286,6 +1287,11 @@ fn prepareCapturedOutputIn(
 }
 
 /// Retains the original tool images so later requests can project a safe view.
+/// Persists to the session store using scratch off the turn arena and records
+/// the handle while keeping `memory.tool_images` inline for the current turn:
+/// tool execution already placed them on the turn arena, so keeping them avoids
+/// reloading and re-parsing from disk on every remaining step of the turn, and
+/// `makePersistedToolResult` drops inline copies once the turn persists.
 pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes: usize, call: ToolCall, prepared: *result_store.PreparedResult) !void {
     const memory = &prepared.memory;
     if (memory.tool_images.len == 0 or memory.tool_image_handle != null) return;
@@ -1295,17 +1301,21 @@ pub fn retainToolImages(arena: Allocator, config: Config, max_tool_result_bytes:
         if (config.tool_image_display) |display| memory.tool_image_views = try display.views(arena, memory.tool_images);
     }
     const capability = config.session_child_capability orelse return;
-    const handle = result_store.storeToolImages(arena, capability, call.id, call.name, memory.tool_images) catch |err| {
+    const scratch = tool_dispatch.presentation_scratch_allocator;
+    const stored_handle = result_store.storeToolImages(scratch, capability, call.id, call.name, memory.tool_images) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("session", "tool images remain inline because artifact storage failed call_id={s} err={s}", .{ call.id, @errorName(err) });
         return;
     };
-    memory.tool_image_handle = handle;
+    defer scratch.free(stored_handle);
+    const handle = try arena.dupe(u8, stored_handle);
     const notice = try arena.print("Saved images: {s}. Use read_tool_result with this handle to load them again.\n", .{handle});
     const limit = max_tool_result_bytes -| notice.len;
     const keep = @import("../../config/context_limits.zig").utf8PrefixLength(prepared.model_output, limit);
+    const model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
     if (keep < prepared.model_output.len) memory.truncated = true;
-    prepared.model_output = try std.mem.concat(arena, u8, &.{ notice, prepared.model_output[0..keep] });
+    memory.tool_image_handle = handle;
+    prepared.model_output = model_output;
 }
 
 fn needsImageMaterialization(messages: []const ChatMessage) bool {
@@ -1477,6 +1487,96 @@ test "a host that draws images gets a view of each tool image, saved session or 
     // What the model reads does not change with the host.
     try std.testing.expectEqualStrings(plain.model_output, shown.model_output);
     try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_images.len);
+}
+
+test "retainToolImages keeps store scratch off the turn arena and leaves images inline for the turn" {
+    const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+    var readonly = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .read_only);
+    defer readonly.deinit();
+
+    const png = try tool_image_display.testPng(alloc, 320, 180, 64 * 1024);
+    defer alloc.free(png);
+    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    defer alloc.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, png);
+    const mime = try alloc.dupe(u8, "image/png");
+    defer alloc.free(mime);
+    const images = [_]types.ToolImage{.{ .data = encoded, .mime_type = mime }};
+    const call = toolCall("call_saved_frame", "read_file", "{\"path\":\"frame.png\"}");
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var display: tool_image_display.Store = .{
+        .alloc = alloc,
+        .dir_path = try alloc.print("{s}/display", .{root}),
+        .terminal_draws = .init(true),
+    };
+    defer display.deinit();
+
+    var config = testImageConfig(&cancel);
+    config.session_child_capability = &capability;
+    if (comptime experiment_build.included) config.tool_image_display = &display;
+
+    var turn = TurnArena.init();
+    defer turn.deinit();
+    var prepared = result_store.PreparedResult{
+        .model_output = "<path>frame.png</path>",
+        .memory = .{ .tool_images = &images },
+    };
+    try retainToolImages(turn.allocator(), config, tool_result_limits.min_configured_tool_result_bytes, call, &prepared);
+
+    const handle = prepared.memory.tool_image_handle orelse return error.TestExpectedStoredImageHandle;
+    try std.testing.expect(result_store.isImageHandle(handle));
+    // Inline images stay available for remaining steps in the current turn so
+    // materializeToolImages does not reload them from disk on every step.
+    try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_images.len);
+    if (comptime experiment_build.included) {
+        try std.testing.expectEqual(@as(usize, 1), prepared.memory.tool_image_views.len);
+    }
+    try std.testing.expect(turn.requested_bytes < encoded.len / 2);
+
+    // Persisted / resumed messages carry only the handle; materialization reloads
+    // them using off-arena read/parse scratch.
+    var request_arena = TurnArena.init();
+    defer request_arena.deinit();
+    var persisted_memory = prepared.memory;
+    persisted_memory.tool_images = &.{};
+    const messages = [_]ChatMessage{.{
+        .role = .tool,
+        .content = prepared.model_output,
+        .tool_result_memory = persisted_memory,
+    }};
+    const materialized = try materializeToolImages(
+        request_arena.allocator(),
+        config,
+        tool_result_limits.min_configured_tool_result_bytes,
+        &messages,
+    );
+    try std.testing.expectEqual(@as(usize, 1), materialized[0].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqualStrings(encoded, materialized[0].tool_result_memory.?.tool_images[0].data);
+    try std.testing.expectEqualStrings("image/png", materialized[0].tool_result_memory.?.tool_images[0].mime_type);
+    try std.testing.expectEqual(@as(usize, 0), messages[0].tool_result_memory.?.tool_images.len);
+    try std.testing.expect(request_arena.requested_bytes < encoded.len + 4096);
+
+    // Storage failure keeps the inline image intact without publishing a handle.
+    var failed_config = testImageConfig(&cancel);
+    failed_config.session_child_capability = &readonly;
+    var failed_turn = TurnArena.init();
+    defer failed_turn.deinit();
+    var failed_prepared = result_store.PreparedResult{
+        .model_output = "<path>frame.png</path>",
+        .memory = .{ .tool_images = &images },
+    };
+    try retainToolImages(failed_turn.allocator(), failed_config, tool_result_limits.min_configured_tool_result_bytes, call, &failed_prepared);
+    try std.testing.expect(failed_prepared.memory.tool_image_handle == null);
+    try std.testing.expectEqual(@as(usize, 1), failed_prepared.memory.tool_images.len);
+    try std.testing.expect(failed_turn.requested_bytes < encoded.len / 2);
 }
 
 test "request image notices remain bounded without mutating retained text" {
@@ -1712,11 +1812,13 @@ const max_captured_review_bytes: usize = 4 * 1024 * 1024;
 /// the rows.
 fn captureReviewLines(
     alloc: Allocator,
+    scratch_alloc: Allocator,
     handoff: file_mutation.CommittedFileHandoff,
 ) Allocator.Error!?[]types.CommittedFilePresentationLine {
     const full_view = handoff.full_view orelse return null;
     const captured = diff_mod.captureReviewLines(
         alloc,
+        scratch_alloc,
         handoff.tracker.previous_content,
         full_view.after_content,
         max_captured_review_bytes,
@@ -1745,6 +1847,7 @@ fn captureReviewLines(
 /// kept as its rendered rows, never as the file snapshots behind them.
 pub fn captureCommittedFilePresentation(
     alloc: Allocator,
+    scratch_alloc: Allocator,
     handoff: file_mutation.CommittedFileHandoff,
 ) !types.CommittedFilePresentation {
     const path = try alloc.dupe(u8, handoff.preview.path);
@@ -1765,7 +1868,7 @@ pub fn captureCommittedFilePresentation(
         };
         copied_lines += 1;
     }
-    const review_lines = try captureReviewLines(alloc, handoff);
+    const review_lines = try captureReviewLines(alloc, scratch_alloc, handoff);
     errdefer if (review_lines) |rows| types.freeCommittedFilePresentationLines(alloc, rows);
     // The lifecycle id names the full diff, so it exists only with the rows.
     const lifecycle_id: ?types.ToolLifecycleId = if (review_lines != null) .{
@@ -1839,6 +1942,7 @@ test "committed file presentation keeps the full diff as rows, never file snapsh
 
     const presentation = try captureCommittedFilePresentation(
         alloc,
+        alloc,
         testCommittedEditHandoff(previous, after),
     );
     defer types.freeCommittedFilePresentation(alloc, presentation);
@@ -1869,7 +1973,7 @@ test "committed file presentation without a full view keeps only its preview" {
     var handoff = testCommittedEditHandoff("before\n", "after\n");
     handoff.full_view = null;
 
-    const presentation = try captureCommittedFilePresentation(alloc, handoff);
+    const presentation = try captureCommittedFilePresentation(alloc, alloc, handoff);
     defer types.freeCommittedFilePresentation(alloc, presentation);
 
     try std.testing.expect(presentation.review_lines == null);
@@ -1889,7 +1993,7 @@ test "committed file presentation saves a file's invalid UTF-8 as visible escape
     };
     handoff.preview.lines = &preview_lines;
 
-    const presentation = try captureCommittedFilePresentation(alloc, handoff);
+    const presentation = try captureCommittedFilePresentation(alloc, alloc, handoff);
     defer types.freeCommittedFilePresentation(alloc, presentation);
 
     // The session store accepts only valid UTF-8; the tab stays for the
@@ -1901,6 +2005,53 @@ test "committed file presentation saves a file's invalid UTF-8 as visible escape
         if (std.mem.eql(u8, row.text, "\\xff\\xfe\tx")) escaped_row = true;
     }
     try std.testing.expect(escaped_row);
+}
+
+test "committed file presentation keeps diff scratch off the history arena" {
+    const alloc = std.testing.allocator;
+    const previous = try testLockfile(alloc, 900, null);
+    defer alloc.free(previous);
+    const after = try testLockfile(alloc, 900, 450);
+    defer alloc.free(after);
+
+    var backing: [64 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    var history_arena = std.heap.ArenaAllocator.init(fba.allocator());
+    defer history_arena.deinit();
+
+    const presentation = try captureCommittedFilePresentation(
+        history_arena.allocator(),
+        alloc,
+        testCommittedEditHandoff(previous, after),
+    );
+    try std.testing.expectEqual(@as(usize, 14), presentation.review_lines.?.len);
+}
+
+test "committed file presentation keeps full-rewrite diff scratch off the history arena" {
+    const alloc = std.testing.allocator;
+    var prev_buf: std.ArrayList(u8) = .empty;
+    defer prev_buf.deinit(alloc);
+    var next_buf: std.ArrayList(u8) = .empty;
+    defer next_buf.deinit(alloc);
+    for (0..900) |i| {
+        try prev_buf.print(alloc, "old line {d}\n", .{i});
+        try next_buf.print(alloc, "new line {d}\n", .{i});
+    }
+
+    // Full rewrite leaves no common prefix or suffix (901x901 u32 table > 3.2 MiB).
+    // History arena still fits well under 1 MiB (only captured review rows + arena growth).
+    const backing = try alloc.alloc(u8, 1024 * 1024);
+    defer alloc.free(backing);
+    var fba = std.heap.FixedBufferAllocator.init(backing);
+    var history_arena = std.heap.ArenaAllocator.init(fba.allocator());
+    defer history_arena.deinit();
+
+    const presentation = try captureCommittedFilePresentation(
+        history_arena.allocator(),
+        alloc,
+        testCommittedEditHandoff(prev_buf.items, next_buf.items),
+    );
+    try std.testing.expect(presentation.review_lines.?.len > 0);
 }
 
 fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {

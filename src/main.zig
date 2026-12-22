@@ -985,6 +985,9 @@ const App = struct {
             app_secret_store,
             auth_mode,
         );
+        // Wired here rather than only in `run` so a resume prewarm started
+        // during init also wakes the loop when it finishes.
+        app.auth.wakeLoopOnPromptRefresh(shell_runtime.wakeLoop);
         app.usage_dashboard = usage.Dashboard.init(
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
@@ -1550,6 +1553,15 @@ const App = struct {
         // The process ends here, so every session closed below reports exit, whatever brought it here. A hangup
         // closes without setting should_exit, and its SessionEnd hooks would otherwise run as a switch.
         self.should_exit = true;
+        // Before taking owed notices and handing the terminal back, write any
+        // transcript rows still owed to the primary screen/scrollback (for
+        // example Ctrl+D directly from Ctrl+O after text streamed while it was
+        // open, UI-7.1, R1.8). Running before `owed_notices.take()` lets any
+        // committed frame mark its notices painted so shutdown never prints
+        // them a second time.
+        if (self.holdsTerminal() and upgrade == null) {
+            RenderAppRuntime.flushOwedTranscriptForExit(self, flushRequestedFrame);
+        }
         // The notices the input pass that ended fx wrote, which no frame showed. Taken before the exit writes its
         // own, which its last words already say.
         const owed_notices = self.owed_notices.take();
@@ -1659,9 +1671,9 @@ const App = struct {
         // Cancel a /usage or /credits fetch in flight before shutdown continues.
         self.usage_dashboard.deinit();
         self.credits_lookup.leaveForExit();
-        // The Token Pass check never renews a sign-in, so stopping it
-        // returns at once.
-        self.token_pass_check.deinit();
+        // The Token Pass credits lookup never renews a sign-in, so stopping it
+        // returns at once; queued file saves wait below until the handover.
+        self.token_pass_check.stopCheckForExit();
         InputSubmitRuntime.discardLaunchPrompt(self, "shutdown");
         // Process exit skips the model cache's deinit, so a waiting
         // `/model <name>` is dropped and traced here.
@@ -1697,6 +1709,7 @@ const App = struct {
         // An API key save and the sign-out revocations in flight get until
         // the handover.
         self.auth.waitForExit(self.alloc, handover_ms);
+        self.token_pass_check.waitForExit(handover_ms);
         shutdown_trace.begin("hook_job_join");
         self.hook_gate.deinit();
         if (comptime experiment_build.included and !host_target.is_wasm) {
@@ -1974,7 +1987,7 @@ const App = struct {
     /// A wait of the exit ran out at its handover: the closer cuts the exit
     /// now, as at its deadline, and ends fx (`closer.cutExit`).
     fn cutProcessExit(self: *App, shutdown_trace: *app_lifecycle.ShutdownStageTrace) app_session_runtime.ShutdownOutcome {
-        _ = self;
+        self.token_pass_check.leaveForCutExit();
         shutdown_trace.begin("exit_cut");
         closer.cutExit();
         return .{};
@@ -2096,11 +2109,16 @@ const App = struct {
         try InputSubmitRuntime.resumePromptAfterAuth(self, agent, max_prompt_history);
     }
 
-    /// Opens the sign-in `agent`'s wait needs. Only a sign-in that opened
-    /// is `agent`'s: one that opened none leaves the picker on screen, and
-    /// whose it is, as they were.
+    /// Opens the sign-in `agent`'s wait needs, or lets it wait for the one
+    /// of its source already open, which a subagent's wait takes as its
+    /// own. One that opened none leaves the picker on screen, and whose it
+    /// is, as they were.
     pub fn beginRecoverySignIn(self: *App, agent: *agents.Agent) !void {
-        if (try AuthAppRuntime.beginRecoverySignIn(self, agent)) AgentsAppRuntime.noteSignInTarget(self, agent);
+        switch (try AuthAppRuntime.beginRecoverySignIn(self, agent)) {
+            .opened => AgentsAppRuntime.noteSignInTarget(self, agent),
+            .already_open => AgentsAppRuntime.adoptSignInTarget(self, agent),
+            .none => {},
+        }
     }
 
     pub fn closeRecoverySignInForStoredLogin(self: *App, source: credentials.Source) !void {
@@ -2200,7 +2218,10 @@ const App = struct {
             .open_ui_waiting = self.openUiWaitingForBackground(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
-            .draft_wake_ms = self.main_agent.session_persistence.draft.wakeMs(io_mod.milliTimestamp()),
+            .draft_wake_ms = if (comptime host_profile.durable_sessions)
+                SessionAppRuntime.draftWakeMs(self, io_mod.milliTimestamp())
+            else
+                null,
         };
     }
 
@@ -3476,6 +3497,11 @@ const App = struct {
                 self.skills.diagnostics,
             );
             InputAppRuntime.skillCatalogChanged(self);
+            if (!self.skills.hasPendingRefreshAction() and
+                skill_runtime.hasUnreadableDiagnostic(self.skills.diagnostics))
+            {
+                try app_bootstrap_runtime.Runtime(App).writeSkillDiagnosticsNotice(self, self.screenAgent());
+            }
         }
         return completion;
     }
@@ -3897,6 +3923,10 @@ const App = struct {
         try agent.worker.pushEvent(std.heap.c_allocator, .{ .assistant_presentation = .{
             .text = @constCast(text),
         } });
+        try self.pumpCooperativePresentation(agent);
+    }
+
+    pub fn pumpCooperativePresentation(self: *App, agent: *agents.Agent) !void {
         if (comptime host_profile.cooperative_agent) {
             try WorkerAppRuntime.tick(self, agent, app_callbacks.Bindings(App).workerEventHandlers(agent));
             try self.flushRequestedFrame();
@@ -4257,6 +4287,7 @@ const App = struct {
             .context = self,
             .full_for_marker = fullDiffForMarker,
             .has_full_for_lifecycle = hasFullDiffForLifecycle,
+            .lifecycle_for_marker = diffLifecycleForMarker,
         };
     }
 
@@ -4267,6 +4298,17 @@ const App = struct {
             SessionAppRuntime.materializeDeferredDiff(self, self.screenAgent(), entry, persistedDiffStyles());
             const full = entry.full orelse return null;
             return full.content;
+        }
+        return null;
+    }
+
+    fn diffLifecycleForMarker(ctx: *anyopaque, id: u32) ?types.ToolLifecycleId {
+        const self: *App = @ptrCast(@alignCast(ctx));
+        for (self.screenAgent().diff_entries.items) |*entry| {
+            if (entry.id != id) continue;
+            if (entry.full) |full| return full.lifecycle_id;
+            if (entry.deferred) |deferred| return deferred.lifecycle_id;
+            return null;
         }
         return null;
     }
@@ -4284,8 +4326,7 @@ const App = struct {
                 SessionAppRuntime.materializeDeferredDiff(self, self.screenAgent(), entry, persistedDiffStyles());
             }
             const full = entry.full orelse continue;
-            if (full.lifecycle_id.turn_id != lifecycle_id.turn_id) continue;
-            if (std.mem.eql(u8, full.lifecycle_id.call_id, lifecycle_id.call_id)) return true;
+            if (full.lifecycle_id.eql(lifecycle_id)) return true;
         }
         return false;
     }
@@ -4838,11 +4879,10 @@ const App = struct {
         // The tasks a closed agent left running, once they ended, and their stores.
         session_persistence.reapHandedOffTasks();
         const page = loop_trace.span(.page);
-        try self.shell.prewarmFullTranscriptPage(
+        const page_loaded = try self.shell.tickFullTranscriptPageLoad(
             self.fullTranscriptSidecarCapability(self.screenAgent()),
             self.fullTranscriptDiffResolver(),
         );
-        const page_loaded = try self.shell.pollFullTranscriptPageLoad();
         page.end();
         if (page_loaded) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
@@ -5444,7 +5484,16 @@ const App = struct {
                     if (try self.routeActivePasteTransportByte(byte)) return;
                     try self.handleCursorDeferredInputByte(byte);
                 },
-                .theme_monitor => try self.handleAfterThemeMonitorByte(byte),
+                .theme_monitor => {
+                    try self.handleAfterThemeMonitorByte(byte);
+                    if (!self.terminal_input_runtime.terminal_theme_monitor.hasPendingInput()) {
+                        try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
+                            self,
+                            input_limits,
+                            max_prompt_history,
+                        );
+                    }
+                },
             }
             return;
         }
@@ -5488,6 +5537,11 @@ const App = struct {
         try self.terminal_input_runtime.markDeferredSessionDeliveryEpoch(self.alloc);
         defer self.terminal_input_runtime.noteDeliverySettled();
         try InputAppRuntime.settleLatePasteAtDeliveryEnd(self);
+        try InputAppRuntime.settlePendingControlStringAtDeliveryEnd(
+            self,
+            input_limits,
+            max_prompt_history,
+        );
         if (!InputAppRuntime.terminalPasteActive(self)) return;
         try InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(
             self,
@@ -12679,6 +12733,158 @@ test "the shown tail stays until the committed text replaces it in the same tick
     );
 }
 
+fn runStreamingProseFlashCheck(use_atomic_text_and_tail: bool) !void {
+    const alloc = std.testing.allocator;
+    const gpa = std.heap.c_allocator;
+    const io = std.testing.io;
+    const assistant_stream = @import("core/agent/runtime/assistant_stream.zig");
+    const vt_emulator = @import("core/terminal/engine.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "stream-tail-flash.out", .{ .read = true });
+    defer written_file.close(io);
+
+    const cols: u16 = 48;
+    const rows: u16 = 16;
+    const content_bottom: u16 = 11;
+    var app = App{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = written_file,
+            .layout = .{
+                .cols = cols,
+                .rows = rows,
+                .content_bottom = content_bottom,
+                .divider_top_row = 12,
+                .input_row = 13,
+                .divider_bottom_row = 14,
+                .hint_row = 15,
+            },
+        },
+    };
+    defer app.deinit();
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    try app.shell.initViewport(&app.metrics, 1);
+    app.shell.render_requests.request(.first_frame);
+    try app.flushRequestedFrame();
+
+    var vt = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer vt.deinit();
+    var read_offset: u64 = 0;
+
+    const feedNewBytes = struct {
+        fn run(a: std.mem.Allocator, file: std.Io.File, offset: *u64, grid: *vt_emulator.Grid) !void {
+            const total = try file.length(io_mod.getIo());
+            if (total <= offset.*) return;
+            const want: usize = @intCast(total - offset.*);
+            const buf = try a.alloc(u8, want);
+            defer a.free(buf);
+            const n = try file.readPositionalAll(io_mod.getIo(), buf, offset.*);
+            try grid.feed(buf[0..n]);
+            offset.* += n;
+        }
+    }.run;
+    try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+    const deps = app_callbacks.Bindings(App).agentRuntimeDeps(&app, &app.main_agent);
+    var sink = app_callbacks.Bindings(App).semanticPresentationSink(&app.main_agent);
+    if (!use_atomic_text_and_tail) sink.text_and_tail = null;
+    var stream_ctx = assistant_stream.StreamChunkContext{
+        .hooks = &deps,
+        .semantic_presentation = sink,
+        .turn_id = 1,
+        .alloc = alloc,
+    };
+    defer stream_ctx.deinit();
+
+    var prose: std.ArrayList(u8) = .empty;
+    defer prose.deinit(alloc);
+    for (1..36) |i| {
+        const line = try alloc.print(
+            "[S{d:0>3}] Tall scrollback line number {d:0>3} with enough words to fill a typical line.\n",
+            .{ i, i },
+        );
+        defer alloc.free(line);
+        try prose.appendSlice(alloc, line);
+    }
+
+    var prev_transcript_non_blank: [content_bottom]bool = @splat(false);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+
+    var pos: usize = 0;
+    const chunk_len: usize = 28;
+    while (pos < prose.items.len) {
+        const end = @min(pos + chunk_len, prose.items.len);
+        assistant_stream.onStreamContentChunk(&stream_ctx, prose.items[pos..end]);
+        pos = end;
+
+        // Drain ONE queued worker event per frame to simulate the cross-thread
+        // race or drain-budget split between committed text and its replacement tail.
+        var taken = app.main_agent.worker.takeEventBatch();
+        defer {
+            for (taken.events.items[taken.start..]) |event| worker_runtime.freeWorkerEvent(gpa, event);
+            taken.events.deinit(gpa);
+        }
+        while (taken.start < taken.events.items.len) {
+            const event = taken.events.items[taken.start];
+            taken.start += 1;
+            try app.main_agent.worker.pushOwnedEvent(gpa, event);
+            try App.tickAgentInContext({}, &app, &app.main_agent);
+            try app.flushRequestedFrame();
+            try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+            var composer_row: u16 = content_bottom + 1;
+            var cr: u16 = 1;
+            while (cr <= rows) : (cr += 1) {
+                row_buf.clearRetainingCapacity();
+                try vt.rowTextTrimmed(cr, &row_buf);
+                if (std.mem.startsWith(u8, row_buf.items, "┃")) {
+                    composer_row = cr;
+                    break;
+                }
+            }
+            const transcript_bottom: u16 = @min(content_bottom, composer_row -| 2);
+
+            var r: u16 = 1;
+            while (r <= content_bottom) : (r += 1) {
+                row_buf.clearRetainingCapacity();
+                try vt.rowTextTrimmed(r, &row_buf);
+                const non_blank = row_buf.items.len > 0;
+                // A previously drawn transcript row must never turn blank while prose streams.
+                if (prev_transcript_non_blank[r - 1] and !non_blank) {
+                    return error.TestStreamTailRowVanished;
+                }
+                prev_transcript_non_blank[r - 1] = r <= transcript_bottom and non_blank;
+            }
+        }
+    }
+
+    try assistant_stream.flushAssistantStream(&stream_ctx);
+    try assistant_stream.finishAssistantTail(&stream_ctx);
+    try App.tickAgentInContext({}, &app, &app.main_agent);
+    try app.flushRequestedFrame();
+    try feedNewBytes(alloc, written_file, &read_offset, &vt);
+
+    var saw_final = false;
+    var r: u16 = 1;
+    while (r <= content_bottom) : (r += 1) {
+        row_buf.clearRetainingCapacity();
+        try vt.rowTextTrimmed(r, &row_buf);
+        if (std.mem.find(u8, row_buf.items, "[S035]") != null) saw_final = true;
+    }
+    try std.testing.expect(saw_final);
+}
+
+test "streaming prose commit never blanks previously drawn tail rows between frames" {
+    try runStreamingProseFlashCheck(true);
+    // Negative control: splitting commit text and replacement tail into two
+    // events blanks previously drawn tail rows when a frame renders in between.
+    try std.testing.expectError(error.TestStreamTailRowVanished, runStreamingProseFlashCheck(false));
+}
+
 test "active approval prompt flushes pending reply text before draining queued tool_lifecycle in one tick" {
     const alloc = std.testing.allocator;
     const gpa = std.heap.c_allocator;
@@ -15339,12 +15545,12 @@ test "a kept draft comes back after what was typed meanwhile, and one that does 
     defer app.terminal_input_runtime.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
 
-    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft", &.{});
     try std.testing.expectEqualStrings("kept draft", app.input_runtime.edit_state.input.items);
 
     app.input_runtime.inputResetState().clearCurrent(alloc);
     try app.input_runtime.edit_state.setText(alloc, "typed first");
-    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft", &.{});
     try std.testing.expectEqualStrings("typed first\n\nkept draft", app.input_runtime.edit_state.input.items);
 
     app.input_runtime.inputResetState().clearCurrent(alloc);
@@ -15352,7 +15558,7 @@ test "a kept draft comes back after what was typed meanwhile, and one that does 
     defer alloc.free(nearly_full);
     @memset(nearly_full, 'x');
     try app.input_runtime.edit_state.setText(alloc, nearly_full);
-    try App.SessionAppRuntime.restoreDraft(&app, "kept draft");
+    try App.SessionAppRuntime.restoreDraft(&app, "kept draft", &.{});
     try std.testing.expectEqualStrings(nearly_full, app.input_runtime.edit_state.input.items);
     try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "did not fit") != null);
 }
@@ -15416,6 +15622,7 @@ const DraftTestLab = struct {
         defer alloc.free(sid);
         self.stop(app);
         try app.input_runtime.textReplacementState().replace(alloc, "");
+        app.input_runtime.entities.next_paste_id = 1;
         persistence.draft.alloc = alloc;
         const v2 = try @import("core/session/session_adapter.zig").Session.resumeSession(alloc, &self.store, .{ .id = sid }, self.home, .app);
         persistence.v2 = v2;
@@ -15694,6 +15901,243 @@ test "a secret key field over main's draft never reaches the draft file, at a ti
     try std.testing.expect(!app.auth.picker_active);
 }
 
+test "poll timeout stays idle while a secret entry holds the composer over an unsaved draft, and saves once it closes" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    const login_flow = @import("core/auth/login_flow.zig");
+    const oauth = @import("core/auth/oauth.zig");
+    const DummySignIn = struct {
+        fn poll(
+            _: ?*anyopaque,
+            _: Allocator,
+            _: oauth_transport.Provider,
+            _: oauth.Metadata,
+            _: []const u8,
+            _: []const u8,
+            _: *std.atomic.Value(bool),
+            _: std.Io.Clock.Timestamp,
+        ) !oauth.PollResult {
+            return .pending;
+        }
+        fn submit(_: ?*anyopaque, _: Allocator, _: []const u8) !void {}
+        fn prepared(a: Allocator) !login_flow.PreparedLogin {
+            const issuer = try a.dupe(u8, "https://issuer.test");
+            errdefer a.free(issuer);
+            const auth_endpoint = try a.dupe(u8, "https://issuer.test/authorize");
+            errdefer a.free(auth_endpoint);
+            const token_endpoint = try a.dupe(u8, "https://issuer.test/token");
+            errdefer a.free(token_endpoint);
+            const device_code = try a.dupe(u8, "device-code");
+            errdefer a.free(device_code);
+            const user_code = try a.dupe(u8, "");
+            errdefer a.free(user_code);
+            const verification_uri = try a.dupe(u8, "https://issuer.test/authorize");
+            errdefer a.free(verification_uri);
+            const client_id = try a.dupe(u8, "client-id");
+            errdefer a.free(client_id);
+            return .{
+                .metadata = .{
+                    .issuer = issuer,
+                    .device_authorization_endpoint = auth_endpoint,
+                    .token_endpoint = token_endpoint,
+                },
+                .device = .{
+                    .device_code = device_code,
+                    .user_code = user_code,
+                    .verification_uri = verification_uri,
+                    .expires_in = 300,
+                    .interval = 1,
+                },
+                .client_id = client_id,
+            };
+        }
+    };
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer app.main_agent.pending_images.deinit(alloc);
+    defer app.clearPendingImages(&app.main_agent);
+    defer app.auth.deinit(alloc);
+    defer app.auth.closePicker(alloc);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    // 1. Inline Google API key prompt (key_field_open = true) opened within
+    // quiet_ms of typing: loop must sleep at idle_ms instead of polling 0 ms.
+    try app.input_runtime.edit_state.setText(alloc, "main draft v2");
+    draftTick(&app);
+    const payer = try addTestChildAgent(&app, "payer-id");
+    const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
+    try handlers.open_google_api_key_picker(handlers.ctx);
+    app.shell.render_requests.clearReason(.footer);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTick(&app);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // Closing the key field restores the draft and lets the overdue save land.
+    try sendTerminalBytes(&app, "\x1b[27u");
+    try App.AuthAppRuntime.collectApiKeySaveFacts(&app, &app.main_agent);
+    try std.testing.expect(!app.auth.picker_active);
+    draftTicksUntilIdle(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try lab.expectDraft(&app, "main draft v2");
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // 2. Direct inline key field (as from `/provider vercel api-key`),
+    // staged `/login` API key entry, and sign-in code entry must all sleep.
+    try app.input_runtime.edit_state.setText(alloc, "/provider vercel api-key ");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    app.input_runtime.picker.key_field_open = true;
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.input_runtime.picker.key_field_open = false;
+
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .api_key;
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.auth.picker_active = false;
+    app.auth.picker_stage = .provider;
+
+    try std.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, try DummySignIn.prepared(alloc), .{
+        .poll = .{ .poll_device_token = DummySignIn.poll },
+        .submit_manual_code = DummySignIn.submit,
+    }));
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .sign_in;
+    try std.testing.expect(app.auth.toggleSignInCodeEntry());
+    try std.testing.expect(app.auth.signInCodeEntryActive());
+    draftTick(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.auth.closePicker(alloc);
+}
+
+test "poll timeout stays active while a draft task finishes under a secret entry, then sleeps" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(alloc, "main draft v2");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTick(&app);
+    try std.testing.expect(saver.busy());
+
+    app.input_runtime.picker.key_field_open = true;
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    draftTicksUntilIdle(&app);
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expect(!saver.busy());
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    app.input_runtime.picker.key_field_open = false;
+}
+
+test "poll timeout stays idle when no writable session or draft move can save an overdue draft" {
+    const alloc = std.testing.allocator;
+    const draft_saver = @import("core/session/draft_saver.zig");
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    var once: testing_allocator.OneShotFailure = .{ .child = alloc, .fail_index = std.math.maxInt(usize) };
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(once.allocator(), lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(app.alloc, "overdue draft");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    // Without a writable v2 session (such as a read-only resume), collectDraft
+    // cannot save, so the loop must sleep.
+    const saved_v2 = app.main_agent.session_persistence.v2;
+    {
+        app.main_agent.session_persistence.v2 = null;
+        defer app.main_agent.session_persistence.v2 = saved_v2;
+        draftTick(&app);
+        app.shell.render_requests.clearReason(.footer);
+        try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    }
+
+    // When moving to a new session fails, bindsAnother stays true for the new
+    // key and the old binding's overdue write must not spin the loop.
+    const next_v2 = try testExitSession(alloc, &lab.store, lab.home, true);
+    app.main_agent.session_persistence.v2 = next_v2;
+    defer {
+        app.main_agent.session_persistence.v2 = saved_v2;
+        next_v2.close();
+    }
+    once.fail_index = once.index;
+    draftTick(&app);
+    try std.testing.expect(once.induced);
+    try std.testing.expect(saver.bindsAnother(next_v2.draftKey()));
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+}
+
+test "poll timeout stays idle when reading an overdue draft fails, and saves after the next edit" {
+    const testing_allocator = @import("core/shared/testing_allocator.zig");
+    const draft_saver = @import("core/session/draft_saver.zig");
+    var once: testing_allocator.OneShotFailure = .{ .child = std.testing.allocator, .fail_index = std.math.maxInt(usize) };
+    const alloc = once.allocator();
+    var lab: DraftTestLab = undefined;
+    try lab.init(std.testing.allocator);
+    defer lab.deinit(std.testing.allocator);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    defer loop_wake.disarm();
+    try lab.start(&app, "main draft");
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+    const saver = &app.main_agent.session_persistence.draft;
+
+    try app.input_runtime.edit_state.setText(alloc, "draft that fails read");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+
+    // Fail `own_draft.read` when saveDue is true.
+    once.fail_index = once.index;
+    draftTick(&app);
+    try std.testing.expect(once.induced);
+    try std.testing.expect(!saver.busy());
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+
+    // A later edit notes the new text and saves normally.
+    try app.input_runtime.edit_state.setText(alloc, "draft after retry");
+    draftTick(&app);
+    saver.changed_ms -= draft_saver.quiet_ms;
+    draftTicksUntilIdle(&app);
+    try lab.expectDraft(&app, "draft after retry");
+    app.shell.render_requests.clearReason(.footer);
+    try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+}
+
 test "a menu that sets main's draft aside in the input runtime leaves the saved draft on disk" {
     const alloc = std.testing.allocator;
     var lab: DraftTestLab = undefined;
@@ -15837,6 +16281,133 @@ test "a crash after main's draft names a given-back prompt, before the log withd
     try lab.reopen(&app);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try expectIds(&app, &.{}, try lab.unsentInputs(&app));
+}
+
+test "a saved draft with a collapsed paste reopens collapsed instead of expanded inline" {
+    const alloc = std.testing.allocator;
+    const paste_blocks = @import("core/input/pasted_blocks.zig");
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, null);
+    defer lab.stop(&app);
+    draftTicksUntilIdle(&app);
+
+    const pasted_text = "first pasted line\n" ++ @import("core/shared/text_utils.zig").repeat("x", 1100) ++ "\nlast pasted line";
+    const placeholder = "[Pasted text #1, 3 lines]";
+    const raw_before = "before " ++ placeholder ++ " after";
+    try app.input_runtime.edit_state.setText(alloc, raw_before);
+    try app.input_runtime.entities.pasted_blocks.ensureUnusedCapacity(alloc, 1);
+    app.input_runtime.entities.registerPastedBlockAssumeCapacity(.{
+        .id = 1,
+        .text = try alloc.dupe(u8, pasted_text),
+        .line_count = 3,
+        .span = .{ .raw_start = "before ".len, .raw_end = "before ".len + placeholder.len },
+    });
+    app.input_runtime.entities.next_paste_id = 2;
+
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+    try lab.reopen(&app);
+
+    try std.testing.expectEqualStrings(raw_before, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqualStrings(pasted_text, app.input_runtime.entities.pasted_blocks.items[0].text);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.entities.next_paste_id);
+    const expanded = try paste_blocks.expand(
+        alloc,
+        app.input_runtime.edit_state.input.items,
+        app.input_runtime.entities.pasted_blocks.items,
+    );
+    defer if (expanded.owned) alloc.free(expanded.text);
+    try std.testing.expectEqualStrings("before " ++ pasted_text ++ " after", expanded.text);
+}
+
+test "restoreDraft appends a collapsed paste after existing composer content and advances next_paste_id" {
+    const alloc = std.testing.allocator;
+    const paste_blocks = @import("core/input/pasted_blocks.zig");
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var write_buf: [512]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    app.terminal.test_write_sink = &write_sink;
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer app.terminal_input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+
+    // Seed an existing collapsed paste (#1) in the composer.
+    const existing_placeholder = "[Pasted text #1, 1 line]";
+    try app.input_runtime.edit_state.setText(alloc, existing_placeholder);
+    try app.input_runtime.entities.pasted_blocks.ensureUnusedCapacity(alloc, 1);
+    app.input_runtime.entities.registerPastedBlockAssumeCapacity(.{
+        .id = 1,
+        .text = try alloc.dupe(u8, "existing paste"),
+        .line_count = 1,
+        .span = .{ .raw_start = 0, .raw_end = existing_placeholder.len },
+    });
+    app.input_runtime.entities.next_paste_id = 2;
+
+    const kept_paste = "restored line 1\nrestored line 2";
+    const kept_text = "note: " ++ kept_paste ++ "!";
+    try App.SessionAppRuntime.restoreDraft(&app, kept_text, &.{.{
+        .start = "note: ".len,
+        .end = "note: ".len + kept_paste.len,
+    }});
+
+    const expected_raw = existing_placeholder ++ "\n\nnote: [Pasted text #2, 2 lines]!";
+    try std.testing.expectEqualStrings(expected_raw, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 2), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.entities.next_paste_id);
+    const expanded = try paste_blocks.expand(
+        alloc,
+        app.input_runtime.edit_state.input.items,
+        app.input_runtime.entities.pasted_blocks.items,
+    );
+    defer if (expanded.owned) alloc.free(expanded.text);
+    try std.testing.expectEqualStrings("existing paste\n\n" ++ kept_text, expanded.text);
+
+    // Expanded size limit check: a draft whose collapsed placeholder is short
+    // must still be dropped when its expanded bytes would exceed composer_bytes.
+    app.input_runtime.inputResetState().resetForSession(alloc);
+    const nearly_full = try alloc.alloc(u8, App.input_limits.composer_bytes - 4);
+    defer alloc.free(nearly_full);
+    @memset(nearly_full, 'a');
+    try app.input_runtime.edit_state.setText(alloc, nearly_full);
+    try App.SessionAppRuntime.restoreDraft(&app, "0123456789", &.{.{ .start = 0, .end = 10 }});
+    try std.testing.expectEqualStrings(nearly_full, app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "did not fit") != null);
+}
+
+test "a quit while a kept draft with a paste loads shifts its paste range past text typed meanwhile" {
+    const alloc = std.testing.allocator;
+    var lab: DraftTestLab = undefined;
+    try lab.init(alloc);
+    defer lab.deinit(alloc);
+    var app = closingAppForTest(alloc, lab.sink);
+    defer deinitClosingApp(&app);
+    try lab.start(&app, null);
+    defer lab.stop(&app);
+    const pasted = "line a\nline b";
+    try lab.writeDraft(&app, .{
+        .text = "kept " ++ pasted,
+        .pastes = &.{.{ .start = 5, .end = 5 + pasted.len }},
+    });
+
+    // First tick starts the async open; quit happens before the box takes it.
+    draftTick(&app);
+    try std.testing.expect(app.main_agent.session_persistence.draft.busy());
+    try app.input_runtime.edit_state.setText(alloc, "typed");
+    App.SessionAppRuntime.flushDraftForExit(&app, &app.main_agent);
+
+    try lab.reopen(&app);
+    try std.testing.expectEqualStrings("typed\n\nkept [Pasted text #1, 2 lines]", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqualStrings(pasted, app.input_runtime.entities.pasted_blocks.items[0].text);
 }
 
 test "a terminal paste event's text that is dropped leaves an open menu's selection where it was" {
@@ -23940,6 +24511,132 @@ test "a card's Sign in that opens no sign-in leaves the card over main's picker,
     App.AgentsAppRuntime.noteSignInTarget(&app, &payer.agent);
     try app.beginRecoverySignIn(&app.main_agent);
     try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
+}
+
+/// What of an open fx login sign-in is on screen: its code screen, or the
+/// team list it opened when it completed.
+const TestOpenSignIn = enum { code_screen, team_list };
+
+/// Opens an fx login sign-in that serves no subagent, such as main's own,
+/// on `open`. The login in use is an fx login, so a request that waits for
+/// a sign-in waits for this one.
+fn openTestSignIn(app: *App, open: TestOpenSignIn, teams: *@import("core/auth/login_flow.zig").TeamSelection) void {
+    app.auth.selected_credential = .{ .token = @constCast("test-token"), .source = .fx_login };
+    app.auth.openPicker(app.alloc);
+    switch (open) {
+        .code_screen => {
+            app.auth.picker_stage = .sign_in;
+            app.auth.sign_in_source = .fx_login;
+        },
+        .team_list => app.auth.openSignedInTeamPicker(app.alloc, teams),
+    }
+}
+
+fn testSignInStillOpen(app: *App, open: TestOpenSignIn) bool {
+    return switch (open) {
+        .code_screen => app.auth.signInEntryActive(),
+        .team_list => app.auth.signedInTeamPickerActive(),
+    };
+}
+
+test "a card's Sign in while main's own sign-in is open makes that sign-in the subagent's, so the card goes back and the same sign-in shows" {
+    const alloc = std.testing.allocator;
+    // A refused request's card, and an expired login's, as for a subagent
+    // whose request got a 401 while it was hidden.
+    const cards = [_]types.RouteRecoveryStatus{
+        testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"),
+        testWaitStatus(.sign_in, "Sign-in expired \u{b7} press Esc"),
+    };
+    for (cards) |card| {
+        for (std.enums.values(TestOpenSignIn)) |open| {
+            errdefer std.debug.print("card={s} open={t}\n", .{ card.text.bytes[0..card.text.len], open });
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            defer app.auth.selected_credential = null;
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            const payer = try addTestChildAgent(&app, "payer-id");
+            payer.name = try alloc.dupe(u8, "payer");
+            defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
+                agent.approval_prompt.deinit(alloc);
+                agent.question_prompt.deinit(alloc);
+            };
+            var teams: @import("core/auth/login_flow.zig").TeamSelection = .{};
+            defer teams.deinit(alloc);
+
+            // Main's own sign-in is open, and the subagent's card covers it.
+            openTestSignIn(&app, open, &teams);
+            testLiveWait(&app, payer, card);
+            App.AgentsAppRuntime.lendPrompt(&app);
+            try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+
+            // The card's Sign in starts no second sign-in: the open one
+            // serves the subagent's wait, so the card goes back and stays
+            // back while that sign-in shows, and its choices act for the
+            // subagent.
+            try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .sign_in));
+            try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
+            App.AgentsAppRuntime.settleLentWaitCard(&app);
+            App.AgentsAppRuntime.lendPrompt(&app);
+            try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+            try std.testing.expect(testSignInStillOpen(&app, open));
+            try std.testing.expectEqual(&payer.agent, app.signInAgentFor(&app.main_agent));
+
+            // Main's own request that then waits for it leaves it the
+            // subagent's.
+            try app.beginRecoverySignIn(&app.main_agent);
+            try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
+            try std.testing.expect(testSignInStillOpen(&app, open));
+        }
+    }
+}
+
+test "a subagent on its own screen whose request starts waiting for the sign-in already open there takes it, and starts no second one" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(TestOpenSignIn)) |open| {
+        errdefer std.debug.print("open={t}\n", .{open});
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer app.auth.deinit(alloc);
+        defer app.auth.selected_credential = null;
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        app.rebindAfterInit(&app.main_agent);
+        const expired = try addTestChildAgent(&app, "expired-id");
+        expired.name = try alloc.dupe(u8, "expired");
+        defer for ([_]*agents.Agent{ &app.main_agent, &expired.agent }) |agent| {
+            agent.approval_prompt.deinit(alloc);
+            agent.question_prompt.deinit(alloc);
+        };
+        var teams: @import("core/auth/login_flow.zig").TeamSelection = .{};
+        defer teams.deinit(alloc);
+
+        // The subagent is on screen, and a sign-in that serves no subagent
+        // opened there, as a hidden instance's expired login opens one over
+        // the screen. Then the subagent's own request starts waiting for a
+        // sign-in (`app_worker_runtime.zig` `route_recovery_status`).
+        testLiveWait(&app, expired, testWaitStatus(.sign_in, "Sign-in expired \u{b7} press Esc"));
+        try App.AgentsAppRuntime.show(&app, expired);
+        defer App.AgentsAppRuntime.show(&app, null) catch {}; // Test cleanup; the checks already ran.
+        openTestSignIn(&app, open, &teams);
+        try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
+        try app.beginRecoverySignIn(&expired.agent);
+
+        // The open sign-in serves the subagent's wait, as one opened for it
+        // does, and stays as it was.
+        try std.testing.expectEqual(@as(?*agents.Agent, &expired.agent), app.sign_in_target);
+        try std.testing.expect(app.signInShowsForSubagent());
+        try std.testing.expect(testSignInStillOpen(&app, open));
+    }
 }
 
 test "the sign-in a view opens for a subagent shows over main's running turn, and Esc closes it and leaves that turn running" {

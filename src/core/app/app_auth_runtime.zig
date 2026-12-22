@@ -996,7 +996,7 @@ pub fn Runtime(comptime App: type) type {
         /// Signs out of fx login locally, then revokes the session at the
         /// issuer in the background.
         fn logoutFxLogin(app: *App) !void {
-            const local = login_flow.logoutLocally(std.heap.c_allocator) catch |err| switch (err) {
+            const local = login_flow.logoutLocallyDeferringTokenPassForget(std.heap.c_allocator) catch |err| switch (err) {
                 error.SessionDeleteFailed => {
                     try writeAuthNotice(app, .{
                         .topic = "auth",
@@ -1005,6 +1005,9 @@ pub fn Runtime(comptime App: type) type {
                     });
                     return;
                 },
+            };
+            if (local.result.session_deleted) if (local.session) |gone| {
+                token_pass_runtime.Runtime(App).forgetSignedOut(app, gone.account_id, gone.team_id orelse gone.team_slug);
             };
             var revocation: ?auth_runtime.RemoteRevocation = if (local.session) |session| .{ .fx_login = session } else null;
             defer if (revocation) |pending| releaseRemoteRevocation(pending, local.kept);
@@ -4009,6 +4012,12 @@ pub fn Runtime(comptime App: type) type {
         /// login it saved is all they wait for: a switch that fails, such as
         /// on a model list that does not answer, holds back none of them.
         fn continueSignInWaiters(app: *App, agent: *AppAgent, provider: ?model_provider.ProviderId) void {
+            // The sign-in and its team choice are done: a request that enters
+            // sign-in wait after this point may take the stored login instead
+            // of skipping it forever as `saved_by_this_session`.
+            if (comptime @hasDecl(@TypeOf(app.auth), "clearSavedSignInToken")) {
+                app.auth.clearSavedSignInToken();
+            }
             if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) return;
             var waiters = signInWaiters(app, agent, provider);
             while (waiters.next()) |waiter| {
@@ -4155,26 +4164,37 @@ pub fn Runtime(comptime App: type) type {
             return waiters.next() != null;
         }
 
+        /// What `beginRecoverySignIn` did for the request that waits.
+        const RecoverySignIn = enum {
+            /// A sign-in opened for the request.
+            opened,
+            /// A sign-in of the source was already open (`signInOpenFor`),
+            /// and the request waits for it: it stays on screen as it was.
+            already_open,
+            /// None opened: the source takes none, or the start was refused
+            /// or failed. The picker on screen stays as it was.
+            none,
+        };
+
         /// A request waits for the user to sign in again: opens the sign-in
-        /// for the selected source. Signing in continues the request
-        /// (`resumePromptAfterAuth`), and Esc ends it. Returns whether a
-        /// sign-in opened: a source that takes none, a refusal, or a failed
-        /// start leaves the picker on screen as it was, and so does a
-        /// sign-in of the source already open (`signInOpenFor`).
-        pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !bool {
-            const source = app.auth.credentialSource() orelse return false;
+        /// for the selected source, or lets the request wait for the one
+        /// already open. Signing in continues the request
+        /// (`resumePromptAfterAuth`), and Esc ends it.
+        pub fn beginRecoverySignIn(app: *App, agent: *AppAgent) !RecoverySignIn {
+            const source = app.auth.credentialSource() orelse return .none;
             debug_trace.logf("auth", "request waits for sign-in source={t}", .{source});
             if (signInOpenFor(app, source)) {
                 debug_trace.logf("auth", "sign-in already open; the request waits for it source={t}", .{source});
-                return false;
+                return .already_open;
             }
-            return switch (source) {
+            const opened = switch (source) {
                 .fx_login => try beginSignIn(app, agent, false),
                 .chatgpt_subscription => try beginChatGptSignIn(app, agent),
                 .grok_subscription => try beginGrokSignIn(app, agent),
                 .google_subscription => try beginGoogleSignIn(app, agent),
                 .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
             };
+            return if (opened) .opened else .none;
         }
 
         /// Whether a sign-in of `source` is open: on its sign-in screen, or,
@@ -4942,6 +4962,26 @@ test "a completed sign-in continues the request of every agent that waits for it
     try std.testing.expect(SignInWaitersApp.continued(&app.main_agent));
     try std.testing.expectEqual(@as(usize, 1), app.readCount(&app.main_agent));
     try std.testing.expect(!SignInWaitersApp.continued(&other.agent));
+}
+
+test "a completed sign-in clears the saved sign-in token so late waiters can read the stored login" {
+    const alloc = std.testing.allocator;
+    var app = try SignInWaitersApp.init(alloc);
+    defer app.deinit();
+    var second_id = "second".*;
+    var second: SignInWaitersApp.ChildAgent = .{ .id = &second_id, .agent = .{ .role = .instance } };
+    try app.host(&second, .gateway);
+    app.screen_owner = &second.agent;
+    // The hidden first instance has not reached its wait state yet when the
+    // second instance completes sign-in; clearing the saved token lets its
+    // stored-login poll take the completed login once it enters wait.
+    try app.waiting.append(alloc, &second.agent);
+
+    try Runtime(SignInWaitersApp).resumePromptAfterAuth(&app, &second.agent);
+
+    try std.testing.expect(SignInWaitersApp.continued(&second.agent));
+    try std.testing.expect(!SignInWaitersApp.continued(&app.main_agent));
+    try std.testing.expectEqual(@as(usize, 1), app.auth.saved_sign_in_token_cleared_count);
 }
 
 test "a sign-in for the provider a subagent's refused request runs on renews its login, and main's own refusal still switches" {
@@ -5879,6 +5919,7 @@ const TestAuth = struct {
     reselect_count: usize = 0,
     sign_in_entry_active: bool = false,
     sign_in_start_count: usize = 0,
+    saved_sign_in_token_cleared_count: usize = 0,
     sign_in_code_entry_active: bool = false,
     sign_in_code_toggle_count: usize = 0,
     sign_in_code_toggle_succeeds: bool = true,
@@ -6050,6 +6091,10 @@ const TestAuth = struct {
 
     fn teamPickerActive(_: *const TestAuth) bool {
         return false;
+    }
+
+    pub fn clearSavedSignInToken(self: *TestAuth) void {
+        self.saved_sign_in_token_cleared_count += 1;
     }
 
     fn deleteTeamQueryByte(_: *TestAuth) bool {

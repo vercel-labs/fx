@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compactionRecordPath, endedLogLines, logLines, rebuildLog, sessionDir } from "./saved-sessions";
@@ -9,6 +9,7 @@ import { createConfiguredProviderFixture, toolCompletion } from "./fixtures/chat
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("./tmux-helpers");
 const { bunSpawnFx } = await import("./fx-spawn");
+const { makeSkillFixtureRoot } = await import("../evals/eval-helpers");
 const checkpointMarker = "fx-compactor-v1\n";
 
 // A final reply with no usage. fakeGatewayFinalText reports 3 input tokens,
@@ -144,7 +145,7 @@ const BIG_REPLY = Array.from({ length: 14_000 }, (_, n) => `Reference line ${n}:
 type Script = (request: any, raw: string, phase: string) => Response;
 
 async function toolboxRun(model: string, label: string, phases: { phase: string; prompt: string; resume: boolean; env?: Record<string, string>; before?: (home: string) => void }[], script: Script, exitCode = 0) {
-  const root = mkdtempSync(join(tmpdir(), "fx-toolbox-menu-")), home = join(root, "home"), cwd = join(root, "workspace");
+  const root = makeSkillFixtureRoot(), home = join(root, "home"), cwd = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
   mkdirSync(cwd, { mode: 0o700 });
   writeFileSync(join(cwd, "notes.txt"), "TOOLBOX_MENU_NOTES\n");
@@ -360,11 +361,12 @@ for (const [model, refusal] of Object.entries(tooLongRefusals)) test(`a compacti
 }, 120_000);
 
 // The smaller requests are bounded: a provider that refuses every compaction
-// request as too long ends the turn after three of them, each sent to the
-// conversation's model and then the fallback. A refusal for another reason
-// is not retried smaller.
+// request as too long ends the turn after three of them, all sent to the
+// conversation's model; only the last one also goes to the fallback model.
+// A refusal for another reason is not retried smaller, and goes to the
+// fallback model once.
 const boundCases: [string, object, number][] = [
-  ["too long every time", tooLongRefusals["openai/gpt-6.1-sol"], 8],
+  ["too long every time", tooLongRefusals["openai/gpt-6.1-sol"], 5],
   ["refused for another reason", { type: "invalid_request_error", message: "invalid tool schema" }, 2],
 ];
 for (const [label, refusal, requests] of boundCases) test(`a compaction request ${label} ends the turn after ${requests} requests`, async () => {
@@ -553,7 +555,7 @@ function followUpSession(label: string, reply: (request: any) => Response) {
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
   };
   let asks = 0;
-  async function ask(args: string[], prompt: string): Promise<{ session_id: string; output: string }> {
+  async function ask(args: string[], prompt: string): Promise<{ session_id: string; output: string; usage?: Record<string, number | null> }> {
     const name = `ask-${++asks}`, stdout = join(root, `${name}.stdout`), stderr = join(root, `${name}.stderr`);
     const child = bunSpawnFx(["ask", "--json", ...args, prompt], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
     const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
@@ -573,7 +575,7 @@ function followUpSession(label: string, reply: (request: any) => Response) {
     if (passed) rmSync(root, { recursive: true, force: true });
     else console.error(`follow-up evidence retained: ${root}`);
   }
-  return { ask, latestCheckpoint, done };
+  return { home, ask, latestCheckpoint, done };
 }
 
 test("a follow-up for a turn a folding compaction's notes skipped leaves out the compaction it folded", async () => {
@@ -755,3 +757,289 @@ test("automatic compaction takes a saved question's answer as the user's words o
   expect(await compactedRuleAfterAnswers('[{"question":[83,104,105,112,63],"answer":"deploy now"}]', "deploy now")).toBe(`R1 (T1): "deploy now" ${notTheirs}`);
   expect(await compactedRuleAfterAnswers('[{"answer":[255]}]', "no answer")).toBe(`R1 (T1): "no answer" ${notTheirs}`);
 }, 180_000);
+
+test("fx ask --json usage and saved set usage include automatic compaction tokens once", async () => {
+  const replyWithUsage = (text: string, input: number, cacheRead: number, output: number, id: string) =>
+    fakeGatewaySse([
+      { type: "text-delta", id, delta: text },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: input, cacheRead }, outputTokens: { total: output } } },
+    ]);
+  let reads = 0, compactions = 0, sawCompaction = false;
+  const longReply = (tag: string) => Array.from({ length: 1200 }, (_, n) => `${tag} line ${n}: earlier work kept only by the summary.\n`).join("");
+  const session = followUpSession("usage", (request) => {
+    const text = lastUserText(request);
+    if (text.includes("Write the compaction notes")) {
+      compactions += 1;
+      sawCompaction = true;
+      return replyWithUsage(turnNotes(turnHeadings(text), "Read the note."), 4_000, 2_500, 300, "compact_1");
+    }
+    if (sawCompaction) return replyWithUsage("AFTER_COMPACT", 1_000, 400, 50, "after_1");
+    if (request.prompt.at(-1)?.role === "tool") return finalTextWithoutUsage(longReply(`TURN_${reads}`));
+    reads += 1;
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: `read_${reads}`, toolName: "read_file", input: { path: "note.txt" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  });
+  let passed = false;
+  try {
+    const first = await session.ask([], "Turn 1: read note.txt.");
+    let compacted = first;
+    for (let turn = 2; turn <= 15 && !sawCompaction; turn++) {
+      compacted = await session.ask(["--resume", first.session_id], `Turn ${turn}: read note.txt.`);
+    }
+    expect(compactions).toBe(1);
+    expect(compacted.output).toBe("AFTER_COMPACT");
+    expect(compacted.usage).toEqual({ input_tokens: 5_000, output_tokens: 350, cache_read_tokens: 2_900 });
+    const savedUsage = (logLines(session.home, first.session_id) as Array<{ kind: string; key?: string; value?: unknown }>)
+      .filter((line) => line.kind === "set" && line.key === "usage")
+      .map((line) => line.value)
+      .at(-1);
+    expect(savedUsage).toEqual({
+      input_tokens: 5_000,
+      output_tokens: 350,
+      cache_read_tokens: 2_900,
+      cache_write_tokens: null,
+      reasoning_tokens: null,
+    });
+    passed = true;
+  } finally {
+    session.done(passed);
+  }
+}, 180_000);
+
+// The project rules fx gathers again after its own summary are in the
+// request, so a nested folder whose AGENTS.md is byte-identical to the
+// workspace root's gets the short same-as reference after a compaction too:
+// in the turn the summary ran in and in later turns of the session.
+for (const compacts of [false, true]) test(`a nested folder with the root's AGENTS.md gets a same-as reference ${compacts ? "after" : "without"} a compaction`, async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-rules-reuse-")), home = join(root, "home"), cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  const rules = "# Rules\nROOT_RULE_SENTINEL\n";
+  for (const folder of ["tmp/wt-1", "tmp/wt-2"]) {
+    mkdirSync(join(cwd, folder), { recursive: true, mode: 0o700 });
+    writeFileSync(join(cwd, folder, "AGENTS.md"), rules);
+    writeFileSync(join(cwd, folder, "file.txt"), `hello from ${folder}\n`);
+  }
+  writeFileSync(join(cwd, "AGENTS.md"), rules);
+  const model = "fixture/compaction";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  let phase = "seed";
+  const bodies: string[] = [];
+  const gateway = startDynamicFakeGateway((raw: string) => {
+    const request = JSON.parse(raw);
+    if (request.tools?.length === 0 && request.toolChoice?.type === "none") return fakeGatewayFinalText("Turn 1\nIn between: none");
+    bodies.push(raw);
+    if (phase === "seed") return compacts ? finalTextWithoutUsage(`SEED_DONE\n${BIG_REPLY}`) : fakeGatewayFinalText("SEED_DONE");
+    if (request.prompt.at(-1)?.role !== "tool") return fakeGatewayToolCall(`read_${phase}`, "read_file", { path: `tmp/${phase}/file.txt` });
+    return fakeGatewayFinalText(`${phase.toUpperCase()}_DONE`);
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-rules-reuse", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  async function ask(args: string[], label: string) {
+    const out = join(root, `${label}.stdout`), err = join(root, `${label}.stderr`);
+    const child = bunSpawnFx(["ask", "--json", "--full-access", ...args], { cwd, env, stdin: "ignore", stdout: Bun.file(out), stderr: Bun.file(err) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+    try { expect(await child.exited).toBe(0); } finally { clearTimeout(timer); }
+    return JSON.parse(readFileSync(out, "utf8"));
+  }
+  // The newest request's instructions and the tool result of `callId`, as
+  // the model got them.
+  function latest(callId: string) {
+    const prompt = JSON.parse(bodies.at(-1)!).prompt;
+    const parts = prompt.flatMap((message: any) => Array.isArray(message.content) ? message.content : []);
+    return {
+      instructions: prompt.filter((message: any) => message.role === "system").map((message: any) => JSON.stringify(message.content)).join("\n"),
+      result: JSON.stringify(parts.find((part: any) => part.type === "tool-result" && part.toolCallId === callId)?.output ?? null),
+    };
+  }
+  let passed = false;
+  try {
+    const seed = await ask(["Start the work."], "seed");
+    // The summary runs before this turn's first request.
+    phase = "wt-1";
+    expect((await ask(["--resume", seed.session_id, "Read the first worktree file."], "wt-1")).output).toBe("WT-1_DONE");
+    const first = latest("read_wt-1");
+    // A later turn of the compacted session.
+    phase = "wt-2";
+    expect((await ask(["--resume", seed.session_id, "Read the second worktree file."], "wt-2")).output).toBe("WT-2_DONE");
+    const second = latest("read_wt-2");
+    expect(endedLogLines(home, seed.session_id).filter((line: any) => line.kind === "compacted").length).toBe(compacts ? 1 : 0);
+    for (const [folder, { instructions, result }] of [["tmp/wt-1", first], ["tmp/wt-2", second]] as const) {
+      // The reference names rules the request's instructions carry.
+      expect(instructions).toContain("ROOT_RULE_SENTINEL");
+      expect(result).toContain(`hello from ${folder}`);
+      expect(result).toContain(`scoped-rules from=\\"${folder}/AGENTS.md\\" scope=\\"${folder}\\" same-as=\\"AGENTS.md\\"`);
+      expect(result).not.toContain("ROOT_RULE_SENTINEL");
+    }
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else { writeFileSync(join(root, "requests.json"), JSON.stringify(bodies.map((raw) => JSON.parse(raw)), null, 1)); console.error(`rules reuse evidence retained: ${root}`); }
+  }
+}, 120_000);
+
+// The notes reply of the `notes`-th summary request in the tests below: one
+// new open entry of about 25,000 tokens, more than a compaction at
+// FX_AUTO_COMPACT_PERCENT=20 of a 128k window may leave. A compaction keeps
+// the entries it writes, so whatever it does with older entries, the request
+// after it is at least as large as the one before.
+function oversizedNotes(notes: number): string {
+  const open = Array.from({ length: 2_800 }, (_, n) => `next step ${notes}.${n} the user asked for`).join("; ");
+  return `Turn in progress\nIn between: Read the files.\n\nOpen:\nO${notes} (turn in progress): ${open}\n\nEarlier:\nThe user asked to read every file; the reads before this part passed (summary ${notes}).`;
+}
+
+// Spiral: when the compacted text alone fills the share that starts
+// automatic compaction, a compaction that leaves the request no smaller must
+// not run again on the very next step. The turn reads a large file at every
+// step.
+test("spiral: a compaction that leaves the request no smaller does not run again on the next step", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-spiral-")), home = join(root, "home"), cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const model = "fixture/compaction";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  const steps = 40;
+  for (let n = 1; n <= steps; n++) writeFileSync(join(cwd, `big-${n}.txt`), Array.from({ length: 300 }, (_, line) => `file ${n} line ${line}: data the step reads.\n`).join(""));
+  const events: { kind: "agent" | "notes"; bytes: number }[] = [];
+  let agentRequests = 0, notes = 0;
+  const gateway = startDynamicFakeGateway((raw: string) => {
+    const request = JSON.parse(raw);
+    if (lastUserText(request).includes("Write the compaction notes") || lastUserText(request).includes("Your notes")) {
+      notes += 1;
+      events.push({ kind: "notes", bytes: raw.length });
+      return fakeGatewayFinalText(oversizedNotes(notes));
+    }
+    agentRequests += 1;
+    events.push({ kind: "agent", bytes: raw.length });
+    if (agentRequests > steps) return finalTextWithoutUsage("SPIRAL_DONE");
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: `read_${agentRequests}`, toolName: "read_file", input: { path: `big-${agentRequests}.txt` } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-spiral", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_AUTO_COMPACT_PERCENT: "20",
+    ...(process.env.SPIRAL_TRACE ? { FX_TRACE_LOG: process.env.SPIRAL_TRACE, FX_TRACE_SCOPES: "context_compaction" } : {}),
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  let passed = false;
+  try {
+    const stdout = join(root, "ask.stdout"), stderr = join(root, "ask.stderr");
+    const child = bunSpawnFx(["ask", "--json", "Read big-1.txt through big-40.txt, one per step."], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 240_000);
+    let exitCode: number;
+    try { exitCode = await child.exited; } finally { clearTimeout(timer); }
+    const answer = JSON.parse(readFileSync(stdout, "utf8"));
+    console.error(`[spiral] exit=${exitCode} error=${answer.error ?? "none"} steps=${answer.steps}`);
+    // For each compaction: the agent request before it and the one after it.
+    const rows: { before: number; after: number; nextStepCompacts: boolean }[] = [];
+    for (let i = 0; i < events.length; i++) {
+      if (events[i]!.kind !== "notes" || events[i - 1]?.kind !== "agent") continue;
+      let j = i;
+      while (events[j]?.kind === "notes") j++;
+      const after = events[j];
+      if (!after) continue;
+      rows.push({ before: events[i - 1]!.bytes, after: after.bytes, nextStepCompacts: events[j + 1]?.kind === "notes" });
+    }
+    const loops = rows.filter((row) => row.after >= row.before && row.nextStepCompacts).length;
+    console.error(`[spiral] agent_requests=${agentRequests} notes_requests=${notes} compactions=${rows.length} non_shrinking=${rows.filter((row) => row.after >= row.before).length} one_step_after_non_shrinking=${loops}`);
+    console.error(`[spiral] sequence=${events.map((event) => event.kind === "agent" ? "A" : "N").join("")}`);
+    console.error(`[spiral] before->after bytes: ${rows.map((row) => `${row.before}->${row.after}`).join(" ")}`);
+    const stderrText = readFileSync(stderr, "utf8");
+    console.error(`[spiral] stderr tail: ${stderrText.trim().split("\n").slice(-3).join(" | ")}`);
+    // No automatic compaction right after one that left the request no
+    // smaller, and at most three such compactions in the turn.
+    expect(loops).toBe(0);
+    expect(rows.filter((row) => row.after >= row.before).length).toBeLessThanOrEqual(3);
+    // The compacted notes here outgrow the window, so the turn cannot
+    // finish; it stops and says why instead of compacting again and again.
+    expect(exitCode).not.toBe(0);
+    expect(answer.error).toBe("ContextCapacityExceeded");
+    expect(`${JSON.stringify(answer.notices ?? [])}\n${stderrText}`).toContain("Compaction could not make room");
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else console.error(`spiral evidence retained: ${root}`);
+  }
+}, 300_000);
+
+// While automatic compaction is held after one that made no progress, a
+// request the provider refuses as too long still compacts at once: overflow
+// recovery is never held (`tests/tla/compaction/CompactionHold.tla`
+// ForcedRuns).
+test("a request refused as too long while automatic compaction is held still compacts", async () => {
+  const root = mkdtempSync(join(tmpdir(), "fx-hold-overflow-")), home = join(root, "home"), cwd = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+  mkdirSync(cwd, { mode: 0o700 });
+  const model = "fixture/compaction";
+  writeFileSync(join(home, ".fx/settings.json"), JSON.stringify({ model, auto_upgrade: false }), { mode: 0o600 });
+  const steps = 40;
+  for (let n = 1; n <= steps; n++) writeFileSync(join(cwd, `big-${n}.txt`), Array.from({ length: 300 }, (_, line) => `file ${n} line ${line}: data the step reads.\n`).join(""));
+  const trace = join(root, "trace.log");
+  const events: ("agent" | "notes" | "refused")[] = [];
+  let agentRequests = 0, notes = 0, refused = false;
+  const gateway = startDynamicFakeGateway((raw: string) => {
+    const request = JSON.parse(raw);
+    if (lastUserText(request).includes("Write the compaction notes") || lastUserText(request).includes("Your notes")) {
+      notes += 1;
+      events.push("notes");
+      return fakeGatewayFinalText(oversizedNotes(notes));
+    }
+    // fx traces the hold before it sends the held request.
+    if (!refused && existsSync(trace) && readFileSync(trace, "utf8").includes("automatic compaction held")) {
+      refused = true;
+      events.push("refused");
+      return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "This model's maximum context length is 128000 tokens. The request exceeds the context window." } }, { status: 400 });
+    }
+    agentRequests += 1;
+    events.push("agent");
+    if (agentRequests > steps) return finalTextWithoutUsage("HOLD_DONE");
+    return fakeGatewaySse([
+      { type: "tool-call", toolCallId: `read_${agentRequests}`, toolName: "read_file", input: { path: `big-${agentRequests}.txt` } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  }, { models: [{ id: model, type: "language", tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }] });
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
+    AI_GATEWAY_API_KEY: "synthetic-hold", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
+    FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_AUTO_COMPACT_PERCENT: "20",
+    FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "context_compaction",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+  };
+  let passed = false;
+  try {
+    const stdout = join(root, "ask.stdout"), stderr = join(root, "ask.stderr");
+    const child = bunSpawnFx(["ask", "--json", "Read big-1.txt through big-40.txt, one per step."], { cwd, env, stdin: "ignore", stdout: Bun.file(stdout), stderr: Bun.file(stderr) });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 240_000);
+    try { await child.exited; } finally { clearTimeout(timer); }
+    const traced = readFileSync(trace, "utf8");
+    console.error(`[hold-overflow] sequence=${events.map((event) => event === "agent" ? "A" : event === "notes" ? "N" : "R").join("")}`);
+    for (const line of traced.split("\n").filter((text) => /automatic compaction|turn stopped|decision=compact/.test(text))) console.error(`[hold-overflow] ${line.replace(/^.*?context_compaction\S*\s*/, "").slice(0, 160)}`);
+    expect(refused).toBe(true);
+    // The refused request is followed by a compaction, not by a stop or a
+    // plain resend.
+    expect(events[events.indexOf("refused") + 1]).toBe("notes");
+    const held = traced.indexOf("automatic compaction held");
+    const recovery = traced.indexOf("decision=compact overflow=true", held);
+    expect(traced).toContain("compaction runs while automatic compaction is held overflow=true");
+    expect(held).toBeGreaterThan(-1);
+    expect(recovery).toBeGreaterThan(held);
+    passed = true;
+  } finally {
+    gateway.stop();
+    if (passed) rmSync(root, { recursive: true, force: true });
+    else console.error(`hold-overflow evidence retained: ${root}`);
+  }
+}, 300_000);
