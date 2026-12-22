@@ -1608,6 +1608,7 @@ test "compatible growth beyond one frame retains exact semantic debt" {
     var runtime = TranscriptRuntime{
         .layout = transcriptTestLayout(20, 8, 4),
         .owned_top_row = 1,
+        .inline_burst_defer_bytes = std.math.maxInt(usize),
     };
     defer runtime.deinit(alloc);
     try installStableAnchorForTest(
@@ -1739,6 +1740,7 @@ test "oversized compatible growth materializes only each accepted projection" {
         .stdout_file = sink,
         .layout = transcriptTestLayout(20, 8, 4),
         .owned_top_row = 1,
+        .inline_burst_defer_bytes = std.math.maxInt(usize),
     };
     defer runtime.deinit(alloc);
     try runtime.enableShadowVt(alloc);
@@ -2009,6 +2011,7 @@ test "staged soft-wrapped presentation resumes across committed projections" {
         .stdout_file = sink,
         .layout = transcriptTestLayout(cols, 8, 4),
         .owned_top_row = 1,
+        .inline_burst_defer_bytes = std.math.maxInt(usize),
     };
     defer runtime.deinit(alloc);
     try runtime.enableShadowVt(alloc);
