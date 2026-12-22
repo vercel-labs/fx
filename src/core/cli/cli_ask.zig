@@ -992,6 +992,10 @@ const AskContext = struct {
     response_restart_pending: bool = false,
     raw_trailing_newlines: u8 = 0,
     raw_has_output: bool = false,
+    /// Trailing blank lines buffered after the last emitted `\n` in `.raw`
+    /// mode so normal replies stream line-by-line byte-identically while a
+    /// restart drops excess blank rows before the notice.
+    raw_pending_blank_tail: std.ArrayList(u8) = .empty,
     /// The answer on stdout was written last and did not end its line. A
     /// pipe can merge stdout and stderr, so runtime text on stderr starts a
     /// line of its own then. Atomic: tool progress, command output, and the
@@ -1144,6 +1148,7 @@ const AskContext = struct {
             self.alloc.free(path);
         }
         self.assistant_output.deinit(self.alloc);
+        self.raw_pending_blank_tail.deinit(self.alloc);
         self.final_output.deinit(self.alloc);
         for (self.held_command_output.items) |*held| held.deinit(self.alloc);
         self.held_command_output.deinit(self.alloc);
@@ -3042,6 +3047,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // shows ends, and the rows the run pushed meanwhile are drawn below it.
     ctx.endMcpCalls();
     if (ctx.presenter) |value| try value.finish();
+    if (ctx.output_mode == .raw) try flushRawBlankTail(&ctx);
     if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
         try flushUnclosedStreamToolEnds(&ctx, .failed, null);
     }
@@ -4772,7 +4778,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             ctx.response_has_model_output_start = ctx.has_model_output;
         },
         .assistant_restarted => |text| switch (ctx.output_mode) {
-            .raw => try writeRawAssistantBytes(ctx, text),
+            .raw => try writeRawRestartNotice(ctx, text),
             .json, .stream_events => {
                 ctx.response_restart_pending = true;
                 if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
@@ -4782,7 +4788,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
                 if (ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
                 try writeSeparateStderr(ctx, text);
             },
-            .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
+            .terminal, .terminal_no_color => try ctx.presenter.?.pushRestartNotice(text),
         },
         .assistant_source => |text| switch (ctx.output_mode) {
             .raw, .json, .stream_events => try pushRawAssistantText(ctx, text),
@@ -4853,9 +4859,52 @@ fn trailingLineBreaks(text: []const u8) struct { count: u8, only: bool } {
     };
 }
 
+fn flushRawBlankTail(ctx: *AskContext) !void {
+    if (ctx.raw_pending_blank_tail.items.len == 0) return;
+    const pending = try ctx.raw_pending_blank_tail.toOwnedSlice(ctx.alloc);
+    defer ctx.alloc.free(pending);
+    try writeRawAssistantBytes(ctx, pending);
+}
+
+fn writeRawRestartNotice(ctx: *AskContext, text: []const u8) !void {
+    ctx.raw_pending_blank_tail.clearRetainingCapacity();
+    const trimmed = std.mem.trim(u8, text, "\r\n");
+    if (trimmed.len == 0) return;
+    const leading = "\n\n"[@min(2, @as(usize, ctx.raw_trailing_newlines))..];
+    if (leading.len > 0) try writeRawAssistantBytes(ctx, leading);
+    try writeRawAssistantBytes(ctx, trimmed);
+    try writeRawAssistantBytes(ctx, "\n\n");
+}
+
+fn writeRawAssistantTextBuffered(ctx: *AskContext, text: []const u8) !void {
+    const trimmed_end = std.mem.trimEnd(u8, text, " \t\r\n");
+    if (trimmed_end.len == 0) {
+        if (ctx.raw_trailing_newlines > 0) {
+            try ctx.raw_pending_blank_tail.appendSlice(ctx.alloc, text);
+            return;
+        }
+        if (std.mem.findScalar(u8, text, '\n')) |nl| {
+            try writeRawAssistantBytes(ctx, text[0 .. nl + 1]);
+            try ctx.raw_pending_blank_tail.appendSlice(ctx.alloc, text[nl + 1 ..]);
+            return;
+        }
+        return writeRawAssistantBytes(ctx, text);
+    }
+    try flushRawBlankTail(ctx);
+    const tail = text[trimmed_end.len..];
+    if (std.mem.findScalar(u8, tail, '\n')) |nl| {
+        const split = trimmed_end.len + nl + 1;
+        try writeRawAssistantBytes(ctx, text[0..split]);
+        try ctx.raw_pending_blank_tail.appendSlice(ctx.alloc, text[split..]);
+        return;
+    }
+    try writeRawAssistantBytes(ctx, text);
+}
+
 fn pushRawAssistantText(ctx: *AskContext, text: []const u8) !void {
     if (text.len == 0) return;
     if (ctx.raw_boundary_pending and ctx.raw_has_output) {
+        if (ctx.output_mode == .raw) try flushRawBlankTail(ctx);
         // A blank line between the two answers, counting the line breaks the
         // last text ended with and the ones the new text starts with. Line
         // breaks alone go out as they are and count for the text after them.
@@ -4866,6 +4915,7 @@ fn pushRawAssistantText(ctx: *AskContext, text: []const u8) !void {
         try writeRawAssistantBytes(ctx, "\n\n"[breaks..]);
     }
     ctx.raw_boundary_pending = false;
+    if (ctx.output_mode == .raw) return writeRawAssistantTextBuffered(ctx, text);
     try writeRawAssistantBytes(ctx, text);
 }
 
@@ -4925,6 +4975,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
         // The other modes show a status from `onCommandStatus`.
         .command_status => {},
         .turn_finished => {
+            if (ctx.output_mode == .raw) try flushRawBlankTail(ctx);
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .cancelled, null);
             }
@@ -5483,6 +5534,12 @@ fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u
         try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
     defer ctx.alloc.free(message);
     var breaks_line = false;
+    if (ctx.output_mode == .raw) {
+        flushRawBlankTail(ctx) catch |err| {
+            debug_trace.logf("cli_ask", "flush raw blank tail before http error failed err={s}", .{@errorName(err)});
+            if (err == error.TerminalHungUp) ctx.output_terminal_hung_up.store(true, .release);
+        };
+    }
     if (ctx.presenter) |presenter| {
         breaks_line = !presenter.finished;
         presenter.finish() catch |err| {
@@ -15734,4 +15791,66 @@ test "fx ask reads the fx login from the store once, and every later read still 
     // The login store's index answers that no login is left, so the read
     // asks the Keychain nothing.
     try std.testing.expectEqual(reads_before_logout_read, keychain.load_calls);
+}
+
+test "restart notice: piped raw stdout collapses 3+ trailing newlines and whitespace lines to one blank row" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        chunks: []const []const u8,
+        notice: []const u8,
+    }{
+        .{ .name = "3 trailing newlines", .chunks = &.{"A040 line text\n\n\n"}, .notice = "↻ Restarted the answer\n\n" },
+        .{ .name = "4 trailing newlines", .chunks = &.{"A040 line text\n\n\n\n"}, .notice = "↻ Restarted the answer\n\n" },
+        .{ .name = "split 4 trailing newlines", .chunks = &.{ "A040 line text", "\n", "\n\n", "\n" }, .notice = "↻ Restarted the answer\n\n" },
+        .{ .name = "whitespace line + nl", .chunks = &.{"A040 line text\n   \n"}, .notice = "↻ Restarted the answer\n\n" },
+        .{ .name = "whitespace line no nl", .chunks = &.{"A040 line text\n   "}, .notice = "\n↻ Restarted the answer\n\n" },
+        .{ .name = "0 trailing newlines", .chunks = &.{"A040 line text"}, .notice = "\n\n↻ Restarted the answer\n\n" },
+        .{ .name = "1 trailing newline", .chunks = &.{"A040 line text\n"}, .notice = "\n↻ Restarted the answer\n\n" },
+        .{ .name = "2 trailing newlines", .chunks = &.{"A040 line text\n\n"}, .notice = "↻ Restarted the answer\n\n" },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("failed raw piped N2 case: {s}\n", .{case.name});
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        try pushText(&ctx, .assistant_started);
+        for (case.chunks) |chunk| try pushText(&ctx, .{ .assistant_source = chunk });
+        try pushText(&ctx, .{ .assistant_restarted = case.notice });
+        try pushText(&ctx, .assistant_started);
+        try pushText(&ctx, .{ .assistant_source = "Z001 line text\n" });
+        try pushToolLifecycle(&ctx, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+
+        try std.testing.expectEqualStrings(
+            "A040 line text\n\n↻ Restarted the answer\n\nZ001 line text\n",
+            stdout_capture.bytes.items,
+        );
+    }
+
+    // Normal non-restarted reply keeps interior and trailing blank lines byte-identical.
+    {
+        var stdout_capture = TestCapture{};
+        defer stdout_capture.deinit(alloc);
+        var stderr_capture = TestCapture{};
+        defer stderr_capture.deinit(alloc);
+
+        var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+        defer ctx.deinit();
+        ctx.output_mode = .raw;
+
+        try pushText(&ctx, .assistant_started);
+        try pushText(&ctx, .{ .assistant_source = "A001\n\n\n\n" });
+        try pushText(&ctx, .{ .assistant_source = "   indented\n" });
+        try pushText(&ctx, .{ .assistant_source = "\n\n" });
+        try pushToolLifecycle(&ctx, .{ .turn_finished = .{ .turn_id = 1, .outcome = .completed } });
+
+        try std.testing.expectEqualStrings("A001\n\n\n\n   indented\n\n\n", stdout_capture.bytes.items);
+    }
 }

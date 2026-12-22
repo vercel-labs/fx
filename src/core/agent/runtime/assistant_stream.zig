@@ -199,6 +199,10 @@ pub const StreamChunkContext = struct {
     saw_visible_text_after_tool_start: bool = false,
     last_byte_was_newline: bool = false,
     trailing_newline_count: u8 = 0,
+    /// Trailing line breaks ignoring horizontal whitespace (`' '`, `'\t'`,
+    /// `'\r'`), capped at 2, so whitespace-only trailing lines still count as
+    /// rendered blank rows when spacing a restart notice.
+    trailing_blank_breaks: u8 = 0,
     first_model_output_at_ms: ?i64 = null,
     workspace_root: []const u8 = "",
     file_links: assistant_presentation.FileTargets = .{},
@@ -245,6 +249,15 @@ pub const StreamChunkContext = struct {
         if (text.len > 0 and self.saw_tool_start) {
             self.saw_visible_text_after_tool_start = true;
         }
+        if (text.len > 0) {
+            const non_ws = std.mem.trimEnd(u8, text, " \t\r\n");
+            const blank_breaks = lineBreaksIn(text[non_ws.len..]);
+            if (non_ws.len == 0) {
+                self.trailing_blank_breaks = @intCast(@min(2, self.trailing_blank_breaks + blank_breaks));
+            } else {
+                self.trailing_blank_breaks = @intCast(@min(2, blank_breaks));
+            }
+        }
         // A `\r\n` counts as one line break, and line breaks alone, such as
         // a `\r` and a `\n` in chunks of their own, add to the ones before.
         const rest = std.mem.trimEnd(u8, text, "\r\n");
@@ -271,6 +284,7 @@ pub const StreamChunkContext = struct {
         }
         self.last_byte_was_newline = true;
         self.trailing_newline_count = 1;
+        self.trailing_blank_breaks = 1;
     }
 
     pub fn deinit(self: *StreamChunkContext) void {
@@ -324,7 +338,7 @@ pub const StreamChunkContext = struct {
         if (self.raw_text.items.len > 0) {
             try flushAssistantStream(self);
             const restarted_notice = "\n\n↻ Restarted the answer\n\n";
-            const leading_newlines: usize = @min(self.trailing_newline_count, 2);
+            const leading_newlines: usize = @min(self.trailing_blank_breaks, 2);
             try self.hooks.push_text(self.hooks.ctx, .{
                 .assistant_restarted = restarted_notice[leading_newlines..],
             });
@@ -344,6 +358,7 @@ pub const StreamChunkContext = struct {
         self.response_started = false;
         self.last_byte_was_newline = false;
         self.trailing_newline_count = 0;
+        self.trailing_blank_breaks = 0;
         self.response_language_accepted = false;
         self.response_language_next_probe_bytes = 5;
         self.saw_tool_start = false;
@@ -404,6 +419,7 @@ pub const StreamChunkContext = struct {
         self.paragraph_break_pending = false;
         self.last_byte_was_newline = false;
         self.trailing_newline_count = 0;
+        self.trailing_blank_breaks = 0;
         self.response_language_next_probe_bytes = 5;
         self.resetStagedPresentation();
         finishAssistantTail(self) catch |err| {
@@ -3963,6 +3979,78 @@ test "recordTextOutput counts a CRLF as one line break, also when it comes in pi
         for (case.chunks) |chunk| stream_ctx.recordTextOutput(chunk);
         try std.testing.expectEqual(case.count, stream_ctx.trailing_newline_count);
         try std.testing.expectEqual(case.ended, stream_ctx.last_byte_was_newline);
+    }
+}
+
+test "restart notice: whitespace-only trailing line keeps one blank row on raw and restored paths" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        chunks: []const []const u8,
+        expected_notice: []const u8,
+    }{
+        .{
+            .name = "whitespace-only line with newline",
+            .chunks = &.{"P040 line text\n   \n"},
+            .expected_notice = "↻ Restarted the answer\n\n",
+        },
+        .{
+            .name = "split whitespace-only line with newline",
+            .chunks = &.{ "P040 line text\n", "   ", "\n" },
+            .expected_notice = "↻ Restarted the answer\n\n",
+        },
+        .{
+            .name = "trailing space after newline without final newline",
+            .chunks = &.{"P040 line text\n "},
+            .expected_notice = "\n↻ Restarted the answer\n\n",
+        },
+        .{
+            .name = "trailing space on non-blank line without newline",
+            .chunks = &.{"P040 line text "},
+            .expected_notice = "\n\n↻ Restarted the answer\n\n",
+        },
+        .{
+            .name = "3 trailing newlines",
+            .chunks = &.{"P040 line text\n\n\n"},
+            .expected_notice = "↻ Restarted the answer\n\n",
+        },
+    };
+
+    for (cases) |case| {
+        // Source-only path (piped `fx ask` text output).
+        {
+            errdefer std.debug.print("failed raw N2 case: {s}\n", .{case.name});
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            hook_set.render_assistant_text = false;
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            for (case.chunks) |chunk| try streamAssistantChunk(&stream_ctx, chunk);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqual(@as(usize, 1), capture.text_spans.items.len);
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[0]);
+        }
+
+        // Restored checkpoint path.
+        {
+            errdefer std.debug.print("failed restored N2 case: {s}\n", .{case.name});
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(alloc);
+            for (case.chunks) |chunk| try joined.appendSlice(alloc, chunk);
+
+            var capture = StreamCapture{};
+            defer capture.deinit(alloc);
+            var hook_set = capture.hooks();
+            var stream_ctx = StreamChunkContext{ .hooks = &hook_set, .turn_id = 1, .alloc = alloc };
+            defer stream_ctx.deinit();
+
+            try stream_ctx.restoreRecoverySource(joined.items, true);
+            try stream_ctx.beginRecoveryAttempt();
+            try std.testing.expectEqual(@as(usize, 1), capture.text_spans.items.len);
+            try std.testing.expectEqualStrings(case.expected_notice, capture.text_spans.items[0]);
+        }
     }
 }
 

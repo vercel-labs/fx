@@ -595,7 +595,9 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
+const PACER_DEFERRED = "[pacer] finish_deferred";
 const PACER_FINISH = "[pacer] finish_fired";
+const PACER_REVEAL = "[pacer] reveal";
 const STATUS_SETTLED = "[program_status] report activity=settled";
 const SUBAGENT_CLEARED = /\[program_status\] subagent report agent=\S+ activity=cleared/;
 
@@ -603,11 +605,11 @@ test.skipIf(!tmuxAvailable())(
   "viewing an idle subagent holds the turn-end sound and the terminal's done until its hidden instance has shown its reply",
   async () => {
     const alpha = heldReply();
-    const mainReply = heldReply();
+    const mainPart1 = heldReply();
+    const mainPart2 = heldReply();
     let mainAsked!: () => void;
     const mainAskedAgain = new Promise<void>((done) => (mainAsked = done));
-    // Long enough that the hidden instance paces it out over several frames.
-    const longReply = `MAIN_SAW_ALPHA ${"word ".repeat(400)}`;
+    const longReply = `${"word ".repeat(400)}MAIN_SAW_ALPHA_END`;
     await withSubagentRun(async (body) => {
       if (!isMainRequest(body)) {
         await alpha.promise;
@@ -617,8 +619,21 @@ test.skipIf(!tmuxAvailable())(
       if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
       if (latest.includes("ALPHA_DONE")) {
         mainAsked();
-        await mainReply.promise;
-        return sseText(`main_alpha_${body.length}`, longReply);
+        const id = `main_alpha_${body.length}`;
+        return new Response(new ReadableStream({
+          async start(controller) {
+            const enc = new TextEncoder();
+            const send = (payload: unknown) =>
+              controller.enqueue(enc.encode(`data: ${JSON.stringify(payload)}\n\n`));
+            await mainPart1.promise;
+            send({ type: "text-delta", id, delta: "MAIN_SAW_ALPHA_PART1 " });
+            await mainPart2.promise;
+            send({ type: "text-delta", id, delta: longReply });
+            send({ type: "finish", finishReason: { unified: "stop", raw: "stop" } });
+            controller.enqueue(enc.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }), { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
       }
       if (!body.includes('"main_alpha"')) return sseToolCalls([messageSubagent("main_alpha", "alpha", "ALPHA_TASK")]);
       return sseText(`main_wait_${body.length}`, "MAIN_WAITING");
@@ -631,17 +646,32 @@ test.skipIf(!tmuxAvailable())(
       // Alpha is done and main's reply is on its way: the person looks at alpha.
       await showAgent(session, "alpha");
       const offset = trace().length;
-      mainReply.release();
+      mainPart1.release();
+      const midStream = await waitForTraceText(trace, (value) => value.slice(offset).includes(PACER_REVEAL));
+      // While the hidden instance is still streaming, neither cue fires.
+      expect(midStream.slice(offset)).not.toContain(TURN_END_SOUND);
+      expect(midStream.slice(offset)).not.toContain(STATUS_SETTLED);
+      mainPart2.release();
       const ended = await waitForTraceText(trace, (value) => {
         const since = value.slice(offset);
-        return since.includes(TURN_END_SOUND) && since.includes(STATUS_SETTLED) && since.includes(PACER_FINISH);
+        const deferredDone = !since.includes(PACER_DEFERRED) || since.includes(PACER_FINISH);
+        return since.includes(TURN_END_SOUND) && since.includes(STATUS_SETTLED) && deferredDone;
       });
       const since = ended.slice(offset);
-      // Main's reply has been shown in full before the run counts as done.
-      expect(since.indexOf(PACER_FINISH)).toBeLessThan(since.indexOf(TURN_END_SOUND));
-      expect(since.indexOf(PACER_FINISH)).toBeLessThan(since.indexOf(STATUS_SETTLED));
+      // Every revealed chunk of main's reply (and its deferred finish, when the
+      // worker's finish arrived before the pacer drained) lands before the run
+      // counts as done.
+      const lastReveal = since.lastIndexOf(PACER_REVEAL);
+      expect(lastReveal).toBeGreaterThanOrEqual(0);
+      expect(lastReveal).toBeLessThan(since.indexOf(TURN_END_SOUND));
+      expect(lastReveal).toBeLessThan(since.indexOf(STATUS_SETTLED));
+      if (since.includes(PACER_DEFERRED)) {
+        expect(since.indexOf(PACER_FINISH)).toBeLessThan(since.indexOf(TURN_END_SOUND));
+        expect(since.indexOf(PACER_FINISH)).toBeLessThan(since.indexOf(STATUS_SETTLED));
+      }
       expect(traceLines(since, STATUS_SETTLED).every((line) => line.includes("settled=done"))).toBe(true);
       await showAgent(session, "main");
+      await session.waitForText("MAIN_SAW_ALPHA_END", TIMEOUT);
       const final = await endOneMoreTurn(session, trace);
       // One sound for the run with the subagent, one for the turn after it.
       expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
