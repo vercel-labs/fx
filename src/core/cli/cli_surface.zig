@@ -5580,7 +5580,7 @@ fn modelDetails(
         } else null;
         const capabilities = model_capabilities.mergeCapabilities(
             bundle.fallbackModelCapabilities(id),
-            if (entry) |found| model_catalog_metadata.fromCatalogEntryForProvider(provider, found) else null,
+            if (entry) |found| model_catalog_metadata.fromCatalogEntry(found) else null,
         );
         detail.* = .{
             .name = if (entry) |found| found.name else null,

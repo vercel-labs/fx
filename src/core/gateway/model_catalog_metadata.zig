@@ -1,6 +1,5 @@
 const std = @import("std");
 const model_capabilities = @import("../config/model_capabilities.zig");
-const model_provider = @import("../config/model_provider.zig");
 const model_catalog = @import("model_catalog.zig");
 const types = @import("../shared/types.zig");
 
@@ -9,20 +8,6 @@ fn optionalPositiveU32(value: u32) ?u32 {
 }
 
 pub fn fromCatalogEntry(entry: model_catalog.ModelCatalogEntry) model_capabilities.GatewayMetadata {
-    return fromCatalogEntryForProvider(null, entry);
-}
-
-/// Reads catalog capability metadata for `provider`, applying provider-scoped
-/// output-limit rules when `provider` is known without rewriting the cached
-/// `ModelCatalogEntry`.
-pub fn fromCatalogEntryForProvider(
-    provider: ?model_provider.ProviderId,
-    entry: model_catalog.ModelCatalogEntry,
-) model_capabilities.GatewayMetadata {
-    const max_tokens = if (provider) |id|
-        model_capabilities.catalogOutputTokens(id, entry.id, entry.context_window, entry.max_tokens)
-    else
-        entry.max_tokens;
     return .{
         .supports_reasoning = entry.has_reasoning,
         .reasoning_efforts = .fromSlice(entry.reasoning_efforts.items),
@@ -36,7 +21,7 @@ pub fn fromCatalogEntryForProvider(
         .supports_explicit_caching = entry.has_explicit_caching,
         .supports_implicit_caching = entry.has_implicit_caching,
         .context_window = optionalPositiveU32(entry.context_window),
-        .max_output_tokens = optionalPositiveU32(max_tokens),
+        .max_output_tokens = optionalPositiveU32(entry.max_tokens),
     };
 }
 
@@ -78,27 +63,4 @@ test "fromCatalogEntry preserves catalog capability metadata" {
     });
     try std.testing.expectEqual(@as(?u32, null), unknown_limits.context_window);
     try std.testing.expectEqual(@as(?u32, null), unknown_limits.max_output_tokens);
-}
-
-test "fromCatalogEntryForProvider applies the scoped long-decode bound only on gateway without mutating the entry" {
-    const neon: model_catalog.ModelCatalogEntry = .{
-        .id = @constCast("google/gemini-4-neon"),
-        .model_type = @constCast("language"),
-        .context_window = 1_000_000,
-        .max_tokens = 1_000_000,
-    };
-    try std.testing.expectEqual(@as(?u32, 1_000_000), fromCatalogEntry(neon).max_output_tokens);
-    try std.testing.expectEqual(@as(?u32, 125_000), fromCatalogEntryForProvider(.gateway, neon).max_output_tokens);
-    try std.testing.expectEqual(@as(?u32, 1_000_000), fromCatalogEntryForProvider(.google, neon).max_output_tokens);
-    try std.testing.expectEqual(@as(?u32, 1_000_000), fromCatalogEntryForProvider(.{ .configured = .{ .len = 0 } }, neon).max_output_tokens);
-    try std.testing.expectEqual(@as(u32, 1_000_000), neon.max_tokens);
-
-    const other: model_catalog.ModelCatalogEntry = .{
-        .id = @constCast("amazon/nova-2-lite"),
-        .model_type = @constCast("language"),
-        .context_window = 1_000_000,
-        .max_tokens = 1_000_000,
-    };
-    try std.testing.expectEqual(@as(?u32, 1_000_000), fromCatalogEntryForProvider(.gateway, other).max_output_tokens);
-    try std.testing.expectEqual(@as(?u32, 65_536), model_capabilities.requestOutputTokens(model_capabilities.mergeCapabilities(.{}, fromCatalogEntryForProvider(.gateway, other))));
 }

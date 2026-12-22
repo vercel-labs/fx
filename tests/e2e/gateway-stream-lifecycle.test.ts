@@ -14947,6 +14947,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   test("full-window gateway catalog raises maxOutputTokens to 125000 only for verified Gemini 4 models", async () => {
     const cases = [
       { label: "neon-full", id: "google/gemini-4-neon", context_window: 1_000_000, max_tokens: 1_000_000, expected: 125_000 },
+      { label: "neon-zero-window", id: "google/gemini-4-neon", context_window: 0, max_tokens: 1_000_000, expected: 125_000 },
+      { label: "neon-mib", id: "google/gemini-4-neon", context_window: 1_048_576, max_tokens: 1_048_576, expected: 125_000 },
+      { label: "neon-600k", id: "google/gemini-4-neon", context_window: 600_000, max_tokens: 600_000, expected: 65_536 },
+      { label: "neon-explicit-65k", id: "google/gemini-4-neon", context_window: 1_000_000, max_tokens: 65_536, expected: 65_536 },
       { label: "nova-full", id: "amazon/nova-2-lite", context_window: 1_000_000, max_tokens: 1_000_000, expected: 65_536 },
       { label: "neon-explicit", id: "google/gemini-4-neon", context_window: 1_000_000, max_tokens: 60_000, expected: 60_000 },
       { label: "neon-small", id: "google/gemini-4-neon", context_window: 100_000, max_tokens: 100_000, expected: 12_500 },
@@ -14967,10 +14971,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
             timeoutMs: 30_000,
           },
         );
-        expect(result.code).toBe(0);
+        expect(result.code, `${entry.label}: ${result.stderr}`).toBe(0);
         expect(gateway.requests).toHaveLength(1);
         const body = JSON.parse(gateway.requests[0]!.body) as { maxOutputTokens?: number };
-        expect(body.maxOutputTokens).toBe(entry.expected);
+        expect(body.maxOutputTokens, entry.label).toBe(entry.expected);
         if (entry.label === "neon-full") {
           const trace = readFileSync(tracePath, "utf8");
           expect(trace).toContain("usable_tokens=875000");
@@ -14981,7 +14985,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         rmSync(root.root, { recursive: true, force: true });
       }
     }
-  }, 60_000);
+  }, 120_000);
 
   // fx ask without --json, as a pipe or a file gets it: stdout and stderr
   // apart, or on one file in the order fx wrote them, as `2>&1` gives them.

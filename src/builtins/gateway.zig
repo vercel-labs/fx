@@ -4551,7 +4551,6 @@ test "gateway catalog preserves full-window max_tokens and requestOutputTokens b
         \\{"object":"list","data":[
         \\  {"id":"google/gemini-4-neon","type":"language","context_window":1000000,"max_tokens":1000000},
         \\  {"id":"google/gemini-4-hydrogen","type":"language","context_window":1000000,"max_tokens":1000000},
-        \\  {"id":"amazon/nova-2-lite","type":"language","context_window":1000000,"max_tokens":1000000},
         \\  {"id":"provider/listed-limit","type":"language","context_window":1000000,"max_tokens":64000}
         \\]}
     ;
@@ -4559,25 +4558,21 @@ test "gateway catalog preserves full-window max_tokens and requestOutputTokens b
     var catalog = try parseSortedModelCatalog(std.testing.allocator, json_text);
     defer freeModelCatalog(std.testing.allocator, &catalog);
 
-    const model_catalog_metadata = @import("../core/gateway/model_catalog_metadata.zig");
-    const Case = struct { id: []const u8, max_tokens: u32, raw_request: ?u32, gateway_request: ?u32 };
+    const Case = struct { id: []const u8, max_tokens: u32, request: ?u32 };
     const cases = [_]Case{
-        .{ .id = "google/gemini-4-neon", .max_tokens = 1_000_000, .raw_request = 65_536, .gateway_request = 125_000 },
-        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 1_000_000, .raw_request = 65_536, .gateway_request = 125_000 },
-        .{ .id = "amazon/nova-2-lite", .max_tokens = 1_000_000, .raw_request = 65_536, .gateway_request = 65_536 },
-        .{ .id = "provider/listed-limit", .max_tokens = 64_000, .raw_request = 64_000, .gateway_request = 64_000 },
+        .{ .id = "google/gemini-4-neon", .max_tokens = 1_000_000, .request = 65_536 },
+        .{ .id = "google/gemini-4-hydrogen", .max_tokens = 1_000_000, .request = 65_536 },
+        .{ .id = "provider/listed-limit", .max_tokens = 64_000, .request = 64_000 },
     };
     for (cases) |case| {
         const entry = for (catalog.items) |item| {
             if (std.mem.eql(u8, item.id, case.id)) break item;
         } else return error.TestUnexpectedResult;
         try std.testing.expectEqual(case.max_tokens, entry.max_tokens);
-        try std.testing.expectEqual(case.raw_request, model_capabilities.requestOutputTokens(.{
+        try std.testing.expectEqual(case.request, model_capabilities.requestOutputTokens(.{
             .context_window = entry.context_window,
             .max_output_tokens = entry.max_tokens,
         }));
-        const metadata = model_catalog_metadata.fromCatalogEntryForProvider(.gateway, entry);
-        try std.testing.expectEqual(case.gateway_request, model_capabilities.requestOutputTokens(model_capabilities.mergeCapabilities(.{}, metadata)));
     }
 }
 

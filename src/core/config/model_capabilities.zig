@@ -206,6 +206,13 @@ pub const Capabilities = struct {
     supports_web_search: bool = false,
     supports_explicit_caching: bool = false,
     supports_implicit_caching: bool = false,
+    /// True for AI Gateway models verified to accept the higher long-decode
+    /// full-window output bound when `max_output_tokens >= context_window` and
+    /// `context_window >= full_window_long_decode_min_context_tokens`. Set by
+    /// `vercel_model_policy.capabilitiesForModel`; `max_output_tokens` stays raw.
+    /// A future change rendering `requestOutputTokens` in `/model` must pass
+    /// `fallbackModelCapabilities` into `appendMenuItem` so this flag reaches it.
+    full_window_long_decode: bool = false,
     parallel_tool_calls: ?bool = null,
     context_window: ?u32 = null,
     max_output_tokens: ?u32 = null,
@@ -284,45 +291,9 @@ pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilit
 // A catalog output limit that fills the whole context window cannot bound a real request, and
 // omitting the limit lets some providers stop replies at a few thousand tokens.
 const full_window_output_tokens: u32 = 65_536;
-const full_window_long_decode_output_tokens: u32 = 128_000;
+const full_window_long_decode_output_tokens: u32 = 125_000;
+const full_window_long_decode_min_context_tokens: u32 = 1_000_000;
 const full_window_output_divisor: u32 = 8;
-
-/// AI Gateway lists `max_tokens == context_window` for these Gemini 4 models
-/// because Google's 1M cap uses long decode past 65,536 tokens. Gateway
-/// forwards `maxOutputTokens` without clamping, so only verified Google IDs
-/// receive the higher bound while their catalog entry remains full-window; any
-/// explicit catalog limit below `context_window` passes through unchanged.
-const gateway_long_decode_output_models = [_][]const u8{
-    "google/gemini-4-neon",
-    "google/gemini-4-neon-fast",
-    "google/gemini-4-hydrogen",
-    "google/gemini-4-carbon",
-    "google/gemini-4-argon",
-};
-
-fn isGatewayLongDecodeOutputModel(model: []const u8) bool {
-    for (gateway_long_decode_output_models) |candidate| {
-        if (std.mem.eql(u8, model, candidate)) return true;
-    }
-    return false;
-}
-
-/// Returns `max_tokens` after applying AI Gateway's scoped long-decode bound
-/// for verified models whose catalog limit fills the whole context window.
-/// Leaves the value unchanged off AI Gateway, when `context_window` is 0, or
-/// when `max_tokens` is strictly below `context_window`.
-pub fn catalogOutputTokens(
-    provider: model_provider.ProviderId,
-    model: []const u8,
-    context_window: u32,
-    max_tokens: u32,
-) u32 {
-    if (provider != .gateway) return max_tokens;
-    if (context_window == 0 or max_tokens < context_window) return max_tokens;
-    if (!isGatewayLongDecodeOutputModel(model)) return max_tokens;
-    const bounded = @min(full_window_long_decode_output_tokens, context_window / full_window_output_divisor);
-    return if (bounded > full_window_output_tokens) bounded else max_tokens;
-}
 
 /// The output limit for the one retry of a reply the provider cut short before
 /// any text, when the first request set no limit and the provider's default ran
@@ -419,7 +390,11 @@ pub fn requestOutputTokens(capabilities: Capabilities) ?u32 {
     const advertised = capabilities.max_output_tokens orelse return null;
     const window = capabilities.context_window orelse return advertised;
     if (advertised < window) return advertised;
-    return @min(full_window_output_tokens, window / full_window_output_divisor);
+    const cap = if (capabilities.full_window_long_decode and window >= full_window_long_decode_min_context_tokens)
+        full_window_long_decode_output_tokens
+    else
+        full_window_output_tokens;
+    return @min(cap, window / full_window_output_divisor);
 }
 
 test "request output limit bounds full-window catalog limits" {
@@ -452,51 +427,41 @@ test "full-window output fallback allows 65536 tokens while staying inside one e
     try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }));
 }
 
-test "catalogOutputTokens raises full-window limits only for verified AI Gateway Gemini 4 models" {
-    for (gateway_long_decode_output_models) |model| {
-        const at_1m = catalogOutputTokens(.gateway, model, 1_000_000, 1_000_000);
-        try std.testing.expectEqual(@as(u32, 125_000), at_1m);
-        try std.testing.expectEqual(@as(?u32, 125_000), requestOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = at_1m }));
-        try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = at_1m }));
+test "request output limit raises full-window bound to 125000 only with full_window_long_decode at or above 1M" {
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        expected: ?u32,
+    }{
+        // Default flag stays bounded at 65,536 even at 1M+.
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 1_048_576, .max_output_tokens = 1_048_576 }, .expected = 65_536 },
+        // Long-decode flag applies strictly at context_window >= 1,000,000 and stays capped at 125,000.
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 2_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 1_048_576, .max_output_tokens = 1_048_576, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = 2_000_000, .max_output_tokens = 2_000_000, .full_window_long_decode = true }, .expected = 125_000 },
+        .{ .capabilities = .{ .context_window = std.math.maxInt(u32), .max_output_tokens = std.math.maxInt(u32), .full_window_long_decode = true }, .expected = 125_000 },
+        // Below 1,000,000 keeps the standard 65,536 ceiling / window / 8 bound.
+        .{ .capabilities = .{ .context_window = 999_999, .max_output_tokens = 999_999, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 600_000, .max_output_tokens = 600_000, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 524_288, .max_output_tokens = 524_288, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 100_000, .max_output_tokens = 100_000, .full_window_long_decode = true }, .expected = 12_500 },
+        .{ .capabilities = .{ .context_window = 7, .max_output_tokens = 7, .full_window_long_decode = true }, .expected = 0 },
+        // Missing window or explicit limits below context_window pass through unchanged.
+        .{ .capabilities = .{ .context_window = null, .max_output_tokens = 1_000_000, .full_window_long_decode = true }, .expected = 1_000_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = null, .full_window_long_decode = true }, .expected = null },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 0, .full_window_long_decode = true }, .expected = 0 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 60_000, .full_window_long_decode = true }, .expected = 60_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 65_536, .full_window_long_decode = true }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 200_000, .full_window_long_decode = true }, .expected = 200_000 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 999_999, .full_window_long_decode = true }, .expected = 999_999 },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, requestOutputTokens(case.capabilities));
     }
-
-    const neon = "google/gemini-4-neon";
-    // Window-eighth scaling and ceiling boundaries.
-    try std.testing.expectEqual(@as(u32, 128_000), catalogOutputTokens(.gateway, neon, 1_048_576, 1_048_576));
-    try std.testing.expectEqual(@as(u32, 128_000), catalogOutputTokens(.gateway, neon, 2_000_000, 2_000_000));
-    try std.testing.expectEqual(@as(u32, 128_000), catalogOutputTokens(.gateway, neon, std.math.maxInt(u32), std.math.maxInt(u32)));
-    try std.testing.expectEqual(@as(u32, 125_000), catalogOutputTokens(.gateway, neon, 1_000_000, 2_000_000));
-    try std.testing.expectEqual(@as(u32, 75_000), catalogOutputTokens(.gateway, neon, 600_000, 600_000));
-    try std.testing.expectEqual(@as(u32, 65_537), catalogOutputTokens(.gateway, neon, 524_296, 524_296));
-    try std.testing.expectEqual(@as(u32, 524_288), catalogOutputTokens(.gateway, neon, 524_288, 524_288));
-    try std.testing.expectEqual(@as(u32, 100_000), catalogOutputTokens(.gateway, neon, 100_000, 100_000));
-    try std.testing.expectEqual(@as(u32, 7), catalogOutputTokens(.gateway, neon, 7, 7));
-    try std.testing.expectEqual(@as(u32, 1_000_000), catalogOutputTokens(.gateway, neon, 0, 1_000_000));
-
-    // Explicit catalog limits below context_window pass through unchanged.
-    for ([_]u32{ 0, 60_000, 65_536, 125_000, 200_000, 999_999 }) |listed| {
-        try std.testing.expectEqual(listed, catalogOutputTokens(.gateway, neon, 1_000_000, listed));
-    }
-
-    // Other providers stay unchanged even for the same model id.
-    for ([_]model_provider.ProviderId{ .google, .codex, .grok, .{ .configured = .{ .len = 0 } } }) |provider| {
-        try std.testing.expectEqual(@as(u32, 1_000_000), catalogOutputTokens(provider, neon, 1_000_000, 1_000_000));
-    }
-
-    // Unlisted, bare, mis-cased, or suffixed ids stay unchanged (65,536 via requestOutputTokens).
-    for ([_][]const u8{
-        "",
-        "amazon/nova-2-lite",
-        "stepfun/step-5-preview",
-        "deepseek/deepseek-v4-pro",
-        "google/gemini-3.5-flash",
-        "gemini-4-neon",
-        "google/gemini-4-neon-unknown",
-        "google/gemini-4-neon ",
-        "GOOGLE/GEMINI-4-NEON",
-    }) |model| {
-        try std.testing.expectEqual(@as(u32, 1_000_000), catalogOutputTokens(.gateway, model, 1_000_000, 1_000_000));
-    }
+    // Cut-reply retries without an advertised limit remain bounded at 65,536.
+    try std.testing.expectEqual(@as(?u32, 65_536), cutReplyOutputTokens(.{ .context_window = 1_000_000, .full_window_long_decode = true }));
+    try std.testing.expectEqual(@as(?u32, null), cutReplyOutputTokens(.{ .context_window = 1_000_000, .max_output_tokens = 1_000_000, .full_window_long_decode = true }));
 }
 
 /// Whether a model's levels can refuse `effort`. The default effort names no
