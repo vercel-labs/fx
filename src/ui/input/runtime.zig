@@ -812,12 +812,26 @@ pub const Runtime = struct {
         return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
     }
 
-    pub fn nextTerminalActionWakeMs(self: *const Runtime, now_ms: i64, timeout_ms: i64) ?i32 {
-        return self.terminal_action_decoder.nextFlushWakeMs(now_ms, timeout_ms);
+    pub fn nextTerminalActionWakeMs(
+        self: *const Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+    ) ?i32 {
+        return self.terminal_action_decoder.nextFlushWakeMsWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
     }
 
-    pub fn terminalActionFlushDue(self: *const Runtime, now_ms: i64, timeout_ms: i64) bool {
-        return self.terminal_action_decoder.flushDue(now_ms, timeout_ms);
+    pub fn terminalActionFlushDue(
+        self: *const Runtime,
+        now_ms: i64,
+        timeout_ms: i64,
+        paste_marker_no_idle_timeout: bool,
+    ) bool {
+        return self.terminal_action_decoder.flushDueWithPolicy(now_ms, timeout_ms, paste_marker_no_idle_timeout);
+    }
+
+    pub fn clearPasteMarkerNoIdleTimeout(self: *Runtime) void {
+        self.terminal_action_decoder.clearPasteMarkerNoIdleTimeout();
     }
 
     pub fn noteQuietInputFlushed(self: *Runtime) void {
@@ -836,12 +850,14 @@ pub const Runtime = struct {
         timeout_ms: i64,
         paste_active: bool,
         enter_orphan_control_string: bool,
+        paste_marker_no_idle_timeout: bool,
     ) input_action.TerminalInputIngress {
-        return self.terminal_action_decoder.flushWithOrphan(
+        return self.terminal_action_decoder.flushWithPolicy(
             now_ms,
             timeout_ms,
             paste_active,
             enter_orphan_control_string,
+            paste_marker_no_idle_timeout,
         );
     }
 
