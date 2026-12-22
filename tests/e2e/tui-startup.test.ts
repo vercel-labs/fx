@@ -2731,4 +2731,52 @@ describe.skipIf(SKIP_TMUX)("tui: exit cleanup and /model Ctrl+D", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "idle SIGTERM preserves the completed conversation on screen",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayFinalText("completed reply stays on screen"),
+      );
+      try {
+        session = await TmuxSession.create({
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("keep this turn");
+        await session.waitForReplyAndTurnEnd("completed reply stays on screen", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("keep this turn");
+        expect(finalPane).toContain("completed reply stays on screen");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
 });

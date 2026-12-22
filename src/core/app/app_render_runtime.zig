@@ -2593,10 +2593,6 @@ pub fn Runtime(comptime App: type) type {
                         &app.shell,
                     ),
                 }
-                app_lifecycle.notePrimaryCleanupRow(
-                    &app.shell,
-                    app.terminal.alternate_screen_owner != .none,
-                );
             } else if (paste_events_transition == .disable and result.bytes_written > 0) {
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
