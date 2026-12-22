@@ -16553,7 +16553,7 @@ test "askUnansweredApprovals leaves waiting requests unresolved when reload inte
         runtime: *Runtime,
         calls: usize = 0,
 
-        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!ApprovalVerdict {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             // Simulate ACP `reloadActiveSession` setting the reload flag and
@@ -16561,7 +16561,7 @@ test "askUnansweredApprovals leaves waiting requests unresolved when reload inte
             // check is blocked waiting on the client.
             self.runtime.beginInterruptingApprovalWaits();
             self.cancel.store(true, .seq_cst);
-            return "User denied permission.";
+            return .{ .deny = "User denied permission." };
         }
     };
     var cancel = std.atomic.Value(bool).init(false);
