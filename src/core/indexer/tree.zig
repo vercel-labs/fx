@@ -63,6 +63,10 @@ pub const Tree = struct {
     /// The entries were cut to the cap. The walk still read everything, so for
     /// unchanged stamps the cut is the same and the tree can be reused.
     cap_reached: bool,
+    /// The filtered walk reached `max_visited_files` before checking every file.
+    /// Only set when `file_filter` is active alongside `incomplete = true`, so
+    /// snapshots do not store it.
+    visit_limit_reached: bool = false,
     skipped_overlong: usize,
     skipped_names: []const []const u8,
     /// The entries left out because their name is in `skipped_names`,

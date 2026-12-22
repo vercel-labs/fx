@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const host_target = @import("../core/hosts/target.zig");
 const builtin_gateway = @import("gateway.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
@@ -43,9 +44,9 @@ pub const ToolSpec = tool_specs.ToolSpec;
 const path_description = "Relative to the workspace, or absolute.";
 
 const glob_files_description =
-    "Find files whose paths match a glob pattern. mode=count returns only the number of matches.";
+    "Find files (not directories) matching a glob pattern. Skips gitignored paths and skips hidden directories unless named. mode=count returns only the number of matches.";
 const grep_files_description =
-    "Search file contents for literal text (not a regex).";
+    "Search file contents for literal text (not a regex). Skips gitignored paths.";
 const read_file_description =
     "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
 // A reply that runs out of output tokens is cut off, and fx cannot run a call
@@ -76,7 +77,7 @@ comptime {
 const shell_base_description =
     "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. In zsh, quote globs meant for another program.";
 const shell_file_tools_sentence =
-    " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.";
+    " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
 const shell_description = shell_base_description ++
     " For an interactive program, run it with tty=true, then type into it with action=interact and chars." ++
@@ -105,7 +106,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact up to 300000 (default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -206,31 +207,31 @@ const packed_schemas = model_tool_schema.packMany(.{
         .additional_properties = false,
     },
     // Pack the runner supersets first so the plain variants deduplicate into their prefix.
-    .shell_runner = model_tool_schema.ObjectSchemaSpec{
+    .shell_runner = if (experiment_build.included and !host_target.is_wasm) model_tool_schema.ObjectSchemaSpec{
         .properties = &shell_runner_properties,
         .required = &.{"action"},
         .additional_properties = false,
-    },
+    } else model_tool_schema.ObjectSchemaSpec{},
     .shell = model_tool_schema.ObjectSchemaSpec{
-        .properties = shell_runner_properties[0..shell_properties.len],
+        .properties = &shell_properties,
         .required = &.{"action"},
         .additional_properties = false,
     },
-    .shell_process_only_runner = model_tool_schema.ObjectSchemaSpec{
+    .shell_process_only_runner = if (experiment_build.included and !host_target.is_wasm) model_tool_schema.ObjectSchemaSpec{
         .properties = &shell_process_runner_properties,
         .required = &.{"action"},
         .additional_properties = false,
-    },
+    } else model_tool_schema.ObjectSchemaSpec{},
     .shell_process_only = model_tool_schema.ObjectSchemaSpec{
-        .properties = shell_process_runner_properties[0..shell_process_properties.len],
+        .properties = &shell_process_properties,
         .required = &.{"action"},
         .additional_properties = false,
     },
-    .monitor = model_tool_schema.ObjectSchemaSpec{
+    .monitor = if (experiment_build.included and !host_target.is_wasm) model_tool_schema.ObjectSchemaSpec{
         .properties = &monitor_properties,
         .required = &.{"action"},
         .additional_properties = false,
-    },
+    } else model_tool_schema.ObjectSchemaSpec{},
     .install_skill = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "source", .json_type = .string, .description = "GitHub repo, local path, skills.sh URL, owner/repo@skill, or an `npx skills add` command." },
@@ -576,7 +577,7 @@ const shell_process_only = blk: {
     break :blk spec;
 };
 
-pub fn shellProcessOnlySpec() ToolSpec {
+fn shellProcessOnlySpec() ToolSpec {
     return shell_process_only;
 }
 
@@ -661,14 +662,14 @@ const shell_process_only_runner = blk: {
 
 /// The `shell` spec for `variant`. Each of the four is built at compile time.
 pub fn shellSpecFor(variant: ShellVariant) ToolSpec {
-    // WASM never offers the runner field (A4), so only native builds reach the runner schemas.
+    // WASM and native stable builds never offer the runner field (A4).
     if (variant.process_only) {
-        if (comptime !host_target.is_wasm) {
+        if (comptime experiment_build.included and !host_target.is_wasm) {
             if (variant.runner) return shell_process_only_runner;
         }
         return shell_process_only;
     }
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (variant.runner) return shell_runner;
     }
     return shell;
@@ -824,7 +825,8 @@ pub const all = [_]tool_dispatch.Tool{
     web_search,
     shell,
     // A browser has no process to watch: its shell is a host bridge.
-    if (host_target.is_wasm) nameOnly(monitor) else monitor,
+    // Native stable builds exclude the monitor tool, schema, and handlers.
+    if (host_target.is_wasm or !experiment_build.included) nameOnlyNamed("monitor") else monitor,
     install_skill,
     subagent,
     ask_user_question,
@@ -846,10 +848,14 @@ const names_only = blk: {
 };
 
 fn nameOnly(real: tool_dispatch.Tool) tool_dispatch.Tool {
+    return nameOnlyNamed(real.name);
+}
+
+fn nameOnlyNamed(name: []const u8) tool_dispatch.Tool {
     return .{
-        .name = real.name,
+        .name = name,
         .description = "",
-        .model_schema = .{ .name = real.name, .description = "" },
+        .model_schema = .{ .name = name, .description = "" },
         .model_visible = false,
         .decode = unavailableDecode,
         .call = unavailableCall,
@@ -933,7 +939,7 @@ pub const read_only_tool_names = [_][]const u8{
     "grep_files",
 };
 
-pub fn isReadOnlyToolName(name: []const u8) bool {
+fn isReadOnlyToolName(name: []const u8) bool {
     for (read_only_tool_names) |tool_name| {
         if (std.mem.eql(u8, tool_name, name)) return true;
     }
@@ -996,9 +1002,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "1d59373e8de994cd6bae4297ec2c4a8fa6174d4278f9a1d2640039f0ecf78429"
+            "1a982903e187cf7973758684508578ab46c69869bf506a597d047f111a5d4753"
         else
-            "5539b39c918c35e7096e76526d610e87f5e07b760197977f495938e35d081f6b",
+            "1f9871bb57ac475508c64425306336c0879b6afee1bbb4a9960535e21ce8f8d2",
         &actual_hex,
     );
 }
@@ -1171,9 +1177,10 @@ test "shell advertises only run interact and stop" {
         "Only when asked for a deadline",
         "Never rerun it",
         "check it is ready in that call",
-        "run waits up to 300000 (default 30000), interact up to 300000 (default 5000)",
+        "run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000)",
         "set yield_time_ms to a little more than its expected time",
         "run it with tty=true",
+        "not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata",
     }) |guidance| {
         try std.testing.expect(std.mem.find(u8, schema_json, guidance) != null);
     }
@@ -1258,6 +1265,9 @@ test "built-in glob_files owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("glob_files", glob_files.name);
     try std.testing.expect(std.mem.find(u8, glob_files.description, "mode=count returns only the number of matches") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "not directories") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "Skips gitignored paths and skips hidden directories unless named") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "shell") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"pattern\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"mode\":{\"type\":\"string\",\"enum\":[\"matches\",\"count\"]") != null);
     // The decoder reads an empty path as the workspace, so no bound is needed.
@@ -1283,6 +1293,8 @@ test "built-in grep_files owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("grep_files", grep_files.name);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "literal text (not a regex)") != null);
+    try std.testing.expect(std.mem.find(u8, grep_files.description, "Skips gitignored paths") != null);
+    try std.testing.expect(std.mem.find(u8, grep_files.description, "hidden") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "shell") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "glob_files") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "read_file") == null);

@@ -20,12 +20,12 @@
 (* "Cancelled" shows once the turn can never resume: its end, its mark, or *)
 (* the close of its log turn is on disk.                                   *)
 (*                                                                         *)
-(* Design "b", hand-over: as #5232 left it with its review's guards: a     *)
+(* Design "b", hand-over, with its guards: a                               *)
 (* later turn whose writes match continues an open log turn and takes it   *)
 (* over once the write landed, never a marked one, and the marker marks    *)
 (* the open log turn only for its owner's cancel.                          *)
 (*                                                                         *)
-(* Each Bug value is one old behavior, from the review that found it. A    *)
+(* Each Bug value is one old behavior. A                                   *)
 (* config with that value must break the rule named for it in check.sh.   *)
 (*                                                                         *)
 (* A full disk (`design/SPACE.md`). With Full, the disk can fill at any    *)
@@ -36,21 +36,20 @@
 (* reserve is refused before it touches the file, and the mark of the     *)
 (* open log turn still lands, in the reserve.                             *)
 (*                                                                         *)
-(* #5620's deep review found three places where fx did not do what this    *)
-(* model assumed, so the model now has them: the screen's notice writes   *)
+(* The model also has three details of fx: the screen's notice writes      *)
 (* "Cancelled" on rows (Settle, ext.on), a turn's reopening write is two  *)
 (* steps with a cancel between them (RewriteBegin, RewriteLand), and side *)
 (* writers put items into the open log turn (SideWrite).                  *)
 (*                                                                         *)
-(* #5962's deep review found that the screen can lose a notice: a press    *)
-(* that cancelled no turn kept a notice for "no turn", and only one        *)
-(* earlier notice could wait below a later turn. So the model keeps the    *)
+(* The screen can lose a notice: a press that cancels no turn can keep a   *)
+(* notice for "no turn", and only one earlier notice can wait below a      *)
+(* later turn. So the model keeps the                                      *)
 (* screen's notices (Begins, EscNoTurn, ext.lost): NoticeKept says none   *)
 (* is lost before it settles, and HeldNoticesSettle that each names a turn.*)
 (*                                                                         *)
-(* #6052's deep review found that an earlier turn's notice wrote           *)
-(* "Cancelled" below the later turn and left its own line saying           *)
-(* "Cancelling…". A notice on a line of its own now says it on that line,  *)
+(* An earlier turn's notice must not write "Cancelled" below the later     *)
+(* turn and leave its own line saying "Cancelling…". A notice on a line of *)
+(* its own says it on that line,                                           *)
 (* wherever later lines put it; a notice on tool rows still writes below   *)
 (* (Esc's kind, NoticeLineSettles). That line stays pinned, which holds    *)
 (* every later line out of scrollback, so the screen releases the pin once *)
@@ -71,21 +70,16 @@ CONSTANTS
   Bug        \* "none", or one old behavior
 
 Bugs == {"none",
-  \* #4562's review
   "flag_cleared_at_begin",   \* a stop before the take sets the worker's flag, which the take clears
   "cancelled_when_done",     \* "Cancelled" once the worker is done, before the end is saved
   "notice_survives_switch",  \* a notice of the old session settles on the new session's screen
-  \* #4863's review
   "failed_end_counts",       \* a failed or dropped save of the end counts as saved
   "retake_after_begin",      \* a stop before the take is applied again only after the turn began
-  \* #4922's review
   "counted",                 \* a stop latches "the next turn" by a count of turns begun
   "unlabeled_mark",          \* one synced flag that each take clears
-  \* #5089's review
   "untargeted_poll",         \* the slot's wait cancels whatever turn runs
   "split_stop",              \* the stop reads that its turn runs, then cancels after the lock
   "stale_label",             \* a continued log turn keeps naming the turn before
-  \* #5232's review
   "continue_marked",         \* a later turn continues a log turn that carries a mark
   "mark_before_own_write",   \* the marker marks the open log turn for a turn that has not written yet
   "adopt_before_write",      \* the open log turn takes the later turn's name before its write landed
@@ -94,18 +88,13 @@ Bugs == {"none",
   \* design/SPACE.md, ways the reserve can go wrong
   "poison_on_refusal",       \* a write refused before it touched the file still marks the session failed
   "reserve_after_write",     \* a write lands in the reserve, and the new reserve after it is refused
-  \* #5620's deep review
   "notice_final_first",      \* the notice asks "final?" before "a later turn began?", and writes on its rows
   "clear_final_after_write", \* a reopened turn stops being final only once its opening write landed
   "side_write_any_owner",    \* a side writer puts its turn's item into another turn's open log turn
-  \* #5962's deep review
   "no_turn_notice",          \* a press that cancelled no turn keeps a notice, in a one-notice slot
   "one_closing_slot",        \* one earlier notice waits below a later turn; a second is lost
-  \* #5918's deep review
   "mark_takes_records",      \* a live session's lone mark takes the compaction records that wait
-  \* #6052's deep review
   "notice_below",            \* an earlier line notice writes below, and its own line stays "Cancelling"
-  \* found while building its fix
   "pin_held",                \* a waiting notice's pin is never released
   "settle_released"}         \* a released line is rewritten in place
 
@@ -577,7 +566,7 @@ Switch ==
 
 \* The marker writes and syncs the open log turn's mark, and the write can
 \* fail. Design a: only for a mark asked for that log turn's owner. Design
-\* b: by the intent flag, for the owner it was set for; #5089's marker,
+\* b: by the intent flag, for the owner it was set for; the old marker,
 \* stale_label, and mark_before_own_write mark by the flag alone. The
 \* screen hears the log turn's owner.
 MarkSync(ok) ==

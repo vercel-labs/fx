@@ -74,6 +74,11 @@ pub const Event = union(enum) {
                 errdefer alloc.destroy(boxed);
                 const events = try cloneEventSlice(alloc, staged.events);
                 errdefer freeEventSlice(alloc, events);
+                const committed_text: []u8 = if (staged.committed_text.len > 0)
+                    try alloc.dupe(u8, staged.committed_text)
+                else
+                    &.{};
+                errdefer if (committed_text.len > 0) alloc.free(committed_text);
                 const delta: []u8 = if (staged.prefix_delta.len > 0)
                     try alloc.dupe(u8, staged.prefix_delta)
                 else
@@ -81,6 +86,7 @@ pub const Event = union(enum) {
                 boxed.* = .{
                     .mode = staged.mode,
                     .queued_ns = staged.queued_ns,
+                    .committed_text = committed_text,
                     .prefix_delta = delta,
                     .events = events,
                 };
@@ -116,7 +122,7 @@ pub const Event = union(enum) {
                 break :blk total;
             },
             .staged_assistant_tail => |staged| blk: {
-                var total: usize = @sizeOf(StagedAssistantTail) + staged.prefix_delta.len;
+                var total: usize = @sizeOf(StagedAssistantTail) + staged.committed_text.len + staged.prefix_delta.len;
                 for (staged.events) |event| total +|= event.retainedByteCount();
                 break :blk total;
             },
@@ -132,6 +138,7 @@ pub const Event = union(enum) {
             .attempt_restart => |text| alloc.free(text),
             .assistant_tail => |tail| freeEventSlice(alloc, tail.events),
             .staged_assistant_tail => |staged| {
+                if (staged.committed_text.len > 0) alloc.free(staged.committed_text);
                 if (staged.prefix_delta.len > 0) alloc.free(staged.prefix_delta);
                 freeEventSlice(alloc, staged.events);
                 alloc.destroy(staged);
@@ -166,11 +173,12 @@ pub const AssistantTailUpdate = struct {
 pub const StagedAssistantTail = struct {
     mode: AssistantTailMode,
     queued_ns: i128,
+    committed_text: []u8 = &.{},
     prefix_delta: []u8 = &.{},
     events: []Event,
 };
 
-pub const AssistantTail = struct {
+const AssistantTail = struct {
     events: []Event,
     /// When fx's worker queued the tail for the screen. The TUI's reveal
     /// counts its window from here, so a screen that falls behind catches up
@@ -199,16 +207,6 @@ pub fn wordCount(events: []const Event) usize {
     return count;
 }
 
-/// The bytes of the text `events` show.
-pub fn textBytes(events: []const Event) usize {
-    var bytes: usize = 0;
-    for (events) |event| switch (event) {
-        .text, .attempt_restart => |text| bytes += text.len,
-        else => {},
-    };
-    return bytes;
-}
-
 fn eventWordCount(event: Event) usize {
     return switch (event) {
         .text, .attempt_restart => |text| textWordCount(text),
@@ -228,7 +226,7 @@ fn textWordCount(text: []const u8) usize {
 /// reveal that shows part of a tail. A cut text keeps each escape sequence
 /// whole and closes the styles and the link it leaves open. The caller owns
 /// the result (`freeEventSlice`).
-pub fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
+fn cutToWords(alloc: Allocator, events: []const Event, words: usize) Allocator.Error![]Event {
     var out: std.ArrayList(Event) = .empty;
     errdefer {
         for (out.items) |*event| event.deinit(alloc);
@@ -308,8 +306,7 @@ fn checkTailCutAllocationFailures(alloc: Allocator) !void {
 }
 
 test "a tail cut frees what it built when an allocation fails" {
-    // From #5423's deep review: a clone or cut that its list then failed to
-    // take was never freed.
+    // A clone or cut that its list fails to take is freed too.
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkTailCutAllocationFailures, .{});
 }
 
@@ -336,8 +333,7 @@ test "a tail cut keeps whole word pieces and closes the style and link it leaves
     try std.testing.expectEqualStrings(&link_text, whole[2].text);
 }
 
-// From #5677's deep review (FXC-4032): the cut read its links by a rule of
-// its own, not by `link_rows`, the one rule of every writer (R1.8).
+// The cut reads its links by `link_rows`, the one rule of every writer (R1.8).
 test "a tail cut leaves out a link close that closes nothing and an opener after its last cell" {
     const alloc = std.testing.allocator;
     var lone_close = ("one " ++ link_rows.link_close ++ "two three").*;
@@ -409,6 +405,15 @@ test "assistant presentation event clone owns nested payloads" {
     block_source[0] = 'b';
     try std.testing.expectEqualStrings("zig", block.code_block.language);
     try std.testing.expectEqualStrings("zig", block.code_block.code);
+    try std.testing.expect(block.code_block.last_line_has_lf);
+
+    var open_block = try (CodeBlockPayload{
+        .language = @constCast("zig"),
+        .code = &block_source,
+        .last_line_has_lf = false,
+    }).clone(alloc);
+    defer open_block.deinit(alloc);
+    try std.testing.expect(!open_block.last_line_has_lf);
 
     var table = try parseTablePayload(alloc, "| Name |\n|---|\n| api |\n");
     defer table.deinit(alloc);
@@ -455,7 +460,11 @@ const OpenOrderedItem = struct {
     shift: usize,
 };
 
+pub const FileTargets = @import("../file_links/file_links.zig").Targets;
+pub const prepareFileLinks = inline_render.prepareFileLinks;
+
 pub const MarkdownProcessor = struct {
+    file_links: ?*const FileTargets = null,
     line_buf: std.ArrayList(u8) = .empty,
     /// The current line with its control sequences written as visible text.
     safe_line: std.ArrayList(u8) = .empty,
@@ -466,6 +475,7 @@ pub const MarkdownProcessor = struct {
     in_code_block: bool = false,
     /// Set for fenced blocks; null while inside an indented code block.
     code_fence: ?bp.CodeFence = null,
+    code_last_line_has_lf: bool = false,
     in_pipe_block: bool = false,
     pipe_last_line_has_lf: bool = false,
     active_blockquote: ?bp.BlockquotePrefix = null,
@@ -486,15 +496,6 @@ pub const MarkdownProcessor = struct {
     previous_line_was_blank: bool = true,
     /// Innermost last; each entry's shift already includes its parents'.
     open_ordered_items: std.ArrayList(OpenOrderedItem) = .empty,
-
-    pub fn openTailByteCount(self: *const MarkdownProcessor) usize {
-        var total = self.line_buf.items.len +
-            self.pending_top_level_line.items.len +
-            self.pipe_buf.items.len +
-            self.code_buf.items.len;
-        for (self.footnotes.items) |note| total += note.body.items.len;
-        return total;
-    }
 
     pub fn deinit(self: *MarkdownProcessor, alloc: Allocator) void {
         self.line_buf.deinit(alloc);
@@ -518,6 +519,7 @@ pub const MarkdownProcessor = struct {
         self.open_ordered_items.clearAndFree(alloc);
         self.in_code_block = false;
         self.code_fence = null;
+        self.code_last_line_has_lf = false;
         self.in_pipe_block = false;
         self.pipe_last_line_has_lf = false;
         self.active_blockquote = null;
@@ -531,8 +533,10 @@ pub const MarkdownProcessor = struct {
     fn cloneForPreview(self: *const MarkdownProcessor, alloc: Allocator, link_ids: *u32) !MarkdownProcessor {
         var copy = MarkdownProcessor{
             .link_ids = link_ids,
+            .file_links = self.file_links,
             .in_code_block = self.in_code_block,
             .code_fence = self.code_fence,
+            .code_last_line_has_lf = self.code_last_line_has_lf,
             .in_pipe_block = self.in_pipe_block,
             .pipe_last_line_has_lf = self.pipe_last_line_has_lf,
             .active_blockquote = self.active_blockquote,
@@ -630,7 +634,7 @@ pub const MarkdownProcessor = struct {
             if (!table_row) switch (open_line_preview) {
                 .decided => {
                     // The open line shows only what later bytes cannot change, so no
-                    // shown word changes its style or kind (FXC-2779). Table rows keep
+                    // shown word changes its style or kind. Table rows keep
                     // their own preview.
                     // The cut reads the line as it shows. A control byte in the
                     // raw line can turn a link off that its escaped form turns on.
@@ -970,8 +974,10 @@ pub const MarkdownProcessor = struct {
         completion: ?*const payload.CodeBlockCompletion,
     ) !void {
         if (completion != null) {
+            if (!line_has_lf and line.len == 0) return;
             try self.code_buf.appendSlice(alloc, line);
             try self.code_buf.append(alloc, '\n');
+            self.code_last_line_has_lf = line_has_lf;
             return;
         }
         try self.processLine(alloc, line, line_has_lf, out);
@@ -1092,6 +1098,7 @@ pub const MarkdownProcessor = struct {
         defer {
             self.code_buf.clearRetainingCapacity();
             self.code_language.clearRetainingCapacity();
+            self.code_last_line_has_lf = false;
         }
 
         const sink = completion orelse return;
@@ -1101,6 +1108,7 @@ pub const MarkdownProcessor = struct {
         var block = payload.CodeBlockPayload{
             .language = language.?,
             .code = code,
+            .last_line_has_lf = self.code_buf.items.len == 0 or self.code_last_line_has_lf,
         };
         language = null;
         var delivered = false;
@@ -1126,7 +1134,7 @@ pub const MarkdownProcessor = struct {
     }
 
     fn footnoteSink(self: *MarkdownProcessor) payload.FootnoteSink {
-        return .{ .ctx = self, .register = registerFootnoteThunk };
+        return .{ .ctx = self, .register = registerFootnoteThunk, .file_links = self.file_links };
     }
 
     fn registerFootnoteReference(self: *MarkdownProcessor, alloc: Allocator, label: []const u8) !usize {
@@ -1270,7 +1278,7 @@ pub const OpenLinePreview = enum {
 };
 
 /// What a provisional render found on the held text.
-pub const ProvisionalResult = struct {
+const ProvisionalResult = struct {
     /// An open-end rule, a hidden block-marker line, or split UTF-8 changed the open line.
     open_end_applied: bool = false,
     /// The held pipe row was completed with a display delimiter row.
@@ -1278,7 +1286,7 @@ pub const ProvisionalResult = struct {
 };
 
 /// Frees the events from `first` on, then removes them from `events`.
-pub fn deinitEventsFrom(alloc: Allocator, events: *std.ArrayList(Event), first: usize) void {
+fn deinitEventsFrom(alloc: Allocator, events: *std.ArrayList(Event), first: usize) void {
     for (events.items[first..]) |*event| event.deinit(alloc);
     events.shrinkRetainingCapacity(first);
 }
@@ -2099,13 +2107,12 @@ test "non-URL and unsafe inline code stays literal" {
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
 }
 
-// FXC-3745: no part of a link's address may turn around or hide from the
+// No part of a link's address may turn around or hide from the
 // reader, who sees only its text in the reply.
 test "a link whose address holds a character that draws nothing or turns text around stays text" {
     const alloc = std.testing.allocator;
     const forms = [_][]const u8{ "See [x](https://a.example/{s}y) now.\n", "See <https://a.example/{s}y> now.\n", "See https://a.example/{s}y now.\n" };
-    // From U+00AD on, format characters that the escapes' list lacks
-    // (#5443's gate).
+    // From U+00AD on, format characters that the escapes' list lacks.
     const hidden_characters = [_][]const u8{ "\u{202e}", "\u{200b}", "\u{feff}", "\u{00ad}", "\u{180e}", "\u{0600}", "\u{fff9}", "\u{110bd}", "\u{1d173}" };
     for (hidden_characters) |hidden| for (forms) |form| {
         const input = try std.mem.replaceOwned(u8, alloc, form, "{s}", hidden);
@@ -2121,7 +2128,7 @@ test "a link whose address holds a character that draws nothing or turns text ar
     };
 }
 
-// #5443's gate: in prose, a control in an address becomes its visible escape
+// In prose, a control in an address becomes its visible escape
 // before the parser reads the line, so the link it makes holds only text
 // and no control reaches the terminal.
 test "prose shows a control in a link's address as its escape, so the link holds no control" {
@@ -5640,8 +5647,8 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
     return out.toOwnedSlice(alloc);
 }
 
-// From #6088's review (FXC-4340): the helper found an OSC's end at its first
-// ESC and its address after a second `;` that need not be there.
+// The helper does not end an OSC at its first ESC, nor look for its address
+// after a second `;` that need not be there.
 test "the shown cells of a reply link only where the terminal reads an OSC 8 link" {
     const link: u64 = 1 << 63;
     const cases = [_]struct { display: []const u8, text: []const u8, linked: []const bool }{
@@ -5664,8 +5671,8 @@ test "the shown cells of a reply link only where the terminal reads an OSC 8 lin
     }
 }
 
-// From #6186's deep review (FXC-4608): an SGR reset cleared the link of the
-// cells after it, where the terminal keeps the link open to its close.
+// An SGR reset keeps the link of the cells after it, as the terminal keeps
+// the link open to its close.
 test "the shown cells of a reply keep their link across an SGR reset" {
     const link: u64 = 1 << 63;
     for ([_][]const u8{ "\x1b[0m", "\x1b[m" }) |reset| {
@@ -5681,8 +5688,6 @@ test "the shown cells of a reply keep their link across an SGR reset" {
     }
 }
 
-// From #6186's deep review (FXC-4608): the helper ended an OSC at its first
-// ESC, where the terminal reads on to its BEL or ST.
 test "the plain text of a preview drops an OSC up to where the terminal ends it" {
     const cases = [_]struct { display: []const u8, plain: []const u8 }{
         // No BEL or ST ends it, so the terminal reads the rest as the OSC.
@@ -6261,7 +6266,7 @@ test "a held line and its terminal-safe copy agree on a leading pipe, whatever b
 }
 
 // No lone "\r": a held header split before its "\n" still previews an
-// escaped carriage return that the commit drops (FXC-2391).
+// escaped carriage return that the commit drops.
 const fuzz_preview_pieces = [_][]const u8{
     "**",                                 "*",     "~~",       "`",      "[",   "](", ")",       "|",
     "| --- |\n",                          "\n",    " ",        "- ",     "1. ", "> ", "# ",      "[^a]: ",
@@ -6421,7 +6426,7 @@ const OpenCase = struct {
 };
 
 // What an open line shows while the stream still sends it: only the whole
-// words before the first mark that has no partner yet (FXC-2779). An opening
+// words before the first mark that has no partner yet. An opening
 // `**`, backtick, `[`, or `~~` waits for its partner or for the end of the
 // line, so it never shows first as one style and then as another.
 const open_cases = [_]OpenCase{
@@ -6461,7 +6466,8 @@ const open_cases = [_]OpenCase{
     .{ .input = "Check out [this lin", .visible = "Check out", .source = "an unfinished link waits" },
     .{ .input = "Text [partial", .visible = "Text", .source = "an unfinished link waits" },
     .{ .input = "[link with [brackets] inside](https://example.com)", .visible = "[link with [brackets]", .source = "a bracket that a blank follows is text" },
-    .{ .input = "[link1](url1) and [link2](url2)", .visible = "link1 and", .source = "a complete link shows" },
+    .{ .input = "[link1](https://example.com/1) and [link2](https://example.com/2)", .visible = "link1 and", .source = "a complete link shows" },
+    .{ .input = "[link1](url1) and [link2](url2)", .visible = "[link1](url1) and", .source = "an unresolved file link stays literal" },
     .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar", .visible = "", .source = "the destination stays open until its parenthesis closes" },
     .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar))", .visible = "", .source = "the only word is the last word, which waits" },
     .{ .input = "snake_case_name", .visible = "", .source = "the only word is the last word, which waits" },
@@ -6598,7 +6604,7 @@ test "an open marker line that gains text previews as text, not as a rule" {
     }
     const shown = try displayOf(alloc, tail.items);
     defer alloc.free(shown);
-    // "****w5" opens emphasis with no partner yet, so it waits (FXC-2779).
+    // "****w5" opens emphasis with no partner yet, so it waits.
     try std.testing.expect(std.mem.find(u8, shown, "w5") == null);
     try std.testing.expectEqualStrings("w1\n", shown);
 }
@@ -6894,5 +6900,39 @@ test "live open line handles split UTF-8, combining marks, invalid bytes, CR, an
         }
         try commitCollect(alloc, &processor, null, &events);
         try expectSameEvents(alloc, whole.items, events.items);
+    }
+}
+
+test "provisional code block tracks open line termination and skips empty open indent" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        chunks: []const []const u8,
+        code: []const u8,
+        last_line_has_lf: bool,
+    };
+    const cases = [_]Case{
+        .{ .chunks = &.{ "  ```python\n", "  " }, .code = "", .last_line_has_lf = true },
+        .{ .chunks = &.{ "  ```python\n  a\n", "  " }, .code = "a\n", .last_line_has_lf = true },
+        .{ .chunks = &.{"```python\n\n"}, .code = "\n", .last_line_has_lf = true },
+        .{ .chunks = &.{"```python\na"}, .code = "a\n", .last_line_has_lf = false },
+    };
+    for (cases) |case| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        for (case.chunks) |chunk| try commitCollect(alloc, &processor, chunk, &committed);
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisionalWithPolicy(alloc, &tail, .live);
+        try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+        try std.testing.expectEqual(@as(usize, 1), tail.items.len);
+        const block = switch (tail.items[0]) {
+            .code_block => |cb| cb,
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqualStrings("python", block.language);
+        try std.testing.expectEqualStrings(case.code, block.code);
+        try std.testing.expectEqual(case.last_line_has_lf, block.last_line_has_lf);
     }
 }

@@ -48,8 +48,8 @@ def named_benchmark_tests(workflow: str) -> set[str]:
 
 class ScriptTestsInCiTests(unittest.TestCase):
     def test_every_benchmark_test_module_runs_in_a_workflow(self) -> None:
-        # The deep review of #5025: benchmarks/check_budgets_test.py was in
-        # no workflow, the same gap as scripts.tests.test_process_state.
+        # A benchmark test module that no workflow names never runs in CI,
+        # the same gap as for a scripts/tests/ module.
         named = set()
         for workflow in workflow_files():
             named |= named_benchmark_tests(workflow.read_text(encoding="utf-8"))
@@ -59,8 +59,8 @@ class ScriptTestsInCiTests(unittest.TestCase):
         self.assertEqual({"test_a_test"}, named_benchmark_tests("run: python3 -m unittest benchmarks.test_a_test # benchmarks.b_test\n"))
 
     def test_every_scripts_test_module_runs_in_a_workflow(self) -> None:
-        # The deep review of #5017: the workflows name each module, so a new
-        # scripts/tests/test_*.py that no workflow names never runs in CI.
+        # The workflows name each module, so a new scripts/tests/test_*.py
+        # that no workflow names never runs in CI.
         named = set()
         for workflow in workflow_files():
             named |= named_script_tests(workflow.read_text(encoding="utf-8"))
@@ -71,8 +71,8 @@ class ScriptTestsInCiTests(unittest.TestCase):
         self.assertEqual([], sorted(modules - named))
 
     def test_a_module_named_only_in_a_comment_does_not_count(self) -> None:
-        # The ship gate of #5025: a trailing comment on a run line named a
-        # module that CI does not run.
+        # A module that only a trailing comment on a run line names is not a
+        # module that CI runs.
         workflow = (
             "    steps:\n"
             "      # - run: python3 -m unittest scripts.tests.test_whole_line\n"
@@ -161,9 +161,8 @@ class WorkflowJobsTests(unittest.TestCase):
                     workflow_jobs(workflow)
 
     def test_a_line_left_of_the_job_keys_must_be_a_job_header(self) -> None:
-        # The deep review of #6161: `  b:#note` read as job b, which YAML
-        # does not. The gate of #6193: read as part of job a, it hid b's
-        # lines, so a check that b has a key passed on a's.
+        # `  b:#note` is no job b, as YAML reads it. Read as part of job a, it
+        # would hide b's lines, so a check that b has a key would pass on a's.
         head = "on: push\njobs:\n  a:\n    runs-on: x\n"
         for line in ("  b:#note", "  b :", '  "b":', "   b:", " b:", "\tb:", "  - b", "  b: {runs-on: y}"):
             with self.subTest(line=line):
@@ -176,8 +175,8 @@ class WorkflowJobsTests(unittest.TestCase):
 
 class WorkflowJobTests(unittest.TestCase):
     def test_a_job_ends_at_a_header_with_a_comment_after_a_tab(self) -> None:
-        # The deep review of #6760: workflow_jobs split job b at `  b:\t#`,
-        # but workflow_job read b's lines as part of job a.
+        # workflow_jobs splits job b at `  b:\t#`, so workflow_job does not
+        # read b's lines as part of job a.
         for header in ("  b:\t# second", "  b:\t", "env:\t# e"):
             with self.subTest(header=header):
                 workflow = f"on: push\njobs:\n  a:\n    runs-on: x\n{header}\n    runs-on: y\n"
@@ -202,8 +201,8 @@ class TriggerBlocksTests(unittest.TestCase):
                 trigger_blocks(on + "jobs:\n")
 
     def test_a_setting_under_an_empty_trigger_raises(self) -> None:
-        # The deep review of #6524: YAML refuses a block under `{}`, but the
-        # setting read as part of the trigger.
+        # YAML refuses a block under `{}`, so the setting raises instead of
+        # reading as part of the trigger.
         for on in ("on:\n  workflow_dispatch: {}\n    inputs:\n", "on:\n  workflow_dispatch: {} # none\n      inputs: x\n"):
             with self.subTest(on=on), self.assertRaisesRegex(AssertionError, "under 'workflow_dispatch: {}'"):
                 trigger_blocks(on + "jobs:\n")
@@ -217,16 +216,16 @@ class TopLevelBlockTests(unittest.TestCase):
                 self.assertEqual("  group: g\n", top_level_block(f"{header}\n  group: g\njobs:\n", "concurrency"))
 
     def test_a_block_ends_at_a_header_with_a_comment_after_a_tab(self) -> None:
-        # The deep review of #6760: header_line read `env:\t# e` as a
-        # header, but the block above it ran on and took `env:`'s lines.
+        # header_line reads `env:\t# e` as a header, so the block above it
+        # ends there and does not take `env:`'s lines.
         for header in ("env:\t# e", "env:\t", "env: # e"):
             with self.subTest(header=header):
                 workflow = f"concurrency:\n  group: g\n{header}\n  group: decoy\njobs:\n"
                 self.assertEqual("  group: g\n", top_level_block(workflow, "concurrency"))
 
     def test_a_one_line_value_opens_no_block(self) -> None:
-        # The deep review of #6524: YAML refuses a block under a one-line
-        # value, but `concurrency: my-group` opened one.
+        # YAML refuses a block under a one-line value, so
+        # `concurrency: my-group` opens none.
         for header in ("concurrency: my-group", "concurrency: {}", "concurrency:#one"):
             with self.subTest(header=header), self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
                 top_level_block(f"{header}\n  group: g\njobs:\n", "concurrency")
@@ -247,7 +246,7 @@ class KeyValueTests(unittest.TestCase):
                 self.assertEqual("", key_value(f"{line}\n    needs: [a]\n", "    ", "name"))
 
     def test_a_hash_inside_a_quoted_value_is_no_comment(self) -> None:
-        # The deep review of #6760: `name: "Build #1"` read as `"Build`.
+        # `name: "Build #1"` reads as `"Build #1"`, not `"Build`.
         for line, value in (
             ('    name: "Build #1"', '"Build #1"'),
             ('    name: "Build #1" # shown', '"Build #1"'),
@@ -301,8 +300,8 @@ class PermissionsEntriesTests(unittest.TestCase):
                 permissions_entries(text + "jobs:\n", "")
 
     def test_a_block_line_under_a_one_line_value_raises(self) -> None:
-        # The deep review of #6384: YAML refuses a block under a one-line
-        # value, but it read as both, so `contents: read` counted.
+        # YAML refuses a block under a one-line value, so it raises instead
+        # of reading as both, where `contents: read` would count.
         for text in ("permissions: write-all\n  contents: read\n", "permissions: {}  # none\n  contents: read\n"):
             with self.subTest(text=text), self.assertRaisesRegex(AssertionError, "under a one-line value"):
                 permissions_entries(text + "jobs:\n", "")
@@ -311,8 +310,8 @@ class PermissionsEntriesTests(unittest.TestCase):
             permissions_entries(job, "    ")
 
     def test_a_tab_in_a_block_lines_indent_raises(self) -> None:
-        # The deep review of #6384: only spaces were counted, so a tab-indented
-        # line ended the block, and its key dropped out of the read unseen.
+        # Counted as no indent, a tab would end the block, and its key would
+        # drop out of the read unseen.
         for line in ("\tissues: write", "  \tissues: write", "\t  issues: write"):
             with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
                 permissions_entries(f"permissions:\n  contents: read\n{line}\njobs:\n", "")
@@ -323,8 +322,8 @@ class WorkflowStepTests(unittest.TestCase):
     STEP = "      - name: Build\n"
 
     def test_a_deeper_name_line_is_not_the_step(self) -> None:
-        # The deep review of #5903: a step was found anywhere its name line
-        # was a substring, so a deeper copy in a block scalar came first.
+        # A step is found by its own name line, not by a substring, so a
+        # deeper copy in a block scalar does not come first.
         workflow = (
             "    steps:\n"
             "      - name: Note\n"
@@ -350,8 +349,8 @@ class WorkflowStepTests(unittest.TestCase):
         self.assertEqual(len(workflow), step_index(real, self.STEP))
 
     def test_a_step_ends_at_a_line_with_a_comment_after_a_tab(self) -> None:
-        # The deep review of #6760: a step ran on past a next step, job, or
-        # top-level key whose `-` or colon a tab and a comment followed.
+        # A step ends at a next step, job, or top-level key whose `-` or
+        # colon a tab and a comment follow.
         for after in ("      -\t# next\n        run: other\n", "  b:\t# job\n    runs-on: y\n", "env:\t# e\n  A: 1\n"):
             with self.subTest(after=after):
                 workflow = f"    steps:\n{self.STEP}        run: make\n{after}"
@@ -401,8 +400,8 @@ class RunScriptTests(unittest.TestCase):
             run_script(step, "        ")
 
     def test_a_tab_in_the_indent_is_refused(self) -> None:
-        # The deep review of #6524: a tab-indented line ended the block, so
-        # its later lines dropped out of the script unseen.
+        # A tab-indented line would end the block, so its later lines would
+        # drop out of the script unseen.
         for line in ("\techo two", "        \techo two", "  \t      echo two"):
             with self.subTest(line=line), self.assertRaisesRegex(AssertionError, "a tab in the indent"):
                 run_script(f"        run: |\n          echo one\n{line}\n", "        ")
@@ -425,7 +424,7 @@ class FirstCodeLineTests(unittest.TestCase):
         self.assertEqual(self.TEXT.index("          ./scripts"), first_code_line(self.TEXT, "scripts/sign.sh"))
 
     def test_an_offset_inside_a_line_is_refused(self) -> None:
-        # The deep review of #6122: a start inside a line skipped that line.
+        # A start inside a line would skip that line.
         with self.assertRaisesRegex(ValueError, "not a line start"):
             first_code_line("foo bar\n", "bar", 4)
         with self.assertRaisesRegex(ValueError, "not a line start"):
@@ -433,9 +432,9 @@ class FirstCodeLineTests(unittest.TestCase):
         self.assertEqual(0, first_code_line("foo bar\n", "bar", 0, 8))
 
     def test_an_offset_outside_the_text_is_refused(self) -> None:
-        # The deep review of #6161: -1, which step_start returns for a missing
-        # step, wrapped around to the text's end, and an offset past the end
-        # raised IndexError.
+        # -1, which step_start returns for a missing step, would wrap around
+        # to the text's end, and an offset past the end would raise
+        # IndexError.
         for start, end in ((-1, None), (0, -1), (99, None), (0, 99), (-9, None)):
             with self.subTest(start=start, end=end):
                 with self.assertRaisesRegex(ValueError, "not a line start"):

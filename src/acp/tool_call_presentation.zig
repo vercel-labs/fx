@@ -118,7 +118,7 @@ pub fn finalTitle(alloc: Allocator, action: mcp_tool_words.Action, end: End) All
     };
 }
 
-pub const ToolCallPresentation = struct {
+const ToolCallPresentation = struct {
     title: []const u8,
     meta: acp_types.ToolCallMeta,
 };
@@ -409,7 +409,7 @@ test "read titles say what they read while other tools keep their verb" {
     try std.testing.expectEqualStrings("Reading", (try describeToolCall(registry, arena, file, null)).title);
 }
 
-test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic title" {
+test "describeToolCall passes OutOfMemory up instead of the generic title" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
     try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing.allocator(), file, null));
@@ -448,9 +448,6 @@ test "toolUpdateContentText clips long output and guards unsafe bytes" {
     try std.testing.expectEqualStrings(denied_json, denied);
 }
 
-// From #6279's review (FXC-4619): other tools' previews were cut on the raw
-// output and lost their escapes after the cut, so a link opener that ended at
-// byte 200 showed as an empty `[](address)` past the 200 bytes.
 test "a tool preview loses its escapes before its cut, so a link at the cut is never empty" {
     const alloc = std.testing.allocator;
     const zeros = text_utils.repeat("0", 200);
@@ -537,9 +534,6 @@ fn shellResultJson(alloc: Allocator, output_delta: []const u8) ![]u8 {
     return out.toOwnedSlice();
 }
 
-// From #6151's review (FXC-4416): the preview was cut on the raw output, and
-// the senders took the escapes out after the marker followed it, so an escape
-// or a link that the cut split read fx's marker as part of itself.
 test "a shell preview loses its escapes before its cut, so the cut marker stays whole and outside any link" {
     const alloc = std.testing.allocator;
     const zeros = text_utils.repeat("0", 200);
@@ -548,7 +542,7 @@ test "a shell preview loses its escapes before its cut, so the cut marker stays 
     const link_close = "\x1b]8;;\x1b\\";
     const marker = "\n" ++ shell_output_cut_marker;
     // A link shows as Markdown only when its `[`, its text and `](address)`
-    // fit in the 200 bytes; else it shows its text (FXC-4474).
+    // fit in the 200 bytes; else it shows its text.
     const cases = [_]struct { name: []const u8, output: []const u8, shown: []const u8 }{
         .{ .name = "byte 200 in a color", .output = zeros[0..197] ++ "\x1b[31mred" ++ zeros[0..100], .shown = zeros[0..197] ++ "red" ++ marker },
         .{ .name = "byte 200 in a link's start", .output = zeros[0..190] ++ link_open ++ "link" ++ link_close ++ zeros[0..100], .shown = zeros[0..190] ++ "link" ++ zeros[0..6] ++ marker },

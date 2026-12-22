@@ -107,7 +107,7 @@ export function outputEvents(records: readonly TapeFrame[]): OutputEvent[] {
 /// A frame fx's output ended: `record` is the write that finished its
 /// SYNC_END. It straddled a resize when the resize came after its SYNC_START's
 /// first byte and before its SYNC_END's last, while its owed tail was still
-/// going out (FXC-3561). It is a cut frame's cleanup (`terminal_diff`
+/// going out. It is a cut frame's cleanup (`terminal_diff`
 /// recoveryBytes) when a RECOVERY_START begins after its start, or after the
 /// frame before it when it has no SYNC_START.
 export type EndedFrame = { record: number; straddled: boolean; cleanup: boolean };
@@ -439,14 +439,21 @@ export function paintedRead(read: string, before: string, after: string, shows: 
 
 /// Every read of tmux that a check compares goes through here. It reads
 /// only while fx owes the terminal nothing, and reads again until the read
-/// is `paintedRead`.
-async function readPainted(trace: () => string, what: string, read: () => Promise<string>, shows?: (read: string) => boolean, timeout = TIMEOUT * 2): Promise<string> {
+/// is `paintedRead`, returning both the read and the settled trace snapshot.
+async function readPainted(
+  trace: () => string,
+  what: string,
+  read: () => Promise<string>,
+  shows?: (read: string) => boolean,
+  timeout = TIMEOUT * 2,
+): Promise<{ value: string; trace: string }> {
   const deadline = Date.now() + timeout;
   for (;;) {
     const before = trace();
     if (!owesTerminal(before)) {
       const value = await read();
-      if (paintedRead(value, before, trace(), shows)) return value;
+      const after = trace();
+      if (paintedRead(value, before, after, shows)) return { value, trace: after };
     }
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${what}, read while fx owed the terminal nothing.`);
     await Bun.sleep(25);
@@ -538,7 +545,7 @@ export function frameFacts(tapePath: string, framesRoot: string, promptRow = PRO
     if (!frame) continue;
     // The rest of a frame that straddled a resize was planned for the old
     // size, so its end is not checked; the resize's replay, a later reset
-    // frame, must show the live view (FXC-3561).
+    // frame, must show the live view.
     if (frame.straddled) continue;
     if (paintsNothing) continue;
     // A cut frame's cleanup ends no frame: the frame after it is the one
@@ -998,7 +1005,7 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
         key_shown: await readPainted(trace, "the key after the clear in the composer", () => session.capturePane(), (pane) => composerContains(pane, "y"), TIMEOUT).then(() => true, () => false),
       };
     }
-    const scrollback = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
+    const { value: scrollback, trace: settledTrace } = await readPainted(trace, "the scrollback", () => session.captureFullScrollback());
     if (process.env.FX_RESUME_FILL_KEEP) writeFileSync(join(root, "scrollback.txt"), scrollback);
     await terminal.kill();
     terminal = undefined;
@@ -1020,17 +1027,17 @@ export async function resumeWithLiveTurn(scenario: Scenario) {
       prompt_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${prompt}`).length,
       // Each time fx's response-language check dropped the reply and asked
       // again; the gateway answers a second request with its final text only.
-      language_retries: (trace().match(/response_language_mismatch/g) ?? []).length,
+      language_retries: (settledTrace.match(/response_language_mismatch/g) ?? []).length,
       second_rows: scrollback.split("\n").filter((row) => row.trimEnd() === `┃ ${SECOND}`).length,
       // Each rewrite of an entry during the fill that kept the anchor and the
       // rows the fill still owed: a forced rewrite keeps them, and Esc's
       // "Cancelled", which settles its own pinned line in the live view,
       // preserves the anchor.
-      anchor_kept_rewrites: (trace().match(/transcript_anchor_(live_rewrite_keeps_owed_rows|structured_rewrite_preserve) /g) ?? []).length,
+      anchor_kept_rewrites: (settledTrace.match(/transcript_anchor_(live_rewrite_keeps_owed_rows|structured_rewrite_preserve) /g) ?? []).length,
       frames,
-      partial_frames: partialFrames(trace()),
-      reset_frames: resetFrames(trace()),
-      owed_tails: owedFrameTails(trace()),
+      partial_frames: partialFrames(settledTrace),
+      reset_frames: resetFrames(settledTrace),
+      owed_tails: owedFrameTails(settledTrace),
       key_shown: keyShown,
       key_frame: scenario.typedKey === undefined ? undefined : keyFrameFacts(tapePath, scenario.typedKey, scenario.lines, SCREEN_ROWS),
       held_redraw: heldRedraw,

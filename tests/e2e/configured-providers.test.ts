@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
+import { createServer as createTlsServer, type TLSSocket } from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
@@ -620,13 +621,13 @@ describe("configured providers", () => {
       expect(selection.code).toBe(2);
       expect(selection.stdout).toBe("");
       expect(selection.stderr).toBe(
-        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json or an installed mod\n',
+        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
-        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json or an installed mod\n',
+        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -2175,12 +2176,12 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const result = await runFx(["ask", "--no-save", "hello"], { cwd: f.workspace, env: { ...f.env, FX_PROBE_ORG: undefined, FX_PROBE_TEAM: "" }, timeoutMs: 10000 });
       expect(result.code).toBe(1);
-      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json or its mod\n");
+      expect(result.stderr).toBe("fx: 2 headers can't be sent: X-Org of connection local reads FX_PROBE_ORG, which is not set; X-Team of connection remote reads FX_PROBE_TEAM, which is empty. Set or fix each variable, or remove its header from ~/.fx/settings.json\n");
       expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 15000);
 
-  const changed = "fx ask: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.\n";
+  const changed = "fx ask: This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session.\n";
   test.each([
     ["its protocol", (f: ReturnType<typeof fixture>) => { connection(f).protocol = "anthropic-messages"; }],
     ["its base_url", (f: ReturnType<typeof fixture>) => { connection(f).base_url = connection(f).base_url.replace("127.0.0.1", "localhost"); }],
@@ -2211,7 +2212,7 @@ describe("custom connection errors name the setting", () => {
       f.save();
       const resumed = await runFx(["ask", "--resume", session, "second turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
       expect(resumed.code).toBe(1);
-      expect(resumed.stderr).toBe("fx ask: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session.\n");
+      expect(resumed.stderr).toBe("fx ask: This session's custom connection is no longer in ~/.fx/settings.json. Add it back, or start a new session.\n");
       expect(f.requests).toHaveLength(1);
     } finally { f.close(); }
   }, 30000);
@@ -2313,6 +2314,116 @@ describe("custom connection behind a private CA", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 150000);
+
+  test("unwraps a mid-record TLS truncation to TlsConnectionTruncated and recovers", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-tls-truncation-"));
+    const tracePath = join(dir, "trace.log");
+    const sockets = new Set<Socket>();
+    const tlsSockets = new Set<TLSSocket>();
+    let tlsServer: ReturnType<typeof createTlsServer> | undefined;
+    let proxy: ReturnType<typeof createServer> | undefined;
+    const f = fixture();
+    let postAttempts = 0;
+    let cutActiveUpstream = false;
+    try {
+      const pki = makePrivateCa(dir, "IP:127.0.0.1");
+      tlsServer = createTlsServer({ key: pki.key, cert: pki.cert }, (tlsSocket) => {
+        tlsSockets.add(tlsSocket);
+        tlsSocket.on("close", () => tlsSockets.delete(tlsSocket));
+        tlsSocket.on("error", () => {});
+
+        let request = Buffer.alloc(0);
+        let handled = false;
+        tlsSocket.on("data", async (chunk) => {
+          if (handled) return;
+          request = Buffer.concat([request, chunk]);
+          const headerEnd = request.indexOf("\r\n\r\n");
+          if (headerEnd < 0) return;
+          const headers = request.subarray(0, headerEnd).toString("utf8");
+          const lengthMatch = /\r\ncontent-length:\s*(\d+)/i.exec(`\r\n${headers}`);
+          const contentLength = lengthMatch ? Number.parseInt(lengthMatch[1]!, 10) : 0;
+          if (request.length < headerEnd + 4 + contentLength) return;
+          handled = true;
+
+          const requestLine = headers.split("\r\n", 1)[0] ?? "";
+          if (!requestLine.startsWith("POST /v1/chat/completions ")) {
+            tlsSocket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+          }
+          const attempt = ++postAttempts;
+          if (attempt === 1) {
+            cutActiveUpstream = true;
+            tlsSocket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+            return;
+          }
+          const body = JSON.parse(request.subarray(headerEnd + 4, headerEnd + 4 + contentLength).toString("utf8"));
+          const sseBody = await completion(body.model, "Recovered after TLS truncation.").text();
+          tlsSocket.end(
+            "HTTP/1.1 200 OK\r\n" +
+              "Content-Type: text/event-stream\r\n" +
+              `Content-Length: ${Buffer.byteLength(sseBody)}\r\n` +
+              "Connection: close\r\n\r\n" +
+              sseBody,
+          );
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        tlsServer!.once("error", reject);
+        tlsServer!.listen(0, "127.0.0.1", resolve);
+      });
+      const tlsPort = (tlsServer.address() as AddressInfo).port;
+
+      proxy = createServer((clientSocket) => {
+        const upstream = netConnect(tlsPort, "127.0.0.1");
+        sockets.add(clientSocket);
+        sockets.add(upstream);
+        clientSocket.on("close", () => { sockets.delete(clientSocket); upstream.destroy(); });
+        upstream.on("close", () => { sockets.delete(upstream); clientSocket.end(); });
+        clientSocket.on("error", () => {});
+        upstream.on("error", () => {});
+        clientSocket.on("data", (chunk) => upstream.write(chunk));
+        upstream.on("data", (chunk) => {
+          clientSocket.write(chunk);
+          if (cutActiveUpstream) {
+            cutActiveUpstream = false;
+            // Append a 5-byte TLS record header claiming 32 bytes, then only 4 bytes and FIN.
+            clientSocket.write(Buffer.from([0x17, 0x03, 0x03, 0x00, 0x20, 0xaa, 0xbb, 0xcc, 0xdd]));
+            clientSocket.end();
+            upstream.destroy();
+          }
+        });
+      });
+      await new Promise<void>((resolve, reject) => {
+        proxy!.once("error", reject);
+        proxy!.listen(0, "127.0.0.1", resolve);
+      });
+      const proxyPort = (proxy.address() as AddressInfo).port;
+
+      f.settings.providers.local.base_url = `https://127.0.0.1:${proxyPort}/v1`;
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], {
+        cwd: f.workspace,
+        env: { ...f.env, SSL_CERT_FILE: pki.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,gateway,stream" },
+        timeoutMs: 30_000,
+      });
+      const trace = readFileSync(tracePath, "utf8");
+      if (result.code !== 0) {
+        throw new Error(`code=${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}\ntrace:\n${trace}`);
+      }
+      const json = JSON.parse(result.stdout);
+      expect(json.output).toBe("Recovered after TLS truncation.");
+      expect(json.recovery).toEqual({ state: "recovered", attempt: 2, cause: "dropped" });
+      expect(result.stderr).toMatch(/^\[notice\] Secure connection ended early · retrying in 1s \(try 2\)$/m);
+      expect(trace).toContain("err=ReadFailed socket_err=TlsConnectionTruncated");
+    } finally {
+      for (const socket of tlsSockets) socket.destroy();
+      for (const socket of sockets) socket.destroy();
+      if (proxy?.listening) await new Promise<void>((resolve) => proxy!.close(() => resolve()));
+      if (tlsServer?.listening) await new Promise<void>((resolve) => tlsServer!.close(() => resolve()));
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   test.each([
     ["is missing", (dir: string) => join(dir, "missing.pem")],
@@ -2633,7 +2744,7 @@ describe("custom connection command auth", () => {
       });
 
       // The shell creates the file before it writes the pid: wait for the
-      // whole line (FXC-4311).
+      // whole line.
       helperPid = await pidWrittenTo(pidFile, { timeoutMs: 5000 });
       expect(processAlive(helperPid)).toBe(true);
 
@@ -3941,7 +4052,7 @@ describe("a custom connection as a run's choice", () => {
       await tui.waitForText("local-model", 10000);
       // This launch saved no turn yet, so the picker lists the local session only.
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15000);
       await tui.sendKeys("Enter");
       await tui.waitForText("session resumed", 15000);
       await tui.waitForComposer(10000);
@@ -3957,7 +4068,7 @@ describe("a custom connection as a run's choice", () => {
       await tui.sendText("/provider local");
       await tui.waitForText("Switched to local", 10000);
       await tui.sendText("/resume");
-      await tui.waitForPane((pane) => pane.includes("enter resume"), 15000);
+      await tui.waitForPane((pane) => pane.includes("Sessions 1") && pane.includes("enter resume"), 15000);
       await tui.sendKeys("Enter");
       await tui.waitForText("session resumed", 15000);
       await tui.waitForComposer(10000);
@@ -4111,6 +4222,17 @@ describe("a custom connection as a run's choice", () => {
       expect(saved()).toEqual({ provider: "remote", model: "(no model selected)" });
       expect(f.requests.filter((request) => request.body?.model === "local-model")).toEqual([]);
       expect(f.requests.filter((request) => request.path.includes("unexpected-gateway"))).toEqual([]);
+    } finally { f.close(); }
+  }, 60_000);
+
+  test("fx models ls labels a settings.json connection (settings) and leaves out the active one", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const text = await runFx(["models", "ls"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(text.code, text.stdout + text.stderr).toBe(0);
+      expect(text.stdout).toContain("[models] remote (settings): 1 declared\n - remote-model\n");
+      expect(text.stdout).not.toContain("[models] local (");
+      expect(f.requests).toHaveLength(0);
     } finally { f.close(); }
   }, 60_000);
 });

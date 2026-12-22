@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 
 pub const format_version: i64 = 1;
 pub const max_id_bytes: usize = 256;
-pub const max_timestamp_bytes: usize = 64;
+const max_timestamp_bytes: usize = 64;
 pub const max_bytes: usize = 4 * 1024;
 pub const file_name = "consent.json";
 const temp_prefix = ".consent.json.tmp.";
@@ -87,7 +87,7 @@ pub fn encode(arena: Allocator, record: Record) Allocator.Error![]u8 {
     return out.written();
 }
 
-pub fn matchesDestination(record: Record, team_id: []const u8, project_id: []const u8) bool {
+fn matchesDestination(record: Record, team_id: []const u8, project_id: []const u8) bool {
     return record.version == format_version and
         std.mem.eql(u8, record.team_id, team_id) and
         std.mem.eql(u8, record.project_id, project_id);

@@ -81,9 +81,9 @@
 #                    old rule                                       AcceptedSetsRule
 #
 # steer-queue-today-rule-refusal.cfg and -today-rule-restart.cfg are fx before
-# the report rule fixes: a refused message set the rule (FXC-4561), and only
+# the report rule fixes: a refused message set the rule, and only
 # a spawn line wrote it, so a restart lost a rule a message changed while the
-# subagent worked (FXC-4564).
+# subagent worked.
 #
 # SteerQueueTrace.tla checks runs of the built fx binary against the model;
 # tests/tla/drivers/subagent/driver.ts runs it.
@@ -200,8 +200,8 @@
 # marker and log turn (Session.turnBegins and TurnMarks), the screen's "Cancelled"
 # (finishCancelNotice in app_worker_runtime.zig), and a crash.
 # turn-stop.cfg is the design and must pass, and turn-stop-simulate.cfg walks
-# it at random. Each turn-stop-current-*.cfg is fx before a fix of #5089's
-# review, and each turn-stop-mutation-*.cfg plants one defect; the rule each
+# it at random. Each turn-stop-current-*.cfg is fx before a fix,
+# and each turn-stop-mutation-*.cfg plants one defect; the rule each
 # names must catch it:
 #
 #   current-untargeted-poll  the slot's wait cancels whatever turn runs while
@@ -211,12 +211,12 @@
 #   current-stale-label      the next turn continues a log turn a failed
 #                            commit left open, so its mark names the turn
 #                            before                                          SyncedMarkNamesItsTurn
-#   mutation-counted         fx in #4922: a stop latches "the next turn" by a
+#   mutation-counted         earlier fx: a stop latches "the next turn" by a
 #                            count of turns begun, which a failed start
 #                            leaves armed                                    StopOnlyItsTurn
 #   mutation-counted-skips   the same: a turn queued ahead moves the count,
 #                            so the stop cancels it and the work's own runs  StopReachesItsTurn
-#   mutation-unlabeled-mark  fx in #4922: one synced flag, so a later turn's
+#   mutation-unlabeled-mark  earlier fx: one synced flag, so a later turn's
 #                            mark settles an earlier turn whose end failed
 #                            to save                                         ShownCancelKept
 #
@@ -257,6 +257,10 @@
 #   refuse-first  main's stop refuses the request before it cancels
 #                 the subagent's turn, as fx did before, so the
 #                 subagent can save the call as refused              StopSavesCancelled
+#   reload-cancel-first
+#                 ACP reload cancels the prompt and denies pending
+#                 approvals before interruptApprovalWaits stops the
+#                 waiting children                                   ReloadStopsWaiting
 #
 # No trace driver runs fx along it yet. The inline tests "a stop cancels the
 # child's turn before it refuses the request the child waits on" and "a close
@@ -392,6 +396,7 @@ ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
 ParentApproval parent-approval-mutation-acp-no-ask temporal
 ParentApproval parent-approval-mutation-refuse-first StopSavesCancelled
+ParentApproval parent-approval-mutation-reload-cancel-first ReloadStopsWaiting
 QuestionRoute question-route -
 QuestionRoute question-route-deep -
 QuestionRoute question-route-today NoChildAsksUser

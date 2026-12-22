@@ -68,7 +68,7 @@ pub const State = struct {
     }
 };
 
-pub const HeldChoice = struct {
+const HeldChoice = struct {
     buf: [themes.max_theme_name_bytes]u8 = undefined,
     len: usize,
 

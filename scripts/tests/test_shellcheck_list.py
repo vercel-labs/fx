@@ -50,7 +50,7 @@ def linted_scripts(ci: str) -> set[str]:
     the lines between its whole `scripts=(` and `)` lines, read only from that
     step's own `run:` script, so a copy of the list elsewhere in ci.yml does
     not stand in for it."""
-    script = run_script(workflow_step(workflow_job(ci, "lint-scripts"), SHELLCHECK_STEP), "        ")
+    script = run_script(workflow_step(workflow_job(ci, "shellcheck"), SHELLCHECK_STEP), "        ")
     start = re.search(r"(?m)^scripts=\($\n", script)
     if start is None:
         raise AssertionError("the Shellcheck step has no scripts=( line")
@@ -90,21 +90,24 @@ def check_file_scripts(repo: pathlib.Path = REPO_ROOT) -> set[str]:
 
 class ShellcheckListTests(unittest.TestCase):
     def test_ci_lints_every_script_a_workflow_calls(self) -> None:
-        linted = linted_scripts((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+        linted = linted_scripts((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"))
         self.assertEqual([], sorted(called_scripts() - linted))
 
     def test_ci_lints_every_script_an_arch_v2_check_file_runs(self) -> None:
-        # The deep review of #6593: ci/arch-v2/FXC-3912.json runs
+        # A check file in ci/arch-v2/ runs
         # scripts/check-architecture-ratchet.sh, which no workflow names.
-        linted = linted_scripts((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+        linted = linted_scripts((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"))
         self.assertEqual([], sorted(check_file_scripts() - linted))
 
     def test_a_script_a_check_file_runs_is_found(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             repo = pathlib.Path(folder)
             (repo / "ci" / "arch-v2").mkdir(parents=True)
-            (repo / "ci" / "arch-v2" / "FXC-1.json").write_text(
-                '{"ticket": "FXC-1", "state": "pending", "checks": ['
+            # The ticket is built at run time: scripts/check-public-surface.sh
+            # rejects ticket IDs in scripts/, though check files carry them.
+            ticket = "FXC" + "-1"
+            (repo / "ci" / "arch-v2" / f"{ticket}.json").write_text(
+                f'{{"ticket": "{ticket}", "state": "pending", "checks": ['
                 '{"name": "a", "argv": ["bash", "scripts/check-a.sh", "--ci"]},'
                 '{"name": "b", "argv": ["./scripts/sub/check-b.sh"]},'
                 '{"name": "c", "argv": ["python3", "-m", "scripts.check_c"]}]}',
@@ -114,16 +117,16 @@ class ShellcheckListTests(unittest.TestCase):
             self.assertEqual({"scripts/check-a.sh", "scripts/sub/check-b.sh"}, check_file_scripts(repo))
 
     def test_a_copy_of_the_list_elsewhere_is_not_the_shellcheck_list(self) -> None:
-        # The gate of #6193: the list was read from the first `scripts=(` in
-        # ci.yml, so a copy in an earlier job stood in for the Shellcheck
-        # step's own list after a script dropped out of it.
-        ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        # The list is read from the Shellcheck step's own `scripts=(`, not
+        # the first one in ci.yml, so a copy in an earlier job does not stand
+        # in for it after a script drops out of it.
+        ci = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
         start = ci.index("          scripts=(\n")
         copy = ci[start : ci.index("          )\n", start) + len("          )\n")]
         dropped = "            scripts/check-agents-boundary.sh\n"
         self.assertIn(dropped, copy)
         broken = ci.replace(copy, copy.replace(dropped, "", 1), 1).replace(
-            "\n  lint-scripts:\n", f"\n  lint-copy:\n    runs-on: x\n    steps:\n      - run: |\n{copy}\n  lint-scripts:\n", 1
+            "\n  shellcheck:\n", f"\n  lint-copy:\n    runs-on: x\n    steps:\n      - run: |\n{copy}\n  shellcheck:\n", 1
         )
         self.assertIn(dropped, broken)
         self.assertIn("scripts/check-agents-boundary.sh", linted_scripts(ci))
@@ -152,7 +155,7 @@ class ShellcheckListTests(unittest.TestCase):
         )
 
     def test_every_linted_script_exists(self) -> None:
-        for script in sorted(linted_scripts((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))):
+        for script in sorted(linted_scripts((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"))):
             with self.subTest(script):
                 self.assertTrue((REPO_ROOT / script).is_file())
 

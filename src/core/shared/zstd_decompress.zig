@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 const Limit = std.Io.Limit;
 
 pub const block_size_max: usize = 128 * 1024;
-pub const default_window_len: usize = 8 * 1024 * 1024;
+const default_window_len: usize = 8 * 1024 * 1024;
 /// Buffer size supporting a full 8 MiB window plus one output block and two
 /// 128 KiB scratch regions (compressed block input + decoded literals).
 pub const recommended_buffer_len: usize = default_window_len + 3 * block_size_max;

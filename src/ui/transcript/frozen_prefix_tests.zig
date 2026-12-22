@@ -76,7 +76,10 @@ fn expectSameAsFull(alloc: Allocator, runtime: *TranscriptRuntime) !bool {
     );
     defer alloc.free(plain_full);
 
-    try std.testing.expectEqualDeep(full, resumed);
+    try std.testing.expectEqual(full.flow_prefix.len, resumed.flow_prefix.len);
+    var expected = full;
+    expected.flow_prefix = resumed.flow_prefix;
+    try std.testing.expectEqualDeep(expected, resumed);
     try std.testing.expectEqualStrings(plain_full, plain);
     return resumable;
 }
@@ -412,7 +415,7 @@ test "a new tool row rebuilds only the running step" {
     try std.testing.expect(builds.entriesRead() <= builds.count() * runningStepLength(&runtime));
 }
 
-test "a streamed tool group across assistant text still projects as one group" {
+test "a streamed tool group across assistant text splits into separate groups" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
     defer runtime.deinit(alloc);
@@ -444,7 +447,10 @@ test "a streamed tool group across assistant text still projects as one group" {
     }
     const text = try preparedText(alloc, &runtime);
     defer alloc.free(text);
-    try std.testing.expect(std.mem.find(u8, text, "Read before.txt, after.txt") != null);
+    const before_pos = std.mem.find(u8, text, "Read before.txt") orelse return error.TestUnexpectedResult;
+    const prose_pos = std.mem.find(u8, text, "Checking the next file.") orelse return error.TestUnexpectedResult;
+    const after_pos = std.mem.find(u8, text, "Read after.txt") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(before_pos < prose_pos and prose_pos < after_pos);
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
@@ -1060,5 +1066,85 @@ test "a trimmed output line whose entry had another class reaches its tool group
     try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
     try std.testing.expectEqual(.command_output, transcript_store.rawEntryClass(&runtime, anchor).?);
     try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "reply finish: incremental assistant turn wrap reuses completed prefix on stream append and turn summary" {
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    // Include a preceding user prompt card so the first preparation captures a
+    // frozen prefix before the trailing assistant turn (`capture_at < entries.len`).
+    const prompt = try alloc.dupe(u8, "explain the system");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..400) |i| {
+        try reply.print(alloc, "Line {d}: the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, reply.items);
+
+    const first_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const first_steps = assistant_wrap.test_wrap_steps - first_before;
+    try std.testing.expect(first_steps > 400);
+
+    // Appending one more line during streaming wraps only the newly appended line.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "Final streamed line.\n");
+    const stream_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const stream_steps = assistant_wrap.test_wrap_steps - stream_before;
+    try std.testing.expect(stream_steps < first_steps / 10);
+
+    // Appending the turn summary at turn end reuses the wrapped assistant turn without re-wrapping it.
+    _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 500 });
+    const summary_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    const summary_steps = assistant_wrap.test_wrap_steps - summary_before;
+    try std.testing.expectEqual(@as(usize, 0), summary_steps);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "reply finish: newline-only assistant entry after thematic rule wraps in linear work" {
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+
+    const prompt = try alloc.dupe(u8, "draw rule then blank lines");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    _ = try runtime.appendAssistantThematicRule(alloc);
+
+    const newline_count: usize = 200_000;
+    const newlines = try alloc.alloc(u8, newline_count);
+    defer alloc.free(newlines);
+    @memset(newlines, '\n');
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, newlines);
+
+    const scan_before = assistant_wrap.test_checkpoint_scan_bytes;
+    try prepare(alloc, &runtime);
+    const scanned = assistant_wrap.test_checkpoint_scan_bytes - scan_before;
+    try std.testing.expect(scanned <= newline_count);
+    try std.testing.expectEqual(@as(usize, 0), runtime.borrowedFrozenPrefix().assistant_wrap_cache.checkpoint_source_end);
+    _ = try expectSameAsFull(alloc, &runtime);
+
+    // Once non-newline output arrives after the blank prefix, a reusable
+    // checkpoint is recorded and later appends wrap only the delta.
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "first visible line\n");
+    try prepare(alloc, &runtime);
+    try std.testing.expect(runtime.borrowedFrozenPrefix().assistant_wrap_cache.checkpoint_source_end > newline_count);
+    _ = try expectSameAsFull(alloc, &runtime);
+
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "second visible line\n");
+    const delta_before = assistant_wrap.test_wrap_steps;
+    try prepare(alloc, &runtime);
+    try std.testing.expect(assistant_wrap.test_wrap_steps - delta_before < 100);
     _ = try expectSameAsFull(alloc, &runtime);
 }

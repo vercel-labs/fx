@@ -4,14 +4,17 @@
 (* `step(state, event)` in src/core/images/image_route.zig.                *)
 (*                                                                         *)
 (* Each core event is one action with the same name: TurnStarted,          *)
-(* RequestReady, and CapabilitiesResolved. The environment acts through    *)
-(* the values those events carry and through Crash:                        *)
+(* RequestReady, CapabilitiesResolved, and ModelChanged. The environment   *)
+(* acts through the values those events carry and through Crash:           *)
 (*   - the catalog can be listed, missing the model, or down (a refused,   *)
 (*     slow, or garbage catalog reads as down), in any order;              *)
 (*   - a reply can be lost (the next turn starts first), duplicated, or    *)
 (*     stale (CapabilitiesResolved with nothing waiting);                  *)
 (*   - a request can be delivered twice (RequestReady while a reply is     *)
 (*     owed);                                                              *)
+(*   - the person can pick another model at any step (ModelChanged), as    *)
+(*     they do when the turn's model refuses a request: the turn goes on   *)
+(*     with the picked model's support, and a reply still owed is dropped; *)
 (*   - the process can crash at any step, which drops all core state.      *)
 (* A second process is not modeled: core state lives in one turn of one    *)
 (* process and nothing else can read or write it.                          *)
@@ -51,6 +54,7 @@ Acts == [name: {"Init", "Crash"}]
         \cup [name: {"TurnStarted"}, view: Views]
         \cup [name: {"RequestReady"}, req: Requests]
         \cup [name: {"CapabilitiesResolved"}, view: Views, answered: Pending]
+        \cup [name: {"ModelChanged"}, view: Views]
 
 VARIABLES support, resolved, notified, pending, out, act
 
@@ -135,6 +139,17 @@ CapabilitiesResolved(v) ==
             /\ notified' = DecideNotified(s, Head(pending), notified)
             /\ UNCHANGED resolved
 
+\* The turn goes on with another model, whose catalog view is v. The turn
+\* has not asked about that model, so it may ask once more, and the notice
+\* it already gave about a down catalog stays given.
+ModelChanged(v) ==
+    /\ act' = [name |-> "ModelChanged", view |-> v]
+    /\ support' = Derive(v)
+    /\ resolved' = FALSE
+    /\ pending' = <<>>
+    /\ out' = <<>>
+    /\ UNCHANGED notified
+
 \* The process dies; the next process starts from the core's zero state.
 Crash ==
     /\ act' = [name |-> "Crash"]
@@ -150,6 +165,7 @@ Next ==
     \/ \E v \in Views : TurnStarted(v)
     \/ \E r \in Requests : RequestReady(r)
     \/ \E v \in Views : CapabilitiesResolved(v)
+    \/ \E v \in Views : ModelChanged(v)
     \/ Crash
 
 \* A reply the shell waits for arrives unless the turn ends first.
@@ -182,9 +198,10 @@ Bounded ==
 
 \* L1: a model the catalog lists with vision takes images inline, whatever
 \* its file-input tag says; one listed without vision does not; an unlisted
-\* model or an unreachable catalog leaves support unknown.
+\* model or an unreachable catalog leaves support unknown. A model picked
+\* during the turn is judged by its own view.
 VisionImpliesNative ==
-    (act.name = "TurnStarted" \/ (act.name = "CapabilitiesResolved" /\ act.answered # <<>>)) =>
+    (act.name \in {"TurnStarted", "ModelChanged"} \/ (act.name = "CapabilitiesResolved" /\ act.answered # <<>>)) =>
         /\ (act.view.kind = "listed" /\ act.view.vision) => support = "native"
         /\ (act.view.kind = "listed" /\ ~act.view.vision) => support = "non_native"
         /\ act.view.kind # "listed" => support = "unknown"
@@ -265,7 +282,7 @@ TurnResets ==
 PendingWaitsForReply ==
     pending # <<>> => (resolved /\ support = "unknown" /\ (out = <<>> \/ out = <<[kind |-> "resolve"]>>))
 
-\* L8: at most one capability request per turn.
+\* L8: at most one capability request per turn and model.
 ResolveOncePerTurn == [][(\E i \in 1..Len(out') : out'[i].kind = "resolve") => ~resolved]_vars
 
 \* L9: at most one catalog-down notice per turn.
@@ -279,6 +296,15 @@ StaleReplyIsQuiet ==
     [][(act'.name = "CapabilitiesResolved" /\ pending = <<>>) =>
           (out' = <<>> /\ UNCHANGED <<support, resolved, notified, pending>>)]_vars
 
-\* L12: every request that waits is answered, unless its turn ends.
+\* L16: a model picked during the turn starts with nothing owed or emitted
+\* and the capability request unspent, so the turn asks about the picked
+\* model before it judges its support unknown; the catalog-down notice the
+\* turn gave stays spent.
+ModelChangeResets ==
+    [][act'.name = "ModelChanged" =>
+          (~resolved' /\ pending' = <<>> /\ out' = <<>> /\ notified' = notified)]_vars
+
+\* L12: every request that waits is answered, unless its turn ends or the
+\* person picks another model.
 Answered == (pending # <<>>) ~> (pending = <<>>)
 =============================================================================

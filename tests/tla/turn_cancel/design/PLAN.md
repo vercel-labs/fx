@@ -35,7 +35,7 @@ The worker owns cancel requests by turn id, in one locked step, and a kept cance
 | `src/acp/sessions.zig:1573`, `src/acp/server.zig:323` | `sink.watchCancel(&cancel_intent)` | `sink.beginTurn(id)`; `session/cancel` calls `sink.requestMark(id)` |
 | `src/core/subagent/agent_adapter.zig:707`, `:719` | `watchChildCancel`, `child.watchCancel(flag)` | `beginTurn(id)` and `requestMark(id)` |
 | `tests/tla/subagent/TurnStop.tla:429` | the invariant `MatchingTurnContinues` requires a later turn to continue another's log turn (`turn-stop.cfg`, `turn-stop-simulate.cfg`, `turn-stop-mutation-supersede-earlier-host.cfg`) | drop the invariant, the continuation it checks, and that mutation config; `TurnCancel.tla` owns log turns |
-| `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh` | no `turn_cancel` job | run `tests/tla/turn_cancel/check.sh` with the subagent and session-write models |
+| `.github/workflows/pr.yml`, `scripts/ci_checks/tla.json` | no `turn_cancel` job | run `tests/tla/turn_cancel/check.sh` with the subagent and session-write models |
 
 ## Edge cases
 
@@ -43,7 +43,7 @@ The table in `TECHNICAL.md` is the list. Each row maps to a bug test below or to
 
 ## Tests, one per bug, each failing first on `79825aadd`
 
-B1 to B11 have tests that failed first in their own round; the build keeps them and runs each against the new code. B11's test changes, because a later turn no longer continues the log turn. B12 to B14 are new, from the #5232 review's repros, and fail on `79825aadd`.
+B1 to B11 have tests that failed first in their own round; the build keeps them and runs each against the new code. B11's test changes, because a later turn no longer continues the log turn. B12 to B14 are new and fail on `79825aadd`.
 
 | Bug | Test (file: name) |
 | --- | --- |
@@ -62,16 +62,16 @@ B1 to B11 have tests that failed first in their own round; the build keeps them 
 | B13 | `session_adapter.zig`, new: "a mark asked for a turn before its first write goes into that write, and the open log turn of the turn before stays unmarked (D108)" |
 | B14 | `session_adapter.zig`, new: "a write that fails leaves the open log turn and its owner as they were (D108)" |
 
-From the #5232 review's follow-ups, also add: `worker_runtime.zig` "an approval wait's cancel names the shown turn" for `cancelApprovalWait`, and "a ninth stop before the take never drops a stop that a take still reads" for `stopped_turns`.
+Also add: `worker_runtime.zig` "an approval wait's cancel names the shown turn" for `cancelApprovalWait`, and "a ninth stop before the take never drops a stop that a take still reads" for `stopped_turns`.
 
 ## Build order
 
-1. Write B11 (renamed) to B14 and the two follow-up tests; run each with `zig build test -Dtest-filter=<file>.test` and see it fail on `79825aadd`.
+1. Write B11 (renamed) to B14 and the two added tests; run each with `zig build test -Dtest-filter=<file>.test` and see it fail on `79825aadd`.
 2. Session: the owned log turn, `beginTurn`, `requestMark`, `turnFinal`; drop the label and the takeover.
 3. Worker and deps: `requestMark` in each locked step; drop the bool, the synced slot, and the untargeted calls.
 4. Hosts: app, `fx ask`, ACP through the sink, plain subagent run.
 5. Screen: notices by `{turn, session}` and `turnFinal`.
-6. `TurnStop.tla` without `MatchingTurnContinues`; run `tests/tla/turn_cancel/check.sh` in the job that runs `tests/tla/subagent/check.sh` (`ci.yml:1503`).
+6. `TurnStop.tla` without `MatchingTurnContinues`; run `tests/tla/turn_cancel/check.sh` in the job that runs `tests/tla/subagent/check.sh` (`tla-subagent-models` in `.github/workflows/pr.yml`).
 7. Run every test in the table, `tests/tla/turn_cancel/check.sh`, `tests/tla/recovery/check.sh`, `tests/tla/subagent/check.sh`, the E2E files in `TECHNICAL.md`, and drive `./zig-out/bin/fx`: Esc, "Cancelled", `kill -9`, `fx -c`.
 
 ## Open questions

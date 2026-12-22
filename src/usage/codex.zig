@@ -106,19 +106,19 @@ pub const Profile = struct {
 };
 
 /// One model at one speed (`standard`, `fast`) on one day.
-pub const ModelValue = struct {
+const ModelValue = struct {
     model: []const u8,
     speed: []const u8,
     value: f64,
 };
 
 /// Usage from one surface (the CLI, the desktop app, ...) on one day.
-pub const SurfaceValue = struct {
+const SurfaceValue = struct {
     surface: []const u8,
     value: f64,
 };
 
-pub const BreakdownDay = struct {
+const BreakdownDay = struct {
     /// Days since the Unix epoch.
     day: i64,
     models: []const ModelValue = &.{},
@@ -240,7 +240,7 @@ pub fn formatShare(buf: *[8]u8, percent: f64) []const u8 {
 
 /// A readable name for one of ChatGPT's surface keys; work and personal
 /// variants share one name, so their usage adds up.
-pub fn surfaceLabel(key: []const u8) []const u8 {
+fn surfaceLabel(key: []const u8) []const u8 {
     const names = [_]struct { []const u8, []const u8 }{
         .{ "desktop_app", "desktop app" },
         .{ "work_desktop", "desktop app" },

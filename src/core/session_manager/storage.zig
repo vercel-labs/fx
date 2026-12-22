@@ -527,7 +527,7 @@ const Listing = struct {
 
 pub const WriteOutcome = enum { complete, fail, die };
 
-pub const Reserve = enum { reserved, unsupported };
+const Reserve = enum { reserved, unsupported };
 
 /// Whether APFS keeps a write into blocks that `F_PREALLOCATE` held, and its
 /// sync, when the disk is full. The one switch for the reserve on macOS:

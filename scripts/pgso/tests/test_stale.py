@@ -653,7 +653,7 @@ class FindNightProfileTests(unittest.TestCase):
         return answer
 
     def test_a_night_counts_only_for_a_target_whose_own_aggregate_passed(self) -> None:
-        # The Dec 11 night: Linux passed, the macOS aggregate was skipped.
+        # A night where Linux passed and the macOS aggregate was skipped.
         api = self.nights({2: {"aarch64-linux": "success", "aarch64-macos": "skipped"}, 1: {"aarch64-linux": "success", "aarch64-macos": "success"}})
         self.assertEqual(2, stale.find_night_profile("o/r", "aarch64-linux", api)["run_id"])
         self.assertEqual({"run_id": 1, "head_sha": "1111", "artifact": "pgso-candidate-1-attempt-1"}, stale.find_night_profile("o/r", "aarch64-macos", api))
@@ -670,7 +670,7 @@ class FindNightProfileTests(unittest.TestCase):
 
 
 class AlreadyCheckedTests(unittest.TestCase):
-    WORKFLOW = PGSO.parents[1] / ".github" / "workflows" / "pgso-stale-linux-arm64.yml"
+    WORKFLOW = PGSO.parents[1] / ".github" / "workflows" / "nightly.yml"
 
     def api(self, runs: dict[int, dict[str, str]]):
         def answer(path: str, key: str | None = None) -> object:
@@ -709,15 +709,15 @@ class AlreadyCheckedTests(unittest.TestCase):
             paths.append(path)
             if "/workflows/" in path:
                 return {"workflow_runs": [{"id": 1}]}
-            return {"jobs": [{"name": macos.candidate_job, "conclusion": "success"}, {"name": stale.STALE_REPORT_JOB, "conclusion": "success"}]}
+            return {"jobs": [{"name": macos.candidate_job, "conclusion": "success"}, {"name": macos.report_job, "conclusion": "success"}]}
 
         self.assertTrue(stale.already_checked("o/r", "abc", 99, "aarch64-macos", api=answer))
-        self.assertIn("/workflows/pgso-stale-macos-arm64.yml/", paths[0])
+        self.assertIn("/workflows/nightly.yml/", paths[0])
         # A Linux check of the same commit does not count for macOS.
-        self.assertFalse(self.checked({1: {LINUX_JOB: "success", stale.STALE_REPORT_JOB: "success"}}, target="aarch64-macos"))
+        self.assertFalse(self.checked({1: {LINUX_JOB: "success", stale.TARGETS["aarch64-linux"].report_job: "success"}}, target="aarch64-macos"))
 
     def test_the_current_run_does_not_count_itself(self) -> None:
-        self.assertFalse(self.checked({99: {stale.TARGETS["aarch64-linux"].candidate_job: "success", stale.STALE_REPORT_JOB: "success"}}))
+        self.assertFalse(self.checked({99: {stale.TARGETS["aarch64-linux"].candidate_job: "success", stale.TARGETS["aarch64-linux"].report_job: "success"}}))
 
     def test_an_answer_that_cannot_be_read_means_check_again(self) -> None:
         def failing(path: str, key: str | None = None) -> object:
@@ -744,21 +744,26 @@ class AlreadyCheckedTests(unittest.TestCase):
     def test_the_workflow_decides_with_it_and_runs_when_it_fails(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
         self.assertIn('python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --target aarch64-linux) || checked=false', text)
-        self.assertEqual(stale.TARGETS["aarch64-linux"].candidate_job, job_name(text, "stale-candidate"))
-        self.assertEqual(stale.STALE_REPORT_JOB, job_name(text, "report"))
+        self.assertEqual(stale.TARGETS["aarch64-linux"].candidate_job, job_name(text, "pgso-stale-linux-arm64"))
+        self.assertEqual(stale.TARGETS["aarch64-linux"].report_job, job_name(text, "pgso-stale-linux-arm64-report"))
 
     def test_each_target_has_its_workflow_with_the_names_it_reads(self) -> None:
+        job_ids = {
+            "aarch64-linux": ("pgso-stale-linux-arm64", "pgso-stale-linux-arm64-report"),
+            "aarch64-macos": ("pgso-stale-macos-arm64", "pgso-stale-macos-arm64-report"),
+        }
         for target, check in stale.TARGETS.items():
             text = (self.WORKFLOW.parent / check.workflow).read_text(encoding="utf-8")
-            self.assertEqual(check.candidate_job, job_name(text, "stale-candidate"), target)
-            self.assertEqual(stale.STALE_REPORT_JOB, job_name(text, "report"), target)
+            cand_id, rep_id = job_ids[target]
+            self.assertEqual(check.candidate_job, job_name(text, cand_id), target)
+            self.assertEqual(check.report_job, job_name(text, rep_id), target)
             calls = {}
             for call in text.split("python3 -m scripts.pgso.stale ")[1:]:
                 command, rest = re.split(r"\s", call, maxsplit=1)
-                calls[command] = rest.split("\n      - ")[0]
+                snippet = rest.split("\n      - ")[0]
+                if f"--target {target}" in snippet:
+                    calls[command] = snippet
             self.assertEqual({"already-checked", "find-profile", "candidate", "report"}, set(calls), target)
-            for command, call in calls.items():
-                self.assertIn(f"--target {target}", call, (target, command))
 
 
 
@@ -792,75 +797,42 @@ def permissions(text: str) -> dict[str, dict[str, str]]:
 class StaleWorkflowRulesTests(unittest.TestCase):
     def test_macos_runs_on_a_schedule_or_a_dispatch_never_a_pull_request(self) -> None:
         # macOS runners are scarce, and the Linux check already covers pull requests.
-        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
-        self.assertEqual({"schedule": [], "workflow_dispatch": []}, triggers(text))
+        text = (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8")
+        self.assertEqual({"schedule", "workflow_dispatch"}, set(triggers(text)))
+        pr_jobs = workflow_jobs((WORKFLOWS / "pr.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("pgso-stale-macos-arm64", pr_jobs)
+        self.assertIn("pgso-stale-linux-arm64", pr_jobs)
 
-    def test_linux_runs_on_pull_requests_only_for_the_pgso_paths(self) -> None:
-        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
-        self.assertEqual(
-            {
-                "schedule": [],
-                "pull_request": [
-                    "scripts/pgso/**",
-                    "scripts/__init__.py",
-                    "scripts/child_process.py",
-                    "scripts/clean_git.py",
-                    "scripts/release_dry_run.py",
-                    "scripts/smoke-binary.sh",
-                    "scripts/zig_imports.py",
-                    "scripts/zig_verbose.py",
-                    "build.zig",
-                    ".github/workflows/pgso-stale-linux-arm64.yml",
-                ],
-                "workflow_dispatch": [],
-            },
-            triggers(text),
-        )
-
-    def test_linux_runs_on_pull_requests_for_every_helper_the_check_imports(self) -> None:
-        # A change to a script that stale.py imports, directly or through
-        # another, starts the check (FXC-4337).
-        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
+    def test_linux_runs_on_pull_requests_for_every_helper_and_script(self) -> None:
+        from scripts import select_checks
+        groups = select_checks.read_groups_dir(PGSO.parents[1] / "scripts" / "ci_checks")
         helpers = {helper for helper in imported_helpers("scripts/pgso/stale.py") if not helper.startswith("scripts/pgso/")}
         self.assertIn("scripts/zig_verbose.py", helpers)
-        self.assertEqual([], sorted(helpers - set(triggers(text)["pull_request"])))
+        needed = helpers | {"scripts/pgso/stale.py", "scripts/smoke-binary.sh", "build.zig"}
+        for path in sorted(needed):
+            with self.subTest(path=path):
+                chosen = select_checks.select_groups([path], groups, own_files={}, labels=set(), coverage=None)
+                self.assertIn("pgso-stale", chosen)
 
-    def test_linux_runs_on_pull_requests_for_every_script_the_check_runs(self) -> None:
-        # The candidate job runs scripts/smoke-binary.sh, so a change to it
-        # alone starts the check (FXC-4348).
-        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
-        runs = scripts_run_by("pgso-stale-linux-arm64.yml")
-        self.assertEqual({"scripts/__init__.py", "scripts/pgso/__init__.py", "scripts/pgso/stale.py", "scripts/smoke-binary.sh"}, runs)
-        self.assertEqual([], sorted(script for script in runs if not covered(script, triggers(text)["pull_request"])))
-
-    def test_only_the_report_job_may_write_and_only_issues(self) -> None:
-        for check in stale.TARGETS.values():
-            text = (WORKFLOWS / check.workflow).read_text(encoding="utf-8")
-            self.assertEqual(
-                {"": {"actions": "read", "contents": "read"}, "report": {"contents": "read", "issues": "write"}},
-                permissions(text),
-                check.workflow,
-            )
+    def test_only_the_report_jobs_may_write_issues(self) -> None:
+        text = (WORKFLOWS / "nightly.yml").read_text(encoding="utf-8")
+        perms = permissions(text)
+        for job_id in ("pgso-stale-linux-arm64-decide", "pgso-stale-linux-arm64", "pgso-stale-macos-arm64-decide", "pgso-stale-macos-arm64"):
+            self.assertEqual({"actions": "read", "contents": "read"}, perms[job_id])
+        for job_id in ("pgso-stale-linux-arm64-report", "pgso-stale-macos-arm64-report"):
+            self.assertEqual({"contents": "read", "issues": "write"}, perms[job_id])
 
     def test_the_permissions_reader_reads_only_whole_lines(self) -> None:
-        # The deep review of #6193: `permissions:#note` read as the key, and a
-        # comment after `jobs:` or a job header hid the job, so its block was
-        # read under the job above it, or as the workflow's.
         with self.assertRaisesRegex(AssertionError, "not a whole permissions: header"):
             permissions("permissions:#note\n")
-        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
-        self.assertIn("\njobs:\n", text)
-        self.assertIn("\n  report:\n", text)
-        commented = text.replace("\njobs:\n", "\njobs: # every job\n", 1).replace("\n  report:\n", "\n  report: # opens the issue\n", 1)
-        self.assertEqual(permissions(text), permissions(commented))
+        sample = "permissions:\n  actions: read\n  contents: read\njobs:\n  report:\n    runs-on: ubuntu-24.04\n    permissions:\n      contents: read\n      issues: write\n"
+        commented = sample.replace("\njobs:\n", "\njobs: # every job\n", 1).replace("\n  report:\n", "\n  report: # opens the issue\n", 1)
+        self.assertEqual(permissions(sample), permissions(commented))
         self.assertEqual({"contents": "read", "issues": "write"}, permissions(commented)["report"])
         self.assertEqual({"": {"": "write-all"}}, permissions("permissions: write-all\t# wide\njobs:\n  a:\n    runs-on: x\n"))
         for bad in ("permissions:\n  contents:read\n", "permissions:\n  contents: read#x more\n", "permissions:\n   contents: read\n"):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 permissions(bad + "jobs:\n  a:\n    runs-on: x\n")
-        # The deep review of #6247: YAML reads `contents: #note` as an empty
-        # value, not `#note`, and refuses a key twice in one block, which
-        # read as its last value.
         for bad, message in (
             ("permissions:\n  contents: #note\n", "not one key: value"),
             ("permissions:\n  contents: #\n", "not one key: value"),
@@ -871,13 +843,12 @@ class StaleWorkflowRulesTests(unittest.TestCase):
                 permissions(bad if bad.startswith("jobs:") else bad + "jobs:\n  a:\n    runs-on: x\n")
 
     def test_the_trigger_reader_reads_only_whole_header_lines(self) -> None:
-        # A `#` glued to a trigger header is no trigger, as YAML reads it.
         with self.assertRaisesRegex(AssertionError, "no trigger header"):
             triggers("on:\n  pull_request:#note\n  schedule:\njobs:\n")
         self.assertEqual({"schedule": [], "workflow_dispatch": []}, triggers("on: # rare\n  schedule: # nightly\n    - cron: '0 1 * * *'\n  workflow_dispatch:\njobs:\n"))
 
     def test_the_rule_readers_see_a_planted_fault(self) -> None:
-        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
+        text = "on:\n  schedule:\n    - cron: '0 1 * * *'\npermissions:\n  actions: read\n  contents: read\njobs:\n  stale-candidate:\n    runs-on: macos-15\n"
         planted = text.replace("on:\n  schedule:\n", "on:\n  pull_request:\n  schedule:\n", 1)
         self.assertIn("pull_request", triggers(planted))
         planted = text.replace("permissions:\n  actions: read\n  contents: read\n", "permissions:\n  actions: read\n  contents: write\n", 1)
@@ -925,10 +896,10 @@ class NightlyNameTests(unittest.TestCase):
             self.assertIn(f"name: {stale.TARGETS[target].artifact_prefix}${{{{ github.sha }}}}-attempt-", text, target)
 
     def test_the_job_readers_read_only_whole_job_lines(self) -> None:
-        # The deep review of #6247: these read job headers anywhere in the
-        # file. A comment after a job header hid the job, so its call was read
-        # under the job above it, and a copy of the call line in another job's
-        # run script read as that job's call.
+        # These read only whole job header lines. A comment after a job header
+        # must not hide the job, or its call reads under the job above it, and
+        # a copy of the call line in another job's run script is not that
+        # job's call.
         call = "    uses: ./.github/workflows/pgso-macos-arm64.yml\n"
         doc = "  docs:\n    runs-on: x\n    steps:\n      - run: |\n          uses: ./.github/workflows/pgso-macos-arm64.yml\n"
         self.assertEqual("build-macos-arm64", caller_job(f"jobs:\n{doc}  build-macos-arm64: # macOS\n{call}", "pgso-macos-arm64.yml"))
@@ -940,10 +911,8 @@ class NightlyNameTests(unittest.TestCase):
             job_name("jobs:\n  a:\n    runs-on: x\n  aggregate:#last\n    name: Aggregate\n", "aggregate")
         with self.assertRaisesRegex(AssertionError, "no aggregate job"):
             job_name("env:\n  aggregate:\n    name: Aggregate\njobs:\n  a:\n    runs-on: x\n", "aggregate")
-        # The deep review of #6384: YAML reads `name: # shown` as an empty
-        # name, but `# shown` read as the name.
-        # The deep review of #6524: after `name: ` with a space, the next line
-        # read as the name.
+        # YAML reads `name: # shown` as an empty name, not `# shown`. After
+        # `name: ` with a space, the next line is not the name.
         for empty in ("    name: # shown\n", "    name:\t#\n", "    name:\n", "    name: \n", "    name:   \n"):
             with self.subTest(empty=empty), self.assertRaisesRegex(AssertionError, "the aggregate job has no name"):
                 job_name(f"jobs:\n  aggregate:\n{empty}    needs: [a]\n", "aggregate")
@@ -952,10 +921,10 @@ class NightlyNameTests(unittest.TestCase):
         self.assertEqual("Aggregate", job_name("jobs:\n  aggregate:\n    name:   Aggregate\n", "aggregate"))
 
     def test_the_job_name_reader_reads_only_the_jobs_own_lines(self) -> None:
-        # The deep review of #6384: the stale-candidate and report names were
-        # read with `<job>:\n    name: (.+)\n` anywhere in the file, so a
-        # comment after the job header or a key before `name:` failed a good
-        # workflow, and a copy outside jobs: or a longer job id read as the job.
+        # The stale-candidate and report names are not read with
+        # `<job>:\n    name: (.+)\n` anywhere in the file: a comment after the
+        # job header or a key before `name:` would fail a good workflow, and a
+        # copy outside jobs: or a longer job id would read as the job.
         self.assertEqual("Report", job_name("jobs:\n  report: # issue\n    needs: [a]\n    name: Report # shown\n", "report"))
         decoys = "env:\n  report:\n    name: Wrong\njobs:\n  stale-report:\n    name: Wrong too\n"
         self.assertEqual("Report", job_name(f"{decoys}  report:\n    name: Report\n", "report"))

@@ -8,7 +8,7 @@ const Allocator = std.mem.Allocator;
 /// Trusted facts accepted only after the caller has completed its own private
 /// admission decision. This module constructs terminal authority; it does not
 /// decide whether that authority should be granted.
-pub const AuthorityPreparation = struct {
+const AuthorityPreparation = struct {
     profile_user: []const u8,
     durable_session_id: []const u8,
     workspace_root: []const u8,

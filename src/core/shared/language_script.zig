@@ -52,7 +52,7 @@ fn profile_non_latin_prose(text: []const u8) Profile {
     return profile_with_filter(text, true, false);
 }
 
-pub const ProsePair = struct { all: Profile, non_latin: Profile };
+const ProsePair = struct { all: Profile, non_latin: Profile };
 
 pub fn profile_prose_pair(text: []const u8) ProsePair {
     var counts = count_text(text, true);

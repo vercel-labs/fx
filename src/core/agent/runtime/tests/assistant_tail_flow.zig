@@ -107,7 +107,7 @@ test "the stream sends the open line as a tail and not as committed text" {
     runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "Plain **bo");
 
     // The open bold waits for its partner, so the tail shows only "Plain" and
-    // never shows "bo" in a style that could still change (FXC-2779).
+    // never shows "bo" in a style that could still change.
     try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
     try std.testing.expectEqual(@as(usize, 1), capture_state.calls);
     try std.testing.expectEqualStrings("Plain", capture_state.history.items[0]);
@@ -552,4 +552,82 @@ test "staged language preview preserves cancellation policy across long Latin an
         try std.testing.expectEqualStrings("", stream_ctx.accepted_source());
         try std.testing.expectEqualStrings("", stream_ctx.interruption_source_or(""));
     }
+}
+
+test "text_and_tail delivers committed text and replacement tail atomically and rolls back on error" {
+    const alloc = std.testing.allocator;
+    const AtomicCapture = struct {
+        alloc: std.mem.Allocator,
+        atomic_calls: usize = 0,
+        tail_only_calls: usize = 0,
+        fail_next: bool = false,
+        committed: std.ArrayList(u8) = .empty,
+        last_tail: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.committed.deinit(self.alloc);
+            self.last_tail.deinit(self.alloc);
+        }
+
+        fn pushTail(raw: *anyopaque, a: std.mem.Allocator, update: assistant_presentation.AssistantTailUpdate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.tail_only_calls += 1;
+            self.last_tail.clearRetainingCapacity();
+            for (update.events) |ev| if (ev == .text) try self.last_tail.appendSlice(self.alloc, ev.text);
+            update.deinit(a);
+        }
+
+        fn pushTextAndTail(raw: *anyopaque, a: std.mem.Allocator, text: []const u8, update: assistant_presentation.AssistantTailUpdate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fail_next) {
+                self.fail_next = false;
+                return error.OutOfMemory;
+            }
+            self.atomic_calls += 1;
+            try self.committed.appendSlice(self.alloc, text);
+            self.last_tail.clearRetainingCapacity();
+            for (update.events) |ev| if (ev == .text) try self.last_tail.appendSlice(self.alloc, ev.text);
+            update.deinit(a);
+        }
+    };
+
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var cap = AtomicCapture{ .alloc = alloc };
+    defer cap.deinit();
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .alloc = alloc,
+        .semantic_presentation = .{
+            .ctx = &cap,
+            .table = TailCapture.unexpectedTable,
+            .code_block = TailCapture.unexpectedCodeBlock,
+            .thematic_rule = TailCapture.unexpectedRule,
+            .assistant_tail = AtomicCapture.pushTail,
+            .text_and_tail = AtomicCapture.pushTextAndTail,
+            .open_line_preview = .live,
+        },
+    };
+    defer stream_ctx.deinit();
+
+    // First line waits in pending_top_level_line (tail only).
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "first line\n");
+    try std.testing.expectEqual(@as(usize, 0), cap.atomic_calls);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_only_calls);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+
+    // Second line commits "first line\n" and leaves "second line\nthird" as tail in ONE atomic call.
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "second line\nthird");
+    try std.testing.expectEqual(@as(usize, 1), cap.atomic_calls);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_only_calls);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+    try std.testing.expectEqualStrings("first line\n", cap.committed.items);
+    try std.testing.expectEqualStrings("second line\nthird", cap.last_tail.items);
+
+    // Failure in text_and_tail must free update without leaking.
+    cap.fail_next = true;
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, " more\nfourth");
+    try std.testing.expectEqual(@as(usize, 1), cap.atomic_calls);
 }

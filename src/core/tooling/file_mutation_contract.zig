@@ -28,14 +28,14 @@ pub const PathSpan = struct {
     end: usize,
 };
 
-pub const VerifiedTraversalAnchor = struct {
+const VerifiedTraversalAnchor = struct {
     scope: enum { workspace, external },
     path_end: usize,
     identity: FileIdentity,
     relative_components: []const PathSpan,
 };
 
-pub const TraversalDirectoryState = union(enum) {
+const TraversalDirectoryState = union(enum) {
     existing: FileIdentity,
     create: struct {
         permission_target_index: usize,
@@ -111,10 +111,6 @@ pub const ResolvedFileMutationTargets = struct {
         return self.canonical_target_path[span.start..span.end];
     }
 
-    pub fn traversalPath(self: ResolvedFileMutationTargets, entry: TraversalDirectory) []const u8 {
-        return self.canonical_target_path[0..entry.path_end];
-    }
-
     pub fn permissionPath(self: ResolvedFileMutationTargets, item: ResolvedPermissionTarget) []const u8 {
         return self.canonical_target_path[0..item.path_end];
     }
@@ -158,15 +154,14 @@ pub const PolicyEvaluatedFileTargets = struct {
         return self.canonical_target_path[span.start..span.end];
     }
 
-    pub fn traversalPath(self: PolicyEvaluatedFileTargets, entry: TraversalDirectory) []const u8 {
-        return self.canonical_target_path[0..entry.path_end];
-    }
-
     pub fn permissionPath(self: PolicyEvaluatedFileTargets, item: EvaluatedPermissionTarget) []const u8 {
         return self.canonical_target_path[0..item.path_end];
     }
 
-    pub fn authorizationEql(
+    /// Compares the canonical target, traversal anchor and directories, and each
+    /// permission target's path and filesystem identity, ignoring policy-mode
+    /// evaluation fields (`rule`, `session_grant_allowed`, `prompt_required`).
+    pub fn targetIdentityEql(
         a: PolicyEvaluatedFileTargets,
         b: PolicyEvaluatedFileTargets,
     ) bool {
@@ -176,7 +171,25 @@ pub const PolicyEvaluatedFileTargets = struct {
         if (!std.meta.eql(a.anchor.identity, b.anchor.identity)) return false;
         if (!sliceEql(PathSpan, a.anchor.relative_components, b.anchor.relative_components)) return false;
         if (!sliceEql(TraversalDirectory, a.traversal_directories, b.traversal_directories)) return false;
-        if (!sliceEql(EvaluatedPermissionTarget, a.items, b.items)) return false;
+        if (a.items.len != b.items.len) return false;
+        for (a.items, b.items) |a_item, b_item| {
+            if (a_item.kind != b_item.kind) return false;
+            if (a_item.disposition != b_item.disposition) return false;
+            if (a_item.path_end != b_item.path_end) return false;
+            if (!std.meta.eql(a_item.expected_identity, b_item.expected_identity)) return false;
+        }
+        return true;
+    }
+
+    pub fn authorizationEql(
+        a: PolicyEvaluatedFileTargets,
+        b: PolicyEvaluatedFileTargets,
+    ) bool {
+        if (!a.targetIdentityEql(b)) return false;
+        for (a.items, b.items) |a_item, b_item| {
+            if (a_item.rule != b_item.rule) return false;
+            if (a_item.session_grant_allowed != b_item.session_grant_allowed) return false;
+        }
         return a.prompt_required == b.prompt_required;
     }
 

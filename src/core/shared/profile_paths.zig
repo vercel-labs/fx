@@ -22,7 +22,7 @@ pub const backups_dir_name = "backups";
 /// workspace (`src/core/session/draft_saver.zig`).
 pub const drafts_dir_name = "drafts";
 /// Workspace file index snapshots, one `<sha256>.idx` per listing.
-pub const file_index_dir_name = "file-index";
+const file_index_dir_name = "file-index";
 /// Copies of model catalogs, one `<sha256>.json` per place and access.
 pub const model_catalog_dir_name = "model-catalog";
 pub const mcp_credentials_dir_name = "mcp-credentials";
@@ -35,7 +35,6 @@ const settings_file_name = "settings.json";
 pub const settings_lock_file_name = "settings.lock";
 const mcp_config_file_name = "mcp.json";
 const managed_skills_dir_name = "skills";
-const mods_dir_name = "mods";
 const logs_dir_name = "logs";
 const trace_log_file_name = "trace.log";
 const recordings_dir_name = "recordings";
@@ -45,7 +44,7 @@ const review_records_dir_name = "review-records";
 /// other thread runs. Null means fx keeps its files in `~/.fx`.
 var fx_home: ?[]const u8 = null;
 
-pub const FxHomeError = error{ FxHomeNotAbsolute, FxHomeIsRoot, FxHomeIsHome };
+const FxHomeError = error{ FxHomeNotAbsolute, FxHomeIsRoot, FxHomeIsHome };
 
 /// Points every profile path at `value`, which must be an absolute path
 /// other than `/` and other than `home`: fx keeps its folder private, which
@@ -166,11 +165,11 @@ pub fn mcpConfigPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{mcp_config_file_name});
 }
 
-pub fn mcpCredentialsDir(alloc: Allocator, home: []const u8) ![]u8 {
+fn mcpCredentialsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{mcp_credentials_dir_name});
 }
 
-pub fn mcpCredentialsPath(alloc: Allocator, home: []const u8) ![]u8 {
+fn mcpCredentialsPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{ mcp_credentials_dir_name, mcp_credentials_file_name });
 }
 
@@ -180,17 +179,6 @@ pub fn mcpToolNamesDir(alloc: Allocator, home: []const u8) ![]u8 {
 
 pub fn managedSkillsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{managed_skills_dir_name});
-}
-
-pub fn modsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return rootPath(alloc, home, &.{mods_dir_name});
-}
-
-/// The mods folder that sits beside a managed skills folder under the same
-/// fx folder (`rootPath` joins both). Null when the path has no parent.
-pub fn modsDirBesideSkills(alloc: Allocator, managed_skills_dir: []const u8) !?[]u8 {
-    const fx_folder = std.Io.Dir.path.dirname(managed_skills_dir) orelse return null;
-    return try std.Io.Dir.path.join(alloc, &.{ fx_folder, mods_dir_name });
 }
 
 /// `managedSkillsDir` inside `root_parent`, the folder that holds fx's
@@ -211,19 +199,19 @@ pub fn authPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{auth_file_name});
 }
 
-pub fn chatgptAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
+fn chatgptAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{chatgpt_auth_file_name});
 }
 
-pub fn googleAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
+fn googleAuthPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{google_auth_file_name});
 }
 
-pub fn apiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
+fn apiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{api_key_file_name});
 }
 
-pub fn geminiApiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
+fn geminiApiKeyPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{gemini_api_key_file_name});
 }
 
@@ -241,7 +229,7 @@ pub fn promptHistoryPath(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{prompt_history_file_name});
 }
 
-pub fn backupsDir(alloc: Allocator, home: []const u8) ![]u8 {
+fn backupsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{backups_dir_name});
 }
 
@@ -312,10 +300,6 @@ test "profile path helpers preserve current default locations" {
     const skills = try managedSkillsDir(alloc, "/tmp/fake-home");
     defer alloc.free(skills);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/skills", skills);
-
-    const mods = try modsDir(alloc, "/tmp/fake-home");
-    defer alloc.free(mods);
-    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/mods", mods);
 
     const auth = try authPath(alloc, "/tmp/fake-home");
     defer alloc.free(auth);
@@ -405,9 +389,6 @@ test "FX_HOME moves every profile path and how messages name it" {
     const trace = try traceLogPath(alloc, "/tmp/fake-home");
     defer alloc.free(trace);
     try std.testing.expectEqualStrings("/tmp/fx-profile/logs/trace.log", trace);
-    const mods = try modsDir(alloc, "/tmp/fake-home");
-    defer alloc.free(mods);
-    try std.testing.expectEqualStrings("/tmp/fx-profile/mods", mods);
 
     try useFxHome("/fx", null);
     try std.testing.expectEqualStrings("/", rootParent("/tmp/fake-home"));

@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { jpegHeader, jpegPixelSize, paddedPng, solidPng, storedScreenshotPng } from "./fixtures/image-encoding";
-import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote, droppedPath } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayTitleDefault, fakeGatewayToolCall, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote, droppedPath } from "./tmux-helpers";
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { withoutCallDetails } from "./ask-tool-calls";
 
@@ -1708,6 +1708,231 @@ describe("Vision route fake Gateway", () => {
     },
     30_000,
   );
+
+  for (const [refused, picked, label] of [
+    [KIMI_MODEL, GLM_MODEL, "a vision model refuses an image and the person picks one without vision: the image goes through Vision"],
+    [GLM_MODEL, KIMI_MODEL, "a model without vision refuses an image and the person picks a vision model: the image goes inline"],
+  ] as const) {
+    test.skipIf(!tmuxAvailable())(
+      label,
+      async () => {
+        const root = createIsolatedRoot();
+        const imagePath = workspaceImage(root);
+        const responses: Response[] = [];
+        // Answers by model, so the test holds however many requests the
+        // refused model gets before the request waits for a pick.
+        const gateway = startImageGateway(responses, (index, body) => {
+          const model = gateway.chatRequests[index]!.headers.get("ai-language-model-id");
+          if (model === refused) {
+            responses.push(Response.json(
+              { error: { message: `Model '${refused}' not found`, type: "model_not_found", code: "model_not_found" } },
+              { status: 404 },
+            ));
+          } else if (model === GEMINI_MODEL) {
+            responses.push(sseText(VISION_RESULT));
+          } else if (!body.includes("FX LOGO") && body.includes('"name":"vision"')) {
+            responses.push(sseToolCall("vision", { image_ids: [1], focus: "describe the image" }, "vision_after_pick"));
+          } else {
+            responses.push(sseText("PICKED_MODEL_IMAGE_ANSWER"));
+          }
+        });
+        const stderrPath = join(root.root, "stderr.log");
+        writeFileSync(stderrPath, "");
+        let session: TmuxSession | null = null;
+        try {
+          session = await TmuxSession.create({
+            cmd: shellQuote(FX_BIN),
+            cwd: root.workspace,
+            env: {
+              ...fakeGatewayEnv(root, gateway, refused),
+              FX_AUTO_UPGRADE: "0",
+              NO_COLOR: "1",
+            },
+            stderrPath,
+            width: 140,
+            height: 50,
+          });
+          await session.waitForPane(hasEmptyComposer, TIMEOUT);
+          await session.sendLiteral("/image ");
+          await session.pasteText(droppedPath(imagePath));
+          await session.sendText(" Describe the attached image.");
+          await session.waitForAllText([`Model '${refused}' not found`, "press Esc"], TIMEOUT);
+          await session.sendText(`/model ${picked}`);
+          await session.waitForReplyAndTurnEnd("PICKED_MODEL_IMAGE_ANSWER", TIMEOUT);
+
+          const sent = gateway.chatRequests.map(({ body, headers }) => ({ body, model: headers.get("ai-language-model-id") }));
+          const firstPicked = sent.findIndex(({ model }) => model === picked);
+          expect(firstPicked).toBeGreaterThan(0);
+          expect(sent.slice(0, firstPicked).every(({ model }) => model === refused)).toBe(true);
+          // The refused model's first request carried the image its own way.
+          const firstRefused = sent[0]!.body;
+          const pickedBody = sent[firstPicked]!.body;
+          if (picked === GLM_MODEL) {
+            expect(nativeFileParts(firstRefused)).toHaveLength(1);
+            // The picked model reads no images, so the image waits for Vision.
+            expect(sent.slice(firstPicked).map(({ model }) => model)).toEqual([GLM_MODEL, GEMINI_MODEL, GLM_MODEL]);
+            expect(pickedBody).toContain('"toolChoice":{"type":"required"}');
+            expect(pickedBody).toContain('"name":"vision"');
+            expect(pickedBody).toContain("[Image #1]");
+            expect(nativeFileParts(pickedBody)).toHaveLength(0);
+            expect(nativeFileParts(sent[firstPicked + 1]!.body)).toHaveLength(1);
+            expect(sent[firstPicked + 2]!.body).toContain("FX LOGO");
+            expect(nativeFileParts(sent[firstPicked + 2]!.body)).toHaveLength(0);
+          } else {
+            expect(firstRefused).toContain('"name":"vision"');
+            expect(nativeFileParts(firstRefused)).toHaveLength(0);
+            // The picked model reads images, so the image goes inline and
+            // Vision is not offered.
+            expect(sent.slice(firstPicked).map(({ model }) => model)).toEqual([KIMI_MODEL]);
+            expect(nativeFileParts(pickedBody)).toHaveLength(1);
+            expect(pickedBody).not.toContain('"name":"vision"');
+          }
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      60_000,
+    );
+  }
+
+  // A launch shows the catalog the last one saved while its own fetch is out.
+  // A model newer than that copy is unknown when its turn starts, once the
+  // turn's wait for the fetch runs out, and listed by the time a request with
+  // an image asks the catalog again. Every image choice for that request
+  // follows the answer, and this model reads neither images nor tools
+  // (`tests/tla/image_route/design/DESIGN.md` Q9).
+  for (const shape of ["attached", "tool"] as const) {
+    test.skipIf(!tmuxAvailable())(
+      shape === "attached"
+        ? "an image attached for a model newer than the saved catalog, without tools or image input, fails with the reason the catalog then gives"
+        : "a tool image for a model newer than the saved catalog, without tools or image input, leaves the request as a note once the catalog answers",
+      async () => {
+        const root = createIsolatedRoot();
+        const imagePath = workspaceImage(root);
+        const MAIN = "test/vision-main";
+        const PICKED = "test/new-toolless";
+        const listedMain = { id: MAIN, type: "language", tags: ["tool-use", "vision", "file-input"] };
+        // A catalog that lists parameters without `tools` says the model refuses them.
+        const listedPicked = { id: PICKED, type: "language", tags: [], supported_parameters: ["max_tokens", "temperature"] };
+        let listPicked = false;
+        let holdModels = false;
+        let releaseModels: () => void = () => {};
+        const pickedBodies: string[] = [];
+        const gateway: ReturnType<typeof startDynamicFakeGateway> = startDynamicFakeGateway(async (body) => {
+          if (body.includes("FIRST_LAUNCH_HELLO")) return fakeGatewayFinalText("FIRST_LAUNCH_DONE");
+          if (gateway.requests.at(-1)!.headers.get("ai-language-model-id") === PICKED) pickedBodies.push(body);
+          // The turn's first request reads the image; a model that refuses
+          // tools gets the call back as text, without its id.
+          if (pickedBodies.length === 1) return fakeGatewayToolCall("read_logo", "read_file", { path: "placeholder-logo.png" });
+          return fakeGatewayFinalText("TOOLLESS_ANSWER");
+        }, {
+          models: async () => {
+            if (holdModels) await new Promise<void>((resolve) => (releaseModels = resolve));
+            return listPicked ? [listedMain, listedPicked] : [listedMain];
+          },
+        });
+        const env = {
+          HOME: root.home,
+          AI_GATEWAY_API_KEY: "fake-vision-route-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: MAIN,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "yolo",
+          NO_COLOR: "1",
+        };
+        const catalogDir = join(root.home, ".fx", "model-catalog");
+        let session: TmuxSession | null = null;
+        try {
+          // The first launch saves the catalog without the new model.
+          session = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: root.workspace, env, width: 140, height: 50 });
+          await session.waitForPane(hasEmptyComposer, TIMEOUT);
+          await session.sendText("FIRST_LAUNCH_HELLO");
+          await session.waitForReplyAndTurnEnd("FIRST_LAUNCH_DONE", TIMEOUT);
+          await session.waitForPane(
+            () => existsSync(catalogDir) && readdirSync(catalogDir).some((name) => name.endsWith(".json")),
+            TIMEOUT,
+          );
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+
+          // The second launch's fetch lists the new model, and answers only
+          // once the turn's request with an image is being built.
+          listPicked = true;
+          holdModels = true;
+          const tracePath = join(root.root, "trace.log");
+          const stderrPath = join(root.root, "stderr.log");
+          writeFileSync(stderrPath, "");
+          const preflights = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "")
+            .split("\n")
+            .filter((line) => line.includes("before_provider_preflight") && line.includes(`model=${PICKED}`)).length;
+          session = await TmuxSession.create({
+            cmd: shellQuote(FX_BIN),
+            cwd: root.workspace,
+            env: { ...env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,catalog" },
+            stderrPath,
+            width: 140,
+            height: 50,
+          });
+          await session.waitForPane(hasEmptyComposer, TIMEOUT);
+          // The saved copy does not list the model, so it goes as typed.
+          await session.sendText(`/model ${PICKED}`);
+          await session.waitForPane((pane) => hasEmptyComposer(pane) && pane.includes("new-toolless"), TIMEOUT);
+          if (shape === "attached") {
+            await session.sendLiteral("/image ");
+            await session.pasteText(droppedPath(imagePath));
+            await session.sendText(" Describe the attached image.");
+          } else {
+            // A prompt that names the file would attach it; the tool reads it.
+            await session.sendText("Look at the logo in this folder.");
+          }
+          // The turn's request with the image read the model's support while
+          // the catalog could not name it; now the fetch may answer.
+          await session.waitForPane(() => preflights() >= (shape === "attached" ? 1 : 2), TIMEOUT);
+          releaseModels();
+          if (shape === "attached") {
+            await session.waitForText(`${PICKED} can't read images or use tools`, TIMEOUT);
+            // No route reaches the model, so nothing was sent to it.
+            expect(pickedBodies).toHaveLength(0);
+          } else {
+            await session.waitForReplyAndTurnEnd("TOOLLESS_ANSWER", TIMEOUT);
+            expect(pickedBodies).toHaveLength(2);
+            const body = pickedBodies[1]!;
+            expect(nativeFileParts(body)).toHaveLength(0);
+            expect(body).not.toContain('"name":"vision"');
+            expect(body).toContain('"tools":[]');
+            expect(body).toContain('"toolChoice":{"type":"none"}');
+            expect(body).toContain("this model does not accept inline images and no vision fallback is available");
+          }
+          // The route once read the model's tools from before the catalog
+          // answered, and the turn failed on a vision tool it could not send.
+          const screen = await session.captureFullScrollback();
+          expect(screen).not.toContain("vision tool not registered");
+          expect(screen).not.toContain("VisionToolNotRegistered");
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          releaseModels();
+          if (session) await session.kill();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      60_000,
+    );
+  }
 
   test.each(["plain", "prose-replay", "mixed-replay"] as const)(
     "saved unadvertised native Vision rejection recovers and is filtered after resume (%s)",

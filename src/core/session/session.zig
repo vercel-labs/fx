@@ -31,13 +31,13 @@ const compact_continuation_preamble = "This session is being continued from earl
 const compact_recent_messages_note = "Recent conversation turns are preserved verbatim.";
 const compact_direct_resume_instruction = "Continue the conversation from where it left off without asking the user to repeat context. Resume directly.";
 
-pub const interrupted_turn_notice: core_types.SemanticNotice = .{
+const interrupted_turn_notice: core_types.SemanticNotice = .{
     .topic = "",
     .tone = .cancelled,
     .body = "Cancelled",
 };
 
-pub const failed_turn_notice: core_types.SemanticNotice = .{
+const failed_turn_notice: core_types.SemanticNotice = .{
     .topic = "",
     .tone = .@"error",
     .body = "Failed",
@@ -45,7 +45,7 @@ pub const failed_turn_notice: core_types.SemanticNotice = .{
 
 /// A turn fx itself stopped, by crashing or closing, which the next launch
 /// sends again.
-pub const stopped_turn_notice: core_types.SemanticNotice = .{
+const stopped_turn_notice: core_types.SemanticNotice = .{
     .topic = "",
     .tone = .warning,
     .body = "fx stopped before this turn finished",
@@ -59,7 +59,7 @@ pub fn interruptedTurnNotice(entry: InterruptedHistoryTurn) core_types.SemanticN
     };
 }
 
-pub const interrupted_turn_context =
+const interrupted_turn_context =
     "<turn_aborted>\n" ++
     "The previous turn ended before completion. Any tools or commands may have partially executed. " ++
     "Do not continue this request unless the user explicitly asks to continue.\n" ++
@@ -79,7 +79,7 @@ pub const resumed_request_prompt =
 /// What the model reads in place of `resumed_request_prompt` when the turn fx
 /// stopped ran no tool: that turn is projected as the user's own message, so
 /// there is nothing to check and nothing to say no to.
-pub const resumed_request_note_no_tool =
+const resumed_request_note_no_tool =
     "<session_resumed>\n" ++
     "fx stopped before it answered the message above, because it crashed or its window was closed. " ++
     "Nothing ran. Answer that message now.\n" ++
@@ -229,13 +229,13 @@ pub const freeUserTurn = core_types.freeUserTurn;
 pub const dupeUserTurn = core_types.dupeUserTurn;
 pub const max_work_id_bytes: usize = 128;
 
-pub const WorkIdAssociation = enum {
+const WorkIdAssociation = enum {
     none,
     copy_event,
     already_associated,
 };
 
-pub const WorkIdError = error{
+const WorkIdError = error{
     InvalidWorkId,
     ConflictingWorkId,
 };
@@ -1279,7 +1279,7 @@ fn image_id_less_than(_: void, lhs: ImageAttachment, rhs: ImageAttachment) bool 
     return lhs.id < rhs.id;
 }
 
-pub const PersistedToolArgumentsSource = enum {
+const PersistedToolArgumentsSource = enum {
     schema_v3,
     legacy,
 };
@@ -1835,14 +1835,6 @@ pub const SessionRuntime = struct {
         return false;
     }
 
-    pub fn compactedTurnCount(self: *const SessionRuntime) usize {
-        if (self.agent.history.items.len == 0) return 0;
-        return switch (self.agent.history.items[0]) {
-            .compacted_summary => |entry| entry.removed_turn_count,
-            else => 0,
-        };
-    }
-
     pub fn compactionCount(self: *const SessionRuntime) usize {
         if (self.agent.history.items.len == 0) return 0;
         return switch (self.agent.history.items[0]) {
@@ -2090,7 +2082,7 @@ pub fn freeHistoryTurnSlice(alloc: Allocator, turns: []HistoryTurn) void {
 pub const dupeImageAttachmentSlice = core_types.dupeImageAttachmentSlice;
 /// Deep-copies one history turn; caller owns the returned turn and frees with freeHistoryTurn.
 pub const dupeHistoryTurn = core_types.dupeHistoryTurn;
-pub fn appendAssistantTurnWithExecution(
+fn appendAssistantTurnWithExecution(
     alloc: Allocator,
     current: []HistoryTurn,
     user_text: []const u8,
@@ -2190,7 +2182,7 @@ test "appendAssistantTurnWithExecution keeps source memory on allocation failure
 }
 
 /// Projects stored history into request messages while preserving stored turn order.
-pub fn appendHistoryMessages(
+fn appendHistoryMessages(
     alloc: Allocator,
     messages: *std.ArrayList(message.Message),
     history: []const HistoryTurn,
@@ -3108,6 +3100,7 @@ fn appendHistoryRangeChatMessages(
                     .role = .user,
                     .content = resume_note orelse entry.user.text,
                     .human_prompt = resume_note == null and entry.user.author == .user,
+                    .author = if (resume_note == null) entry.user.author else .user,
                     .images = entry.user.images,
                     .context_origin = .user_turn,
                     .effort_update = entry.execution.effort_update,
@@ -3122,6 +3115,7 @@ fn appendHistoryRangeChatMessages(
                     .role = .user,
                     .content = resume_note orelse entry.user.text,
                     .human_prompt = resume_note == null and entry.user.author == .user,
+                    .author = if (resume_note == null) entry.user.author else .user,
                     .images = entry.user.images,
                     .context_origin = .user_turn,
                     .effort_update = entry.execution.effort_update,
@@ -3164,7 +3158,7 @@ fn appendHistoryRangeChatMessages(
     }
 }
 /// Infers a conversation language tag from text using core's script-counting heuristic.
-pub fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguage) ConversationLanguage {
+fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguage) ConversationLanguage {
     const script = language_script.profile(text).script orelse return fallback;
     return switch (script) {
         .japanese => ConversationLanguage.literal("ja"),
@@ -3283,19 +3277,19 @@ fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(
 }
 
 pub fn formatCompactedContinuationMessage(alloc: Allocator, summary: []const u8) ![]u8 {
-    if (try compactor.modelText(alloc, summary)) |text| return text;
+    if (try compactor.modelText(alloc, summary, toolbox.call_name)) |text| return text;
     return alloc.print(
         "{s}{s}\n\n{s}\n{s}",
         .{ compact_continuation_preamble, summary, compact_recent_messages_note, compact_direct_resume_instruction },
     );
 }
 
-pub fn formatInterruptedHistoryContext(alloc: Allocator, entry: InterruptedHistoryTurn) ![]u8 {
+fn formatInterruptedHistoryContext(alloc: Allocator, entry: InterruptedHistoryTurn) ![]u8 {
     _ = entry;
     return alloc.dupe(u8, interrupted_turn_context);
 }
 
-pub fn formatCompletedToolSummary(alloc: Allocator, names: []const []u8) Allocator.Error![]u8 {
+fn formatCompletedToolSummary(alloc: Allocator, names: []const []u8) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
 
@@ -4048,9 +4042,8 @@ test "a steering handoff preserves partial text but only a real cancel closes th
     }
 }
 
-// From #6780's deep review (FXC-5049): a handoff with no partial reply saves
-// an empty assistant text, and the session's messages gained an empty
-// assistant message that the model's request never had.
+// A handoff with no partial reply saves an empty assistant text, which never
+// becomes an assistant message that the model's request did not have.
 test "a steering handoff with an empty partial reply adds no assistant message" {
     const alloc = std.testing.allocator;
     const history = [_]HistoryTurn{
@@ -5774,4 +5767,93 @@ test "a taken turn goes back after a compaction replaced the history with no roo
     try std.testing.expect(runtime.agent.history.items[0] == .compacted_summary);
     try std.testing.expectEqualStrings("stopped", runtime.agent.history.items[1].assistant.user.text);
     try std.testing.expectEqual(@as(usize, 2), runtime.unversionedHistoryEnd());
+}
+
+/// A compaction of a conversation that `history` holds, as a turn runs it:
+/// the session's own projection, a model that writes `notes`, and records
+/// saved nowhere. Returns the compacted text the model reads next.
+fn compactedTextForTest(alloc: Allocator, history: []const HistoryTurn, notes: []const u8) ![]u8 {
+    const Fake = struct {
+        notes: []const u8,
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+        fn send(context: *anyopaque, a: Allocator, _: compactor.Call) compactor.CallError!compactor.Reply {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return .{ .text = try a.dupe(u8, self.notes) };
+        }
+        fn write(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) compactor.Store.Error!void {}
+        fn list(_: *anyopaque, _: Allocator) compactor.Store.Error![]const []const u8 {
+            return &.{};
+        }
+        fn read(_: *anyopaque, _: Allocator, _: []const u8, _: usize) compactor.Store.Error![]const u8 {
+            return error.FileNotFound;
+        }
+    };
+    var fake: Fake = .{ .notes = notes };
+    var cancel = std.atomic.Value(bool).init(false);
+    var result = (try compactor.compact(alloc, alloc, .{
+        .history = history,
+        .append_messages = appendHistoryChatMessages,
+        .toolbox_name = null,
+        .toolbox_opened = null,
+        .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
+        .caller = .{
+            .context = &fake,
+            .vtable = &.{ .capabilities = Fake.capabilities, .send = Fake.send },
+            .model = "google/gemini-3-flash",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+        },
+        .records = .{ .context = &fake, .vtable = &.{ .write = Fake.write, .list = Fake.list, .read = Fake.read } },
+        .cancel_flag = &cancel,
+        .trace_ctx = .{},
+    })) orelse return error.TestUnexpectedResult;
+    defer result.deinit();
+    return (try compactor.modelText(alloc, result.checkpoint.summary, null)) orelse error.TestUnexpectedResult;
+}
+
+test "a subagent report that opened a turn is summarized after a compaction, not kept as the user's words" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const output = "REPORT_BODY " ++ text_utils.repeat("the build passes on every target and no test failed. ", 220);
+    const report = agent_frame.report_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"" ++ output ++ "\"}\n";
+    const human = "Review the build with a subagent. Never push to main.";
+    var history: [6]HistoryTurn = undefined;
+    history[0] = .{ .assistant = .{ .user = .{ .text = @constCast(human) }, .assistant = @constCast("Started the reviewer.") } };
+    for (history[1..5]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast(report), .author = .child }, .assistant = @constCast("Noted the report.") } };
+    history[5] = .{ .assistant = .{ .user = .{ .text = @constCast("And now?") }, .assistant = @constCast("Done.") } };
+    const notes = "Turn 1\nIn between: none\n\nTurn 2\nIn between: The reviewer reported the build passes on every target.\n\n" ++
+        "Turn 3\nIn between: The reviewer reported the build passes on every target.\n\nTurn 4\nIn between: The reviewer reported the build passes on every target.\n\n" ++
+        "Turn 5\nIn between: The reviewer reported the build passes on every target.\n\nRules:\nR1 (M1): \"Never push to main.\"\n";
+    const text = try compactedTextForTest(arena, &history, notes);
+    // The person's own words stay exact.
+    try std.testing.expect(std.mem.find(u8, text, "User 1:\n" ++ human ++ "\n") != null);
+    // No report is the user's, and none is kept whole: each is saved in its
+    // turn's record.
+    try std.testing.expect(std.mem.find(u8, text, ":\n" ++ agent_frame.report_header) != null);
+    for (1..6) |number| {
+        const label = try arena.print("User {d}:\n" ++ agent_frame.report_header, .{number});
+        try std.testing.expect(std.mem.find(u8, text, label) == null);
+    }
+    try std.testing.expect(std.mem.count(u8, text, output) == 0);
+    try std.testing.expect(text.len < 4 * 2_048 + 4_096);
+}
+
+test "a compacted turn's image leaves a note naming its saved file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // As the terminal sends one, with its placeholder, and saved as a blob.
+    var pasted = [_]core_types.ImageAttachment{.{ .id = 1, .path = @constCast("/Users/example/logo.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/ab") }};
+    // As `fx ask --image` sends one in a session that keeps no file of it.
+    var attached = [_]core_types.ImageAttachment{.{ .id = 2, .path = @constCast("/Users/example/chart.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("iVBORw0K") }};
+    var history: [6]HistoryTurn = undefined;
+    history[0] = .{ .assistant = .{ .user = .{ .text = @constCast("What does [Image #1] say?"), .images = &pasted }, .assistant = @constCast("It says FX.") } };
+    history[1] = .{ .assistant = .{ .user = .{ .text = @constCast("Describe the chart."), .images = &attached }, .assistant = @constCast("It rises.") } };
+    for (history[2..]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const text = try compactedTextForTest(arena, &history, "");
+    try std.testing.expect(std.mem.find(u8, text, "User 1:\n[There was an image here (Image #1), saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\"; read_file it to see it again.]\nWhat does [Image #1] say?\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "User 2:\n[There was an image here (Image #2), not saved.]\nDescribe the chart.\n") != null);
 }

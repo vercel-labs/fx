@@ -732,9 +732,11 @@ test "resume projection transfers standalone full diff sidecars" {
         "complete diff\n",
         pending.items[0].full.?.content,
     );
+    // Compact view hides standalone diff blocks (UI-4.5), while the notebook retains the marker for Ctrl+O.
     var installed = try runtime.cachedTranscriptSource(alloc);
     defer installed.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, installed.bytes, diff.diff_block_start_prefix) != null);
+    try std.testing.expectEqualStrings("", installed.bytes);
+    try std.testing.expect(std.mem.find(u8, runtime.notebook.entries.items[0].raw_bytes.bytes, diff.diff_block_start_prefix) != null);
 }
 
 test "resume projection uses its explicit timestamp for command output" {
@@ -933,8 +935,8 @@ test "live resume projection releases every failed detached build" {
 }
 
 test "a resumed reply's text that fails an allocation leaves the reply and the dirty floor as they were" {
-    // #6571's deep review: the projection noted the reply as changed before
-    // the append that can fail.
+    // The projection notes the reply as changed only after the append that
+    // can fail.
     const derived = @import("derived/derived.zig");
     const alloc = testing_allocator.no_resize;
     var source: TranscriptRuntime = .{};

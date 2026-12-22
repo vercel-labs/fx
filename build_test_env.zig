@@ -37,7 +37,7 @@ test "a test run keeps the developer's tmux unless it drops TMUX and TMUX_PANE a
     try map.put("TMUX_TMPDIR", tmux_tmpdir);
     try std.testing.expect(!keepsTmux(&map));
     // A run that set another variable and kept the developer's TMUX_TMPDIR
-    // from the build's environment (#4557 deep review).
+    // from the build's environment.
     try map.put("TMUX_TMPDIR", "/tmp/developer");
     try std.testing.expect(keepsTmux(&map));
     try map.put("TMUX_TMPDIR", tmux_tmpdir);

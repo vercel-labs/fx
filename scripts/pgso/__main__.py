@@ -43,7 +43,19 @@ from scripts.pgso.qualify import (
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
-from scripts.pgso.runner import cancellation_guard, entry_text, error_with_notes, json_result, run_checked, show, show_result
+from scripts.pgso.runner import (
+    BUILD_WORKERS_ENV,
+    PipelineCancelled,
+    build_workers,
+    cancellation_guard,
+    entry_text,
+    error_with_notes,
+    json_result,
+    run_build_steps,
+    run_checked,
+    show,
+    show_result,
+)
 from scripts.pgso import platforms, unit_tests
 from scripts.pgso.toolchain import DEFAULT_TARGET
 from scripts.pgso.toolchain import Toolchain
@@ -121,6 +133,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m scripts.pgso",
         description="Build and qualify fx PGSO candidates",
+        epilog=(
+            f"Set {BUILD_WORKERS_ENV}=N (default 1) to run independent build steps "
+            "(such as control + bitcode and heavy benchmark pairs) concurrently."
+        ),
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     descriptions = {
@@ -296,6 +312,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
     stage = "validate"
     try:
         recorder.stage(stage, "running")
+        workers = build_workers()
         toolchain = Toolchain.discover(
             arguments.zig,
             arguments.llvm_bin,
@@ -341,7 +358,29 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
         )
         stage = "control"
         recorder.stage(stage, "running")
-        control = build_control(toolchain, spec, paths)
+        if workers > 1:
+            bitcode_failure: BaseException | None = None
+
+            def run_bitcode_step() -> str:
+                nonlocal bitcode_failure
+                try:
+                    return emit_bitcode(toolchain, spec, paths)
+                except BaseException as error:
+                    bitcode_failure = error
+                    raise
+
+            try:
+                control, bitcode_sha256 = run_build_steps(
+                    (lambda: build_control(toolchain, spec, paths), run_bitcode_step),
+                    workers=workers,
+                )
+            except BaseException as error:
+                # Both steps can fail. Name the one whose error the runner raised.
+                if error is bitcode_failure:
+                    stage = "bitcode"
+                raise
+        else:
+            control = build_control(toolchain, spec, paths)
         control_identity = toolchain.platform.read_control_identity(
             toolchain,
             control,
@@ -362,7 +401,8 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
 
         stage = "bitcode"
         recorder.stage(stage, "running")
-        bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
+        if workers == 1:
+            bitcode_sha256 = emit_bitcode(toolchain, spec, paths)
         identity = BuildIdentity(
             source_sha=source_sha,
             target=toolchain.target,
@@ -675,7 +715,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest_path = run_command(arguments)
             show_result(f"{manifest_path}\n")
             return 0
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped entry, not a traceback.

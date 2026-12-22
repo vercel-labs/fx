@@ -1,5 +1,4 @@
 const std = @import("std");
-const experiments = @import("../config/experiments.zig");
 const collections = @import("../shared/collections.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
@@ -8,7 +7,6 @@ const permissions = @import("../permissions/permissions.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
-const profile_paths = @import("../shared/profile_paths.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
@@ -175,7 +173,7 @@ pub const HostResolveError = error{
     HostAuthorityUnavailable,
 };
 
-pub const LiveAuthority = struct {
+const LiveAuthority = struct {
     generation: u64,
     root_id: []const u8,
     tools: []const []const u8,
@@ -304,30 +302,12 @@ pub const ProfileCache = struct {
         var prompt: []const u8 = "none";
         switch (saved.source) {
             .builtin => {},
-            .mod => {
-                if (saved.mod_name) |mod_name| {
-                    const mods_dir = if (home != null and experiments.on(.mods)) try profile_paths.modsDir(arena, home.?) else null;
-                    var failure: ?[]const u8 = null;
-                    if (profiles.loadFromMod(arena, mods_dir, mod_name, name, &failure)) |loaded| {
-                        profile.prompt = loaded.prompt;
-                        profile.prompt_mode = loaded.prompt_mode;
-                        prompt = "read";
-                    } else |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => prompt = "not_loaded",
-                    }
-                } else {
-                    prompt = "not_in_source";
-                }
-            },
             .home, .project => {
-                var roots = try profiles.Roots.init(
+                const roots = try profiles.Roots.init(
                     arena,
                     if (saved.source == .home) home else null,
                     if (saved.source == .project) workspace_root else null,
                 );
-                // Restore reads only the saved source, never mods.
-                roots.mods_dir = null;
                 var failure: ?[]const u8 = null;
                 if (profiles.load(arena, roots, name, &failure)) |loaded| {
                     // With one folder to look in, only a built-in of the same name can answer instead.
@@ -661,6 +641,7 @@ pub const Resolver = struct {
                 self.root_id,
                 current.generation,
                 host_generation,
+                current.decision.mode,
             ),
             .tools = tools,
             .integrations = integrations,
@@ -673,7 +654,7 @@ pub const Resolver = struct {
     }
 };
 
-pub const ToolAuthorityDecision = enum { allow, ask, deny, unavailable };
+const ToolAuthorityDecision = enum { allow, ask, deny, unavailable };
 
 pub fn decideToolAuthority(
     alloc: Allocator,
@@ -805,6 +786,7 @@ fn authorityGeneration(
     root_id: []const u8,
     child_generation: u64,
     host_generation: u64,
+    permission_mode: types.PermissionMode,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     hash.update("fx.subagent.live-authority.v2\x00");
@@ -812,6 +794,7 @@ fn authorityGeneration(
     hashString(&hash, root_id);
     hashU64(&hash, child_generation);
     hashU64(&hash, host_generation);
+    hashString(&hash, @tagName(permission_mode));
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     const value = std.mem.readInt(u64, digest[0..8], .little);
@@ -1116,7 +1099,7 @@ test "a session approval lets an asked action run, and never a tool the child la
     );
 }
 
-test "FXC-2119: decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
+test "decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
     const alloc = std.testing.allocator;
     const workspace = "/tmp/workspace";
     const run_target = "/tmp/workspace::echo hello";
@@ -1186,7 +1169,7 @@ test "FXC-2119: decideToolAuthority maps shell run to run_command and shell inte
     }
 }
 
-test "FXC-2262: decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
+test "decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
     const shell_snapshot = @import("../terminal/shell_snapshot.zig");
     const alloc = std.testing.allocator;
     const workspace = "/tmp/workspace";
@@ -1397,7 +1380,7 @@ test "authority capture permits registry access and rejects changed work" {
                 var host = try HostAuthority.capture(alloc, &.{ "read_file", "subagent" }, &.{}, .{}, &.{});
                 defer host.deinit(alloc);
                 try std.testing.expectEqual(
-                    authorityGeneration("authority-child", parent.parent.id(), current.generation, host.generation),
+                    authorityGeneration("authority-child", parent.parent.id(), current.generation, host.generation, snapshot.permission_mode),
                     snapshot.generation,
                 );
             },
@@ -2180,49 +2163,6 @@ test "a saved profile reads its prompt from the folder of the source it started 
     try std.testing.expectEqualStrings("Mine.", (try elsewhere.get("mine", "reviewer", .{ .source = .home })).prompt);
 }
 
-test "a child started from a mod restores its prompt from that mod only" {
-    if (comptime @import("build_options").libfx) return error.SkipZigTest;
-    const mods_mod = @import("../mods/mods.zig");
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/profile.json", "{\"description\": \"Home\"}");
-    try profiles.writeTestFile(tmp.dir, "home/.fx/agents/reviewer/prompt.md", "Home prompt.");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/profile.json", "{\"description\": \"Alpha\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v1 prompt.");
-    try profiles.writeTestFile(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-beta/agents/reviewer/profile.json", "{\"description\": \"Beta\"}");
-    try profiles.writeTestFile(tmp.dir, "src-beta/agents/reviewer/prompt.md", "Beta prompt.");
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/mods");
-    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
-    const mods_dir = try std.Io.Dir.path.join(arena, &.{ fx_home, ".fx", "mods" });
-    try std.testing.expect((try mods_mod.add(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
-    try std.testing.expect((try mods_mod.add(arena, mods_dir, "beta", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-beta"))) == .ok);
-
-    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
-    defer cache.deinit();
-    // Even though home and beta also define `reviewer`, `alpha` restores its own prompt.
-    try std.testing.expectEqualStrings("Alpha v1 prompt.", (try cache.get("kid-a", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
-
-    // Updating `alpha` applies to a subsequent restore.
-    try profiles.writeTestFile(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
-    try profiles.writeTestFile(tmp.dir, "src-alpha/agents/reviewer/prompt.md", "Alpha v2 prompt.");
-    try std.testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
-    try std.testing.expectEqualStrings("Alpha v2 prompt.", (try cache.get("kid-a2", "reviewer", .{ .source = .mod, .mod_name = "alpha" })).prompt);
-
-    // Disabling `alpha` keeps the child working with saved tools and empty prompt.
-    try std.testing.expect((try mods_mod.setOn(arena, mods_dir, "alpha", false)) == .ok);
-    const disabled = try cache.get("kid-off", "reviewer", .{ .source = .mod, .mod_name = "alpha", .tools = &.{"read_file"} });
-    try std.testing.expectEqualStrings("", disabled.prompt);
-    try std.testing.expect(profiles.setsTools(disabled));
-}
-
 test "a profile that could not be loaded keeps its message until a load works" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -2349,4 +2289,88 @@ test "a host generation changes when only a grant's shell epoch changes" {
 
     try std.testing.expect(hostGeneration(&tools, &.{}, rules, &made_at_zero, state, null) !=
         hostGeneration(&tools, &.{}, rules, &made_at_one, state, null));
+}
+
+test "authority generation changes when only permission mode changes" {
+    const Host = struct {
+        parent_mode: ?types.PermissionMode = .ask,
+        child_mode: ?types.PermissionMode = null,
+
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            return HostAuthority.capture(alloc, &.{"read_file"}, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.parent_mode;
+        }
+
+        fn childMode(raw: ?*anyopaque, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.child_mode;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "check"),
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try registry.appendOneOff(alloc, "mode-child", work);
+    try store.save(alloc, registry);
+
+    var host: Host = .{};
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host,
+            .resolve_fn = Host.resolve,
+            .child_permission_mode_fn = Host.childMode,
+            .parent_permission_mode_fn = Host.parentMode,
+        },
+    };
+
+    var ask = try resolver.resolve(alloc, "mode-child");
+    defer ask.deinit(alloc);
+    host.parent_mode = .auto;
+    var auto = try resolver.resolve(alloc, "mode-child");
+    defer auto.deinit(alloc);
+    host.parent_mode = .yolo;
+    var yolo = try resolver.resolve(alloc, "mode-child");
+    defer yolo.deinit(alloc);
+
+    try std.testing.expectEqual(types.PermissionMode.ask, ask.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.auto, auto.permission_mode);
+    try std.testing.expectEqual(types.PermissionMode.yolo, yolo.permission_mode);
+    try std.testing.expect(ask.generation != auto.generation);
+    try std.testing.expect(auto.generation != yolo.generation);
+    try std.testing.expect(ask.generation != yolo.generation);
+
+    host.parent_mode = .ask;
+    var ask_again = try resolver.resolve(alloc, "mode-child");
+    defer ask_again.deinit(alloc);
+    try std.testing.expectEqual(ask.generation, ask_again.generation);
+
+    host.child_mode = .auto;
+    var child_override = try resolver.resolve(alloc, "mode-child");
+    defer child_override.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.auto, child_override.permission_mode);
+    try std.testing.expectEqual(auto.generation, child_override.generation);
+
+    host.parent_mode = null;
+    host.child_mode = null;
+    var user_yolo = try resolver.resolveForUser(alloc, "mode-child", .yolo);
+    defer user_yolo.deinit(alloc);
+    try std.testing.expectEqual(yolo.generation, user_yolo.generation);
 }

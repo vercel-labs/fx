@@ -41,15 +41,15 @@
 (* (`finishCancelNotice`), and a crash.                                    *)
 (*                                                                         *)
 (* Bugs, each a config of fx before its fix that the checker must catch:   *)
-(*   counted         fx in #4922: a stop latched "the next turn" by a      *)
+(*   counted         a stop latched "the next turn" by a                   *)
 (*                   count of prompt turns begun.                          *)
-(*   unlabeled_mark  fx in #4922: one synced flag that each take cleared.  *)
-(*   untargeted_poll fx in #5089: the slot's wait cancelled whatever turn  *)
+(*   unlabeled_mark  one synced flag that each take cleared.               *)
+(*   untargeted_poll the slot's wait cancelled whatever turn               *)
 (*                   ran while the work's stop flag was set.               *)
-(*   split_stop      fx in #5089: the stop read that its turn ran, let go  *)
+(*   split_stop      the stop read that its turn ran, let go               *)
 (*                   of the worker's lock, then cancelled the turn that    *)
 (*                   ran by then and set the durable intent unlocked.      *)
-(*   stale_label     fx in #5089: a failed commit left the log turn open,  *)
+(*   stale_label     a failed commit left the log turn open,               *)
 (*                   and the next turn with the same prompt continued it,  *)
 (*                   so its mark named the turn before.                    *)
 (***************************************************************************)
@@ -230,7 +230,7 @@ Other ==
 \* The worker takes the next turn, which begins stopped when its stop came
 \* first, and its first write reaches the session's log turn. A log turn a
 \* failed commit left open is closed, and the turn opens its own.
-\* stale_label: fx in #5089 continued it when the turn's writes matched
+\* stale_label: earlier fx continued it when the turn's writes matched
 \* (`continues`), and the continued log turn kept naming the turn before.
 Take(continues) ==
   /\ running = 0

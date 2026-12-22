@@ -13,7 +13,7 @@ const tool_call_ids = @import("tool_call_ids.zig");
 
 pub const ChatRole = types.ChatRole;
 pub const ChatMessage = types.ChatMessage;
-pub const GatewayCompletion = types.ModelCompletion;
+const GatewayCompletion = types.ModelCompletion;
 pub const ToolCall = types.ToolCall;
 
 pub const StructuredResponseFormat = struct {
@@ -39,7 +39,7 @@ const openai_cache_breakpoint = ",\"providerOptions\":{\"openai\":{\"promptCache
 /// cache reads. A request takes at most four, and fx adds at most two.
 const bedrock_cache_breakpoint = ",\"providerOptions\":{\"bedrock\":{\"cachePoint\":{\"type\":\"default\"}}}";
 
-pub fn roleName(role: ChatRole) []const u8 {
+fn roleName(role: ChatRole) []const u8 {
     return switch (role) {
         .system => "system",
         .user => "user",
@@ -64,7 +64,7 @@ pub fn buildGatewayRequestBody(
     return buildGatewayRequestBodyWithOptions(alloc, tools_json, messages, .{}, .auto);
 }
 
-pub fn buildGatewayRequestBodyWithOptions(
+fn buildGatewayRequestBodyWithOptions(
     alloc: std.mem.Allocator,
     tools_json: []const u8,
     messages: []const ChatMessage,
@@ -357,7 +357,7 @@ fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, me
 /// OpenAI refuses an on-demand compaction request whose output limit is set
 /// below this: "'compaction_trigger' requires 'max_output_tokens' to be at
 /// least 20000 when specified" (AI Gateway, December 2026). A refused
-/// request costs the session its provider block (FXC-1456).
+/// request costs the session its provider block.
 const openai_compaction_min_output_tokens: u32 = 20_000;
 
 fn buildGatewayRequestBodyValidated(
@@ -546,7 +546,7 @@ fn validatePendingToolReviewMessages(
     if (target_matches != 1) return error.InvalidGatewayHistory;
 }
 
-pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.ResolvedProviderOptions) !void {
+fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.ResolvedProviderOptions) !void {
     const routing = options.provider_order.len > 0;
     if (options.ultrafast and options.provider_strict and routing) {
         var allows_openai = false;
@@ -713,7 +713,7 @@ test "Ultrafast serializes only the OpenAI tier and strict OpenAI routing" {
     try std.testing.expectError(error.UltrafastProviderRestricted, writeProviderOptions(&out.writer, .{ .ultrafast = true, .provider_strict = true, .provider_order = &.{"azure"} }));
 }
 
-pub fn validateToolMessageHistory(alloc: std.mem.Allocator, messages: []const ChatMessage) !void {
+fn validateToolMessageHistory(alloc: std.mem.Allocator, messages: []const ChatMessage) !void {
     var i: usize = 0;
     while (i < messages.len) {
         const msg = messages[i];
@@ -1274,7 +1274,7 @@ test "split provider completion retains metadata with each canonical assistant u
 /// which holds more than blanks, or an OpenAI `openai.compaction` item with
 /// its ID and its sealed content. Anything else, such as the other
 /// provider's block or a reply that answered instead of compacting, is not
-/// a block (FXC-4524).
+/// a block.
 pub fn holdsCompactionBlock(alloc: std.mem.Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
     if (parts_json.len > types.ProviderReplay.max_bytes) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1391,7 +1391,7 @@ const provider_compaction_block_buffer_bytes = 2048;
 /// A reply fx takes for a block goes back to its provider as that block,
 /// with the identity the provider gave it: never a request without the
 /// block, and never a replay that fx refuses, which would fail every later
-/// request of the session (FXC-4524).
+/// request of the session.
 fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1832,7 +1832,7 @@ fn jsonKindName(value: std.json.Value) []const u8 {
     };
 }
 
-pub fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !GatewayCompletion {
+fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !GatewayCompletion {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
 
@@ -1914,7 +1914,7 @@ pub fn parseGatewayCompletion(alloc: std.mem.Allocator, body: []const u8) !Gatew
     return output;
 }
 
-pub fn freeGatewayCompletion(alloc: std.mem.Allocator, completion: GatewayCompletion) void {
+fn freeGatewayCompletion(alloc: std.mem.Allocator, completion: GatewayCompletion) void {
     if (completion.content) |content| alloc.free(content);
     for (completion.tool_calls) |tool_call| {
         alloc.free(tool_call.id);

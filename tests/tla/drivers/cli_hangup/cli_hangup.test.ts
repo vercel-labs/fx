@@ -64,7 +64,7 @@ const UNREACHED_STATES: Record<string, string> = {
 // before it kills fx. fx sees a hang-up within one poll of 100 ms or less,
 // and its commands here exit at most about 120 ms after it, also on a fully
 // loaded machine, so only fx that never ends reaches this. A runner that
-// stalls fx for a few seconds must not, as the old 3 s did (FXC-3792). It
+// stalls fx for a few seconds must not, as a 3 s bound would. It
 // keeps each test, with its other work, inside its test timeout, so a real
 // hang fails here with fx killed and its wait printed.
 const CHILD_EXIT_BOUND_S = 15;
@@ -250,7 +250,7 @@ async function loadGraphKeys(): Promise<Set<string>> {
 
 // What ended a command, for its log line. Only the helper knows when it killed
 // the command, so a signal from elsewhere, such as the command's own SIGKILL,
-// is never named as the driver's kill (FXC-3856).
+// is never named as the driver's kill.
 function endNote(status: number, killed: boolean, endedAtFile: boolean, waitedForFile: boolean): string {
   if (endedAtFile) return ", ended by the driver once its check's file existed";
   if (killed && waitedForFile) return `, killed: its check's file did not appear within ${CHILD_EXIT_BOUND_S} s`;
@@ -525,7 +525,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     }
 
     // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
-    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr, a file
+    // browser wait ends quietly. Its progress lines reach stderr, a file
     // here, before the wait, so the driver reads the needle from that file, and this
     // case pins only the exit; slack-install.test.ts pins the lines.
     {
@@ -567,7 +567,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
 
     // 3d. fx slack install with stdin, stdout and stderr on a terminal that hung up
     // before it started, in text and --json modes: its first progress write finds the
-    // terminal gone, so it exits 129 quietly (FXC-2595). The config comes from a local
+    // terminal gone, so it exits 129 quietly. The config comes from a local
     // server, as in 3c.
     for (const argv of [["slack", "install"], ["slack", "install", "--json"]]) {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-closed-")));
@@ -681,36 +681,18 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3d. fx mod on a terminal that hung up before it started: its listing (output) and its install question (input) end quietly with 129.
+    // 3d. fx mcp list on a terminal that hung up before it started ends quietly with 129.
     {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-mods-")));
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-mcp-")));
       const home = join(root, "home");
-      const installedSource = join(root, "glm");
-      const newSource = join(root, "plain");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      // Mods ship dark; this profile turns them on (`src/core/config/experiments.zig`).
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { mods: true } }));
-      mkdirSync(installedSource, { recursive: true });
-      mkdirSync(newSource, { recursive: true });
-      writeFileSync(join(installedSource, "mod.json"), JSON.stringify({ name: "glm", version: "1.0.0", description: "Coding plan" }));
-      writeFileSync(join(newSource, "mod.json"), JSON.stringify({ name: "plain", version: "1.0.0", description: "Plain" }));
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
       try {
-        // A listing needs an installed mod, so the output has text to write to the hung-up terminal.
-        const installed = Bun.spawnSync([binary, "mod", "add", "--yes", installedSource], { cwd: root, env: testEnvironment({ HOME: home }), stdout: "pipe", stderr: "pipe" });
-        expect(installed.exitCode).toBe(0);
-        expect(await runPty({ mode: "immediate", argv: ["mod", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
         // A listing longer than the 1 KiB output buffer fails mid-write: the failed write must not add an error message on stderr.
         const servers = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`server-${String(i).padStart(2, "0")}`, { command: "/bin/false" }]));
         writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: servers }));
         expect(await runPty({ mode: "immediate", argv: ["mcp", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
         mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "quiet_129", msgPrinted: "none" });
-
-        const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
-        expect(closedAdd).toEqual({ status: 129, stderr: "" });
-        // With stderr on the same hung-up terminal, a `--yes` install must end before it installs anything.
-        const closedYesAdd = await runPty({ mode: "immediate_hung_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
-        expect(closedYesAdd).toEqual({ status: 129, stderr: "" });
-        expect(existsSync(join(home, ".fx", "mods", "plain"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -783,7 +765,7 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
     // waits on at most one that hangs: up to the 8 s needle bound, then the
     // 15 s exit bound, then 2 s to reap it after the kill, 25 s in all. TLC's
     // graph and the other commands take about 2 s more, and 60 s is twice that
-    // sum, so the driver prints the wait even on a slow runner (FXC-3856).
+    // sum, so the driver prints the wait even on a slow runner.
   }, 60_000);
 });
 

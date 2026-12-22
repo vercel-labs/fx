@@ -69,6 +69,46 @@ if [[ -n "$personal_project_slugs" ]]; then
   exit 1
 fi
 
+# Which ticket, pull request, or review led to a line is history: it goes in
+# the commit and the pull request, not in code, a comment, or a test name
+# (R4.9, R6.4). The patterns, in any case: a ticket ID with or without its
+# dash; a review stage; a pull request named as the source of a line; a
+# security finding ID; a #number in a comment, which reads as a pull request,
+# so a comment writes "the 100th event", not "event #100"; and a #number in
+# markdown prose. Only the code folders are scanned, because ci/arch-v2/ names
+# its check files by ticket, and binary files are skipped, since they hold no
+# comments. Each slow pattern sits behind a cheap one with --and, which is
+# checked first, and letter classes stand in for the slower -i. A scan exits 1
+# when nothing matches; any other failure stops the check, so a broken scan
+# never passes.
+code_paths=(src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig
+  ':(exclude)scripts/check-public-surface.sh' ':(exclude)sdk/AGENTS.md')
+history_status=0
+history_notes="$(clean_git . grep -n -I -E \
+  \( -e '[Ff][Xx][Cc]' --and -e '(^|[^A-Za-z0-9])[Ff][Xx][Cc][-_]?[0-9]+' \) --or \
+  \( -e '[Rr][Ee][Vv][Ii][Ee][Ww]|[Gg][Aa][Tt][Ee]' --and \
+    \( -e '(^|[^A-Za-z])[Dd][Ee][Ee][Pp][ -][Rr][Ee][Vv][Ii][Ee][Ww]([^A-Za-z]|$)' \
+    -e '(^|[^A-Za-z])[Ss][Hh][Ii][Pp] [Gg][Aa][Tt][Ee]([^A-Za-z]|$)' \
+    -e '([Gg][Aa][Tt][Ee]|[Rr][Ee][Vv][Ii][Ee][Ww]) [Oo][Ff] #[0-9]+' \) \) --or \
+  \( -e '#[0-9]' --and \
+    \( -e "#[0-9]{3,}'s" -e '(^|[^A-Za-z0-9])[Ff][Xx]#[0-9]+' \
+    -e '((^|[^:])//|(^|[[:space:]])(#[[:space:]]|\\\*|\(\*|%%|/\*|\*[[:space:]]|<!--)).*[^A-Za-z0-9_/]#[0-9]{3,5}([^0-9A-Za-z]|$)' \) \) --or \
+  -e 'vercel-labs/fx/[0-9]+' \
+  -- "${code_paths[@]}")" || history_status=$?
+markdown_status=0
+markdown_notes="$(clean_git . grep -n -I -E -e '(^|[[:space:](])#[0-9]{3,5}([^0-9A-Za-z]|$)' \
+  -- ':(glob)src/**/*.md' ':(glob)tests/**/*.md' ':(glob)scripts/**/*.md' ':(glob)benchmarks/**/*.md' \
+  ':(glob)sdk/**/*.md' ':(exclude)sdk/AGENTS.md')" || markdown_status=$?
+if ((history_status > 1 || markdown_status > 1)); then
+  printf 'The scan for ticket IDs and review notes failed (scan exit %s and %s)\n' "$history_status" "$markdown_status" | report
+  exit 2
+fi
+history_notes="$history_notes${history_notes:+${markdown_notes:+$'\n'}}$markdown_notes"
+if [[ -n "$history_notes" ]]; then
+  printf 'Tracked ticket IDs or review notes found; keep that history in the commit and the pull request:\n%s\n' "$history_notes" | report
+  exit 1
+fi
+
 capture='tests/e2e/fixtures/fx-render-bug-20260510-075848.tar.gz'
 archive_listing="$(tar -tzvf "$capture")"
 unexpected_owners="$(grep -Ev '[[:space:]]root([/]|[[:space:]]+)root[[:space:]]' <<<"$archive_listing" || true)"

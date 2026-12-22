@@ -22,7 +22,7 @@ const error_sequence = "\x1b]9;4;2;100\x1b\\";
 
 /// Ghostty clears an OSC 9;4 indicator after ~15 seconds without an update.
 /// Re-emitting active states on this cadence keeps long turns and waits alive.
-pub const keepalive_interval_ms: i64 = 5_000;
+const keepalive_interval_ms: i64 = 5_000;
 
 pub const State = enum {
     clear,

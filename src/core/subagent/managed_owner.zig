@@ -24,9 +24,9 @@ const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
 pub const StartResult = enum { started, already_running };
-pub const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
+const StartError = error{ OutOfMemory, OwnerClosed, ChildUnavailable, ThreadSpawnFailed };
 pub const WaitError = error{ OutOfMemory, ChildUnavailable, StateUnavailable };
-pub const CancelError = error{ChildUnavailable};
+const CancelError = error{ChildUnavailable};
 
 pub const Observation = struct {
     phase: child_state.Phase,
@@ -144,7 +144,7 @@ const Slot = struct {
 /// RefusedOnlyWhenFull).
 pub const max_unread_feedback = 64;
 
-pub const FeedbackResult = union(enum) {
+const FeedbackResult = union(enum) {
     receipt: types.SteeringDelivery,
     waiting,
     /// A stop has ended the child's turn, which is still ending: the message
@@ -250,15 +250,16 @@ pub const start_failed_code = "start_failed";
 /// work in the registry, which the same slot then runs. Before it returns
 /// true it must call `markNext`, so the slot's stop flags are the next
 /// work's from then on.
-pub const EndHook = struct {
+const EndHook = struct {
     context: *anyopaque,
     end_fn: *const fn (*anyopaque, WorkEnd) bool,
 };
 
 /// A running child's current tool call, for status.
-pub const ChildCall = struct {
+const ChildCall = struct {
     child_id: []const u8,
-    call: live_metrics.Call,
+    call: ?live_metrics.Call = null,
+    activity: ?live_metrics.Activity = null,
 };
 
 pub const Owner = struct {
@@ -523,9 +524,13 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         var calls: std.ArrayList(ChildCall) = .empty;
         for (self.slots.items) |slot| {
-            if (slot.completion != .running) continue;
-            const call = slot.metrics.currentCall() orelse continue;
-            try calls.append(alloc, .{ .child_id = try alloc.dupe(u8, slot.child_id), .call = call });
+            if (slot.completion != .running or slot.ended or slot.ending) continue;
+            const status = slot.metrics.currentStatus() orelse continue;
+            try calls.append(alloc, .{
+                .child_id = try alloc.dupe(u8, slot.child_id),
+                .call = status.call,
+                .activity = status.activity,
+            });
         }
         return calls.items;
     }
@@ -538,8 +543,21 @@ pub const Owner = struct {
         defer self.mutex.unlock(io_mod.getIo());
         for (self.slots.items) |slot| {
             if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
-            if (slot.completion != .running) return;
+            if (slot.completion != .running or slot.ended or slot.ending) return;
             if (label) |text| slot.metrics.callStarted(call_id, text, now_ms) else slot.metrics.callEnded(call_id);
+            return;
+        }
+    }
+
+    /// Records the latest turn phase in `child_id`'s running turn, for a turn
+    /// whose events reach the host instead of the turn.
+    pub fn notePhase(self: *Owner, child_id: []const u8, step_id: u64, phase: types.TurnPhase, now_ms: i64) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
+            if (slot.completion != .running or slot.ended or slot.ending) return;
+            slot.metrics.notePhase(step_id, phase, now_ms);
             return;
         }
     }
@@ -1162,6 +1180,7 @@ pub const Owner = struct {
         const child = registry.findById(child_id) orelse return error.ChildUnavailable;
         const active = child.active orelse return error.StaleWork;
         if (!std.mem.eql(u8, active.id, work_id)) return error.StaleWork;
+        if (child.phase == phase) return;
         child.phase = phase;
         registry.generation +|= 1;
         try self.state_store.save(self.alloc, registry);
@@ -1758,6 +1777,57 @@ test "a work's start is in flight from the host's choice until its turn begins o
     try std.testing.expect(!owner.startInFlight());
 }
 
+test "currentCalls, noteCall, and notePhase ignore ended and ending slots" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child") };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    owner.notePhase("child", 1, .thinking, 1_000);
+    owner.noteCall("child", "tc-1", "read_file", 1_500);
+    try std.testing.expectEqual(@as(usize, 1), (try owner.currentCalls(arena)).len);
+
+    slot.ended = true;
+    try std.testing.expectEqual(@as(usize, 0), (try owner.currentCalls(arena)).len);
+    slot.metrics.reset();
+    owner.notePhase("child", 2, .generating, 2_000);
+    owner.noteCall("child", "tc-2", "grep_files", 2_500);
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+
+    slot.ended = false;
+    owner.notePhase("child", 1, .thinking, 3_000);
+    owner.noteCall("child", "tc-3", "read_file", 3_500);
+    try std.testing.expectEqual(@as(usize, 1), (try owner.currentCalls(arena)).len);
+
+    slot.ending = true;
+    try std.testing.expectEqual(@as(usize, 0), (try owner.currentCalls(arena)).len);
+    slot.metrics.reset();
+    owner.notePhase("child", 2, .generating, 4_000);
+    owner.noteCall("child", "tc-4", "grep_files", 4_500);
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+}
+
+test "hostedTurnBegins clears stale call and activity while keeping input_tokens" {
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    slot.metrics.input_tokens.store(77, .monotonic);
+    slot.metrics.notePhase(1, .thinking, 1_000);
+    slot.metrics.callStarted("tc-1", "read_file", 1_500);
+    try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(slot.metrics.currentStatus() == null);
+    try std.testing.expectEqual(@as(u64, 77), slot.metrics.snapshot().input_tokens);
+}
+
 test "a steer into a child whose restart was asked is refused and never queued" {
     const alloc = std.testing.allocator;
     var phase: worker_runtime.RestartPhase = .{};
@@ -1900,6 +1970,7 @@ fn slotMain(slot: *Slot) void {
         };
         const finished = owner.finish(slot.child_id, outcome.work_id, outcome.outcome, outcome.failure, slot.stopped_by_parent, end);
         slot.ended = true;
+        slot.metrics.clearActivity();
         // The end accounts for the work's messages: it ran them, or its report
         // tells main it failed or was cancelled. A work that ended before its
         // worker attached (a failed bind, `Owner.cancel`) still holds the count
@@ -2421,6 +2492,7 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     if (slot.cancel.load(.seq_cst)) return false;
     slot.begun_messages = slot.unstarted;
     slot.unstarted = 0;
+    slot.metrics.clearActivity();
     // The host queues the work's prompt next: a stop until it names that
     // prompt waits for it (`hostedTurnTaken`).
     slot.prompt_turn = .queueing;
@@ -2566,15 +2638,16 @@ pub fn turnPreferencesForDurable(
         .provider = preferences.provider,
         .model = preferences.model,
         .effort = preferences.effort,
+        .fast_mode = preferences.fast_mode,
         .ultrafast_mode = preferences.ultrafast_mode,
     };
 }
 
-test "resumed child turn preferences preserve explicit ultrafast disable" {
+test "resumed child turn preferences preserve explicit fast and ultrafast disable" {
     const enabled = turnPreferencesForDurable(.{
         .model = @constCast("child"),
         .effort = .auto,
-        .fast_mode = false,
+        .fast_mode = true,
         .ultrafast_mode = true,
     });
     const disabled = turnPreferencesForDurable(.{
@@ -2583,7 +2656,9 @@ test "resumed child turn preferences preserve explicit ultrafast disable" {
         .fast_mode = false,
         .ultrafast_mode = false,
     });
+    try std.testing.expect(enabled.fast_mode);
     try std.testing.expect(enabled.ultrafast_mode);
+    try std.testing.expect(!disabled.fast_mode);
     try std.testing.expect(!disabled.ultrafast_mode);
 }
 
@@ -3551,4 +3626,55 @@ test "a resolution completes while the route closes and reopens" {
     toggler.join();
     resolver.join();
     try std.testing.expect(finished);
+}
+
+test "phaseTransition is a no-op when child is already in the target phase" {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    try registry.appendPersistent(alloc, "child", "reviewer", "", .{
+        .id = @constCast("work-1"),
+        .message = @constCast("check"),
+        .created_at_ms = 1,
+    });
+    try store.save(alloc, registry);
+    const gen_initial = registry.generation;
+
+    var owner = Owner{
+        .alloc = alloc,
+        .children = &parent.children,
+        .state_store = store,
+        .services = undefined,
+        .authority_resolver = undefined,
+        .approvals = undefined,
+    };
+    defer owner.deinit();
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .running);
+    {
+        var after_same = try store.load(alloc);
+        defer after_same.deinit(alloc);
+        try std.testing.expectEqual(gen_initial, after_same.generation);
+        try std.testing.expectEqual(child_state.Phase.running, after_same.findById("child").?.phase);
+    }
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .awaiting_approval);
+    {
+        var after_change = try store.load(alloc);
+        defer after_change.deinit(alloc);
+        try std.testing.expectEqual(gen_initial + 1, after_change.generation);
+        try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_change.findById("child").?.phase);
+    }
+
+    try Owner.phaseTransition(&owner, "child", "work-1", .awaiting_approval);
+    {
+        var after_repeat = try store.load(alloc);
+        defer after_repeat.deinit(alloc);
+        try std.testing.expectEqual(gen_initial + 1, after_repeat.generation);
+        try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_repeat.findById("child").?.phase);
+    }
 }

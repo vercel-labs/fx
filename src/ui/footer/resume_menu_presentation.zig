@@ -46,6 +46,16 @@ pub const folder_question_hint_variants = [_][]const u8{
     "enter n esc",
 };
 
+/// Shown on the hint row when Enter was pressed while sessions were still
+/// loading, widest first, until the list finishes loading or closes (R3.8).
+pub const loading_enter_hint_variants = [_][]const u8{
+    "loading sessions… press enter when the list appears     esc close",
+    "loading sessions… enter when the list appears  esc close",
+    "loading… enter when listed  esc close",
+    "loading…  esc close",
+    "esc close",
+};
+
 const SessionMenuLayout = struct {
     session_count: usize = 0,
     navigation_count: usize = 0,
@@ -1360,8 +1370,8 @@ test "resume menu escapes terminal control sequences in saved workspace basename
 }
 
 test "a resume menu header cut at the row's edge leaves no style open" {
-    // From #4803's review: the header was cut inside a tab's style with no
-    // reset after it, so on a narrow row the next row drew in that style.
+    // A header cut inside a tab's style ends with a reset, so on a narrow row
+    // the next row never draws in that style.
     const alloc = std.testing.allocator;
     const summaries = [_]session_store.SessionSummary{.{
         .id = @constCast("one"),

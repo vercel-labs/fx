@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -72,6 +73,7 @@ for (const [k, v] of Object.entries(dotEnvVars)) {
 
 export interface HeadlessResult {
   output: string;
+  final_output?: string;
   exit_code: number;
   model: string;
   session_id: string;
@@ -79,6 +81,7 @@ export interface HeadlessResult {
   tool_calls: Array<{
     name: string;
     status: string;
+    arguments?: Record<string, unknown> | null;
     command_result?: {
       kind?: string;
       command?: string;
@@ -120,7 +123,53 @@ export interface EvalOptions {
 
 const PREFIX = "fx-eval-";
 const HOME_PREFIX = "fx-eval-home-";
-const TEST_HOME_PREFIX = "fx-test-home-";
+const TEST_HOME_PREFIX = "0-";
+const SKILL_FIXTURE_PREFIX = /^[0-9-]*$/;
+
+let digitTempDirSeq = 0;
+
+/**
+ * Creates a unique directory under `baseDir` with a short digit-and-hyphen
+ * suffix (`<prefix><pid>-<seq>`, appending timestamp and attempt only on
+ * collision). Unlike `mkdtempSync`, the generated name holds no random ASCII
+ * letters so skill path search (`skillMatch` in
+ * `src/core/skills/skill_runtime.zig`) cannot accidentally match it.
+ */
+function makeDigitTempDir(baseDir: string, prefix: string, resolveRealpath: boolean): string {
+  const base = resolveRealpath ? realpathSync(baseDir) : baseDir;
+  for (let attempt = 0; attempt < 64; attempt += 1) {
+    const seq = ++digitTempDirSeq;
+    const suffix = attempt === 0 ? `${process.pid}-${seq}` : `${process.pid}-${Date.now()}-${seq}-${attempt}`;
+    const candidate = join(base, `${prefix}${suffix}`);
+    try {
+      mkdirSync(candidate, { mode: 0o700 });
+      return resolveRealpath ? realpathSync(candidate) : candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+      throw error;
+    }
+  }
+  throw new Error(`Could not create unique directory for ${prefix}`);
+}
+
+/**
+ * Creates a unique temp root for fixtures that install `SKILL.md` files.
+ *
+ * Skill search also matches `Skill.path` (`skillMatch` in
+ * `src/core/skills/skill_runtime.zig`), so both descriptive words in a prefix
+ * (such as `fx-skills-menu-many-` holding `man`) and a random alphanumeric
+ * `mkdtempSync` suffix (such as `hJfMaN` or `1InPuT`) can make a query match
+ * unrelated fixture skills. Both prefix and suffix hold only digits and hyphens
+ * so no alphabetic skill query can match the fixture folder's name.
+ */
+export function makeSkillFixtureRoot(prefix = "0-", baseDir = "/tmp"): string {
+  if (!SKILL_FIXTURE_PREFIX.test(prefix)) {
+    throw new Error(
+      `makeSkillFixtureRoot prefix ${JSON.stringify(prefix)} must hold only digits and hyphens so skill path search cannot match it`,
+    );
+  }
+  return makeDigitTempDir(baseDir, prefix, true);
+}
 
 export function createWorkDir(): string {
   return mkdtempSync(join(tmpdir(), PREFIX));
@@ -134,7 +183,8 @@ export function cleanupWorkDir(dir: string): void {
 
 export function createIsolatedTestHome(): string {
   // Keep test homes under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  return mkdtempSync(join("/tmp", TEST_HOME_PREFIX));
+  // Use digits and hyphens only so skill path search cannot match the home folder's name.
+  return makeDigitTempDir("/tmp", TEST_HOME_PREFIX, false);
 }
 
 export function cleanupIsolatedTestHome(home: string): void {
@@ -276,6 +326,7 @@ export async function runEval(
     }
 
     const args = buildEvalArgs(prompt, timeoutSec, system);
+    const env = buildEvalProcessEnv(home, model);
 
     const result = await new Promise<{
       stdout: string;
@@ -283,7 +334,6 @@ export async function runEval(
       code: number | null;
       timedOut: boolean;
     }>((resolvePromise) => {
-      const env = buildEvalProcessEnv(home, model);
       const child = nodeSpawn(FX_BIN, args, {
         env: plainEnv(env),
         cwd: workDir,
@@ -672,6 +722,9 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",
+  // An update restart hands the next fx the status record the terminal holds,
+  // and a test's fx that got one would skip its first status report.
+  "FX_RELAUNCH_PROGRAM_STATUS",
   // A Rex tab gives each shell these, and a test's fx must never reach the
   // developer's Rex through them.
   "REX_BIN_DIR",
@@ -688,6 +741,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TRACE_SCOPES",
   "FX_TRACE_STDERR",
   "FX_BENCH",
+  // Nightly fuzz-coverage test runner folder override; tests inherit the binary's baked-in folder.
+  "FX_COVERAGE_DIR",
   "FX_UI_OBSERVE_DIR",
   "FX_AUTH_MODE",
   "FX_OAUTH_CLIENT_ID",
@@ -782,6 +837,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // ran at the developer's server.
   "TMUX",
   "TMUX_PANE",
+  // SSH session variables from the host shell (such as a remote test runner).
+  // They switch fx into remote-terminal clipboard, browser-open, and inline-
+  // image modes; tests of SSH behavior set them explicitly.
+  "SSH_CONNECTION",
+  "SSH_CLIENT",
+  "SSH_TTY",
 ] as const;
 
 /// The names on `DEFAULT_UNSET_ENV_KEYS` that tmux sets for each pane it
@@ -929,6 +990,8 @@ export async function runFx(
     // Take the process snapshot on any nonzero exit, for a caller that
     // prints it when fx fails.
     processSnapshot?: boolean;
+    // Another fx binary, such as a release build an eval compares with this one.
+    bin?: string;
   } = {},
 ): Promise<FxRunResult> {
   refuseFxChildEnv(
@@ -938,8 +1001,9 @@ export async function runFx(
       "Pass only the names the test sets; runFx builds the rest.",
   );
   refuseCopiedEnv("runFx", opts.env ?? {}, process.env, "Pass only the names the test sets; runFx builds the rest.");
-  if (!existsSync(FX_BIN)) {
-    throw new Error(`fx binary not found at ${FX_BIN}. Run 'zig build' first.`);
+  const bin = opts.bin ?? FX_BIN;
+  if (!existsSync(bin)) {
+    throw new Error(`fx binary not found at ${bin}. Run 'zig build' first.`);
   }
 
   const { cwd, timeoutMs = 15_000 } = opts;
@@ -958,7 +1022,7 @@ export async function runFx(
         env[key] = value;
       }
     }
-    const child = nodeSpawn(FX_BIN, args, {
+    const child = nodeSpawn(bin, args, {
       env: plainEnv(env),
       cwd: cwd ?? REPO_ROOT,
       stdio: ["pipe", "pipe", "pipe"],

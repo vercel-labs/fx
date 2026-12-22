@@ -1,5 +1,5 @@
 //! How an ACP session's prompt turns lend their permission prompter to the
-//! session's commands' `fx mcp call` (Pranit's "any turn" rule). An editor
+//! session's commands' `fx mcp call`. An editor
 //! shows a permission request only inside a prompt turn, through that turn's
 //! context, so each turn lends its prompter at its start and takes it back at
 //! its end. A call that needs a person between turns finds no prompter and

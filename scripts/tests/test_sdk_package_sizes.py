@@ -34,8 +34,7 @@ from scripts.tests.workflow_text import (
 )
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
+CI_PATH = REPO_ROOT / ".github" / "workflows" / "pr.yml"
 BASE_SCRIPT = REPO_ROOT / "scripts" / "sdk-package-size-base.sh"
 DIFF_BASE_SCRIPT = REPO_ROOT / "scripts" / "ci-diff-base.sh"
 CLEAN_GIT_SCRIPT = REPO_ROOT / "scripts" / "clean-git.sh"
@@ -55,7 +54,7 @@ def job_permissions(job: str) -> dict[str, str]:
     return permissions_entries(job, "    ") or {}
 
 
-def problems(ci: str, dev_release: str) -> list[str]:
+def problems(ci: str) -> list[str]:
     found = []
     wanted = ", ".join(f"{key}: {value}" for key, value in PERMISSIONS.items())
     job = workflow_job(ci, JOB)
@@ -63,9 +62,6 @@ def problems(ci: str, dev_release: str) -> list[str]:
         found.append(f"{JOB} must have exactly the permissions {wanted}")
     if not has_line(job, "fetch-depth: 2"):
         found.append(f"{JOB} must check out 2 commits, so a pull request can diff against its first parent")
-    gate = job_permissions(workflow_job(dev_release, "gate"))
-    if any(gate.get(key) != value for key, value in PERMISSIONS.items()):
-        found.append(f"dev-release.yml's gate must grant {wanted}, or ci.yml cannot start")
 
     if not has_line(step_or_empty(job, RULES_STEP), "run: node sdk/tests/test-package-size-rules.mjs"):
         found.append("a step must run sdk/tests/test-package-size-rules.mjs")
@@ -110,10 +106,9 @@ def problems(ci: str, dev_release: str) -> list[str]:
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.ci = CI_PATH.read_text(encoding="utf-8")
-        self.dev_release = DEV_RELEASE_PATH.read_text(encoding="utf-8")
 
     def test_the_workflows_run_the_size_check_as_intended(self) -> None:
-        self.assertEqual([], problems(self.ci, self.dev_release))
+        self.assertEqual([], problems(self.ci))
 
     def test_each_broken_line_is_caught(self) -> None:
         job = workflow_job(self.ci, JOB)
@@ -132,83 +127,66 @@ class WorkflowTests(unittest.TestCase):
         for line in lines:
             with self.subTest(line):
                 broken = self.ci.replace(job, comment_out(job, line))
-                self.assertNotEqual([], problems(broken, self.dev_release))
+                self.assertNotEqual([], problems(broken))
 
     def test_a_permissions_header_with_a_glued_hash_has_no_block(self) -> None:
-        # The deep review of #6161: `permissions:#note` read its lines as the
-        # job's permissions, but YAML reads no such key there.
+        # `permissions:#note` is no permissions key, as YAML reads it, so its
+        # lines are not the job's permissions.
         job = workflow_job(self.ci, JOB)
         self.assertIn("    permissions:\n", job)
         broken = self.ci.replace(job, job.replace("    permissions:\n", "    permissions:#note\n", 1))
         with self.assertRaisesRegex(AssertionError, "not a whole permissions: header"):
-            problems(broken, self.dev_release)
+            problems(broken)
         spaced = self.ci.replace(job, job.replace("    permissions:\n", "    permissions: # note\n", 1))
-        self.assertEqual([], problems(spaced, self.dev_release))
+        self.assertEqual([], problems(spaced))
 
     def test_a_permissions_block_yaml_refuses_raises(self) -> None:
-        # The deep review of #6384: this reader was a copy of the shared one,
-        # so a key twice, which YAML refuses, read as both values.
+        # The shared reader raises on a key twice, which YAML refuses, instead
+        # of reading both values.
         job = workflow_job(self.ci, JOB)
         self.assertIn("      contents: read\n", job)
         twice = self.ci.replace(job, job.replace("      contents: read\n", "      contents: read\n      contents: write\n", 1))
         with self.assertRaisesRegex(AssertionError, "appears twice"):
-            problems(twice, self.dev_release)
-        gate = workflow_job(self.dev_release, "gate")
-        self.assertIn("      actions: read\n", gate)
-        twice = self.dev_release.replace(gate, gate.replace("      actions: read\n", "      actions: read\n      actions: none\n", 1))
-        with self.assertRaisesRegex(AssertionError, "appears twice"):
-            problems(self.ci, twice)
+            problems(twice)
 
     def test_the_job_needs_exactly_its_permissions(self) -> None:
-        # Any other permission, or a wider one, fails the job's check; the
-        # gate may grant more, since ci.yml asks for only these.
         job = workflow_job(self.ci, JOB)
         wider = self.ci.replace(job, job.replace("      contents: read\n", "      contents: read\n      issues: write\n", 1))
-        self.assertNotEqual([], problems(wider, self.dev_release))
+        self.assertNotEqual([], problems(wider))
         written = self.ci.replace(job, job.replace("      actions: read\n", "      actions: write\n", 1))
-        self.assertNotEqual([], problems(written, self.dev_release))
-        gate = workflow_job(self.dev_release, "gate")
-        wide_gate = self.dev_release.replace(gate, gate.replace("      actions: read\n", "      actions: read\n      issues: write\n", 1))
-        self.assertEqual([], problems(self.ci, wide_gate))
+        self.assertNotEqual([], problems(written))
 
     def test_a_deeper_copy_of_a_step_line_does_not_stand_for_a_renamed_step(self) -> None:
-        # The deep review of #5976: with the real step renamed, a deeper copy
-        # of its name line, as in a block scalar, made problems() raise.
         job = workflow_job(self.ci, JOB)
         for step in (RULES_STEP, BASE_STEP, CHECK_STEP, UPLOAD_STEP):
             with self.subTest(step):
                 renamed = job.replace(step, "  " + step + step.replace("- name: ", "- name: Renamed ", 1), 1)
                 broken = self.ci.replace(job, renamed)
                 self.assertNotEqual(self.ci, broken)
-                self.assertNotEqual([], problems(broken, self.dev_release))
+                self.assertNotEqual([], problems(broken))
 
     def test_a_deeper_copy_of_the_upload_line_does_not_move_the_upload(self) -> None:
         job = workflow_job(self.ci, JOB)
         early = job.replace(CHECK_STEP, "  " + UPLOAD_STEP + CHECK_STEP, 1)
         broken = self.ci.replace(job, early)
         self.assertNotEqual(self.ci, broken)
-        self.assertEqual([], problems(broken, self.dev_release))
+        self.assertEqual([], problems(broken))
 
     def test_an_upload_before_the_check_is_caught(self) -> None:
         job = workflow_job(self.ci, JOB)
         upload = UPLOAD_STEP + workflow_step(job, UPLOAD_STEP)
         moved = job.replace(upload, "", 1).replace(CHECK_STEP, upload + CHECK_STEP, 1)
         broken = self.ci.replace(job, moved)
-        self.assertIn("the sizes must be uploaded after the check writes them", problems(broken, self.dev_release))
+        self.assertIn("the sizes must be uploaded after the check writes them", problems(broken))
 
     def test_an_upload_on_every_event_is_caught(self) -> None:
         broken = self.ci.replace("if: ${{ !cancelled() && github.event_name == 'push' }}", "if: ${{ !cancelled() }}")
-        self.assertIn("the sizes must be uploaded only on push", problems(broken, self.dev_release))
+        self.assertIn("the sizes must be uploaded only on push", problems(broken))
 
     def test_a_write_permission_is_caught(self) -> None:
         job = workflow_job(self.ci, JOB)
         broken = self.ci.replace(job, job.replace("      actions: read\n", "      actions: write\n", 1))
-        self.assertNotEqual([], problems(broken, self.dev_release))
-
-    def test_a_dev_gate_without_the_permissions_is_caught(self) -> None:
-        gate = workflow_job(self.dev_release, "gate")
-        broken = self.dev_release.replace(gate, comment_out(gate, "actions: read"))
-        self.assertNotEqual([], problems(self.ci, broken))
+        self.assertNotEqual([], problems(broken))
 
 
 # A fake gh for `gh api <path> [--jq <filter>]`. Artifact lists come from
@@ -243,7 +221,7 @@ sys.stdout.write(result.stdout)
 
 # The tests run git in repositories of their own; a GIT_DIR, GIT_INDEX_FILE or
 # other repository variable from the developer's shell or a git hook would
-# point git elsewhere (the gate of #4576).
+# point git elsewhere.
 _PLAIN_GIT = PlainGitModule()
 
 

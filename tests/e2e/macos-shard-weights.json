@@ -30,7 +30,6 @@
   { "file": "mcp-stdio.test.ts", "weight": 624 },
   { "file": "mcp-subagent-bridge.test.ts", "weight": 18 },
   { "file": "mcp-verbs.test.ts", "weight": 177 },
-  { "file": "mods.test.ts", "weight": 218 },
   { "file": "notifications.test.ts", "weight": 6 },
   { "file": "oauth-keychain-migration.test.ts", "weight": 2 },
   { "file": "permission-errors.test.ts", "weight": 7 },

@@ -45,6 +45,9 @@ pub const TurnFinalizationGuard = struct {
     lifecycle: LifecycleContext,
     state: State = .open,
     outcome: ?types.TurnPresentationOutcome = null,
+    /// The provider's words for the error that ends the turn, kept by
+    /// `noteFailure`, which the turn's end reports when the turn failed.
+    failure: ?types.ModelFailureDiagnostic = null,
     /// Every message the turn answers is a monitor's event: the prompt that
     /// opened it (`noteOpeningPrompt`) and each message that joined it
     /// (`noteJoined`). One message from the person or another agent makes
@@ -92,6 +95,13 @@ pub const TurnFinalizationGuard = struct {
     /// whose clean record keeps the turn open for the next launch
     /// (`tests/tla/recovery/Resume.tla` Close).
     request_closed: bool = false,
+    /// The turn's prompt went back to the person's composer, and the host
+    /// left the turn out of the conversation (`give_back_prompt`), so the
+    /// turn ends with nothing saved and no history of it.
+    given_back: bool = false,
+    /// A copy of the turn's prompt went to the composer, and the turn kept
+    /// the prompt (`copy_prompt_back`), so no second copy follows.
+    prompt_copied: bool = false,
     /// Shows the Ctrl+O lines of the running step's calls that still wait,
     /// so every line of the turn comes before its end, where a resume shows
     /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
@@ -278,6 +288,13 @@ pub const TurnFinalizationGuard = struct {
         };
     }
 
+    /// Keeps the provider's words for the error that ends this turn, so its
+    /// end tells a subagent's parent why it failed. The first error stays:
+    /// later ones follow from it.
+    pub fn noteFailure(self: *TurnFinalizationGuard, diagnostic: types.ModelFailureDiagnostic) void {
+        if (self.failure == null) self.failure = diagnostic;
+    }
+
     /// Leaves a turn that yielded open: its host resumes the same turn, and
     /// that run reports how it ends (`tests/tla/recovery/Resume.tla`
     /// Relaunch). The terminal leases this run took are still released.
@@ -304,6 +321,13 @@ pub const TurnFinalizationGuard = struct {
             );
             return;
         }
+        // The prompt is the person's again, so no save of the turn may bring
+        // it back into the conversation.
+        if (self.given_back) if (finished_prompt) |finished| {
+            debug_trace.logf("agent", "given-back turn's save dropped turn_id={d} dropped=finished_prompt reason=prompt_given_back", .{self.turn_id});
+            types.freeFinishedPrompt(std.heap.c_allocator, finished);
+            return self.finish(outcome, disposition, null);
+        };
 
         self.showWaitingRows();
         self.cleanup_agent_terminal_leases();
@@ -324,7 +348,12 @@ pub const TurnFinalizationGuard = struct {
         const stop_detached = self.stops_steering_detached_commands(ended_by_user);
 
         const settled = settledDisposition(outcome, disposition, finished_prompt != null);
-        self.deps.finalize_turn(self.deps.ctx, self.turn_id, outcome, settled) catch |err| {
+        self.deps.finalize_turn(self.deps.ctx, .{
+            .turn_id = self.turn_id,
+            .outcome = outcome,
+            .disposition = settled,
+            .failure = if (outcome == .failed) self.failure else null,
+        }) catch |err| {
             self.state = .fatal;
             if (stop_detached) self.stop_steering_detached_commands();
             if (finished_prompt) |finished| {
@@ -421,6 +450,7 @@ test "settledDisposition fills a null disposition only for a failed finish with 
 pub const TerminalText = struct {
     history: []const u8,
     presentation: ?[]const u8 = null,
+    synthetic_empty: types.SyntheticEmpty = .none,
 };
 
 /// The candidate is already retained as an original response. History borrows
@@ -450,6 +480,7 @@ pub fn finishAssistantTerminalWithExecution(
     trace_outcome: []const u8,
     replay: ?types.ProviderReplay,
     presentation_text: ?[]const u8,
+    synthetic_empty: types.SyntheticEmpty,
 ) !void {
     var projection_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer projection_arena.deinit();
@@ -469,6 +500,7 @@ pub fn finishAssistantTerminalWithExecution(
             .turn = turn,
             .summary = completed_summary,
             .presentation_text = presentation_text,
+            .synthetic_empty = synthetic_empty,
         },
     );
 
@@ -547,6 +579,7 @@ fn finishFailedTurn(
         trace_outcome,
         null,
         null,
+        .none,
     );
 }
 
@@ -585,6 +618,7 @@ pub fn finalizeRetainedCandidateFailure(
         "error",
         null,
         assistant_text.presentation,
+        .none,
     );
 }
 
@@ -689,6 +723,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
         "completed",
         null,
         null,
+        .none,
     );
     try std.testing.expectEqual(@as(usize, 1), fake.history_turns.items.len);
     try std.testing.expectEqual(@as(?u64, 88), fake.history_turns.items[0].assistant.user.input_id);

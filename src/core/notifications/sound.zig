@@ -429,7 +429,7 @@ test "cue cache match verifies content, not only size" {
     try std.testing.expect(cueFileMatches(cue_path, "sound"));
 }
 
-test "FXC-2597: cue file match reads each chunk edge exactly" {
+test "cue file match reads each chunk edge exactly" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

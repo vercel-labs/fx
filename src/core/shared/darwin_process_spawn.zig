@@ -483,7 +483,7 @@ test "Darwin spawn keeps the named errno for a result code in the errno range" {
     try std.testing.expectError(error.SystemResources, check_spawn_call(@as(c_int, @backingInt(std.posix.E.NOMEM))));
 }
 
-test "FXC-2431: errno_from_code names a code in the errno range and returns null outside it" {
+test "errno_from_code names a code in the errno range and returns null outside it" {
     try std.testing.expectEqual(@as(?std.posix.E, .SRCH), errno_from_code(@backingInt(std.posix.E.SRCH)));
     try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(-1));
     try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(std.math.minInt(c_int)));

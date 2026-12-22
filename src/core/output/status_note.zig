@@ -13,7 +13,7 @@ pub const max_text_bytes = 400;
 /// How long a note shows.
 pub const show_ms: i64 = 5_000;
 /// How long a note shows when it says something failed, so the person has time to read it.
-pub const error_show_ms: i64 = 8_000;
+const error_show_ms: i64 = 8_000;
 
 pub const Note = struct {
     buf: [max_text_bytes]u8 = undefined,

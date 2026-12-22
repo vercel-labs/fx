@@ -8,6 +8,7 @@ const frame_scroll_plan = @import("frame_scroll_plan.zig");
 const frame_surface = @import("frame_surface.zig");
 const paint_plan = @import("paint_plan.zig");
 const terminal_diff = @import("terminal_diff.zig");
+const ui_terminal = @import("../terminal/terminal.zig");
 const build_checkpoint = @import("build_checkpoint.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
 const ui_observer = @import("ui_observer.zig");
@@ -23,7 +24,7 @@ pub const FrameBody = union(enum) {
     none,
 };
 
-pub const SurfacePainter = struct {
+const SurfacePainter = struct {
     ctx: *anyopaque,
     paint: *const fn (ctx: *anyopaque, surface: *frame_surface.FrameSurface) anyerror!void,
 };
@@ -47,7 +48,7 @@ pub const ScreenTheme = struct {
     colors: terminal_diff.ScreenColors,
 };
 
-pub const BuildFrameOptions = struct {
+const BuildFrameOptions = struct {
     plan: paint_plan.PaintPlan,
     committed_layout: ?frame_layout.CommittedLayoutSnapshot = null,
     body: FrameBody = .transcript,
@@ -55,6 +56,7 @@ pub const BuildFrameOptions = struct {
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: terminal_diff.FrameTerminalTransition = .none,
+    paste_events_transition: ui_terminal.PasteEventsTransition = .none,
     /// The first row under the transcript rows the shadow proves when the
     /// frame starts, or 0 when it proves none. The clear before the frame's
     /// scroll never starts above it, so it never erases a proven row
@@ -75,7 +77,7 @@ pub const BuildFrameOptions = struct {
     checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
 };
 
-pub const FrameObservation = struct {
+const FrameObservation = struct {
     observer: *ui_observer.UiObserver,
     row_provenance: []const transcript_blocks.RowProvenance,
     activity: activity_runtime.ActivityProjection,
@@ -139,6 +141,16 @@ pub fn buildAndFlushFrame(
     _ = traceRetainedTranscriptChanges(&surface, &movement, &options);
 
     try surface.validate();
+    const provisional_slot: ?*?terminal_diff.ProvisionalRelativeState = if (comptime @hasDecl(@TypeOf(shell.*), "provisionalLaunchState"))
+        shell.provisionalLaunchState()
+    else
+        null;
+    const active_provisional = if (provisional_slot != null and
+        provisional_slot.?.* != null and
+        !plan.reset_terminal)
+        provisional_slot
+    else
+        null;
     const result = try terminal_diff.flushFrame(.{
         .previous = shadow,
         .checkpoint = options.checkpoint,
@@ -147,6 +159,7 @@ pub fn buildAndFlushFrame(
         .synchronized_update = plan.synchronized_update,
         .history_reset_uses_ris = shell.history_reset_uses_ris,
         .paste_events_enabled = paste_events_enabled,
+        .paste_events_transition = options.paste_events_transition,
         .scroll_plan = options.scroll_plan,
         .document_append = options.document_append,
         .terminal_transition = options.terminal_transition,
@@ -156,6 +169,7 @@ pub fn buildAndFlushFrame(
         .sink = shell.frameSink(),
         .metrics = metrics,
         .screen_colors = if (options.screen_theme) |screen| screen.colors else null,
+        .provisional_launch = active_provisional,
     });
 
     logFrameCommitResult(plan, result);

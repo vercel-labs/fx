@@ -19,14 +19,15 @@ const Allocator = std.mem.Allocator;
 pub const no_team = "_";
 /// Splits the account part from the team part. A team name never holds it
 /// (`types.validGatewayTeam`), so a key reads back unambiguously.
-pub const account_separator = '.';
+const account_separator = '.';
 /// Two parts of at most 128 bytes and the separator.
 pub const max_key_bytes = 2 * 128 + 1;
 /// The index lists at most this many keys; a longer one is refused.
 pub const max_index_keys = 64;
 /// The largest index: `max_index_keys` of the longest key, quoted.
 pub const max_index_bytes = 24 * 1024;
-/// What reading the largest index takes: its bytes and the parsed tree.
+/// The stack bytes a read of the index uses before it asks the heap, enough
+/// for a usual index. Reading the largest index takes more.
 pub const max_index_read_bytes = 4 * max_index_bytes;
 const index_version: i64 = 2;
 const entry_version: i64 = 2;
@@ -97,7 +98,7 @@ pub fn hasAccount(key: []const u8) bool {
 /// A credential id: the account id when the login names its account, else
 /// one fx made (`makeCredentialId`). It names a file or Keychain item, so it
 /// is a valid name (`types.validGatewayTeam`).
-pub fn validCredentialId(credential: []const u8) bool {
+fn validCredentialId(credential: []const u8) bool {
     return types.validGatewayTeam(credential);
 }
 

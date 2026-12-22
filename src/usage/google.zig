@@ -16,9 +16,9 @@ pub const path = "/v1alpha:getUsagePerUserQuota";
 pub const max_body_bytes: usize = 256 * 1024;
 pub const max_models: usize = 64;
 pub const max_model_id_bytes: usize = 128;
-pub const max_reset_time_bytes: usize = 64;
+const max_reset_time_bytes: usize = 64;
 
-pub const ModelUsage = struct {
+const ModelUsage = struct {
     model_id: []const u8,
     used_percent: f64,
 };
@@ -89,7 +89,7 @@ pub fn validPercent(value: f64) bool {
 
 /// Derives `used_percent` from a validated `remaining_percent` in `[0, 100]`,
 /// avoiding IEEE 754 drift such as `100.0 - 94.9 = 5.099999999999994`.
-pub fn usedPercentFromRemaining(remaining: f64) f64 {
+fn usedPercentFromRemaining(remaining: f64) f64 {
     const raw = std.math.clamp(100.0 - remaining, 0.0, 100.0);
     const rounded = @round(raw * 1_000_000.0) / 1_000_000.0;
     return if (rounded == 0) 0 else std.math.clamp(rounded, 0.0, 100.0);

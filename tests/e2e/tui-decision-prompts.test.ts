@@ -1424,8 +1424,6 @@ function hasQuestionSelection(paneEscapes: string, ordinal: number, selectedLabe
   return false;
 }
 
-// FXC-4324: this reader left all but the ESC of an escape it did not read
-// whole, such as ESC 7, ESC ( B, or a CSI with an intermediate byte.
 test("stripAnsi leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediate byte", () => {
   expect(stripAnsi("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
@@ -2326,8 +2324,6 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
-  // From #5639's deep review (FXC-4027): a mark that the wrap left alone
-  // drew a row of its own in the command rows, with only its indent.
   test(
     "command approval draws no row for a mark that the wrap leaves alone, after a resize too",
     async () => {
@@ -3053,7 +3049,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // The next block of a decision's paste can pause in transit too. No quiet
   // gap ends its hold, so a digit or an Enter that comes after the pause
-  // approves nothing (vercel-labs/fx/204).
+  // approves nothing.
   test(
     "a digit or an Enter after a pause in the next block of a paste that stalled over an approval runs nothing",
     async () => {
@@ -3088,7 +3084,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // A paste that stalled over the composer, before an approval opened, can
   // pause again in its next block. That block's markers frame its bytes as
   // pasted, so with the approval open no quiet gap ends its hold, and a
-  // digit it sends after the pause approves nothing (vercel-labs/fx/224).
+  // digit it sends after the pause approves nothing.
   test(
     "a digit after a pause in the next block of a composer paste that stalled before an approval opened runs nothing",
     async () => {
@@ -3161,7 +3157,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause
-  // never decides (vercel-labs/fx/163).
+  // never decides.
   test(
     "a paste over an approval that pauses past every timer answers nothing when it goes on",
     async () => {
@@ -3193,8 +3189,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // The bytes that come in the same read as a paste's end marker came with
   // the paste: a person cannot type into a delivery already in flight. After
-  // a pause, an end marker and a digit in one delivery never decide
-  // (vercel-labs/fx/164).
+  // a pause, an end marker and a digit in one delivery never decide.
   test(
     "a digit in the same delivery as a paused paste's end marker answers nothing",
     async () => {
@@ -3222,7 +3217,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // A paste can carry a Ctrl+C or an Esc byte of its own, which looks the
   // same as the person's: no key ends a decision's paste quarantine, so the
-  // paste's rest never answers a later approval (vercel-labs/fx/177).
+  // paste's rest never answers a later approval.
   test(
     "a Ctrl+C byte inside a paste that stalled over an approval does not let the paste's rest answer the next approval",
     async () => {
@@ -3259,7 +3254,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   // A paste whose end marker never comes keeps its quarantine on, on every
-  // screen (vercel-labs/fx/181): Esc only cancels the approval, and typed keys,
+  // screen: Esc only cancels the approval, and typed keys,
   // the composer's included, are dropped until a new paste ends the
   // quarantine. That paste lands in the composer and sends nothing; then the
   // next approval takes a typed key.
@@ -3312,8 +3307,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
 
   // A paste's own Ctrl+C or Esc byte clears the approval, and from then on no
   // decision shows. The paste's rest is still a paste, so it never reaches the
-  // composer, where a slash command and an Enter would change a setting
-  // (vercel-labs/fx/181). The rest in the same delivery as the Ctrl+C, and the
+  // composer, where a slash command and an Enter would change a setting.
+  // The rest in the same delivery as the Ctrl+C, and the
   // rest in a later delivery after an Esc, are both dropped.
   for (const form of ["ctrl-c, rest in the same delivery", "esc, rest in a later delivery"] as const) {
     test(
@@ -3368,7 +3363,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   // /settings acts on keys: Left and Right change the highlighted setting,
   // the permission mode among them. A paste over its search that stalls holds
   // every key until its end marker, as over a decision, so its late keys
-  // change nothing (vercel-labs/fx#6281 review B3).
+  // change nothing.
   test(
     "a paste over /settings that pauses past every timer changes no permission mode",
     async () => {
@@ -5683,10 +5678,12 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
-    "an open question box, its footer, and its status report come back after Ctrl+L and a same-size SIGWINCH",
+    "an open question box and its footer come back after Ctrl+L and a same-size SIGWINCH, and the status record stays as the terminal holds it",
     async () => {
       // A terminal attached again, as by dtach, starts blank and asks fx to
-      // draw again with Ctrl+L or a SIGWINCH at the size fx already had.
+      // draw again with Ctrl+L or a SIGWINCH at the size fx already had. A
+      // paint changes no state, so it writes no status report: a terminal
+      // stamps each report it gets, and Rex sorts sessions by that time.
       const root = createIsolatedRoot("ask");
       const gateway = startFakeGateway([
         outerToolCalls([{ id: "redraw_question", name: "ask_user_question", input: JSON.parse(VALID_QUESTION_ARGUMENTS) }]),
@@ -5709,11 +5706,12 @@ describe("terminal status signals on a direct PTY", () => {
         }),
       });
       const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=";
+      const statusReport = "\x1b]7501;";
       const footerHint = "enter answer";
       const paintedAgain = async (from: number) =>
         await pty.waitForOutput((out) => {
           const after = out.slice(from);
-          return after.includes(QUESTION_PROMPT) && after.includes(footerHint) && after.includes(blocked);
+          return after.includes(QUESTION_PROMPT) && after.includes(footerHint);
         }, TIMEOUT / 6);
       try {
         expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
@@ -5727,11 +5725,13 @@ describe("terminal status signals on a direct PTY", () => {
         pty.write("\x0c");
         expect(await paintedAgain(beforeCtrlL)).toBe(true);
         expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(beforeCtrlL)).not.toContain(statusReport);
 
         const beforeWinch = pty.output().length;
         process.kill(pty.pid, "SIGWINCH");
         expect(await paintedAgain(beforeWinch)).toBe(true);
         expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+        expect(pty.output().slice(beforeWinch)).not.toContain(statusReport);
 
         // The question is still open and still answers.
         pty.write("2");
@@ -5741,16 +5741,15 @@ describe("terminal status signals on a direct PTY", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1]!.body).toContain("Run tests");
 
-        // A redraw after the turn ended reports the result the user saw as
-        // idle, so a host that notifies on `done` does not notify again.
-        const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
-        const done = "\x1b]7501;state=done:app=fx\x1b\\";
+        // A redraw after the turn ended writes no report either, so a host
+        // neither notifies again nor shows the session as active.
         for (const redraw of [() => pty.write("\x0c"), () => process.kill(pty.pid, "SIGWINCH")]) {
           expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
           const before = pty.output().length;
           redraw();
-          expect(await pty.waitForOutput((out) => out.slice(before).includes(idle), TIMEOUT / 6)).toBe(true);
-          expect(pty.output().slice(before)).not.toContain(done);
+          expect(await pty.waitForOutput((out) => out.length > before, TIMEOUT / 6)).toBe(true);
+          expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+          expect(pty.output().slice(before)).not.toContain(statusReport);
         }
         pty.write("/quit\r");
         expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
@@ -5963,8 +5962,8 @@ function approvalAnswersIn(tracePath: string): string[] {
     .filter((line) => line.includes("event=permission_decision"));
 }
 
-// A pane below fx's 5-row minimum draws no frame, so an approval asked then is
-// never on screen (FXC-4491). A yes key must wait for the frame that shows it.
+// A pane too short to show a command approval's command leaves the command off
+// screen, so a yes key must wait for a frame that shows it.
 describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   for (const key of ["Enter", "1", "2"] as const) {
     test(`a command approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
@@ -5973,10 +5972,9 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
       await ctx.session.sendText("Run the generic approval fixture.");
       await held.requested;
-      await ctx.session.resizeWindow(120, 4, 0);
-      await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
+      await resizeAndSettle(ctx, 120, 3);
       held.release();
-      await waitForTraceLine(ctx.tracePath, "event=permission_requested", "approval asked while too small");
+      await waitForTraceLine(ctx.tracePath, "event=permission_requested", "approval asked while too short");
       expect((await ctx.session.capturePaneGrid()).join("\n")).not.toContain(APPROVAL_PROMPT);
 
       if (key === "Enter") await ctx.session.sendKeys("Enter");
@@ -5987,7 +5985,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
       expect(traceLinesWith(ctx.tracePath, "approval response submitted")).toEqual([]);
 
-      await ctx.session.resizeWindow(120, 40, 0);
+      await resizeAndSettle(ctx, 120, 40);
       const shown = await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
       // The dropped key left the selection on the first choice.
       expect(shown).toContain("❯ 1. Yes");
@@ -6060,23 +6058,22 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.sendText("Save this session.");
     await ctx.session.waitForText("rule fixture saved", TIMEOUT);
     await ctx.session.sendLiteralText(`/permissions remember allow shell ${JSON.stringify({ action: "run", command: "echo rule-fixture" })}`);
-    await ctx.session.resizeWindow(120, 4, 0);
-    await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
-    // The first Enter opens the confirmation with no frame; the second is its yes.
+    await resizeAndSettle(ctx, 120, 3);
+    // The first Enter opens the confirmation with no room for the rule identity; the second is its yes.
     await ctx.session.sendKeys("Enter");
     await waitForTraceLine(ctx.tracePath, "event=rule_management_prepare_done", "the confirmation");
     await ctx.session.sendKeys("Enter");
     const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked confirm");
     expect(blocked[0]).toContain("reason=not_shown");
 
-    await ctx.session.resizeWindow(120, 40, 0);
+    await resizeAndSettle(ctx, 120, 40);
     const shown = await ctx.session.waitForText("Remember allow for this saved session", TIMEOUT);
     expect(shown).not.toContain("saved-session permission rule updated");
     await ctx.session.sendKeys("Enter");
     await ctx.session.waitForText("saved-session permission rule updated", TIMEOUT);
   }, 60_000);
 
-  // From #6337's deep review (FXC-4655): an amended yes paints "1. Yes, " and
+  // An amended yes paints "1. Yes, " and
   // the person's draft, scrolled to fit, so a narrow pane that shows that
   // prefix whole takes its Enter.
   test("an amended yes in a 36-column pane answers Enter", async () => {
@@ -6102,4 +6099,48 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.waitForText("seen approval handled", TIMEOUT);
     expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(true);
   }, 60_000);
+
+  test(
+    "split paste start marker with 1.5 s pause neither approves an approval card nor submits in the composer",
+    async () => {
+      // 1. Approval card: `ESC[2` -> 1.5 s pause -> `00~1\r\x1b[201~` must NOT approve.
+      const ctx = await openApprovalPrompt("split marker approval", { FX_TRACE_SCOPES: "input,permission" });
+      const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(1_500);
+      await ctx.session.sendHexBytes(concatHex(textHex("00~1\r"), PASTE_END));
+      await waitForDropTrace(ctx.tracePath, 2, 1);
+      const pane = await waitForPaneState(ctx.session, "approval still open after split paste", (value) =>
+        value.includes(APPROVAL_PROMPT),
+      );
+      expectNoForbiddenComposerText(pane);
+      expect(existsSync(marker)).toBe(false);
+      expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("split marker approval handled", TIMEOUT);
+      expect(existsSync(marker)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 2. Composer: `ESC[2` -> 1.5 s pause -> `00~pasted\rsecond\x1b[201~` pastes without submitting.
+      const compCtx = await launchScenario([]);
+      await compCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(1_500);
+      await compCtx.session.sendHexBytes(concatHex(textHex("00~pasted\rsecond"), PASTE_END));
+      await waitForInputTrace(compCtx.tracePath, "paste end owner=composer bytes=13");
+      const compPane = await waitForPaneState(compCtx.session, "pasted text in composer", (value) =>
+        value.includes("pasted") && value.includes("second"),
+      );
+      expect(compPane).toContain("pasted");
+      expect(compPane).toContain("second");
+      expect(compCtx.gateway.requests).toHaveLength(0);
+      await assertProcessAliveAndClean(compCtx);
+    },
+    90_000,
+  );
 });

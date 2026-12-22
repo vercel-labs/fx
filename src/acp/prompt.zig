@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
@@ -59,6 +60,7 @@ const session_codec = @import("../core/session/session_codec.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const session_sink = @import("../core/session/session_sink.zig");
+const session_usage = @import("../core/session_usage/session_usage.zig");
 const session_callbacks = @import("../core/agent/runtime/session_callbacks.zig");
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
@@ -71,6 +73,7 @@ const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
 const subagent_domain = @import("../core/subagent/domain.zig");
 const subagent_execution = @import("../core/subagent/execution.zig");
 const subagent_model_contract = @import("../core/subagent/model_contract.zig");
+const subagent_tool_host = @import("../core/subagent/tool_host.zig");
 const gateway_model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -117,7 +120,7 @@ const runtime_gateway_step = @import("../core/agent/runtime/gateway_step.zig");
 const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
 
-pub const no_active_session_rpc_error = jsonrpc.RpcError{
+const no_active_session_rpc_error = jsonrpc.RpcError{
     .code = ErrorCode.invalid_params,
     .message = "No active session",
 };
@@ -1387,7 +1390,7 @@ const AcpContext = struct {
             .output_chunk_ctx = @ptrCast(self),
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress = .{ .context = @ptrCast(self), .show_fn = onMcpProgress },
-            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
+            .command_status = if (comptime experiment_build.included) .{ .context = @ptrCast(self), .show_fn = onCommandStatus } else null,
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -1682,7 +1685,7 @@ const AnswerHostToolResult = struct {
     }
 };
 
-test "FXC-2206: a host tool result whose parse runs out of memory returns OutOfMemory, and bad JSON stays an invalid result" {
+test "a host tool result whose parse runs out of memory returns OutOfMemory, and bad JSON stays an invalid result" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -2310,7 +2313,7 @@ pub const PromptCommand = enum {
 };
 
 /// What the server found a prompt to be before its worker started.
-pub const Preclassified = union(enum) {
+const Preclassified = union(enum) {
     turn,
     command: PromptCommand,
 };
@@ -2367,7 +2370,7 @@ pub fn promptCommand(
     };
 }
 
-pub fn isManualCompactParams(
+fn isManualCompactParams(
     state: *const server.ServerState,
     session: *const server.ActiveSessionState,
     alloc: Allocator,
@@ -2430,6 +2433,41 @@ const ManualCompactStart = struct {
     fn run(raw: *anyopaque) anyerror!void {
         const self: *const ManualCompactStart = @ptrCast(@alignCast(raw));
         sendManualCompactionNote(self.arena, self.ctx, self.deps.agent_stream_provider, self.model);
+    }
+};
+
+/// Records each completed ACP manual `/compact` request in the prompt's usage
+/// total and the session ledger, attributed to the provider and billing mode.
+const ManualCompactUsage = struct {
+    usage_total: *types.Usage,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    provider: model_provider.ProviderId,
+    credential_source: ?types.CredentialSource,
+
+    fn sink(self: *ManualCompactUsage) agent_runtime.UsageSink {
+        return .{
+            .context = self,
+            .record_fn = record,
+            .record_stopped_fn = if (comptime experiment_build.included) recordStopped else null,
+        };
+    }
+
+    fn record(raw: *anyopaque, receipt: *const session_usage.Receipt) void {
+        const self: *ManualCompactUsage = @ptrCast(@alignCast(raw));
+        self.usage_total.add(receipt.usage);
+        self.writeSession(receipt);
+    }
+
+    fn recordStopped(raw: *anyopaque, receipt: *const session_usage.Receipt) void {
+        const self: *ManualCompactUsage = @ptrCast(@alignCast(raw));
+        self.writeSession(receipt);
+    }
+
+    fn writeSession(self: *const ManualCompactUsage, receipt: *const session_usage.Receipt) void {
+        const write = self.deps.record_usage orelse return;
+        write(self.deps.ctx, receipt.reply(self.provider.label(), types.billingOf(self.credential_source))) catch |err| {
+            debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
+        };
     }
 };
 
@@ -2510,20 +2548,12 @@ fn handleManualCompact(
         settings.gatewayRouting(session.provider),
     );
 
-    var compact_usage: types.Usage = .{};
-    defer {
-        if (compact_usage.input_tokens != null or
-            compact_usage.output_tokens != null or
-            compact_usage.cache_read_tokens != null or
-            compact_usage.cache_write_tokens != null or
-            compact_usage.reasoning_tokens != null)
-        {
-            usage_total.add(compact_usage);
-            SessionCallbacks.replyUsage(@ptrCast(&ctx), .{ .usage = compact_usage }) catch |err| {
-                debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
-            };
-        }
-    }
+    var compact_usage: ManualCompactUsage = .{
+        .usage_total = usage_total,
+        .deps = &deps,
+        .provider = session.provider,
+        .credential_source = sign_in.credential_source,
+    };
 
     var summary_model: agent_runtime.CompactorCaller = .{
         .observer = ctx.observer,
@@ -2542,12 +2572,12 @@ fn handleManualCompact(
         .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
         .capabilities_context = deps.ctx,
         .capabilities_fn = deps.available_model_capabilities,
-        .usage_total = &compact_usage,
+        .usage_sink = compact_usage.sink(),
         .renewal_deps = &deps,
     };
     defer summary_model.deinit();
 
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
     }
     var user_hooks = runtime_user_hooks.TurnHooks.init(.{
@@ -2596,6 +2626,7 @@ fn handleManualCompact(
             .trace_ctx = .{ .turn_id = ctx.user_turn_id },
             .toolbox_menu = toolbox_menu,
             .toolbox_name = toolbox.call_name,
+            .toolbox_opened = toolbox.resultKind,
             .fold_every_turn = refold != null,
         },
     }) catch |err| {
@@ -2725,10 +2756,6 @@ fn keptTitleNote(alloc: Allocator, title: []const u8, why: []const u8, detail: [
     return note.toOwnedSlice();
 }
 
-// From #6151's review (FXC-4416): a title taken from the first prompt, or a
-// detail from a provider's reply, came before fx's words in the note, and the
-// strip of the whole note read those words into an escape or a link that the
-// title or the detail left open.
 test "a kept-title note keeps fx's words out of the title's and the detail's escapes" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { title: []const u8, detail: []const u8, shown: []const u8 }{
@@ -4724,8 +4751,10 @@ fn turnHandedOff(raw_ctx: *anyopaque, _: u64) bool {
     return server.steeringHandoffPending(ctx.state);
 }
 
-fn finalizeTurn(raw_ctx: *anyopaque, turn_id: u64, outcome: types.TurnPresentationOutcome, disposition: ?types.ProviderCompletionDisposition) !void {
-    std.debug.assert(turn_id != 0);
+fn finalizeTurn(raw_ctx: *anyopaque, finished: types.TurnFinished) !void {
+    std.debug.assert(finished.turn_id != 0);
+    const outcome = finished.outcome;
+    const disposition = finished.disposition;
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // Set from each turn's own ending, so a later turn in the same prompt
     // never keeps an earlier one's value.
@@ -5764,7 +5793,7 @@ const AcpUnansweredApprovalCheck = struct {
     root_user_intent_context: []const u8,
     advertised_dynamic_tool_names: []const []const u8,
 
-    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
+    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
         var copy = std.heap.ArenaAllocator.init(self.ctx.alloc);
         defer copy.deinit();
@@ -6439,6 +6468,8 @@ fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void
 }
 
 fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+    // Skill discovery already traces each skipped entry. Keep it out of chat.
+    if (skill_runtime.isDiagnosticSummary(text)) return;
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     // libfx never shows what fx put in the model's context, so its kernel
     // sends none: its text stays the model's text and the notices it shows,
@@ -7234,8 +7265,6 @@ test "a libfx steer cuts short a step that is Working, Thinking, or Generating, 
     }
 }
 
-// From #6039's deep review (FXC-4659): a step whose failed attempt streamed a tool call stayed in the tools phase
-// through its resend, as the resend's Working came under the same step.
 test "a libfx steer waits for a step's tool call and cuts the step short once Working ends that phase in the same step" {
     const cases = [_]struct { types.TurnPhase, bool }{
         .{ .working, true },
@@ -7262,8 +7291,6 @@ test "a libfx steer waits for a step's tool call and cuts the step short once Wo
     }
 }
 
-// From #6580's deep review (FXC-4793): the end of a step's tools phase asked a libfx turn to stop for the handoff
-// that waited, and the boundary that handed the turn off kept that cancel, so it stopped the Stop hooks after it.
 test "a libfx boundary that hands the turn off spends the cancel the tools phase's end asked for" {
     for ([_]worker_runtime.SteeringBoundaryKind{ .model, .finalizing }) |kind| {
         errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
@@ -7309,7 +7336,7 @@ test "a libfx boundary that hands the turn off keeps the person's cancel" {
     try std.testing.expect(session.cancel_flag.load(.seq_cst));
 }
 
-test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending tool card" {
+test "an MCP identity lookup that runs out of memory fails the pending tool card" {
     var fixture: fake_server.Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -7361,7 +7388,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending
     }
 }
 
-test "FXC-2586: pendingToolCallId reports call_unknown when the card write fails" {
+test "pendingToolCallId reports call_unknown when the card write fails" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -7374,7 +7401,7 @@ test "FXC-2586: pendingToolCallId reports call_unknown when the card write fails
     try std.testing.expectEqualStrings("call_unknown", try pendingToolCallId(&ctx, alloc, call));
 }
 
-test "FXC-2586: ResumeRerun passes OutOfMemory up when its card cannot be announced" {
+test "ResumeRerun passes OutOfMemory up when its card cannot be announced" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
@@ -7416,7 +7443,7 @@ test "FXC-2586: ResumeRerun passes OutOfMemory up when its card cannot be announ
     }
 }
 
-test "FXC-2427: recordToolCallFailed passes OutOfMemory up when its card cannot be announced" {
+test "recordToolCallFailed passes OutOfMemory up when its card cannot be announced" {
     var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
     defer backing.deinit();
     var failing = std.testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = 0 });
@@ -7432,7 +7459,7 @@ test "FXC-2427: recordToolCallFailed passes OutOfMemory up when its card cannot 
     try std.testing.expectError(error.OutOfMemory, recordToolCallFailed(&ctx, failing.allocator(), call, "failed", null, null, .{}));
 }
 
-test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card cannot be announced" {
+test "recordToolCallRejected passes OutOfMemory up when its card cannot be announced" {
     var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
     defer backing.deinit();
     var failing = std.testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = 0 });
@@ -7448,7 +7475,7 @@ test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card canno
     try std.testing.expectError(error.OutOfMemory, recordToolCallRejected(&ctx, failing.allocator(), call, "refused", null, null, .{}));
 }
 
-test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be announced" {
+test "executeToolCall passes OutOfMemory up when its card cannot be announced" {
     var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
     defer backing.deinit();
     var failing = std.testing.FailingAllocator.init(backing.allocator(), .{ .fail_index = 0 });
@@ -7995,7 +8022,7 @@ test "ACP permission arguments are validated and reserialized before emission" {
     try std.testing.expectEqual(@as(usize, 0), malformed.written().len);
 }
 
-test "FXC-2206: ACP permission arguments return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+test "ACP permission arguments return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
     var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -8109,7 +8136,7 @@ const ProgressCapture = struct {
             if (!std.mem.eql(u8, update.get("toolCallId").?.string, call_id)) continue;
             try std.testing.expect(!finished);
             // An omitted status is command output that arrived after its card
-            // completed (#2154): it stays in the text. An explicit status is a
+            // completed: it stays in the text. An explicit status is a
             // progress frame only while it reads in_progress.
             if (update.get("status")) |status| {
                 try std.testing.expect(!finished);
@@ -8169,10 +8196,9 @@ fn contentText(update: std.json.Value) ?[]const u8 {
     return content.array.items[0].object.get("content").?.object.get("text").?.string;
 }
 
-// From #6151's review (FXC-4417): a web search's query and a fetch's address
-// are the model's words, and their progress updates sent them with their
-// escapes. They lose them before the label clips them, so fx's "..." is never
-// read into a link that the clip left open.
+// A web search's query and a fetch's address are the model's words. Their
+// progress updates lose their escapes before the label clips them, so fx's
+// "..." is never read into a link that the clip left open.
 test "ACP web progress updates show the query and the address without escapes, with fx's ellipsis outside any link" {
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://a.example\x1b\\";
@@ -8197,9 +8223,6 @@ test "ACP web progress updates show the query and the address without escapes, w
     }
 }
 
-// From #6218's gate (FXC-4447): the label clipped the query after its link
-// became Markdown, so a link at the start lost its target and left an
-// unmatched `[`, and a link that ended at the clip lost its closing `)`.
 test "ACP web progress labels count only the text a link shows and close a link the clip cuts" {
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://a.example\x1b\\";
@@ -8242,9 +8265,9 @@ test "ACP web progress labels count only the text a link shows and close a link 
             .progress = .{ .fetch = .{ .converting = link ++ text_utils.repeat("p", 100) ++ close } },
             .shown = "Converting [" ++ text_utils.repeat("p", 93) ++ target ++ "...",
         },
-        // From #6259's deep review (FXC-4609): a zero-width mark right after
-        // the escapes at the clip took no columns, so the cut kept it and the
-        // escapes before it, and a link opened for text the clip drops.
+        // A zero-width mark right after the escapes at the clip takes no
+        // columns, but the cut never keeps it and the escapes before it,
+        // which would open a link for text the clip drops.
         .{
             .name = "a link that would open just after the clip, before a zero-width space",
             .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "\u{200b}docs" ++ close } },
@@ -8284,8 +8307,6 @@ test "ACP web progress labels count only the text a link shows and close a link 
     }
 }
 
-// #6151's review (FXC-4417): its final updates had tests only for completed
-// shell output.
 test "ACP final tool updates lose their escapes when they fail, hold only escapes, or hold no text" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -8372,8 +8393,6 @@ test "ACP command output from a worker thread keeps its own lock beside the turn
     try std.testing.expectEqualStrings("\\xe2\\x82", main_text);
 }
 
-// From FXC-4433: each chunk lost its escapes alone, so an escape cut off by
-// a chunk showed its end as text, and a link cut off lost its address.
 test "ACP command progress holds an escape split per stream and keeps a split link a link" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -9559,8 +9578,6 @@ test "stripAnsiAlloc converts OSC-8 hyperlinks with params and BEL terminators" 
     try std.testing.expectEqualStrings("[split chunk](https://example.com)", unterminated);
 }
 
-// From #5970's review (FXC-4269): the hand-written parser took an OSC 8 that
-// never ends for a link's opener, which no terminal does (`link_rows`).
 test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two characters" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, max: usize, shown: []const u8, cut: bool };
@@ -9589,9 +9606,6 @@ test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two 
     }
 }
 
-// From #6212's review (FXC-4474): a link that opened at the cut left an empty
-// `[](address)`, and a link's address made the preview longer than its limit
-// by the address's length.
 test "stripAnsiPrefixAlloc shows a link only when its text and address fit" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, max: usize, shown: []const u8, cut: bool };
@@ -9683,9 +9697,6 @@ fn expectedChunkText(alloc: Allocator, pieces: []const StripPiece, from: usize, 
     return out.toOwnedSlice(alloc);
 }
 
-// From FXC-4433: command output and reply deltas lost their escapes one chunk
-// at a time, so an escape that a chunk cut off showed its end ("31m") as text,
-// and a link that a chunk cut off lost its address after the cut.
 test "ChunkStripper shows text cut at any two bytes as the whole text shows each part" {
     const alloc = std.testing.allocator;
     const a = "https://a.example";
@@ -9794,12 +9805,12 @@ test "ChunkStripper frees what it took when an allocation fails" {
 const acp_strip_ansi_buffer_bytes = 1024;
 
 /// Checks `stripAnsiAlloc` on fuzzed text, and `link_rows.linkAddress` on
-/// each escape sequence in it (FXC-4316). The text must be every byte that
+/// each escape sequence in it. The text must be every byte that
 /// is no escape, in order, and each link's Markdown: a `[` where a link
 /// whose address fx's Markdown would link opens, and `](address)` where it
 /// closes or the text ends. No escape byte reaches the client. Cut to a limit
 /// by `stripAnsiPrefixAlloc`, the text stays within it, the Markdown of its
-/// links included (FXC-4474).
+/// links included.
 fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     var buffer: [acp_strip_ansi_buffer_bytes]u8 = undefined;
@@ -9979,7 +9990,7 @@ test "ACP pending tool_call updates keep provider ids stable and dedupe" {
     try std.testing.expectEqual(@as(usize, 2), malformed_count);
 }
 
-test "FXC-2296: sendToolCallPending allocation sweep returns OutOfMemory and never WriteFailed" {
+test "sendToolCallPending allocation sweep returns OutOfMemory and never WriteFailed" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-oom.jsonl", .{ .read = true });
@@ -10866,7 +10877,7 @@ test "ACP deps validate malformed registered calls" {
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
 
     const deps = agentRuntimeDeps(&ctx);
-    try deps.finalize_turn(deps.ctx, 8, .completed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .completed, .disposition = null });
     const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
     const result = (try validate(deps.ctx, arena, .{
         .id = "fetch",
@@ -10882,7 +10893,7 @@ test "a content filter block after a kept failed turn keeps end_turn" {
     defer kept_state.deinit();
     var kept = AcpContext{ .alloc = alloc, .state = &kept_state, .session_id = "session_1" };
     const kept_deps = agentRuntimeDeps(&kept);
-    try kept_deps.finalize_turn(kept_deps.ctx, 8, .failed, .kept_failure);
+    try kept_deps.finalize_turn(kept_deps.ctx, .{ .turn_id = 8, .outcome = .failed, .disposition = .kept_failure });
     kept.applyRefusalStopReason();
     try std.testing.expectEqual(acp_types.StopReason.end_turn, kept.stop_reason);
 
@@ -10890,7 +10901,7 @@ test "a content filter block after a kept failed turn keeps end_turn" {
     defer dropped_state.deinit();
     var dropped = AcpContext{ .alloc = alloc, .state = &dropped_state, .session_id = "session_2" };
     const dropped_deps = agentRuntimeDeps(&dropped);
-    try dropped_deps.finalize_turn(dropped_deps.ctx, 9, .failed, null);
+    try dropped_deps.finalize_turn(dropped_deps.ctx, .{ .turn_id = 9, .outcome = .failed, .disposition = null });
     dropped.applyRefusalStopReason();
     try std.testing.expectEqual(acp_types.StopReason.refused, dropped.stop_reason);
 }
@@ -10902,10 +10913,10 @@ test "ACP prompt answers end_turn when a turn after a refused one completes" {
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     const deps = agentRuntimeDeps(&ctx);
 
-    try deps.finalize_turn(deps.ctx, 8, .failed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .failed, .disposition = null });
     try std.testing.expectEqual(acp_types.StopReason.refused, ctx.stop_reason);
     // The report turn that follows in the same prompt holds the turn, so the answer is its own.
-    try deps.finalize_turn(deps.ctx, 9, .completed, null);
+    try deps.finalize_turn(deps.ctx, .{ .turn_id = 9, .outcome = .completed, .disposition = null });
     try std.testing.expectEqual(acp_types.StopReason.end_turn, ctx.stop_reason);
 }
 
@@ -10939,7 +10950,7 @@ test "ACP finalization maps each turn ending to its stop reason" {
         var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
         const deps = agentRuntimeDeps(&ctx);
 
-        try deps.finalize_turn(deps.ctx, 8, case.outcome, case.disposition);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = case.outcome, .disposition = case.disposition });
 
         try std.testing.expectEqual(case.expected, ctx.stop_reason);
         for ([_]acp_types.PromptProtocol{ .acp, .libfx }) |protocol| {
@@ -11815,7 +11826,7 @@ test "a continued turn that fx leaves out gives its stopped turn back before a r
         deps.resolve_model_capabilities = StandIn.resolveCapabilities;
         // The continued turn ended failed with nothing saved, as a turn fx
         // leaves out ends: no error, no commit, and a refusal for the client.
-        try deps.finalize_turn(deps.ctx, 8, .failed, null);
+        try deps.finalize_turn(deps.ctx, .{ .turn_id = 8, .outcome = .failed, .disposition = null });
 
         const agent_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
         const job: worker_runtime.QueuedPrompt = .{
@@ -11846,8 +11857,8 @@ test "a continued turn that fx leaves out gives its stopped turn back before a r
     }
 }
 
-// From the review of #5644: the snapshot's cancel escaped the prompt as a
-// JSON-RPC internal error, where the turn ends cancelled.
+// The snapshot's cancel never escapes the prompt as a JSON-RPC internal
+// error: the turn ends cancelled.
 test "a prompt cancelled before its always-loaded MCP tools load goes on with the host's tools and starts no server" {
     const alloc = std.testing.allocator;
     var fixture: fake_server.Fixture = undefined;
@@ -12062,15 +12073,15 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                         .root_user_intent_context = "run the action",
                         .advertised_dynamic_tool_names = dynamic_names,
                     };
-                    const denied = try AcpUnansweredApprovalCheck.check(&check_ctx, arena, "worker", case.call);
-                    try std.testing.expect(denied == null);
+                    const verdict = try AcpUnansweredApprovalCheck.check(&check_ctx, arena, "worker", case.call);
+                    try std.testing.expect(verdict == .allow);
                 },
                 .approve => {
                     var tool_ctx = try ctx.toolContext(arena);
                     tool_ctx.advertised_dynamic_tool_names = dynamic_names;
                     tool_ctx.root_user_intent_context = "run the action";
-                    const denied = try tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, "worker", case.call);
-                    try std.testing.expect(denied == null);
+                    const verdict = try tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, "worker", case.call);
+                    try std.testing.expect(verdict == .allow);
                 },
                 .direct, .toolbox_nested => {
                     const turn_call: ToolCall = if (mode == .direct)
@@ -12359,7 +12370,7 @@ test "B2118 T1: concurrent sendToolCallPending with same call.id and failing wri
     try std.testing.expectEqual(@as(?anyerror, error.BrokenPipe), t2_err);
 
     // Failed publish entries stay invisible to every card-state helper and
-    // turn-end cleanup (FXC-2255).
+    // turn-end cleanup.
     try std.testing.expect(!ctx.hasPublishedToolCall(call.id));
     ctx.markCardFinished(call.id);
     try std.testing.expectEqual(ToolCallCard.open, ctx.published_tool_calls.get(call.id).?.card);
@@ -12779,6 +12790,7 @@ test "ACP /compact failure text is the terminal app's for the same failure" {
         .{ .err = error.ContextCompactionUnavailable, .text = "Compaction was not started. Check authentication and try /compact again." },
         .{ .err = error.Timeout, .text = "Compaction failed. Try /compact again." },
         .{ .err = error.ContextCapacityExceeded, .text = "Context is too large to compact. Choose a model with a larger context window." },
+        .{ .err = error.SummaryUnreachable, .text = "Compaction failed: fx couldn't reach the provider. Check your connection and try /compact again." },
         .{ .err = error.NothingToCompact, .text = "No context to compact." },
         .{ .err = error.SessionPersistenceUncertain, .text = "Compaction could not confirm saved context. Reopen the session before retrying." },
         // A session write that failed with an I/O fault may still have landed.
@@ -12931,7 +12943,7 @@ test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the t
     try std.testing.expectEqualStrings("CredentialStorageUnavailable", unreadable.kept.detail);
 }
 
-test "FXC-2262: grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {
+test "grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -12965,4 +12977,264 @@ test "FXC-2262: grantsForAdmission matches inline session-grant merge for null a
     try std.testing.expectEqual(@as(usize, 1), kept_live.len);
     try std.testing.expectEqualStrings("read", kept_live[0].tool_name);
     try std.testing.expectEqualStrings("/tmp/local.txt", kept_live[0].target_path);
+}
+
+test "ACP manual /compact records attributed usage once in usage_total and session ledger and skips failed retries" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const compact_usage: types.Usage = .{
+        .input_tokens = 4_500,
+        .output_tokens = 240,
+        .cache_read_tokens = 3_100,
+    };
+    const Gateway = struct {
+        request_count: usize = 0,
+        usage: types.Usage,
+
+        fn stream(
+            raw: ?*anyopaque,
+            _: Allocator,
+            request: agent_stream_provider.ModelRequest,
+        ) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.request_count += 1;
+            if (self.request_count == 1) {
+                return .{ .failed = .{
+                    .kind = .unauthorized,
+                    .http_status = .unauthorized,
+                    .renews_credential_on_replay = true,
+                    .ownership = .borrowed,
+                } };
+            }
+            const response = "Summarized ACP manual compaction notes.";
+            request.events.emit(.{ .content_delta = response });
+            return .{ .completed = .{ .completion = .{
+                .content = response,
+                .finish_reason = .stop,
+                .generation_id = "gen_acp_compact",
+                .usage = self.usage,
+            }, .ownership = .borrowed } };
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var state = try initTestAcpState(alloc, workspace, .auto);
+    defer state.deinit();
+    const Silent = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    state.writer = jsonrpc.Writer.initCallback(null, Silent.write);
+
+    var gateway: Gateway = .{ .usage = compact_usage };
+    state.cfg.provider_set.gateway.agent_stream = .{
+        .context = &gateway,
+        .stream_fn = Gateway.stream,
+        .trace_name = "test-gateway",
+    };
+
+    const session = &state.active_session.?;
+    session.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, workspace, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    }) };
+
+    const calls = [_]types.ToolCall{.{ .id = "read-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
+    const results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("read-1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("notes"),
+        .output_handle = @constCast("tool-results/read-1.txt"),
+        .output_bytes = 5,
+        .stored_output_bytes = 5,
+    }};
+    const steps = [_]types.ToolExecutionStep{.{ .tool_calls = @constCast(&calls), .tool_results = @constCast(&results) }};
+    const turns = [_]types.HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("exact user request") },
+            .assistant = @constCast("exact completed response\n" ++ text_utils.repeat("evidence ", 1_000)),
+            .execution = .{ .tool_steps = @constCast(&steps) },
+        } },
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("second user request") },
+            .assistant = @constCast("second response"),
+        } },
+    };
+    for (turns) |turn| {
+        try session.session_rt.appendHistoryEntry(alloc, turn);
+        try session.sink.v2.commitTurn(turn, types.ConversationLanguage.default());
+    }
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 11 },
+        .method = "session/prompt",
+        .params_raw = "{\"sessionId\":\"session_1\",\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}]}",
+    };
+    const prompt_input: ParsedPromptInput = .{ .text = @constCast("/compact") };
+    var usage_total: types.Usage = .{};
+    const outcome = try handleManualCompact(&state, alloc, &msg, session, "normal", .auto, &prompt_input, &usage_total);
+    try std.testing.expect(outcome == .stop_reason);
+    try std.testing.expectEqual(acp_types.StopReason.end_turn, outcome.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_count);
+    try std.testing.expectEqual(compact_usage, usage_total);
+
+    const v2 = session.sink.v2;
+    try std.testing.expectEqual(compact_usage, v2.usage orelse return error.TestExpectedUsage);
+    const raw = (try v2.handle.state(arena)).usage orelse return error.TestExpectedUsage;
+    const saved = try session_usage.decode(arena, raw);
+    try std.testing.expect(saved == .ledger);
+    const ledger = &saved.ledger;
+    try std.testing.expectEqual(@as(usize, 1), ledger.rows().len);
+    try std.testing.expectEqualStrings("gateway", ledger.rows()[0].provider());
+    try std.testing.expectEqual(@as(?session_usage.Billing, .metered), ledger.rows()[0].billing);
+    try std.testing.expectEqual(@as(u32, 1), ledger.total(0).requests);
+    try std.testing.expectEqual(compact_usage, ledger.total(0).usage);
+    try std.testing.expectEqual(@as(usize, 1), ledger.openRequests().len);
+    try std.testing.expectEqualStrings("gen_acp_compact", ledger.openRequests()[0].requestId());
+}
+
+test "ACP manual /compact records a stopped confirmed price only with provider_usage on" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const experiments = @import("../core/config/experiments.zig");
+    const debit = try session_usage.parseDecimal("0.012");
+    const compact_usage: types.Usage = .{
+        .input_tokens = 4_500,
+        .output_tokens = 240,
+        .cache_read_tokens = 3_100,
+    };
+    const stopped_receipt = session_usage.Receipt.init(
+        compact_usage,
+        .{ .reported = .{ .unit = .usd, .value = debit } },
+        "gen_acp_compact_stop",
+    );
+    const Gateway = struct {
+        request_count: usize = 0,
+        stopped_receipt: session_usage.Receipt,
+
+        fn stream(
+            raw: ?*anyopaque,
+            _: Allocator,
+            request: agent_stream_provider.ModelRequest,
+        ) anyerror!agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.request_count += 1;
+            request.cancel_flag.store(true, .seq_cst);
+            request.attempt_evidence.stopped_receipt = self.stopped_receipt;
+            return error.Cancelled;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    defer experiments.forceForTest(.provider_usage, true);
+
+    for ([_]bool{ true, false }) |provider_usage_on| {
+        experiments.forceForTest(.provider_usage, provider_usage_on);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+
+        var store = try session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var state = try initTestAcpState(alloc, workspace, .auto);
+        defer state.deinit();
+        const Silent = struct {
+            fn write(_: ?*anyopaque, _: []const u8) !void {}
+        };
+        state.writer = jsonrpc.Writer.initCallback(null, Silent.write);
+
+        var gateway: Gateway = .{ .stopped_receipt = stopped_receipt };
+        state.cfg.provider_set.gateway.agent_stream = .{
+            .context = &gateway,
+            .stream_fn = Gateway.stream,
+            .trace_name = "test-gateway",
+        };
+
+        const session = &state.active_session.?;
+        session.sink = .{ .v2 = try session_adapter.Session.create(alloc, &store, workspace, .acp, .{
+            .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        }) };
+
+        const calls = [_]types.ToolCall{.{ .id = "read-1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }};
+        const results = [_]types.PersistedToolResult{.{
+            .tool_call_id = @constCast("read-1"),
+            .tool_name = @constCast("read_file"),
+            .status = .success,
+            .output = @constCast("notes"),
+            .output_handle = @constCast("tool-results/read-1.txt"),
+            .output_bytes = 5,
+            .stored_output_bytes = 5,
+        }};
+        const steps = [_]types.ToolExecutionStep{.{ .tool_calls = @constCast(&calls), .tool_results = @constCast(&results) }};
+        const turns = [_]types.HistoryTurn{
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("exact user request") },
+                .assistant = @constCast("exact completed response\n" ++ text_utils.repeat("evidence ", 1_000)),
+                .execution = .{ .tool_steps = @constCast(&steps) },
+            } },
+            .{ .assistant = .{
+                .user = .{ .text = @constCast("second user request") },
+                .assistant = @constCast("second response"),
+            } },
+        };
+        for (turns) |turn| {
+            try session.session_rt.appendHistoryEntry(alloc, turn);
+            try session.sink.v2.commitTurn(turn, types.ConversationLanguage.default());
+        }
+
+        var msg = jsonrpc.Message{
+            .id = .{ .integer = 11 },
+            .method = "session/prompt",
+            .params_raw = "{\"sessionId\":\"session_1\",\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}]}",
+        };
+        const prompt_input: ParsedPromptInput = .{ .text = @constCast("/compact") };
+        var usage_total: types.Usage = .{};
+        const outcome = try handleManualCompact(&state, alloc, &msg, session, "normal", .auto, &prompt_input, &usage_total);
+        try std.testing.expect(outcome == .stop_reason);
+        try std.testing.expectEqual(acp_types.StopReason.cancelled, outcome.stop_reason);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_count);
+        // Stopped receipts must never alter ACP prompt usage_total.
+        try std.testing.expectEqual(types.Usage{}, usage_total);
+
+        const v2 = session.sink.v2;
+        const raw = (try v2.handle.state(arena)).usage;
+        if (provider_usage_on) {
+            const saved = try session_usage.decode(arena, raw orelse return error.TestExpectedUsage);
+            try std.testing.expect(saved == .ledger);
+            const ledger = &saved.ledger;
+            try std.testing.expectEqual(@as(usize, 1), ledger.rows().len);
+            try std.testing.expectEqualStrings("gateway", ledger.rows()[0].provider());
+            try std.testing.expectEqual(@as(?session_usage.Billing, .metered), ledger.rows()[0].billing);
+            try std.testing.expectEqual(@as(u32, 1), ledger.total(0).requests);
+            try std.testing.expectEqual(debit, ledger.total(0).usd.?);
+            try std.testing.expectEqual(@as(usize, 1), ledger.openRequests().len);
+            try std.testing.expectEqualStrings("gen_acp_compact_stop", ledger.openRequests()[0].requestId());
+        } else {
+            try std.testing.expect(raw == null);
+            try std.testing.expect(v2.usage == null);
+        }
+    }
 }
