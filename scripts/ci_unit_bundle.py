@@ -104,6 +104,47 @@ def expected_named_tests() -> frozenset[str]:
     )
 
 
+def _match_expected_named(
+    union_named: set[str],
+    expected_named: frozenset[str],
+) -> tuple[set[str], set[str]]:
+    """Match compiled named tests against `expected_named` (`<namespace>.test.<desc>`).
+
+    Zig names a top-level test `<namespace>.test.<desc>` and a test inside a
+    nested container `<namespace>.<Container>.test.<desc>`. A compiled test
+    matches an expected `<namespace>.test.<desc>` when the descriptions match
+    and its container equals `<namespace>` or starts with `<namespace>.`.
+    Returns `(missing_expected, unexpected_compiled)`."""
+    by_desc: dict[str, list[tuple[str, str]]] = {}
+    for exp in expected_named:
+        ns, sep, desc = exp.partition(".test.")
+        if sep:
+            by_desc.setdefault(desc, []).append((ns, exp))
+    for entries in by_desc.values():
+        entries.sort(key=lambda item: -len(item[0]))
+
+    matched_expected: set[str] = set()
+    unexpected: set[str] = set()
+    for name in union_named:
+        if name in expected_named:
+            matched_expected.add(name)
+            continue
+        container, sep, desc = name.partition(".test.")
+        found_exp: str | None = None
+        if sep:
+            for ns, exp in by_desc.get(desc, ()):
+                if container == ns or container.startswith(ns + "."):
+                    found_exp = exp
+                    break
+        if found_exp is not None:
+            matched_expected.add(found_exp)
+        else:
+            unexpected.add(name)
+
+    missing = set(expected_named) - matched_expected
+    return missing, unexpected
+
+
 def verify_shard_binaries(
     shard_binaries: list[pathlib.Path],
     *,
@@ -112,7 +153,8 @@ def verify_shard_binaries(
 ) -> ShardProof:
     """Fail-closed 3-set proof across pre-sharded Mach-O/ELF `fx-test` binaries:
     1. Pairwise disjointness across shard binaries (shard > 0 passes --skip-unnamed).
-    2. Exact named-test union equals every named test in src/ (zero dropped, zero extra).
+    2. Exact named-test union equals every named test in src/ (zero dropped, zero extra),
+       allowing struct-nested `<namespace>.<Container>.test.<desc>` Zig names.
     3. Total compiled test count >= len(expected_named)."""
     if not shard_binaries:
         raise BundleError("at least one shard binary is required")
@@ -134,11 +176,10 @@ def verify_shard_binaries(
         union_named |= {name for name in current if ".test." in name}
         shard_sets.append(current)
 
-    missing = expected_named - union_named
+    missing, extra = _match_expected_named(union_named, expected_named)
     if missing:
         sample = sorted(missing)[:5]
         raise BundleError(f"shard binaries are missing {len(missing)} named test(s) from src/: {sample}")
-    extra = union_named - expected_named
     if extra:
         sample = sorted(extra)[:5]
         raise BundleError(f"shard binaries contain {len(extra)} unexpected named test(s): {sample}")

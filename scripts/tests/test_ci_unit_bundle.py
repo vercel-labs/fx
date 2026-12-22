@@ -267,6 +267,24 @@ class ShardedBinaryProofTests(unittest.TestCase):
             with self.assertRaisesRegex(ci_unit_bundle.BundleError, "missing"):
                 ci_unit_bundle.verify_shard_binaries([b0, b_miss], expected_named=expected)
 
+            # Struct-nested Zig test names (<namespace>.<Struct>.test.<desc>) match cleanly
+            b_nested = root / "fx-test-nested"
+            make_fake_runner(b_nested, all_tests=["b.Grid.test.three", "c.Inner.Deep.test.four"])
+            nested_proof = ci_unit_bundle.verify_shard_binaries([b0, b_nested], expected_named=expected)
+            self.assertEqual(len(nested_proof.all_tests), 5)
+
+            # Dropping a nested test still fails closed
+            b_nested_miss = root / "fx-test-nested-miss"
+            make_fake_runner(b_nested_miss, all_tests=["b.Grid.test.three"])
+            with self.assertRaisesRegex(ci_unit_bundle.BundleError, "missing"):
+                ci_unit_bundle.verify_shard_binaries([b0, b_nested_miss], expected_named=expected)
+
+            # Wrong module prefix for a nested test fails closed as unexpected
+            b_nested_wrong = root / "fx-test-nested-wrong"
+            make_fake_runner(b_nested_wrong, all_tests=["b.Grid.test.three", "other.Inner.test.four"])
+            with self.assertRaisesRegex(ci_unit_bundle.BundleError, "missing|unexpected"):
+                ci_unit_bundle.verify_shard_binaries([b0, b_nested_wrong], expected_named=expected)
+
             # Unexpected named test fails closed
             b_extra = root / "fx-test-extra"
             make_fake_runner(b_extra, all_tests=["b.test.three", "c.test.four", "z.test.extra"])
