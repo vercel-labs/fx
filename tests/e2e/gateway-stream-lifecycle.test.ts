@@ -14479,11 +14479,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     );
     let ownedPids: number[] = [];
     try {
-      const childDeadline = Date.now() + 10_000;
-      while (!existsSync(startedPath) && Date.now() < childDeadline) {
-        await Bun.sleep(25);
-      }
-      expect(existsSync(startedPath)).toBe(true);
+      await waitForPath(startedPath, 10_000);
       ownedPids = readFileSync(pidsPath, "utf8")
         .trim()
         .split(/\s+/)

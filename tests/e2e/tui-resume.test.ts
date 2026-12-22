@@ -1057,7 +1057,7 @@ test.skipIf(!tmuxAvailable())(
         width: 168, height: 75, isolated: true, remainOnExit: true,
         stderrPath,
       });
-      await waitForCondition(() => existsSync(launchReady), "native resume launch gate");
+      await waitForPath(launchReady, TIMEOUT, 50);
       expect(active.cursorPosition()).toEqual({ row: 66, col: 0 });
       writeFileSync(launchGate, "");
       await waitForScrollbackMarkers(active, labels);
@@ -4321,7 +4321,7 @@ test.skipIf(!tmuxAvailable())(
       );
       expect(readingBefore.join("\n")).not.toContain("ctrl+o to view");
 
-      await waitForCondition(() => existsSync(phaseTwoComplete), "second output phase");
+      await waitForPath(phaseTwoComplete, TIMEOUT, 50);
       await waitForCondition(() => gateway.requests.length >= 2, "post-command gateway request");
       const readingAfter = await active.capturePaneGrid();
       const normalizeLiveMetadata = (grid: string[]) => grid.map((row) => {
@@ -11258,7 +11258,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
-      await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
+      await waitForPath(`${startHeld}.1`, TIMEOUT, 50);
       await mainAsked.fired;
       await active.sendHexBytes(["07"]);
       await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
@@ -11373,7 +11373,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
-      await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
+      await waitForPath(`${startHeld}.1`, TIMEOUT, 50);
       await mainAsked.fired;
       await active.sendHexBytes(["07"]);
       await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
@@ -15338,7 +15338,7 @@ for (const scenario of cancelledRowCases) {
         });
         await active.waitForComposer(TIMEOUT);
         await active.sendText("Run the commands.");
-        await waitForCondition(() => existsSync(readyPath), "the command's readiness file", timeout);
+        await waitForPath(readyPath, timeout, 50);
         await active.sendInterruptEscapePair(timeout);
         const live = compactToolRows(await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, scenario.row], timeout));
         await waitForCondition(
@@ -16861,7 +16861,7 @@ test.skipIf(!tmuxAvailable())(
         startupWaitMs: 0,
       });
       sessions.push(hidden);
-      await waitForCondition(() => existsSync(ready), "the raw pane ahead of fx");
+      await waitForPath(ready, TIMEOUT, 50);
       hidden.sendKeysImmediate(["-H", "1b", "5b", "31", "3b", "31", "52"]);
       hidden.sendLiteralImmediate("/launch");
       hidden.sendKeysImmediate(["Enter"]);
@@ -16939,7 +16939,7 @@ test.skipIf(!tmuxAvailable())(
         remainOnExit: true,
       });
       sessions.push(closed);
-      await waitForCondition(() => existsSync(ready), "the raw pane ahead of fx");
+      await waitForPath(ready, TIMEOUT, 50);
       closed.sendKeysImmediate(["-H", "1b", "5b", "31", "3b", "31", "52"]);
       closed.sendLiteralImmediate("/close");
       closed.sendKeysImmediate(["Enter"]);
@@ -19164,7 +19164,7 @@ test.skipIf(!tmuxAvailable())(
       ).session;
 
       await active.sendText(p1);
-      await waitForCondition(() => existsSync(startPath), "gated shell script started");
+      await waitForPath(startPath, TIMEOUT, 50);
       await active.waitForPane((pane) => pane.includes("Running sh check.sh"), TIMEOUT);
 
       active.sendLiteralImmediate(p2);
