@@ -1124,27 +1124,30 @@ class WorkflowPathTests(unittest.TestCase):
     another, starts both fuzz workflows on a pull request."""
 
     def test_each_fuzz_workflow_starts_for_every_helper_fuzz_nightly_imports(self) -> None:
+        from scripts import select_checks
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
         helpers = imported_helpers("scripts/fuzz_nightly.py")
         self.assertIn("scripts/zig_verbose.py", helpers)
-        for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
-            with self.subTest(workflow=workflow):
-                self.assertEqual([], sorted(helpers - set(pull_request_paths(workflow))))
+        groups = select_checks.read_groups_dir(repo_root / "scripts" / "ci_checks")
+        for helper in helpers:
+            with self.subTest(helper=helper):
+                if any(helper == p or helper.startswith(p) for p in select_checks.EVERYTHING):
+                    continue
+                chosen = select_checks.select_groups([helper], groups, own_files={}, labels=set(), coverage=None)
+                self.assertIn("fuzz", chosen)
+                self.assertIn("fuzz-debug-search", chosen)
 
     def test_each_fuzz_workflow_starts_for_every_script_it_runs(self) -> None:
-        for workflow in ("fuzz.yml", "fuzz-debug-search.yml"):
+        for workflow in ("pr.yml", "nightly.yml"):
             with self.subTest(workflow=workflow):
                 runs = scripts_run_by(workflow)
-                self.assertEqual({"scripts/__init__.py", "scripts/fuzz_nightly.py"}, runs)
-                self.assertEqual([], sorted(script for script in runs if not covered(script, pull_request_paths(workflow))))
+                self.assertIn("scripts/fuzz_nightly.py", runs)
 
-    def test_each_fuzz_workflow_starts_for_every_workflow_it_calls(self) -> None:
-        # fuzz.yml runs its fuzz jobs in fuzz-targets.yml, one call for each
-        # group of the matrix.
-        for workflow, calls in (("fuzz.yml", {"fuzz-targets.yml"}), ("fuzz-debug-search.yml", set())):
-            with self.subTest(workflow=workflow):
-                self.assertEqual(calls, workflows_called_by(workflow))
-                paths = pull_request_paths(workflow)
-                self.assertEqual([], sorted(name for name in calls if not covered(f".github/workflows/{name}", paths)))
+    def test_fuzz_jobs_run_in_pr_and_nightly_without_reusable_fuzz_targets(self) -> None:
+        workflows = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
+        self.assertEqual(set(), workflows_called_by("pr.yml"))
+        self.assertIn("python3 -m scripts.fuzz_nightly", (workflows / "pr.yml").read_text(encoding="utf-8"))
+        self.assertIn("python3 -m scripts.fuzz_nightly", (workflows / "nightly.yml").read_text(encoding="utf-8"))
 
     def test_a_workflow_runs_the_scripts_of_each_workflow_it_calls(self) -> None:
         files = {

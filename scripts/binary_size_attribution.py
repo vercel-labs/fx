@@ -3,7 +3,7 @@ head commit and the base commit unstripped, one `zig build -Dstrip=false`
 each with the Zig that commit pins, reads each binary's `.symtab` (or
 `nm -S --defined-only` text), and writes the top growing namespaces and
 functions to the step summary. Binary Size runs it on a growth warning or a
-ceiling breach (`.github/workflows/binary-size.yml`); it is best-effort."""
+ceiling breach (`.github/workflows/pr.yml` `binary-size`); it is best-effort."""
 
 from __future__ import annotations
 
