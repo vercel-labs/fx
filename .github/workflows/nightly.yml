@@ -83,10 +83,6 @@ on:
         description: Fuzz only this target (leave empty for every target)
         type: string
         default: ""
-      external_builds:
-        description: Wait for verified external builds of this main commit (from release-dry-run.yml)
-        type: boolean
-        default: false
       signed_run:
         description: Successful main Release validation run to compare (no signing credentials used)
         type: string
@@ -123,7 +119,7 @@ jobs:
     name: Build fx with coverage
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'coverage'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'coverage'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     outputs:
@@ -183,7 +179,7 @@ jobs:
     name: Build fuzz coverage tests
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'coverage'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'coverage'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -424,7 +420,7 @@ jobs:
     name: List fuzz targets
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && !inputs.external_builds) || inputs.suite == 'fuzz' || inputs.target != ''))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all') || inputs.suite == 'fuzz' || inputs.target != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -651,7 +647,7 @@ jobs:
     name: Unit tests with ThreadSanitizer (${{ matrix.shard.label }}, run ${{ matrix.run }}/2)
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tsan'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tsan'))
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -791,7 +787,7 @@ jobs:
     name: Decide whether main changed (macOS E2E)
     if: >-
       (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,19 * * *' && vars.FX_NEW_CI == 'true'))) ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'macos-e2e'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'macos-e2e'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -974,7 +970,7 @@ jobs:
     if: >-
       always() && (
         (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,19 * * *' && vars.FX_NEW_CI == 'true'))) ||
-        (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'macos-e2e'))
+        (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'macos-e2e'))
       )
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -1016,7 +1012,7 @@ jobs:
     name: Decide whether this commit needs a stale PGSO check (Linux arm64)
     if: >-
       (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 0,4,6,8,10,12,14,16,18,20,22 * * *' && vars.FX_NEW_CI == 'true'))) ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'pgso-stale'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'pgso-stale'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1143,7 +1139,7 @@ jobs:
     name: Decide whether this commit needs a stale PGSO check (macOS arm64)
     if: >-
       (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '47 */6 * * *' && vars.FX_NEW_CI == 'true'))) ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'pgso-stale'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'pgso-stale'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -1270,14 +1266,13 @@ jobs:
     name: Select the commit to build (release dry run)
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *' && vars.FX_NEW_RELEASE == 'true') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && vars.FX_NEW_RELEASE == 'true') || inputs.suite == 'release-dry-run' || inputs.external_builds))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && vars.FX_NEW_RELEASE == 'true') || inputs.suite == 'release-dry-run'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       actions: read
       contents: read
     outputs:
-      external: ${{ github.event_name == 'workflow_dispatch' && inputs.external_builds }}
       sha: ${{ steps.pick.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -1291,15 +1286,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.ref }}
           HEAD_SHA: ${{ github.sha }}
-          EXTERNAL_BUILDS: ${{ github.event_name == 'workflow_dispatch' && inputs.external_builds }}
         run: |
           set -euo pipefail
-          if [ "${EXTERNAL_BUILDS:-false}" = true ]; then
-            test "$REF" = refs/heads/main || { echo "External builds require main" >&2; exit 1; }
-            test "$GITHUB_RUN_ATTEMPT" = 1 || { echo "Start a fresh external rehearsal" >&2; exit 1; }
-            echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           if [ "$REF" != refs/heads/main ]; then
             echo "A run on ${REF} builds its own commit ${HEAD_SHA}."
             echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
@@ -1326,7 +1314,6 @@ jobs:
       ref: ${{ needs.dry-run-select.outputs.sha }}
 
   dry-run-build-linux-x86_64:
-    if: needs.dry-run-select.outputs.external != 'true'
     needs: dry-run-select
     permissions:
       actions: read
@@ -1336,7 +1323,6 @@ jobs:
       ref: ${{ needs.dry-run-select.outputs.sha }}
 
   dry-run-build-macos-arm64:
-    if: needs.dry-run-select.outputs.external != 'true'
     needs: dry-run-select
     permissions:
       actions: read
@@ -1345,52 +1331,9 @@ jobs:
     with:
       ref: ${{ needs.dry-run-select.outputs.sha }}
 
-  dry-run-stage-external:
-    name: Create the temporary upload draft
-    needs: dry-run-select
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_RELEASE == 'true'
-    environment: dry-run-inbox
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    outputs:
-      draft-id: ${{ steps.create.outputs.draft-id }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Create an unpublished draft for this run
-        id: create
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 -m scripts.release_inbox create
-
-  dry-run-receive-linux-x86_64:
-    needs: [dry-run-select, dry-run-stage-external]
-    if: needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_RELEASE == 'true'
-    permissions:
-      contents: write
-    uses: ./.github/workflows/receive-pgso.yml
-    with:
-      draft-id: ${{ needs.dry-run-stage-external.outputs.draft-id }}
-      target: x86_64-linux
-
-  dry-run-receive-macos-arm64:
-    needs: [dry-run-select, dry-run-stage-external]
-    if: needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_RELEASE == 'true'
-    permissions:
-      contents: write
-    uses: ./.github/workflows/receive-pgso.yml
-    with:
-      draft-id: ${{ needs.dry-run-stage-external.outputs.draft-id }}
-      target: aarch64-macos
-
   # Keep the packaging steps in sync with Release after choosing the source.
   dry-run-package-linux:
-    needs: [dry-run-select, dry-run-build-linux-aarch64, dry-run-build-linux-x86_64, dry-run-receive-linux-x86_64]
-    if: ${{ !cancelled() && needs.dry-run-select.result == 'success' && needs.dry-run-build-linux-aarch64.result == 'success' && (needs.dry-run-build-linux-x86_64.result == 'success' || needs.dry-run-receive-linux-x86_64.result == 'success') }}
+    needs: [dry-run-select, dry-run-build-linux-aarch64, dry-run-build-linux-x86_64]
     name: Package ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
@@ -1408,7 +1351,7 @@ jobs:
           - name: linux-x86_64
             runner: ubuntu-24.04
             arch: x86_64
-            artifact-id: ${{ needs.dry-run-build-linux-x86_64.outputs.artifact-id || needs.dry-run-receive-linux-x86_64.outputs.artifact-id }}
+            artifact-id: ${{ needs.dry-run-build-linux-x86_64.outputs.artifact-id }}
     env:
       ARCH: ${{ matrix.arch }}
       ARCHIVE: fx-${{ matrix.name }}.tar.gz
@@ -1423,12 +1366,7 @@ jobs:
       - name: Require one evidence artifact
         env:
           ARTIFACT_ID: ${{ matrix.artifact-id }}
-          EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
-        run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
-          if [ "$EXTERNAL" = true ]; then
-            test "$GITHUB_RUN_ATTEMPT" = 1
-          fi
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
 
       - name: Download eligible candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -1486,8 +1424,7 @@ jobs:
   # job runs those checks and stops before signing, which needs the
   # apple-signing approval.
   dry-run-check-macos-arm64:
-    needs: [dry-run-select, dry-run-build-macos-arm64, dry-run-receive-macos-arm64]
-    if: ${{ !cancelled() && needs.dry-run-select.result == 'success' && (needs.dry-run-build-macos-arm64.result == 'success' || needs.dry-run-receive-macos-arm64.result == 'success') }}
+    needs: [dry-run-select, dry-run-build-macos-arm64]
     name: Check macos-arm64 eligibility
     runs-on: macos-15
     timeout-minutes: 20
@@ -1504,18 +1441,13 @@ jobs:
 
       - name: Require one evidence artifact
         env:
-          ARTIFACT_ID: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id || needs.dry-run-receive-macos-arm64.outputs.artifact-id }}
-          EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
-        run: |
-          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
-          if [ "$EXTERNAL" = true ]; then
-            test "$GITHUB_RUN_ATTEMPT" = 1
-          fi
+          ARTIFACT_ID: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
 
       - name: Download eligible candidate
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          artifact-ids: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id || needs.dry-run-receive-macos-arm64.outputs.artifact-id }}
+          artifact-ids: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/fx-pgso-aggregate
 
@@ -1607,57 +1539,6 @@ jobs:
           ./zig-out/bin/fx help >/dev/null
           python3 -c 'import pathlib; n = pathlib.Path("zig-out/bin/fx").stat().st_size; print(f"macOS Intel unsigned executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' >> "$GITHUB_STEP_SUMMARY"
 
-  dry-run-confirm-external:
-    name: Confirm all four dry-run results
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.external_builds && vars.FX_NEW_RELEASE == 'true'
-    needs:
-      - dry-run-select
-      - dry-run-build-linux-aarch64
-      - dry-run-build-linux-x86_64
-      - dry-run-build-macos-arm64
-      - dry-run-stage-external
-      - dry-run-receive-linux-x86_64
-      - dry-run-receive-macos-arm64
-      - dry-run-package-linux
-      - dry-run-check-macos-arm64
-      - dry-run-build-macos-x86_64
-      - dry-run-smoke-macos-x86_64
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require both receipts and all native checks in this attempt
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-        run: |
-          test "$GITHUB_RUN_ATTEMPT" = 1
-          python3 - <<'PYTHON'
-          import json, os, sys
-          for name, job in json.loads(os.environ["NEEDS"]).items():
-              expected = "skipped" if name in ("dry-run-build-linux-x86_64", "dry-run-build-macos-arm64") else "success"
-              if job["result"] != expected:
-                  sys.exit(f"{name}: expected {expected}, got {job['result']}")
-          PYTHON
-
-  dry-run-discard-staging:
-    name: Remove the temporary upload draft
-    needs: [dry-run-stage-external, dry-run-confirm-external]
-    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.external_builds && vars.FX_NEW_RELEASE == 'true' && needs.dry-run-confirm-external.result == 'success'
-    environment: dry-run-inbox
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Check the draft identity again before removal
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_ID: ${{ needs.dry-run-stage-external.outputs.draft-id }}
-        run: python3 -m scripts.release_inbox discard
-
   dry-run-report:
     needs:
       - dry-run-select
@@ -1669,9 +1550,8 @@ jobs:
       - dry-run-build-macos-x86_64
       - dry-run-smoke-macos-x86_64
     name: Report release dry run result
-    # A manual external rehearsal does not describe the nightly builders.
     if: >-
-      always() && github.ref == 'refs/heads/main' && !inputs.external_builds && (
+      always() && github.ref == 'refs/heads/main' && (
         (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *' && vars.FX_NEW_RELEASE == 'true') ||
         (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && vars.FX_NEW_RELEASE == 'true') || inputs.suite == 'release-dry-run'))
       )
@@ -1705,7 +1585,7 @@ jobs:
     name: SDK build (WASM)
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'sdk-model'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'sdk-model'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1748,7 +1628,7 @@ jobs:
     name: SDK build (N-API, linux-x64)
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'sdk-model'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'sdk-model'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -1847,7 +1727,7 @@ jobs:
     name: Build fx (ReleaseSafe, for nightly checks)
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla' || inputs.suite == 'session-compat'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla' || inputs.suite == 'session-compat'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -1889,7 +1769,7 @@ jobs:
     name: List v2 session release tags
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'session-compat'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'session-compat'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -1968,7 +1848,7 @@ jobs:
     name: TLA+ MCP engine models and driver
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -2008,7 +1888,7 @@ jobs:
     name: TLA+ MCP host ${{ matrix.label }}
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
@@ -2058,7 +1938,7 @@ jobs:
     needs: build
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -2113,7 +1993,7 @@ jobs:
     name: TLA+ transcript window model
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -2146,7 +2026,7 @@ jobs:
     name: TLA+ login per team model (${{ matrix.part }})
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
@@ -2169,7 +2049,7 @@ jobs:
     name: TLA+ subagent deep models
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -2190,7 +2070,7 @@ jobs:
     name: TLA+ subagent, turn cancel, and session models
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -2215,7 +2095,7 @@ jobs:
     needs: build
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -2266,7 +2146,7 @@ jobs:
     needs: build
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -2311,7 +2191,7 @@ jobs:
     needs: build
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -2346,7 +2226,7 @@ jobs:
     name: TLA+ fx mcp call model
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     # The model with agents, turns, and context requests takes about 75
     # minutes on this runner; 110 leaves room without letting a hang run long.
@@ -2380,7 +2260,7 @@ jobs:
     name: TLA+ custom model connections model
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -2421,7 +2301,7 @@ jobs:
     name: ReleaseSafe build (macos-${{ matrix.arch }})
     if: >-
       (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
-      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'binary-size-macos'))
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'binary-size-macos'))
     runs-on: ubuntu-24.04
     # Long enough for the head and base cross builds.
     timeout-minutes: 60

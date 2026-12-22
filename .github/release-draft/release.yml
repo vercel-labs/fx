@@ -1,8 +1,7 @@
-# Draft replacement for release.yml and the 9 release/PGSO/publish workflows:
+# Draft replacement for release.yml and the 8 release/PGSO/publish workflows:
 #   release.yml, pgso-linux-x86_64.yml, pgso-linux-arm64.yml,
 #   pgso-macos-arm64.yml, pgso-bisect.yml, pgso-bisect-round.yml,
-#   receive-pgso.yml, sign-macos-arm64-from-run.yml,
-#   publish-libfx.yml, cdn-backfill.yml.
+#   sign-macos-arm64-from-run.yml, publish-libfx.yml, cdn-backfill.yml.
 #
 # Lives at .github/release-draft/release.yml so GitHub does not run it until
 # a dry run proves it ready to replace .github/workflows/release.yml.
@@ -12,8 +11,6 @@
 #   stable fx release, with optional validate_only dry-run mode. After release
 #   succeeds on push, publishes libfx on the stable channel (npm environment).
 # - workflow_call mode=pgso: reusable PGSO qualification for nightly.yml.
-# - workflow_call mode=receive-dry-run: reusable dry-run inbox receiver for
-#   nightly.yml external rehearsals (dry-run-inbox environment).
 # - workflow_run on PR (push to main): publishes libfx on the dev channel
 #   (npm-dev environment).
 # - workflow_dispatch action=pgso: manual PGSO qualification for one target.
@@ -37,7 +34,7 @@ on:
   workflow_call:
     inputs:
       mode:
-        description: Reusable mode (pgso or receive-dry-run)
+        description: Reusable mode (pgso)
         type: string
         required: true
       target:
@@ -52,14 +49,10 @@ on:
         description: Days to keep the qualified aggregate evidence
         type: number
         default: 14
-      draft-id:
-        description: Staging draft release ID (for receive-dry-run mode)
-        type: string
-        default: ""
     outputs:
       artifact-id:
-        description: Qualified PGSO evidence or verified dry-run candidate artifact ID
-        value: ${{ jobs.pgso-linux-arm64-aggregate.outputs.artifact-id || jobs.pgso-linux-x86_64-aggregate.outputs.artifact-id || jobs.pgso-macos-arm64-aggregate.outputs.artifact-id || jobs.receive-dry-run.outputs.artifact-id }}
+        description: Qualified PGSO evidence artifact ID
+        value: ${{ jobs.pgso-linux-arm64-aggregate.outputs.artifact-id || jobs.pgso-linux-x86_64-aggregate.outputs.artifact-id || jobs.pgso-macos-arm64-aggregate.outputs.artifact-id }}
   workflow_dispatch:
     inputs:
       action:
@@ -160,7 +153,7 @@ permissions:
 #   and skipped workflow_run events take their own run-scoped group so they never
 #   replace a waiting publish.
 # - sign-macos-arm64 serializes under sign-macos-arm64-from-run.
-# - receive-dry-run, pgso-bisect, and cdn-backfill run isolated per run and target.
+# - pgso-bisect and cdn-backfill run isolated per run and target.
 concurrency:
   group: >-
     ${{
@@ -1856,64 +1849,6 @@ jobs:
           path: ${{ runner.temp }}/fx-pgso-aggregate
           if-no-files-found: error
           retention-days: ${{ ((github.event_name == 'push' && inputs.mode == '') || inputs.action == 'release') && 90 || inputs.evidence-retention-days || 14 }}
-
-  # ---- External dry-run inbox receiver (from receive-pgso.yml, via workflow_call) ----
-  receive-dry-run:
-    name: Receive dry-run ${{ inputs.target }}
-    if: inputs.mode == 'receive-dry-run' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 190
-    environment: dry-run-inbox
-    permissions:
-      # GitHub requires push access to see an unpublished draft.
-      contents: write
-    outputs:
-      artifact-id: ${{ steps.upload.outputs.artifact-id }}
-    env:
-      TARGET: ${{ inputs.target }}
-    steps:
-      - name: Check the caller before receiving files
-        env:
-          CALLER: ${{ github.workflow_ref }}
-        run: |
-          # Accepts nightly.yml (the replacement for release-dry-run.yml) and release-dry-run.yml during shadow transition.
-          test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/nightly.yml@refs/heads/main" || test "$CALLER" = "$GITHUB_REPOSITORY/.github/workflows/release-dry-run.yml@refs/heads/main"
-          test "$GITHUB_RUN_ATTEMPT" = 1
-
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Wait for the signed receipt
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DRAFT_ID: ${{ inputs.draft-id }}
-        run: |
-          python3 -m scripts.release_inbox receive --target "$TARGET" \
-            --input-dir "$RUNNER_TEMP/incoming"
-
-      - name: Verify the candidate and qualification evidence
-        env:
-          SIGNERS: ${{ vars.FX_INBOX_SIGNERS }}
-        run: |
-          test -n "$SIGNERS"
-          printf '%s\n' "$SIGNERS" > "$RUNNER_TEMP/allowed-signers"
-          python3 -m scripts.release_handoff import-one --target "$TARGET" \
-            --mode dry-run --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
-            --commit "$GITHUB_SHA" --allowed-signers "$RUNNER_TEMP/allowed-signers" \
-            --input-dir "$RUNNER_TEMP/incoming" --output-dir "$RUNNER_TEMP/fx-pgso-aggregate"
-
-      - name: Upload verified evidence
-        id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: dry-run-${{ inputs.target }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/fx-pgso-aggregate/candidate/fx
-            ${{ runner.temp }}/fx-pgso-aggregate/manifest.json
-          if-no-files-found: error
-          retention-days: 1
 
   # ---- Release packaging, signing, verification, and publishing (from release.yml) ----
   package-linux:
