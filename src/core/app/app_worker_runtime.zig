@@ -25,6 +25,7 @@ const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
 const types = @import("../shared/types.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
@@ -2055,8 +2056,14 @@ pub fn Runtime(comptime App: type) type {
                             drain_owns_current = false;
                             break :events;
                         }
-                        // A subagent's message draws as its card.
-                        const author: types.MessageAuthor = if (event == .append_agent_message) .child else .user;
+                        // A subagent's message draws as its card, and a
+                        // linked session's as the peer's.
+                        const author: types.MessageAuthor = if (event == .append_user_feedback)
+                            .user
+                        else if (try agent_frame.isPeerFrame(app.alloc, text))
+                            .peer
+                        else
+                            .child;
                         try handlers.write_user_prompt(handlers.ctx, .{ .text = text, .author = author });
                         // The model has not read the message yet, so the
                         // row says Working until it thinks or writes

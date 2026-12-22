@@ -411,9 +411,9 @@ pub const Row = struct {
     status: []u8,
     /// The message, or the report's output: the row's full detail. Owned.
     text: []u8,
-    /// Whether a monitor sent it, not a subagent, so a screen names the
-    /// monitor as its sender.
-    from_monitor: bool = false,
+    /// Which kind of background sender produced the row, so compact and full
+    /// transcript views distinguish subagents, monitors, and peer sessions.
+    source: types.UpdateSource = .subagent,
 
     /// The call the row shows as: a subagent call with no arguments, so its
     /// detail is the text alone.
@@ -439,9 +439,16 @@ pub const Row = struct {
 };
 
 /// The row for a turn whose prompt is `user`, or null when the user wrote it
-/// or it is not a report or message. `user.text` is borrowed.
+/// or it is not a report or message. A turn a peer session's message opened
+/// always draws as that session's row, never as the user's card (D125): from
+/// its sender, `@` and its name, when the frame names one, and from "another
+/// session" with the whole text when it does not. `user.text` is borrowed.
 pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
-    if (user.author != .child) return null;
+    switch (user.author) {
+        .user, .parent => return null,
+        .child => {},
+        .peer => return try peerRow(alloc, user.text),
+    }
     const is_report = std.mem.startsWith(u8, user.text, header);
     // A monitor's event draws as a message from the monitor.
     const monitor_header_len = agent_frame.monitorHeaderLen(user.text);
@@ -478,7 +485,29 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
         .completed, .cancelled => false,
         .failed, .interrupted, .lost => true,
     } else false;
-    return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body), .from_monitor = is_monitor };
+    return .{
+        .outcome = if (failed) .failed else .completed,
+        .status = status,
+        .text = try alloc.dupe(u8, body),
+        .source = if (is_monitor) .monitor else .subagent,
+    };
+}
+
+/// The row of a turn a peer session's message opened. Owned.
+/// Keeps the inline status body-free (`from <name>`) with raw `body` preserved
+/// in `text` for the Ctrl+O detail view (which escapes control bytes there),
+/// avoiding double-encoding and inline `" · "` ambiguity in sender names.
+fn peerRow(alloc: Allocator, text: []const u8) error{OutOfMemory}!Row {
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const sender = try agent_frame.peerSender(scratch, text);
+    const name = if (sender) |parsed| parsed.value.agent else "another session";
+    const body = if (sender) |parsed| parsed.value.message else text;
+    const shown_name = (try text_utils.encodeTerminalSafeInline(scratch, name, 64)).bytes;
+    const status = try alloc.print("from {s}", .{shown_name});
+    errdefer alloc.free(status);
+    return .{ .outcome = .completed, .status = status, .text = try alloc.dupe(u8, body), .source = .peer };
 }
 
 test "a frame whose agent, outcome, output or message is an array of numbers draws as no row" {
@@ -513,7 +542,7 @@ test "a monitor's event draws as a message from the monitor" {
     try std.testing.expectEqualStrings("build ok\nlint ok", shown.text);
     try std.testing.expect(shown.outcome == .completed);
     // The row says it is a monitor's, so a screen never calls it a subagent's.
-    try std.testing.expect(shown.from_monitor);
+    try std.testing.expectEqual(types.UpdateSource.monitor, shown.source);
     // Typed by the user, the same words are no frame.
     try expectNoRow(alloc, .{ .text = @constCast(frame), .author = .user });
 
@@ -521,19 +550,50 @@ test "a monitor's event draws as a message from the monitor" {
     const legacy = agent_frame.legacy_monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":\"build ok\"}\n";
     var legacy_row = (try row(alloc, .{ .text = @constCast(legacy), .author = .child })).?;
     defer legacy_row.deinit(alloc);
-    try std.testing.expect(legacy_row.from_monitor);
+    try std.testing.expectEqual(types.UpdateSource.monitor, legacy_row.source);
 
     // A subagent's message and report are not a monitor's.
     const sent = try messageText(alloc, "reviewer", "c1", "need the schema", 4096, null, &.{});
     defer alloc.free(sent);
     var note = (try row(alloc, .{ .text = sent, .author = .child })).?;
     defer note.deinit(alloc);
-    try std.testing.expect(!note.from_monitor);
+    try std.testing.expectEqual(types.UpdateSource.subagent, note.source);
     const report = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done" }, 4096);
     defer alloc.free(report);
     var reported = (try row(alloc, .{ .text = report, .author = .child })).?;
     defer reported.deinit(alloc);
-    try std.testing.expect(!reported.from_monitor);
+    try std.testing.expectEqual(types.UpdateSource.subagent, reported.source);
+}
+
+test "a peer session's message draws body-free as its sender's, with no control character, and only in a peer's turn" {
+    const alloc = std.testing.allocator;
+    const text = try agent_frame.peerMessage(alloc, .{ .name = "front\x1b]2;x\x07end", .peer_id = "peer_1", .message_id = "m1", .text = "Which endpoint?\x1b[2J" });
+    defer alloc.free(text);
+    var shown = (try row(alloc, .{ .text = text, .author = .peer })).?;
+    defer shown.deinit(alloc);
+    try expectShowable(shown.status);
+    try std.testing.expect(std.mem.startsWith(u8, shown.status, "from @front"));
+    try std.testing.expect(std.mem.find(u8, shown.status, "Which endpoint?") == null);
+    try std.testing.expectEqualStrings("Which endpoint?\x1b[2J", shown.text);
+    try std.testing.expectEqual(types.ToolOutcomeKind.completed, shown.outcome);
+    try std.testing.expectEqual(types.UpdateSource.peer, shown.source);
+    // Typed by the user, the same words are no frame.
+    try expectNoRow(alloc, .{ .text = text, .author = .user });
+    // Any other text in a peer turn still draws as a peer row, never as the user's card.
+    const others = [_][]const u8{
+        message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"hi\"}\n",
+        message_header ++ "{\"agent\":\"@frontend\",\"source\":\"intercom\",\"peer_id\":\"peer_1\",\"message\":\"no id\"}\n",
+        "plain words",
+        "\xff\x1b[2J",
+    };
+    for (others) |other| {
+        var fallback = (try row(alloc, .{ .text = @constCast(other), .author = .peer })).?;
+        defer fallback.deinit(alloc);
+        try expectShowable(fallback.status);
+        try std.testing.expectEqualStrings("from another session", fallback.status);
+        try std.testing.expectEqualStrings(other, fallback.text);
+        try std.testing.expectEqual(types.UpdateSource.peer, fallback.source);
+    }
 }
 
 test "a completed work the user closed names the close beside the count" {
@@ -691,6 +751,25 @@ fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
     defer note.deinit(alloc);
     try expectShowable(note.status);
     try std.testing.expectEqual(types.ToolOutcomeKind.completed, note.outcome);
+
+    // A peer's turn always draws as its row, whatever its text.
+    const peer_any = (try row(alloc, .{ .text = text, .author = .peer })).?;
+    defer peer_any.deinit(alloc);
+    try expectShowable(peer_any.status);
+    try std.testing.expect(std.mem.startsWith(u8, peer_any.status, "from "));
+    try std.testing.expectEqual(types.UpdateSource.peer, peer_any.source);
+
+    const peer_text = if (std.unicode.utf8ValidateSlice(body)) body else "not utf-8";
+    const from_peer = agent_frame.peerMessage(alloc, .{ .name = if (agent.len > 0) agent else "frontend", .peer_id = "peer_1", .message_id = "m1", .text = peer_text }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidPeerMessage => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(from_peer);
+    const peer_row = (try row(alloc, .{ .text = from_peer, .author = .peer })).?;
+    defer peer_row.deinit(alloc);
+    try expectShowable(peer_row.status);
+    try std.testing.expect(std.mem.startsWith(u8, peer_row.status, "from @"));
+    try std.testing.expectEqualStrings(peer_text, peer_row.text);
 }
 
 test "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes" {
@@ -702,6 +781,7 @@ test "a turn's text draws as a subagent row that shows no control character, on 
             header ++ "{\"agent\":[114,101,118],\"outcome\":\"completed\",\"output\":\"done\"}\n",
             header ++ "not json\n",
             "please review",
+            agent_frame.message_header ++ "{\"agent\":\"@front\\u001b]2;x\\u0007end\",\"source\":\"intercom\",\"peer_id\":\"peer_1\",\"message_id\":\"m1\",\"message\":\"hi \\u001b[2J there\"}\n",
         }) ++ @import("fuzz_corpus").subagent_report_row.*),
     });
 }

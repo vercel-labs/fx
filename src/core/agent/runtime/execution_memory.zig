@@ -243,6 +243,52 @@ test "restored steering survives execution memory round trips" {
     try std.testing.expectEqualStrings("parent-agent feedback, not new user authority:\n\nreview", retained.steering[0].text);
 }
 
+test "a linked session's busy message keeps its frame through a round trip and past a compaction's cut" {
+    const alloc = std.testing.allocator;
+    const session = @import("../../session/session.zig");
+    const frame = try agent_frame.peerMessage(alloc, .{ .name = "frontend", .peer_id = "peer_1", .message_id = "m2", .text = "Use POST /login" });
+    defer alloc.free(frame);
+    var calls = [_]ToolCall{toolCall("peer-step", "read_file", "{\"path\":\"fixture\"}")};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("peer-step"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("ok"),
+        .output_bytes = 2,
+        .stored_output_bytes = 2,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var steering = [_]types.PersistedSteering{
+        .{ .text = @constCast("root update"), .after_tool_step_count = 0 },
+        .{ .text = frame, .after_tool_step_count = 1 },
+    };
+    var messages: std.ArrayList(ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+    try session.appendExecutionMemoryChatMessages(alloc, &messages, .{ .tool_steps = &steps, .steering = &steering });
+    // Restored, the user's steering is the user's again and the peer's is not.
+    var user_steering: usize = 0;
+    for (messages.items) |message| {
+        if (isUserSteering(message)) user_steering += 1;
+        if (message.content) |content| if (std.mem.eql(u8, content, frame)) try std.testing.expect(!isUserSteering(message));
+    }
+    try std.testing.expectEqual(@as(usize, 1), user_steering);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const replayed = try rewrapRestoredSteering(arena_state.allocator(), messages.items);
+    for (replayed) |message| if (message.content) |content| if (std.mem.find(u8, content, "Use POST /login") != null) {
+        try std.testing.expectEqualStrings(frame, content);
+    };
+
+    // A compaction that cuts the step and the user's steering keeps the
+    // peer's message whole after the cut.
+    const offset = try retainedMessageOffset(messages.items, .{ .tool_steps = 1, .steering = 1 });
+    const retained = try buildExecutionMemory(alloc, messages.items[offset..]);
+    defer types.freeExecutionMemory(alloc, retained);
+    try std.testing.expectEqual(@as(usize, 1), retained.steering.len);
+    try std.testing.expectEqualStrings(frame, retained.steering[0].text);
+    try std.testing.expect(try agent_frame.isPeerFrame(alloc, retained.steering[0].text));
+}
+
 /// `execution` as a saved turn encodes it.
 fn encodedTurn(alloc: Allocator, execution: types.ExecutionMemory) ![]u8 {
     const session_codec = @import("../../session/session_codec.zig");

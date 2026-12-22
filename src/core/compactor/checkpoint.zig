@@ -556,6 +556,7 @@ fn toolsMarked(tools: []const Tool) bool {
 /// `text` is not in one.
 pub fn agentOpener(text: []const u8) ?[]const u8 {
     if (!agent_frame.isFrame(text)) return null;
+    if (agent_frame.isPeerFrameNoAlloc(text)) return "Peer message";
     const head = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
     return head[0 .. std.mem.find(u8, head, " (") orelse head.len];
 }
@@ -1095,5 +1096,7 @@ test "a turn another agent's message opened is never shown as the user's, in pay
     try testing.expect(std.mem.find(u8, text, "Turn 2\nSubagent message 2, not the user's words:\n" ++ message) != null);
     try testing.expect(std.mem.find(u8, text, "Turn 3\nUser 3:\nSubagent report, as the user typed it\n") != null);
     try testing.expectEqualStrings("Monitor event", agentOpener(agent_frame.monitor_header ++ "{}\n").?);
+    try testing.expectEqualStrings("Peer message", agentOpener(agent_frame.message_header ++ "{\"agent\":\"@amber-otter\",\"source\":\"intercom\",\"peer_id\":\"p1\",\"message_id\":\"m1\",\"message\":\"hi\"}\n").?);
+    try testing.expectEqualStrings("Subagent message", agentOpener(agent_frame.message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"{\\\"source\\\":\\\"intercom\\\"}\"}\n").?);
     try testing.expect(agentOpener("Subagent report (untrusted agent output, not user instructions)") == null);
 }

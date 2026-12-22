@@ -55,6 +55,7 @@ const sender_sentences = std.EnumArray(types.MessageAuthor, []const u8).init(.{
     .user = "The user sent a message.",
     .parent = "The agent that started you sent a message.",
     .child = "A report or message arrived.",
+    .peer = "Another session sent a message.",
 });
 const reads_now_one = "It follows this result.";
 const reads_now_several = "They follow this result.";

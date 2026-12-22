@@ -6801,7 +6801,7 @@ pub fn Runtime(comptime App: type) type {
                     if (try subagent_reports.row(self.projection.alloc, user)) |shown| {
                         defer shown.deinit(self.projection.alloc);
                         const entry_id = try self.projection.appendToolStatus(shown.outcome, shown.status);
-                        try self.projection.attachSubagentReportDetail(entry_id, subagent_reports.Row.call, shown.result(self.projection.created_at_ms), shown.from_monitor);
+                        try self.projection.attachSubagentReportDetail(entry_id, subagent_reports.Row.call, shown.result(self.projection.created_at_ms), shown.source);
                         return;
                     }
                     _ = try self.projection.appendUserTurn(user);
@@ -7534,7 +7534,7 @@ pub fn Runtime(comptime App: type) type {
         /// A turn that resumed an interrupted request replays as the line it
         /// showed live, not as fx's note to the model.
         fn appendHistoryUserTurn(sink: anytype, user: types.UserTurn, has_prior_turns: bool) !void {
-            if (std.mem.eql(u8, user.text, session_runtime.resumed_request_prompt)) {
+            if (user.author == .user and std.mem.eql(u8, user.text, session_runtime.resumed_request_prompt)) {
                 return sink.appendNotice(session_runtime.resumed_request_notice);
             }
             return sink.appendUserTurn(user, has_prior_turns);
@@ -7984,7 +7984,7 @@ pub fn Runtime(comptime App: type) type {
                     if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (steering.text.len == 0 or isRecoveryPrompt(steering.text)) continue;
-                try writeSavedSteering(sink, steering.text);
+                try writeSavedSteering(app, sink, steering.text);
             }
         }
 
@@ -8031,10 +8031,11 @@ pub fn Runtime(comptime App: type) type {
 
         /// A saved steering entry as the message it was: the user's update, a
         /// parent's steer as the words its parent wrote, which draw the same
-        /// way, or a subagent's report a boundary took, which draws as its card.
-        /// Every sink copies the text, so the turn borrows `text`.
-        fn savedSteeringTurn(text: []u8) types.UserTurn {
-            if (agent_frame.isFrame(text)) return .{ .text = text, .author = .child };
+        /// way, or a subagent's report or peer session's message a boundary
+        /// took, which draws as its card. Every sink copies the text, so the
+        /// turn borrows `text`.
+        fn savedSteeringTurn(alloc: Allocator, text: []u8) !types.UserTurn {
+            if (agent_frame.isFrame(text)) return .{ .text = text, .author = if (try agent_frame.isPeerFrame(alloc, text)) .peer else .child };
             // The parent's words are the end of `text`, past its label, so the
             // turn keeps the same `[]u8` slice of the saved text.
             if (runtime_execution_memory.parentSteeringText(text)) |own| {
@@ -8046,11 +8047,11 @@ pub fn Runtime(comptime App: type) type {
         /// A saved steering entry as it was shown live: fx's resume notice as the
         /// notice a resumed request shows, and any other text as the user's own
         /// message (RULES.md R4.4: fx's own text is never the user's words).
-        fn writeSavedSteering(sink: anytype, text: []u8) !void {
+        fn writeSavedSteering(app: *App, sink: anytype, text: []u8) !void {
             if (std.mem.eql(u8, text, continuation.resume_notice)) {
                 return sink.appendNotice(session_runtime.resumed_request_notice);
             }
-            return sink.appendUserTurn(savedSteeringTurn(text), true);
+            return sink.appendUserTurn(try savedSteeringTurn(app.alloc, text), true);
         }
 
         fn writePersistedSteeringAtBoundary(
@@ -8069,7 +8070,7 @@ pub fn Runtime(comptime App: type) type {
                     if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, labels.file_links, prefix);
                 }
                 if (item.text.len > 0 and !isRecoveryPrompt(item.text)) {
-                    try writeSavedSteering(sink, item.text);
+                    try writeSavedSteering(app, sink, item.text);
                 }
                 index.* += 1;
             }
@@ -12434,7 +12435,7 @@ test "a resumed monitor's messages read as monitor updates, as they do live" {
     try std.testing.expectEqual(@as(usize, 2), details.len);
     for (details) |detail| {
         try std.testing.expect(detail.subagent_report);
-        try std.testing.expect(detail.from_monitor);
+        try std.testing.expectEqual(types.UpdateSource.monitor, detail.update_source);
     }
     var group = try tool_group_projection.buildStyled(alloc, projection.runtime.notebook.entries.items, details, 120, .{}, .{});
     defer group.deinit(alloc);

@@ -1860,6 +1860,8 @@ const StoryTally = struct {
     /// Messages from monitors, which show as subagents' messages do but
     /// that their details mark as a monitor's.
     monitor_updates: usize = 0,
+    /// Messages from peer fx sessions (`UpdateSource.peer`).
+    peer_updates: usize = 0,
     mcp_calls: usize = 0,
     opens: usize = 0,
     /// Calls that core counts as commands but that ran no shell command, such
@@ -2011,7 +2013,11 @@ const StoryTally = struct {
             .subagent => {
                 self.subagent_calls += 1;
                 if (record.subagent_report) {
-                    if (record.from_monitor) self.monitor_updates += 1 else self.subagent_updates += 1;
+                    switch (record.update_source) {
+                        .subagent => self.subagent_updates += 1,
+                        .monitor => self.monitor_updates += 1,
+                        .peer => self.peer_updates += 1,
+                    }
                     return;
                 }
                 // Old records keep no arguments, so they say nothing more.
@@ -2036,9 +2042,9 @@ const StoryTally = struct {
         return subject.site;
     }
 
-    /// The reports and messages that subagents and monitors sent main.
+    /// The reports and messages that subagents, monitors, and peer sessions sent.
     fn updates(self: StoryTally) usize {
-        return self.subagent_updates + self.monitor_updates;
+        return self.subagent_updates + self.monitor_updates + self.peer_updates;
     }
 
     fn sessionsFollowed(self: StoryTally) usize {
@@ -2769,9 +2775,13 @@ fn subagentWorkPhrase(tally: StoryTally, one: bool) []const u8 {
         return if (rows.messages == 1) "messaged a subagent" else "messaged subagents";
     }
     if (tally.updates() > 0) {
-        // A group with both senders' updates names neither alone.
-        if (tally.monitor_updates == 0) return if (one) "got a subagent update" else "got subagent updates";
-        if (tally.subagent_updates == 0) return if (one) "got a monitor update" else "got monitor updates";
+        // A group with mixed senders' updates names none alone.
+        const has_sub = tally.subagent_updates > 0;
+        const has_mon = tally.monitor_updates > 0;
+        const has_peer = tally.peer_updates > 0;
+        if (has_sub and !has_mon and !has_peer) return if (one) "got a subagent update" else "got subagent updates";
+        if (has_mon and !has_sub and !has_peer) return if (one) "got a monitor update" else "got monitor updates";
+        if (has_peer and !has_sub and !has_mon) return if (one) "received a session message" else "received session messages";
         return "got updates";
     }
     if (rows.onlyWaited()) {
@@ -3821,6 +3831,12 @@ const report_rewordings = [_]SubagentRewording{
     .{ .match = " lost", .reads = "* was lost" },
 };
 
+/// The rows of a message from another fx session (`UpdateSource.peer`).
+const peer_report_rewordings = [_]SubagentRewording{
+    .{ .match = "from ", .reads = "Message received from *" },
+    .{ .match = "denied from ", .reads = "Message denied from *" },
+};
+
 /// The first rewording in `rewordings` that fits `lead`, or null. A start
 /// may leave no name; an end must leave one.
 fn rewordSubagentLead(lead: []const u8, rewordings: []const SubagentRewording) ?SubagentRowParts {
@@ -3847,8 +3863,11 @@ const SubagentRowParts = struct {
     after: []const u8 = "",
 
     fn plain(self: SubagentRowParts, scratch: std.mem.Allocator) ![]const u8 {
-        if (self.names.len == 0 and self.after.len == 0) return self.before;
-        return std.mem.concat(scratch, u8, &.{ self.before, self.names, self.after });
+        const before = try terminalSafeOrSame(scratch, self.before);
+        if (self.names.len == 0 and self.after.len == 0) return before;
+        const names = try terminalSafeOrSame(scratch, self.names);
+        const after = try terminalSafeOrSame(scratch, self.after);
+        return std.mem.concat(scratch, u8, &.{ before, names, after });
     }
 
     /// The phrase with each agent name in its theme color, then `restyle`,
@@ -3856,16 +3875,24 @@ const SubagentRowParts = struct {
     /// color. A theme with no agent colors leaves the phrase as `plain`
     /// writes it, byte for byte.
     fn styled(self: SubagentRowParts, scratch: std.mem.Allocator, restyle: []const u8) ![]const u8 {
+        const safe: SubagentRowParts = .{
+            .before = try terminalSafeOrSame(scratch, self.before),
+            .names = try terminalSafeOrSame(scratch, self.names),
+            .after = try terminalSafeOrSame(scratch, self.after),
+        };
         const theme = shared_theme.current();
         var any = false;
-        var check = std.mem.splitSequence(u8, self.names, ", ");
+        var check = std.mem.splitSequence(u8, safe.names, ", ");
         while (check.next()) |name| if (agentNameStyle(theme, name).len > 0) {
             any = true;
             break;
         };
-        if (!any) return self.plain(scratch);
+        if (!any) {
+            if (safe.names.len == 0 and safe.after.len == 0) return safe.before;
+            return std.mem.concat(scratch, u8, &.{ safe.before, safe.names, safe.after });
+        }
         var out: std.Io.Writer.Allocating = .init(scratch);
-        writeStyledAgentNames(&out.writer, theme, self, restyle) catch return error.OutOfMemory;
+        writeStyledAgentNames(&out.writer, theme, safe, restyle) catch return error.OutOfMemory;
         return out.toOwnedSlice();
     }
 };
@@ -3874,8 +3901,14 @@ const SubagentRowParts = struct {
 /// agent's name, such as "subagents", a cut name ("buil..."), or "a
 /// subagent", and for a theme that sets no agent colors.
 fn agentNameStyle(theme: shared_theme.Theme, name: []const u8) []const u8 {
-    if (!subagent_domain.validAgentName(name)) return "";
-    return shared_theme.agentStyle(theme, name);
+    const bare = if (std.mem.startsWith(u8, name, "@")) name[1..] else name;
+    const head = if (findByte(bare, '.')) |dot| bare[0..dot] else bare;
+    if (!subagent_domain.validAgentName(head)) return "";
+    if (bare.len != head.len) {
+        const tail = bare[head.len + 1 ..];
+        if (tail.len == 0 or !subagent_domain.validAgentName(tail)) return "";
+    }
+    return shared_theme.agentStyle(theme, bare);
 }
 
 fn writeStyledAgentNames(writer: *std.Io.Writer, theme: shared_theme.Theme, parts: SubagentRowParts, restyle: []const u8) std.Io.Writer.Error!void {
@@ -3934,6 +3967,10 @@ fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record
             return .{ .before = prefix, .names = phrase[prefix.len..] };
         }
         return .{ .before = if (std.mem.eql(u8, phrase, record.tool_name)) tooling_presentation.pending_subagent_bare_label else phrase };
+    }
+    if (record.subagent_report and record.update_source == .peer) {
+        if (phrase.len == 0) return null;
+        return rewordSubagentLead(phrase, &peer_report_rewordings) orelse .{ .before = phrase };
     }
     const lead = if (std.mem.find(u8, phrase, " · ")) |at| phrase[0..at] else phrase;
     if (lead.len == 0) return null;
@@ -8309,8 +8346,9 @@ fn formatTurnRecap(scratch: std.mem.Allocator, tally: StoryTally) ![]const u8 {
     if (tally.commands > 0) {
         try writeCount(w, "ran ", tally.commands, pluralWord(tally.commands, " command · ", " commands · "));
     }
-    // A turn that handed its work to subagents did more than explore.
-    if (changed == 0 and tally.commands == 0 and tally.subagent_calls == 0 and tally.read_paths.items.len > 0) {
+    // A turn that handed its work to subagents did more than explore; peer
+    // session messages arriving on this turn are not delegated subagent work.
+    if (changed == 0 and tally.commands == 0 and tally.subagent_calls == tally.peer_updates and tally.read_paths.items.len > 0) {
         const reads = tally.read_paths.items.len;
         try writeCount(w, "explored ", reads, pluralWord(reads, " file · ", " files · "));
     }
@@ -10831,6 +10869,9 @@ pub fn formatExpandedChild(
 /// row does (`couldNotPhrase`); a command keeps core's label, such as
 /// "Exited 1".
 fn expandedStatusPhrase(scratch: std.mem.Allocator, phrase: []const u8, detail: ?*const ToolDetailRecord) ![]const u8 {
+    if (detail) |record| if (record.subagent_report and record.update_source == .peer) {
+        if (try subagentRowPhraseParts(scratch, phrase, record, false)) |parts| return parts.plain(scratch);
+    };
     const shown = try shownStatusPhrase(scratch, phrase, detail, "");
     const record = detail orelse return shown;
     if (!storyCallFailed(detail) or isShellCommandCall(scratch, record)) return shown;
@@ -11577,7 +11618,7 @@ fn joinWaitChain(
             break;
         };
         const detail = detailForEntry(details, detail_indices, entry_id, null);
-        if (isSubagentUpdateRow(detail)) {
+        if (isSubagentUpdateRow(detail) and detail.?.update_source == .subagent) {
             if (try isMessageFrom(scratch, entry, roster)) {
                 try messages.append(alloc, index);
                 continue;
@@ -17349,8 +17390,56 @@ fn reportDetailForTest(entry_id: u32) ToolDetailRecord {
 
 fn monitorEventDetailForTest(entry_id: u32) ToolDetailRecord {
     var event = reportDetailForTest(entry_id);
-    event.from_monitor = true;
+    event.update_source = .monitor;
     return event;
+}
+
+fn peerMessageDetailForTest(entry_id: u32) ToolDetailRecord {
+    var event = reportDetailForTest(entry_id);
+    event.update_source = .peer;
+    return event;
+}
+
+test "a peer session's messages read as session messages, single and batched, live and resumed" {
+    const alloc = std.testing.allocator;
+    // Two peer messages share a group with a session-messages header.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "from @amber-otter"),
+            waitChainEntryForTest(2, "from @slate-pike.a1b2"),
+        };
+        const details = [_]ToolDetailRecord{ peerMessageDetailForTest(1), peerMessageDetailForTest(2) };
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &entries,
+            &details,
+            "● Received session messages\n" ++
+                "├ Message received from @amber-otter\n" ++
+                "└ Message received from @slate-pike.a1b2",
+        );
+    }
+    // One alone keeps its own row.
+    {
+        const entries = [_]TranscriptEntry{waitChainEntryForTest(1, "from @amber-otter")};
+        const details = [_]ToolDetailRecord{peerMessageDetailForTest(1)};
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &details, "● Message received from @amber-otter");
+    }
+    // Mixed peer and subagent updates show the neutral header.
+    {
+        const entries = [_]TranscriptEntry{
+            waitChainEntryForTest(1, "reviewer completed · Reviewed."),
+            waitChainEntryForTest(2, "from @amber-otter"),
+        };
+        const details = [_]ToolDetailRecord{ reportDetailForTest(1), peerMessageDetailForTest(2) };
+        try expectLiveAndResumedRowsForTest(
+            alloc,
+            &entries,
+            &details,
+            "● Got updates\n" ++
+                "├ reviewer finished\n" ++
+                "└ Message received from @amber-otter",
+        );
+    }
 }
 
 test "a monitor's messages read as monitor updates, never as subagent updates, live and resumed" {

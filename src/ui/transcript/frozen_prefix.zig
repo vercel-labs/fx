@@ -372,12 +372,15 @@ fn hashEntry(start: u64, entry: TranscriptEntry) u64 {
         // An image's decoded bytes can be large and do not change how the
         // prompt renders; its identity and size do.
         .user_turn => |value| {
+            comptime std.debug.assert(@typeInfo(@TypeOf(value)).@"struct".field_names.len == 5);
+            comptime std.debug.assert(@typeInfo(@TypeOf(value.turn)).@"struct".field_names.len == 6);
             var hasher = std.hash.Wyhash.init(0);
             std.hash.autoHash(&hasher, value.id);
             std.hash.autoHash(&hasher, value.created_at_ms);
             std.hash.autoHash(&hasher, value.inline_hidden);
             std.hash.autoHashStrat(&hasher, value.turn.text, .Deep);
             std.hash.autoHashStrat(&hasher, value.turn.work_id, .Deep);
+            std.hash.autoHash(&hasher, value.turn.author);
             std.hash.autoHashStrat(&hasher, value.skill_tokens, .Deep);
             std.hash.autoHash(&hasher, value.turn.images.len);
             for (value.turn.images) |image| {
