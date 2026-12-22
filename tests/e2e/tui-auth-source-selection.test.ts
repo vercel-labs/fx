@@ -5639,8 +5639,10 @@ tmuxTest(
     await Bun.sleep(300);
     const cancelStarted = Date.now();
     await session.sendKeys("C-c");
-    const cancelledPane = await session.waitForText(
-      "What can fx do differently?",
+    // The cancel line asks the question while it still reads "▪ Cancelling…",
+    // so the wait names the settled line too.
+    const cancelledPane = await session.waitForAllText(
+      ["What can fx do differently?", "▪ Cancelled"],
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);

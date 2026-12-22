@@ -926,7 +926,8 @@ while :; do sleep 1; done
       await Bun.sleep(150);
       const cancelStartedAt = Date.now();
       await session.sendKeys("Escape");
-      const cancelledPane = await session.waitForAllText(["What can fx do differently?", `Cancelled ${pattern}`], TIMEOUT);
+      // The turn's line names the call too, so the wait names the call's own row.
+      const cancelledPane = await session.waitForAllText(["What can fx do differently?", `● Cancelled ${pattern}`], TIMEOUT);
       expect(Date.now() - cancelStartedAt).toBeLessThan(500);
       expect(readTrace(tracePath)).not.toContain(
         `event=after_tool_execution call_id=${callId}`,
