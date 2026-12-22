@@ -374,7 +374,17 @@ pub const context_update_tag = "fx-context-update";
 pub const skill_used_tag = "fx-skill-used";
 pub const project_rules_tag = "project-rules";
 pub const global_rules_tag = "global-rules";
-const carried_tags = [_][]const u8{ scoped_rules_tag, context_update_tag, skill_used_tag, project_rules_tag, global_rules_tag };
+pub const agent_mentions_tag = "agent_mentions";
+pub const user_steering_tag = "user_steering";
+const carried_tags = [_][]const u8{
+    scoped_rules_tag,
+    context_update_tag,
+    skill_used_tag,
+    project_rules_tag,
+    global_rules_tag,
+    agent_mentions_tag,
+    user_steering_tag,
+};
 /// What a carried tag starts with in text fx escaped.
 const escaped_open = "&lt;";
 

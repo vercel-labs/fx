@@ -700,6 +700,7 @@ fn append_steering_guidance(
         try within_turn_suffix.append(arena, .{
             .role = .user,
             .content = try framedMessage(arena, message.author, message.text),
+            .author = message.author,
             .input_id = message.input_id,
         });
         if (message.author == .child) subagent_reports.traceTaken(arena, .{}, message.text);
@@ -11653,6 +11654,7 @@ fn processQueuedPromptInner(
         else
             job.prompt,
         .human_prompt = isHumanPrompt(job),
+        .author = if (!job.delivery.isContinuation() and resumed_request) .user else job.author,
         .images = job.images,
         .effort_update = finalization.effort_update,
     };
@@ -13683,6 +13685,7 @@ fn processQueuedPromptLoop(
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
     const response_language_expectation = if (config.enforce_response_language and
         config.origin == .root and
+        job.author == .user and
         job.resumed.checkpoint == null)
         response_language.infer_expectation(job.prompt)
     else
@@ -14701,7 +14704,7 @@ fn processQueuedPromptLoop(
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
                         .agent_trace = lifecycle.agentTrace(),
-                        .starts_user_turn = step == 0 and config.origin == .root,
+                        .starts_user_turn = step == 0 and config.origin == .root and job.author == .user,
                         .retry_count = config.gateway_retry_count,
                         .provider_options = request_data.provider_options,
                         .max_output_tokens = request_data.max_output_tokens,
@@ -15080,7 +15083,7 @@ fn processQueuedPromptLoop(
             gateway_delivery.gate = .{ .context = &provider_admission, .may_send_fn = ProviderAdmission.mayDeliver, .withdraw_fn = ProviderAdmission.withdraw, .confirm_fn = ProviderAdmission.confirm };
             var model_request = agent_stream_provider.ModelRequest{
                 .observer = deps.observer,
-                .starts_user_turn = step == 0 and config.origin == .root,
+                .starts_user_turn = step == 0 and config.origin == .root and job.author == .user,
                 .credential = if (job.credential_source == .host_managed)
                     .host_managed
                 else

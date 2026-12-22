@@ -3193,7 +3193,7 @@ pub fn projectProviderReplay(
         if (replay.matches(source)) continue;
         if (projected == null) projected = try alloc.dupe(ChatMessage, messages);
         projected.?[index].provider_replay = null;
-        if (message.replay_fallback) |text| projected.?[index] = .{ .role = .user, .content = text, .context_origin = message.context_origin };
+        if (message.replay_fallback) |text| projected.?[index] = .{ .role = .user, .content = text, .author = message.author, .context_origin = message.context_origin };
     }
     return projected;
 }
