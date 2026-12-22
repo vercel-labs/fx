@@ -420,7 +420,7 @@ class ZigCacheTests(unittest.TestCase):
         # The check reads both jobs that restore a cache, so it cannot pass on none.
         self.assertIn("cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}\n", workflows[MACOS])
         self.assertIn("cache-key: macos-build-ReleaseSafe-baseline\n", workflows[MACOS])
-        self.assertEqual(4, len(SHARDS.findall(workflow_jobs(workflows[MACOS_FILL])["macos-unit"])))
+        self.assertEqual(2, len(SHARDS.findall(workflow_jobs(workflows[MACOS_FILL])["macos-unit"])))
 
     def test_a_macos_cache_job_that_builds_something_else_fails(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
@@ -428,10 +428,10 @@ class ZigCacheTests(unittest.TestCase):
         for old, new, key, job_name in (
             ("zig build -Doptimize=ReleaseSafe -Dcpu=baseline", "zig build -Doptimize=ReleaseSafe", "macos-build-ReleaseSafe-baseline", "macos-build"),
             ('-Doptimize=ReleaseSafe "${filters[@]}"', '-Doptimize=Debug "${filters[@]}"', unit, "macos-unit"),
-            ('filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"', 'filters "$UNIT_SHARD" 4', unit, "macos-unit"),
+            ('filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"', 'filters "$UNIT_SHARD" 2', unit, "macos-unit"),
             ('step="test"\n', 'step="test-fx"\n', unit, "macos-unit"),
-            ('          - shard: 3\n            label: "4/4"\n', "", unit, "macos-unit"),
-            ("      UNIT_SHARD_COUNT: ${{ strategy.job-total }}\n", "      UNIT_SHARD_COUNT: 4\n", unit, "macos-unit"),
+            ('          - shard: 1\n            label: "2/2"\n', "", unit, "macos-unit"),
+            ("      UNIT_SHARD_COUNT: ${{ strategy.job-total }}\n", "      UNIT_SHARD_COUNT: 2\n", unit, "macos-unit"),
         ):
             with self.subTest(new=new or f"no {old.strip()}"):
                 self.assertIn(old, workflows[MACOS_FILL])

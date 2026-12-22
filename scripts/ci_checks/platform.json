@@ -4,12 +4,24 @@
     "macos": {
       "covers": [
         "src/acp/input_watch.zig",
+        "src/builtins/tools.zig",
+        "src/core/agent/runtime/closer.zig",
+        "src/core/app/app_commands.zig",
+        "src/core/app/app_control_runtime.zig",
+        "src/core/app/app_entry_runtime.zig",
+        "src/core/app/app_lifecycle.zig",
+        "src/core/app/composer_clipboard.zig",
+        "src/core/app/trace_report.zig",
+        "src/core/auth/auth_runtime.zig",
         "src/core/auth/credentials.zig",
+        "src/core/auth/gemini_api_key.zig",
         "src/core/auth/google_session.zig",
         "src/core/auth/login_flow.zig",
         "src/core/auth/oauth_session.zig",
         "src/core/auth/pending_revocation.zig",
         "src/core/auth/store.zig",
+        "src/core/cli/cli_surface.zig",
+        "src/core/cli/decision_exit_fuzz.zig",
         "src/core/config/startup_state.zig",
         "src/core/execution/command_runner.zig",
         "src/core/execution/darwin_pidinfo.zig",
@@ -21,9 +33,11 @@
         "src/core/flight_recorder/test_support.zig",
         "src/core/gateway_endpoint/key_file.zig",
         "src/core/github/git_context.zig",
+        "src/core/hooks_host/exit_signals.zig",
         "src/core/hosts/host.zig",
         "src/core/hosts/native.zig",
         "src/core/hosts/native_keychain.zig",
+        "src/core/hosts/native_keychain_reply_tests.zig",
         "src/core/hosts/native_secret_store.zig",
         "src/core/hosts/url_opener.zig",
         "src/core/images/clipboard_read.zig",
@@ -31,6 +45,7 @@
         "src/core/images/image_commands.zig",
         "src/core/images/tool_image_display.zig",
         "src/core/indexer/bounded_read.zig",
+        "src/core/mcp_host/credentials.zig",
         "src/core/mcp_host/mcp_call_client.zig",
         "src/core/mcp_host/owner.zig",
         "src/core/mcp_host/verbs.zig",
@@ -38,7 +53,10 @@
         "src/core/permissions/direct_command.zig",
         "src/core/permissions/session_permission_state.zig",
         "src/core/rex_rename/gate.zig",
+        "src/core/rex_rename/rex_cli.zig",
         "src/core/rex_rule/gate.zig",
+        "src/core/rex_rule/rex_cli.zig",
+        "src/core/runner/vercel/credentials.zig",
         "src/core/runner/vercel/stream.zig",
         "src/core/session_manager/storage.zig",
         "src/core/shared/darwin_process_spawn.zig",
@@ -49,7 +67,11 @@
         "src/core/shared/os_errors.zig",
         "src/core/shared/pgso_inflate.zig",
         "src/core/shared/poll_once.zig",
+        "src/core/shared/process_group.zig",
+        "src/core/shared/select_watch.zig",
         "src/core/shared/self_exe.zig",
+        "src/core/shared/signal_disposition.zig",
+        "src/core/shared/terminal_env.zig",
         "src/core/shared/terminal_hangup.zig",
         "src/core/shared/termux.zig",
         "src/core/shared/test_pty.zig",
@@ -144,9 +166,6 @@
         "macos-e2e",
         "macos-store-lock"
       ],
-      "measure": {
-        "e2e": "tests/e2e/macos-platform-tests.json"
-      },
       "why": "macOS arm64 unit tests, build, platform E2E shards, and Keychain store lock driver."
     },
     "macos-sdk-native": {
@@ -165,12 +184,6 @@
       "jobs": [
         "macos-sdk-native"
       ],
-      "measure": {
-        "libfx": [
-          "npm run --prefix sdk test:node-napi"
-        ]
-      },
-      "seconds": 60,
       "why": "macOS arm64 native libfx Node-API addon build and load test."
     },
     "tsan": {

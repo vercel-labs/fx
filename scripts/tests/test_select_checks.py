@@ -416,11 +416,12 @@ class GroupTests(unittest.TestCase):
         by_name = {group.name: group for group in groups}
         self.assertIn("e2e", by_name)
         self.assertEqual(by_name["e2e"].jobs, ("e2e",))
-        self.assertEqual(by_name["macos"].measure, select_checks.Measure("e2e", "tests/e2e/macos-platform-tests.json"))
-        macos_files = select_checks.resolve_e2e_measure(select_checks.REPO_ROOT, by_name["macos"].measure.value)
-        self.assertIn("cli.test.ts", macos_files)
+        self.assertIsNone(by_name["macos"].measure)
+        self.assertIsNone(by_name["macos-sdk-native"].measure)
+        self.assertIn("src/core/hosts/native_keychain.zig", by_name["macos"].covers)
+        self.assertIn("src/core/shared/process_group.zig", by_name["macos"].covers)
         self.assertEqual(by_name["mcp-conformance"].measure.kind, "commands")
-        for libfx_group in ("sdk", "sdk-model", "macos-sdk-native"):
+        for libfx_group in ("sdk", "sdk-model"):
             self.assertEqual(by_name[libfx_group].measure.kind, "libfx")
             self.assertGreater(len(by_name[libfx_group].measure.value), 0)
         self.assertEqual(by_name["fuzz:acp_decode"].measure, select_checks.Measure("zig-test", "acp_decode"))
