@@ -2264,7 +2264,7 @@ test.skipIf(!tmuxAvailable())(
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane, tape } = await runStory(
       [
-        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 0 } }] },
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 120`, yield_time_ms: 0 } }] },
         { at: 1, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 } }] },
         { at: 2, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 } }] },
         { at: 3, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1", command: "null" } }] },
@@ -5180,4 +5180,265 @@ test.skipIf(!tmuxAvailable())(
     expect(frames.some((frame) => frame.some((line) => line.trimEnd() === "├ Read skills factory, how-to-work, map-first, profile, ste-english"))).toBe(true);
   },
   TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "cancelling mid-group then resuming keeps one tool group and does not duplicate step prose",
+  async () => {
+    for (const collapse of [false, true]) {
+      const root = createStoryRoot();
+      roots.push(root);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ auto_upgrade: false, collapse_tool_calls: collapse }),
+      );
+      const tcEvents = (id: string, command: string) => {
+        const input = JSON.stringify({ action: "run", command, yield_time_ms: 15_000 });
+        return [
+          { type: "tool-input-start", id, toolName: "shell" },
+          { type: "tool-input-delta", id, delta: input },
+          { type: "tool-input-end", id },
+          { type: "tool-call", toolCallId: id, toolName: "shell", input },
+        ];
+      };
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "t1", delta: "Mixed cancel." },
+          ...tcEvents("c1", "echo ok"),
+          ...tcEvents("c2", "false"),
+          ...tcEvents("c3", "sleep 8"),
+          TOOL_CALLS_FINISH,
+        ]),
+        fakeGatewayFinalText("done"),
+      ]);
+      gateways.push(gateway);
+
+      const env = { ...storyEnv(root, gateway), FX_PERMISSION_MODE: "yolo" };
+      const live = await TmuxSession.create({ cwd: root.workspace, env, width: 100, height: 30 });
+      sessions.push(live);
+      await live.waitForComposer(TIMEOUT);
+      await live.sendText("run mixed cancel");
+      await live.waitForText(collapse ? "✗ · 1 failed" : "Running sleep 8", TIMEOUT);
+      await live.sendInterruptEscapePair(TIMEOUT);
+      await live.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const liveScrollback = await live.captureFullScrollback();
+      const groupAndCancelLines = (text: string) =>
+        paneLines(text).filter((line) => /^[●├└▪] /.test(line));
+      const liveRows = groupAndCancelLines(liveScrollback);
+      const expectedRows = collapse
+        ? ["● Ran commands ✗ · 1 failed · 1 cancelled", "▪ Cancelled · What can fx do differently?"]
+        : [
+            "● Ran commands ✗ · 1 failed · 1 cancelled",
+            "├ Ran echo ok",
+            "├ Exited 1 false",
+            "└ Cancelled sleep 8",
+            "▪ Cancelled · What can fx do differently?",
+          ];
+      expect(liveRows).toEqual(expectedRows);
+      expect(liveScrollback.split("Mixed cancel.").length - 1).toBe(1);
+
+      await live.sendText("/quit");
+      expect(await live.waitForSessionEnd(10_000)).toBe(true);
+      await live.kill();
+      sessions.splice(sessions.indexOf(live), 1);
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env,
+        width: 100,
+        height: 30,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const resumedScrollback = await resumed.captureFullScrollback();
+      expect(groupAndCancelLines(resumedScrollback)).toEqual(expectedRows);
+      expect(resumedScrollback.split("Mixed cancel.").length - 1).toBe(1);
+      await resumed.sendKeys("C-o");
+      await resumed.waitForText("esc close", TIMEOUT);
+      const resumedFull = await resumed.capturePane();
+      expect(resumedFull.split("Mixed cancel.").length - 1).toBe(1);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "cancelling before all calls run keeps every cancelled and queued row on resume across compact, collapsed, and Ctrl+O views without sending fake tool results",
+  async () => {
+    const tcEvents = (id: string, command: string) => {
+      const input = JSON.stringify({ action: "run", command, yield_time_ms: 15_000 });
+      return [
+        { type: "tool-input-start", id, toolName: "shell" },
+        { type: "tool-input-delta", id, delta: input },
+        { type: "tool-input-end", id },
+        { type: "tool-call", toolCallId: id, toolName: "shell", input },
+      ];
+    };
+    const groupAndCancelLines = (text: string) =>
+      paneLines(text).filter((line) => /^[●├└▪] /.test(line));
+
+    const cases = [
+      {
+        name: "cancel before any call completes (expanded)",
+        collapse: false,
+        permissionMode: "yolo",
+        prose: "Early cancel.",
+        calls: [
+          { id: "p1_c1", command: "sleep 8" },
+          { id: "p1_c2", command: "sleep 9" },
+          { id: "p1_c3", command: "sleep 10" },
+        ],
+        waitFor: "Running sleep 8",
+        cancelBySingleEsc: false,
+        expectRows: [
+          "● 3 tool calls · 3 commands · 3 cancelled",
+          "├ Cancelled sleep 8",
+          "├ Cancelled sleep 9",
+          "└ Cancelled sleep 10",
+          "▪ Cancelled · What can fx do differently?",
+        ],
+        expectCtrlO: ["sleep 8", "sleep 9", "sleep 10"],
+        forbiddenModelIds: ["p1_c2", "p1_c3"],
+      },
+      {
+        name: "cancel mid-group with queued sibling (expanded)",
+        collapse: false,
+        permissionMode: "yolo",
+        prose: "Mid cancel.",
+        calls: [
+          { id: "p2_c1", command: "echo ok" },
+          { id: "p2_c2", command: "sleep 8" },
+          { id: "p2_c3", command: "sleep 9" },
+        ],
+        waitFor: "Running sleep 8",
+        cancelBySingleEsc: false,
+        expectRows: [
+          "● Ran a command ✓ · 2 cancelled",
+          "├ Ran echo ok",
+          "├ Cancelled sleep 8",
+          "└ Cancelled sleep 9",
+          "▪ Cancelled · What can fx do differently?",
+        ],
+        expectCtrlO: ["echo ok", "sleep 8", "sleep 9"],
+        forbiddenModelIds: ["p2_c3"],
+      },
+      {
+        name: "cancel mid-group with queued sibling (collapsed)",
+        collapse: true,
+        permissionMode: "yolo",
+        prose: "Mid collapsed cancel.",
+        calls: [
+          { id: "p2c_c1", command: "echo ok" },
+          { id: "p2c_c2", command: "sleep 8" },
+          { id: "p2c_c3", command: "sleep 9" },
+        ],
+        waitFor: "Running",
+        cancelBySingleEsc: false,
+        expectRows: [
+          "● Ran a command ✓ · 2 cancelled",
+          "▪ Cancelled · What can fx do differently?",
+        ],
+        expectCtrlO: ["echo ok", "sleep 8", "sleep 9"],
+        forbiddenModelIds: ["p2c_c3"],
+      },
+      {
+        name: "cancel during approval prompt",
+        collapse: false,
+        permissionMode: "ask",
+        prose: "Approval cancel.",
+        calls: [
+          { id: "p5_c1", command: "echo approved" },
+          { id: "p5_c2", command: "echo pending" },
+          { id: "p5_c3", command: "sleep 8" },
+        ],
+        waitFor: "echo approved",
+        cancelBySingleEsc: true,
+        expectRows: [
+          "● 3 tool calls · 3 commands · 3 cancelled",
+          "├ Cancelled echo approved",
+          "├ Cancelled echo pending",
+          "└ Cancelled sleep 8",
+          "▪ Cancelled · What can fx do differently?",
+        ],
+        expectCtrlO: ["echo approved", "echo pending", "sleep 8"],
+        forbiddenModelIds: ["p5_c2", "p5_c3"],
+      },
+    ];
+
+    for (const c of cases) {
+      const root = createStoryRoot();
+      roots.push(root);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ auto_upgrade: false, collapse_tool_calls: c.collapse }),
+      );
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          { type: "text-delta", id: "t1", delta: c.prose },
+          ...c.calls.flatMap((call) => tcEvents(call.id, call.command)),
+          TOOL_CALLS_FINISH,
+        ]),
+        fakeGatewayFinalText("FOLLOWUP_OK"),
+      ]);
+      gateways.push(gateway);
+
+      const env = { ...storyEnv(root, gateway), FX_PERMISSION_MODE: c.permissionMode };
+      const live = await TmuxSession.create({ cwd: root.workspace, env, width: 100, height: 32 });
+      sessions.push(live);
+      await live.waitForComposer(TIMEOUT);
+      await live.sendText(`run ${c.name}`);
+      await live.waitForText(c.waitFor, TIMEOUT);
+      if (c.cancelBySingleEsc) {
+        await live.waitForPane((pane) => pane.includes("Allow") || pane.includes("allow") || pane.includes("esc"), TIMEOUT);
+        await live.sendKeys("Escape");
+      } else {
+        await live.sendInterruptEscapePair(TIMEOUT);
+      }
+      await live.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const liveScrollback = await live.captureFullScrollback();
+      const liveRows = groupAndCancelLines(liveScrollback);
+      if (c.expectRows) {
+        expect(liveRows).toEqual(c.expectRows);
+      }
+      expect(liveScrollback.split(c.prose).length - 1).toBe(1);
+
+      await live.sendText("/quit");
+      expect(await live.waitForSessionEnd(10_000)).toBe(true);
+      await live.kill();
+      sessions.splice(sessions.indexOf(live), 1);
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env,
+        width: 100,
+        height: 32,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText("▪ Cancelled · What can fx do differently?", TIMEOUT);
+      const resumedScrollback = await resumed.captureFullScrollback();
+      expect(groupAndCancelLines(resumedScrollback)).toEqual(liveRows);
+      expect(resumedScrollback.split(c.prose).length - 1).toBe(1);
+
+      await resumed.sendKeys("C-o");
+      await resumed.waitForText("esc close", TIMEOUT);
+      const resumedFull = await resumed.capturePane();
+      expect(resumedFull.split(c.prose).length - 1).toBe(1);
+      for (const token of c.expectCtrlO) {
+        expect(resumedFull).toContain(token);
+      }
+      await resumed.sendKeys("Escape");
+      await resumed.waitForComposer(TIMEOUT);
+
+      // Follow-up turn must succeed with valid model context (no fake tool results for queued siblings).
+      await resumed.sendText("continue now");
+      await resumed.waitForText("FOLLOWUP_OK", TIMEOUT);
+      const followupBody = gateway.requests[gateway.requests.length - 1]?.body ?? "";
+      for (const forbiddenId of c.forbiddenModelIds) {
+        expect(followupBody).not.toContain(forbiddenId);
+      }
+    }
+  },
+  TIMEOUT * 4,
 );

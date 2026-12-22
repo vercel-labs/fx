@@ -565,9 +565,9 @@ pub fn readByRangeManaged(
     defer alloc.free(text);
     const start = if (start_byte == 0) 0 else @min(start_byte - 1, text.len);
     const requested = @min(if (byte_count == 0) read_default_bytes else byte_count, read_max_bytes);
-    const end = @min(text.len, start + requested);
+    const end = @min(text.len, start +| requested);
     const safe_start = text_utils.utf8ForwardBoundary(text, start);
-    const safe_end = text_utils.utf8BackwardBoundary(text, end);
+    const safe_end = @max(safe_start, text_utils.utf8BackwardBoundary(text, end));
     return fmt_rt.allocPrint(
         alloc,
         "<tool_result handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}\n</tool_result>",
@@ -2048,4 +2048,63 @@ test "stored result query discloses match-count and byte-limit caps" {
         try std.testing.expect(std.mem.find(u8, zero_room, "(no matches)") == null);
         try std.testing.expect(std.mem.find(u8, zero_room, "stopped at 65536-byte limit after 0 matches; more output omitted") != null);
     }
+}
+
+test "readByRangeManaged returns empty valid UTF-8 range inside a multibyte codepoint" {
+    const alloc = std.testing.allocator;
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+
+    const handle = try storeLargeResultManaged(alloc, &capability, "call/utf8", "read_file", "a\xf0\x9f\x98\x80b");
+    defer alloc.free(handle);
+
+    const expected_empty_mid = try fmt_rt.allocPrint(
+        alloc,
+        "<tool_result handle=\"{s}\" start_byte=\"6\" end_byte=\"5\" total_bytes=\"6\">\n\n</tool_result>",
+        .{handle},
+    );
+    defer alloc.free(expected_empty_mid);
+    const expected_empty_lead = try fmt_rt.allocPrint(
+        alloc,
+        "<tool_result handle=\"{s}\" start_byte=\"2\" end_byte=\"1\" total_bytes=\"6\">\n\n</tool_result>",
+        .{handle},
+    );
+    defer alloc.free(expected_empty_lead);
+
+    const cases = [_]struct { start: usize, count: usize, expected: []const u8 }{
+        .{ .start = 3, .count = 1, .expected = expected_empty_mid },
+        .{ .start = 2, .count = 2, .expected = expected_empty_lead },
+        .{ .start = 3, .count = 2, .expected = expected_empty_mid },
+    };
+    for (cases) |c| {
+        const page = try readByRangeManaged(alloc, &capability, handle, c.start, c.count);
+        defer alloc.free(page);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(page));
+        try std.testing.expectEqualStrings(c.expected, page);
+    }
+
+    const next_page = try readByRangeManaged(alloc, &capability, handle, 6, 1);
+    defer alloc.free(next_page);
+    const expected_next = try fmt_rt.allocPrint(
+        alloc,
+        "<tool_result handle=\"{s}\" start_byte=\"6\" end_byte=\"6\" total_bytes=\"6\">\nb\n</tool_result>",
+        .{handle},
+    );
+    defer alloc.free(expected_next);
+    try std.testing.expectEqualStrings(expected_next, next_page);
+
+    const cont_handle = try storeLargeResultManaged(alloc, &capability, "call/cont", "read_file", "\x80\x80\x80");
+    defer alloc.free(cont_handle);
+    const cont_page = try readByRangeManaged(alloc, &capability, cont_handle, 1, 1);
+    defer alloc.free(cont_page);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cont_page));
+    const expected_cont = try fmt_rt.allocPrint(
+        alloc,
+        "<tool_result handle=\"{s}\" start_byte=\"4\" end_byte=\"3\" total_bytes=\"3\">\n\n</tool_result>",
+        .{cont_handle},
+    );
+    defer alloc.free(expected_cont);
+    try std.testing.expectEqualStrings(expected_cont, cont_page);
 }

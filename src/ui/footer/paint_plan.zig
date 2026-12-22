@@ -1072,6 +1072,8 @@ pub fn composeFooterFrame(
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.folder_question_hint_variants)
     else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.selection_failure == .open_elsewhere)
         try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.busy_row_hint_variants)
+    else if (input.show_picker and input.picker_kind == .sessions and ctx.session_menu.showsLoadingEnterHint())
+        try input_presentation.composeVariantHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending, &resume_menu_presentation.loading_enter_hint_variants)
     else if (input.show_picker and input.picker_kind == .sessions)
         try input_presentation.composeResumeMenuHintRow(alloc, shell.layout.cols, ctx.ctrl_c_pending)
     else if (input.show_picker and input.picker_kind == .fork and ctx.fork_menu.question != null)
@@ -1115,8 +1117,9 @@ pub fn composeFooterFrame(
     // The frame takes the row when it is pushed and leaves it empty, so this frees it only on an error before that.
     defer hint_row.deinit(alloc);
     frame.danger_status_visible = danger_status_visible;
-    // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits.
-    const keep_hint_row = approval_active or ctx.ctrl_c_pending;
+    // An approval's keys and a pending Ctrl+C's quit cue keep their row: a note that has no room beside them waits,
+    // unless `status_note_replaces_hint` is set (e.g. while orphan control-string discard is ignoring plain keys, R3.8).
+    const keep_hint_row = (approval_active and !ctx.status_note_replaces_hint) or ctx.ctrl_c_pending;
     if (!hint_row_is_status_line) try input_presentation.addStatusNote(alloc, &hint_row, ctx, shell.layout.cols, keep_hint_row);
     try pushFooterBandRow(alloc, &frame, plan, rows.hint, &hint_row);
 
@@ -1580,6 +1583,39 @@ test "transcript viewer footer shows the status note beside its keys" {
         shell.layout.cols,
         "  press ctrl+c again to exit",
     );
+
+    // Resizing an approval surface from 80 to 60 columns while orphan discard
+    // is active keeps the full recovery hint visible on every redraw (R3.8).
+    const hint_text = "Ignoring terminal data. Press an arrow key to continue.";
+    const approval_request = @import("../../core/permissions/permission_request.zig").PermissionRequest{
+        .id = 1,
+        .label = "echo hi",
+        .command = "echo hi",
+    };
+    const approval_proj = @import("../../core/permissions/approval_prompt.zig").Projection{
+        .request = approval_request,
+        .choice_index = 0,
+        .amendment_choice = null,
+        .allow_draft = "",
+        .allow_draft_cursor = 0,
+        .deny_draft = "",
+        .deny_draft_cursor = 0,
+        .review = null,
+    };
+    var approval_input = planner_input;
+    approval_input.ctx = testContext(&input);
+    approval_input.allocated_rows = 6;
+    approval_input.approval = approval_proj;
+    approval_input.ctx.status_note = hint_text;
+    approval_input.ctx.status_note_warns = false;
+    approval_input.ctx.status_note_replaces_hint = true;
+    for ([_]u16{ 80, 60 }) |cols| {
+        shell.layout.cols = cols;
+        const resized_plan = planFooterPaint(&shell, approval_input);
+        var resized_frame = try composeFooterFrame(alloc, &shell, approval_input, resized_plan.paint);
+        defer resized_frame.deinit(alloc);
+        try expectFrameRowContains(&resized_frame, resized_plan.paint.footer.hint, cols, hint_text);
+    }
 }
 
 test "transcript viewer footer says when older history could not load or is damaged" {
@@ -2754,5 +2790,103 @@ test "footer paint plan composes a 2000-model menu search under budget" {
     if (elapsed_ms >= 100) {
         std.debug.print("composeFooterFrame took {d} ms for 2000 models\n", .{elapsed_ms});
         return error.TestExpectedLessThanBudget;
+    }
+}
+
+test "session picker loading-enter hint fits 40 to 120 cols and clears as soon as the list is ready (R3.8)" {
+    const alloc = std.testing.allocator;
+    const display_width = @import("../../core/shared/display_width.zig");
+    const SessionSummary = std.meta.Elem(@FieldType(render_input.SessionMenuProjection, "summaries"));
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+
+    const Case = struct { cols: u16, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .cols = 40, .expected = "loading… enter when listed  esc close" },
+        .{ .cols = 60, .expected = "loading sessions… enter when the list appears  esc close" },
+        .{ .cols = 80, .expected = "loading sessions… press enter when the list appears     esc close" },
+        .{ .cols = 100, .expected = "loading sessions… press enter when the list appears     esc close" },
+        .{ .cols = 120, .expected = "loading sessions… press enter when the list appears     esc close" },
+    };
+
+    const summary = SessionSummary{
+        .id = @constCast("s-1"),
+        .workspace_root = @constCast("/Users/example/project"),
+        .title = @constCast("first turn"),
+        .created_at_ms = 1,
+        .updated_at_ms = 1,
+        .conversation_language = .{},
+        .history_len = 1,
+    };
+    const summaries = [_]SessionSummary{summary};
+
+    for (cases) |case| {
+        var shell = TranscriptRuntime{
+            .layout = .{
+                .rows = 24,
+                .cols = case.cols,
+                .content_bottom = 20,
+                .divider_top_row = 21,
+                .input_row = 22,
+                .divider_bottom_row = 23,
+                .hint_row = 24,
+            },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+            .cursor_row = 20,
+            .cursor_col = 1,
+        };
+        defer shell.deinit(alloc);
+
+        // Before Enter while loading: standard picker hints stay unchanged.
+        var ctx = testContext(&input);
+        ctx.session_menu = .{
+            .active = true,
+            .load_state = .loading,
+            .enter_while_loading = false,
+        };
+        const loading_rows = resume_menu_presentation.menuRowCount(ctx.session_menu, case.cols, resume_menu_presentation.max_inline_rows);
+        var planner_input: FooterPlannerInput = .{
+            .active_label = null,
+            .ctx = ctx,
+            .place_mid_line_active = false,
+            .input_extra = 0,
+            .input_visible = true,
+            .picker_rows = loading_rows,
+            .footer_extra_rows = loading_rows + 1,
+            .banner_active = false,
+            .show_picker = true,
+            .picker_kind = .sessions,
+            .picker_items = &.{},
+            .picker_loading = true,
+            .picker_failed = false,
+        };
+        const before_plan = planFooterPaint(&shell, planner_input);
+        var before_frame = try composeFooterFrame(alloc, &shell, planner_input, before_plan.paint);
+        defer before_frame.deinit(alloc);
+        const before_hint = before_frame.rows.items[before_frame.rows.items.len - 1].text.items;
+        try std.testing.expect(std.mem.find(u8, before_hint, "loading") == null);
+
+        // After Enter while loading: full width-matched hint with zero truncation.
+        planner_input.ctx.session_menu.enter_while_loading = true;
+        const loading_plan = planFooterPaint(&shell, planner_input);
+        var loading_frame = try composeFooterFrame(alloc, &shell, planner_input, loading_plan.paint);
+        defer loading_frame.deinit(alloc);
+        try expectFrameRowTextTrimmed(&loading_frame, shell.layout.hint_row, case.cols, case.expected);
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(loading_frame.rows.items[loading_frame.rows.items.len - 1].text.items) <= case.cols);
+
+        // The moment the list becomes ready with rows, normal picker hints return immediately.
+        planner_input.ctx.session_menu.load_state = .ready;
+        planner_input.ctx.session_menu.summaries = &summaries;
+        planner_input.picker_loading = false;
+        const ready_rows = resume_menu_presentation.menuRowCount(planner_input.ctx.session_menu, case.cols, resume_menu_presentation.max_inline_rows);
+        planner_input.picker_rows = ready_rows;
+        planner_input.footer_extra_rows = ready_rows + 1;
+        const ready_plan = planFooterPaint(&shell, planner_input);
+        var ready_frame = try composeFooterFrame(alloc, &shell, planner_input, ready_plan.paint);
+        defer ready_frame.deinit(alloc);
+        const ready_hint = ready_frame.rows.items[ready_frame.rows.items.len - 1].text.items;
+        try std.testing.expect(std.mem.find(u8, ready_hint, "loading") == null);
+        try std.testing.expect(std.mem.find(u8, ready_hint, "enter") != null);
     }
 }

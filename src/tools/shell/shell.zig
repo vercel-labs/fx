@@ -528,10 +528,18 @@ fn boundedYieldTime(action: Action, requested_ms: u32) u32 {
     };
 }
 
-fn effective_interact_yield_time(has_input: bool, requested_ms: u32) u32 {
+fn effective_interact_yield_time(
+    backend: managed_contract.Backend,
+    has_input: bool,
+    requested_ms: u32,
+) u32 {
     if (!has_input) {
+        const floor_ms: u32 = switch (backend) {
+            .captured => managed_contract.min_captured_interact_yield_time_ms,
+            .tty => managed_contract.default_wait_ceiling_ms,
+        };
         return @min(
-            @max(requested_ms, managed_contract.default_wait_ceiling_ms),
+            @max(requested_ms, floor_ms),
             managed_contract.max_wait_ceiling_ms,
         );
     }
@@ -1848,7 +1856,6 @@ fn callInteract(
         .ended_with_owner => return terminalEndedWithOwner(ctx, session_id),
     }
     const chars = input.chars orelse "";
-    const yield_time_ms = effective_interact_yield_time(chars.len != 0, input.yield_time_ms);
     if (runtime.isTombstone(session_id)) {
         if (chars.len != 0) return runtimeFailure(ctx, error.ExecutionTerminal);
         if (runtime.retainedTerminalSnapshot(ctx.allocator, session_id) catch |err|
@@ -1859,10 +1866,19 @@ fn callInteract(
             return finishPrepared(ctx, runtime, &prepared, .command);
         }
     }
-    if (runtime.backendFor(session_id) == .tty) {
-        return callTtyInteract(ctx, input, yield_time_ms);
+    const backend = runtime.backendFor(session_id);
+    if (backend == .tty) {
+        return callTtyInteract(ctx, input, effective_interact_yield_time(.tty, chars.len != 0, input.yield_time_ms));
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
+    const yield_time_ms = effective_interact_yield_time(.captured, false, input.yield_time_ms);
+    if (backend == .captured and yield_time_ms > input.yield_time_ms) {
+        debug_trace.logf(
+            "shell",
+            "shell interact yield floored requested_ms={d} effective_ms={d}",
+            .{ input.yield_time_ms, yield_time_ms },
+        );
+    }
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
@@ -2799,7 +2815,7 @@ fn finishPreparedWithAccepted(
     prepared: *managed_execution.PreparedSnapshot,
     accepted_bytes: u32,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    var body = formatSnapshotWithLimit(
+    const formatted = formatSnapshotWithLimitTracked(
         ctx.allocator,
         prepared.snapshot,
         accepted_bytes,
@@ -2812,6 +2828,7 @@ fn finishPreparedWithAccepted(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
+    var body = formatted.body;
     errdefer ctx.allocator.free(body);
     const steering_yield = try noteSteeringYield(ctx, runtime, prepared, body, false);
     body = steering_yield.body;
@@ -2823,6 +2840,9 @@ fn finishPreparedWithAccepted(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
+    if ((prepared.snapshot.state == .running or prepared.snapshot.output_file == null) and formatted.inexact) {
+        runtime.markOutputTruncated(prepared.snapshot.execution_id);
+    }
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch
         return runtimeFailure(ctx, error.ResultCommitFailed);
     if (steering_yield.yielded) tool_dispatch.reportYieldedForSteering(ctx);
@@ -2930,7 +2950,7 @@ fn finishPrepared(
         runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
         return error.TerminalHungUp;
     }
-    var body = formatSnapshotWithLimit(
+    const formatted = formatSnapshotWithLimitTracked(
         ctx.allocator,
         prepared.snapshot,
         null,
@@ -2943,6 +2963,7 @@ fn finishPrepared(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result is unavailable") };
     };
+    var body = formatted.body;
     errdefer ctx.allocator.free(body);
     var yielded_for_steering = false;
     switch (action) {
@@ -2963,6 +2984,9 @@ fn finishPrepared(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return runtimeFailure(ctx, err);
     };
+    if ((prepared.snapshot.state == .running or prepared.snapshot.output_file == null) and formatted.inexact) {
+        runtime.markOutputTruncated(prepared.snapshot.execution_id);
+    }
     handoffPreparedDelivery(ctx, runtime, prepared.reservation_id) catch {
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result commit failed") };
     };
@@ -3116,12 +3140,31 @@ fn formatSnapshot(
     );
 }
 
+const FormattedSnapshot = struct {
+    body: []u8,
+    inexact: bool,
+};
+
+const ModelSafeSnapshot = struct {
+    body: []u8,
+    escaped: bool,
+};
+
 fn formatSnapshotWithLimit(
     alloc: Allocator,
     snapshot: managed_execution.Snapshot,
     accepted_bytes: ?u32,
     max_bytes: usize,
 ) ![]u8 {
+    return (try formatSnapshotWithLimitTracked(alloc, snapshot, accepted_bytes, max_bytes)).body;
+}
+
+fn formatSnapshotWithLimitTracked(
+    alloc: Allocator,
+    snapshot: managed_execution.Snapshot,
+    accepted_bytes: ?u32,
+    max_bytes: usize,
+) !FormattedSnapshot {
     const inline_max_bytes = tool_result_limits.effectiveInlineCap(max_bytes, .unsized_external);
     if (try formatModelSafeSnapshotRaw(
         alloc,
@@ -3131,8 +3174,13 @@ fn formatSnapshotWithLimit(
         snapshot.output_truncated,
         inline_max_bytes,
     )) |full| {
-        if (full.len <= inline_max_bytes) return full;
-        alloc.free(full);
+        if (full.body.len <= inline_max_bytes) {
+            return .{
+                .body = full.body,
+                .inexact = full.escaped or snapshot.output_truncated or snapshot.output_incomplete,
+            };
+        }
+        alloc.free(full.body);
     }
 
     var minimum: usize = 0;
@@ -3165,25 +3213,28 @@ fn formatSnapshotWithLimit(
             maximum = content_budget - 1;
             continue;
         };
-        if (candidate.len <= inline_max_bytes) {
+        if (candidate.body.len <= inline_max_bytes) {
             if (best) |value| alloc.free(value);
-            best = candidate;
+            best = candidate.body;
             minimum = content_budget + 1;
         } else {
-            alloc.free(candidate);
+            alloc.free(candidate.body);
             if (content_budget == 0) break;
             maximum = content_budget - 1;
         }
     }
-    if (best) |value| return value;
-    return formatSnapshotRaw(
-        alloc,
-        snapshot,
-        accepted_bytes,
-        "",
-        true,
-        false,
-    );
+    if (best) |value| return .{ .body = value, .inexact = true };
+    return .{
+        .body = try formatSnapshotRaw(
+            alloc,
+            snapshot,
+            accepted_bytes,
+            "",
+            true,
+            false,
+        ),
+        .inexact = true,
+    };
 }
 
 fn formatModelSafeSnapshotRaw(
@@ -3193,16 +3244,19 @@ fn formatModelSafeSnapshotRaw(
     output_delta: []const u8,
     output_truncated: bool,
     max_encoded_bytes: usize,
-) !?[]u8 {
+) !?ModelSafeSnapshot {
     if (text_utils.isModelSafeText(output_delta)) {
-        return try formatSnapshotRaw(
-            alloc,
-            snapshot,
-            accepted_bytes,
-            output_delta,
-            output_truncated,
-            false,
-        );
+        return .{
+            .body = try formatSnapshotRaw(
+                alloc,
+                snapshot,
+                accepted_bytes,
+                output_delta,
+                output_truncated,
+                false,
+            ),
+            .escaped = false,
+        };
     }
     var encoded = try text_utils.encodeTerminalSafe(
         alloc,
@@ -3211,14 +3265,17 @@ fn formatModelSafeSnapshotRaw(
     );
     defer encoded.deinit(alloc);
     if (encoded.truncated) return null;
-    return try formatSnapshotRaw(
-        alloc,
-        snapshot,
-        accepted_bytes,
-        encoded.bytes,
-        output_truncated,
-        true,
-    );
+    return .{
+        .body = try formatSnapshotRaw(
+            alloc,
+            snapshot,
+            accepted_bytes,
+            encoded.bytes,
+            output_truncated,
+            true,
+        ),
+        .escaped = true,
+    };
 }
 
 // zsh parses a whole command before it runs any of it. bash, sh, and dash
@@ -3318,7 +3375,8 @@ fn hasUsageBannerOutput(output: []const u8) bool {
 /// `captured` and `process`, such as a command that ran on a terminal.
 /// `output_terminal_safe` marks output whose unsafe bytes were written as
 /// escapes (`escaped`). `full_output_handle` comes only when `output_delta`
-/// is not the exact output: cut off, incomplete, or escaped. A running
+/// is not the exact output: cut off, incomplete, or escaped, or when an
+/// earlier running snapshot was not exact. A running
 /// captured command also says how long it has run (`running_ms`) and printed
 /// nothing (`quiet_ms`), and once that quiet time reaches the limit,
 /// `quiet_notice` asks the model to check it
@@ -3364,7 +3422,7 @@ fn formatSnapshotRaw(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const retained = snapshot.retained;
-    const output_exact = !(output_truncated or snapshot.output_incomplete or escaped);
+    const output_exact = !(output_truncated or snapshot.output_incomplete or escaped or snapshot.prior_output_truncated);
     try std.json.Stringify.value(.{
         .session_id = if (retained) snapshot.execution_id else null,
         .state = snapshotStateName(snapshot.state),
@@ -4776,24 +4834,50 @@ test "a command returned for steering tells the model it still runs" {
 
 test "shell interaction wait bounds empty observations without delaying writes" {
     const cases = [_]struct {
+        backend: managed_contract.Backend,
         has_input: bool,
         requested_ms: u32,
         expected_ms: u32,
     }{
-        .{ .has_input = false, .requested_ms = 0, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 1_000, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 5_000, .expected_ms = 5_000 },
-        .{ .has_input = false, .requested_ms = 45_000, .expected_ms = 45_000 },
-        .{ .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
-        .{ .has_input = true, .requested_ms = 0, .expected_ms = 0 },
-        .{ .has_input = true, .requested_ms = 1_000, .expected_ms = 1_000 },
-        .{ .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
-        .{ .has_input = true, .requested_ms = 300_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 0, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 200, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 1_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 45_000, .expected_ms = 45_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 0, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 200, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 5_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 29_999, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 0, .expected_ms = 0 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 200, .expected_ms = 200 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 1_000, .expected_ms = 1_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 300_000, .expected_ms = 30_000 },
+        .{ .backend = .tty, .has_input = true, .requested_ms = 999_999, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 0, .expected_ms = 0 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 200, .expected_ms = 200 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 5_000, .expected_ms = 5_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 29_999, .expected_ms = 29_999 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 30_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 60_000, .expected_ms = 30_000 },
+        .{ .backend = .captured, .has_input = true, .requested_ms = 999_999, .expected_ms = 30_000 },
     };
     for (cases) |case| {
         try std.testing.expectEqual(
             case.expected_ms,
-            effective_interact_yield_time(case.has_input, case.requested_ms),
+            effective_interact_yield_time(case.backend, case.has_input, case.requested_ms),
         );
     }
 
@@ -5573,6 +5657,341 @@ test "each observation of a running command carries a handle only when its own d
     try expectReplayHandle(testReplaySnapshot(completed, "second\n", false, false, test_replay_handle), null);
     try expectReplayHandle(testReplaySnapshot(running, "first\xff\n", false, false, test_replay_handle), test_replay_handle);
     try expectReplayHandle(testReplaySnapshot(completed, "second\n", true, false, test_replay_handle), test_replay_handle);
+}
+
+test "ended captured shell emits full_output_handle after JSON-truncated running snapshot" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cwd = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(cwd);
+
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    const ready_prefix = "ready\n";
+    const burst_len: usize = 20 * 1024 + 1;
+    const Progress = struct {
+        seen: std.atomic.Value(usize) = .init(0),
+        ready: std.Io.Event = .unset,
+        burst: std.Io.Event = .unset,
+
+        fn onChunk(
+            raw: *anyopaque,
+            _: ?types.ToolLifecycleId,
+            _: command_contract.CommandOutputStream,
+            chunk: []const u8,
+        ) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const total = self.seen.fetchAdd(chunk.len, .acq_rel) + chunk.len;
+            if (total >= ready_prefix.len) self.ready.set(io_mod.getIo());
+            if (total >= ready_prefix.len + burst_len) self.burst.set(io_mod.getIo());
+        }
+    };
+    var progress: Progress = .{};
+
+    const command = "mkfifo go gate && printf 'ready\\n' && { read -r _ < go || true; } && dd if=/dev/zero bs=1024 count=20 2>/dev/null | tr '\\0' 'x' && printf '\\n' && { read -r _ < gate || true; } && printf 'done\\n'";
+    const command_ctx = command_admission.CommandContext{
+        .command = command,
+        .resolved_cwd = cwd,
+        .target_os = builtin.target.os.tag,
+        .environment = .legacy,
+    };
+    const execution_id = "trunc-running-captured";
+    var started = try runtime.startCaptured(alloc, .{
+        .execution_id = execution_id,
+        .command = command_ctx.command,
+        .cwd = command_ctx.resolved_cwd,
+        .environment = command_ctx.environment,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(command_ctx),
+            .source = .yolo,
+        } },
+        .max_output_bytes = 64 * 1024,
+        .timeout_ms = 30_000,
+        .command_artifact_dir = null,
+        .output_chunk_ctx = &progress,
+        .on_output_chunk = Progress.onChunk,
+        .yield_time_ms = 0,
+    });
+    defer started.deinit(alloc);
+    try progress.ready.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
+    var started_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &started, .run);
+    defer started_res.deinit(alloc);
+    try std.testing.expect(started_res == .success);
+
+    {
+        var go_file = try tmp.dir.openFile(zio, "go", .{ .mode = .write_only });
+        go_file.close(zio);
+    }
+    try progress.burst.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
+
+    var mid = try runtime.wait(alloc, execution_id, 0, null);
+    defer mid.deinit(alloc);
+    var mid_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &mid, .command);
+    defer mid_res.deinit(alloc);
+    try std.testing.expect(mid_res == .success);
+    var mid_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mid_res.success, .{});
+    defer mid_parsed.deinit();
+    const mid_obj = mid_parsed.value.object;
+    try std.testing.expectEqualStrings("running", mid_obj.get("state").?.string);
+    try std.testing.expect(mid_obj.get("output_truncated").?.bool);
+    try std.testing.expect(mid_obj.get("full_output_handle") == null);
+
+    {
+        var gate_file = try tmp.dir.openFile(zio, "gate", .{ .mode = .write_only });
+        gate_file.close(zio);
+    }
+
+    var done = try runtime.wait(alloc, execution_id, 5_000, null);
+    defer done.deinit(alloc);
+    var done_res = try finishPrepared(.{ .allocator = alloc }, &runtime, &done, .command);
+    defer done_res.deinit(alloc);
+    try std.testing.expect(done_res == .success);
+    var done_parsed = try std.json.parseFromSlice(std.json.Value, alloc, done_res.success, .{});
+    defer done_parsed.deinit();
+    const done_obj = done_parsed.value.object;
+    try std.testing.expectEqualStrings("completed", done_obj.get("state").?.string);
+    try std.testing.expectEqual(@as(i64, 0), done_obj.get("exit_code").?.integer);
+    try std.testing.expect(done_obj.get("output_truncated") == null);
+    try std.testing.expect(std.mem.find(u8, done_obj.get("output_delta").?.string, "done\n") != null);
+    const handle = done_obj.get("full_output_handle") orelse return error.TestExpectedEqual;
+    try std.testing.expect(handle == .string and handle.string.len > 0);
+}
+
+test "ended TTY shell emits full_output_handle after escaped accepted or runner-truncated snapshot" {
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // Case 1: escaped running snapshot via finishPreparedWithAccepted.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-escaped-running",
+            .command = "tty-escaped",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-escaped-running",
+            .command = "tty-escaped",
+            .state = .running,
+            .output = "raw\x00byte\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        var r2 = try finishPreparedWithAccepted(.{ .allocator = alloc }, &runtime, &p2, 3);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expectEqualStrings("running", parsed2.value.object.get("state").?.string);
+        try std.testing.expect(parsed2.value.object.get("output_terminal_safe").?.bool);
+        try std.testing.expect(parsed2.value.object.get("output_truncated") == null);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-escaped-running",
+            .command = "tty-escaped",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        var r3 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p3, .command);
+        defer r3.deinit(alloc);
+        var parsed3 = try std.json.parseFromSlice(std.json.Value, alloc, r3.success, .{});
+        defer parsed3.deinit();
+        try std.testing.expectEqualStrings("completed", parsed3.value.object.get("state").?.string);
+        try std.testing.expect(parsed3.value.object.get("output_truncated") == null);
+        try std.testing.expect(parsed3.value.object.get("output_terminal_safe") == null);
+        const handle = parsed3.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
+
+    // Case 2: runner-cap truncation (appendBoundedOutput) committed without finishPrepared.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-runner-trunc",
+            .command = "tty-trunc",
+            .state = .running,
+            .output = text_utils.repeat("a", 64),
+            .max_output_bytes = 16,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(p1.snapshot.output_truncated);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-runner-trunc",
+            .command = "tty-trunc",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "ok\n",
+            .max_output_bytes = 16,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(!p2.snapshot.output_truncated);
+        var r2 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p2, .command);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expect(parsed2.value.object.get("output_truncated") == null);
+        const handle = parsed2.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
+
+    // Case 3: exact running and terminal snapshots still omit full_output_handle.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-exact-running",
+            .command = "tty-exact",
+            .state = .running,
+            .output = "first\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-exact-running",
+            .command = "tty-exact",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "second\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        var r2 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p2, .command);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expect(parsed2.value.object.get("output_truncated") == null);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+    }
+}
+
+test "ended shell emits full_output_handle after inexact lost snapshot without output_file" {
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // finishPrepared: StopSettlementTimedOut returns a local .lost snapshot with output_file == null.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .running,
+            .output = "partial\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.output_file == null);
+        p2.snapshot.state = .lost;
+        p2.snapshot.output_incomplete = true;
+        if (p2.snapshot.error_name) |name| alloc.free(name);
+        p2.snapshot.error_name = try alloc.dupe(u8, "StopSettlementTimedOut");
+        var r2 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p2, .stop);
+        defer r2.deinit(alloc);
+        try std.testing.expect(r2 == .failure);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.failure, .{});
+        defer parsed2.deinit();
+        try std.testing.expectEqualStrings("lost", parsed2.value.object.get("state").?.string);
+        try std.testing.expect(parsed2.value.object.get("output_incomplete").?.bool);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-stop",
+            .command = "tty-lost-stop",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        var r3 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p3, .command);
+        defer r3.deinit(alloc);
+        var parsed3 = try std.json.parseFromSlice(std.json.Value, alloc, r3.success, .{});
+        defer parsed3.deinit();
+        const handle = parsed3.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
+
+    // finishPreparedWithAccepted: same non-running, output_file == null inexact path.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .running,
+            .output = "ok\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        var r1 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p1, .run);
+        defer r1.deinit(alloc);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .running,
+            .output = "raw\x00byte\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.output_file == null);
+        p2.snapshot.state = .lost;
+        var r2 = try finishPreparedWithAccepted(.{ .allocator = alloc }, &runtime, &p2, 3);
+        defer r2.deinit(alloc);
+        var parsed2 = try std.json.parseFromSlice(std.json.Value, alloc, r2.success, .{});
+        defer parsed2.deinit();
+        try std.testing.expectEqualStrings("lost", parsed2.value.object.get("state").?.string);
+        try std.testing.expect(parsed2.value.object.get("output_terminal_safe").?.bool);
+        try std.testing.expect(parsed2.value.object.get("full_output_handle") == null);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-lost-accepted",
+            .command = "tty-lost-accepted",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        var r3 = try finishPrepared(.{ .allocator = alloc }, &runtime, &p3, .command);
+        defer r3.deinit(alloc);
+        var parsed3 = try std.json.parseFromSlice(std.json.Value, alloc, r3.success, .{});
+        defer parsed3.deinit();
+        const handle = parsed3.value.object.get("full_output_handle") orelse return error.TestExpectedEqual;
+        try std.testing.expect(handle == .string and handle.string.len > 0);
+    }
 }
 
 test "a shell result clipped only by the result limit keeps its handle" {

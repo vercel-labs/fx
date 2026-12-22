@@ -4483,11 +4483,11 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(1);
     await tui.waitForComposer(5_000);
     await tui.sendText("/mcp list");
-    await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
-    await tui.sendText("/mcp show fixture");
-    const pane = await tui.waitForText(/status +ready/, 15_000);
+    const listPane = await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
     // The shell took that login and never signed in itself.
-    expect(pane).toContain("Signed in to fixture.");
+    expect(listPane).toContain("Signed in to fixture.");
+    await tui.sendText("/mcp show fixture");
+    await tui.waitForText(/status +ready/, 15_000);
     expect(auth.tokenExchanges).toBe(1);
   }, 60_000);
 

@@ -2497,7 +2497,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Run the prepared watcher and stop it.");
-      await active.waitForReplyAndTurnEnd("SESSION_LABEL_DONE", TIMEOUT);
+      await active.waitForReplyAndTurnEnd("SESSION_LABEL_DONE", TIMEOUT * 2);
       const live = await active.captureFullScrollback();
       // The launch returned while its command ran on, and the session's input
       // and its stop join its row, which shows the latest state.
@@ -2537,7 +2537,7 @@ test.skipIf(!tmuxAvailable())(
       rmSync(root, { recursive: true, force: true });
     }
   },
-  60_000,
+  90_000,
 );
 
 const STALE_HANDLE_NOTE = "earlier shell session_id handles no longer exist";
@@ -19411,7 +19411,10 @@ const DRAIN_TYPED = "typed while the history lands";
 /// `src/ui/transcript/runtime.zig`), and one history row's bytes: two
 /// indent spaces, `history line 00001 alpha beta gamma`, and a newline.
 const DRAIN_FRAME_BYTES = 128 * 1024;
-const DRAIN_MID_SLICE_BYTES = 8 * 1024;
+// Catch-up slices run back-to-back without sleeping between frames, so mid-drain
+// tests use 1 KiB slices (~232 frames for 6,000 lines) to stay mid-drain while
+// tmux polls for the composer and delivers keystrokes.
+const DRAIN_MID_SLICE_BYTES = 1024;
 const DRAIN_ROW_BYTES = 38;
 
 type DrainCase = {

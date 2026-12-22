@@ -40,10 +40,6 @@ pub const Config = struct {
     auth: auth_client.Options = .{},
     /// This server's own limits; null for the engine's.
     timeouts: ?request.Timeouts = null,
-    /// Host-owned identifier passed back to `Host.slot_destroyed` when this
-    /// slot is destroyed (`tests/tla/mods/ModServe.tla` ServersPinned); ignored
-    /// by `same()`.
-    host_tag: u64 = 0,
 };
 
 pub const Options = struct {
@@ -757,7 +753,6 @@ pub const Engine = struct {
             },
             .auth = c.auth,
             .timeouts = c.timeouts,
-            .host_tag = c.host_tag,
         };
         const auth = &slot.config.auth;
         auth.client_name = try a.dupe(u8, c.auth.client_name);
@@ -776,7 +771,6 @@ pub const Engine = struct {
     }
 
     fn destroySlot(e: *Engine, slot: *Slot) void {
-        const tag = slot.config.host_tag;
         if (slot.server) |s| {
             s.deinit();
             e.gpa.destroy(s);
@@ -785,7 +779,6 @@ pub const Engine = struct {
         slot.calls.deinit(e.gpa);
         slot.arena.deinit();
         e.gpa.destroy(slot);
-        if (e.host.slot_destroyed) |cb| cb(e.host.context, tag);
     }
 
     fn find(e: *Engine, name: []const u8) Error!*Slot {
@@ -1140,20 +1133,6 @@ test "a reload that runs out of memory at any allocation keeps the servers it ha
     try std.testing.expect(fail_index > 0);
 }
 
-/// Counts how often the engine destroys each slot, by its `host_tag`.
-const DestroyCount = struct {
-    times: [5]u8 = @splat(0),
-
-    fn host(d: *DestroyCount) Host {
-        return .{ .context = d, .allow = TestHost.allow, .log = TestHost.log, .slot_destroyed = count };
-    }
-
-    fn count(context: *anyopaque, tag: u64) void {
-        const d: *DestroyCount = @ptrCast(@alignCast(context));
-        d.times[tag] += 1;
-    }
-};
-
 /// Checks that no slot is in both lists, that `slots` lists the servers
 /// `listed` in that order, and that `retired` holds each of `gone` once.
 fn expectLists(e: *const Engine, listed: []const []const u8, gone: []const []const u8) !void {
@@ -1171,12 +1150,12 @@ fn expectLists(e: *const Engine, listed: []const []const u8, gone: []const []con
 test "a reload whose drop fails at any point retires each dropped slot once, lists the new servers in order, and ends each dropped call once" {
     const argv = [_][]const u8{"x"};
     const before = [_]Config{
-        .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 0 },
-        .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 1 },
-        .{ .name = "c", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 2 },
-        .{ .name = "d", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 3 },
+        .{ .name = "a", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "b", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "c", .transport = .{ .stdio = .{ .argv = &argv } } },
+        .{ .name = "d", .transport = .{ .stdio = .{ .argv = &argv } } },
     };
-    const after = [_]Config{ before[3], .{ .name = "n", .transport = .{ .stdio = .{ .argv = &argv } }, .host_tag = 4 } };
+    const after = [_]Config{ before[3], .{ .name = "n", .transport = .{ .stdio = .{ .argv = &argv } } } };
     // The reload keeps "d", adds "n", and drops "a", "b", and "c". "a" and "b"
     // each have a server and a call in flight, so each drop writes the gate's
     // trace line, then its process's in the server's teardown, before it ends
@@ -1190,9 +1169,8 @@ test "a reload whose drop fails at any point retires each dropped slot once, lis
         var tracer: trace.Writer = .init(&out);
         var options = oom_test_options;
         options.trace = &tracer;
-        var destroyed: DestroyCount = .{};
         var e: Engine = undefined;
-        try e.init(std.testing.io, std.testing.allocator, destroyed.host(), options, &before);
+        try e.init(std.testing.io, std.testing.allocator, oom_test_host, options, &before);
         for (e.slots.items[0..2], [_]Handle{ 1, 2 }) |slot, handle| {
             _ = try e.ensureServer(slot);
             slot.gate.phase = .ready;
@@ -1219,9 +1197,8 @@ test "a reload whose drop fails at any point retires each dropped slot once, lis
         // `deinit` the listed ones, each once.
         e.event_count = 0;
         try e.sweep();
-        try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 0, 0 }, &destroyed.times);
+        try expectLists(&e, &.{ "d", "n" }, &.{});
         e.deinit();
-        try std.testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1, 1 }, &destroyed.times);
         if (wrote < room) break;
     }
 }

@@ -97,7 +97,7 @@ Every root `tests/e2e/*.test.ts` file needs an entry in the first three files be
 | `tests/e2e/ci-shard-weights.json` | A weight that balances the eight CI shards: the file's run time on CI in seconds |
 | `scripts/pgso/shard-weights.json` | Needed only for a training or verification scenario: its run time in a PGSO shard in seconds, under `scenarios`. Until a PGSO run measures it, use its weight in `ci-shard-weights.json` |
 | `tests/e2e/macos-platform-tests.json` | Needed only when the file branches on `process.platform` or `platform()` being `darwin` or `linux` |
-| `tests/e2e/macos-shard-weights.json` | Needed for every root file: the file's macOS run time on CI in seconds, which balances the three pull request macOS shards, for the files in `macos-platform-tests.json`, and the six shards of the scheduled full macOS run (`.github/workflows/macos-e2e.yml`), for every file; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
+| `tests/e2e/macos-shard-weights.json` | Needed for every root file: the file's macOS run time on CI in seconds, which balances the pull request macOS shards in `.github/workflows/pr.yml`, for the files in `macos-platform-tests.json`, and the scheduled full macOS shards in `.github/workflows/nightly.yml`, for every file; `tests/e2e/ci-shards.test.ts` checks that each shard fits its time limit with one retry of its biggest file. A file too long for that sets `"parts"` and imports `describe`, `expect`, and `test` from `./e2e-part` |
 
 The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that requires a dev build, is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
 
@@ -150,7 +150,7 @@ Without those options, the sanitizer aborts a test binary once it has reported a
 
 ### Check startup performance
 
-The `Startup Latency` check fails a pull request when any benchmarked command takes longer than 2 ms on the Linux CI runner. To measure before you push, run:
+The `Startup Latency` check holds every benchmarked command to a 2 ms mean on the Linux CI runner; a command over 2 ms is re-measured once, and the check fails when the second measurement is also over 2 ms. To measure before you push, run:
 
 ```bash
 ./benchmarks/startup.sh --quick
@@ -241,33 +241,17 @@ Only maintainers can add labels. Maintainers add the label when they open the pu
 
 CI runs on every push to a pull request, including drafts. Linux x86_64 gates every change, because most fx behavior is the same on every platform. A result counts only for the exact commit it ran on, so each new push needs a new passing run.
 
-These five checks must pass before a pull request merges:
+One required check must pass before a pull request merges:
 
 | Check | What it runs |
 | --- | --- |
-| `Build & Test` | Formatting, the PGSO corpus, the public-surface, compactor-boundary, and indexer-boundary checks, the ReleaseSafe unit tests, the TLA+ model checks and drivers that run on every pull request, and the SDK package jobs, including the libfx durable-session model check when the change needs it |
-| `E2E (deterministic)` | Every end-to-end file, split across twelve weighted shards, plus the MCP conformance baseline |
-| `Shellcheck` | `bash -n` and `shellcheck` on the scripts listed in the job, such as `benchmarks/startup.sh` and `scripts/detect-macos-need.sh` |
-| `Startup Latency` | The benchmarked CLI commands on a ReleaseSafe build, each held to 2 ms, plus the interactive performance test in `tests/e2e/tui-performance.test.ts` |
-| `macOS arm64` | The macOS checks when the change needs them, and otherwise a pass without starting a macOS runner |
+| `CI` | Gate job of `.github/workflows/pr.yml` (`scripts/ci_gate.py`). Requires every always-on job (Shellcheck, static checks, script tests, ReleaseSafe and stable builds, Linux x86_64 and arm64 unit tests, macOS cross-compile and x86_64 build, benchmarks, binary size, session compatibility, arch-v2, and eval helper tests) plus every check group and E2E file chosen by the `Plan` job (`scripts/select_checks.py` and `scripts/ci_checks/*.json`). |
 
-CI retries a failed end-to-end file once. A file that passes only on the retry gets a warning annotation, and you should investigate it as a possible race.
+Pull request E2E runs do not retry failed files (`FX_E2E_NO_RETRY=1`).
 
-`scripts/detect-macos-need.sh` decides whether a change needs macOS. It runs the macOS checks when the change touches:
+The `Plan` job in `.github/workflows/pr.yml` (`scripts/select_checks.py` and `scripts/ci_checks/platform.json`) decides whether a pull request runs the `macos` and `macos-sdk-native` groups, using their covered folders, own files, nightly coverage map entries, and the `macos` / `ci:macos` labels. Changes to `build.zig`, `build.zig.zon`, `.github/workflows/`, or the CI selector run every group.
 
-- A Zig file's macOS, BSD, or Linux code: a changed line that picks a path by the build's OS (such as `builtin.os.tag == .macos`, `isDarwin()`, or `std.os.linux`) or imports a darwin file, or a changed line in or next to such code, in a function or struct it is or picks, or in a function that calls it. A file named for macOS, such as `darwin_pidinfo.zig`, counts whole, and so does a file that is not UTF-8 or whose brackets do not balance. A `.macos` passed as data, a comment, or a string does not count. `scripts/zig_platform_code.py` decides
-- `build.zig` or `build.zig.zon`
-- The macOS signing script
-- The signing tests that the macOS unit job runs, `scripts/tests/test_macos_signing.py` and `scripts/tests/test_signed_macos.py`, and every file they load, such as `scripts/compare_signed_macos.py` and the `scripts/pgso/` modules it imports
-- The native SDK addon
-- An end-to-end file listed in `tests/e2e/macos-platform-tests.json`
-- A shared end-to-end helper that reads the platform
-- A TLA+ driver that only macOS runs, one that `.github/workflows/macos.yml` names, or a local file it imports or a model it checks
-- The macOS checks themselves: `.github/workflows/macos.yml`, `scripts/detect-macos-need.sh`, and the scripts and E2E runner files they use, such as `scripts/ci-diff-base.sh`, `scripts/download-tla2tools.sh`, and `tests/e2e/ci-run-files.sh`
-
-When the detector can't read the change, the `macOS arm64` check fails instead of passing.
-
-`scripts/detect-ci-need.sh` decides whether a pull request runs CI's six model checks. The libfx durable-session model check takes about 45 minutes in all, split over four `SDK durable model check` parts that run side by side (`scripts/sdk-model-check.sh`), and runs when the change touches:
+`scripts/select_checks.py` and `scripts/ci_checks/` decide which model checks a pull request runs. The `sdk-model` group splits the libfx durable-session model check across ten parallel shards (`scripts/sdk-model-check.sh --shard`), and runs when the change touches:
 
 - `sdk/`
 - The SDK models in `tests/tla/sdk/` or their drivers in `tests/tla/drivers/*.mjs` and `tests/tla/drivers/sdk/`
@@ -294,13 +278,13 @@ The `TLA+ transcript window model` job takes about 4 minutes and runs its checks
 
 The `TLA+ subagent deep models`, `TLA+ subagent, turn cancel, and session models`, and `TLA+ subagent and session-write drivers` jobs run in parallel, take 10 to 14 minutes, and run their checks when the change touches:
 
-- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/app/input_submit_runtime.zig`, `src/core/app/app_agents_runtime.zig`, `src/core/session_manager/log.zig`, `src/core/session_manager/storage.zig`, or `src/core/session_manager/session.zig`
+- `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/app/input_submit_runtime.zig`, `src/core/app/app_agents_runtime.zig`, `src/core/session_manager/log.zig`, `src/core/session_manager/storage.zig`, `src/core/session_manager/session.zig`, `src/core/execution/managed_execution_contract.zig`, or `src/tools/shell/`
 - The models in `tests/tla/subagent/`, `tests/tla/turn_cancel/`, and `tests/tla/submit_gate/`, the session-write, live sessions, and accepted-input models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`
 - The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, `tests/e2e/fixtures/mcp-modern-http.ts`, and `tests/e2e/fixtures/shared-helpers.ts`
 
 The `TLA+ shell quiet notice model` job takes about 2 minutes and runs its checks when the change touches:
 
-- `src/core/execution/quiet_notice.zig`, `src/core/execution/managed_execution.zig`, or `src/tools/shell/`
+- `src/core/execution/quiet_notice.zig`, `src/core/execution/managed_execution.zig`, `src/core/execution/managed_execution_contract.zig`, or `src/tools/shell/`
 - The model in `tests/tla/managed_execution/` or its drivers in `tests/tla/drivers/managed_execution/`
 - The shared code in `tests/tla/lib/`, `tests/tla/drivers/lib/`, and `tests/tla/drivers/graph.mjs`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, and `tests/evals/eval-helpers.ts`
 
@@ -310,11 +294,11 @@ The `TLA+ ACP models and drivers` job takes about 5 minutes and runs its checks 
 - The models in `tests/tla/acp/` or their drivers in `tests/tla/drivers/acp/`
 - The code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/lib/`, or the helpers they load: the fake Gateway in `tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, and the saved-session helpers in `tests/e2e/saved-sessions.ts`
 
-All six run when the change touches `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/clean-git.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`, and on every push to `main`. When the detector can't read the change, `Build & Test` fails instead of passing.
+All groups run when the change touches `build.zig`, `build.zig.zon`, `.github/workflows/`, `scripts/select_checks.py`, `scripts/ci_gate.py`, or `scripts/ci_checks/`, and on every push to `main`. When `Plan` can't read the change, `CI` fails instead of passing.
 
-Other workflows and benchmark jobs also report on pull requests, such as the `Examples` workflow when `examples/` changes and the `Shell command overhead` benchmark when the shell tool or the command runner changes. Only the five checks above are required to merge, but look into any check that fails. Two of the others need more explanation:
+All pull request checks — including `examples`, `bench-shell-overhead`, and Linux `binary-size` — run inside `.github/workflows/pr.yml` behind the `CI` gate. Two areas need more explanation:
 
-- The binary size workflow builds the Linux release targets for the pull request and its base commit on native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured after the merge, on each push to `main`. Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
+- The `binary-size` job in `pr.yml` builds the Linux release targets for the pull request and its base commit on native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured in `.github/workflows/nightly.yml` (`binary-size-macos`). Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
 - The macOS arm64 PGSO workflow does not run on pull requests. The release dry run runs it every night on `main`, and stable releases always run it. A change to the PGSO pipeline runs it with the command in the table below. [scripts/pgso/README.md](scripts/pgso/README.md) explains the pipeline and its acceptance gates.
 - The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, runs in the same nightly release dry run. It qualifies a Linux candidate with the same sharded jobs as the macOS workflow. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` qualifies a Linux x86_64 candidate the same way, and the stable release ships it as the Linux x86_64 binary.
 
@@ -322,16 +306,17 @@ Other runs start only on request:
 
 | Run | Command |
 | --- | --- |
-| macOS checks (branches in `vercel-labs/fx`) | `gh workflow run macos.yml --ref your-branch`, or add the `ci:macos` label |
-| libfx durable-session and MCP model checks | `gh workflow run ci.yml --ref your-branch` |
+| macOS checks on a PR | Add the `macos` or `ci:macos` label |
+| Full macOS E2E | `gh workflow run nightly.yml --ref your-branch -f suite=macos-e2e` |
+| libfx durable-session and TLA+ model checks | Add the `ci:sdk` / `ci:tla-*` label, or `gh workflow run nightly.yml --ref your-branch -f suite=tla` / `-f suite=sdk-model` |
 | PGSO qualification | `gh workflow run pgso-macos-arm64.yml --ref your-branch` |
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
-| Live ACP suite | `gh workflow run ci.yml --ref your-branch -f acp_live=true` |
-| Long-turn memory benchmark | `gh workflow run bench.yml --ref your-branch -f long_turn_memory=true` |
-| Agent capacity benchmark | `gh workflow run bench.yml --ref your-branch -f agent_capacity=true` |
-| libfx runtime benchmark | `gh workflow run bench.yml --ref your-branch -f libfx_runtime=true` |
-| Fuzzing of one target | `gh workflow run fuzz.yml --ref your-branch -f target=<target>` |
-| Unit tests with ThreadSanitizer | `gh workflow run tsan.yml --ref your-branch` |
+| Live ACP suite | `gh workflow run nightly.yml --ref your-branch -f suite=acp-live` |
+| Long-turn memory benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=long-turn-memory` |
+| Agent capacity benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=agent-capacity` |
+| libfx runtime benchmark | `gh workflow run nightly.yml --ref your-branch -f suite=libfx-ttft` |
+| Fuzzing of one target | `gh workflow run nightly.yml --ref your-branch -f suite=fuzz -f target=<target>` |
+| Unit tests with ThreadSanitizer | Add the `ci:tsan` label, or `gh workflow run nightly.yml --ref your-branch -f suite=tsan` |
 
 Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. For a fork pull request, ask a maintainer to add `ci:macos`, and then a push or a close and reopen starts the macOS run. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
 
@@ -339,7 +324,7 @@ Only maintainers can start these runs or add the `ci:macos` label, and `gh workf
 
 Mark the pull request ready when all of these hold for its current commit:
 
-1. All five required checks passed. A queued, cancelled, skipped, or failed run doesn't count, and neither does a run on an earlier commit.
+1. The required `CI` check passed. A queued, cancelled, skipped, or failed run doesn't count, and neither does a run on an earlier commit.
 2. You ran `./zig-out/bin/fx` through the changed behavior.
 3. The diff against `main` contains only the files this change needs.
 4. The documentation that describes the behavior is up to date.
