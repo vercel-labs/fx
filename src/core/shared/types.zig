@@ -4164,6 +4164,14 @@ pub const FinishedPromptProjection = enum {
     assistant_text,
 };
 
+/// Whether a finished prompt carries the runtime's synthetic empty-reply
+/// placeholder (`"Done."`) instead of model-written text. In-memory only.
+pub const SyntheticEmpty = enum {
+    none,
+    history_only,
+    all,
+};
+
 pub const SnapshotFileOwnership = struct {
     /// Shared lifetime for snapshot files after worker completion. Copies must
     /// retain/release; accepted history transfers deletion responsibility.
@@ -4197,6 +4205,9 @@ pub const FinishedPrompt = struct {
     /// the turn's end capture is taken, so the commit writes only this
     /// turn's captures however late it runs; 0 when it has none.
     capture_turn: u64 = 0,
+    /// Whether this finish used the synthetic empty-reply placeholder instead
+    /// of model-written text. In-memory only; never persisted.
+    synthetic_empty: SyntheticEmpty = .none,
     /// The worker's id of the turn this finishes, so the host knows which
     /// turn's end it saved; 0 when unknown.
     turn_id: u64 = 0,
@@ -4674,6 +4685,7 @@ pub fn dupeFinishedPrompt(alloc: std.mem.Allocator, finished: FinishedPrompt) !F
         .terminal_outcome = finished.terminal_outcome,
         .snapshot_file_ownership = finished.snapshot_file_ownership,
         .capture_turn = finished.capture_turn,
+        .synthetic_empty = finished.synthetic_empty,
         .turn_id = finished.turn_id,
     };
 }
@@ -5885,11 +5897,13 @@ test "HistoryTurn helpers duplicate and free owned turns" {
         } },
         .terminal_projection = .assistant_text,
         .terminal_outcome = .completed,
+        .synthetic_empty = .history_only,
         .presentation_text = try alloc.dupe(u8, "Earlier reply.\nI stopped here."),
     };
     const finished_copy = try dupeFinishedPrompt(alloc, finished_original);
     try std.testing.expectEqual(FinishedPromptProjection.assistant_text, finished_copy.terminal_projection);
     try std.testing.expectEqual(@as(?TurnPresentationOutcome, .completed), finished_copy.terminal_outcome);
+    try std.testing.expectEqual(SyntheticEmpty.history_only, finished_copy.synthetic_empty);
     try std.testing.expectEqualStrings(finished_original.presentation_text.?, finished_copy.presentation_text.?);
     try std.testing.expect(finished_original.presentation_text.?.ptr != finished_copy.presentation_text.?.ptr);
     freeFinishedPrompt(alloc, finished_copy);

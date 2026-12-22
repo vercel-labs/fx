@@ -1436,6 +1436,59 @@ pub fn textForCompletedPresentation(raw_text: []const u8, normalized_text: []con
     return normalized_text;
 }
 
+/// Appends `segment` to `out`, keeping the first segment verbatim and joining
+/// later segments with a single blank line after trimming `\r`/`\n` at the seam.
+/// Leaves `out` unchanged if allocation fails.
+pub fn appendParagraphSegment(alloc: Allocator, out: *std.ArrayList(u8), segment: []const u8) Allocator.Error!void {
+    if (out.items.len == 0) {
+        try out.appendSlice(alloc, segment);
+        return;
+    }
+    const trimmed_segment = std.mem.trimStart(u8, segment, "\r\n");
+    if (trimmed_segment.len == 0) return;
+    const trimmed_len = std.mem.trimEnd(u8, out.items, "\r\n").len;
+    const sep: []const u8 = if (trimmed_len > 0) "\n\n" else "";
+    try out.ensureTotalCapacity(alloc, trimmed_len + sep.len + trimmed_segment.len);
+    out.shrinkRetainingCapacity(trimmed_len);
+    out.appendSliceAssumeCapacity(sep);
+    out.appendSliceAssumeCapacity(trimmed_segment);
+}
+
+test "appendParagraphSegment joins completed segments with a single blank line" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    // First segment is appended verbatim, preserving surrounding line breaks.
+    try appendParagraphSegment(alloc, &out, "\nFirst.\r\n\r\n");
+    try std.testing.expectEqualStrings("\nFirst.\r\n\r\n", out.items);
+
+    // Fenced-block trailing CRLF and leading LF collapse to one blank line.
+    out.clearRetainingCapacity();
+    try appendParagraphSegment(alloc, &out, "```\na\n```\r\n\r\n");
+    try appendParagraphSegment(alloc, &out, "\n\nNext.");
+    try std.testing.expectEqualStrings("```\na\n```\n\nNext.", out.items);
+
+    // Three-segment join.
+    out.clearRetainingCapacity();
+    try appendParagraphSegment(alloc, &out, "One");
+    try appendParagraphSegment(alloc, &out, "Two");
+    try appendParagraphSegment(alloc, &out, "Three");
+    try std.testing.expectEqualStrings("One\n\nTwo\n\nThree", out.items);
+
+    // A buffer holding only line breaks does not gain a leading blank line.
+    out.clearRetainingCapacity();
+    try appendParagraphSegment(alloc, &out, "\r\n");
+    try appendParagraphSegment(alloc, &out, "\nOnly");
+    try std.testing.expectEqualStrings("Only", out.items);
+
+    // Appending only line breaks leaves a non-empty buffer unchanged.
+    out.clearRetainingCapacity();
+    try appendParagraphSegment(alloc, &out, "Hello");
+    try appendParagraphSegment(alloc, &out, "\r\n");
+    try std.testing.expectEqualStrings("Hello", out.items);
+}
+
 test "completed presentation preserves fenced code while ordinary text stays normalized" {
     const fenced = "```\nconst hook = await resumeHook(token, { cleanup: true } as CleanupSignal);\n```";
     const tilde_fenced = "~~~zig\nconst hook = await resumeHook(token, { cleanup: true } as CleanupSignal);\n~~~";
