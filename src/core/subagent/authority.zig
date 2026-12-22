@@ -569,7 +569,6 @@ pub const Resolver = struct {
             // work was sent under only where the host can't say it.
             const inherited = parent_mode orelse sent;
             break :blk .{
-                .generation = registry.generation,
                 .inherited = inherited,
                 .decision = self.modeFor(child_id, profile, inherited),
                 .profile = profile,
@@ -639,9 +638,11 @@ pub const Resolver = struct {
             .generation = authorityGeneration(
                 child_id,
                 self.root_id,
-                current.generation,
                 host_generation,
                 current.decision.mode,
+                tools,
+                integrations,
+                mcp_view,
             ),
             .tools = tools,
             .integrations = integrations,
@@ -784,17 +785,34 @@ fn hostGeneration(
 fn authorityGeneration(
     child_id: []const u8,
     root_id: []const u8,
-    child_generation: u64,
     host_generation: u64,
     permission_mode: types.PermissionMode,
+    tools: []const []const u8,
+    integrations: []const []const u8,
+    mcp_view: ?mcp_access.View,
 ) u64 {
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.subagent.live-authority.v2\x00");
+    hash.update("fx.subagent.live-authority.v3\x00");
     hashString(&hash, child_id);
     hashString(&hash, root_id);
-    hashU64(&hash, child_generation);
     hashU64(&hash, host_generation);
     hashString(&hash, @tagName(permission_mode));
+    hashU64(&hash, tools.len);
+    for (tools) |tool| hashString(&hash, tool);
+    hashU64(&hash, integrations.len);
+    for (integrations) |integration| hashString(&hash, integration);
+    if (mcp_view) |view| {
+        hashU64(&hash, view.runtime_generation);
+        hashU64(&hash, view.servers.len);
+        for (view.servers) |server| hashString(&hash, server.name);
+        hashU64(&hash, view.tools.len);
+        for (view.tools) |tool| {
+            hashString(&hash, tool.server_name);
+            hashString(&hash, tool.name);
+        }
+    } else {
+        hashU64(&hash, 0);
+    }
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     const value = std.mem.readInt(u64, digest[0..8], .little);
@@ -1375,12 +1393,10 @@ test "authority capture permits registry access and rejects changed work" {
                 try std.testing.expectEqual(@as(usize, 2), snapshot.tools.len);
                 try std.testing.expectEqualStrings("read_file", snapshot.tools[0]);
                 try std.testing.expectEqualStrings("subagent", snapshot.tools[1]);
-                var current = try store.load(alloc);
-                defer current.deinit(alloc);
                 var host = try HostAuthority.capture(alloc, &.{ "read_file", "subagent" }, &.{}, .{}, &.{});
                 defer host.deinit(alloc);
                 try std.testing.expectEqual(
-                    authorityGeneration("authority-child", parent.parent.id(), current.generation, host.generation, snapshot.permission_mode),
+                    authorityGeneration("authority-child", parent.parent.id(), host.generation, snapshot.permission_mode, snapshot.tools, snapshot.integrations, snapshot.mcp_view),
                     snapshot.generation,
                 );
             },
@@ -2373,4 +2389,103 @@ test "authority generation changes when only permission mode changes" {
     var user_yolo = try resolver.resolveForUser(alloc, "mode-child", .yolo);
     defer user_yolo.deinit(alloc);
     try std.testing.expectEqual(yolo.generation, user_yolo.generation);
+}
+
+test "authority generation stays stable when unrelated registry work or sibling updates occur" {
+    const Host = struct {
+        mode: types.PermissionMode = .auto,
+
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) HostResolveError!HostAuthority {
+            return HostAuthority.capture(alloc, &.{ "read_file", "shell" }, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+
+        fn parentMode(raw: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const self: *const @This() = @ptrCast(@alignCast(raw.?));
+            return self.mode;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var initial_work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "initial"),
+        .permission_mode = .auto,
+        .created_at_ms = 1,
+    };
+    defer initial_work.deinit(alloc);
+    try registry.appendPersistent(alloc, "worker-child", "worker", "", initial_work);
+    try registry.finish(alloc, "worker-child", "work-1", .completed, null);
+    try store.save(alloc, registry);
+
+    var host: Host = .{};
+    var resolver = Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{
+            .context = &host,
+            .resolve_fn = Host.resolve,
+            .parent_permission_mode_fn = Host.parentMode,
+        },
+    };
+
+    // 1. Subagent turn woken by its own child (`resolveForUser`): opening
+    // `fxwake:...` in the parent's registry mid-review must not change the
+    // authority generation when permissions and mode are unchanged.
+    var before_wake = try resolver.resolveForUser(alloc, "worker-child", .auto);
+    defer before_wake.deinit(alloc);
+
+    {
+        var loaded = try store.load(alloc);
+        defer loaded.deinit(alloc);
+        var wake_work = child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "fxwake:test123"),
+            .message = try alloc.dupe(u8, ""),
+            .permission_mode = .auto,
+            .created_at_ms = 2,
+            .started_by = .child,
+        };
+        defer wake_work.deinit(alloc);
+        _ = try loaded.startPersistentWork(alloc, "worker", null, wake_work);
+        try store.save(alloc, loaded);
+    }
+
+    var after_wake = try resolver.resolveForUser(alloc, "worker-child", .auto);
+    defer after_wake.deinit(alloc);
+    try std.testing.expectEqual(before_wake.generation, after_wake.generation);
+
+    // 2. A sibling starting work in the parent's registry must not change this
+    // child's authority generation either (both `.work` and `.user`).
+    var before_sibling = try resolver.resolve(alloc, "worker-child");
+    defer before_sibling.deinit(alloc);
+
+    {
+        var loaded = try store.load(alloc);
+        defer loaded.deinit(alloc);
+        var sibling_work = child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "sibling-work"),
+            .message = try alloc.dupe(u8, "other"),
+            .permission_mode = .auto,
+            .created_at_ms = 3,
+        };
+        defer sibling_work.deinit(alloc);
+        try loaded.appendOneOff(alloc, "sibling-child", sibling_work);
+        try store.save(alloc, loaded);
+    }
+
+    var after_sibling = try resolver.resolve(alloc, "worker-child");
+    defer after_sibling.deinit(alloc);
+    try std.testing.expectEqual(before_sibling.generation, after_sibling.generation);
+
+    // 3. An actual permission-mode change still changes the authority generation.
+    host.mode = .ask;
+    var after_mode = try resolver.resolve(alloc, "worker-child");
+    defer after_mode.deinit(alloc);
+    try std.testing.expect(after_sibling.generation != after_mode.generation);
 }
