@@ -5962,8 +5962,8 @@ function approvalAnswersIn(tracePath: string): string[] {
     .filter((line) => line.includes("event=permission_decision"));
 }
 
-// A pane below fx's 5-row minimum draws no frame, so an approval asked then is
-// never on screen. A yes key must wait for the frame that shows it.
+// A pane too short to show a command approval's command leaves the command off
+// screen, so a yes key must wait for a frame that shows it.
 describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   for (const key of ["Enter", "1", "2"] as const) {
     test(`a command approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
@@ -5972,10 +5972,9 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
       await ctx.session.sendText("Run the generic approval fixture.");
       await held.requested;
-      await ctx.session.resizeWindow(120, 4, 0);
-      await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
+      await resizeAndSettle(ctx, 120, 3);
       held.release();
-      await waitForTraceLine(ctx.tracePath, "event=permission_requested", "approval asked while too small");
+      await waitForTraceLine(ctx.tracePath, "event=permission_requested", "approval asked while too short");
       expect((await ctx.session.capturePaneGrid()).join("\n")).not.toContain(APPROVAL_PROMPT);
 
       if (key === "Enter") await ctx.session.sendKeys("Enter");
@@ -5986,7 +5985,7 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
       expect(traceLinesWith(ctx.tracePath, "approval response submitted")).toEqual([]);
 
-      await ctx.session.resizeWindow(120, 40, 0);
+      await resizeAndSettle(ctx, 120, 40);
       const shown = await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
       // The dropped key left the selection on the first choice.
       expect(shown).toContain("❯ 1. Yes");
@@ -6059,16 +6058,15 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     await ctx.session.sendText("Save this session.");
     await ctx.session.waitForText("rule fixture saved", TIMEOUT);
     await ctx.session.sendLiteralText(`/permissions remember allow shell ${JSON.stringify({ action: "run", command: "echo rule-fixture" })}`);
-    await ctx.session.resizeWindow(120, 4, 0);
-    await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
-    // The first Enter opens the confirmation with no frame; the second is its yes.
+    await resizeAndSettle(ctx, 120, 3);
+    // The first Enter opens the confirmation with no room for the rule identity; the second is its yes.
     await ctx.session.sendKeys("Enter");
     await waitForTraceLine(ctx.tracePath, "event=rule_management_prepare_done", "the confirmation");
     await ctx.session.sendKeys("Enter");
     const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked confirm");
     expect(blocked[0]).toContain("reason=not_shown");
 
-    await ctx.session.resizeWindow(120, 40, 0);
+    await resizeAndSettle(ctx, 120, 40);
     const shown = await ctx.session.waitForText("Remember allow for this saved session", TIMEOUT);
     expect(shown).not.toContain("saved-session permission rule updated");
     await ctx.session.sendKeys("Enter");

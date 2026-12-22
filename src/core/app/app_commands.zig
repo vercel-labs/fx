@@ -966,9 +966,10 @@ pub fn Handlers(comptime App: type) type {
                         return true;
                     };
                     debug_trace.logf("permission", "event=rule_management_prepare_done kind={s}", .{@tagName(prepared.key.kind)});
+                    const key = prepared.keyFor(decision);
                     const existing = session_permission_state.ruleForKey(
                         snapshot,
-                        prepared.key,
+                        key,
                     );
                     try agent.approval_prompt.syncRuleManagement(
                         app.alloc,
@@ -987,7 +988,7 @@ pub fn Handlers(comptime App: type) type {
                             .confirmation_only = true,
                         },
                         .{ .set = .{
-                            .key = prepared.key,
+                            .key = key,
                             .display_identity = prepared.display_identity,
                             .decision = decision,
                             .expected_generation = if (existing) |rule|

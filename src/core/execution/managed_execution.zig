@@ -527,6 +527,11 @@ const Entry = struct {
     /// An explicit cancel of that turn stops the command
     /// (`Runtime.takeSteeringDetached`).
     steering_detached_turn_id: ?u64 = null,
+    /// The turn whose `run` call returned this command running after its
+    /// nonzero `yield_time_ms` expired. Set once when first started (never by
+    /// `interact` or `yield_time_ms == 0` or monitors) and taken only when the
+    /// caller asks `takeDetached` to include timeout-yielded commands.
+    timeout_yielded_turn_id: ?u64 = null,
     tombstone_sequence: std.atomic.Value(u32) = .init(0),
     active_operations: usize = 0,
     pending_delete: bool = false,
@@ -1790,6 +1795,26 @@ pub const Runtime = struct {
         entry.steering_detached_turn_id = turn_id;
     }
 
+    /// Marks a running, non-monitor command started in `turn_id` that returned
+    /// running after waiting on a nonzero `yield_time_ms`. Recorded once;
+    /// ended, missing, already-marked, and monitor entries are left alone.
+    pub fn markTimeoutYielded(
+        self: *Runtime,
+        execution_id: []const u8,
+        turn_id: u64,
+    ) void {
+        const entry = self.acquireEntry(execution_id) orelse return;
+        defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        entry.mutex.lockUncancelable(zio);
+        defer entry.mutex.unlock(zio);
+        if (entry.isTerminal()) return;
+        if (entry.capture != null or entry.monitor_result != null) return;
+        if (entry.timeout_yielded_turn_id == null) {
+            entry.timeout_yielded_turn_id = turn_id;
+        }
+    }
+
     /// The ids of the commands steering detached in turn `turn_id` that
     /// still run, for an explicit cancel of that turn to stop. Their marks
     /// are cleared, so each id is returned once. Commands the model left in
@@ -1799,6 +1824,18 @@ pub const Runtime = struct {
         self: *Runtime,
         alloc: Allocator,
         turn_id: u64,
+    ) Allocator.Error![][]u8 {
+        return self.takeDetached(alloc, turn_id, false);
+    }
+
+    /// Like `takeSteeringDetached`, and when `include_timeout_yielded` is true
+    /// also takes running commands marked by `markTimeoutYielded` for `turn_id`.
+    /// Each entry is returned at most once and each taken mark is cleared.
+    pub fn takeDetached(
+        self: *Runtime,
+        alloc: Allocator,
+        turn_id: u64,
+        include_timeout_yielded: bool,
     ) Allocator.Error![][]u8 {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
@@ -1812,15 +1849,19 @@ pub const Runtime = struct {
             const entry = candidate orelse continue;
             entry.mutex.lockUncancelable(zio);
             defer entry.mutex.unlock(zio);
-            const marked = entry.steering_detached_turn_id orelse continue;
-            if (marked != turn_id) continue;
+            const match_steer = if (entry.steering_detached_turn_id) |m| m == turn_id else false;
+            const match_timeout = if (entry.timeout_yielded_turn_id) |m| m == turn_id else false;
             if (entry.isTerminal()) {
-                entry.steering_detached_turn_id = null;
+                if (match_steer) entry.steering_detached_turn_id = null;
+                if (match_timeout) entry.timeout_yielded_turn_id = null;
                 continue;
             }
+            const take_timeout = include_timeout_yielded and match_timeout;
+            if (!match_steer and !take_timeout) continue;
             try result.ensureUnusedCapacity(alloc, 1);
             result.appendAssumeCapacity(try alloc.dupe(u8, entry.execution_id));
-            entry.steering_detached_turn_id = null;
+            if (match_steer) entry.steering_detached_turn_id = null;
+            if (take_timeout) entry.timeout_yielded_turn_id = null;
         }
         return result.toOwnedSlice(alloc);
     }
@@ -3864,6 +3905,76 @@ test "a cancel takes only the running commands steering detached in its turn" {
     try std.testing.expectEqual(@as(usize, 1), moved_to.len);
     try std.testing.expectEqualStrings("steered-in-8", moved_to[0]);
     try std.testing.expectEqual(SnapshotState.running, runtime.stateFor("background").?);
+}
+
+test "takeDetached includes timeout-yielded commands only when requested, deduplicates both marks, and keeps first turn" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const ids = [_][]const u8{ "timeout-only", "both-marks", "other-turn", "ended" };
+    for (ids) |id| {
+        var input = StartCapturedInput{
+            .execution_id = id,
+            .command = if (std.mem.eql(u8, id, "ended")) "printf done" else "sleep 30",
+            .cwd = "/tmp",
+            .environment = .legacy,
+            .authority = undefined,
+            .max_output_bytes = 4096,
+            .timeout_ms = 2 * state_wait_ms,
+            .command_artifact_dir = null,
+            .yield_time_ms = 0,
+        };
+        input.authority = testAuthority(input);
+        var started = try runtime.startCaptured(alloc, input);
+        defer started.deinit(alloc);
+        try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    }
+    var ended = try runtime.wait(alloc, "ended", state_wait_ms, null);
+    defer ended.deinit(alloc);
+    try runtime.commitDelivery(ended.snapshot.execution_id, ended.reservation_id);
+
+    runtime.markTimeoutYielded("timeout-only", 7);
+    // A second mark on the same entry does not overwrite its starting turn.
+    runtime.markTimeoutYielded("timeout-only", 9);
+    runtime.markTimeoutYielded("both-marks", 7);
+    runtime.markSteeringDetached("both-marks", 7);
+    runtime.markTimeoutYielded("other-turn", 8);
+    runtime.markTimeoutYielded("ended", 7);
+
+    // Steering-only take leaves timeout-only marked and returns only both-marks.
+    const steer_only = try runtime.takeDetached(alloc, 7, false);
+    defer {
+        for (steer_only) |id| alloc.free(id);
+        alloc.free(steer_only);
+    }
+    try std.testing.expectEqual(@as(usize, 1), steer_only.len);
+    try std.testing.expectEqualStrings("both-marks", steer_only[0]);
+
+    // Re-mark steering on both-marks and confirm include_timeout_yielded returns each id once.
+    runtime.markSteeringDetached("both-marks", 7);
+    const with_timeout = try runtime.takeDetached(alloc, 7, true);
+    defer {
+        for (with_timeout) |id| alloc.free(id);
+        alloc.free(with_timeout);
+    }
+    try std.testing.expectEqual(@as(usize, 2), with_timeout.len);
+    const has_timeout_only = std.mem.eql(u8, with_timeout[0], "timeout-only") or std.mem.eql(u8, with_timeout[1], "timeout-only");
+    const has_both_marks = std.mem.eql(u8, with_timeout[0], "both-marks") or std.mem.eql(u8, with_timeout[1], "both-marks");
+    try std.testing.expect(has_timeout_only and has_both_marks);
+    const empty_again = try runtime.takeDetached(alloc, 7, true);
+    defer alloc.free(empty_again);
+    try std.testing.expectEqual(@as(usize, 0), empty_again.len);
+    const not_moved = try runtime.takeDetached(alloc, 9, true);
+    defer alloc.free(not_moved);
+    try std.testing.expectEqual(@as(usize, 0), not_moved.len);
+    const other = try runtime.takeDetached(alloc, 8, true);
+    defer {
+        for (other) |id| alloc.free(id);
+        alloc.free(other);
+    }
+    try std.testing.expectEqual(@as(usize, 1), other.len);
+    try std.testing.expectEqualStrings("other-turn", other[0]);
 }
 
 test "a close awaits background work to its end and process exit cancels it" {

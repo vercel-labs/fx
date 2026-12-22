@@ -15,9 +15,9 @@ pub const Proxy = struct {
     request: *const fn (client: *std.http.Client, method: std.http.Method, uri: std.Uri, options: std.http.Client.RequestOptions) RequestError!std.http.Client.Request = directRequest,
 };
 
-/// What `Proxy.request` can fail with: std's errors, and a proxy that
-/// refused the tunnel or its credentials.
-pub const RequestError = std.http.Client.RequestError || error{ ProxyAuthenticationRequired, ProxyConnectFailed };
+/// What `Proxy.request` can fail with: std's errors, an unsendable header, and
+/// a proxy that refused the tunnel or its credentials.
+pub const RequestError = std.http.Client.RequestError || error{ InvalidHttpHeader, ProxyAuthenticationRequired, ProxyConnectFailed };
 
 /// Sends one request straight to its server, the engine's own way, for a
 /// host that hands in none, such as the dev lab. Plain http to `[::1]`,

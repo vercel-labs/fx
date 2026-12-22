@@ -1,0 +1,2982 @@
+# The nightly CI on main.
+#
+# Runs the full-size checks that pull requests do not run:
+# - Coverage map: builds fx with coverage (`zig build -Dcoverage=<folder>`,
+#   src/coverage_runtime.zig), runs every E2E file in parallel, and joins what
+#   each file ran into `coverage-map.json` (scripts/coverage_map.py) for pr.yml.
+# - Fuzzing (replaces fuzz.yml and fuzz-targets.yml): 20 minutes per target in
+#   tests/fuzz/targets.json, in parallel across target groups of at most 256.
+# - ThreadSanitizer (replaces tsan.yml): two parallel runs of all unit test
+#   shards and other builds with `-Dsanitize-thread=true`.
+# - macOS full E2E (replaces macos-e2e.yml): every root tests/e2e/*.test.ts
+#   file on macos-15 in six balanced shards, with no test retries.
+# - Stale-profile PGSO checks (replaces pgso-stale-linux-arm64.yml and
+#   pgso-stale-macos-arm64.yml): Linux arm64 and macOS arm64 stale candidates.
+# - Release dry run (replaces release-dry-run.yml): Linux and macOS PGSO
+#   qualification, packaging checks, arm64 eligibility, and Intel smoke test,
+#   plus manual external-build rehearsals.
+# - Session compatibility against all v2 releases (`session-compat-all`): tests
+#   every published release from v0.0.15 (the first v2 session format release)
+#   up to the newest against the nightly build. Releases older than v0.0.15 are
+#   covered by the converter's unit tests using `tests/fixtures/v1-sessions/`.
+# - Full-size TLA+ models and SDK durable model check (replaces the push-to-main
+#   branches of ci.yml and tla-mcp-call.yml, plus
+#   tla-configured-provider.yml).
+# - macOS binary size (replaces binary-size.yml's push-only macOS delta jobs):
+#   cross-compiles macOS x86_64 and arm64 ReleaseSafe binaries on Linux and
+#   measures and smoke-tests them on macos-15-intel and macos-15 against main.
+# - Dispatch-only benchmarks (replaces bench.yml's workflow_dispatch jobs):
+#   long-turn-memory, agent-capacity, libfx-ttft, signed-macos, and
+#   pgso-artifacts. Run only on workflow_dispatch with the matching suite choice.
+#
+# Shadow period and switch (`vars.FX_NEW_CI`):
+# - This workflow runs beside the old workflows until the switch.
+# - The 02:07 UTC schedule runs every suite once a day during the shadow weeks
+#   and after the switch.
+# - The extra sub-daily schedules (`17 1,4,19 * * *` for macOS E2E,
+#   `47 */6 * * *` for macOS arm64 stale PGSO, and `17 */2 * * *` for Linux
+#   arm64 stale PGSO) run only when `vars.FX_NEW_CI == 'true'`, so during the
+#   shadow weeks each suite runs once a day beside the old workflows, and after
+#   the switch at full frequency so nothing runs less often than today.
+# - Every step or job that writes outside the run (opening, commenting on, or
+#   closing GitHub issues; staging, receiving, confirming, or discarding the
+#   release inbox draft for external builds; pruning stale binary-size caches)
+#   also runs only when `vars.FX_NEW_CI == 'true'`. The checks themselves still
+#   run during the shadow weeks.
+name: Nightly
+
+on:
+  # Previous schedule times (UTC), kept here so nothing runs less often than
+  # today:
+  # - release-dry-run.yml:        "7 2 * * *"       (02:07 UTC, 1x/day; fewest merges and shortest macOS queue)
+  # - nightly.yml (coverage map): "0 7 * * *"       (07:00 UTC, 1x/day)
+  # - fuzz.yml:                   "23 7 * * *"      (07:23 UTC, 1x/day)
+  # - tsan.yml:                   "47 7 * * *"      (07:47 UTC, 1x/day)
+  # - macos-e2e.yml:              "17 1,4,19 * * *" (01:17, 04:17, 19:17 UTC, 3x/day; macOS quiet hours 00:00-05:59, 18:00-20:59)
+  # - pgso-stale-macos-arm64.yml: "47 */6 * * *"    (every 6 hours, 4x/day)
+  # - pgso-stale-linux-arm64.yml: "17 */2 * * *"    (every 2 hours, 12x/day)
+  schedule:
+    # Full nightly run (all suites). Runs during the shadow weeks and after.
+    - cron: "7 2 * * *"
+    # Extra sub-daily schedules (active only when vars.FX_NEW_CI == 'true'):
+    # macOS full E2E (3x/day, from macos-e2e.yml)
+    - cron: "17 1,4,19 * * *"
+    # Stale-profile PGSO macOS arm64 (4x/day, from pgso-stale-macos-arm64.yml)
+    - cron: "47 */6 * * *"
+    # Stale-profile PGSO Linux arm64 (12x/day, from pgso-stale-linux-arm64.yml)
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Suite to run (all runs every nightly suite)
+        type: choice
+        default: all
+        options:
+          - all
+          - coverage
+          - fuzz
+          - tsan
+          - macos-e2e
+          - pgso-stale
+          - release-dry-run
+          - session-compat
+          - tla
+          - sdk-model
+          - binary-size-macos
+          - long-turn-memory
+          - agent-capacity
+          - libfx-ttft
+          - signed-macos
+          - pgso-artifacts
+      target:
+        description: Fuzz only this target (leave empty for every target; from fuzz.yml)
+        type: string
+        default: ""
+      external_builds:
+        description: Wait for verified external builds of this main commit (from release-dry-run.yml)
+        type: boolean
+        default: false
+      signed_run:
+        description: Successful main Release validation run to compare (no signing credentials used; from bench.yml)
+        type: string
+        default: ""
+      pgso_control_artifact:
+        description: Qualified main PGSO artifact ID (from bench.yml)
+        type: string
+        default: ""
+      pgso_candidate_artifact:
+        description: Qualified candidate PGSO artifact ID, from a dispatched branch run (from bench.yml)
+        type: string
+        default: ""
+
+# Each schedule queues only behind its own previous run so the 4-hour full
+# nightly does not block the 2-hourly or 6-hourly stale PGSO checks, and a
+# dispatch on a branch does not queue behind main.
+concurrency:
+  group: nightly-${{ github.ref }}-${{ github.event.schedule || 'dispatch' }}
+  cancel-in-progress: false
+
+permissions:
+  actions: read
+  contents: read
+
+env:
+  FX_E2E_BUILD_CHANNEL: dev
+
+jobs:
+  # ============================================================================
+  # Coverage map (existing nightly.yml)
+  # ============================================================================
+
+  coverage-build:
+    name: Build fx with coverage
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'coverage'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The build writes this folder's path into fx, and every coverage job
+      # writes there: the runner's temp folder has the same path on each runner.
+      - name: Name the coverage folder
+        run: printf 'COVERAGE_FOLDER=%s/fx-coverage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      # build.zig locates node_api.h through the node on PATH for libfx-napi.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      # The addresses map back to source lines only with the debug
+      # information, so both builds keep it.
+      - name: Build
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dstrip=false -Dcoverage="$COVERAGE_FOLDER"
+          zig build libfx-napi -Dnapi-surface=core -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline -Dcoverage="$COVERAGE_FOLDER"
+
+      - name: Plan the coverage jobs
+        id: plan
+        run: printf 'jobs=%s\n' "$(python3 -m scripts.coverage_map plan)" >> "$GITHUB_OUTPUT"
+
+      - name: Share the binary with the coverage jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-linux-x86_64-coverage
+          path: zig-out/bin/fx
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Share libfx addon with the coverage jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfx-linux-x64-coverage
+          path: zig-out/lib/libfx.node
+          if-no-files-found: error
+          retention-days: 1
+
+  # Builds the coverage-instrumented fuzz replay test binaries
+  # (`fuzz-coverage-fx` and `fuzz-coverage-session-manager`) in parallel with
+  # coverage-build so nightly coverage wall time stays flat.
+  coverage-fuzz-build:
+    name: Build fuzz coverage tests
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'coverage'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Name the coverage folder
+        run: printf 'COVERAGE_FOLDER=%s/fx-coverage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Build fuzz coverage binaries
+        run: zig build install-fuzz-coverage -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip=false -Dcoverage="$COVERAGE_FOLDER"
+
+      - name: Share the fuzz coverage binaries with the coverage jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-coverage-binaries
+          path: |
+            zig-out/bin/fuzz-coverage-fx
+            zig-out/bin/fuzz-coverage-session-manager
+          if-no-files-found: error
+          retention-days: 1
+
+  coverage:
+    name: Coverage (${{ strategy.job-index }})
+    needs: [coverage-build, coverage-fuzz-build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        checks: ${{ fromJSON(needs.coverage-build.outputs.jobs) }}
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_REQUIRE_TMUX: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Name the coverage folder
+        run: printf 'COVERAGE_FOLDER=%s/fx-coverage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64-coverage
+          path: zig-out/bin
+
+      - name: Download fuzz coverage binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: fuzz-coverage-binaries
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx zig-out/bin/fuzz-coverage-fx zig-out/bin/fuzz-coverage-session-manager
+
+      # Some E2E files build their own Zig fixtures.
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-e2e-fixtures
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E system dependencies
+        # Covers the worst case of the mirror fallback: every apt call with its
+        # retries and kill delay, one after another.
+        timeout-minutes: 24
+        run: |
+          missing=()
+          command -v tmux >/dev/null 2>&1 || missing+=(tmux)
+          command -v zsh >/dev/null 2>&1 || missing+=(zsh)
+          # cli.test.ts runs the fish completion script only where fish is installed.
+          command -v fish >/dev/null 2>&1 || missing+=(fish)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            retry() {
+              local attempt
+              for attempt in 1 2; do
+                if "$@"; then
+                  return 0
+                fi
+                if [ "$attempt" -lt 2 ]; then
+                  printf 'Dependency install attempt %s failed; retrying in 5s\n' "$attempt" >&2
+                  sleep 5
+                fi
+              done
+              return 1
+            }
+            apt_update() {
+              sudo timeout --kill-after=15s 4m apt-get \
+                -o Acquire::Retries=3 \
+                -o Acquire::http::Timeout=30 \
+                -o Acquire::https::Timeout=30 \
+                update
+            }
+            apt_install() {
+              sudo timeout --kill-after=15s 3m apt-get \
+                -o Dpkg::Use-Pty=0 \
+                install -y "${missing[@]}"
+            }
+            use_runner_mirrors() {
+              printf 'The direct Ubuntu mirror failed; updating with the runner mirror list\n' >&2
+              sudo cp "$RUNNER_TEMP/apt-mirrors.txt" "$mirrors"
+              retry apt_update
+            }
+            # Installs the missing packages. When the runner's mirror list has a
+            # direct Ubuntu mirror, the update and the first install use only that
+            # mirror, because the Azure mirror can stall after APT fetched its
+            # metadata from the direct one. If either fails, the full runner list
+            # is restored, the update runs again with retries, and the install is
+            # retried. Without that list, the update and the install use retries.
+            mirrors=/etc/apt/apt-mirrors.txt
+            if [ -f "$mirrors" ] &&
+              grep -Eq '^https?://(archive|ports)\.ubuntu\.com/' "$mirrors"
+            then
+              cp "$mirrors" "$RUNNER_TEMP/apt-mirrors.txt"
+              sudo sed -i '/:\/\/azure\..*ubuntu\.com\//d' "$mirrors"
+              if apt_update; then
+                apt_install || { use_runner_mirrors; retry apt_install; }
+              else
+                use_runner_mirrors
+                retry apt_install
+              fi
+            else
+              retry apt_update
+              retry apt_install
+            fi
+          fi
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+          zsh --version
+          fish --version
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      - name: Setup Node for MCP conformance and libfx measurements
+        if: contains(matrix.checks, 'group:mcp-conformance') || contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install isolated MCP conformance package
+        if: contains(matrix.checks, 'group:mcp-conformance')
+        run: npm ci
+        working-directory: tests/e2e/conformance
+
+      - name: Download libfx coverage addon
+        if: contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
+        uses: actions/download-artifact@v4
+        with:
+          name: libfx-linux-x64-coverage
+          path: zig-out/lib
+
+      - name: Setup Bun for libfx measurements
+        if: contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Install SDK durable Worlds and node test dependencies
+        if: contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
+        run: |
+          npm ci --prefix sdk/durable
+          npm ci --prefix sdk/node
+
+      - name: Download TLC for TLA+ driver measurements
+        if: contains(matrix.checks, 'group:tla-') || contains(matrix.checks, 'group:sdk-model')
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          printf 'TLA2TOOLS_JAR=%s\n' "$jar" >> "$GITHUB_ENV"
+
+      - name: Record what each file and group runs
+        env:
+          CHECKS: ${{ matrix.checks }}
+          JOB: ${{ strategy.job-index }}
+        run: |
+          mkdir -p "$COVERAGE_FOLDER"
+          read -r -a checks <<< "$CHECKS"
+          python3 -m scripts.coverage_map run --binary zig-out/bin/fx --libfx-binary zig-out/lib/libfx.node --folder "$COVERAGE_FOLDER" --out "coverage-part-$JOB.json" "${checks[@]}"
+
+      - name: Share the part
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-part-${{ strategy.job-index }}
+          path: coverage-part-${{ strategy.job-index }}.json
+          if-no-files-found: error
+          retention-days: 1
+
+  coverage-map:
+    name: Coverage map
+    needs: coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the parts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: coverage-part-*
+          merge-multiple: true
+          path: parts
+
+      - name: Join the parts
+        run: python3 -m scripts.coverage_map merge --out coverage-map.json parts/*.json
+
+      - name: Save the map
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-map
+          path: coverage-map.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # ============================================================================
+  # Fuzzing (replaces fuzz.yml and fuzz-targets.yml)
+  # ============================================================================
+
+  # GitHub refuses a matrix of more than 256 jobs, so scripts/fuzz_nightly.py
+  # splits tests/fuzz/targets.json into groups of at most 256 targets. Up to
+  # three groups (768 targets) run in parallel below without calling a separate
+  # fuzz-targets.yml workflow.
+  fuzz-targets:
+    name: List fuzz targets
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && !inputs.external_builds) || inputs.suite == 'fuzz' || inputs.target != ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      group_1: ${{ steps.list.outputs.group_1 }}
+      group_2: ${{ steps.list.outputs.group_2 }}
+      group_3: ${{ steps.list.outputs.group_3 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: List targets
+        id: list
+        env:
+          ONLY: ${{ inputs.target }}
+        run: |
+          raw="$(python3 -m scripts.fuzz_nightly matrix --only "$ONLY")"
+          python3 - "$raw" <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, sys
+          line = sys.argv[1]
+          prefix = "matrix="
+          if not line.startswith(prefix):
+              sys.exit(f"unexpected matrix output: {line}")
+          include = json.loads(line[len(prefix):])["include"]
+          if len(include) > 3:
+              sys.exit(f"fuzz target groups ({len(include)}) exceed nightly.yml's 3 group jobs; add another fuzz group job")
+          for index in range(3):
+              targets = include[index]["targets"] if index < len(include) else "[]"
+              print(f"group_{index + 1}={targets}")
+          EOF
+
+  fuzz-1:
+    name: Fuzz ${{ matrix.target }}
+    needs: fuzz-targets
+    if: needs.fuzz-targets.outputs.group_1 != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.group_1) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Restores main's unit-test cache for the dependencies, compiler_rt, and
+      # libc it keeps. This job never saves a cache.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          # Main saves the unit test cache per shard; shard 0 is saved on main
+          # by pr.yml.
+          cache-key: pr-unit-ReleaseSafe-0
+
+      # shell_parity compares fx's parse with sh, dash, bash, and zsh.
+      - name: Install zsh
+        if: matrix.target == 'shell_parity'
+        run: command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+
+      - name: Fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          # Ubuntu has sh, dash, and bash, and the step above adds zsh, so
+          # shell_parity fails here if any of them is missing.
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+          BUDGET_SECONDS: "1200"
+        run: >-
+          python3 -m scripts.fuzz_nightly run
+          --target "$TARGET"
+          --out fuzz-output
+          --budget-seconds "$BUDGET_SECONDS"
+
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz-output/
+          if-no-files-found: warn
+          retention-days: 30
+
+      # Only main reports, and only after the switch (vars.FX_NEW_CI == 'true'),
+      # so a shadow run or branch dispatch cannot open issues.
+      - name: Report failure
+        if: failure() && github.ref == 'refs/heads/main' && vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 -m scripts.fuzz_nightly report
+          --target "$TARGET"
+          --out fuzz-output
+          --repo "$GITHUB_REPOSITORY"
+          --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA"
+
+  fuzz-2:
+    name: Fuzz ${{ matrix.target }}
+    needs: fuzz-targets
+    if: needs.fuzz-targets.outputs.group_2 != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.group_2) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      - name: Install zsh
+        if: matrix.target == 'shell_parity'
+        run: command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+
+      - name: Fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+          BUDGET_SECONDS: "1200"
+        run: >-
+          python3 -m scripts.fuzz_nightly run
+          --target "$TARGET"
+          --out fuzz-output
+          --budget-seconds "$BUDGET_SECONDS"
+
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz-output/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Report failure
+        if: failure() && github.ref == 'refs/heads/main' && vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 -m scripts.fuzz_nightly report
+          --target "$TARGET"
+          --out fuzz-output
+          --repo "$GITHUB_REPOSITORY"
+          --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA"
+
+  fuzz-3:
+    name: Fuzz ${{ matrix.target }}
+    needs: fuzz-targets
+    if: needs.fuzz-targets.outputs.group_3 != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.fuzz-targets.outputs.group_3) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-unit-ReleaseSafe-0
+
+      - name: Install zsh
+        if: matrix.target == 'shell_parity'
+        run: command -v zsh >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq zsh; }
+
+      - name: Fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          FX_TEST_SHELL_PARITY_ALL_SHELLS: "1"
+          BUDGET_SECONDS: "1200"
+        run: >-
+          python3 -m scripts.fuzz_nightly run
+          --target "$TARGET"
+          --out fuzz-output
+          --budget-seconds "$BUDGET_SECONDS"
+
+      - name: Upload failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz-output/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Report failure
+        if: failure() && github.ref == 'refs/heads/main' && vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 -m scripts.fuzz_nightly report
+          --target "$TARGET"
+          --out fuzz-output
+          --repo "$GITHUB_REPOSITORY"
+          --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA"
+
+  # ============================================================================
+  # ThreadSanitizer (replaces tsan.yml, two runs in parallel)
+  # ============================================================================
+
+  tsan:
+    name: Unit tests with ThreadSanitizer (${{ matrix.shard.label }}, run ${{ matrix.run }}/2)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tsan'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        run: [1, 2]
+        shard:
+          - id: 0
+            label: "1/13"
+          - id: 1
+            label: "2/13"
+          - id: 2
+            label: "3/13"
+          - id: 3
+            label: "4/13"
+          - id: 4
+            label: "5/13"
+          - id: 5
+            label: "6/13"
+          - id: 6
+            label: "7/13"
+          - id: 7
+            label: "8/13"
+          - id: 8
+            label: "9/13"
+          - id: 9
+            label: "10/13"
+          - id: 10
+            label: "11/13"
+          - id: 11
+            label: "12/13"
+          - id: 12
+            label: "13/13"
+          # The builds of `zig build test` besides fx's own unit tests, the
+          # session manager's tests among them.
+          - id: other
+            label: "other builds"
+    env:
+      # fx's own unit tests run in 13 shards under ThreadSanitizer: ui/resize_tests
+      # (about 32 minutes alone under TSan) splits into 4 exact-name sub-shards and
+      # all other groups balance across 9 shards, keeping every shard under ~20 min.
+      UNIT_SHARD_COUNT: 13
+      UNIT_SHARD: ${{ matrix.shard.id }}
+      # Report every race, keep running, and leave the exit status to the
+      # tests themselves. The unit tests run each command through the
+      # installed fx, which is sanitized too, and by default a sanitized
+      # process that still has other threads waits a second before it exits.
+      # That wait would hold every command open past what the command tests
+      # time, so it is off.
+      TSAN_OPTIONS: halt_on_error=0:abort_on_error=0:exitcode=0:atexit_sleep_ms=0
+    steps:
+      - uses: actions/checkout@v4
+
+      # Restores main's unit-test cache for the dependencies, compiler_rt, and
+      # libc it keeps. This job never saves a cache.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          # Main saves the unit test cache per shard in pr.yml.
+          cache-key: pr-unit-ReleaseSafe-0
+
+      # ReleaseSafe, as the CI unit tests use, runs far faster than Debug
+      # under ThreadSanitizer. The test binary prints nothing until it ends,
+      # so --test-timeout names a test that hangs, stops it, and runs the
+      # rest, instead of leaving the step silent until its limit. The slowest
+      # test takes about 80 seconds under ThreadSanitizer.
+      - name: Run the unit tests
+        id: tests
+        timeout-minutes: 80
+        run: |
+          set -o pipefail
+          if [ "$UNIT_SHARD" = other ]; then
+            printf 'Unit test builds besides fx'"'"'s own: zig build test-other\n'
+            zig build test-other -Doptimize=ReleaseSafe -Dsanitize-thread=true --summary all --test-timeout 300s 2>&1 | tee -a tsan.log
+            exit 0
+          fi
+          # The list of every test file, so each shard compiles all of its
+          # tests; see scripts/unit_test_shards.py.
+          python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig
+          filters_file="$RUNNER_TEMP/unit-test-filters"
+          python3 -m scripts.unit_test_shards filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT" --split ui/resize_tests:4 > "$filters_file"
+          mapfile -t filters < "$filters_file"
+          test "${#filters[@]}" -gt 0
+          step="test-fx"
+          printf 'Unit test shard %s/%s: zig build %s with %s filters\n' "$((UNIT_SHARD + 1))" "$UNIT_SHARD_COUNT" "$step" "${#filters[@]}"
+          zig build "$step" -Doptimize=ReleaseSafe -Dsanitize-thread=true "${filters[@]}" --summary all --test-timeout 300s 2>&1 | tee -a tsan.log
+        continue-on-error: true
+
+      # The tests' step may fail, and the job still passes, so the summary
+      # names a step that did not pass: a test that failed, crashed, or timed
+      # out, or a step that ran out of time, covers fewer tests than it should.
+      - name: Summarize races
+        if: always()
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          if [ "$TESTS_OUTCOME" != success ]; then
+            echo "::warning title=Unit tests with ThreadSanitizer (${{ matrix.shard.label }}, run ${{ matrix.run }}/2)::The unit test step ended with $TESTS_OUTCOME, so some tests may not have run; see the log."
+          fi
+          {
+            echo "## ThreadSanitizer"
+            echo
+            echo "Unit test step: $TESTS_OUTCOME"
+            echo
+            count=$(grep -c 'WARNING: ThreadSanitizer' tsan.log || true)
+            echo "Reports: ${count:-0}"
+            echo
+            if [ "${count:-0}" -gt 0 ]; then
+              echo "| Reports | Race |"
+              echo "|---|---|"
+              # A report that the step's limit cut off has no SUMMARY line.
+              (grep 'SUMMARY: ThreadSanitizer' tsan.log || true) \
+                | sed -E 's/^.*SUMMARY: ThreadSanitizer: //; s/ \([^)]*\)//' \
+                | sort | uniq -c | sort -rn \
+                | awk '{ n = $1; $1 = ""; sub(/^ /, ""); printf "| %s | `%s` |\n", n, $0 }'
+            fi
+            echo
+            echo '```'
+            grep -E '^Build Summary' tsan.log || echo "no build summary"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tsan-log-${{ matrix.shard.id }}-run-${{ matrix.run }}
+          path: tsan.log
+          if-no-files-found: ignore
+
+  # ============================================================================
+  # macOS full E2E (replaces macos-e2e.yml)
+  # ============================================================================
+
+  macos-e2e-gate:
+    name: Decide whether main changed (macOS E2E)
+    if: >-
+      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,19 * * *' && vars.FX_NEW_CI == 'true'))) ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'macos-e2e'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare with the last finished run
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 -m scripts.macos_e2e gate
+          --repo "$GITHUB_REPOSITORY"
+          --event "$GITHUB_EVENT_NAME"
+          --commit "$GITHUB_SHA"
+          --run-id "$GITHUB_RUN_ID"
+
+  # A Linux cross build with these flags gives the same bytes as a build on
+  # macOS (.github/workflows/binary-size.yml), so the shards wait for a macOS
+  # runner only once.
+  macos-e2e-build:
+    name: Build fx for macOS arm64
+    needs: macos-e2e-gate
+    if: needs.macos-e2e-gate.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ci.yml's darwin-arm64 addon build saves this cache on main, with the
+      # aarch64-macos libc and compiler_rt this build reuses.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk-napi-darwin-arm64
+
+      - name: Build
+        run: zig build -Dtarget=aarch64-macos -Doptimize=ReleaseSafe -Dupdate-channel=dev
+
+      - name: Check the binary
+        run: |
+          file zig-out/bin/fx | tee "$RUNNER_TEMP/fx-file.txt"
+          grep -q 'Mach-O 64-bit arm64 executable' "$RUNNER_TEMP/fx-file.txt"
+
+      - name: Share the binary with the E2E shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-macos-arm64-e2e
+          path: zig-out/bin/fx
+          retention-days: 1
+          if-no-files-found: error
+
+  macos-e2e:
+    name: macOS arm64 full E2E (shard ${{ matrix.shard.label }})
+    needs: macos-e2e-build
+    runs-on: macos-15
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard:
+          - index: 0
+            label: "1/6"
+          - index: 1
+            label: "2/6"
+          - index: 2
+            label: "3/6"
+          - index: 3
+            label: "4/6"
+          - index: 4
+            label: "5/6"
+          - index: 5
+            label: "6/6"
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_REQUIRE_TMUX: "1"
+      SHARD_INDEX: ${{ matrix.shard.index }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download the shared binary
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-macos-arm64-e2e
+          path: zig-out/bin
+
+      - name: Restore the executable bit
+        run: chmod +x zig-out/bin/fx
+
+      - name: Smoke test the binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      # Some E2E fixtures build small Zig helpers.
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      # The Linux shards install fish for cli.test.ts's completion check, and
+      # runner.test.ts and sandbox-provider.test.ts need GNU find, GNU
+      # coreutils, and bash 4.4, as the Linux sandbox has them.
+      - name: Install E2E system dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          command -v tmux >/dev/null 2>&1 || brew install --quiet tmux
+          brew install --quiet bash coreutils findutils fish
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+          zsh --version
+          fish --version
+
+      - name: Install E2E dependencies
+        run: bun install --frozen-lockfile
+        working-directory: tests/e2e
+
+      # A failing session fault grid row writes what it saw here (tests/e2e/sessions.test.ts, keepGridEvidence).
+      # The shard count is the matrix's size, so it cannot disagree with the shards that run.
+      # FX_E2E_NO_RETRY=1 ensures a pass on retry cannot hide a race.
+      - name: Run this shard of every E2E file
+        working-directory: tests/e2e
+        shell: bash
+        env:
+          FX_E2E_ARTIFACT_DIR: ${{ runner.temp }}/fx-e2e-evidence
+          FX_E2E_FAILED_UNITS: ${{ runner.temp }}/fx-e2e-failed/failed-units-${{ matrix.shard.index }}.txt
+          FX_E2E_NO_RETRY: "1"
+        run: |
+          mkdir -p "$(dirname "$FX_E2E_FAILED_UNITS")"
+          : > "$FX_E2E_FAILED_UNITS"
+          bun ci-shards.ts --shard-count "${{ strategy.job-total }}" --shard-index "$SHARD_INDEX" \
+            --weights macos-shard-weights.json > "$RUNNER_TEMP/fx-macos-shard.txt"
+          files=()
+          while IFS= read -r test_file; do
+            files+=("$test_file")
+          done < "$RUNNER_TEMP/fx-macos-shard.txt"
+          test "${#files[@]}" -gt 0
+          printf 'Running %s E2E files:\n' "${#files[@]}"
+          printf '  %s\n' "${files[@]}"
+          ./ci-run-files.sh "${files[@]}"
+
+      - name: Keep the list of failed files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-e2e-failed-${{ matrix.shard.index }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fx-e2e-failed
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # The folder holds files only when a row failed, and nothing is uploaded when it is empty.
+      - name: Keep what a failing E2E row saw
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-e2e-evidence-shard-${{ matrix.shard.index }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fx-e2e-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  # A run that the gate skipped reports nothing: its build and shards were
+  # skipped, so no job failed and none passed.
+  macos-e2e-report:
+    name: Report macOS E2E result
+    needs: [macos-e2e-gate, macos-e2e-build, macos-e2e]
+    if: >-
+      always() && (
+        (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 1,4,19 * * *' && vars.FX_NEW_CI == 'true'))) ||
+        (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'macos-e2e'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the lists of failed files
+        if: needs.macos-e2e.result != 'skipped'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macos-e2e-failed-*-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fx-e2e-failed
+          merge-multiple: true
+
+      # Only a run on main touches the issue, and only after the switch
+      # (vars.FX_NEW_CI == 'true'), so shadow runs and branch dispatches cannot
+      # open or close it.
+      - name: Open, update, or close the issue
+        if: vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          args=(--repo "$GITHUB_REPOSITORY" --run-url "$RUN_URL" --commit "$GITHUB_SHA" --failed-dir "$RUNNER_TEMP/fx-e2e-failed")
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            args+=(--preview)
+          fi
+          python3 -m scripts.macos_e2e report "${args[@]}"
+
+  # ============================================================================
+  # Stale-profile PGSO checks (replaces pgso-stale-linux-arm64.yml and
+  # pgso-stale-macos-arm64.yml)
+  # ============================================================================
+
+  pgso-stale-linux-arm64-decide:
+    name: Decide whether this commit needs a stale PGSO check (Linux arm64)
+    if: >-
+      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '17 */2 * * *' && vars.FX_NEW_CI == 'true'))) ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'pgso-stale'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Only an earlier scheduled check that built the candidate and reported
+      # its result counts. If the answer cannot be read, the commit is checked.
+      - name: Skip a scheduled check of a commit already checked
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            checked=$(python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --target aarch64-linux) || checked=false
+            if [ "$checked" = true ]; then
+              run=false
+              printf 'main has not changed since the last check of %s\n' "$GITHUB_SHA"
+            fi
+          fi
+          printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
+
+  pgso-stale-linux-arm64:
+    name: Stale-profile PGSO candidate (Linux arm64)
+    needs: pgso-stale-linux-arm64-decide
+    if: needs.pgso-stale-linux-arm64-decide.outputs.run == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = aarch64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+
+      - name: Find the last qualified night's profile
+        id: night
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux)
+          printf '%s\n' "$night"
+          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
+          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+
+      - name: Download the night's candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.night.outputs.run-id }}
+          ARTIFACT: ${{ steps.night.outputs.artifact }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
+
+      - name: Build the candidate from the night's profile
+        run: |
+          python3 -m scripts.pgso.stale candidate \
+            --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+            --target aarch64-linux
+
+      - name: Smoke test the candidate
+        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-stale-linux-arm64-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-stale/manifest.json
+            ${{ runner.temp }}/fx-pgso-stale/logs
+          if-no-files-found: warn
+          retention-days: 7
+
+  # Only a scheduled check of main reports, so a dispatch cannot open or close
+  # the issue.
+  pgso-stale-linux-arm64-report:
+    name: Report stale-profile PGSO result (Linux arm64)
+    needs: [pgso-stale-linux-arm64-decide, pgso-stale-linux-arm64]
+    if: always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && needs.pgso-stale-linux-arm64-decide.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Open, update, or close the stale-profile issue
+        if: vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.pgso-stale-linux-arm64.result == 'success' && 'success' || 'failure' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 -m scripts.pgso.stale report
+          --repo "$GITHUB_REPOSITORY"
+          --result "$RESULT"
+          --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA"
+          --target aarch64-linux
+
+  pgso-stale-macos-arm64-decide:
+    name: Decide whether this commit needs a stale PGSO check (macOS arm64)
+    if: >-
+      (github.event_name == 'schedule' && (github.event.schedule == '7 2 * * *' || (github.event.schedule == '47 */6 * * *' && vars.FX_NEW_CI == 'true'))) ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'pgso-stale'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Skip a scheduled check of a commit already checked
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            checked=$(python3 -m scripts.pgso.stale already-checked --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --target aarch64-macos) || checked=false
+            if [ "$checked" = true ]; then
+              run=false
+              printf 'main has not changed since the last check of %s\n' "$GITHUB_SHA"
+            fi
+          fi
+          printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
+
+  pgso-stale-macos-arm64:
+    name: Stale-profile PGSO candidate (macOS arm64)
+    needs: pgso-stale-macos-arm64-decide
+    if: needs.pgso-stale-macos-arm64-decide.outputs.run == 'true'
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      actions: read
+      contents: read
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Setup pinned tools
+        id: setup
+        uses: ./.github/actions/setup-pgso
+        with:
+          llvm: "true"
+
+      - name: Find the last qualified night's profile
+        id: night
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-macos)
+          printf '%s\n' "$night"
+          printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")" >> "$GITHUB_OUTPUT"
+          printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")" >> "$GITHUB_OUTPUT"
+
+      - name: Download the night's candidate artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ steps.night.outputs.run-id }}
+          ARTIFACT: ${{ steps.night.outputs.artifact }}
+        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
+
+      - name: Build the candidate from the night's profile
+        run: |
+          python3 -m scripts.pgso.stale candidate \
+            --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
+            --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
+            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
+            --target aarch64-macos
+
+      - name: Smoke test the candidate
+        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-stale-macos-arm64-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          overwrite: true
+          path: |
+            ${{ runner.temp }}/fx-pgso-stale/manifest.json
+            ${{ runner.temp }}/fx-pgso-stale/logs
+          if-no-files-found: warn
+          retention-days: 7
+
+  pgso-stale-macos-arm64-report:
+    name: Report stale-profile PGSO result (macOS arm64)
+    needs: [pgso-stale-macos-arm64-decide, pgso-stale-macos-arm64]
+    if: always() && github.event_name == 'schedule' && github.ref == 'refs/heads/main' && needs.pgso-stale-macos-arm64-decide.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Open, update, or close the macOS stale-profile issue
+        if: vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.pgso-stale-macos-arm64.result == 'success' && 'success' || 'failure' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: >-
+          python3 -m scripts.pgso.stale report
+          --repo "$GITHUB_REPOSITORY"
+          --result "$RESULT"
+          --run-url "$RUN_URL"
+          --commit "$GITHUB_SHA"
+          --target aarch64-macos
+
+  # ============================================================================
+  # Release dry run (replaces release-dry-run.yml)
+  # ============================================================================
+
+  dry-run-select:
+    name: Select the commit to build (release dry run)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'release-dry-run' || inputs.external_builds))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      external: ${{ github.event_name == 'workflow_dispatch' && inputs.external_builds }}
+      sha: ${{ steps.pick.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The pick walks main's first-parent history.
+          fetch-depth: 0
+
+      - name: Pick main's newest green commit
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+          EXTERNAL_BUILDS: ${{ github.event_name == 'workflow_dispatch' && inputs.external_builds }}
+        run: |
+          set -euo pipefail
+          if [ "${EXTERNAL_BUILDS:-false}" = true ]; then
+            test "$REF" = refs/heads/main || { echo "External builds require main" >&2; exit 1; }
+            test "$GITHUB_RUN_ATTEMPT" = 1 || { echo "Start a fresh external rehearsal" >&2; exit 1; }
+            echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$REF" != refs/heads/main ]; then
+            echo "A run on ${REF} builds its own commit ${HEAD_SHA}."
+            echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! GREEN_SHA=$(python3 -m scripts.green_main newest --repo "$GITHUB_REPOSITORY"); then
+            echo "::warning::could not look up main's newest green commit; building main's head ${HEAD_SHA}"
+            GREEN_SHA=$HEAD_SHA
+          elif [ -z "$GREEN_SHA" ]; then
+            echo "::warning::no recent commit on main passed CI on push; building main's head ${HEAD_SHA}"
+            GREEN_SHA=$HEAD_SHA
+          else
+            echo "Building ${GREEN_SHA}, main's newest commit that passed CI on push."
+          fi
+          echo "sha=${GREEN_SHA}" >> "$GITHUB_OUTPUT"
+
+  dry-run-build-linux-aarch64:
+    needs: dry-run-select
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/pgso-linux-arm64.yml
+    with:
+      ref: ${{ needs.dry-run-select.outputs.sha }}
+
+  dry-run-build-linux-x86_64:
+    if: needs.dry-run-select.outputs.external != 'true'
+    needs: dry-run-select
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/pgso-linux-x86_64.yml
+    with:
+      ref: ${{ needs.dry-run-select.outputs.sha }}
+
+  dry-run-build-macos-arm64:
+    if: needs.dry-run-select.outputs.external != 'true'
+    needs: dry-run-select
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/pgso-macos-arm64.yml
+    with:
+      ref: ${{ needs.dry-run-select.outputs.sha }}
+
+  dry-run-stage-external:
+    name: Create the temporary upload draft
+    needs: dry-run-select
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_CI == 'true'
+    environment: dry-run-inbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      draft-id: ${{ steps.create.outputs.draft-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Create an unpublished draft for this run
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.release_inbox create
+
+  dry-run-receive-linux-x86_64:
+    needs: [dry-run-select, dry-run-stage-external]
+    if: needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_CI == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/receive-pgso.yml
+    with:
+      draft-id: ${{ needs.dry-run-stage-external.outputs.draft-id }}
+      target: x86_64-linux
+
+  dry-run-receive-macos-arm64:
+    needs: [dry-run-select, dry-run-stage-external]
+    if: needs.dry-run-select.outputs.external == 'true' && vars.FX_NEW_CI == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/receive-pgso.yml
+    with:
+      draft-id: ${{ needs.dry-run-stage-external.outputs.draft-id }}
+      target: aarch64-macos
+
+  # Keep the packaging steps in sync with Release after choosing the source.
+  dry-run-package-linux:
+    needs: [dry-run-select, dry-run-build-linux-aarch64, dry-run-build-linux-x86_64, dry-run-receive-linux-x86_64]
+    if: ${{ !cancelled() && needs.dry-run-select.result == 'success' && needs.dry-run-build-linux-aarch64.result == 'success' && (needs.dry-run-build-linux-x86_64.result == 'success' || needs.dry-run-receive-linux-x86_64.result == 'success') }}
+    name: Package ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            arch: aarch64
+            artifact-id: ${{ needs.dry-run-build-linux-aarch64.outputs.artifact-id }}
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            arch: x86_64
+            artifact-id: ${{ needs.dry-run-build-linux-x86_64.outputs.artifact-id || needs.dry-run-receive-linux-x86_64.outputs.artifact-id }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      ARCHIVE: fx-${{ matrix.name }}.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.dry-run-select.outputs.sha }}
+
+      - name: Require native host
+        run: test "$(uname -m)" = "$ARCH"
+
+      - name: Require one evidence artifact
+        env:
+          ARTIFACT_ID: ${{ matrix.artifact-id }}
+          EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          if [ "$EXTERNAL" = true ]; then
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
+
+      - name: Download eligible candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ matrix.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fx-pgso
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso/candidate/fx"
+
+      - name: Confirm release eligibility
+        run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso" >/dev/null
+
+      - name: Confirm the candidate is the qualified binary
+        run: |
+          python3 - "$RUNNER_TEMP/fx-pgso" <<'EOF'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+          expected = manifest["evidence"]["artifacts"]["candidate"]["sha256"]
+          actual = hashlib.sha256((root / "candidate/fx").read_bytes()).hexdigest()
+          if actual != expected:
+              sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
+          EOF
+
+      - name: Check stable feature set
+        run: python3 -m scripts.check_stable --run "$RUNNER_TEMP/fx-pgso/candidate/fx"
+
+      - name: Smoke-test the candidate
+        run: |
+          "$RUNNER_TEMP/fx-pgso/candidate/fx" --version
+          "$RUNNER_TEMP/fx-pgso/candidate/fx" help >/dev/null
+
+      - name: Package stable release candidate
+        run: |
+          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"linux PGSO executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$RUNNER_TEMP/fx-pgso/candidate/fx" >> "$GITHUB_STEP_SUMMARY"
+          package_dir="$RUNNER_TEMP/fx-release-package"
+          mkdir -p "$package_dir"
+          cp "$RUNNER_TEMP/fx-pgso/candidate/fx" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf "$RUNNER_TEMP/$ARCHIVE" -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          cd "$RUNNER_TEMP"
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+
+      - name: Upload stable release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fx-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}/${{ env.ARCHIVE }}
+            ${{ runner.temp }}/${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
+
+  # Release's sign-macos checks the candidate before it signs it. This
+  # job runs those checks and stops before signing, which needs the
+  # apple-signing approval.
+  dry-run-check-macos-arm64:
+    needs: [dry-run-select, dry-run-build-macos-arm64, dry-run-receive-macos-arm64]
+    if: ${{ !cancelled() && needs.dry-run-select.result == 'success' && (needs.dry-run-build-macos-arm64.result == 'success' || needs.dry-run-receive-macos-arm64.result == 'success') }}
+    name: Check macos-arm64 eligibility
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.dry-run-select.outputs.sha }}
+
+      - name: Require native arm64 host
+        run: test "$(uname -m)" = arm64
+
+      - name: Require one evidence artifact
+        env:
+          ARTIFACT_ID: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id || needs.dry-run-receive-macos-arm64.outputs.artifact-id }}
+          EXTERNAL: ${{ needs.dry-run-select.outputs.external }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]
+          if [ "$EXTERNAL" = true ]; then
+            test "$GITHUB_RUN_ATTEMPT" = 1
+          fi
+
+      - name: Download eligible candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ needs.dry-run-build-macos-arm64.outputs.artifact-id || needs.dry-run-receive-macos-arm64.outputs.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fx-pgso-aggregate
+
+      - name: Verify the arm64 candidate
+        run: |
+          root="$RUNNER_TEMP/fx-pgso-aggregate"
+          expected=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["evidence"]["artifacts"]["candidate"]["sha256"])' < "$root/manifest.json")
+          test "$(shasum -a 256 "$root/candidate/fx" | cut -d' ' -f1)" = "$expected"
+          test "$(xcrun lipo -archs "$root/candidate/fx")" = arm64
+
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
+      - name: Check stable feature set
+        run: python3 -m scripts.check_stable "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+
+      - name: Confirm release eligibility
+        run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso-aggregate" >/dev/null
+
+      - name: Smoke-test the unsigned candidate
+        run: |
+          "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" --version
+          "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" help >/dev/null
+
+  # Release's build-macos-x86_64, on Linux as there, without the client
+  # secret. Signing needs the apple-signing approval, so the Intel Mac below
+  # runs the unsigned binary.
+  dry-run-build-macos-x86_64:
+    needs: dry-run-select
+    name: Build macos-x86_64 (unsigned)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.dry-run-select.outputs.sha }}
+
+      # No Zig cache: a cache from an earlier run must not reach a release
+      # binary, as in Release.
+      - name: Setup Zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
+
+      - name: Check the unsigned Intel binary
+        run: |
+          python3 -m scripts.check_stable zig-out/bin/fx
+          file zig-out/bin/fx | tee "$RUNNER_TEMP/fx-file.txt"
+          grep -q 'Mach-O 64-bit x86_64 executable' "$RUNNER_TEMP/fx-file.txt"
+
+      - name: Upload the unsigned Intel binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-macos-x86_64
+          path: zig-out/bin/fx
+          retention-days: 7
+          if-no-files-found: error
+
+  dry-run-smoke-macos-x86_64:
+    needs: dry-run-build-macos-x86_64
+    name: Smoke-test macos-x86_64 (unsigned)
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Require native Intel host
+        run: test "$(uname -m)" = x86_64
+
+      - name: Download the unsigned Intel binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-macos-x86_64
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Smoke-test the unsigned Intel binary
+        run: |
+          ./zig-out/bin/fx --version
+          ./zig-out/bin/fx help >/dev/null
+          python3 -c 'import pathlib; n = pathlib.Path("zig-out/bin/fx").stat().st_size; print(f"macOS Intel unsigned executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' >> "$GITHUB_STEP_SUMMARY"
+
+  dry-run-confirm-external:
+    name: Confirm all four dry-run results
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.external_builds && vars.FX_NEW_CI == 'true'
+    needs:
+      - dry-run-select
+      - dry-run-build-linux-aarch64
+      - dry-run-build-linux-x86_64
+      - dry-run-build-macos-arm64
+      - dry-run-stage-external
+      - dry-run-receive-linux-x86_64
+      - dry-run-receive-macos-arm64
+      - dry-run-package-linux
+      - dry-run-check-macos-arm64
+      - dry-run-build-macos-x86_64
+      - dry-run-smoke-macos-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require both receipts and all native checks in this attempt
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 - <<'PYTHON'
+          import json, os, sys
+          for name, job in json.loads(os.environ["NEEDS"]).items():
+              expected = "skipped" if name in ("dry-run-build-linux-x86_64", "dry-run-build-macos-arm64") else "success"
+              if job["result"] != expected:
+                  sys.exit(f"{name}: expected {expected}, got {job['result']}")
+          PYTHON
+
+  dry-run-discard-staging:
+    name: Remove the temporary upload draft
+    needs: [dry-run-stage-external, dry-run-confirm-external]
+    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.external_builds && vars.FX_NEW_CI == 'true' && needs.dry-run-confirm-external.result == 'success'
+    environment: dry-run-inbox
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the draft identity again before removal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_ID: ${{ needs.dry-run-stage-external.outputs.draft-id }}
+        run: python3 -m scripts.release_inbox discard
+
+  dry-run-report:
+    needs:
+      - dry-run-select
+      - dry-run-build-linux-aarch64
+      - dry-run-build-linux-x86_64
+      - dry-run-build-macos-arm64
+      - dry-run-package-linux
+      - dry-run-check-macos-arm64
+      - dry-run-build-macos-x86_64
+      - dry-run-smoke-macos-x86_64
+    name: Report release dry run result
+    # A manual external rehearsal does not describe the nightly builders.
+    if: >-
+      always() && github.ref == 'refs/heads/main' && !inputs.external_builds && (
+        (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+        (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'release-dry-run'))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Open, update, or close the dry run issue
+        if: vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          # The commit the night built, or the run's own when the pick failed.
+          COMMIT: ${{ needs.dry-run-select.outputs.sha || github.sha }}
+        run: >-
+          python3 -m scripts.release_dry_run report
+          --repo "$GITHUB_REPOSITORY"
+          --run-url "$RUN_URL"
+          --commit "$COMMIT"
+
+  # ============================================================================
+  # Full-size SDK durable model check (ci.yml main always-on libfx check)
+  # ============================================================================
+
+  sdk-wasm:
+    name: SDK build (WASM)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'sdk-model'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk-wasm
+
+      - name: Build WASM surfaces (ReleaseSmall)
+        run: |
+          zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall
+          zig build fx-term-wasm -Dwasm-surface=term -Doptimize=ReleaseSmall
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      # The SDK jobs test the modules the package ships, after wasm-opt.
+      - name: Shrink WASM surfaces with wasm-opt
+        run: |
+          npm ci --prefix sdk/tools
+          node sdk/scripts/optimize-wasm.mjs zig-out/bin/fx-core.wasm zig-out/bin/fx-term.wasm
+
+      - name: Share WASM surfaces with SDK model check
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-wasm
+          path: |
+            zig-out/bin/fx-core.wasm
+            zig-out/bin/fx-term.wasm
+          if-no-files-found: error
+          retention-days: 1
+
+  sdk-napi-linux-x64:
+    name: SDK build (N-API, linux-x64)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'sdk-model'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.zig locates node_api.h through the node on PATH.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-sdk-napi-linux-x64
+
+      - name: Build N-API addon
+        run: |
+          zig build libfx-napi -Dnapi-surface=core -Dtarget=x86_64-linux-gnu.2.34 -Dcpu=baseline
+          mkdir -p native-addons
+          cp zig-out/lib/libfx.node native-addons/libfx.linux-x64.node
+
+      - name: Share the addon with SDK model check
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-napi-linux-x64
+          path: native-addons/libfx.linux-x64.node
+          if-no-files-found: error
+          retention-days: 1
+
+  # The durable-session model check runs in four parts side by side, each with
+  # its own drivers; see scripts/sdk-model-check.sh.
+  sdk-model:
+    name: SDK durable model check (part ${{ matrix.part }}/4)
+    needs: [sdk-wasm, sdk-napi-linux-x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Download WASM surfaces
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-wasm
+          path: zig-out/bin
+
+      - name: Download Linux addon
+        uses: actions/download-artifact@v4
+        with:
+          name: sdk-napi-linux-x64
+          path: native-addons
+
+      - name: Install the Linux addon
+        run: |
+          mkdir -p zig-out/lib
+          cp native-addons/libfx.linux-x64.node zig-out/lib/libfx.node
+
+      - name: Install terminal test dependencies
+        run: npm ci --prefix sdk/node
+
+      - name: Install the durable Worlds
+        run: npm ci --prefix sdk/durable
+
+      - name: Model-check durable sessions and drive the code along the model
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" scripts/sdk-model-check.sh "$PART"
+
+  # ============================================================================
+  # Shared ReleaseSafe fx build for session compatibility and TLA+ drivers
+  # ============================================================================
+
+  # Uses a distinct artifact name (`fx-linux-x86_64-nightly`) so it does not
+  # collide with dry-run-package-linux's `fx-linux-x86_64` tarball artifact.
+  build:
+    name: Build fx (ReleaseSafe, for nightly checks)
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla' || inputs.suite == 'session-compat'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+
+      - name: Smoke test fresh binary
+        run: scripts/smoke-binary.sh zig-out/bin/fx
+
+      - name: Share the binary with nightly jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-linux-x86_64-nightly
+          path: zig-out/bin/fx
+          if-no-files-found: error
+          retention-days: 1
+
+  # ============================================================================
+  # Session compatibility against every released v2 version
+  # ============================================================================
+
+  # Lists every published release tag from v0.0.15 (the first release that
+  # wrote ~/.fx/sessions/v2/ by default; see CHANGELOG.md 0.0.15) up to the
+  # newest. Releases older than v0.0.15 (such as v0.0.14) are covered by the
+  # converter's unit tests with tests/fixtures/v1-sessions/.
+  session-compat-tags:
+    name: List v2 session release tags
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'session-compat'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tags: ${{ steps.list.outputs.tags }}
+    steps:
+      - name: List published v2 release tags
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName \
+            | python3 -c '
+          import json, re, sys
+          releases = json.load(sys.stdin)
+          tags = []
+          for entry in releases:
+              tag = entry.get("tagName", "")
+              match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", tag)
+              if match is None:
+                  continue
+              version = tuple(int(part) for part in match.groups())
+              if version >= (0, 0, 15):
+                  tags.append((version, tag))
+          tags.sort()
+          if not tags:
+              sys.exit("no published v2 session release tags (>= v0.0.15) found")
+          print("tags=" + json.dumps([tag for _, tag in tags]))
+          ' >> "$GITHUB_OUTPUT"
+
+  session-compat-all:
+    name: Session compatibility (${{ matrix.tag }})
+    needs: [build, session-compat-tags]
+    if: needs.session-compat-tags.outputs.tags != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.session-compat-tags.outputs.tags) }}
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64-nightly
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install E2E dependencies
+        working-directory: tests/e2e
+        run: bun install --frozen-lockfile
+
+      - name: Open sessions across this build and ${{ matrix.tag }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FX_STABLE_TAG: ${{ matrix.tag }}
+        run: tests/e2e/session-compat/run.sh
+
+  # ============================================================================
+  # Full-size TLA+ models and drivers (ci.yml main always-on & push branches,
+  # tla-mcp-call.yml, tla-configured-provider.yml)
+  # ============================================================================
+
+  tla-mcp:
+    name: TLA+ MCP engine models and driver
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      # The MCP driver builds its labs against src/mcp/.
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Model-check the MCP engine, and drive src/mcp/ along the models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          python3 tests/tla/mcp/run.py check
+          bun tests/tla/drivers/mcp/driver.ts
+
+  tla-mcp-host-models:
+    name: TLA+ MCP host ${{ matrix.label }}
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: signin
+            label: SignIn model
+          - part: models
+            label: other models
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check the MCP host
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          file=./tests/tla/drivers/mcp_host/models.test.ts
+          args=()
+          case "$PART" in
+            signin)
+              export FX_MCP_HOST_MODELS=SignIn
+              args=(-t 'TLC: ')
+              ;;
+            models)
+              export FX_MCP_HOST_MODELS=-SignIn
+              ;;
+            *) echo "unknown part: $PART" >&2; exit 1 ;;
+          esac
+          printf 'MCP host %s part runs:\n  %s\n' "$PART" "$file"
+          bun test "$file" "${args[@]}"
+
+  tla-mcp-host:
+    name: TLA+ MCP host drivers
+    needs: build
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64-nightly
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Drive fx along the MCP host models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          dir=./tests/tla/drivers/mcp_host
+          mapfile -t files < <(find "$dir" -maxdepth 1 -type f \( -name '*.test.*' -o -name '*_test.*' -o -name '*.spec.*' -o -name '*_spec.*' \) ! -name models.test.ts | sort)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "no test files found in $dir" >&2
+            exit 1
+          fi
+          printf 'MCP host drivers part runs:\n'
+          printf '  %s\n' "${files[@]}"
+          bun test "${files[@]}"
+
+  tla-transcript-window:
+    name: TLA+ transcript window model
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check the transcript window and drive its core along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/transcript_window/check.sh --ci
+
+  # The push-to-main branch of ci.yml's tla-login-per-team: checks every
+  # LoginPerTeam config in three parts side by side (main-1, main-2, main-3).
+  tla-login-per-team:
+    name: TLA+ login per team model (${{ matrix.part }})
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["main-1", "main-2", "main-3"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the logins kept per team
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/auth/check.sh --ci "$PART"
+
+  tla-subagent-deep:
+    name: TLA+ subagent deep models
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the deep subagent configs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          tests/tla/subagent/check.sh steer-queue-deep stop-message-deep quiet-relay-deep question-route-deep
+
+  tla-subagent:
+    name: TLA+ subagent, turn cancel, and session models
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check subagent messages, turn cancel, session writes, live sessions, accepted input, and the submit gate
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route
+          tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
+          tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
+          tests/tla/submit_gate/check.sh design design-held-starts record-design
+
+  tla-subagent-drivers:
+    name: TLA+ subagent and session-write drivers
+    needs: build
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64-nightly
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Install tmux
+        run: |
+          command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
+          printf 'set-option -g history-limit 100000\n' > "$HOME/.tmux.conf"
+          tmux -V
+
+      - name: Drive fx along the subagent and session models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          bun tests/tla/drivers/subagent/driver.ts
+          bun test ./tests/tla/drivers/subagent/stop-message.test.ts
+          bun test ./tests/tla/drivers/subagent/main-mail.test.ts
+          bun test ./tests/tla/drivers/subagent/quiet-relay.test.ts
+          bun test ./tests/tla/drivers/subagent/view-waits.test.ts
+          bun test ./tests/tla/drivers/subagent/question-route.test.ts
+          bun test ./tests/tla/drivers/session/write.test.ts
+          bun test ./tests/tla/drivers/session/live.test.ts
+          bun test ./tests/tla/drivers/session/accepted-input.test.ts
+          bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
+
+  tla-managed-execution:
+    name: TLA+ shell quiet notice model
+    needs: build
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-tla-managed-execution
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64-nightly
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check shell quiet waits and drive quiet_notice and fx along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          tests/tla/managed_execution/check.sh quiet-wait quiet-wait-deep
+          bun tests/tla/drivers/managed_execution/walk.ts
+          bun tests/tla/drivers/managed_execution/binary.ts
+
+  tla-acp:
+    name: TLA+ ACP models and drivers
+    needs: build
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download fx
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64-nightly
+          path: zig-out/bin
+
+      - name: Restore executable mode
+        run: chmod +x zig-out/bin/fx
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check ACP and drive fx acp along the models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/acp/check.sh --ci
+
+  # From tla-mcp-call.yml (main push run).
+  tla-mcp-call:
+    name: TLA+ fx mcp call model
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    # The model with agents, turns, and context requests takes about 75
+    # minutes on this runner; 110 leaves room without letting a hang run long.
+    timeout-minutes: 110
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Model-check fx mcp call and drive the real core along the model
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/mcp_call/check.sh
+
+  # From tla-configured-provider.yml (full nightly coverage of custom model
+  # connections).
+  tla-configured-provider:
+    name: TLA+ custom model connections model
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Build fx
+        run: zig build
+
+      - name: Model-check custom model connections and drive the real code along the models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          tests/tla/configured_provider/check.sh
+          bun tests/tla/drivers/configured_provider/driver.ts --self-check
+
+  # ============================================================================
+  # macOS binary size (from binary-size.yml push-only macOS delta jobs)
+  # ============================================================================
+
+  binary-size-macos-build:
+    name: ReleaseSafe build (macos-${{ matrix.arch }})
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '' && !inputs.external_builds) || inputs.suite == 'binary-size-macos'))
+    runs-on: ubuntu-24.04
+    # Long enough for the head and base cross builds.
+    timeout-minutes: 60
+    permissions:
+      actions: write
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      # BASE_SHA is set by the "Name the base commit" step.
+      HEAD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.arch }}-macos
+      EVIDENCE_NAME: macos-${{ matrix.arch }}-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # On main, measure the commit against its parent on main. On a dispatched
+      # branch, measure against main's merge base (or HEAD^1 if already on main).
+      - name: Name the base commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+          else
+            git fetch --quiet --no-tags origin main
+            base="$(git merge-base origin/main HEAD)"
+            if [ "$base" = "$HEAD_SHA" ]; then
+              base="$(git rev-parse --verify 'HEAD^1^{commit}')"
+            fi
+          fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-evidence"
+          printf '%s\n' "$base" > "$RUNNER_TEMP/fx-binary-size-evidence/base-sha.txt"
+
+      # Each commit builds with the Zig version it pins, so the base differs
+      # from the head when a change moves the toolchain.
+      - name: Read Zig versions
+        id: zig-versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          pinned() {
+            git show "$1:build.zig.zon" | sed -n 's/^ *\.minimum_zig_version = "\([^"]*\)",$/\1/p'
+          }
+          head_version="$(pinned "$HEAD_SHA")"
+          base_version="$(pinned "$BASE_SHA")"
+          test -n "$head_version"
+          test -n "$base_version"
+          echo "head=$head_version" >> "$GITHUB_OUTPUT"
+          echo "base=$base_version" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.head }}
+          use-cache: false
+
+      - name: Build head binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          mkdir -p "$evidence_dir"
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-global-cache" zig build \
+            -Dtarget="$TARGET" \
+            -Doptimize=ReleaseSafe \
+            --cache-dir "$RUNNER_TEMP/fx-head-cache"
+          cp zig-out/bin/fx "$evidence_dir/head-fx"
+
+      # The cache version covers the saved path, so the head binary is saved
+      # from the same folder that later runs restore their base into. The
+      # restore or base build below replaces it, and the base is measured only
+      # after one of them succeeds.
+      - name: Keep head binary for later runs
+        if: github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$RUNNER_TEMP/fx-binary-size-evidence/head-fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+
+      - name: Check whether head binary is already cached
+        id: head-cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+          lookup-only: true
+
+      - name: Save head binary
+        if: github.ref == 'refs/heads/main' && steps.head-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
+
+      - name: Delete old binary-size cache entries
+        if: github.ref == 'refs/heads/main' && vars.FX_NEW_CI == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -m scripts.delete_stale_caches \
+            --prefix "binary-size-base-v1-$TARGET-zig-" \
+            --keep-suffix="-$HEAD_SHA" ||
+            echo "::warning::pruning the $TARGET entries failed; they stay"
+
+      - name: Restore base binary
+        id: base-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/fx-binary-size-base-bin
+          key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
+
+      # The base build below needs the base Zig when the base pins another Zig
+      # than the head.
+      - name: Setup base Zig
+        if: steps.base-cache.outputs.cache-hit != 'true' || steps.zig-versions.outputs.head != steps.zig-versions.outputs.base
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ steps.zig-versions.outputs.base }}
+          use-cache: false
+
+      # A base that does not build, such as a broken main, gives no delta. It
+      # warns instead of failing, because the head is not at fault.
+      - name: Build base binary
+        id: base-build
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_worktree="$RUNNER_TEMP/fx-binary-size-base"
+          cleanup() {
+            git worktree remove --force "$base_worktree" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT INT TERM
+          git worktree add --detach "$base_worktree" "$BASE_SHA"
+          test "$(git -C "$base_worktree" rev-parse HEAD)" = "$BASE_SHA"
+          if ! (
+            cd "$base_worktree"
+            ZIG_GLOBAL_CACHE_DIR="$RUNNER_TEMP/fx-base-global-cache" zig build \
+              -Dtarget="$TARGET" \
+              -Doptimize=ReleaseSafe \
+              --cache-dir "$RUNNER_TEMP/fx-base-cache"
+          ); then
+            printf '%s\n' "::warning title=Base commit does not build::${TARGET} base ${BASE_SHA} does not build, so there is no size delta."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/fx-binary-size-base-bin"
+          cp "$base_worktree/zig-out/bin/fx" "$RUNNER_TEMP/fx-binary-size-base-bin/fx"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+
+      - name: Stage base binary
+        id: base-binary
+        if: steps.base-cache.outputs.cache-hit == 'true' || steps.base-build.outputs.built == 'true'
+        run: cp "$RUNNER_TEMP/fx-binary-size-base-bin/fx" "$RUNNER_TEMP/fx-binary-size-evidence/base-fx"
+
+      - name: Upload macOS binaries for the macOS runner
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-size-input-${{ env.EVIDENCE_NAME }}
+          path: |
+            ${{ runner.temp }}/fx-binary-size-evidence/head-fx
+            ${{ runner.temp }}/fx-binary-size-evidence/base-fx
+            ${{ runner.temp }}/fx-binary-size-evidence/base-sha.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  # The macOS binaries come from the Linux build above: a Linux cross build
+  # with these flags gives the same bytes as a build on macOS. A macOS runner
+  # of the target's architecture measures them with the macOS tools and runs
+  # them, which takes a minute instead of a 10 to 20 minute build.
+  binary-size-macos:
+    name: ReleaseSafe delta (macos-${{ matrix.arch }})
+    needs: binary-size-macos-build
+    runs-on: ${{ matrix.arch == 'x86_64' && 'macos-15-intel' || 'macos-15' }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+    env:
+      HEAD_SHA: ${{ github.sha }}
+      TARGET: ${{ matrix.arch }}-macos
+      SECTION_FORMAT: macho
+      EXPECTED_FILE: ${{ format('Mach-O 64-bit executable {0}', matrix.arch == 'aarch64' && 'arm64' || 'x86_64') }}
+      EVIDENCE_NAME: macos-${{ matrix.arch }}-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: binary-size-input-${{ env.EVIDENCE_NAME }}
+          path: ${{ runner.temp }}/fx-binary-size-evidence
+
+      - name: Find base binary
+        id: base-binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence_dir="$RUNNER_TEMP/fx-binary-size-evidence"
+          base="$(cat "$evidence_dir/base-sha.txt")"
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          echo "BASE_SHA=$base" >> "$GITHUB_ENV"
+          chmod +x "$evidence_dir/head-fx"
+          if [ -f "$evidence_dir/base-fx" ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report macOS binary size
+        uses: ./.github/actions/binary-size-report
+        with:
+          has-base: ${{ steps.base-binary.outputs.found == 'true' }}
+          event-name: ${{ github.event_name }}
+
+  # ============================================================================
+  # Dispatch-only benchmarks (from bench.yml; never run on schedules)
+  # ============================================================================
+
+  long-turn-memory:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'long-turn-memory'
+    name: Long-turn memory
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Run long-turn memory benchmark
+        run: python3 benchmarks/long_turn_memory.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/long-turn-memory --steps 500 --limit-mib 1024 --timeout 480
+
+      - name: Enforce memory budget
+        run: jq -e '.completed == true and (.peak_rss_kib < 524288)' ${{ runner.temp }}/long-turn-memory/measurements.json
+
+      - name: Upload long-turn memory evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: long-turn-memory-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/long-turn-memory/measurements.json
+            ${{ runner.temp }}/long-turn-memory/stderr.log
+            ${{ runner.temp }}/long-turn-memory/stdout.json
+          if-no-files-found: warn
+
+  agent-capacity:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'agent-capacity'
+    name: Agent capacity
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Build (ReleaseSafe)
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Run agent capacity benchmark
+        # bash runs with pipefail, so a failed run fails the step through tee.
+        shell: bash
+        run: python3 benchmarks/agent_capacity.py --binary ./zig-out/bin/fx --output ${{ runner.temp }}/agent-capacity --children 64 --rounds 10 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload agent capacity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-capacity-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/agent-capacity/measurements.json
+            ${{ runner.temp }}/agent-capacity/trace.log
+          if-no-files-found: warn
+
+  libfx-ttft:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'libfx-ttft'
+    name: libfx Runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-build-ReleaseSafe
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.2"
+
+      - name: Build libfx artifacts
+        run: |
+          zig build -Dnapi-surface=core -Doptimize=ReleaseSafe
+          zig build -Dwasm-surface=core -Doptimize=ReleaseSmall
+
+      - name: Install pinned Pi benchmark target
+        run: npm install --prefix "$RUNNER_TEMP/libfx-pi" @earendil-works/pi-coding-agent@0.84.4
+
+      - name: Build external inference fixture
+        run: zig build-exe benchmarks/libfx/fake-inference-server.zig -O ReleaseSafe -femit-bin=${{ runner.temp }}/libfx-fake-inference-server
+
+      - name: Measure libfx and Pi
+        run: |
+          node benchmarks/libfx/bench-suite.mjs --samples 100 --pi-root "$RUNNER_TEMP/libfx-pi" --out benchmarks/results/libfx
+          node benchmarks/libfx/bench-bridge.mjs --backend native --samples 100 > benchmarks/results/libfx/bridge-node-native.json
+          node --experimental-wasm-jspi benchmarks/libfx/bench-bridge.mjs --backend wasm --samples 100 > benchmarks/results/libfx/bridge-node-wasm.json
+          bun benchmarks/libfx/bench-bridge.mjs --backend native --samples 100 > benchmarks/results/libfx/bridge-bun-native.json
+          bun benchmarks/libfx/bench-bridge.mjs --backend wasm --samples 100 > benchmarks/results/libfx/bridge-bun-wasm.json
+          node benchmarks/libfx/bench-runtime.mjs --backend native --warm-samples 100 --stream-samples 30 > benchmarks/results/libfx/runtime-node-native.json
+          node --experimental-wasm-jspi benchmarks/libfx/bench-runtime.mjs --backend wasm --warm-samples 100 --stream-samples 30 > benchmarks/results/libfx/runtime-node-wasm.json
+          bun benchmarks/libfx/bench-runtime.mjs --backend native --warm-samples 100 --stream-samples 30 > benchmarks/results/libfx/runtime-bun-native.json
+          bun benchmarks/libfx/bench-runtime.mjs --backend wasm --warm-samples 100 --stream-samples 30 > benchmarks/results/libfx/runtime-bun-wasm.json
+          node --expose-gc benchmarks/libfx/bench-capacity.mjs --backend native --count 25 > benchmarks/results/libfx/capacity-node-native.json
+          node --experimental-wasm-jspi --expose-gc benchmarks/libfx/bench-capacity.mjs --backend wasm --count 25 > benchmarks/results/libfx/capacity-node-wasm.json
+          bun benchmarks/libfx/bench-capacity.mjs --backend native --count 25 > benchmarks/results/libfx/capacity-bun-native.json
+          bun benchmarks/libfx/bench-capacity.mjs --backend wasm --count 25 > benchmarks/results/libfx/capacity-bun-wasm.json
+          node benchmarks/libfx/bench-competitive.mjs --server ${{ runner.temp }}/libfx-fake-inference-server --pi-root "$RUNNER_TEMP/libfx-pi" --out benchmarks/results/libfx --samples 100 --warmups 3 --rounds 3
+
+      - name: Enforce deterministic libfx contracts
+        run: node benchmarks/libfx/check-results.mjs --dir benchmarks/results/libfx
+
+      - name: Upload raw libfx TTFT samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libfx-ttft-${{ github.sha }}
+          path: benchmarks/results/libfx/*.json
+          if-no-files-found: error
+
+  signed-macos:
+    name: Signed macOS comparison
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'signed-macos' && inputs.signed_run != '' && inputs.pgso_control_artifact == '' && inputs.pgso_candidate_artifact == ''
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download a successful main validation pair
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED_RUN: ${{ inputs.signed_run }}
+        run: |
+          [[ "$SIGNED_RUN" =~ ^[1-9][0-9]*$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$SIGNED_RUN" > "$RUNNER_TEMP/signed-source.json"
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .conclusion == "success" and .head_branch == "main" and
+            .event == "workflow_dispatch" and .path == ".github/workflows/release.yml" and
+            .head_repository.full_name == $repo
+          ' "$RUNNER_TEMP/signed-source.json"
+          gh run download "$SIGNED_RUN" --repo "$GITHUB_REPOSITORY" \
+            --name fx-macos-aarch64 --name signing-control-macos-arm64 \
+            --dir "$RUNNER_TEMP/signed-input"
+          mkdir -p "$RUNNER_TEMP/signed-control" "$RUNNER_TEMP/signed-candidate"
+          tar -xzf "$RUNNER_TEMP/signed-input/signing-control-macos-arm64/fx-signing-control.tar.gz" -C "$RUNNER_TEMP/signed-control" fx
+          tar -xzf "$RUNNER_TEMP/signed-input/fx-macos-aarch64/fx-macos-aarch64.tar.gz" -C "$RUNNER_TEMP/signed-candidate" fx
+
+      - name: Install measurement tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          command -v hyperfine >/dev/null || brew install hyperfine
+          xcrun clang -O2 benchmarks/signed_macos_resources.c -o "$RUNNER_TEMP/signed-resources"
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Compare signed startup
+        run: |
+          python3 -m scripts.compare_signed_macos \
+            --control "$RUNNER_TEMP/signed-control/fx" \
+            --candidate "$RUNNER_TEMP/signed-candidate/fx" \
+            --source-sha "$(jq -r .head_sha "$RUNNER_TEMP/signed-source.json")" \
+            --output "$RUNNER_TEMP/signed-comparison"
+
+      - name: Compare native image-flow memory
+        env:
+          FX_SIGNED_COMPARE_DIR: ${{ runner.temp }}/signed-comparison
+          FX_SIGNED_RESOURCE_PROBE: ${{ runner.temp }}/signed-resources
+        run: bun test benchmarks/signed_macos_memory.test.ts
+
+      - name: Retain paired measurements
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-macos-comparison-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/signed-comparison/manifest.json
+            ${{ runner.temp }}/signed-comparison/startup-*.json
+            ${{ runner.temp }}/signed-comparison/startup-*/logs/
+            ${{ runner.temp }}/signed-comparison/memory-*.json
+            ${{ runner.temp }}/signed-source.json
+          if-no-files-found: error
+
+  pgso-artifacts:
+    name: PGSO artifact comparison
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'pgso-artifacts' && (inputs.pgso_control_artifact != '' || inputs.pgso_candidate_artifact != '')
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    env:
+      FX_E2E_DISABLE_DOTENV: "1"
+      FX_SOUND: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set comparison directories
+        run: |
+          echo "FX_PGSO_COMPARE_INPUT=$RUNNER_TEMP/pgso-input" >> "$GITHUB_ENV"
+          echo "FX_PGSO_COMPARE_OUTPUT=$RUNNER_TEMP/pgso-comparison" >> "$GITHUB_ENV"
+
+      - name: Resolve immutable qualified artifacts
+        id: artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTROL_ARTIFACT: ${{ inputs.pgso_control_artifact }}
+          CANDIDATE_ARTIFACT: ${{ inputs.pgso_candidate_artifact }}
+          SIGNED_RUN: ${{ inputs.signed_run }}
+        run: |
+          test -z "$SIGNED_RUN"
+          [[ "$CONTROL_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          [[ "$CANDIDATE_ARTIFACT" =~ ^[1-9][0-9]*$ ]]
+          test "$CONTROL_ARTIFACT" != "$CANDIDATE_ARTIFACT"
+          mkdir -p "$FX_PGSO_COMPARE_INPUT"
+          for lane in control candidate; do
+            artifact_id="$CONTROL_ARTIFACT"
+            if [[ "$lane" == candidate ]]; then artifact_id="$CANDIDATE_ARTIFACT"; fi
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id" > "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json"
+            jq -e --argjson id "$artifact_id" '
+              .id == $id and .expired == false and .size_in_bytes > 0 and
+              .size_in_bytes <= 67108864 and
+              (.name | test("^pgso-evidence-macos-arm64-[a-f0-9]{40}(-attempt-[1-9][0-9]*)?$"))
+            ' "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json"
+            run_id=$(jq -er .workflow_run.id "$FX_PGSO_COMPARE_INPUT/$lane-artifact.json")
+            [[ "$run_id" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" > "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg lane "$lane" '
+              .status == "completed" and .conclusion == "success" and
+              (.path == ".github/workflows/pgso-macos-arm64.yml" or
+                ($lane == "control" and .path == ".github/workflows/release.yml" and
+                  .head_branch == "main" and (.event == "push" or .event == "workflow_dispatch")) or
+                ($lane == "control" and .path == ".github/workflows/release-dry-run.yml" and
+                  .head_branch == "main" and (.event == "schedule" or .event == "workflow_dispatch"))) and
+              .repository.full_name == $repo and .head_repository.full_name == $repo
+            ' "$FX_PGSO_COMPARE_INPUT/$lane-run.json"
+            echo "${lane}_run=$run_id" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Download control by artifact ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.artifacts.outputs.control_run }}
+          artifact-ids: ${{ inputs.pgso_control_artifact }}
+          merge-multiple: true
+          path: ${{ env.FX_PGSO_COMPARE_INPUT }}/control
+
+      - name: Download candidate by artifact ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.artifacts.outputs.candidate_run }}
+          artifact-ids: ${{ inputs.pgso_candidate_artifact }}
+          merge-multiple: true
+          path: ${{ env.FX_PGSO_COMPARE_INPUT }}/candidate
+
+      - name: Retain source commit relationships
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for lane in control candidate; do
+            source_sha=$(jq -er .evidence.identity.source_sha "$FX_PGSO_COMPARE_INPUT/$lane/manifest.json")
+            [[ "$source_sha" =~ ^[a-f0-9]{40}$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/git/commits/$source_sha" > "$FX_PGSO_COMPARE_INPUT/$lane-source.json"
+          done
+          if jq -e '.event == "workflow_dispatch"' "$FX_PGSO_COMPARE_INPUT/candidate-run.json" > /dev/null; then
+            control_sha=$(jq -er .sha "$FX_PGSO_COMPARE_INPUT/control-source.json")
+            candidate_sha=$(jq -er .sha "$FX_PGSO_COMPARE_INPUT/candidate-source.json")
+            gh api "repos/$GITHUB_REPOSITORY/compare/$control_sha...$candidate_sha" --jq '
+              {status, ahead_by, behind_by, total_commits,
+               base_commit: {sha: .base_commit.sha}, merge_base_commit: {sha: .merge_base_commit.sha},
+               commits: [.commits[] | {sha}]}
+            ' > "$FX_PGSO_COMPARE_INPUT/candidate-ancestry.json"
+          fi
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.3.14"
+
+      - name: Compare calibrated native memory and latency
+        run: |
+          bun test --max-concurrency=1 benchmarks/pgso_artifacts.test.ts
+          jq -e '.status == "passed" and (.cohorts | length == 5) and all(.cohorts[]; .passed)' "$FX_PGSO_COMPARE_OUTPUT/results.json"
+
+      - name: Retain complete comparison evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pgso-artifact-comparison-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: |
+            ${{ env.FX_PGSO_COMPARE_INPUT }}/*.json
+            ${{ env.FX_PGSO_COMPARE_OUTPUT }}/*.json
+            ${{ env.FX_PGSO_COMPARE_OUTPUT }}/*/samples.json
+            ${{ env.FX_PGSO_COMPARE_OUTPUT }}/*/*/*.json
+          if-no-files-found: error
+          retention-days: 14

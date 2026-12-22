@@ -23,6 +23,7 @@ DETECTOR_OUTPUT = re.compile(r"needs\.detect\.outputs\.(\w+) == 'true'")
 LABEL_WORKFLOW_LABELS = {
     "arch-v2.yml": "architecture",
     "macos-label.yml": "ci:macos",
+    "pr.yml": "macos",
     "tla-configured-provider.yml": "ci:tla-configured-provider",
     "tla-mcp-call.yml": "ci:tla-mcp-call",
 }
@@ -1565,15 +1566,76 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                 problems.append(f"{name} is label-triggered but not in LABEL_WORKFLOW_LABELS")
                 continue
             cases = _label_event_cases(label)
-            for job_id, body in _label_workflow_jobs(texts[name], name).items():
-                if re.search(r"(?m)^    needs:", body):
-                    raise AssertionError(f"{name} {job_id}: needs: is not modeled")
-                condition = _job_if(body, f"{name} {job_id}")
-                for event, case in cases.items():
-                    if event in ("push", "workflow_dispatch") and event not in triggers:
-                        continue
-                    want = event != "labeled on a closed PR"
-                    got = True if condition is None else cls._eval_job_if(condition, case)
+            jobs = _label_workflow_jobs(texts[name], name)
+            job_needs: dict[str, list[str]] = {}
+            job_ifs: dict[str, str | None] = {}
+            for job_id, body in jobs.items():
+                needs_match = re.search(r"(?m)^    needs:(.*)$", body)
+                if needs_match:
+                    rest = re.split(r"[ \t]+#", needs_match.group(1), maxsplit=1)[0].strip()
+                    if rest:
+                        deps = [item.strip() for item in rest[1:-1].split(",") if item.strip()] if rest.startswith("[") and rest.endswith("]") else [rest]
+                    else:
+                        deps = []
+                        after = body[needs_match.end() :].splitlines()
+                        for entry in after:
+                            stripped = entry.strip()
+                            if not stripped or stripped.startswith("#"):
+                                continue
+                            if not entry.startswith("      "):
+                                break
+                            item = re.fullmatch(r"      -[ \t]+([A-Za-z0-9_-]+)(?:[ \t]+#.*)?[ \t]*", entry)
+                            if not item:
+                                raise AssertionError(f"{name} {job_id}: unreadable needs line {entry!r}")
+                            deps.append(item.group(1))
+                    if not deps or any(dep not in jobs for dep in deps):
+                        raise AssertionError(f"{name} {job_id}: needs: {deps!r} is not modeled")
+                    job_needs[job_id] = deps
+                else:
+                    job_needs[job_id] = []
+                job_ifs[job_id] = _job_if(body, f"{name} {job_id}")
+
+            # Topological order so dependent jobs see whether every upstream job ran.
+            order: list[str] = []
+            state: dict[str, int] = {}
+
+            def visit(job_id: str) -> None:
+                mark = state.get(job_id, 0)
+                if mark == 1:
+                    raise AssertionError(f"{name} {job_id}: cyclic needs:")
+                if mark == 2:
+                    return
+                state[job_id] = 1
+                for dep in job_needs[job_id]:
+                    visit(dep)
+                state[job_id] = 2
+                order.append(job_id)
+
+            for job_id in jobs:
+                visit(job_id)
+
+            for event, case in cases.items():
+                if event in ("push", "workflow_dispatch") and event not in triggers:
+                    continue
+                want = event != "labeled on a closed PR"
+                ran: dict[str, bool] = {}
+                for job_id in order:
+                    deps = job_needs[job_id]
+                    condition = job_ifs[job_id]
+                    upstream_ok = all(ran[dep] for dep in deps)
+                    if deps and condition is not None and "needs." in condition:
+                        has_status_fn = any(fn in condition for fn in ("always(", "failure(", "cancelled("))
+                        if not upstream_ok and not has_status_fn:
+                            got = False
+                        elif not want:
+                            got = True
+                        else:
+                            # Group selection depends on dynamic plan outputs, checked by test_ci_gate.
+                            ran[job_id] = upstream_ok
+                            continue
+                    else:
+                        got = upstream_ok if condition is None else cls._eval_job_if(condition, case, upstream_ok=upstream_ok)
+                    ran[job_id] = got
                     if got != want:
                         problems.append(f"{name} {job_id}: {event} must {'run' if want else 'not run'}")
         for name in sorted(set(LABEL_WORKFLOW_LABELS) - set(checked)):

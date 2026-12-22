@@ -8,6 +8,7 @@ const PackedRange = packed struct(u32) {
 };
 
 fn packedRangeCount(comptime source: []const unicode_data.Range) comptime_int {
+    @setEvalBranchQuota(10_000);
     const max_span: u21 = std.math.maxInt(u14);
     var count: usize = 0;
     for (source) |range| {
@@ -17,6 +18,7 @@ fn packedRangeCount(comptime source: []const unicode_data.Range) comptime_int {
 }
 
 fn packRanges(comptime source: []const unicode_data.Range) [packedRangeCount(source)]PackedRange {
+    @setEvalBranchQuota(10_000);
     const max_span: u21 = std.math.maxInt(u14);
     var encoded: [packedRangeCount(source)]PackedRange = undefined;
     var index: usize = 0;
@@ -41,6 +43,10 @@ const variation_bases = packRanges(&unicode_data.variation_bases);
 // three, checked as they are.
 const ambiguous_high_ranges = 3;
 const ambiguous_ranges = packRanges(unicode_data.ambiguous_ranges[0 .. unicode_data.ambiguous_ranges.len - ambiguous_high_ranges]);
+// The last Mn range is the Variation Selectors Supplement (U+E0100..U+E01EF),
+// checked directly above U+3FFFF.
+const combining_high_ranges = 1;
+const combining_ranges = packRanges(unicode_data.combining_ranges[0 .. unicode_data.combining_ranges.len - combining_high_ranges]);
 
 const RgiNode = packed struct(u32) {
     edge_start: u13,
@@ -1001,17 +1007,17 @@ test "each guard of the zero-width row rule has a case that fails without it" {
 }
 
 fn isCombining(codepoint: u21) bool {
-    return (codepoint >= 0x0300 and codepoint <= 0x036f) or
-        (codepoint >= 0x1ab0 and codepoint <= 0x1aff) or
-        (codepoint >= 0x1dc0 and codepoint <= 0x1dff) or
-        (codepoint >= 0x20d0 and codepoint <= 0x20ff) or
-        (codepoint >= 0xfe20 and codepoint <= 0xfe2f) or
-        (codepoint >= 0xfe00 and codepoint <= 0xfe0f);
+    if (codepoint < 0x0300) return false;
+    for (unicode_data.combining_ranges[unicode_data.combining_ranges.len - combining_high_ranges ..]) |range| {
+        if (codepoint >= range.first and codepoint <= range.last) return true;
+    }
+    return isInRanges(codepoint, &combining_ranges);
 }
 
 fn isZeroWidthContinuation(codepoint: u21) bool {
     return isCombining(codepoint) or
         isInRanges(codepoint, &emoji_modifier_ranges) or
+        (codepoint >= 0x1160 and codepoint <= 0x11ff) or
         codepoint == 0x061c or
         codepoint == 0x200c or
         codepoint == 0x200d or
@@ -1019,8 +1025,7 @@ fn isZeroWidthContinuation(codepoint: u21) bool {
         (codepoint >= 0x202a and codepoint <= 0x202e) or
         (codepoint >= 0x2060 and codepoint <= 0x206f) or
         codepoint == 0xfeff or
-        (codepoint >= 0xe0001 and codepoint <= 0xe007f) or
-        (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
+        (codepoint >= 0xe0001 and codepoint <= 0xe007f);
 }
 
 /// True when the code point at `index` joins the one before it into one
@@ -1032,8 +1037,7 @@ pub fn joinsPrevious(text: []const u8, index: usize) bool {
     if (index == 0 or index >= text.len) return false;
     const next = decodeNextRune(text, index).codepoint;
     if (isZeroWidthContinuation(next)) return true;
-    if (next == 0x3099 or next == 0x309a) return true;
-    if ((next >= 0x1160 and next <= 0x11ff) or (next >= 0xd7b0 and next <= 0xd7ff)) return true;
+    if (next >= 0xd7b0 and next <= 0xd7ff) return true;
     var start = index - 1;
     while (start > 0 and index - start < 4 and text[start] & 0xc0 == 0x80) start -= 1;
     const previous = decodeNextRune(text, start).codepoint;
@@ -1280,6 +1284,7 @@ test "packed display ranges preserve every scalar classification" {
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.emoji_modifier_ranges), isInRanges(codepoint, &emoji_modifier_ranges));
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.variation_bases), isInRanges(codepoint, &variation_bases));
         try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.ambiguous_ranges), isAmbiguousWidth(codepoint));
+        try std.testing.expectEqual(isInSourceRanges(codepoint, &unicode_data.combining_ranges), isCombining(codepoint));
     }
 }
 
@@ -2113,4 +2118,29 @@ test "minimized RGI DAFSA matches original Unicode trie on every node and edge" 
         }
     };
     try Check.walk(0, rgi_data.root);
+}
+
+test "combining marks across scripts and Hangul jamo continuations take zero width" {
+    // Decomposed kana voiced/semi-voiced marks and CJK tone marks carry East
+    // Asian Width W in EastAsianWidth.txt, yet are Unicode Mn nonspacing marks.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("か\u{3099}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("は\u{309a}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("中\u{302a}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("中\u{302d}"));
+    try std.testing.expectEqual(@as(usize, 10), visibleWidth("か\u{3099}き\u{3099}く\u{3099}け\u{3099}こ\u{3099}"));
+
+    // Non-Latin Mn and Me combining marks take zero cells.
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("ב\u{05b0}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("ب\u{064e}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("क\u{093c}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("ก\u{0e31}"));
+    try std.testing.expectEqual(@as(usize, 1), visibleWidth("а\u{0488}"));
+
+    // Hangul conjoining Jamo medial vowels and trailing consonants combine onto
+    // the leading consonant without advancing columns.
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1100}\u{1161}"));
+    try std.testing.expectEqual(@as(usize, 2), visibleWidth("\u{1100}\u{1161}\u{11a8}"));
+
+    // Soft hyphen stays one cell wide, matching terminal emulators.
+    try std.testing.expectEqual(@as(usize, 3), visibleWidth("a\u{00ad}b"));
 }
