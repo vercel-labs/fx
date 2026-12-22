@@ -241,11 +241,73 @@ def verify_macho_cold_symbols(obj_path: pathlib.Path, *, expected: set[str]) -> 
         )
 
 
+def _split_comment(line: str, *, is_macos: bool) -> tuple[str, str, bool]:
+    """Split `line` at the first unquoted comment marker (`//`, or `;` on macOS).
+
+    Returns `(code, comment, has_unclosed_quote)`.
+    """
+    in_quotes = False
+    index = 0
+    length = len(line)
+    while index < length:
+        character = line[index]
+        if in_quotes:
+            if character == "\\":
+                index += 2
+                continue
+            if character == '"':
+                in_quotes = False
+        else:
+            if character == '"':
+                in_quotes = True
+            elif character == "/" and index + 1 < length and line[index + 1] == "/":
+                return line[:index].strip(), line[index:], False
+            elif is_macos and character == ";":
+                return line[:index].strip(), line[index:], False
+        index += 1
+    return line.strip(), "", in_quotes
+
+
 def _strip_comment(line: str, *, is_macos: bool) -> str:
-    text = line.split("//", 1)[0]
-    if is_macos:
-        text = text.split(";", 1)[0]
-    return text.strip()
+    return _split_comment(line, is_macos=is_macos)[0]
+
+
+def _contains_outside_quotes(text: str, needle: str) -> bool:
+    return _split_outside_quotes(text, needle) is not None
+
+
+def _normalize_ws_outside_quotes(text: str) -> str:
+    """Collapse whitespace runs outside quoted symbols while preserving quoted text verbatim."""
+    out: list[str] = []
+    in_quotes = False
+    prev_space = False
+    index = 0
+    length = len(text)
+    while index < length:
+        character = text[index]
+        if in_quotes:
+            if character == "\\" and index + 1 < length:
+                out.append(text[index : index + 2])
+                index += 2
+                continue
+            out.append(character)
+            if character == '"':
+                in_quotes = False
+            index += 1
+            continue
+        if character == '"':
+            in_quotes = True
+            prev_space = False
+            out.append(character)
+        elif character.isspace():
+            if not prev_space:
+                out.append(" ")
+                prev_space = True
+        else:
+            prev_space = False
+            out.append(character)
+        index += 1
+    return "".join(out)
 
 
 def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: bool) -> tuple[tuple[str, ...], set[str]]:
@@ -253,10 +315,17 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
     inner_labels: set[str] = set()
     eligible = True
     for idx in range(start + 1, end):
-        code = _strip_comment(lines[idx], is_macos=is_macos)
+        code, _, unclosed = _split_comment(lines[idx], is_macos=is_macos)
+        if unclosed:
+            eligible = False
+            continue
         if not code:
             continue
-        if not is_macos and ";" in code:
+        if (
+            (not is_macos and _contains_outside_quotes(code, ";"))
+            or _contains_outside_quotes(code, "/*")
+            or _contains_outside_quotes(code, "*/")
+        ):
             eligible = False
             continue
         if code.endswith(":"):
@@ -272,7 +341,7 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
             eligible = False
             continue
         parts = code.split(None, 1)
-        op, rest = parts[0], (re.sub(r"\s+", " ", parts[1]) if len(parts) > 1 else "")
+        op, rest = parts[0], (_normalize_ws_outside_quotes(parts[1]) if len(parts) > 1 else "")
         if _LOCAL_LABEL_RE.search(rest) or "@GOT" in rest or ":got:" in rest or "GOTPAGE" in rest:
             eligible = False
             continue
@@ -280,7 +349,7 @@ def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: boo
             (op == "ret" and not rest)
             or (op == "b" and rest and _PLAIN_ASM_SYM_RE.fullmatch(rest))
             or (op == "adrp" and rest)
-            or (op in _MEM_OPS and "[" in rest)
+            or (op in _MEM_OPS and _contains_outside_quotes(rest, "["))
             or op in _PURE_ALU_OPS
         ):
             seq.append(f"{op} {rest}" if rest else op)
@@ -322,7 +391,9 @@ def _split_outside_quotes(text: str, separator: str) -> tuple[str, str] | None:
 def _parse_alias(line: str) -> tuple[str, str] | None:
     """`(alias, target)` from a Mach-O `.set alias, target` or top-level
     `alias = target` line, or None."""
-    code = _strip_comment(line, is_macos=True)
+    code, _, unclosed = _split_comment(line, is_macos=True)
+    if unclosed:
+        return None
     if code.startswith((".set ", ".set\t")):
         operands = _split_outside_quotes(code[len(".set"):], ",")
     elif line[:1] and not line[0].isspace():
@@ -364,7 +435,8 @@ def _index_definitions(lines: list[str], *, is_macos: bool, helper_pattern: re.P
             found.aliases.append(alias)
         if current is not None:
             stripped = line.lstrip()
-            if stripped.startswith((".size", ".cfi_endproc")) or "-- End function" in line:
+            _, comment, _ = _split_comment(line, is_macos=is_macos)
+            if stripped.startswith((".size", ".cfi_endproc")) or "-- End function" in comment:
                 found.helper_ranges[current] = (current_start, index + 1)
                 current = None
     if current is not None:
@@ -413,14 +485,23 @@ def _index_references(
             found.loh_labels.update(_LOH_LABEL_RE.findall(stripped))
         if "OUTLINED_FUNCTION_" not in line:
             continue
-        code = _strip_comment(line, is_macos=is_macos)
-        if not code or code.startswith(_DEF_METADATA_DIRECTIVES):
+        code, _, unclosed = _split_comment(line, is_macos=is_macos)
+        if unclosed:
+            found.refused.update(_OUTLINED_TOKEN_RE.findall(line))
             continue
-        if not is_macos and ";" in code:
+        if not code:
+            continue
+        if (
+            (not is_macos and _contains_outside_quotes(code, ";"))
+            or _contains_outside_quotes(code, "/*")
+            or _contains_outside_quotes(code, "*/")
+        ):
             found.refused.update(_OUTLINED_TOKEN_RE.findall(code))
             continue
+        if code.startswith(_DEF_METADATA_DIRECTIVES):
+            continue
         label = _LABEL_DEF_RE.match(line)
-        if label and helper_pattern.fullmatch(_unescape_asm_symbol(label.group(1))):
+        if label and helper_pattern.fullmatch(_unescape_asm_symbol(label.group(1))) and code == label.group(0):
             continue
         tokens = _OUTLINED_TOKEN_RE.findall(code)
         if not tokens:
