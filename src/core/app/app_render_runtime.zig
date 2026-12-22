@@ -2562,7 +2562,7 @@ pub fn Runtime(comptime App: type) type {
                 if (footer_measurement) |*measurement| surface_frame.noteShownSurface(presentation_shell, measurement.shown_surface);
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                        app.terminal_input_runtime.native_clear_probe.invalidateVerification();
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
                     }
                 }
             }
@@ -2580,15 +2580,7 @@ pub fn Runtime(comptime App: type) type {
                 presentation_shell.has_committed_frame = true;
                 if (comptime @hasField(App, "terminal_input_runtime")) {
                     if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                        if (footer_frame.paint.reset_terminal or
-                            render_reconciliation.terminal_transition != .none or
-                            result.terminal_scroll_rows_committed > 0 or
-                            snapshot.reasons.contains(.transcript) or
-                            snapshot.reasons.contains(.resize) or
-                            snapshot.reasons.contains(.external_damage))
-                        {
-                            app.terminal_input_runtime.native_clear_probe.invalidateVerification();
-                        }
+                        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
                     }
                 }
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);

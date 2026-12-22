@@ -4415,8 +4415,7 @@ const App = struct {
         };
     }
 
-    fn nativeClearProbeEligible(self: *App, agent: *agents.Agent, byte: u8, now_ms: i64) bool {
-        const composer_menus = @import("core/app/composer_menu.zig").Menus(App);
+    fn nativeClearProbeEligible(self: *const App, agent: *const agents.Agent, byte: u8) bool {
         if (byte < 32 or byte == 127) return false;
         if (io_mod.getenv("TMUX") != null) return false;
         // An alternate-screen surface (full transcript, approval review,
@@ -4426,16 +4425,7 @@ const App = struct {
         if (self.terminal.alternate_screen_owner != .none) return false;
         // Provisional relative frames use virtual row coordinates until CPR settles.
         if (self.shell.provisional_launch != null) return false;
-        // Never re-ask per key inside menus or inline pickers (`RULES.md` R2.1).
-        if (composer_menus.top(self, agent) != null) return false;
-        if (self.input_runtime.picker.inlinePickerTriggerKind(&self.input_runtime.edit_state) != null and
-            !self.input_runtime.picker.isInlinePickerHidden(&self.input_runtime.edit_state))
-        {
-            return false;
-        }
-        if (self.terminal_input_runtime.native_clear_probe.disabled() or
-            self.terminal_input_runtime.native_clear_probe.active() or
-            self.terminal_input_runtime.native_clear_probe.isVerified(now_ms) or
+        if (!self.terminal_input_runtime.native_clear_probe.canQueue() or
             self.input_runtime.paste.active() or
             // A stalled paste's late rest is dropped, so it types nothing.
             self.input_runtime.late_paste.active() or
@@ -4453,7 +4443,7 @@ const App = struct {
             self.shell.layout.cols < cursor_probe.confirmation_tag_column or
             !shell_runtime.resizeLifecycleIdle(&self.shell) or
             resize_interlock.resizePending() or
-            !self.terminal_input_runtime.terminal_cursor_probe.canBegin())
+            !self.terminal_input_runtime.terminal_cursor_probe.canBeginOrQueue(.ansi_tagged))
         {
             return false;
         }
@@ -4492,26 +4482,29 @@ const App = struct {
 
     /// Starts a non-blocking external-clear cursor check ahead of the key's
     /// frame without holding the keystroke or any following input (`RULES.md` R2.1).
-    /// Because terminal writes are FIFO, the probe measures the cursor before
-    /// the key's frame paints while typing and prompt submission proceed at once.
+    /// Because terminal writes and replies are FIFO, each probe records the
+    /// pre-frame expected row and matches its reply in order even when later
+    /// frames move the cursor.
     fn beginNativeClearProbe(self: *App, byte: u8) void {
-        const now_ms = io_mod.milliTimestamp();
-        if (byte >= 32 and byte != 127) {
-            self.terminal_input_runtime.native_clear_probe.noteVerifiedActivity(now_ms);
-        }
-        if (!self.nativeClearProbeEligible(self.screenAgent(), byte, now_ms)) return;
+        if (!self.nativeClearProbeEligible(self.screenAgent(), byte)) return;
 
+        const now_ms = io_mod.milliTimestamp();
         const expected_row = self.shell.footer_viewport.cursor.row;
-        self.terminal_input_runtime.terminal_cursor_probe.begin(
-            .ansi_tagged,
-            now_ms + cursor_probe.response_idle_timeout_ms,
-        ) catch return;
         self.terminal.requestResizeCursorPosition(.ansi_tagged) catch |err| {
-            self.terminal_input_runtime.terminal_cursor_probe.cancel();
-            self.terminal_input_runtime.native_clear_probe.disable(false);
+            const had_pending = self.terminal_input_runtime.native_clear_probe.active();
+            if (had_pending) {
+                _ = self.terminal_input_runtime.terminal_cursor_probe.expire(now_ms);
+            } else {
+                self.terminal_input_runtime.terminal_cursor_probe.cancel();
+            }
+            self.terminal_input_runtime.native_clear_probe.disable(had_pending);
             debug_trace.logf("native_clear", "native_clear_probe_write_failed err={s}", .{@errorName(err)});
             return;
         };
+        self.terminal_input_runtime.terminal_cursor_probe.beginOrQueue(
+            .ansi_tagged,
+            now_ms + cursor_probe.response_idle_timeout_ms,
+        ) catch return;
         self.terminal_input_runtime.native_clear_probe.begin(expected_row);
         debug_trace.logf(
             "native_clear",
@@ -4526,15 +4519,11 @@ const App = struct {
         switch (self.terminal_input_runtime.terminal_cursor_probe.feed(byte)) {
             .pending => {},
             .position => |position| {
-                const expected_row = self.terminal_input_runtime.native_clear_probe.expectedRow();
+                const expected_row = self.terminal_input_runtime.native_clear_probe.takeExpectedRow();
                 // A frame cut while the probe waited leaves the cursor away
                 // from the footer: the report says nothing about a clear.
                 const holds_frame = self.shell.terminalHoldsCommittedFrame();
                 const reset_visual_epoch = position.row != expected_row and holds_frame;
-                self.terminal_input_runtime.native_clear_probe.settle();
-                if (position.row == expected_row) {
-                    self.terminal_input_runtime.native_clear_probe.markVerified(now_ms);
-                }
                 debug_trace.logf(
                     "native_clear",
                     "native_clear_probe {s} expected_row={d} observed_row={d}",
@@ -4547,7 +4536,16 @@ const App = struct {
             .late_response => {
                 debug_trace.logf("native_clear", "native_clear_probe_late_response_discarded", .{});
             },
-            .forward => |forwarded| try self.handleForwardedProbeInput(forwarded.slice()),
+            .forward => |forwarded| {
+                for (forwarded.slice(), 0..) |fwd_byte, index| {
+                    self.beginNativeClearProbe(fwd_byte);
+                    try self.handleTerminalInputByte(fwd_byte);
+                    if (self.should_exit) {
+                        traceForwardedDropAfterExit("cursor probe", forwarded.slice().len - index - 1);
+                        return;
+                    }
+                }
+            },
         }
     }
 
@@ -5394,7 +5392,9 @@ const App = struct {
             },
             .late_response => {
                 if (self.terminal_input_runtime.native_clear_probe.awaitingLateResponse()) {
-                    self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+                    if (!self.terminal_input_runtime.terminal_cursor_probe.interceptsInput()) {
+                        self.terminal_input_runtime.native_clear_probe.finishLateResponse();
+                    }
                     debug_trace.logf("native_clear", "native_clear_probe_late_response_discarded", .{});
                 } else {
                     debug_trace.logf("resize", "cursor_measure_late_response_discarded", .{});
@@ -8131,7 +8131,7 @@ test "first prompt and typing do not wait for native clear cursor probe reply" {
     try std.testing.expect(app.shell.terminal_reset_pending);
 }
 
-test "menus and continuous typing never re-ask cursor position per key" {
+test "external clear mid typing burst still probes and recovers without waiting" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -8150,33 +8150,130 @@ test "menus and continuous typing never re-ask cursor position per key" {
     try app.shell.initBacking(alloc);
     app.shell.has_committed_frame = true;
     app.shell.footer_viewport.has_frame = true;
-    app.shell.footer_viewport.cursor = .{ .row = 23, .col = 3 };
+    app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
 
-    // 1. Typing inside an open composer menu (/resume session picker) sends 0 probes.
-    app.main_agent.session_persistence.session_picker.active = true;
-    for ("searchterm") |byte| try app.handleAfterLaunchCursorByte(byte);
-    app.main_agent.session_persistence.session_picker.active = false;
+    // Key burst 1 matches row 22.
+    for ("ab") |byte| try app.handleAfterLaunchCursorByte(byte);
+    for ("\x1b[22;1R\x1b[22;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(!app.shell.terminal_reset_pending);
+
+    // Immediate external clear mid-burst (<2s later), then next keys "cd":
+    // keys must dispatch at once AND still issue a fresh probe so row 1 recovers.
+    for ("cd") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expectEqualStrings("abcd", app.input_runtime.edit_state.input.items);
+
+    var buf: [8192]u8 = undefined;
+    const written = buf[0..try written_file.readPositionalAll(io, &buf, 0)];
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, written, "\x1b[6n"));
+
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
+}
+
+test "external clear while slash or composer menu is open still probes and recovers without waiting" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
+
+    // 1. Inline `/` menu open -> clear -> typing "ab" dispatches immediately and probes.
+    try app.input_runtime.edit_state.setText(alloc, "/");
+    for ("ab") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expectEqualStrings("/ab", app.input_runtime.edit_state.input.items);
 
     var buf: [8192]u8 = undefined;
     var written = buf[0..try written_file.readPositionalAll(io, &buf, 0)];
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, written, "\x1b[6n"));
-
-    // 2. Typing inside an inline slash picker sends 0 probes after `/`.
-    try app.input_runtime.edit_state.setText(alloc, "/");
-    for ("model") |byte| try app.handleAfterLaunchCursorByte(byte);
-    written = buf[0..try written_file.readPositionalAll(io, &buf, 0)];
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, written, "\x1b[6n"));
-
-    // 3. In the ordinary composer, key 1 asks once (2 ESC[6n]); once the answer
-    // matches, subsequent keys in the same typing burst do not re-ask.
-    try app.input_runtime.edit_state.setText(alloc, "");
-    try app.handleAfterLaunchCursorByte('a');
-    for ("\x1b[23;1R\x1b[23;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
-    for ("bcdef") |byte| try app.handleAfterLaunchCursorByte(byte);
-    try std.testing.expectEqualStrings("abcdef", app.input_runtime.edit_state.input.items);
-
-    written = buf[0..try written_file.readPositionalAll(io, &buf, 0)];
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, written, "\x1b[6n"));
+
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
+    // Simulate the recovery frame committing before testing part 2.
+    app.shell.terminal_reset_pending = false;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+
+    // 2. Composer menu (`/resume` session picker) open -> clear -> typing probes without holding.
+    app.main_agent.session_persistence.session_picker.active = true;
+    try app.handleAfterLaunchCursorByte('s');
+    written = buf[0..try written_file.readPositionalAll(io, &buf, 0)];
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, written, "\x1b[6n"));
+
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
+    app.main_agent.session_persistence.session_picker.active = false;
+}
+
+test "pipelined cursor probes match replies in FIFO order and bound the queue without waiting" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var app = nativeClearProbeExitTestApp(alloc, written_file);
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    app.shell.has_committed_frame = true;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 10, .col = 3 };
+
+    // Key 1 sends probe 1 (expected_row = 10), then frame 1 commits and moves cursor to row 14.
+    try app.handleAfterLaunchCursorByte('a');
+    app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+    app.shell.footer_viewport.cursor = .{ .row = 14, .col = 4 };
+
+    // Key 2 arrives before probe 1 answers -> queues probe 2 (expected_row = 14) without waiting.
+    try app.handleAfterLaunchCursorByte('b');
+    try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 2), app.terminal_input_runtime.native_clear_probe.pendingCount());
+
+    // Reply 1 matches probe 1 (row 10); probe 2 stays queued.
+    for ("\x1b[10;1R\x1b[10;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(!app.shell.terminal_reset_pending);
+    try std.testing.expectEqual(@as(usize, 1), app.terminal_input_runtime.native_clear_probe.pendingCount());
+
+    // Reply 2 reports row 1 (external clear before frame 2) -> mismatches probe 2 and resets!
+    for ("\x1b[1;1R\x1b[1;2R") |byte| try app.handleAfterLaunchCursorByte(byte);
+    try std.testing.expect(app.shell.terminal_reset_pending);
+    try std.testing.expectEqual(@as(usize, 0), app.terminal_input_runtime.native_clear_probe.pendingCount());
+    try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
+
+    // Queue cap: sending 12 frame-separated keys with no replies queues at most max_outstanding_probes.
+    app.shell.terminal_reset_pending = false;
+    app.shell.footer_viewport.has_frame = true;
+    app.shell.footer_viewport.cursor = .{ .row = 14, .col = 5 };
+    for (0..12) |_| {
+        app.terminal_input_runtime.native_clear_probe.noteFrameCommitted();
+        try app.handleAfterLaunchCursorByte('x');
+    }
+    try std.testing.expectEqual(
+        @as(usize, cursor_probe.max_outstanding_probes),
+        app.terminal_input_runtime.native_clear_probe.pendingCount(),
+    );
+    try std.testing.expectEqualStrings("abxxxxxxxxxxxx", app.input_runtime.edit_state.input.items);
 }
 
 test "active native turn cancels before resize-deferred session handoff" {

@@ -23,6 +23,7 @@ const max_response_bytes = 16;
 const max_candidate_bytes = 64;
 const max_deferred_bytes = max_response_bytes + max_candidate_bytes;
 const max_forward_bytes = max_deferred_bytes + 1;
+pub const max_outstanding_probes: u8 = 8;
 pub const response_idle_timeout_ms: i64 = 100;
 
 pub const ForwardBytes = struct {
@@ -65,6 +66,8 @@ pub const Parser = struct {
     mode: Mode = .idle,
     protocol: Protocol = .private,
     deadline_ms: i64 = 0,
+    waiting_count: u8 = 0,
+    discarding_count: u8 = 0,
     candidate: [max_candidate_bytes]u8 = undefined,
     candidate_len: u8 = 0,
     pending_response: [max_response_bytes]u8 = undefined,
@@ -80,15 +83,37 @@ pub const Parser = struct {
         self.mode = .waiting;
         self.protocol = protocol;
         self.deadline_ms = deadline_ms;
+        self.waiting_count = 1;
+        self.discarding_count = 0;
         self.candidate_len = 0;
         self.pending_response_len = 0;
         self.pending_position = null;
+    }
+
+    pub fn canBeginOrQueue(self: *const Parser, protocol: Protocol) bool {
+        if (self.canBegin()) return true;
+        return self.mode == .waiting and
+            self.protocol == protocol and
+            self.waiting_count < max_outstanding_probes and
+            self.deferred_start == self.deferred_len and
+            !self.deferred_input_in_flight;
+    }
+
+    /// Starts a probe when idle, or increments the bounded FIFO count when a
+    /// same-protocol probe is already waiting so pipelined replies stay
+    /// matched in order without leaking into user input.
+    pub fn beginOrQueue(self: *Parser, protocol: Protocol, deadline_ms: i64) !void {
+        if (self.mode == .idle) return self.begin(protocol, deadline_ms);
+        if (!self.canBeginOrQueue(protocol)) return error.CursorProbeBusy;
+        self.waiting_count += 1;
     }
 
     pub fn cancel(self: *Parser) void {
         self.deferProbeBytes();
         self.mode = .idle;
         self.deadline_ms = 0;
+        self.waiting_count = 0;
+        self.discarding_count = 0;
     }
 
     /// Moves any held candidate bytes into the deferred queue without leaving
@@ -174,12 +199,15 @@ pub const Parser = struct {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => unreachable,
             .waiting => blk: {
                 self.deferProbeBytes();
+                self.discarding_count = self.waiting_count;
+                self.waiting_count = 0;
                 self.mode = .discarding_late;
                 self.deadline_ms = addMillis(now_ms, response_idle_timeout_ms);
                 break :blk .probe_timed_out;
             },
             .discarding_late => blk: {
                 self.deferProbeBytes();
+                self.discarding_count = 0;
                 self.mode = .idle;
                 self.deadline_ms = 0;
                 break :blk .late_window_expired;
@@ -190,6 +218,8 @@ pub const Parser = struct {
     pub fn expire(self: *Parser, now_ms: i64) bool {
         if (self.mode != .waiting) return false;
         self.deferProbeBytes();
+        self.discarding_count = self.waiting_count;
+        self.waiting_count = 0;
         self.mode = .discarding_late;
         self.deadline_ms = addMillis(now_ms, response_idle_timeout_ms);
         return true;
@@ -303,12 +333,20 @@ pub const Parser = struct {
         self.candidate_len = 0;
         self.pending_response_len = 0;
         self.pending_position = null;
-        self.mode = .idle;
-        self.deadline_ms = 0;
-        return if (prior_mode == .waiting or prior_mode == .waiting_for_paste_end)
-            .{ .position = position }
-        else
-            .late_response;
+        if (prior_mode == .waiting or prior_mode == .waiting_for_paste_end) {
+            if (self.waiting_count > 0) self.waiting_count -= 1;
+            if (self.waiting_count == 0) {
+                self.mode = .idle;
+                self.deadline_ms = 0;
+            }
+            return .{ .position = position };
+        }
+        if (self.discarding_count > 0) self.discarding_count -= 1;
+        if (self.discarding_count == 0) {
+            self.mode = .idle;
+            self.deadline_ms = 0;
+        }
+        return .late_response;
     }
 
     fn forwardInvalidCandidate(self: *Parser, protocol: Protocol) FeedResult {
@@ -886,4 +924,50 @@ test "cursor probe timeout measures input silence rather than total backlog time
     probe.noteInputActivity(90);
     try std.testing.expectEqual(PollResult.none, probe.poll(189));
     try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(190));
+}
+
+test "pipelined cursor probes match replies in FIFO order and discard all late replies after timeout" {
+    var probe = Parser{};
+    try probe.beginOrQueue(.ansi_tagged, 100);
+    try probe.beginOrQueue(.ansi_tagged, 150);
+    try std.testing.expect(probe.interceptsInput());
+
+    // First reply resolves probe 1 and keeps intercepting for probe 2.
+    var pos1: ?Position = null;
+    for ("\x1b[10;1R\x1b[10;2R") |byte| {
+        switch (probe.feed(byte)) {
+            .pending => {},
+            .position => |pos| pos1 = pos,
+            else => return error.TestUnexpectedFeedResult,
+        }
+    }
+    try std.testing.expectEqual(Position{ .row = 10, .col = 1 }, pos1.?);
+    try std.testing.expect(probe.interceptsInput());
+
+    // Second reply resolves probe 2 and returns to idle.
+    var pos2: ?Position = null;
+    for ("\x1b[1;1R\x1b[1;2R") |byte| {
+        switch (probe.feed(byte)) {
+            .pending => {},
+            .position => |pos| pos2 = pos,
+            else => return error.TestUnexpectedFeedResult,
+        }
+    }
+    try std.testing.expectEqual(Position{ .row = 1, .col = 1 }, pos2.?);
+    try std.testing.expect(!probe.interceptsInput());
+
+    // Queue two probes, let them time out, and verify both late replies are discarded.
+    try probe.beginOrQueue(.ansi_tagged, 100);
+    try probe.beginOrQueue(.ansi_tagged, 120);
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(100));
+    var late_count: usize = 0;
+    for ("\x1b[10;1R\x1b[10;2R\x1b[10;1R\x1b[10;2R") |byte| {
+        switch (probe.feed(byte)) {
+            .pending => {},
+            .late_response => late_count += 1,
+            else => return error.TestUnexpectedFeedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), late_count);
+    try std.testing.expect(!probe.interceptsInput());
 }

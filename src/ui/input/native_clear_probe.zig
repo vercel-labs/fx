@@ -1,70 +1,74 @@
 const std = @import("std");
+const cursor_probe = @import("../terminal/cursor_probe.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// While the person is actively typing after a matching cursor check, fx does
-/// not re-ask on every keystroke (`RULES.md` R2.1). An idle pause this long,
-/// or any transcript/surface change, re-arms one non-blocking check on the
-/// next printable key so an external clear (such as Cmd+K) is still caught.
-const verified_idle_timeout_ms: i64 = 2_000;
+/// Bounded FIFO of outstanding non-blocking external-clear cursor probes,
+/// sharing its cap with `cursor_probe.Parser` (`RULES.md` R1.8, R2.1, R3.7).
+const max_outstanding_probes: usize = cursor_probe.max_outstanding_probes;
 
 pub const Runtime = struct {
-    expected_terminal_row: u16 = 0,
-    verified_at_ms: ?i64 = null,
-    is_active: bool = false,
+    expected_rows: [max_outstanding_probes]u16 = @splat(0),
+    head: u8 = 0,
+    len: u8 = 0,
+    probed_before_frame: bool = false,
     is_disabled: bool = false,
     late_response_pending: bool = false,
 
     pub fn deinit(_: *Runtime, _: Allocator) void {}
 
     pub fn active(self: Runtime) bool {
-        return self.is_active;
+        return self.len > 0;
     }
 
     pub fn disabled(self: Runtime) bool {
         return self.is_disabled;
     }
 
-    pub fn expectedRow(self: Runtime) u16 {
-        std.debug.assert(self.is_active);
-        return self.expected_terminal_row;
+    pub fn pendingCount(self: Runtime) usize {
+        return self.len;
     }
 
-    pub fn isVerified(self: Runtime, now_ms: i64) bool {
-        const verified_ms = self.verified_at_ms orelse return false;
-        return now_ms >= verified_ms and (now_ms - verified_ms) < verified_idle_timeout_ms;
-    }
-
-    pub fn markVerified(self: *Runtime, now_ms: i64) void {
-        self.verified_at_ms = now_ms;
-    }
-
-    pub fn noteVerifiedActivity(self: *Runtime, now_ms: i64) void {
-        if (self.isVerified(now_ms)) self.verified_at_ms = now_ms;
-    }
-
-    pub fn invalidateVerification(self: *Runtime) void {
-        self.verified_at_ms = null;
+    /// Whether a new probe can be written ahead of the next frame: disabled
+    /// terminals stop asking, multiple bytes before one frame coalesce into
+    /// one pre-frame probe, and pipelined probes stay bounded.
+    pub fn canQueue(self: Runtime) bool {
+        return !self.is_disabled and !self.probed_before_frame and self.len < max_outstanding_probes;
     }
 
     pub fn begin(self: *Runtime, expected_row: u16) void {
-        std.debug.assert(!self.is_active);
+        std.debug.assert(self.len < max_outstanding_probes);
         std.debug.assert(expected_row > 0);
-        self.expected_terminal_row = expected_row;
-        self.is_active = true;
+        const tail = (@as(usize, self.head) + self.len) % max_outstanding_probes;
+        self.expected_rows[tail] = expected_row;
+        self.len += 1;
+        self.probed_before_frame = true;
         self.late_response_pending = false;
     }
 
+    pub fn takeExpectedRow(self: *Runtime) u16 {
+        std.debug.assert(self.len > 0);
+        const row = self.expected_rows[self.head];
+        self.head = @intCast((@as(usize, self.head) + 1) % max_outstanding_probes);
+        self.len -= 1;
+        if (self.len == 0) self.probed_before_frame = false;
+        return row;
+    }
+
+    pub fn noteFrameCommitted(self: *Runtime) void {
+        self.probed_before_frame = false;
+    }
+
     pub fn settle(self: *Runtime) void {
-        std.debug.assert(self.is_active);
-        self.is_active = false;
-        self.expected_terminal_row = 0;
+        self.head = 0;
+        self.len = 0;
+        self.probed_before_frame = false;
     }
 
     pub fn disable(self: *Runtime, await_late_response: bool) void {
-        self.is_active = false;
-        self.expected_terminal_row = 0;
-        self.verified_at_ms = null;
+        self.head = 0;
+        self.len = 0;
+        self.probed_before_frame = false;
         self.is_disabled = true;
         self.late_response_pending = await_late_response;
     }
@@ -78,38 +82,44 @@ pub const Runtime = struct {
     }
 };
 
-test "native clear probe tracks active expected row and settles without holding input" {
+test "native clear probe queues expected rows in FIFO order and coalesces before a frame" {
     var runtime = Runtime{};
     defer runtime.deinit(std.testing.allocator);
 
+    try std.testing.expect(runtime.canQueue());
     runtime.begin(17);
     try std.testing.expect(runtime.active());
-    try std.testing.expectEqual(@as(u16, 17), runtime.expectedRow());
+    // Additional bytes in the same burst before the frame commits coalesce.
+    try std.testing.expect(!runtime.canQueue());
 
-    runtime.settle();
+    // Once the frame commits, the next key may queue a second pre-frame probe.
+    runtime.noteFrameCommitted();
+    try std.testing.expect(runtime.canQueue());
+    runtime.begin(21);
+    try std.testing.expectEqual(@as(usize, 2), runtime.pendingCount());
+
+    try std.testing.expectEqual(@as(u16, 17), runtime.takeExpectedRow());
+    try std.testing.expect(runtime.active());
+    try std.testing.expectEqual(@as(u16, 21), runtime.takeExpectedRow());
     try std.testing.expect(!runtime.active());
+    try std.testing.expect(runtime.canQueue());
 }
 
-test "native clear probe remembers a matching row during active typing and re-arms after idle or invalidation" {
+test "native clear probe bounds pipelined probes" {
     var runtime = Runtime{};
+    for (0..max_outstanding_probes) |i| {
+        try std.testing.expect(runtime.canQueue());
+        runtime.begin(@intCast(10 + i));
+        runtime.noteFrameCommitted();
+    }
+    try std.testing.expect(!runtime.canQueue());
+    try std.testing.expectEqual(max_outstanding_probes, runtime.pendingCount());
 
-    try std.testing.expect(!runtime.isVerified(100));
-    runtime.markVerified(100);
-    try std.testing.expect(runtime.isVerified(100));
-    try std.testing.expect(runtime.isVerified(100 + verified_idle_timeout_ms - 1));
-
-    // Continuous typing refreshes the window without re-asking.
-    runtime.noteVerifiedActivity(100 + verified_idle_timeout_ms - 10);
-    try std.testing.expect(runtime.isVerified(100 + verified_idle_timeout_ms + 500));
-
-    // Idle past the window re-arms the check.
-    try std.testing.expect(!runtime.isVerified(100 + verified_idle_timeout_ms * 2));
-
-    // Explicit invalidation (turn output, reset, alt-screen) re-arms immediately.
-    runtime.markVerified(5_000);
-    try std.testing.expect(runtime.isVerified(5_010));
-    runtime.invalidateVerification();
-    try std.testing.expect(!runtime.isVerified(5_010));
+    for (0..max_outstanding_probes) |i| {
+        try std.testing.expectEqual(@as(u16, @intCast(10 + i)), runtime.takeExpectedRow());
+    }
+    try std.testing.expect(!runtime.active());
+    try std.testing.expect(runtime.canQueue());
 }
 
 test "native clear probe records disabled late-response window" {
@@ -121,6 +131,7 @@ test "native clear probe records disabled late-response window" {
     runtime.begin(17);
     runtime.disable(true);
     try std.testing.expect(!runtime.active());
+    try std.testing.expect(!runtime.canQueue());
     try std.testing.expect(runtime.disabled());
     try std.testing.expect(runtime.awaitingLateResponse());
 
