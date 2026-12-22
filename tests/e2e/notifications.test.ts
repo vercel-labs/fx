@@ -609,7 +609,7 @@ test.skipIf(!tmuxAvailable())(
     const mainPart2 = heldReply();
     let mainAsked!: () => void;
     const mainAskedAgain = new Promise<void>((done) => (mainAsked = done));
-    const longReply = `MAIN_SAW_ALPHA_END ${"word ".repeat(400)}`;
+    const longReply = `${"word ".repeat(400)}MAIN_SAW_ALPHA_END`;
     await withSubagentRun(async (body) => {
       if (!isMainRequest(body)) {
         await alpha.promise;
