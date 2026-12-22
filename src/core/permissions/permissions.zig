@@ -1588,6 +1588,43 @@ test "a control file named through another spelling of its folder is still a con
     try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, skill));
 }
 
+test "a symlinked guidance file's destination named in another Unicode form still guides the agent" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    // The dotfiles folder is made with its accent as one letter (NFC), and the link names it with a separate one.
+    try tmp.dir.createDirPath(io, "dotfiles/Caf\u{E9}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dotfiles/Caf\u{E9}/AGENTS.md", .data = "rules\n" });
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const nfc = try std.Io.Dir.path.join(alloc, &.{ top, "dotfiles/Caf\u{E9}" });
+    defer alloc.free(nfc);
+    const nfd = try std.Io.Dir.path.join(alloc, &.{ top, "dotfiles/Cafe\u{301}" });
+    defer alloc.free(nfd);
+    if (!testSameFolder(nfc, nfd)) return error.SkipZigTest;
+    const destination = try std.Io.Dir.path.join(alloc, &.{ nfd, "AGENTS.md" });
+    defer alloc.free(destination);
+    try tmp.dir.symLink(io, destination, "home/.fx/AGENTS.md", .{});
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // An edit of the file the link leads to, named as the link names it, changes the person's global rules.
+    try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, destination));
+    const nfc_destination = try std.Io.Dir.path.join(alloc, &.{ nfc, "AGENTS.md" });
+    defer alloc.free(nfc_destination);
+    try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, nfc_destination));
+    const beside = try std.Io.Dir.path.join(alloc, &.{ nfd, "notes.md" });
+    defer alloc.free(beside);
+    try std.testing.expect(!try control_file_targets.guidesAgent(alloc, null, beside));
+}
+
 test "a FIFO where a control file goes does not hold up a file tool's check" {
     if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.testing.allocator;

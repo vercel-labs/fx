@@ -186,15 +186,20 @@ pub fn guidesAgent(alloc: std.mem.Allocator, written: ?[]const u8, target: []con
     const arena = arena_state.allocator();
     const folder = (try fxFolder(arena)) orelse return false;
     if (written) |path| if (isGuidancePlace(folder.raw, path)) return true;
+    // fx's guidance places resolve to the stored spelling (`resolveStored`), so the target counts in its stored
+    // spelling too, against every place, a symlinked guidance file's destination included.
+    const stored = try storedSpelling(arena, target);
     if (isGuidancePlace(folder.resolved, target)) return true;
-    if (try storedSpelling(arena, target)) |stored| if (isGuidancePlace(folder.resolved, stored)) return true;
+    if (stored) |path| if (isGuidancePlace(folder.resolved, path)) return true;
     for (guidance_files) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
-        .resolved => |path| if (name_fold.eql(path, target)) return true,
+        .resolved => |path| if (name_fold.eql(path, target) or
+            (if (stored) |other| name_fold.eql(path, other) else false)) return true,
         .nothing => {},
         .unchecked => return true,
     };
     for (guidance_folders) |name| switch (try resolveUnder(arena, folder.resolved, &.{name})) {
-        .resolved => |path| if (name_fold.isInside(path, target)) return true,
+        .resolved => |path| if (name_fold.isInside(path, target) or
+            (if (stored) |other| name_fold.isInside(path, other) else false)) return true,
         .nothing => {},
         .unchecked => return true,
     };
