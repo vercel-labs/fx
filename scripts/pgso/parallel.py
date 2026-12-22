@@ -577,9 +577,10 @@ def build_plans(
         raise PgsoError(f"unsupported target: {target}")
     weights = distributed.load_shard_weights(weights_path)
     corpus = distributed.load_corpus(corpus_path, repo_root=REPO_ROOT)
+    all_behavior = (*corpus.candidate_scenarios, *corpus.pr_ci_only_scenarios)
     distributed.require_exact_weights(
         weights.scenarios,
-        [scenario.name for scenario in corpus.candidate_scenarios],
+        [scenario.name for scenario in all_behavior],
         "scenario",
         weights_path,
     )
@@ -588,7 +589,7 @@ def build_plans(
 
     defaults = distributed.SHARD_COUNTS[target]
     training_shards = min(workers, len(corpus.scenarios)) if workers is not None else defaults["training"]
-    behavior_shards = min(workers, len(corpus.candidate_scenarios)) if workers is not None else defaults["behavior"]
+    behavior_shards = min(workers, len(all_behavior)) if workers is not None else defaults["behavior"]
 
     training_plan = distributed.matrix_payload(
         distributed.plan_shards(
@@ -602,7 +603,7 @@ def build_plans(
         split = {}
     # Keep each split file in its own logical row. Its part jobs share the
     # same pool as whole rows and are never standalone scenario evidence.
-    remaining = [(s.name, weights.scenarios[s.name]) for s in corpus.candidate_scenarios if s.name not in split]
+    remaining = [(s.name, weights.scenarios[s.name]) for s in all_behavior if s.name not in split]
     whole = distributed.plan_shards(remaining, maximum_shards=behavior_shards - len(split), prefix="behavior")
     behavior_plan = [
         {"scenarios": name, "parts": count} for name, count in sorted(split.items())
