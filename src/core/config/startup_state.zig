@@ -159,6 +159,12 @@ pub const StartupState = struct {
     notification_max: bool = false,
     experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
+    /// Interactive startup wrote `theme_background_query_with_fence` without
+    /// blocking so `terminal_theme_monitor` owns its asynchronous reply.
+    /// True when startup's launch theme background probe failed/partially wrote
+    /// its DA1 fence query so the interactive DA1 ledger starts unknown (R4.1).
+    theme_background_probe_write_uncertain: bool = false,
+    theme_background_probe_asked: bool = false,
     theme: ?[]const u8 = null,
     /// Where the settings set `theme`: `user_global`, `user_workspace`, or
     /// `compiled_default` when none does.
@@ -349,7 +355,7 @@ pub const StartupState = struct {
         return value;
     }
 
-    /// Moves the held custom-theme source (and any mod pin) out.
+    /// Moves the held custom-theme source out.
     pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
         self.theme_source = .{};
@@ -380,7 +386,7 @@ const ModelOrigin = enum {
 pub const StartupStatus = struct {
     workspace_root: []u8,
     provider_endpoint: ?[]u8 = null,
-    /// The credential's missing help, naming the connection's mod or settings.json
+    /// The credential's missing help, including any refused key file fix
     /// (`auth_runtime.StatusSnapshot.missingHelpFor`). Null when a credential is set.
     auth_help: ?[]u8 = null,
     provider: model_provider.ProviderId = .gateway,
@@ -645,7 +651,7 @@ pub fn loadStartupStatusWithAuthMode(
     errdefer auth_status.deinit(alloc);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
-    const auth_help = try auth_status.missingHelpFor(alloc, .cli, definitions.get(configured_selection.provider.label()));
+    const auth_help = try auth_status.missingHelpFor(alloc, .cli);
     errdefer if (auth_help) |help| alloc.free(help);
     const result = StartupStatus{
         .workspace_root = workspace_root,

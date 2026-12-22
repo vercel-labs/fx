@@ -9,9 +9,8 @@ name: Dev
 # failure stays visible. A manual dispatch runs the gate and the builds and
 # never publishes.
 #
-# Replaces dev-release.yml and dev-build.yml. While this workflow runs beside
-# dev-release.yml, two dev releases must never both publish: the publish steps
-# and fx-web deploy run only when the repository variable FX_NEW_CI is 'true'.
+# The publish steps and fx-web deploy run only when the repository variable
+# FX_NEW_CI is 'true'.
 on:
   schedule:
     # GitHub can start a scheduled run some minutes late, and late more often
@@ -34,6 +33,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || vars.FX_NEW_CI == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
     outputs:
       needed: ${{ steps.plan.outputs.needed }}
     steps:
@@ -42,6 +44,9 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           BUILD_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != schedule ]; then
@@ -49,6 +54,38 @@ jobs:
             echo "needed=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # releases.fx.sh can serve a cached dev.json for minutes after a
+          # publish, so check this workflow's own recent scheduled runs first
+          # before falling back to dev.json.
+          runs=$(timeout 60 gh api "repos/${REPO}/actions/workflows/dev.yml/runs?event=schedule&per_page=30" --jq '.workflow_runs[] | select(.conclusion != "skipped") | "\(.id) \(.head_sha) \(.status // "")"') || runs=""
+          while read -r id sha status; do
+            if [ -z "$id" ] || [ "$id" = "${RUN_ID:-}" ]; then
+              continue
+            fi
+            if [ "$sha" = "$BUILD_SHA" ] && [ "$status" = in_progress ]; then
+              echo "Run ${id} is already building ${BUILD_SHA}."
+              echo "needed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            pointed=$(timeout 60 gh api --paginate "repos/${REPO}/actions/runs/${id}/jobs?filter=all&per_page=100" --jq '.jobs[] | select(.name == "publish" or (.name | startswith("publish "))) | select(any(.steps[]?; .name == "Point dev channel at this commit" and .conclusion == "success" and .completed_at != null)) | .name' < /dev/null) || continue
+            while IFS= read -r job; do
+              if [ -z "$job" ]; then
+                continue
+              fi
+              published_sha=$sha
+              if [ "$job" != publish ]; then
+                published_sha=${job#publish }
+              fi
+              if ! [[ "$published_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                continue
+              fi
+              if [ "$published_sha" = "$BUILD_SHA" ]; then
+                echo "Run ${id} already pointed the dev channel at ${BUILD_SHA}."
+                echo "needed=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done <<< "$pointed"
+          done <<< "$runs"
           CURRENT_SHA=$(curl -fsS --max-time 30 https://releases.fx.sh/dev.json | jq -r '.commit // empty') || CURRENT_SHA=""
           if [ "$CURRENT_SHA" = "$BUILD_SHA" ]; then
             echo "The dev channel already names ${BUILD_SHA}."
@@ -59,7 +96,7 @@ jobs:
           fi
 
   # Waits for the newest pr.yml push run on main for this commit and requires
-  # its gate job `CI` to pass, instead of calling ci.yml directly.
+  # its gate job `CI` to pass.
   gate:
     name: Dev gate
     needs: plan
@@ -398,7 +435,7 @@ jobs:
           PY
 
   # main's head builds beside its gate, as it always did, so a passing gate
-  # publishes without waiting for a build. Replaces dev-build.yml's build job.
+  # publishes without waiting for a build.
   build:
     name: Build main's head (${{ matrix.name }})
     needs: plan
@@ -459,7 +496,7 @@ jobs:
             fx-${{ matrix.name }}.tar.gz
             fx-${{ matrix.name }}.tar.gz.sha256
 
-  # Replaces dev-build.yml's web job for main's head.
+  # Web artifacts for main's head.
   build-web:
     name: Build main's head (web)
     needs: plan

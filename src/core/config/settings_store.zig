@@ -147,8 +147,6 @@ pub const UserSettingsPatch = struct {
     experimental_intercom: ?bool = null,
     /// `experimental.respond_style_short`, the profile-only switch that asks for shorter replies.
     experimental_respond_style_short: ?bool = null,
-    /// `experimental.mods`, the secret switch in `experiments.zig`.
-    experimental_mods: ?bool = null,
     /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
     experimental_inline_tool_images: ?bool = null,
     /// `experimental.child_cooperation`, the secret switch in `experiments.zig`.
@@ -210,7 +208,6 @@ pub const UserSettingsPatch = struct {
             self.experimental_monitor == null and
             self.experimental_intercom == null and
             self.experimental_respond_style_short == null and
-            self.experimental_mods == null and
             self.experimental_inline_tool_images == null and
             self.experimental_child_cooperation == null and
             self.experimental_remove_env_secrets == null and
@@ -1084,7 +1081,6 @@ fn validateUserPatchFor(patch: UserSettingsPatch, comptime include_experiments: 
         patch.experimental_monitor != null or
         patch.experimental_intercom != null or
         patch.experimental_respond_style_short != null or
-        patch.experimental_mods != null or
         patch.experimental_inline_tool_images != null or
         patch.experimental_child_cooperation != null or
         patch.experimental_remove_env_secrets != null or
@@ -1545,7 +1541,6 @@ fn applyUserPatchToRootFor(
             .{ .name = "intercom", .enabled = patch.experimental_intercom },
             .{ .name = "sandbox_execution", .enabled = patch.experimental_sandbox_execution },
             .{ .name = "respond_style_short", .enabled = patch.experimental_respond_style_short },
-            .{ .name = "mods", .enabled = patch.experimental_mods },
             .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
             .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
             .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
@@ -3327,7 +3322,7 @@ test "the secret experiment switches are written and unset in the experimental g
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
-    var outcome = try store.applyUserPatch(alloc, .{ .experimental_mods = true });
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_inline_tool_images = true });
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);
 
@@ -3336,10 +3331,10 @@ test "the secret experiment switches are written and unset in the experimental g
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
     defer parsed.deinit();
     const experimental = parsed.value.object.get("experimental").?.object;
-    try std.testing.expectEqual(true, experimental.get("mods").?.bool);
+    try std.testing.expectEqual(true, experimental.get("inline_tool_images").?.bool);
     try std.testing.expectEqual(true, experimental.get("hooks").?.bool);
 
-    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.mods" });
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.inline_tool_images" });
     defer removed.deinit(alloc);
     try std.testing.expect(removed == .committed);
 
@@ -3348,7 +3343,7 @@ test "the secret experiment switches are written and unset in the experimental g
     const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
     defer after_parsed.deinit();
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
-    try std.testing.expect(after_experimental.get("mods") == null);
+    try std.testing.expect(after_experimental.get("inline_tool_images") == null);
 }
 
 test "user patch snapshots and removes legacy workspace copies" {
@@ -5514,7 +5509,6 @@ test "stable patches refuse experimental writes and preserve existing dev profil
         .{ .experimental_hooks = true },
         .{ .experimental_sandbox_execution = true },
         .{ .experimental_monitor = true },
-        .{ .experimental_mods = true },
         .{ .experimental_inline_tool_images = true },
         .{ .experimental_child_cooperation = true },
         .{ .experimental_remove_env_secrets = true },
@@ -5536,14 +5530,14 @@ test "stable patches refuse experimental writes and preserve existing dev profil
     var root = try std.json.parseFromSliceLeaky(
         std.json.Value,
         arena.allocator(),
-        \\{"experimental":{"mods":true,"hooks":true,"sandbox_execution":true},"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web","fast_mode":false}
+        \\{"experimental":{"inline_tool_images":true,"hooks":true,"sandbox_execution":true},"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web","fast_mode":false}
     ,
         .{},
     );
     const application = try applyUserPatchToRootFor(arena.allocator(), &root, .{ .fast_mode = true }, false);
     try std.testing.expect(application.changed);
     try std.testing.expect(root.object.get("fast_mode").?.bool);
-    try std.testing.expect(root.object.get("experimental").?.object.get("mods").?.bool);
+    try std.testing.expect(root.object.get("experimental").?.object.get("inline_tool_images").?.bool);
     try std.testing.expect(root.object.get("experimental").?.object.get("hooks").?.bool);
     try std.testing.expect(root.object.get("experimental").?.object.get("sandbox_execution").?.bool);
     try std.testing.expectEqualStrings("GH_TOKEN", root.object.get("env_allow").?.array.items[0].string);

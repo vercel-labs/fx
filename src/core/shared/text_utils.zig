@@ -3477,41 +3477,9 @@ fn isNonPrintingCodepoint(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
-/// The format characters, general category Cf in Unicode 17.0's
-/// DerivedGeneralCategory.txt, such as the soft hyphen (U+00AD) and the
-/// Mongolian vowel separator (U+180E). Most draw nothing. Some, such as the
-/// right-to-left override, also turn text around.
-fn isFormatCodepoint(codepoint: u21) bool {
-    return switch (codepoint) {
-        0x00ad,
-        0x0600...0x0605,
-        0x061c,
-        0x06dd,
-        0x070f,
-        0x0890...0x0891,
-        0x08e2,
-        0x180e,
-        0x200b...0x200f,
-        0x202a...0x202e,
-        0x2060...0x2064,
-        0x2066...0x206f,
-        0xfeff,
-        0xfff9...0xfffb,
-        0x110bd,
-        0x110cd,
-        0x13430...0x1343f,
-        0x1bca0...0x1bca3,
-        0x1d173...0x1d17a,
-        0xe0001,
-        0xe0020...0xe007f,
-        => true,
-        else => false,
-    };
-}
-
 /// Whether `text` can be a link's address as fx writes it: UTF-8 with no
 /// control byte, no code point that `isNonPrintingCodepoint` names, and no
-/// format character (`isFormatCodepoint`), such as a right-to-left override,
+/// format character (`display_width.isFormatCodepoint`), such as a right-to-left override,
 /// a zero-width space, or a soft hyphen. The reader sees only a link's text,
 /// so no part of its address may turn around or hide. The markdown
 /// parser makes a link only of such an address, and a table keeps only such
@@ -3530,7 +3498,7 @@ pub fn isLinkAddressText(text: []const u8) bool {
         const sequence_len = std.unicode.utf8ByteSequenceLength(byte) catch return false;
         if (index + sequence_len > text.len) return false;
         const codepoint = display_width.decodeUtf8Sequence(text[index .. index + sequence_len]) catch return false;
-        if (isNonPrintingCodepoint(codepoint) or isFormatCodepoint(codepoint)) return false;
+        if (isNonPrintingCodepoint(codepoint) or display_width.isFormatCodepoint(codepoint)) return false;
         index += sequence_len;
     }
     return true;

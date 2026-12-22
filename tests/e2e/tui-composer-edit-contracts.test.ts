@@ -2712,7 +2712,7 @@ test(
 test(
   "a paste event's text that comes with the start of a bracketed paste's start marker keeps the marker, so the paste is neither typed nor sent",
   async () => {
-    await startFxOnPty(undefined, { env: inputTraceEnv() });
+    await startFxOnPty();
     const before = ptyOutput.length;
     writeToFx(
       "\x1b]5522;type=read:status=OK:pw=c2VjcmV0MTIz\x1b\\" +
@@ -2720,7 +2720,6 @@ test(
         "\x1b]5522;type=read:status=DONE\x1b\\",
     );
     await waitForOutput(() => ptyOutput.slice(before).includes("\x1b]5522;type=read:pw=c2VjcmV0MTIz"), "the read request");
-    const traceFrom = keySaveTrace().length;
     // The text and the first bytes of the start marker come in one read.
     writeToFx(
       "\x1b]5522;type=read:status=OK\x1b\\" +
@@ -2728,7 +2727,10 @@ test(
         "\x1b]5522;type=read:status=DONE\x1b\\" +
         "\x1b[20",
     );
-    await keySaveTraceHolds("paste end owner=composer", traceFrom);
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(before)).includes("cliptext"),
+      "the paste event's text in the composer",
+    );
     // Read as keys, this carriage return would send "cliptext0~body".
     writeToFx("0~body\r\x1b[201~");
     await waitForOutput(

@@ -15,7 +15,6 @@ const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
-const mod_registry = @import("../mods/registry.zig");
 const permission_gate = @import("../permissions/permission_gate.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const read_tracker_mod = @import("../workspace/read_tracker.zig");
@@ -673,7 +672,24 @@ pub const Tool = struct {
     irreversible_fn: IrreversibleFn,
 };
 
-pub const Registry = mod_registry.ToolRegistry(Tool);
+/// Registry for tool-like capabilities keyed by stable public name.
+fn ToolRegistry(comptime Entry: type) type {
+    return struct {
+        const Self = @This();
+
+        tools: []const Entry = &.{},
+
+        /// Looks up a tool by name. Duplicate registry names are a programmer bug.
+        pub fn lookup(self: Self, name: []const u8) ?*const Entry {
+            for (self.tools) |*tool| {
+                if (std.mem.eql(u8, tool.name, name)) return tool;
+            }
+            return null;
+        }
+    };
+}
+
+pub const Registry = ToolRegistry(Tool);
 
 /// Returns the registered name of the visible shell tool, if one is present.
 fn registeredShellToolName(registry: Registry) ?[]const u8 {
@@ -2235,4 +2251,19 @@ test "dispatchToolCall and dispatchAuthorizedToolCall encode control bytes in un
     });
     defer plain_authorized.deinit(alloc);
     try std.testing.expectEqualStrings("unknown tool: plain_missing_tool", plain_authorized.body);
+}
+
+test "ToolRegistry lookup returns hit and miss" {
+    const TestTool = struct {
+        name: []const u8,
+    };
+    const tools = [_]TestTool{
+        .{ .name = "read_file" },
+        .{ .name = "run_command" },
+    };
+    const registry = ToolRegistry(TestTool){ .tools = tools[0..] };
+
+    const found = registry.lookup("run_command") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("run_command", found.name);
+    try std.testing.expect(registry.lookup("missing") == null);
 }
