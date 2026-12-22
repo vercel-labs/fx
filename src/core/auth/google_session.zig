@@ -458,10 +458,15 @@ pub const Mutation = struct {
 /// Caller owns the returned `Record` and frees it with `deinit`.
 pub fn load(alloc: Allocator) !?Record {
     if (comptime host_target.is_wasm) return null;
-    return switch (storageBackend()) {
-        .macos_keychain => loadKeychain(alloc, keychainBackend()),
-        .profile_file => loadProfileFile(alloc),
-    };
+    switch (storageBackend()) {
+        .macos_keychain => {
+            // Skip only a definitive `.missing` so absent Keychain items do not
+            // spawn `osascript`; `.unavailable` still falls through to surface errors.
+            if ((keychainPresence() catch .unavailable) == .missing) return null;
+            return loadKeychain(alloc, keychainBackend());
+        },
+        .profile_file => return loadProfileFile(alloc),
+    }
 }
 
 fn loadProfileFile(alloc: Allocator) !?Record {
@@ -541,11 +546,15 @@ fn tryLockUnlessCancelled(ctx: ?*anyopaque, file: std.Io.File) anyerror!bool {
     return file.tryLock(io_mod.getIo(), .exclusive);
 }
 
-/// Like `beginMutation`, except on profile-file storage it returns null without
-/// creating `~/.fx` when the profile folder does not exist yet.
+/// Like `beginMutation`, except it returns null without creating the profile
+/// folder when `~/.fx` does not exist yet on profile-file storage, or when the
+/// macOS Keychain item is absent.
 pub fn beginExistingMutation(alloc: Allocator) !?Mutation {
     if (comptime host_target.is_wasm) return null;
     const backend = storageBackend();
+    // Skip only a definitive `.missing` so absent Keychain items do not create
+    // `~/.fx`, take the lock, or spawn `osascript`; `.unavailable` falls through.
+    if (backend == .macos_keychain and (keychainPresence() catch .unavailable) == .missing) return null;
     const fx_dir = (try openPrivateFxDir(backend == .macos_keychain)) orelse return null;
     return try lockAndReadMutation(alloc, fx_dir, mutation_lock_wait_ms, .{}, backend, keychainBackend());
 }
@@ -1475,6 +1484,81 @@ test "Google session beginMutation and beginExistingMutation return InvalidGoogl
 
     try testing.expectError(error.InvalidGoogleSession, beginExistingMutation(alloc));
     try testing.expectError(error.InvalidGoogleSession, beginMutation(alloc));
+}
+
+fn expectDirMissing(dir: std.Io.Dir, sub_path: []const u8) !void {
+    if (dir.openDir(testing.io, sub_path, .{})) |opened| {
+        var mutable = opened;
+        mutable.close(testing.io);
+        return error.TestExpectedError;
+    } else |err| {
+        try testing.expectEqual(error.FileNotFound, err);
+    }
+}
+
+test "Google session load and beginExistingMutation skip missing Keychain item without touching disk" {
+    const alloc = testing.allocator;
+    const env = try TestEnv.create(alloc);
+    defer env.deinit();
+
+    // Profile-file mode returns null when absent and leaves `.fx` uncreated.
+    try testing.expectEqual(StorageBackend.profile_file, storageBackend());
+    try testing.expectEqual(host.SecretStorePresence.missing, presence());
+    try testing.expect((try load(alloc)) == null);
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try expectDirMissing(env.tmp.dir, ".fx");
+
+    var fake: FakeGoogleKeychain = .{ .alloc = alloc };
+    defer fake.deinit();
+    fake.install();
+    defer FakeGoogleKeychain.uninstall();
+
+    // Missing Keychain item with absent `.fx`: skip load and do not create `.fx`.
+    try testing.expectEqual(host.SecretStorePresence.missing, presence());
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+    try expectDirMissing(env.tmp.dir, ".fx");
+
+    // Missing Keychain item with existing `.fx`: skip load and do not create `google-auth.lock`.
+    try env.tmp.dir.createDirPath(testing.io, ".fx");
+    try testing.expect((try load(alloc)) == null);
+    try testing.expect((try loadActiveAccount(alloc)) == null);
+    try testing.expect((try beginExistingMutation(alloc)) == null);
+    try testing.expectEqual(@as(usize, 0), fake.load_calls);
+    try testing.expectError(error.FileNotFound, env.tmp.dir.statFile(testing.io, ".fx/" ++ lock_file_name, .{}));
+
+    // Unavailable presence with `value == null` still falls through and surfaces the error.
+    fake.load_err = error.KeychainReadFailed;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, presence());
+    try testing.expectError(error.KeychainReadFailed, load(alloc));
+    try testing.expectEqual(@as(usize, 1), fake.load_calls);
+    try testing.expectError(error.KeychainReadFailed, beginExistingMutation(alloc));
+    try testing.expectEqual(@as(usize, 2), fake.load_calls);
+
+    // Present Keychain item invokes load in both `load` and `beginExistingMutation`.
+    fake.load_err = null;
+    fake.value = try testKeychainLoginJsonAlloc(alloc, "ya29.present-session");
+    try testing.expectEqual(host.SecretStorePresence.present, presence());
+    {
+        var loaded = (try load(alloc)) orelse return error.TestExpectedSavedRecord;
+        defer loaded.deinit(alloc);
+        try testing.expectEqualStrings("sub-test-kc", loaded.active_account_sub.?);
+    }
+    try testing.expectEqual(@as(usize, 3), fake.load_calls);
+    {
+        var mutation = (try beginExistingMutation(alloc)) orelse return error.TestExpectedSavedMutation;
+        defer mutation.deinit(alloc);
+        try testing.expect(mutation.record != null);
+    }
+    try testing.expectEqual(@as(usize, 4), fake.load_calls);
+
+    // Unavailable presence with `value != null` still falls through and surfaces the error.
+    fake.load_err = error.KeychainReadFailed;
+    try testing.expectEqual(host.SecretStorePresence.unavailable, presence());
+    try testing.expectError(error.KeychainReadFailed, load(alloc));
+    try testing.expectEqual(@as(usize, 5), fake.load_calls);
+    try testing.expectError(error.KeychainReadFailed, beginExistingMutation(alloc));
+    try testing.expectEqual(@as(usize, 6), fake.load_calls);
 }
 
 test "Google session reads each text only from a JSON string" {
