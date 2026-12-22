@@ -300,7 +300,7 @@ fn ignoreEvent(_: *anyopaque, _: stream_provider.Event) void {}
 /// the endpoint, protocol, and auth its session is bound to, as credential
 /// preparation checks for the main agent (`credentials.resolveForProvider`).
 /// fx keeps sending to the connections it launched with, so an edit of the
-/// settings file or a mod update since then, or the connection's removal,
+/// settings file since then, or the connection's removal,
 /// sends nothing, and an id with no binding has none to keep
 /// (`tests/tla/talker/TalkerCustom.tla` BindingAtSend). fx's own providers
 /// have no binding to change.

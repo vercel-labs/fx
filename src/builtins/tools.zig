@@ -44,9 +44,9 @@ pub const ToolSpec = tool_specs.ToolSpec;
 const path_description = "Relative to the workspace, or absolute.";
 
 const glob_files_description =
-    "Find files whose paths match a glob pattern. mode=count returns only the number of matches.";
+    "Find files (not directories) matching a glob pattern. Skips gitignored paths and skips hidden directories unless named. mode=count returns only the number of matches.";
 const grep_files_description =
-    "Search file contents for literal text (not a regex).";
+    "Search file contents for literal text (not a regex). Skips gitignored paths.";
 const read_file_description =
     "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.";
 // A reply that runs out of output tokens is cut off, and fx cannot run a call
@@ -77,7 +77,7 @@ comptime {
 const shell_base_description =
     "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. In zsh, quote globs meant for another program.";
 const shell_file_tools_sentence =
-    " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat.";
+    " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
 const shell_description = shell_base_description ++
     " For an interactive program, run it with tty=true, then type into it with action=interact and chars." ++
@@ -106,7 +106,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "profile", .json_type = .string, .shape = &.{ .enum_values = &.{ "clean", "user" } }, .description = "For run: clean skips the user's startup files." },
     .{ .name = "shell", .json_type = .object, .shape = &.{ .object = &shell_executable_schema }, .description = "For run with tty=true: use this shell instead of the default." },
     .{ .name = "tty", .json_type = .boolean, .description = "For run: give the command a terminal, for interactive programs." },
-    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact up to 300000 (default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
+    .{ .name = "yield_time_ms", .json_type = .integer, .description = "For run and interact: how long to wait for output before returning. run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000). For a command you expect to run longer than 30000 ms, set yield_time_ms to a little more than its expected time." },
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
@@ -1002,9 +1002,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "f67aa830a75ee66674c570391367d5104e17038138f7769a824a65e5b9f69afa"
+            "9f7fbe9ec645b20d85497b01f5c4f23f797eb293afb206a28cf6203795077cf6"
         else
-            "dd63495ec942045df16017e0ee2e8233dfbc9be03f8ee4e96732c873a61d876d",
+            "a1a032e8ecaa4db36f9c51af9d845cad8883b468bb3379f0658de201fa647439",
         &actual_hex,
     );
 }
@@ -1177,9 +1177,10 @@ test "shell advertises only run interact and stop" {
         "Only when asked for a deadline",
         "Never rerun it",
         "check it is ready in that call",
-        "run waits up to 300000 (default 30000), interact up to 300000 (default 5000)",
+        "run waits up to 300000 (default 30000), interact 30000 to 300000 (default 30000; tty default 5000)",
         "set yield_time_ms to a little more than its expected time",
         "run it with tty=true",
+        "not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata",
     }) |guidance| {
         try std.testing.expect(std.mem.find(u8, schema_json, guidance) != null);
     }
@@ -1264,6 +1265,9 @@ test "built-in glob_files owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("glob_files", glob_files.name);
     try std.testing.expect(std.mem.find(u8, glob_files.description, "mode=count returns only the number of matches") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "not directories") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "Skips gitignored paths and skips hidden directories unless named") != null);
+    try std.testing.expect(std.mem.find(u8, glob_files.description, "shell") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"pattern\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"mode\":{\"type\":\"string\",\"enum\":[\"matches\",\"count\"]") != null);
     // The decoder reads an empty path as the workspace, so no bound is needed.
@@ -1289,6 +1293,8 @@ test "built-in grep_files owns product metadata schema and callbacks" {
 
     try std.testing.expectEqualStrings("grep_files", grep_files.name);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "literal text (not a regex)") != null);
+    try std.testing.expect(std.mem.find(u8, grep_files.description, "Skips gitignored paths") != null);
+    try std.testing.expect(std.mem.find(u8, grep_files.description, "hidden") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "shell") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "glob_files") == null);
     try std.testing.expect(std.mem.find(u8, grep_files.description, "read_file") == null);

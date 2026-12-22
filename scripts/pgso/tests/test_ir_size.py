@@ -2669,6 +2669,182 @@ class CompactErrorNameTests(LlvmCase):
         self.assertIn('"skipped": "no error name table"', result.stdout)
         self.assertNotIn("pgso.error_name", self.text(output))
 
+    def test_spilled_tail_calls_clear_tail_and_preserve_notail(self) -> None:
+        body = (
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define internal i64 @read_entry(ptr %p) noinline {\n"
+            "  %name = load ptr, ptr %p, align 8\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %p, i64 8\n"
+            "  %len = load i64, ptr %len_at, align 8\n"
+            "  %first = load i8, ptr %name, align 1\n"
+            "  %ch = zext i8 %first to i64\n"
+            "  %sum = add i64 %len, %ch\n"
+            "  ret i64 %sum\n"
+            "}\n"
+            "define internal i64 @read_len(ptr %p) noinline {\n"
+            "  %len = load i64, ptr %p, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define i64 @direct_entry_tail(i64 %e) noinline {\n"
+            "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %r = tail call i64 @read_entry(ptr %entry)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i64 @direct_len_tail(i64 %e) noinline {\n"
+            "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %entry, i64 8\n"
+            "  %r = tail call i64 @read_len(ptr %len_at)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i64 @phi_entry_tail(i1 %use_alt, i64 %e) noinline {\n"
+            "entry:\n"
+            "  br i1 %use_alt, label %alt, label %err\n"
+            "err:\n"
+            "  %p = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br label %join\n"
+            "alt:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %merged = phi ptr [ %p, %err ], [ @alt_pair, %alt ]\n"
+            "  %r = tail call i64 @read_entry(ptr %merged)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i64 @phi_len_tail(i1 %use_alt, i64 %e) noinline {\n"
+            "entry:\n"
+            "  br i1 %use_alt, label %alt, label %err\n"
+            "err:\n"
+            "  %p = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  br label %join\n"
+            "alt:\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %merged = phi ptr [ %p, %err ], [ @alt_pair, %alt ]\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %merged, i64 8\n"
+            "  %r = tail call i64 @read_len(ptr %len_at)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i64 @direct_entry_notail(i64 %e) noinline {\n"
+            "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %r = notail call i64 @read_entry(ptr %entry)\n"
+            "  ret i64 %r\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @direct_entry_tail(i64 1)\n"
+            "  %b = call i64 @direct_len_tail(i64 2)\n"
+            "  %c = call i64 @phi_entry_tail(i1 false, i64 2)\n"
+            "  %d = call i64 @phi_len_tail(i1 false, i64 1)\n"
+            "  %f = call i64 @direct_entry_notail(i64 3)\n"
+            "  %s1 = add i64 %a, %b\n"
+            "  %s2 = add i64 %s1, %c\n"
+            "  %s3 = add i64 %s2, %d\n"
+            "  %s4 = add i64 %s3, %f\n"
+            "  %res = trunc i64 %s4 to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("tail_calls", ERROR_NAMES + body)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        self.assertNotRegex(ir, r"(?<!no)tail call i64 @read_(?:entry|len)\(")
+        self.assertIn("notail call i64 @read_entry(", ir)
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
+        for triple, jump_pattern, call_pattern in (
+            ("aarch64-unknown-linux-gnu", r"\bb\s+read_(?:entry|len)\b", r"\bbl\s+read_(?:entry|len)\b"),
+            ("x86_64-unknown-linux-gnu", r"\bjmp\s+read_(?:entry|len)\b", r"\bcallq\s+read_(?:entry|len)\b"),
+        ):
+            with self.subTest(triple):
+                asm = subprocess.check_output(
+                    [str(LLVM_BIN / "llc"), f"-mtriple={triple}", "-O=2", str(output), "-o", "-"],
+                    text=True,
+                )
+                self.assertNotRegex(asm, jump_pattern)
+                self.assertRegex(asm, call_pattern)
+
+    def test_musttail_calls_taking_error_name_entry_skip_compaction(self) -> None:
+        helpers = (
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define internal i64 @read_entry(ptr %p, i64 %e) noinline {\n"
+            "  %name = load ptr, ptr %p, align 8\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %p, i64 8\n"
+            "  %len = load i64, ptr %len_at, align 8\n"
+            "  %first = load i8, ptr %name, align 1\n"
+            "  %ch = zext i8 %first to i64\n"
+            "  %sum = add i64 %len, %ch\n"
+            "  ret i64 %sum\n"
+            "}\n"
+            "define internal i64 @read_len(ptr %p, i64 %e) noinline {\n"
+            "  %len = load i64, ptr %p, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+        )
+        cases = {
+            "direct_entry": (
+                "define internal i64 @use(ptr %unused, i64 %e) {\n"
+                "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %r = musttail call i64 @read_entry(ptr %entry, i64 %e)\n"
+                "  ret i64 %r\n"
+                "}\n"
+            ),
+            "direct_length": (
+                "define internal i64 @use(ptr %unused, i64 %e) {\n"
+                "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %entry, i64 8\n"
+                "  %r = musttail call i64 @read_len(ptr %len_at, i64 %e)\n"
+                "  ret i64 %r\n"
+                "}\n"
+            ),
+            "phi_entry": (
+                "define internal i64 @use(ptr %unused, i64 %e) {\n"
+                "entry:\n"
+                "  %use_alt = icmp eq i64 %e, 0\n"
+                "  br i1 %use_alt, label %alt, label %err\n"
+                "err:\n"
+                "  %p = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  br label %join\n"
+                "alt:\n"
+                "  br label %join\n"
+                "join:\n"
+                "  %merged = phi ptr [ %p, %err ], [ @alt_pair, %alt ]\n"
+                "  %r = musttail call i64 @read_entry(ptr %merged, i64 %e)\n"
+                "  ret i64 %r\n"
+                "}\n"
+            ),
+            "phi_length": (
+                "define internal i64 @use(ptr %unused, i64 %e) {\n"
+                "entry:\n"
+                "  %use_alt = icmp eq i64 %e, 0\n"
+                "  br i1 %use_alt, label %alt, label %err\n"
+                "err:\n"
+                "  %p = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  br label %join\n"
+                "alt:\n"
+                "  br label %join\n"
+                "join:\n"
+                "  %merged = phi ptr [ %p, %err ], [ @alt_pair, %alt ]\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %merged, i64 8\n"
+                "  %r = musttail call i64 @read_len(ptr %len_at, i64 %e)\n"
+                "  ret i64 %r\n"
+                "}\n"
+            ),
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                source = self.assemble(f"musttail_{name}", ERROR_NAMES + helpers + body)
+                subprocess.run([str(LLVM_BIN / "opt"), "-passes=verify", "-disable-output", str(source)], check=True)
+                result, output = self.run_pass("compact-error-names", source)
+                self.assertEqual(0, result.returncode, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertIn("skipped", summary)
+                ir = self.text(output)
+                self.assertIn("@__zig_error_name_table = internal", ir)
+                self.assertNotIn("pgso.error_name", ir)
+
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
 class ColdMemopsTests(LlvmCase):

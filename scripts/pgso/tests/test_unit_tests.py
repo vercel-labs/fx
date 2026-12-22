@@ -333,6 +333,24 @@ class TransformedUnitTestsTests(unittest.TestCase):
         warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
         self.assertEqual(["::warning title=Unit tests passed only on retry::b, c\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
 
+    def test_cancelled_unit_test_run_is_never_retried_into_a_pass(self) -> None:
+        from unittest import mock
+
+        from scripts.pgso.runner import PipelineCancelled
+
+        calls = 0
+
+        def run_once(*_args: object) -> dict[str, int]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise PipelineCancelled("pipeline cancelled by SIGTERM")
+            return {"passed": 2, "skipped": 0, "failed": 0}
+
+        with mock.patch.object(unit_tests, "_run_once", run_once), self.assertRaises(PipelineCancelled):
+            unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual(1, calls)
+
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
         binary = self.write_executable(

@@ -1,0 +1,3835 @@
+{
+  "version": 1,
+  "groups": {
+    "macos": {
+      "covers": [
+        "src/acp/input_watch.zig",
+        "src/core/auth/credentials.zig",
+        "src/core/auth/google_session.zig",
+        "src/core/auth/login_flow.zig",
+        "src/core/auth/oauth_session.zig",
+        "src/core/auth/pending_revocation.zig",
+        "src/core/auth/store.zig",
+        "src/core/config/startup_state.zig",
+        "src/core/execution/command_runner.zig",
+        "src/core/execution/darwin_pidinfo.zig",
+        "src/core/execution/managed_execution.zig",
+        "src/core/execution/process_identity.zig",
+        "src/core/execution/process_tree.zig",
+        "src/core/execution/router.zig",
+        "src/core/flight_recorder/segment.zig",
+        "src/core/flight_recorder/test_support.zig",
+        "src/core/gateway_endpoint/key_file.zig",
+        "src/core/github/git_context.zig",
+        "src/core/hosts/host.zig",
+        "src/core/hosts/native.zig",
+        "src/core/hosts/native_keychain.zig",
+        "src/core/hosts/native_secret_store.zig",
+        "src/core/hosts/url_opener.zig",
+        "src/core/images/clipboard_read.zig",
+        "src/core/images/image_attachments.zig",
+        "src/core/images/image_commands.zig",
+        "src/core/images/tool_image_display.zig",
+        "src/core/indexer/bounded_read.zig",
+        "src/core/mcp_host/mcp_call_client.zig",
+        "src/core/mcp_host/owner.zig",
+        "src/core/mcp_host/verbs.zig",
+        "src/core/notifications/sound.zig",
+        "src/core/permissions/direct_command.zig",
+        "src/core/permissions/session_permission_state.zig",
+        "src/core/rex_rename/gate.zig",
+        "src/core/rex_rule/gate.zig",
+        "src/core/runner/vercel/stream.zig",
+        "src/core/session_manager/storage.zig",
+        "src/core/shared/darwin_process_spawn.zig",
+        "src/core/shared/io.zig",
+        "src/core/shared/job_stop.zig",
+        "src/core/shared/local_address.zig",
+        "src/core/shared/net_connect.zig",
+        "src/core/shared/os_errors.zig",
+        "src/core/shared/pgso_inflate.zig",
+        "src/core/shared/poll_once.zig",
+        "src/core/shared/self_exe.zig",
+        "src/core/shared/terminal_hangup.zig",
+        "src/core/shared/termux.zig",
+        "src/core/shared/test_pty.zig",
+        "src/core/shell_command/command_effect.zig",
+        "src/core/skills/skill_runtime.zig",
+        "src/core/terminal/client.zig",
+        "src/core/terminal/identity.zig",
+        "src/core/terminal/native_session.zig",
+        "src/core/terminal/shell_resolver.zig",
+        "src/core/tool_bridge/capability.zig",
+        "src/core/tool_bridge/sweep.zig",
+        "src/core/tooling/command_policy.zig",
+        "src/core/tooling/tool_result_errors.zig",
+        "src/core/upgrade/upgrade_helpers.zig",
+        "src/core/workspace/change_tracker.zig",
+        "src/core/workspace/pathing.zig",
+        "src/gateway/client.zig",
+        "src/tools/shell/process_provider.zig",
+        "src/tools/shell/shell.zig",
+        "src/ui/resize_runtime.zig",
+        "src/ui/shell_runtime.zig",
+        "src/ui/terminal/terminal.zig"
+      ],
+      "own": [
+        "scripts/binary_size.py",
+        "scripts/binary_size_attribution.py",
+        "scripts/ci-diff-base.sh",
+        "scripts/clean-git.sh",
+        "scripts/clean_git.py",
+        "scripts/compare_signed_macos.py",
+        "scripts/detect-macos-need.sh",
+        "scripts/download-tla2tools.sh",
+        "scripts/download-verified.sh",
+        "scripts/named_modules.py",
+        "scripts/pgso/",
+        "scripts/sign-and-notarize-macos.sh",
+        "scripts/smoke-binary.sh",
+        "scripts/tests/__init__.py",
+        "scripts/tests/test_binary_size.py",
+        "scripts/tests/test_macos_signing.py",
+        "scripts/tests/test_signed_macos.py",
+        "scripts/tests/workflow_text.py",
+        "scripts/unit_test_shards.py",
+        "scripts/unit_test_weights.json",
+        "scripts/zig_facts.py",
+        "scripts/zig_facts.zig",
+        "scripts/zig_platform_code.py",
+        "scripts/zig_text.py",
+        "scripts/zig_verbose.py",
+        "tests/e2e/ci-retry-filter.ts",
+        "tests/e2e/ci-shards.ts",
+        "tests/e2e/cli.test.ts",
+        "tests/e2e/e2e-part.ts",
+        "tests/e2e/file-tool-permissions.test.ts",
+        "tests/e2e/gateway-stream-lifecycle.test.ts",
+        "tests/e2e/macos-platform-tests.json",
+        "tests/e2e/macos-shard-weights.json",
+        "tests/e2e/mcp-auth.test.ts",
+        "tests/e2e/mcp-shared.test.ts",
+        "tests/e2e/oauth-keychain-migration.test.ts",
+        "tests/e2e/runner.test.ts",
+        "tests/e2e/sandbox-provider.test.ts",
+        "tests/e2e/sessions.test.ts",
+        "tests/e2e/tui-auth-source-selection.test.ts",
+        "tests/e2e/tui-command-permissions.test.ts",
+        "tests/e2e/tui-full-transcript-brutal.test.ts",
+        "tests/e2e/tui-interrupt-recovery.test.ts",
+        "tests/e2e/tui-performance.test.ts",
+        "tests/e2e/tui-resume-brutal.test.ts",
+        "tests/e2e/tui-resume-history-fill.test.ts",
+        "tests/e2e/tui-resume.test.ts",
+        "tests/e2e/tui-slash-extra.test.ts",
+        "tests/e2e/tui-terminal-tool.test.ts",
+        "tests/e2e/tui-tool-story.test.ts",
+        "tests/e2e/tui-wait-wakeups.test.ts",
+        "tests/e2e/vision-route-fake-gateway.test.ts",
+        "tests/e2e/yolo-permission-mode.test.ts",
+        "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
+        "tests/tla/mcp_host/StoreLockBudget.cfg",
+        "tests/tla/mcp_host/StoreLockBudget.mutants.json",
+        "tests/tla/mcp_host/StoreLockBudget.stress.cfg",
+        "tests/tla/mcp_host/StoreLockBudget.tla",
+        "tests/tla/mcp_host/StoreLockBudgetTrace.tla"
+      ],
+      "labels": [
+        "macos",
+        "ci:macos"
+      ],
+      "jobs": [
+        "macos-unit",
+        "macos-build",
+        "macos-e2e",
+        "macos-store-lock"
+      ],
+      "measure": {
+        "e2e": "tests/e2e/macos-platform-tests.json"
+      },
+      "why": "macOS arm64 unit tests, build, platform E2E shards, and Keychain store lock driver."
+    },
+    "macos-sdk-native": {
+      "covers": [
+        "src/napi_core_main.zig",
+        "src/napi_fetch_state.zig"
+      ],
+      "own": [
+        "sdk/node.js",
+        "sdk/tests/test-node-napi.mjs"
+      ],
+      "labels": [
+        "macos",
+        "ci:macos"
+      ],
+      "jobs": [
+        "macos-sdk-native"
+      ],
+      "measure": {
+        "libfx": [
+          "npm run --prefix sdk test:node-napi"
+        ]
+      },
+      "seconds": 60,
+      "why": "macOS arm64 native libfx Node-API addon build and load test."
+    },
+    "tsan": {
+      "covers": [
+        "src/tsan_mremap.zig"
+      ],
+      "labels": [
+        "ci:tsan"
+      ],
+      "jobs": [
+        "tsan"
+      ],
+      "why": "ThreadSanitizer unit tests when the TSan runtime or workflow changes, or when requested with ci:tsan."
+    },
+    "fuzz-debug-search": {
+      "own": [
+        "scripts/__init__.py",
+        "scripts/child_process.py",
+        "scripts/fuzz_nightly.py",
+        "scripts/zig_imports.py",
+        "scripts/zig_verbose.py",
+        "src/fuzz_targets.zig",
+        "tests/fuzz/targets.json"
+      ],
+      "labels": [
+        "ci:fuzz"
+      ],
+      "jobs": [
+        "fuzz-debug-search"
+      ],
+      "why": "Short Debug fuzz search verifying LLVM coverage instrumentation when fuzz setup changes."
+    },
+    "fuzz": {
+      "covers": [
+        "src/acp/acp_decode_fuzz.zig",
+        "src/acp/command_output_text.zig",
+        "src/acp/history_pages.zig",
+        "src/acp/jsonrpc.zig",
+        "src/acp/mcp_servers.zig",
+        "src/acp/prompt.zig",
+        "src/builtins/context.zig",
+        "src/builtins/gateway/typesafe_permission_reviewer.zig",
+        "src/core/agent/assistant_presentation.zig",
+        "src/core/agent/execution_memory.zig",
+        "src/core/agent/presentation/inline_render.zig",
+        "src/core/agent/question_form.zig",
+        "src/core/agent/runtime/execution_memory.zig",
+        "src/core/agent/runtime/journal.zig",
+        "src/core/agent/runtime/orchestrator.zig",
+        "src/core/agent/runtime/parallel_execution.zig",
+        "src/core/agent/runtime/response_language.zig",
+        "src/core/agent/runtime/vision_contracts.zig",
+        "src/core/agent/worker_runtime.zig",
+        "src/core/app/app_agents_runtime.zig",
+        "src/core/app/app_control_runtime.zig",
+        "src/core/app/copy_targets.zig",
+        "src/core/app/host_record.zig",
+        "src/core/app/trace_report.zig",
+        "src/core/auth/chatgpt_oauth.zig",
+        "src/core/auth/command_helper.zig",
+        "src/core/auth/credentials.zig",
+        "src/core/auth/google_oauth.zig",
+        "src/core/auth/google_session.zig",
+        "src/core/auth/grok_oauth.zig",
+        "src/core/auth/login_flow.zig",
+        "src/core/auth/login_store.zig",
+        "src/core/auth/oauth.zig",
+        "src/core/auth/oauth_session.zig",
+        "src/core/auth/pending_revocation.zig",
+        "src/core/auth/subscription_session.zig",
+        "src/core/cli/ask_tool_call_json.zig",
+        "src/core/cli/cli_flags.zig",
+        "src/core/cli/cli_replay.zig",
+        "src/core/cli/decision_exit_fuzz.zig",
+        "src/core/cli/doctor_child_status.zig",
+        "src/core/compactor/compactor.zig",
+        "src/core/config/configured_provider.zig",
+        "src/core/config/fast_talker.zig",
+        "src/core/config/tool_placement.zig",
+        "src/core/execution/process_tree.zig",
+        "src/core/file_links/file_links.zig",
+        "src/core/flight_recorder/gaps_fuzz.zig",
+        "src/core/flight_recorder/reader_fuzz.zig",
+        "src/core/gateway/token_pass_memory.zig",
+        "src/core/gateway_endpoint/gateway_endpoint.zig",
+        "src/core/hooks_host/decoder_tests.zig",
+        "src/core/images/clipboard_read.zig",
+        "src/core/images/image_attachments.zig",
+        "src/core/images/image_data.zig",
+        "src/core/images/image_fit/image_fit.zig",
+        "src/core/images/image_route.zig",
+        "src/core/images/still_image.zig",
+        "src/core/images/tool_image_display.zig",
+        "src/core/input/paste_framing.zig",
+        "src/core/intercom/contact.zig",
+        "src/core/mcp/elicitation.zig",
+        "src/core/mcp/features/tools.zig",
+        "src/core/mcp/tool_names.zig",
+        "src/core/mcp/tool_result.zig",
+        "src/core/mcp/tool_search.zig",
+        "src/core/mcp/tool_words.zig",
+        "src/core/mcp_host/config_file.zig",
+        "src/core/mcp_host/credentials.zig",
+        "src/core/mcp_host/dropped_logins.zig",
+        "src/core/mcp_host/mcp_call_client.zig",
+        "src/core/mcp_host/owner_wire.zig",
+        "src/core/mcp_host/runtime.zig",
+        "src/core/mcp_host/saved_tool_names.zig",
+        "src/core/mcp_host/wire_tests.zig",
+        "src/core/model_catalog_cache/model_catalog_cache.zig",
+        "src/core/monitor/saved.zig",
+        "src/core/monitor/schedule.zig",
+        "src/core/output/diff.zig",
+        "src/core/output/turn_clock.zig",
+        "src/core/permissions/auto_classifier.zig",
+        "src/core/permissions/control_file_targets.zig",
+        "src/core/profiles/profiles.zig",
+        "src/core/profiles/started_with.zig",
+        "src/core/regex/regex_fuzz.zig",
+        "src/core/rex_rename/answers.zig",
+        "src/core/rex_rule/plan.zig",
+        "src/core/rex_rule/records.zig",
+        "src/core/runner/config.zig",
+        "src/core/runner/consent.zig",
+        "src/core/runner/vercel/api.zig",
+        "src/core/runner/vercel/bring_back.zig",
+        "src/core/runner/vercel/credentials.zig",
+        "src/core/runner/vercel/exec.zig",
+        "src/core/runner/vercel/isolated.zig",
+        "src/core/runner/vercel/sandbox.zig",
+        "src/core/session/draft_file.zig",
+        "src/core/session/session_adapter.zig",
+        "src/core/session/session_codec.zig",
+        "src/core/session/session_display_metadata.zig",
+        "src/core/session/session_event.zig",
+        "src/core/session/session_summary_codec.zig",
+        "src/core/session_manager/catalog.zig",
+        "src/core/session_manager/fold.zig",
+        "src/core/session_manager/log.zig",
+        "src/core/session_manager/recent.zig",
+        "src/core/session_manager/schema.zig",
+        "src/core/session_manager/session.zig",
+        "src/core/session_manager/storage.zig",
+        "src/core/session_usage/session_usage.zig",
+        "src/core/shared/base64_decode.zig",
+        "src/core/shared/cert_der_check.zig",
+        "src/core/shared/debug_trace.zig",
+        "src/core/shared/display_width.zig",
+        "src/core/shared/fuzzy_match.zig",
+        "src/core/shared/gateway_base_url.zig",
+        "src/core/shared/gateway_error_format.zig",
+        "src/core/shared/lexical_relevance.zig",
+        "src/core/shared/net_proxy.zig",
+        "src/core/shared/provider_order.zig",
+        "src/core/shared/termux.zig",
+        "src/core/shared/text_utils.zig",
+        "src/core/shared/theme.zig",
+        "src/core/shared/theme_retint.zig",
+        "src/core/shared/types.zig",
+        "src/core/shared/zstd_decompress.zig",
+        "src/core/shell_command/command_classification.zig",
+        "src/core/shell_command/command_effect.zig",
+        "src/core/shell_command/command_lex.zig",
+        "src/core/shell_command/safe_git.zig",
+        "src/core/shortcuts/shortcut_map.zig",
+        "src/core/skills/skill_contract.zig",
+        "src/core/slack/install.zig",
+        "src/core/subagent/child_state.zig",
+        "src/core/subagent/live_metrics.zig",
+        "src/core/subagent/reports.zig",
+        "src/core/talker/reply.zig",
+        "src/core/terminal/engine.zig",
+        "src/core/terminal/shell_snapshot.zig",
+        "src/core/tool_bridge/wire.zig",
+        "src/core/tool_repair/tool_repair.zig",
+        "src/core/tooling/command_output_content.zig",
+        "src/core/tooling/command_policy.zig",
+        "src/core/tooling/edit_range.zig",
+        "src/core/tooling/file_mutation.zig",
+        "src/core/tooling/tool_mcp_registry.zig",
+        "src/core/tooling/tool_presentation.zig",
+        "src/core/tooling/toolbox.zig",
+        "src/core/upgrade/update_target.zig",
+        "src/core/upgrade/upgrade_helpers.zig",
+        "src/core/workspace/capture_retention.zig",
+        "src/core/workspace/file_index.zig",
+        "src/core/workspace/network_metrics.zig",
+        "src/core/workspace/tool_call_metrics.zig",
+        "src/core/workspace/tool_files.zig",
+        "src/gateway/chat_completions_protocol.zig",
+        "src/gateway/client.zig",
+        "src/gateway/gateway_charge.zig",
+        "src/gateway/gemini_errors.zig",
+        "src/gateway/gemini_interactions_protocol.zig",
+        "src/gateway/google_gemini.zig",
+        "src/gateway/google_gemini_models.zig",
+        "src/gateway/openai_codex.zig",
+        "src/gateway/responses_protocol.zig",
+        "src/gateway/sse.zig",
+        "src/gateway/tool_call_ids.zig",
+        "src/gateway/vercel_model_policy.zig",
+        "src/gateway/vercel_protocol.zig",
+        "src/main.zig",
+        "src/tools/agent/ask_user_question.zig",
+        "src/tools/capabilities/toolbox.zig",
+        "src/tools/session/read_tool_result.zig",
+        "src/tools/web/http_fetch.zig",
+        "src/tools/web/url_policy.zig",
+        "src/ui/assistant/pacer.zig",
+        "src/ui/footer/mcp_host_menu_presentation.zig",
+        "src/ui/render_engine/assistant_wrap.zig",
+        "src/ui/render_engine/transcript_blocks.zig",
+        "src/ui/resize_tests.zig",
+        "src/ui/terminal/clipboard_protocol.zig",
+        "src/ui/terminal/cooked_typeahead.zig",
+        "src/ui/terminal/owed_replies.zig",
+        "src/ui/terminal/paste_marks.zig",
+        "src/ui/terminal/theme_detection.zig",
+        "src/ui/terminal/theme_monitor.zig",
+        "src/ui/transcript/frozen_prefix_tests.zig",
+        "src/ui/transcript/runtime.zig",
+        "src/ui/transcript/tool_group_projection.zig",
+        "src/ui/transcript/transcript_window_fuzz.zig",
+        "src/usage/cache.zig",
+        "src/usage/google.zig",
+        "src/usage/token_pass.zig"
+      ],
+      "own": [
+        "scripts/__init__.py",
+        "scripts/child_process.py",
+        "scripts/fuzz_nightly.py",
+        "scripts/zig_imports.py",
+        "scripts/zig_verbose.py",
+        "src/fuzz_targets.zig",
+        "tests/fuzz/"
+      ],
+      "labels": [
+        "ci:fuzz"
+      ],
+      "jobs": [
+        "fuzz-plan",
+        "fuzz-search"
+      ],
+      "why": "PR fuzz search: runs 1 round for each changed decoder target selected by fuzz:<target>, or all targets when fuzzing setup changes."
+    },
+    "pgso-stale": {
+      "covers": [
+        "src/core/shared/pgso_inflate.zig"
+      ],
+      "own": [
+        "scripts/__init__.py",
+        "scripts/child_process.py",
+        "scripts/clean_git.py",
+        "scripts/pgso/",
+        "scripts/release_dry_run.py",
+        "scripts/smoke-binary.sh",
+        "scripts/zig_imports.py",
+        "scripts/zig_verbose.py"
+      ],
+      "labels": [
+        "ci:pgso-stale"
+      ],
+      "jobs": [
+        "pgso-stale-linux-arm64"
+      ],
+      "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change."
+    },
+    "fuzz:acp_command_output_utf8": {
+      "covers": [
+        "src/acp/command_output_text.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/acp_command_output_utf8/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "acp_command_output_utf8"
+      },
+      "why": "Fuzz target acp_command_output_utf8 covering src/acp/command_output_text.zig."
+    },
+    "fuzz:acp_decode": {
+      "covers": [
+        "src/acp/acp_decode_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/acp_decode/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "acp_decode"
+      },
+      "why": "Fuzz target acp_decode covering src/acp/acp_decode_fuzz.zig."
+    },
+    "fuzz:acp_history_request": {
+      "covers": [
+        "src/acp/history_pages.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/acp_history_request/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "acp_history_request"
+      },
+      "why": "Fuzz target acp_history_request covering src/acp/history_pages.zig."
+    },
+    "fuzz:acp_jsonrpc": {
+      "covers": [
+        "src/acp/jsonrpc.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/acp_jsonrpc/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "acp_jsonrpc"
+      },
+      "why": "Fuzz target acp_jsonrpc covering src/acp/jsonrpc.zig."
+    },
+    "fuzz:acp_mcp_servers": {
+      "covers": [
+        "src/acp/mcp_servers.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/acp_mcp_servers/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "acp_mcp_servers"
+      },
+      "why": "Fuzz target acp_mcp_servers covering src/acp/mcp_servers.zig."
+    },
+    "fuzz:acp_notice_title": {
+      "covers": [
+        "src/acp/prompt.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/acp_notice_title/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "acp_notice_title"
+      },
+      "why": "Fuzz target acp_notice_title covering src/acp/prompt.zig."
+    },
+    "fuzz:acp_strip_ansi": {
+      "covers": [
+        "src/acp/prompt.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/acp_strip_ansi/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "acp_strip_ansi"
+      },
+      "why": "Fuzz target acp_strip_ansi covering src/acp/prompt.zig."
+    },
+    "fuzz:agents_menu_selection": {
+      "covers": [
+        "src/main.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/agents_menu_selection/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "agents_menu_selection"
+      },
+      "why": "Fuzz target agents_menu_selection covering src/main.zig."
+    },
+    "fuzz:ask_questions_text": {
+      "covers": [
+        "src/tools/agent/ask_user_question.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/ask_questions_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "ask_questions_text"
+      },
+      "why": "Fuzz target ask_questions_text covering src/tools/agent/ask_user_question.zig."
+    },
+    "fuzz:ask_tool_call_json": {
+      "covers": [
+        "src/core/cli/ask_tool_call_json.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/ask_tool_call_json/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "ask_tool_call_json"
+      },
+      "why": "Fuzz target ask_tool_call_json covering src/core/cli/ask_tool_call_json.zig."
+    },
+    "fuzz:attached_selection": {
+      "covers": [
+        "src/builtins/context.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/attached_selection/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "attached_selection"
+      },
+      "why": "Fuzz target attached_selection covering src/builtins/context.zig."
+    },
+    "fuzz:base64_decode": {
+      "covers": [
+        "src/core/shared/base64_decode.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/base64_decode/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "base64_decode"
+      },
+      "why": "Fuzz target base64_decode covering src/core/shared/base64_decode.zig."
+    },
+    "fuzz:capture_retention_parse": {
+      "covers": [
+        "src/core/workspace/capture_retention.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/capture_retention_parse/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "capture_retention_parse"
+      },
+      "why": "Fuzz target capture_retention_parse covering src/core/workspace/capture_retention.zig."
+    },
+    "fuzz:cert_der_check": {
+      "covers": [
+        "src/core/shared/cert_der_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cert_der_check/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cert_der_check"
+      },
+      "why": "Fuzz target cert_der_check covering src/core/shared/cert_der_check.zig."
+    },
+    "fuzz:chat_completions_stream": {
+      "covers": [
+        "src/gateway/chat_completions_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/chat_completions_stream/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "chat_completions_stream"
+      },
+      "why": "Fuzz target chat_completions_stream covering src/gateway/chat_completions_protocol.zig."
+    },
+    "fuzz:checkpoint_provider_block": {
+      "covers": [
+        "src/core/compactor/compactor.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/checkpoint_provider_block/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "checkpoint_provider_block"
+      },
+      "why": "Fuzz target checkpoint_provider_block covering src/core/compactor/compactor.zig."
+    },
+    "fuzz:checksum_hex": {
+      "covers": [
+        "src/core/upgrade/upgrade_helpers.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/checksum_hex/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "checksum_hex"
+      },
+      "why": "Fuzz target checksum_hex covering src/core/upgrade/upgrade_helpers.zig."
+    },
+    "fuzz:cli_flags": {
+      "covers": [
+        "src/core/cli/cli_flags.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cli_flags/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cli_flags"
+      },
+      "why": "Fuzz target cli_flags covering src/core/cli/cli_flags.zig."
+    },
+    "fuzz:clipboard_read": {
+      "covers": [
+        "src/core/images/clipboard_read.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/clipboard_read/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "clipboard_read"
+      },
+      "why": "Fuzz target clipboard_read covering src/core/images/clipboard_read.zig."
+    },
+    "fuzz:codex_refresh_reply": {
+      "covers": [
+        "src/core/auth/chatgpt_oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/codex_refresh_reply/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "codex_refresh_reply"
+      },
+      "why": "Fuzz target codex_refresh_reply covering src/core/auth/chatgpt_oauth.zig."
+    },
+    "fuzz:command_auth_output": {
+      "covers": [
+        "src/core/auth/command_helper.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/command_auth_output/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "command_auth_output"
+      },
+      "why": "Fuzz target command_auth_output covering src/core/auth/command_helper.zig."
+    },
+    "fuzz:command_classification": {
+      "covers": [
+        "src/core/shell_command/command_classification.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/command_classification/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "command_classification"
+      },
+      "why": "Fuzz target command_classification covering src/core/shell_command/command_classification.zig."
+    },
+    "fuzz:command_environment_evidence": {
+      "covers": [
+        "src/core/permissions/auto_classifier.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/command_environment_evidence/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "command_environment_evidence"
+      },
+      "why": "Fuzz target command_environment_evidence covering src/core/permissions/auto_classifier.zig."
+    },
+    "fuzz:command_lex": {
+      "covers": [
+        "src/core/shell_command/command_lex.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/command_lex/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "command_lex"
+      },
+      "why": "Fuzz target command_lex covering src/core/shell_command/command_lex.zig."
+    },
+    "fuzz:command_output_content": {
+      "covers": [
+        "src/core/tooling/command_output_content.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/command_output_content/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "command_output_content"
+      },
+      "why": "Fuzz target command_output_content covering src/core/tooling/command_output_content.zig."
+    },
+    "fuzz:command_policy": {
+      "covers": [
+        "src/core/tooling/command_policy.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/command_policy/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "command_policy"
+      },
+      "why": "Fuzz target command_policy covering src/core/tooling/command_policy.zig."
+    },
+    "fuzz:compaction_progress": {
+      "covers": [
+        "src/core/compactor/compactor.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/compaction_progress/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "compaction_progress"
+      },
+      "why": "Fuzz target compaction_progress covering src/core/compactor/compactor.zig."
+    },
+    "fuzz:configured_provider_definition": {
+      "covers": [
+        "src/core/config/configured_provider.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/configured_provider_definition/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "configured_provider_definition"
+      },
+      "why": "Fuzz target configured_provider_definition covering src/core/config/configured_provider.zig."
+    },
+    "fuzz:configured_request_fragments": {
+      "covers": [
+        "src/core/config/configured_provider.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/configured_request_fragments/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "configured_request_fragments"
+      },
+      "why": "Fuzz target configured_request_fragments covering src/core/config/configured_provider.zig."
+    },
+    "fuzz:continued_crashes": {
+      "covers": [
+        "src/core/session/session_adapter.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/continued_crashes/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "continued_crashes"
+      },
+      "why": "Fuzz target continued_crashes covering src/core/session/session_adapter.zig."
+    },
+    "fuzz:control_dir_command": {
+      "covers": [
+        "src/core/app/app_control_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/control_dir_command/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "control_dir_command"
+      },
+      "why": "Fuzz target control_dir_command covering src/core/app/app_control_runtime.zig."
+    },
+    "fuzz:control_file_settings": {
+      "covers": [
+        "src/core/permissions/control_file_targets.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/control_file_settings/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "control_file_settings"
+      },
+      "why": "Fuzz target control_file_settings covering src/core/permissions/control_file_targets.zig."
+    },
+    "fuzz:cooked_typeahead": {
+      "covers": [
+        "src/ui/terminal/cooked_typeahead.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cooked_typeahead/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cooked_typeahead"
+      },
+      "why": "Fuzz target cooked_typeahead covering src/ui/terminal/cooked_typeahead.zig."
+    },
+    "fuzz:copy_targets": {
+      "covers": [
+        "src/core/app/copy_targets.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/copy_targets/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "copy_targets"
+      },
+      "why": "Fuzz target copy_targets covering src/core/app/copy_targets.zig."
+    },
+    "fuzz:decided_open_length": {
+      "covers": [
+        "src/core/agent/presentation/inline_render.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/decided_open_length/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "decided_open_length"
+      },
+      "why": "Fuzz target decided_open_length covering src/core/agent/presentation/inline_render.zig."
+    },
+    "fuzz:decision_exits": {
+      "covers": [
+        "src/core/cli/decision_exit_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/decision_exits/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "decision_exits"
+      },
+      "why": "Fuzz target decision_exits covering src/core/cli/decision_exit_fuzz.zig."
+    },
+    "fuzz:dev_manifest": {
+      "covers": [
+        "src/core/upgrade/update_target.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/dev_manifest/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "dev_manifest"
+      },
+      "why": "Fuzz target dev_manifest covering src/core/upgrade/update_target.zig."
+    },
+    "fuzz:diff_rows": {
+      "covers": [
+        "src/core/output/diff.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/diff_rows/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "diff_rows"
+      },
+      "why": "Fuzz target diff_rows covering src/core/output/diff.zig."
+    },
+    "fuzz:display_width": {
+      "covers": [
+        "src/core/shared/display_width.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/display_width/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "display_width"
+      },
+      "why": "Fuzz target display_width covering src/core/shared/display_width.zig."
+    },
+    "fuzz:doctor_child_status": {
+      "covers": [
+        "src/core/cli/doctor_child_status.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/doctor_child_status/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "doctor_child_status"
+      },
+      "why": "Fuzz target doctor_child_status covering src/core/cli/doctor_child_status.zig."
+    },
+    "fuzz:draft_file": {
+      "covers": [
+        "src/core/session/draft_file.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/draft_file/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "draft_file"
+      },
+      "why": "Fuzz target draft_file covering src/core/session/draft_file.zig."
+    },
+    "fuzz:dropped_logins": {
+      "covers": [
+        "src/core/mcp_host/dropped_logins.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/dropped_logins/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "dropped_logins"
+      },
+      "why": "Fuzz target dropped_logins covering src/core/mcp_host/dropped_logins.zig."
+    },
+    "fuzz:earlier_image_notes": {
+      "covers": [
+        "src/core/images/image_attachments.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/earlier_image_notes/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "earlier_image_notes"
+      },
+      "why": "Fuzz target earlier_image_notes covering src/core/images/image_attachments.zig."
+    },
+    "fuzz:edit_failure_hints": {
+      "covers": [
+        "src/core/tooling/file_mutation.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/edit_failure_hints/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "edit_failure_hints"
+      },
+      "why": "Fuzz target edit_failure_hints covering src/core/tooling/file_mutation.zig."
+    },
+    "fuzz:edit_range": {
+      "covers": [
+        "src/core/tooling/edit_range.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/edit_range/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "edit_range"
+      },
+      "why": "Fuzz target edit_range covering src/core/tooling/edit_range.zig."
+    },
+    "fuzz:effort_update_refusal": {
+      "covers": [
+        "src/core/shared/gateway_error_format.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/effort_update_refusal/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "effort_update_refusal"
+      },
+      "why": "Fuzz target effort_update_refusal covering src/core/shared/gateway_error_format.zig."
+    },
+    "fuzz:fast_talker": {
+      "covers": [
+        "src/core/config/fast_talker.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/fast_talker/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "fast_talker"
+      },
+      "why": "Fuzz target fast_talker covering src/core/config/fast_talker.zig."
+    },
+    "fuzz:file_index": {
+      "covers": [
+        "src/core/workspace/file_index.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/file_index/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "file_index"
+      },
+      "why": "Fuzz target file_index covering src/core/workspace/file_index.zig."
+    },
+    "fuzz:file_index_snapshot": {
+      "covers": [
+        "src/core/workspace/tool_files.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/file_index_snapshot/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "file_index_snapshot"
+      },
+      "why": "Fuzz target file_index_snapshot covering src/core/workspace/tool_files.zig."
+    },
+    "fuzz:file_link_location": {
+      "covers": [
+        "src/core/file_links/file_links.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/file_link_location/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "file_link_location"
+      },
+      "why": "Fuzz target file_link_location covering src/core/file_links/file_links.zig."
+    },
+    "fuzz:flight_recorder_gaps": {
+      "covers": [
+        "src/core/flight_recorder/gaps_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/flight_recorder_gaps/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "flight_recorder_gaps"
+      },
+      "why": "Fuzz target flight_recorder_gaps covering src/core/flight_recorder/gaps_fuzz.zig."
+    },
+    "fuzz:flight_recorder_segment": {
+      "covers": [
+        "src/core/flight_recorder/reader_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/flight_recorder_segment/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "flight_recorder_segment"
+      },
+      "why": "Fuzz target flight_recorder_segment covering src/core/flight_recorder/reader_fuzz.zig."
+    },
+    "fuzz:frozen_prefix": {
+      "covers": [
+        "src/ui/transcript/frozen_prefix_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/frozen_prefix/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "frozen_prefix"
+      },
+      "why": "Fuzz target frozen_prefix covering src/ui/transcript/frozen_prefix_tests.zig."
+    },
+    "fuzz:fuzzy_match": {
+      "covers": [
+        "src/core/shared/fuzzy_match.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/fuzzy_match/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "fuzzy_match"
+      },
+      "why": "Fuzz target fuzzy_match covering src/core/shared/fuzzy_match.zig."
+    },
+    "fuzz:fx_login_replace_rejected": {
+      "covers": [
+        "src/core/auth/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/fx_login_replace_rejected/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "fx_login_replace_rejected"
+      },
+      "why": "Fuzz target fx_login_replace_rejected covering src/core/auth/credentials.zig."
+    },
+    "fuzz:gateway_base_url": {
+      "covers": [
+        "src/core/shared/gateway_base_url.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_base_url/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_base_url"
+      },
+      "why": "Fuzz target gateway_base_url covering src/core/shared/gateway_base_url.zig."
+    },
+    "fuzz:gateway_charge": {
+      "covers": [
+        "src/gateway/gateway_charge.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_charge/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_charge"
+      },
+      "why": "Fuzz target gateway_charge covering src/gateway/gateway_charge.zig."
+    },
+    "fuzz:gateway_endpoint_settings": {
+      "covers": [
+        "src/core/gateway_endpoint/gateway_endpoint.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_endpoint_settings/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_endpoint_settings"
+      },
+      "why": "Fuzz target gateway_endpoint_settings covering src/core/gateway_endpoint/gateway_endpoint.zig."
+    },
+    "fuzz:gateway_error_key": {
+      "covers": [
+        "src/gateway/client.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_error_key/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_error_key"
+      },
+      "why": "Fuzz target gateway_error_key covering src/gateway/client.zig."
+    },
+    "fuzz:gateway_event_class": {
+      "covers": [
+        "src/gateway/client.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_event_class/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_event_class"
+      },
+      "why": "Fuzz target gateway_event_class covering src/gateway/client.zig."
+    },
+    "fuzz:gateway_json_decode": {
+      "covers": [
+        "src/gateway/client.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_json_decode/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_json_decode"
+      },
+      "why": "Fuzz target gateway_json_decode covering src/gateway/client.zig."
+    },
+    "fuzz:gateway_team_display": {
+      "covers": [
+        "src/core/shared/types.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_team_display/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_team_display"
+      },
+      "why": "Fuzz target gateway_team_display covering src/core/shared/types.zig."
+    },
+    "fuzz:gemini_errors_classify": {
+      "covers": [
+        "src/gateway/gemini_errors.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gemini_errors_classify/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gemini_errors_classify"
+      },
+      "why": "Fuzz target gemini_errors_classify covering src/gateway/gemini_errors.zig."
+    },
+    "fuzz:gemini_interactions_stream": {
+      "covers": [
+        "src/gateway/gemini_interactions_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gemini_interactions_stream/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gemini_interactions_stream"
+      },
+      "why": "Fuzz target gemini_interactions_stream covering src/gateway/gemini_interactions_protocol.zig."
+    },
+    "fuzz:gemini_refusal_key": {
+      "covers": [
+        "src/gateway/google_gemini.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gemini_refusal_key/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gemini_refusal_key"
+      },
+      "why": "Fuzz target gemini_refusal_key covering src/gateway/google_gemini.zig."
+    },
+    "fuzz:google_http_date": {
+      "covers": [
+        "src/core/auth/google_oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/google_http_date/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "google_http_date"
+      },
+      "why": "Fuzz target google_http_date covering src/core/auth/google_oauth.zig."
+    },
+    "fuzz:google_model_list": {
+      "covers": [
+        "src/gateway/google_gemini_models.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/google_model_list/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "google_model_list"
+      },
+      "why": "Fuzz target google_model_list covering src/gateway/google_gemini_models.zig."
+    },
+    "fuzz:google_oauth_callback": {
+      "covers": [
+        "src/core/auth/google_oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/google_oauth_callback/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "google_oauth_callback"
+      },
+      "why": "Fuzz target google_oauth_callback covering src/core/auth/google_oauth.zig."
+    },
+    "fuzz:google_session_parse": {
+      "covers": [
+        "src/core/auth/google_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/google_session_parse/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "google_session_parse"
+      },
+      "why": "Fuzz target google_session_parse covering src/core/auth/google_session.zig."
+    },
+    "fuzz:google_usage": {
+      "covers": [
+        "src/usage/google.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/google_usage/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "google_usage"
+      },
+      "why": "Fuzz target google_usage covering src/usage/google.zig."
+    },
+    "fuzz:grok_access_token": {
+      "covers": [
+        "src/core/auth/grok_oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/grok_access_token/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "grok_access_token"
+      },
+      "why": "Fuzz target grok_access_token covering src/core/auth/grok_oauth.zig."
+    },
+    "fuzz:grok_refresh_reply": {
+      "covers": [
+        "src/core/auth/grok_oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/grok_refresh_reply/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "grok_refresh_reply"
+      },
+      "why": "Fuzz target grok_refresh_reply covering src/core/auth/grok_oauth.zig."
+    },
+    "fuzz:hook_file_parse": {
+      "covers": [
+        "src/core/hooks_host/decoder_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/hook_file_parse/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "hook_file_parse"
+      },
+      "why": "Fuzz target hook_file_parse covering src/core/hooks_host/decoder_tests.zig."
+    },
+    "fuzz:hook_log_line": {
+      "covers": [
+        "src/core/hooks_host/decoder_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/hook_log_line/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "hook_log_line"
+      },
+      "why": "Fuzz target hook_log_line covering src/core/hooks_host/decoder_tests.zig."
+    },
+    "fuzz:hook_matcher_compile": {
+      "covers": [
+        "src/core/hooks_host/decoder_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/hook_matcher_compile/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "hook_matcher_compile"
+      },
+      "why": "Fuzz target hook_matcher_compile covering src/core/hooks_host/decoder_tests.zig."
+    },
+    "fuzz:hook_output_read": {
+      "covers": [
+        "src/core/hooks_host/decoder_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/hook_output_read/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "hook_output_read"
+      },
+      "why": "Fuzz target hook_output_read covering src/core/hooks_host/decoder_tests.zig."
+    },
+    "fuzz:hook_trust_load": {
+      "covers": [
+        "src/core/hooks_host/decoder_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/hook_trust_load/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "hook_trust_load"
+      },
+      "why": "Fuzz target hook_trust_load covering src/core/hooks_host/decoder_tests.zig."
+    },
+    "fuzz:host_record_decode": {
+      "covers": [
+        "src/core/app/host_record.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/host_record_decode/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "host_record_decode"
+      },
+      "why": "Fuzz target host_record_decode covering src/core/app/host_record.zig."
+    },
+    "fuzz:host_restore": {
+      "covers": [
+        "src/core/app/host_record.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/host_restore/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "host_restore"
+      },
+      "why": "Fuzz target host_restore covering src/core/app/host_record.zig."
+    },
+    "fuzz:http_diagnostic": {
+      "covers": [
+        "src/core/shared/gateway_error_format.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/http_diagnostic/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "http_diagnostic"
+      },
+      "why": "Fuzz target http_diagnostic covering src/core/shared/gateway_error_format.zig."
+    },
+    "fuzz:http_error_notice": {
+      "covers": [
+        "src/core/shared/gateway_error_format.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/http_error_notice/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "http_error_notice"
+      },
+      "why": "Fuzz target http_error_notice covering src/core/shared/gateway_error_format.zig."
+    },
+    "fuzz:http_response": {
+      "covers": [
+        "src/tools/web/http_fetch.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/http_response/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "http_response"
+      },
+      "why": "Fuzz target http_response covering src/tools/web/http_fetch.zig."
+    },
+    "fuzz:image_dimensions": {
+      "covers": [
+        "src/core/images/image_data.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/image_dimensions/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "image_dimensions"
+      },
+      "why": "Fuzz target image_dimensions covering src/core/images/image_data.zig."
+    },
+    "fuzz:image_fit_png": {
+      "covers": [
+        "src/core/images/image_fit/image_fit.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/image_fit_png/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "image_fit_png"
+      },
+      "why": "Fuzz target image_fit_png covering src/core/images/image_fit/image_fit.zig."
+    },
+    "fuzz:image_route": {
+      "covers": [
+        "src/core/images/image_route.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/image_route/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "image_route"
+      },
+      "why": "Fuzz target image_route covering src/core/images/image_route.zig."
+    },
+    "fuzz:index_record": {
+      "covers": [
+        "src/core/session_manager/catalog.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/index_record/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "index_record"
+      },
+      "why": "Fuzz target index_record covering src/core/session_manager/catalog.zig."
+    },
+    "fuzz:inline_open_end": {
+      "covers": [
+        "src/core/agent/presentation/inline_render.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/inline_open_end/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "inline_open_end"
+      },
+      "why": "Fuzz target inline_open_end covering src/core/agent/presentation/inline_render.zig."
+    },
+    "fuzz:intercom_contact": {
+      "covers": [
+        "src/core/intercom/contact.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/intercom_contact/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "intercom_contact"
+      },
+      "why": "Fuzz target intercom_contact covering src/core/intercom/contact.zig."
+    },
+    "fuzz:jev_decision": {
+      "covers": [
+        "src/builtins/gateway/typesafe_permission_reviewer.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/jev_decision/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "jev_decision"
+      },
+      "why": "Fuzz target jev_decision covering src/builtins/gateway/typesafe_permission_reviewer.zig."
+    },
+    "fuzz:journal_crash_count": {
+      "covers": [
+        "src/core/agent/runtime/journal.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/journal_crash_count/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "journal_crash_count"
+      },
+      "why": "Fuzz target journal_crash_count covering src/core/agent/runtime/journal.zig."
+    },
+    "fuzz:kept_sign_outs": {
+      "covers": [
+        "src/core/auth/pending_revocation.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/kept_sign_outs/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "kept_sign_outs"
+      },
+      "why": "Fuzz target kept_sign_outs covering src/core/auth/pending_revocation.zig."
+    },
+    "fuzz:kept_team_file": {
+      "covers": [
+        "src/core/auth/oauth_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/kept_team_file/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "kept_team_file"
+      },
+      "why": "Fuzz target kept_team_file covering src/core/auth/oauth_session.zig."
+    },
+    "fuzz:launch_terminal_input": {
+      "covers": [
+        "src/ui/terminal/theme_detection.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/launch_terminal_input/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "launch_terminal_input"
+      },
+      "why": "Fuzz target launch_terminal_input covering src/ui/terminal/theme_detection.zig."
+    },
+    "fuzz:linux_proc_parse": {
+      "covers": [
+        "src/core/execution/process_tree.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/linux_proc_parse/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "linux_proc_parse"
+      },
+      "why": "Fuzz target linux_proc_parse covering src/core/execution/process_tree.zig."
+    },
+    "fuzz:live_tool_rows": {
+      "covers": [
+        "src/ui/transcript/runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/live_tool_rows/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "live_tool_rows"
+      },
+      "why": "Fuzz target live_tool_rows covering src/ui/transcript/runtime.zig."
+    },
+    "fuzz:login_credential": {
+      "covers": [
+        "src/core/auth/oauth_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/login_credential/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "login_credential"
+      },
+      "why": "Fuzz target login_credential covering src/core/auth/oauth_session.zig."
+    },
+    "fuzz:login_entry": {
+      "covers": [
+        "src/core/auth/login_store.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/login_entry/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "login_entry"
+      },
+      "why": "Fuzz target login_entry covering src/core/auth/login_store.zig."
+    },
+    "fuzz:login_index": {
+      "covers": [
+        "src/core/auth/login_store.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/login_index/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "login_index"
+      },
+      "why": "Fuzz target login_index covering src/core/auth/login_store.zig."
+    },
+    "fuzz:markdown_lists": {
+      "covers": [
+        "src/core/agent/assistant_presentation.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/markdown_lists/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "markdown_lists"
+      },
+      "why": "Fuzz target markdown_lists covering src/core/agent/assistant_presentation.zig."
+    },
+    "fuzz:mask_after_escape": {
+      "covers": [
+        "src/core/shared/text_utils.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mask_after_escape/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mask_after_escape"
+      },
+      "why": "Fuzz target mask_after_escape covering src/core/shared/text_utils.zig."
+    },
+    "fuzz:mask_secrets": {
+      "covers": [
+        "src/core/shared/text_utils.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mask_secrets/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mask_secrets"
+      },
+      "why": "Fuzz target mask_secrets covering src/core/shared/text_utils.zig."
+    },
+    "fuzz:mcp_add_reader_agree": {
+      "covers": [
+        "src/core/mcp_host/config_file.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_add_reader_agree/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_add_reader_agree"
+      },
+      "why": "Fuzz target mcp_add_reader_agree covering src/core/mcp_host/config_file.zig."
+    },
+    "fuzz:mcp_argument_repair": {
+      "covers": [
+        "src/core/mcp/features/tools.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_argument_repair/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_argument_repair"
+      },
+      "why": "Fuzz target mcp_argument_repair covering src/core/mcp/features/tools.zig."
+    },
+    "fuzz:mcp_auth_restore": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_auth_restore/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_auth_restore"
+      },
+      "why": "Fuzz target mcp_auth_restore covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:mcp_call_error_text": {
+      "covers": [
+        "src/core/mcp_host/mcp_call_client.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_call_error_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_call_error_text"
+      },
+      "why": "Fuzz target mcp_call_error_text covering src/core/mcp_host/mcp_call_client.zig."
+    },
+    "fuzz:mcp_call_wire_lines": {
+      "covers": [
+        "src/core/tool_bridge/wire.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_call_wire_lines/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_call_wire_lines"
+      },
+      "why": "Fuzz target mcp_call_wire_lines covering src/core/tool_bridge/wire.zig."
+    },
+    "fuzz:mcp_challenge": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_challenge/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_challenge"
+      },
+      "why": "Fuzz target mcp_challenge covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:mcp_command_data": {
+      "covers": [
+        "src/core/mcp/tool_result.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_command_data/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_command_data"
+      },
+      "why": "Fuzz target mcp_command_data covering src/core/mcp/tool_result.zig."
+    },
+    "fuzz:mcp_credential_store": {
+      "covers": [
+        "src/core/mcp_host/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_credential_store/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_credential_store"
+      },
+      "why": "Fuzz target mcp_credential_store covering src/core/mcp_host/credentials.zig."
+    },
+    "fuzz:mcp_elicitation": {
+      "covers": [
+        "src/core/mcp/elicitation.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_elicitation/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_elicitation"
+      },
+      "why": "Fuzz target mcp_elicitation covering src/core/mcp/elicitation.zig."
+    },
+    "fuzz:mcp_elicitation_escapes": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_elicitation_escapes/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_elicitation_escapes"
+      },
+      "why": "Fuzz target mcp_elicitation_escapes covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:mcp_elicitation_url": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_elicitation_url/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_elicitation_url"
+      },
+      "why": "Fuzz target mcp_elicitation_url covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:mcp_error_data": {
+      "covers": [
+        "src/core/mcp_host/runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_error_data/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_error_data"
+      },
+      "why": "Fuzz target mcp_error_data covering src/core/mcp_host/runtime.zig."
+    },
+    "fuzz:mcp_input_round": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_input_round/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_input_round"
+      },
+      "why": "Fuzz target mcp_input_round covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:mcp_invalid_params_cause": {
+      "covers": [
+        "src/core/mcp/tool_result.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_invalid_params_cause/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_invalid_params_cause"
+      },
+      "why": "Fuzz target mcp_invalid_params_cause covering src/core/mcp/tool_result.zig."
+    },
+    "fuzz:mcp_json_depth": {
+      "covers": [
+        "src/core/mcp/features/tools.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_json_depth/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_json_depth"
+      },
+      "why": "Fuzz target mcp_json_depth covering src/core/mcp/features/tools.zig."
+    },
+    "fuzz:mcp_model_view": {
+      "covers": [
+        "src/core/mcp/tool_result.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_model_view/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_model_view"
+      },
+      "why": "Fuzz target mcp_model_view covering src/core/mcp/tool_result.zig."
+    },
+    "fuzz:mcp_oauth_answers": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_oauth_answers/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_oauth_answers"
+      },
+      "why": "Fuzz target mcp_oauth_answers covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:mcp_object_fields": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_object_fields/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_object_fields"
+      },
+      "why": "Fuzz target mcp_object_fields covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:mcp_owner_wire": {
+      "covers": [
+        "src/core/mcp_host/owner_wire.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_owner_wire/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_owner_wire"
+      },
+      "why": "Fuzz target mcp_owner_wire covering src/core/mcp_host/owner_wire.zig."
+    },
+    "fuzz:mcp_request_grace": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_request_grace/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_request_grace"
+      },
+      "why": "Fuzz target mcp_request_grace covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:mcp_saved_tool_names": {
+      "covers": [
+        "src/core/mcp_host/saved_tool_names.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_saved_tool_names/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_saved_tool_names"
+      },
+      "why": "Fuzz target mcp_saved_tool_names covering src/core/mcp_host/saved_tool_names.zig."
+    },
+    "fuzz:mcp_search_page": {
+      "covers": [
+        "src/core/mcp/tool_search.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_search_page/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_search_page"
+      },
+      "why": "Fuzz target mcp_search_page covering src/core/mcp/tool_search.zig."
+    },
+    "fuzz:mcp_store_lock_wait": {
+      "covers": [
+        "src/core/mcp_host/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_store_lock_wait/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_store_lock_wait"
+      },
+      "why": "Fuzz target mcp_store_lock_wait covering src/core/mcp_host/credentials.zig."
+    },
+    "fuzz:mcp_tool_alias": {
+      "covers": [
+        "src/core/mcp/tool_names.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_tool_alias/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_tool_alias"
+      },
+      "why": "Fuzz target mcp_tool_alias covering src/core/mcp/tool_names.zig."
+    },
+    "fuzz:mcp_tool_words": {
+      "covers": [
+        "src/core/mcp/tool_words.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_tool_words/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_tool_words"
+      },
+      "why": "Fuzz target mcp_tool_words covering src/core/mcp/tool_words.zig."
+    },
+    "fuzz:mcp_waiting_address": {
+      "covers": [
+        "src/ui/footer/mcp_host_menu_presentation.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_waiting_address/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_waiting_address"
+      },
+      "why": "Fuzz target mcp_waiting_address covering src/ui/footer/mcp_host_menu_presentation.zig."
+    },
+    "fuzz:mcp_wire": {
+      "covers": [
+        "src/core/mcp_host/wire_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/mcp_wire/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "mcp_wire"
+      },
+      "why": "Fuzz target mcp_wire covering src/core/mcp_host/wire_tests.zig."
+    },
+    "fuzz:model_catalog_copy": {
+      "covers": [
+        "src/core/model_catalog_cache/model_catalog_cache.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/model_catalog_copy/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "model_catalog_copy"
+      },
+      "why": "Fuzz target model_catalog_copy covering src/core/model_catalog_cache/model_catalog_cache.zig."
+    },
+    "fuzz:model_reasoning_binding": {
+      "covers": [
+        "src/gateway/vercel_model_policy.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/model_reasoning_binding/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "model_reasoning_binding"
+      },
+      "why": "Fuzz target model_reasoning_binding covering src/gateway/vercel_model_policy.zig."
+    },
+    "fuzz:monitor_every": {
+      "covers": [
+        "src/core/monitor/schedule.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/monitor_every/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "monitor_every"
+      },
+      "why": "Fuzz target monitor_every covering src/core/monitor/schedule.zig."
+    },
+    "fuzz:monitor_record": {
+      "covers": [
+        "src/core/monitor/saved.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/monitor_record/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "monitor_record"
+      },
+      "why": "Fuzz target monitor_record covering src/core/monitor/saved.zig."
+    },
+    "fuzz:network_call_text": {
+      "covers": [
+        "src/core/workspace/network_metrics.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/network_call_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "network_call_text"
+      },
+      "why": "Fuzz target network_call_text covering src/core/workspace/network_metrics.zig."
+    },
+    "fuzz:network_error_message": {
+      "covers": [
+        "src/core/workspace/network_metrics.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/network_error_message/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "network_error_message"
+      },
+      "why": "Fuzz target network_error_message covering src/core/workspace/network_metrics.zig."
+    },
+    "fuzz:next_word_piece_end": {
+      "covers": [
+        "src/core/shared/display_width.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/next_word_piece_end/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "next_word_piece_end"
+      },
+      "why": "Fuzz target next_word_piece_end covering src/core/shared/display_width.zig."
+    },
+    "fuzz:no_cause": {
+      "covers": [
+        "src/core/shared/gateway_error_format.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/no_cause/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "no_cause"
+      },
+      "why": "Fuzz target no_cause covering src/core/shared/gateway_error_format.zig."
+    },
+    "fuzz:oauth_reply_secrets": {
+      "covers": [
+        "src/core/auth/oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/oauth_reply_secrets/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "oauth_reply_secrets"
+      },
+      "why": "Fuzz target oauth_reply_secrets covering src/core/auth/oauth.zig."
+    },
+    "fuzz:out_of_credits": {
+      "covers": [
+        "src/core/shared/gateway_error_format.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/out_of_credits/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "out_of_credits"
+      },
+      "why": "Fuzz target out_of_credits covering src/core/shared/gateway_error_format.zig."
+    },
+    "fuzz:owed_replies": {
+      "covers": [
+        "src/ui/terminal/owed_replies.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/owed_replies/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "owed_replies"
+      },
+      "why": "Fuzz target owed_replies covering src/ui/terminal/owed_replies.zig."
+    },
+    "fuzz:paste_framing": {
+      "covers": [
+        "src/core/input/paste_framing.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/paste_framing/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "paste_framing"
+      },
+      "why": "Fuzz target paste_framing covering src/core/input/paste_framing.zig."
+    },
+    "fuzz:paste_marks": {
+      "covers": [
+        "src/ui/terminal/paste_marks.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/paste_marks/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "paste_marks"
+      },
+      "why": "Fuzz target paste_marks covering src/ui/terminal/paste_marks.zig."
+    },
+    "fuzz:pending_reports": {
+      "covers": [
+        "src/core/subagent/reports.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/pending_reports/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "pending_reports"
+      },
+      "why": "Fuzz target pending_reports covering src/core/subagent/reports.zig."
+    },
+    "fuzz:profile_parse": {
+      "covers": [
+        "src/core/profiles/profiles.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/profile_parse/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "profile_parse"
+      },
+      "why": "Fuzz target profile_parse covering src/core/profiles/profiles.zig."
+    },
+    "fuzz:prose_wrap": {
+      "covers": [
+        "src/ui/render_engine/assistant_wrap.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/prose_wrap/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "prose_wrap"
+      },
+      "why": "Fuzz target prose_wrap covering src/ui/render_engine/assistant_wrap.zig."
+    },
+    "fuzz:provider_compaction_block": {
+      "covers": [
+        "src/gateway/vercel_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/provider_compaction_block/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "provider_compaction_block"
+      },
+      "why": "Fuzz target provider_compaction_block covering src/gateway/vercel_protocol.zig."
+    },
+    "fuzz:provider_finish_raw": {
+      "covers": [
+        "src/core/shared/types.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/provider_finish_raw/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "provider_finish_raw"
+      },
+      "why": "Fuzz target provider_finish_raw covering src/core/shared/types.zig."
+    },
+    "fuzz:provider_order_text": {
+      "covers": [
+        "src/core/shared/provider_order.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/provider_order_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "provider_order_text"
+      },
+      "why": "Fuzz target provider_order_text covering src/core/shared/provider_order.zig."
+    },
+    "fuzz:provisional_previews": {
+      "covers": [
+        "src/core/agent/assistant_presentation.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/provisional_previews/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "provisional_previews"
+      },
+      "why": "Fuzz target provisional_previews covering src/core/agent/assistant_presentation.zig."
+    },
+    "fuzz:proxy_connect_reply": {
+      "covers": [
+        "src/core/shared/net_proxy.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/proxy_connect_reply/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "proxy_connect_reply"
+      },
+      "why": "Fuzz target proxy_connect_reply covering src/core/shared/net_proxy.zig."
+    },
+    "fuzz:proxy_no_proxy": {
+      "covers": [
+        "src/core/shared/net_proxy.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/proxy_no_proxy/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "proxy_no_proxy"
+      },
+      "why": "Fuzz target proxy_no_proxy covering src/core/shared/net_proxy.zig."
+    },
+    "fuzz:proxy_url": {
+      "covers": [
+        "src/core/shared/net_proxy.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/proxy_url/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "proxy_url"
+      },
+      "why": "Fuzz target proxy_url covering src/core/shared/net_proxy.zig."
+    },
+    "fuzz:question_answers_saved": {
+      "covers": [
+        "src/core/shared/types.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/question_answers_saved/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "question_answers_saved"
+      },
+      "why": "Fuzz target question_answers_saved covering src/core/shared/types.zig."
+    },
+    "fuzz:question_form_reply": {
+      "covers": [
+        "src/core/agent/question_form.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/question_form_reply/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "question_form_reply"
+      },
+      "why": "Fuzz target question_form_reply covering src/core/agent/question_form.zig."
+    },
+    "fuzz:queue_placement": {
+      "covers": [
+        "src/core/agent/worker_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/queue_placement/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "queue_placement"
+      },
+      "why": "Fuzz target queue_placement covering src/core/agent/worker_runtime.zig."
+    },
+    "fuzz:read_tool_result_request_text": {
+      "covers": [
+        "src/tools/session/read_tool_result.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/read_tool_result_request_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "read_tool_result_request_text"
+      },
+      "why": "Fuzz target read_tool_result_request_text covering src/tools/session/read_tool_result.zig."
+    },
+    "fuzz:recent_file": {
+      "covers": [
+        "src/core/session_manager/recent.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/recent_file/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "recent_file"
+      },
+      "why": "Fuzz target recent_file covering src/core/session_manager/recent.zig."
+    },
+    "fuzz:regex_compile": {
+      "covers": [
+        "src/core/regex/regex_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/regex_compile/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "regex_compile"
+      },
+      "why": "Fuzz target regex_compile covering src/core/regex/regex_fuzz.zig."
+    },
+    "fuzz:replay_tape": {
+      "covers": [
+        "src/core/cli/cli_replay.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/replay_tape/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "replay_tape"
+      },
+      "why": "Fuzz target replay_tape covering src/core/cli/cli_replay.zig."
+    },
+    "fuzz:reply_call_ids": {
+      "covers": [
+        "src/gateway/tool_call_ids.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/reply_call_ids/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "reply_call_ids"
+      },
+      "why": "Fuzz target reply_call_ids covering src/gateway/tool_call_ids.zig."
+    },
+    "fuzz:request_wrapper_text": {
+      "covers": [
+        "src/core/agent/runtime/orchestrator.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/request_wrapper_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "request_wrapper_text"
+      },
+      "why": "Fuzz target request_wrapper_text covering src/core/agent/runtime/orchestrator.zig."
+    },
+    "fuzz:response_language_expectation": {
+      "covers": [
+        "src/core/agent/runtime/response_language.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/response_language_expectation/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "response_language_expectation"
+      },
+      "why": "Fuzz target response_language_expectation covering src/core/agent/runtime/response_language.zig."
+    },
+    "fuzz:responses_error_key": {
+      "covers": [
+        "src/gateway/openai_codex.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/responses_error_key/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "responses_error_key"
+      },
+      "why": "Fuzz target responses_error_key covering src/gateway/openai_codex.zig."
+    },
+    "fuzz:responses_stream": {
+      "covers": [
+        "src/gateway/openai_codex.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/responses_stream/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "responses_stream"
+      },
+      "why": "Fuzz target responses_stream covering src/gateway/openai_codex.zig."
+    },
+    "fuzz:responses_text": {
+      "covers": [
+        "src/gateway/responses_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/responses_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "responses_text"
+      },
+      "why": "Fuzz target responses_text covering src/gateway/responses_protocol.zig."
+    },
+    "fuzz:resumed_history_fill": {
+      "covers": [
+        "src/ui/resize_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/resumed_history_fill/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "resumed_history_fill"
+      },
+      "why": "Fuzz target resumed_history_fill covering src/ui/resize_tests.zig."
+    },
+    "fuzz:rex_rename_answers": {
+      "covers": [
+        "src/core/rex_rename/answers.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/rex_rename_answers/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "rex_rename_answers"
+      },
+      "why": "Fuzz target rex_rename_answers covering src/core/rex_rename/answers.zig."
+    },
+    "fuzz:rex_rule_line": {
+      "covers": [
+        "src/core/rex_rule/plan.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/rex_rule_line/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "rex_rule_line"
+      },
+      "why": "Fuzz target rex_rule_line covering src/core/rex_rule/plan.zig."
+    },
+    "fuzz:rex_rule_records": {
+      "covers": [
+        "src/core/rex_rule/records.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/rex_rule_records/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "rex_rule_records"
+      },
+      "why": "Fuzz target rex_rule_records covering src/core/rex_rule/records.zig."
+    },
+    "fuzz:safe_git_output": {
+      "covers": [
+        "src/core/shell_command/safe_git.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/safe_git_output/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "safe_git_output"
+      },
+      "why": "Fuzz target safe_git_output covering src/core/shell_command/safe_git.zig."
+    },
+    "fuzz:schema_diagnostic": {
+      "covers": [
+        "src/core/shared/gateway_error_format.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/schema_diagnostic/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "schema_diagnostic"
+      },
+      "why": "Fuzz target schema_diagnostic covering src/core/shared/gateway_error_format.zig."
+    },
+    "fuzz:search_words": {
+      "covers": [
+        "src/core/shared/lexical_relevance.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/search_words/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "search_words"
+      },
+      "why": "Fuzz target search_words covering src/core/shared/lexical_relevance.zig."
+    },
+    "fuzz:secret_cover": {
+      "covers": [
+        "src/core/shared/text_utils.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/secret_cover/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "secret_cover"
+      },
+      "why": "Fuzz target secret_cover covering src/core/shared/text_utils.zig."
+    },
+    "fuzz:secret_pieces": {
+      "covers": [
+        "src/core/shared/text_utils.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/secret_pieces/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "secret_pieces"
+      },
+      "why": "Fuzz target secret_pieces covering src/core/shared/text_utils.zig."
+    },
+    "fuzz:session_address": {
+      "covers": [
+        "src/core/session/session_adapter.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_address/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_address"
+      },
+      "why": "Fuzz target session_address covering src/core/session/session_adapter.zig."
+    },
+    "fuzz:session_child_copy": {
+      "covers": [
+        "src/core/session_manager/session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_child_copy/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_child_copy"
+      },
+      "why": "Fuzz target session_child_copy covering src/core/session_manager/session.zig."
+    },
+    "fuzz:session_conversation_frame": {
+      "covers": [
+        "src/core/session/session_event.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_conversation_frame/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_conversation_frame"
+      },
+      "why": "Fuzz target session_conversation_frame covering src/core/session/session_event.zig."
+    },
+    "fuzz:session_conversation_piece": {
+      "covers": [
+        "src/core/session/session_adapter.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_conversation_piece/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_conversation_piece"
+      },
+      "why": "Fuzz target session_conversation_piece covering src/core/session/session_adapter.zig."
+    },
+    "fuzz:session_fields_agree": {
+      "covers": [
+        "src/core/session_manager/schema.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_fields_agree/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_fields_agree"
+      },
+      "why": "Fuzz target session_fields_agree covering src/core/session_manager/schema.zig."
+    },
+    "fuzz:session_list_cursor": {
+      "covers": [
+        "src/core/session/session_summary_codec.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_list_cursor/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_list_cursor"
+      },
+      "why": "Fuzz target session_list_cursor covering src/core/session/session_summary_codec.zig."
+    },
+    "fuzz:session_lock_pid": {
+      "covers": [
+        "src/core/session_manager/storage.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_lock_pid/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_lock_pid"
+      },
+      "why": "Fuzz target session_lock_pid covering src/core/session_manager/storage.zig."
+    },
+    "fuzz:session_log_scan": {
+      "covers": [
+        "src/core/session_manager/log.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_log_scan/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_log_scan"
+      },
+      "why": "Fuzz target session_log_scan covering src/core/session_manager/log.zig."
+    },
+    "fuzz:session_optional_fields": {
+      "covers": [
+        "src/core/session/session_codec.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_optional_fields/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_optional_fields"
+      },
+      "why": "Fuzz target session_optional_fields covering src/core/session/session_codec.zig."
+    },
+    "fuzz:session_records_listing": {
+      "covers": [
+        "src/core/session/session_adapter.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_records_listing/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_records_listing"
+      },
+      "why": "Fuzz target session_records_listing covering src/core/session/session_adapter.zig."
+    },
+    "fuzz:session_schema_header": {
+      "covers": [
+        "src/core/session_manager/schema.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_schema_header/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_schema_header"
+      },
+      "why": "Fuzz target session_schema_header covering src/core/session_manager/schema.zig."
+    },
+    "fuzz:session_settings": {
+      "covers": [
+        "src/core/session/session_adapter.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_settings/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_settings"
+      },
+      "why": "Fuzz target session_settings covering src/core/session/session_adapter.zig."
+    },
+    "fuzz:session_title": {
+      "covers": [
+        "src/core/session/session_display_metadata.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_title/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_title"
+      },
+      "why": "Fuzz target session_title covering src/core/session/session_display_metadata.zig."
+    },
+    "fuzz:session_usage_value": {
+      "covers": [
+        "src/core/session_usage/session_usage.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_usage_value/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_usage_value"
+      },
+      "why": "Fuzz target session_usage_value covering src/core/session_usage/session_usage.zig."
+    },
+    "fuzz:session_work_provenance": {
+      "covers": [
+        "src/core/session/session_codec.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/session_work_provenance/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "session_work_provenance"
+      },
+      "why": "Fuzz target session_work_provenance covering src/core/session/session_codec.zig."
+    },
+    "fuzz:sgr_ends_styles": {
+      "covers": [
+        "src/ui/render_engine/transcript_blocks.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/sgr_ends_styles/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "sgr_ends_styles"
+      },
+      "why": "Fuzz target sgr_ends_styles covering src/ui/render_engine/transcript_blocks.zig."
+    },
+    "fuzz:sgr_state": {
+      "covers": [
+        "src/ui/assistant/pacer.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/sgr_state/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "sgr_state"
+      },
+      "why": "Fuzz target sgr_state covering src/ui/assistant/pacer.zig."
+    },
+    "fuzz:shell_parity": {
+      "covers": [
+        "src/core/shell_command/command_effect.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/shell_parity/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "shell_parity"
+      },
+      "why": "Fuzz target shell_parity covering src/core/shell_command/command_effect.zig."
+    },
+    "fuzz:shortcut_map": {
+      "covers": [
+        "src/core/shortcuts/shortcut_map.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/shortcut_map/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "shortcut_map"
+      },
+      "why": "Fuzz target shortcut_map covering src/core/shortcuts/shortcut_map.zig."
+    },
+    "fuzz:skill_file": {
+      "covers": [
+        "src/core/skills/skill_contract.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/skill_file/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "skill_file"
+      },
+      "why": "Fuzz target skill_file covering src/core/skills/skill_contract.zig."
+    },
+    "fuzz:slack_installation": {
+      "covers": [
+        "src/core/slack/install.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/slack_installation/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "slack_installation"
+      },
+      "why": "Fuzz target slack_installation covering src/core/slack/install.zig."
+    },
+    "fuzz:snapshot_alias_lines": {
+      "covers": [
+        "src/core/terminal/shell_snapshot.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/snapshot_alias_lines/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "snapshot_alias_lines"
+      },
+      "why": "Fuzz target snapshot_alias_lines covering src/core/terminal/shell_snapshot.zig."
+    },
+    "fuzz:snapshot_name_words": {
+      "covers": [
+        "src/core/terminal/shell_snapshot.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/snapshot_name_words/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "snapshot_name_words"
+      },
+      "why": "Fuzz target snapshot_name_words covering src/core/terminal/shell_snapshot.zig."
+    },
+    "fuzz:snapshot_state": {
+      "covers": [
+        "src/core/session_manager/fold.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/snapshot_state/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "snapshot_state"
+      },
+      "why": "Fuzz target snapshot_state covering src/core/session_manager/fold.zig."
+    },
+    "fuzz:sse_framing": {
+      "covers": [
+        "src/gateway/sse.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/sse_framing/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "sse_framing"
+      },
+      "why": "Fuzz target sse_framing covering src/gateway/sse.zig."
+    },
+    "fuzz:stable_target": {
+      "covers": [
+        "src/core/upgrade/update_target.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/stable_target/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "stable_target"
+      },
+      "why": "Fuzz target stable_target covering src/core/upgrade/update_target.zig."
+    },
+    "fuzz:stable_tool_result_stamps": {
+      "covers": [
+        "src/core/agent/runtime/execution_memory.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/stable_tool_result_stamps/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "stable_tool_result_stamps"
+      },
+      "why": "Fuzz target stable_tool_result_stamps covering src/core/agent/runtime/execution_memory.zig."
+    },
+    "fuzz:still_image_first_frame": {
+      "covers": [
+        "src/core/images/still_image.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/still_image_first_frame/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "still_image_first_frame"
+      },
+      "why": "Fuzz target still_image_first_frame covering src/core/images/still_image.zig."
+    },
+    "fuzz:stored_answer_reads": {
+      "covers": [
+        "src/core/permissions/auto_classifier.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/stored_answer_reads/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "stored_answer_reads"
+      },
+      "why": "Fuzz target stored_answer_reads covering src/core/permissions/auto_classifier.zig."
+    },
+    "fuzz:subagent_call_label": {
+      "covers": [
+        "src/core/subagent/live_metrics.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_call_label/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_call_label"
+      },
+      "why": "Fuzz target subagent_call_label covering src/core/subagent/live_metrics.zig."
+    },
+    "fuzz:subagent_child_data": {
+      "covers": [
+        "src/core/subagent/child_state.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_child_data/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_child_data"
+      },
+      "why": "Fuzz target subagent_child_data covering src/core/subagent/child_state.zig."
+    },
+    "fuzz:subagent_folded_child": {
+      "covers": [
+        "src/core/subagent/child_state.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_folded_child/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_folded_child"
+      },
+      "why": "Fuzz target subagent_folded_child covering src/core/subagent/child_state.zig."
+    },
+    "fuzz:subagent_image_names": {
+      "covers": [
+        "src/core/images/image_attachments.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_image_names/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_image_names"
+      },
+      "why": "Fuzz target subagent_image_names covering src/core/images/image_attachments.zig."
+    },
+    "fuzz:subagent_parallel_groups": {
+      "covers": [
+        "src/core/agent/runtime/parallel_execution.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_parallel_groups/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_parallel_groups"
+      },
+      "why": "Fuzz target subagent_parallel_groups covering src/core/agent/runtime/parallel_execution.zig."
+    },
+    "fuzz:subagent_purpose": {
+      "covers": [
+        "src/core/subagent/child_state.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_purpose/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_purpose"
+      },
+      "why": "Fuzz target subagent_purpose covering src/core/subagent/child_state.zig."
+    },
+    "fuzz:subagent_report_row": {
+      "covers": [
+        "src/core/subagent/reports.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_report_row/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_report_row"
+      },
+      "why": "Fuzz target subagent_report_row covering src/core/subagent/reports.zig."
+    },
+    "fuzz:subagent_report_sender": {
+      "covers": [
+        "src/core/subagent/reports.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_report_sender/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_report_sender"
+      },
+      "why": "Fuzz target subagent_report_sender covering src/core/subagent/reports.zig."
+    },
+    "fuzz:subagent_started_with": {
+      "covers": [
+        "src/core/profiles/started_with.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_started_with/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_started_with"
+      },
+      "why": "Fuzz target subagent_started_with covering src/core/profiles/started_with.zig."
+    },
+    "fuzz:subagent_task_line": {
+      "covers": [
+        "src/core/app/trace_report.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subagent_task_line/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subagent_task_line"
+      },
+      "why": "Fuzz target subagent_task_line covering src/core/app/trace_report.zig."
+    },
+    "fuzz:subscription_expiry": {
+      "covers": [
+        "src/core/auth/subscription_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subscription_expiry/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subscription_expiry"
+      },
+      "why": "Fuzz target subscription_expiry covering src/core/auth/subscription_session.zig."
+    },
+    "fuzz:subscription_replace_rejected": {
+      "covers": [
+        "src/core/auth/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/subscription_replace_rejected/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "subscription_replace_rejected"
+      },
+      "why": "Fuzz target subscription_replace_rejected covering src/core/auth/credentials.zig."
+    },
+    "fuzz:switch_order": {
+      "covers": [
+        "src/core/app/app_agents_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/switch_order/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "switch_order"
+      },
+      "why": "Fuzz target switch_order covering src/core/app/app_agents_runtime.zig."
+    },
+    "fuzz:talker_reply": {
+      "covers": [
+        "src/core/talker/reply.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/talker_reply/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "talker_reply"
+      },
+      "why": "Fuzz target talker_reply covering src/core/talker/reply.zig."
+    },
+    "fuzz:teams_page": {
+      "covers": [
+        "src/core/auth/login_flow.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/teams_page/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "teams_page"
+      },
+      "why": "Fuzz target teams_page covering src/core/auth/login_flow.zig."
+    },
+    "fuzz:terminal_clipboard_reply": {
+      "covers": [
+        "src/ui/terminal/clipboard_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/terminal_clipboard_reply/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "terminal_clipboard_reply"
+      },
+      "why": "Fuzz target terminal_clipboard_reply covering src/ui/terminal/clipboard_protocol.zig."
+    },
+    "fuzz:terminal_grid": {
+      "covers": [
+        "src/core/terminal/engine.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/terminal_grid/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "terminal_grid"
+      },
+      "why": "Fuzz target terminal_grid covering src/core/terminal/engine.zig."
+    },
+    "fuzz:terminal_image_reply": {
+      "covers": [
+        "src/ui/terminal/theme_monitor.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/terminal_image_reply/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "terminal_image_reply"
+      },
+      "why": "Fuzz target terminal_image_reply covering src/ui/terminal/theme_monitor.zig."
+    },
+    "fuzz:terminal_preview": {
+      "covers": [
+        "src/core/shared/debug_trace.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/terminal_preview/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "terminal_preview"
+      },
+      "why": "Fuzz target terminal_preview covering src/core/shared/debug_trace.zig."
+    },
+    "fuzz:termux_dns": {
+      "covers": [
+        "src/core/shared/termux.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/termux_dns/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "termux_dns"
+      },
+      "why": "Fuzz target termux_dns covering src/core/shared/termux.zig."
+    },
+    "fuzz:theme_parse": {
+      "covers": [
+        "src/core/shared/theme.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/theme_parse/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "theme_parse"
+      },
+      "why": "Fuzz target theme_parse covering src/core/shared/theme.zig."
+    },
+    "fuzz:theme_retint_rewrite": {
+      "covers": [
+        "src/core/shared/theme_retint.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/theme_retint_rewrite/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "theme_retint_rewrite"
+      },
+      "why": "Fuzz target theme_retint_rewrite covering src/core/shared/theme_retint.zig."
+    },
+    "fuzz:token_pass_memory": {
+      "covers": [
+        "src/core/gateway/token_pass_memory.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/token_pass_memory/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "token_pass_memory"
+      },
+      "why": "Fuzz target token_pass_memory covering src/core/gateway/token_pass_memory.zig."
+    },
+    "fuzz:token_pass_usage": {
+      "covers": [
+        "src/usage/token_pass.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/token_pass_usage/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "token_pass_usage"
+      },
+      "why": "Fuzz target token_pass_usage covering src/usage/token_pass.zig."
+    },
+    "fuzz:tool_argument_diagnostic": {
+      "covers": [
+        "src/core/shared/types.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/tool_argument_diagnostic/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "tool_argument_diagnostic"
+      },
+      "why": "Fuzz target tool_argument_diagnostic covering src/core/shared/types.zig."
+    },
+    "fuzz:tool_arguments_redaction": {
+      "covers": [
+        "src/core/agent/execution_memory.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/tool_arguments_redaction/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "tool_arguments_redaction"
+      },
+      "why": "Fuzz target tool_arguments_redaction covering src/core/agent/execution_memory.zig."
+    },
+    "fuzz:tool_input_repair": {
+      "covers": [
+        "src/core/tool_repair/tool_repair.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/tool_input_repair/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "tool_input_repair"
+      },
+      "why": "Fuzz target tool_input_repair covering src/core/tool_repair/tool_repair.zig."
+    },
+    "fuzz:tool_placement_parse": {
+      "covers": [
+        "src/core/config/tool_placement.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/tool_placement_parse/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "tool_placement_parse"
+      },
+      "why": "Fuzz target tool_placement_parse covering src/core/config/tool_placement.zig."
+    },
+    "fuzz:tool_result_view_cap": {
+      "covers": [
+        "src/core/session/session_adapter.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/tool_result_view_cap/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "tool_result_view_cap"
+      },
+      "why": "Fuzz target tool_result_view_cap covering src/core/session/session_adapter.zig."
+    },
+    "fuzz:tool_story_rows": {
+      "covers": [
+        "src/ui/transcript/tool_group_projection.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/tool_story_rows/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "tool_story_rows"
+      },
+      "why": "Fuzz target tool_story_rows covering src/ui/transcript/tool_group_projection.zig."
+    },
+    "fuzz:tool_streamed_arguments": {
+      "covers": [
+        "src/core/tooling/tool_presentation.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/tool_streamed_arguments/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "tool_streamed_arguments"
+      },
+      "why": "Fuzz target tool_streamed_arguments covering src/core/tooling/tool_presentation.zig."
+    },
+    "fuzz:toolbox_menu": {
+      "covers": [
+        "src/core/tooling/toolbox.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/toolbox_menu/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "toolbox_menu"
+      },
+      "why": "Fuzz target toolbox_menu covering src/core/tooling/toolbox.zig."
+    },
+    "fuzz:toolbox_run_shape": {
+      "covers": [
+        "src/tools/capabilities/toolbox.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/toolbox_run_shape/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "toolbox_run_shape"
+      },
+      "why": "Fuzz target toolbox_run_shape covering src/tools/capabilities/toolbox.zig."
+    },
+    "fuzz:trace_cuts": {
+      "covers": [
+        "src/core/workspace/tool_call_metrics.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/trace_cuts/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "trace_cuts"
+      },
+      "why": "Fuzz target trace_cuts covering src/core/workspace/tool_call_metrics.zig."
+    },
+    "fuzz:trace_record_text": {
+      "covers": [
+        "src/core/app/trace_report.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/trace_record_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "trace_record_text"
+      },
+      "why": "Fuzz target trace_record_text covering src/core/app/trace_report.zig."
+    },
+    "fuzz:trace_review_records": {
+      "covers": [
+        "src/core/app/trace_report.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/trace_review_records/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "trace_review_records"
+      },
+      "why": "Fuzz target trace_review_records covering src/core/app/trace_report.zig."
+    },
+    "fuzz:transcript_paint": {
+      "covers": [
+        "src/ui/resize_tests.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/transcript_paint/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "transcript_paint"
+      },
+      "why": "Fuzz target transcript_paint covering src/ui/resize_tests.zig."
+    },
+    "fuzz:transcript_window": {
+      "covers": [
+        "src/ui/transcript/transcript_window_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/transcript_window/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "transcript_window"
+      },
+      "why": "Fuzz target transcript_window covering src/ui/transcript/transcript_window_fuzz.zig."
+    },
+    "fuzz:turn_clock": {
+      "covers": [
+        "src/core/output/turn_clock.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/turn_clock/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "turn_clock"
+      },
+      "why": "Fuzz target turn_clock covering src/core/output/turn_clock.zig."
+    },
+    "fuzz:unsupported_tool_name": {
+      "covers": [
+        "src/core/tooling/tool_mcp_registry.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/unsupported_tool_name/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "unsupported_tool_name"
+      },
+      "why": "Fuzz target unsupported_tool_name covering src/core/tooling/tool_mcp_registry.zig."
+    },
+    "fuzz:url_policy": {
+      "covers": [
+        "src/tools/web/url_policy.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/url_policy/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "url_policy"
+      },
+      "why": "Fuzz target url_policy covering src/tools/web/url_policy.zig."
+    },
+    "fuzz:url_reader": {
+      "covers": [
+        "src/tools/web/url_policy.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/url_reader/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "url_reader"
+      },
+      "why": "Fuzz target url_reader covering src/tools/web/url_policy.zig."
+    },
+    "fuzz:usage_cache": {
+      "covers": [
+        "src/usage/cache.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/usage_cache/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "usage_cache"
+      },
+      "why": "Fuzz target usage_cache covering src/usage/cache.zig."
+    },
+    "fuzz:vercel_auth_json": {
+      "covers": [
+        "src/core/runner/vercel/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_auth_json/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_auth_json"
+      },
+      "why": "Fuzz target vercel_auth_json covering src/core/runner/vercel/credentials.zig."
+    },
+    "fuzz:vercel_back_archive": {
+      "covers": [
+        "src/core/runner/vercel/bring_back.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_back_archive/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_back_archive"
+      },
+      "why": "Fuzz target vercel_back_archive covering src/core/runner/vercel/bring_back.zig."
+    },
+    "fuzz:vercel_back_text": {
+      "covers": [
+        "src/core/runner/vercel/bring_back.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_back_text/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_back_text"
+      },
+      "why": "Fuzz target vercel_back_text covering src/core/runner/vercel/bring_back.zig."
+    },
+    "fuzz:vercel_cli_config": {
+      "covers": [
+        "src/core/runner/vercel/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_cli_config/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_cli_config"
+      },
+      "why": "Fuzz target vercel_cli_config covering src/core/runner/vercel/credentials.zig."
+    },
+    "fuzz:vercel_config_remote": {
+      "covers": [
+        "src/core/runner/config.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_config_remote/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_config_remote"
+      },
+      "why": "Fuzz target vercel_config_remote covering src/core/runner/config.zig."
+    },
+    "fuzz:vercel_consent_record": {
+      "covers": [
+        "src/core/runner/consent.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_consent_record/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_consent_record"
+      },
+      "why": "Fuzz target vercel_consent_record covering src/core/runner/consent.zig."
+    },
+    "fuzz:vercel_exec_line": {
+      "covers": [
+        "src/core/runner/vercel/exec.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_exec_line/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_exec_line"
+      },
+      "why": "Fuzz target vercel_exec_line covering src/core/runner/vercel/exec.zig."
+    },
+    "fuzz:vercel_list_page": {
+      "covers": [
+        "src/core/runner/vercel/isolated.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_list_page/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_list_page"
+      },
+      "why": "Fuzz target vercel_list_page covering src/core/runner/vercel/isolated.zig."
+    },
+    "fuzz:vercel_sandbox_answer": {
+      "covers": [
+        "src/core/runner/vercel/sandbox.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_sandbox_answer/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_sandbox_answer"
+      },
+      "why": "Fuzz target vercel_sandbox_answer covering src/core/runner/vercel/sandbox.zig."
+    },
+    "fuzz:vercel_setup_reply": {
+      "covers": [
+        "src/core/runner/vercel/api.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_setup_reply/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_setup_reply"
+      },
+      "why": "Fuzz target vercel_setup_reply covering src/core/runner/vercel/api.zig."
+    },
+    "fuzz:vercel_state_files": {
+      "covers": [
+        "src/core/runner/vercel/sandbox.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_state_files/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_state_files"
+      },
+      "why": "Fuzz target vercel_state_files covering src/core/runner/vercel/sandbox.zig."
+    },
+    "fuzz:vercel_stream": {
+      "covers": [
+        "src/gateway/client.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_stream/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_stream"
+      },
+      "why": "Fuzz target vercel_stream covering src/gateway/client.zig."
+    },
+    "fuzz:vercel_wait_answer": {
+      "covers": [
+        "src/core/runner/vercel/exec.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vercel_wait_answer/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vercel_wait_answer"
+      },
+      "why": "Fuzz target vercel_wait_answer covering src/core/runner/vercel/exec.zig."
+    },
+    "fuzz:vision_json": {
+      "covers": [
+        "src/core/agent/runtime/vision_contracts.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/vision_json/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "vision_json"
+      },
+      "why": "Fuzz target vision_json covering src/core/agent/runtime/vision_contracts.zig."
+    },
+    "fuzz:whole_png": {
+      "covers": [
+        "src/core/images/tool_image_display.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/whole_png/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "whole_png"
+      },
+      "why": "Fuzz target whole_png covering src/core/images/tool_image_display.zig."
+    },
+    "fuzz:zstd_decompress": {
+      "covers": [
+        "src/core/shared/zstd_decompress.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/zstd_decompress/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "zstd_decompress"
+      },
+      "why": "Fuzz target zstd_decompress covering src/core/shared/zstd_decompress.zig."
+    }
+  }
+}

@@ -358,6 +358,7 @@ const ModelMenu = struct {
         const filter_count = model_provider_filter_count;
         if (filter_count <= 1) return false;
 
+        const available = modelProviderAvailableMask(self.items.items);
         const current = @min(self.provider_index, filter_count - 1);
         const direction: i32 = if (delta < 0) -1 else 1;
         var next: i32 = @intCast(current);
@@ -365,8 +366,7 @@ const ModelMenu = struct {
             next += direction;
             if (next < 0) next = @as(i32, @intCast(filter_count)) - 1;
             if (next >= @as(i32, @intCast(filter_count))) next = 0;
-            const filter: ModelProviderFilter = @fromBackingInt(@intCast(next));
-            if (!modelProviderFilterAvailable(self.items.items, filter)) continue;
+            if (!available[@intCast(next)]) continue;
             if (next == current) return false;
             self.provider_index = @intCast(next);
             self.selected_index = 0;
@@ -399,6 +399,12 @@ pub fn modelMenuFilteredItemCount(
     query: []const u8,
     shows_display_names: bool,
 ) usize {
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return items.len;
+        var total: usize = 0;
+        for (items) |item| total += @intFromBool(providerMatchesFilter(item.provider, provider_filter));
+        return total;
+    }
     return modelMenuRanking(items, provider_filter, query, shows_display_names).count();
 }
 
@@ -411,8 +417,106 @@ pub fn modelMenuItemAt(
     shows_display_names: bool,
     display_index: usize,
 ) ?*const ModelMenuItem {
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return if (display_index < items.len) &items[display_index] else null;
+        var remaining = display_index;
+        for (items) |*item| {
+            if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+            if (remaining == 0) return item;
+            remaining -= 1;
+        }
+        return null;
+    }
     const position = modelMenuRanking(items, provider_filter, query, shows_display_names).at(display_index) orelse return null;
     return &items[position];
+}
+
+/// Result of one pass over a model list: the total match count, the first
+/// `len` ranked base positions (ranks `0..len`), and the bucket histogram
+/// needed to collect a scrolled window without recomputing counts.
+fn ModelMenuScan(comptime max_top: usize) type {
+    return struct {
+        total: usize = 0,
+        positions: [max_top]usize = undefined,
+        len: usize = 0,
+        ranking_counts: ?[fuzzy_match.rank_bucket_count]usize = null,
+    };
+}
+
+/// Counts every matching model and captures up to `max_top` leading ranked
+/// base indices in a single pass (or O(1) when the query is empty on `.all`).
+pub fn modelMenuScanTop(
+    comptime max_top: usize,
+    items: []const ModelMenuItem,
+    provider_filter: ModelProviderFilter,
+    query: []const u8,
+    shows_display_names: bool,
+) ModelMenuScan(max_top) {
+    var result: ModelMenuScan(max_top) = .{};
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) {
+            result.total = items.len;
+            result.len = @min(items.len, max_top);
+            for (0..result.len) |i| result.positions[i] = i;
+            return result;
+        }
+        for (items, 0..) |item, i| {
+            if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+            if (result.len < max_top) {
+                result.positions[result.len] = i;
+                result.len += 1;
+            }
+            result.total += 1;
+        }
+        return result;
+    }
+    const scan = modelMenuRanking(items, provider_filter, query, shows_display_names).scanTop(max_top);
+    result.total = scan.total;
+    result.len = scan.len;
+    @memcpy(result.positions[0..scan.len], scan.positions[0..scan.len]);
+    result.ranking_counts = scan.counts;
+    return result;
+}
+
+/// Writes up to `out.len` ranked base indices starting at `start`, reusing
+/// `scan.positions` when the window lies inside the captured top slice and
+/// otherwise scanning at most once.
+pub fn modelMenuCollectWindow(
+    comptime max_top: usize,
+    items: []const ModelMenuItem,
+    provider_filter: ModelProviderFilter,
+    query: []const u8,
+    shows_display_names: bool,
+    scan: *const ModelMenuScan(max_top),
+    start: usize,
+    out: []usize,
+) usize {
+    if (out.len == 0 or start >= scan.total) return 0;
+    const want = @min(out.len, scan.total - start);
+    if (start + want <= scan.len) {
+        @memcpy(out[0..want], scan.positions[start .. start + want]);
+        return want;
+    }
+    if (scan.ranking_counts) |*counts| {
+        return modelMenuRanking(items, provider_filter, query, shows_display_names).collectRange(counts, start, out[0..want]);
+    }
+    if (provider_filter == .all) {
+        for (0..want) |offset| out[offset] = start + offset;
+        return want;
+    }
+    var skipped: usize = 0;
+    var written: usize = 0;
+    for (items, 0..) |item, i| {
+        if (!providerMatchesFilter(item.provider, provider_filter)) continue;
+        if (skipped < start) {
+            skipped += 1;
+            continue;
+        }
+        out[written] = i;
+        written += 1;
+        if (written == want) break;
+    }
+    return written;
 }
 
 /// The inverse of `modelMenuItemAt` for the first item with `id`.
@@ -426,6 +530,13 @@ fn modelMenuDisplayIndex(
     const position = for (items, 0..) |item, position| {
         if (std.mem.eql(u8, item.id, id)) break position;
     } else return null;
+    if (fuzzy_match.isEmptyQuery(query)) {
+        if (provider_filter == .all) return position;
+        if (!providerMatchesFilter(items[position].provider, provider_filter)) return null;
+        var rank: usize = 0;
+        for (items[0..position]) |item| rank += @intFromBool(providerMatchesFilter(item.provider, provider_filter));
+        return rank;
+    }
     return modelMenuRanking(items, provider_filter, query, shows_display_names).rankOf(position);
 }
 
@@ -506,14 +617,27 @@ fn providerFilter(provider: []const u8) ModelProviderFilter {
         .others;
 }
 
-pub fn modelProviderFilterAvailable(items: []const ModelMenuItem, filter: ModelProviderFilter) bool {
-    if (filter == .all) return true;
+/// Which provider tabs are available for `items`, computed in one pass with
+/// early exit once every specific provider bucket is seen.
+pub fn modelProviderAvailableMask(items: []const ModelMenuItem) [model_provider_filter_count]bool {
     var seen: [model_provider_filter_count]bool = @splat(false);
-    for (items) |item| seen[@backingInt(providerFilter(item.provider))] = true;
-
     var specific_count: usize = 0;
-    for (seen[1..]) |available| specific_count += @intFromBool(available);
-    return specific_count > 1 and seen[@backingInt(filter)];
+    for (items) |item| {
+        const idx = @backingInt(providerFilter(item.provider));
+        if (!seen[idx]) {
+            seen[idx] = true;
+            specific_count += 1;
+            if (specific_count == model_provider_filter_count - 1) break;
+        }
+    }
+    if (specific_count <= 1) seen = @splat(false);
+    seen[@backingInt(ModelProviderFilter.all)] = true;
+    return seen;
+}
+
+fn modelProviderFilterAvailable(items: []const ModelMenuItem, filter: ModelProviderFilter) bool {
+    if (filter == .all) return true;
+    return modelProviderAvailableMask(items)[@backingInt(filter)];
 }
 
 fn providerMatchesFilter(provider: []const u8, filter: ModelProviderFilter) bool {
@@ -1290,12 +1414,25 @@ pub const Runtime = struct {
         self.reapFetches();
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (self.state != .ready) return 0;
+        if (self.state != .ready or out.len == 0) return 0;
+
+        if (fuzzy_match.isEmptyQuery(query)) {
+            const count = @min(out.len, self.catalog.items.len);
+            for (0..count) |i| out[i] = self.catalog.items[i].id;
+            return count;
+        }
 
         const ranking: fuzzy_match.Ranking(CatalogIdMatches) = .{
             .context = .{ .entries = self.catalog.items, .query = query },
             .len = self.catalog.items.len,
         };
+        const single_pass_limit = 32;
+        if (out.len <= single_pass_limit) {
+            const scan = ranking.scanTop(single_pass_limit);
+            const count = @min(out.len, scan.len);
+            for (0..count) |i| out[i] = self.catalog.items[scan.positions[i]].id;
+            return count;
+        }
         var matches = ranking.iterator();
         var count: usize = 0;
         while (count < out.len) : (count += 1) {
@@ -1532,7 +1669,6 @@ pub const Runtime = struct {
             self.fetch = null;
             fetch.next = ended;
             ended = fetch;
-            self.completion_pending = true;
         };
         var link = &self.retired_fetches;
         while (link.*) |fetch| {
@@ -3595,8 +3731,6 @@ test "model menu snapshot construction cleans every allocation failure" {
 test "model cache completion hydrates an open menu and reports once" {
     var fixture = try test_gateway_client.TestModelCatalogFixture.initPrivate();
     defer fixture.deinit();
-    try fixture.start();
-    try std.testing.expect(fixture.waitForAcceptStart(5000));
 
     const models_url = try std.testing.allocator.print(
         "http://127.0.0.1:{d}/v1/models",
@@ -3611,6 +3745,11 @@ test "model cache completion hydrates an open menu and reports once" {
     runtime.startWarmup(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity);
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
+
+    // Start accepting only after the menu is open in `.loading`, so the
+    // loopback fetch cannot finish before `openMenu()` runs on a loaded host.
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
 
     var changed = false;
     var remaining_ms: u64 = 5000;
@@ -3631,6 +3770,65 @@ test "model cache completion hydrates an open menu and reports once" {
     try std.testing.expect(!runtime.menu.active);
     try std.testing.expectEqual(ModelCacheState.idle, runtime.state);
     if (fixture.failure()) |err| return err;
+}
+
+test "reaping a finished fetch after pollLoadTransition already consumed completion reports once" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+
+    const Gate = struct {
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        published: bool = false,
+        allow_done: bool = false,
+
+        fn run(rt: *Runtime, fetch: *Fetch, gate: *@This()) void {
+            const zio = io_mod.getIo();
+            defer fetch.done.store(true, .release);
+            const catalog = testCatalogIds(rt.alloc, &.{"openai/model-a"}) catch unreachable;
+            _ = rt.completeFetch(fetch.generation, .{ .loaded = .{
+                .catalog = catalog,
+                .provenance = .{ .access = model_catalog.AccessMetadata.init(.{ .public_only = .no_credential }) },
+            } });
+            gate.mutex.lockUncancelable(zio);
+            gate.published = true;
+            gate.cond.broadcast(zio);
+            while (!gate.allow_done) gate.cond.waitUncancelable(zio, &gate.mutex);
+            gate.mutex.unlock(zio);
+        }
+    };
+
+    var gate: Gate = .{};
+    const fetch = try alloc.create(Fetch);
+    fetch.* = .{ .generation = 1, .first_load = true };
+    runtime.state = .loading;
+    runtime.fetch_in_flight = true;
+    runtime.fetch_generation = 1;
+    runtime.fetch = fetch;
+    try runtime.openMenu();
+    try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
+
+    fetch.future = try io.concurrent(Gate.run, .{ &runtime, fetch, &gate });
+    gate.mutex.lockUncancelable(io);
+    while (!gate.published) gate.cond.waitUncancelable(io, &gate.mutex);
+    gate.mutex.unlock(io);
+
+    // First poll consumes the completion while the fetch task has not yet stored `fetch.done = true`.
+    try std.testing.expect(try runtime.pollLoadTransition(""));
+    try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
+
+    // Once the fetch task finishes and sets `fetch.done = true`, reaping it must not re-report completion.
+    gate.mutex.lockUncancelable(io);
+    gate.allow_done = true;
+    gate.cond.broadcast(io);
+    gate.mutex.unlock(io);
+    // Yielding is only a scheduling hint while waiting for `defer fetch.done.store(true, .release)`;
+    // if the OS cannot yield (`SystemCannotYield`), fall back to a CPU spin hint.
+    while (!fetch.done.load(.acquire)) std.Thread.yield() catch std.atomic.spinLoopHint();
+    try std.testing.expect(!(try runtime.pollLoadTransition("")));
+    try std.testing.expect(runtime.fetch == null);
 }
 
 test "provider changes discard public catalog fallback without changing ordinary reset" {
@@ -3993,5 +4191,61 @@ test "model cache defers helper-backed warmup until first frame and runs non-hel
         try waitForWarmup(&runtime);
         try std.testing.expectEqual(@as(usize, 1), source.calls);
         try std.testing.expectEqual(@as(?LoadTrigger, null), runtime.noteFirstFramePainted());
+    }
+}
+
+test "modelMenuScanTop and modelMenuCollectWindow match modelMenuRanking across filters and queries" {
+    const alloc = std.testing.allocator;
+    const providers = [_][]const u8{ "anthropic", "openai", "xai", "zai", "other" };
+    const words = [_][]const u8{ "alpha", "bravo", "delta", "echo" };
+    var items: std.ArrayList(ModelMenuItem) = .empty;
+    defer {
+        for (items.items) |item| item.deinit(alloc);
+        items.deinit(alloc);
+    }
+    for (0..90) |i| {
+        const provider = providers[i % providers.len];
+        try items.append(alloc, .{
+            .id = try alloc.print("{s}/model-{d:0>3}-{s}", .{ provider, i, words[i % words.len] }),
+            .name = try alloc.print("Name {d:0>3} {s}", .{ i, words[i % words.len] }),
+            .provider = provider,
+            .capabilities = .{},
+        });
+    }
+
+    const mask = modelProviderAvailableMask(items.items);
+    for (0..model_provider_filter_count) |idx| {
+        const filter: ModelProviderFilter = @fromBackingInt(@intCast(idx));
+        try std.testing.expectEqual(modelProviderFilterAvailable(items.items, filter), mask[idx]);
+    }
+
+    for ([_]ModelProviderFilter{ .all, .anthropic, .openai, .others }) |filter| {
+        for ([_][]const u8{ "", "   \t ", "model", "042", "delta", "Name 01", "none" }) |query| {
+            for ([_]bool{ false, true }) |shows_names| {
+                const ranking = modelMenuRanking(items.items, filter, query, shows_names);
+                const expected_count = ranking.count();
+                try std.testing.expectEqual(expected_count, modelMenuFilteredItemCount(items.items, filter, query, shows_names));
+
+                const scan = modelMenuScanTop(12, items.items, filter, query, shows_names);
+                try std.testing.expectEqual(expected_count, scan.total);
+                try std.testing.expectEqual(@min(expected_count, 12), scan.len);
+
+                var out: [12]usize = undefined;
+                var start: usize = 0;
+                while (start <= expected_count + 1) : (start += 5) {
+                    const got = modelMenuCollectWindow(12, items.items, filter, query, shows_names, &scan, start, &out);
+                    try std.testing.expectEqual(@min(out.len, expected_count -| start), got);
+                    for (out[0..got], 0..) |pos, offset| {
+                        const expected_pos = ranking.at(start + offset).?;
+                        try std.testing.expectEqual(expected_pos, pos);
+                        try std.testing.expectEqual(&items.items[expected_pos], modelMenuItemAt(items.items, filter, query, shows_names, start + offset).?);
+                    }
+                }
+                if (expected_count > 0) {
+                    const first = modelMenuItemAt(items.items, filter, query, shows_names, 0).?;
+                    try std.testing.expectEqual(@as(?usize, 0), modelMenuDisplayIndex(items.items, filter, query, shows_names, first.id));
+                }
+            }
+        }
     }
 }
