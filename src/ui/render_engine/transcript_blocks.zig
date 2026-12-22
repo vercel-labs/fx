@@ -3772,16 +3772,36 @@ fn renderAssistantTurnBlock(
         checkpoint,
         last_line,
     );
-    const trimmed = trimAssistantBlockHead(wrapped.bytes);
-    const trimmed_head_bytes = wrapped.bytes.len - trimmed.len;
+    return finalizeAssistantTurnBlock(alloc, wrapped.bytes, wrapped.finalized_prefix_bytes);
+}
+
+fn renderAssistantTurnBlockCached(
+    alloc: Allocator,
+    cache: *assistant_wrap.AssistantWrapCache,
+    entry_id: u32,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !RenderedBlock {
+    const wrapped = try cache.wrapInterruptible(alloc, entry_id, text, cols, checkpoint);
+    return finalizeAssistantTurnBlock(alloc, wrapped.bytes, wrapped.finalized_prefix_bytes);
+}
+
+fn finalizeAssistantTurnBlock(
+    alloc: Allocator,
+    wrapped_bytes: []u8,
+    finalized_prefix_bytes: usize,
+) !RenderedBlock {
+    const trimmed = trimAssistantBlockHead(wrapped_bytes);
+    const trimmed_head_bytes = wrapped_bytes.len - trimmed.len;
     var block = try normalizeOwnedRenderedBlockWithAllocation(
         alloc,
         .assistant_turn,
         trimmed,
-        wrapped.bytes,
+        wrapped_bytes,
     );
     block.assistant_finalized_prefix_bytes =
-        wrapped.finalized_prefix_bytes -| trimmed_head_bytes;
+        finalized_prefix_bytes -| trimmed_head_bytes;
     return block;
 }
 
@@ -4566,6 +4586,8 @@ const RenderEntriesOptions = struct {
     tail_block_previews: ?*TailBlockPreviewState = null,
     /// When true, reads existing paused previews without mutating live state.
     read_only_tail_previews: bool = false,
+    /// Optional incremental wrap cache for a growing committed `.assistant_turn`.
+    assistant_wrap_cache: ?*assistant_wrap.AssistantWrapCache = null,
     /// Continue after this prefix instead of rendering from the first entry.
     resume_from: ?*const PreparationResume = null,
     /// Save the renderer's state before the entry at this index (or after the
@@ -4945,14 +4967,24 @@ fn renderEntriesInterruptible(
             try builder.appendBlock(alloc, entry, block, options, override.line_provenance, checkpoint);
             continue;
         }
-        const block = try renderEntryToBlockForPresentationInterruptible(
-            alloc,
-            entry,
-            cols,
-            styles,
-            .compact,
-            checkpoint,
-        );
+        const block = if (entry == .assistant_turn and options.assistant_wrap_cache != null)
+            try renderAssistantTurnBlockCached(
+                alloc,
+                options.assistant_wrap_cache.?,
+                entry.assistant_turn.id,
+                entry.assistant_turn.segments.text.items,
+                cols,
+                checkpoint,
+            )
+        else
+            try renderEntryToBlockForPresentationInterruptible(
+                alloc,
+                entry,
+                cols,
+                styles,
+                .compact,
+                checkpoint,
+            );
         defer block.deinit(alloc);
         if (!renderedBlockHasContent(block)) continue;
 
@@ -5301,6 +5333,7 @@ pub const TranscriptPreparationOptions = struct {
     tail_preview_max_rows: ?u16 = null,
     tail_block_previews: ?*TailBlockPreviewState = null,
     read_only_tail_previews: bool = false,
+    assistant_wrap_cache: ?*assistant_wrap.AssistantWrapCache = null,
     resume_from: ?*const PreparationResume = null,
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
@@ -5359,6 +5392,7 @@ pub fn renderEntriesForPreparationInterruptible(
             .tail_preview_max_rows = options.tail_preview_max_rows,
             .tail_block_previews = options.tail_block_previews,
             .read_only_tail_previews = options.read_only_tail_previews,
+            .assistant_wrap_cache = options.assistant_wrap_cache,
             .resume_from = options.resume_from,
             .capture_at = options.capture_at,
             .captured = options.captured,

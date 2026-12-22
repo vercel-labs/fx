@@ -1064,39 +1064,34 @@ fn appendFullOnlyNoticeAtomic(
     std.debug.assert(notice.body.len > 0 and notice.visibility == .full_only);
     try self.assertCanMutateTranscript();
 
-    var shadow = try cloneMutationState(self, alloc);
-    defer shadow.deinit(alloc);
-
-    const entry_id = try appendSemanticNoticeEntry(&shadow, alloc, notice, false);
-    const entries = shadow.notebook.entries.items;
+    const entry_id = try appendSemanticNoticeEntry(self, alloc, notice, false);
+    const entries = self.notebook.entries.items;
+    var rotated = false;
     if (notice.of_stopped_turn) {
         if (stoppedTurnEnd(entries[0 .. entries.len - 1])) |end| {
             std.mem.rotate(TranscriptEntry, entries[end..], entries.len - 1 - end);
-            derived.noteMoved(&shadow.notebook, end);
+            derived.noteMoved(&self.notebook, end);
+            rotated = true;
         }
     } else if (std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic)) {
         if (pendingLocalToolStart(self, entries[0 .. entries.len - 1])) |start| {
             std.mem.rotate(TranscriptEntry, entries[start..], entries.len - 1 - start);
-            derived.noteMoved(&shadow.notebook, start);
+            derived.noteMoved(&self.notebook, start);
+            rotated = true;
         }
     }
-    try pruneOrphanedCommandState(&shadow, alloc);
-    try rebuildTranscriptCacheFromEntries(
-        &shadow,
-        alloc,
-        "full-only notice append",
-    );
-    shadow.recomputeCursorFromTranscript();
-    requestTranscriptPaint(&shadow);
-
-    try commitAuthoritativeRecordedMutationState(
-        self,
-        &shadow,
-        alloc,
-        "atomic_full_only_notice_append",
-        .preserve_same_epoch,
-        .preserve,
-    );
+    const Runtime = @TypeOf(self.*);
+    if (rotated) {
+        if (comptime @hasDecl(Runtime, "markTranscriptStructureDirty")) {
+            self.markTranscriptStructureDirty();
+        } else if (comptime @hasDecl(Runtime, "markTranscriptContentDirty")) {
+            self.markTranscriptContentDirty();
+        } else {
+            requestTranscriptPaint(self);
+        }
+    } else {
+        requestTranscriptPaint(self);
+    }
     return entry_id;
 }
 
@@ -5291,4 +5286,55 @@ test "refreshFoldedCommandSummaryIndices uses final preparation indices" {
     for (runtime.notebook.folded_command_blocks.items, expected.folded_summary_indices) |block, index| {
         try std.testing.expectEqual(index, block.summary_transcript_index);
     }
+}
+
+test "reply finish: full-only notice append stays O(1) in transcript size" {
+    const alloc = testing_allocator.no_resize;
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    var runtime = Runtime{
+        .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .detached_commit_alloc = alloc,
+        .committed_frame_layout = .{ .terminal_cols = 80, .terminal_rows = 24 },
+    };
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..500) |i| {
+        try reply.print(alloc, "Line {d}: the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, reply.items);
+
+    var source = try source_preparation.prepareRetentionSource(&runtime, alloc);
+    defer source.deinit(alloc);
+    runtime.transcript_commit_state = .{ .stable = .{
+        .history_catchup_pending = false,
+        .normal_buffer_recovery_pending = false,
+        .flow = try alloc.dupe(u8, source.bytes),
+        .retention_identity = try source_preparation.RetentionIdentity.capture(&runtime, alloc, &source),
+        .visual_offset = 0,
+        .history_visual_offset = 0,
+        .total_visual_rows = source.transcript_visual_row_offsets[source.transcript_visual_row_offsets.len - 1],
+        .selection = .{ .start_line = 0, .top_row = 1, .bottom_row = 20, .partial_skip_rows = 0, .line_count = 20 },
+        .cursor_row = 20,
+        .cursor_col = 1,
+        .occupied_last_row = 20,
+        .occupied_last_row_blank = false,
+        .layout_id = 0,
+    } };
+    const flow_ptr = runtime.transcript_commit_state.stable.flow.ptr;
+
+    var counter = std.testing.FailingAllocator.init(alloc, .{});
+    try writeNotice(&runtime, counter.allocator(), &metrics, .{
+        .topic = "model call",
+        .tone = .neutral,
+        .body = "12:00:00 · test-model · 0.1 s",
+        .visibility = .full_only,
+    }, true);
+
+    try std.testing.expectEqual(flow_ptr, runtime.transcript_commit_state.stable.flow.ptr);
+    try std.testing.expect(counter.allocated_bytes < 4096);
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.entries.items.len);
+    try std.testing.expectEqual(types.NoticeVisibility.full_only, runtime.notebook.entries.items[1].semantic_notice.visibility);
 }
