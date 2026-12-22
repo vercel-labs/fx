@@ -264,24 +264,6 @@ pub fn entryExistsRelative(
     return true;
 }
 
-/// Returns the size of a session's event log, the input to the projection
-/// staleness check. Rejects non-regular or hard-linked files as
-/// `error.SessionPathUnsafe`; a missing log is `error.InvalidSessionFormat`.
-pub fn eventLogSize(
-    session_dir: *io_mod.VerifiedDir,
-    name: []const u8,
-) !u64 {
-    const stat = session_dir.dir.statFile(io_mod.getIo(), name, .{
-        .follow_symlinks = false,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return error.InvalidSessionFormat,
-        error.SymLinkLoop, error.NotDir => return error.SessionPathUnsafe,
-        else => return err,
-    };
-    if (stat.kind != .file or stat.nlink != 1) return error.SessionPathUnsafe;
-    return stat.size;
-}
-
 /// Parses the top-level `schema_version` from manifest/snapshot bytes.
 /// Any parse problem is `error.InvalidSessionFormat`.
 pub fn manifestSchemaVersion(alloc: Allocator, bytes: []const u8) !u64 {

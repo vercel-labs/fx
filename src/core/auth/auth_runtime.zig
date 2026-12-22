@@ -3116,7 +3116,7 @@ pub fn loadStatusSnapshot(
     return loadStatusSnapshotForProvider(alloc, secret_store, null, preferred);
 }
 
-pub const StatusSnapshotOptions = struct {
+const StatusSnapshotOptions = struct {
     /// Whether to probe unrelated provider auth files (`chatgpt-auth.json`,
     /// `grok-auth.json`, `google-auth.json`, `gemini-api-key`) for
     /// `connected_providers`. Status views omit `connected_providers` when the

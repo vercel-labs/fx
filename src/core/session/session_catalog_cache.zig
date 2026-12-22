@@ -8,6 +8,7 @@
 //! A missing, corrupt, or older-version index is ignored, and every session
 //! is classified from its directory, which remains the only authority.
 const std = @import("std");
+const builtin = @import("builtin");
 const collections = @import("../shared/collections.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -28,6 +29,9 @@ const magic = "fx-resume-catalog-v6\n";
 const file_name = ".resume-catalog";
 const max_bytes = 64 * 1024 * 1024;
 const max_records = 100_000;
+
+var test_after_candidate_read: if (builtin.is_test) ?*const fn (std.Io.Dir) void else void =
+    if (builtin.is_test) null else {};
 /// A store with at most this many sessions is listed on the calling thread:
 /// below it, the helper threads cost more to start than they save, since each
 /// new thread zeroes its thread-local signal stack.
@@ -532,9 +536,34 @@ const DirFingerprint = struct {
     stamp: ?Fingerprint,
     dir_stat: ?std.Io.File.Stat = null,
     events_stat: ?std.Io.File.Stat = null,
+    subagent_stat: ?std.Io.File.Stat = null,
+    subagent_owner_stat: ?std.Io.File.Stat = null,
+    subagent_control_stat: ?std.Io.File.Stat = null,
     /// False only when `subagent` was observed missing in this snapshot.
     may_have_subagent_dir: bool = true,
 };
+
+const SubagentBefore = union(enum) {
+    absent,
+    present: struct {
+        dir: std.Io.File.Stat,
+        owner: ?std.Io.File.Stat,
+        control: ?std.Io.File.Stat,
+    },
+    unknown,
+};
+
+fn observeSubagentBefore(session_dir: std.Io.Dir) SubagentBefore {
+    const child = (statOptional(session_dir, "subagent") catch return .unknown) orelse return .absent;
+    if (child.kind != .directory) return .unknown;
+    const owner = statOptional(session_dir, "subagent/owner.json") catch return .unknown;
+    const control = statOptional(session_dir, "subagent/control.json") catch return .unknown;
+    return .{ .present = .{
+        .dir = child,
+        .owner = owner,
+        .control = control,
+    } };
+}
 
 /// Same digest as `fingerprint`, taken relative to an already-open verified
 /// session directory handle to avoid repeated `"<id>/<name>"` path traversal
@@ -555,14 +584,19 @@ fn fingerprintInDir(session_dir: std.Io.Dir) !DirFingerprint {
     }
     const child = try statOptional(session_dir, "subagent");
     var may_have_subagent_dir = false;
+    var subagent_stat: ?std.Io.File.Stat = null;
+    var subagent_owner_stat: ?std.Io.File.Stat = null;
+    var subagent_control_stat: ?std.Io.File.Stat = null;
     if (child) |stat| {
         may_have_subagent_dir = true;
         if (stat.kind != .directory) return .{ .stamp = null, .may_have_subagent_dir = true };
+        subagent_stat = stat;
         digest.update(&.{1});
         addStat(&digest, stat);
         for ([_][]const u8{ "subagent/owner.json", "subagent/control.json" }) |path| {
             if (try statOptional(session_dir, path)) |marker| {
                 if (marker.kind != .file or marker.nlink != 1) return .{ .stamp = null, .may_have_subagent_dir = true };
+                if (std.mem.eql(u8, path, "subagent/owner.json")) subagent_owner_stat = marker else subagent_control_stat = marker;
                 digest.update(&.{1});
                 addStat(&digest, marker);
             } else digest.update(&.{0});
@@ -576,6 +610,9 @@ fn fingerprintInDir(session_dir: std.Io.Dir) !DirFingerprint {
         .stamp = value,
         .dir_stat = after,
         .events_stat = events_stat,
+        .subagent_stat = subagent_stat,
+        .subagent_owner_stat = subagent_owner_stat,
+        .subagent_control_stat = subagent_control_stat,
         .may_have_subagent_dir = may_have_subagent_dir,
     };
 }
@@ -590,6 +627,14 @@ fn statOptional(dir: std.Io.Dir, path: []const u8) !?std.Io.File.Stat {
 fn sameStat(a: std.Io.File.Stat, b: std.Io.File.Stat) bool {
     return a.inode == b.inode and a.nlink == b.nlink and a.kind == b.kind and a.size == b.size and
         a.permissions.toMode() == b.permissions.toMode() and a.mtime.nanoseconds == b.mtime.nanoseconds and a.ctime.nanoseconds == b.ctime.nanoseconds;
+}
+
+fn sameOptionalStat(a: ?std.Io.File.Stat, b: ?std.Io.File.Stat) bool {
+    if (a) |sa| {
+        const sb = b orelse return false;
+        return sameStat(sa, sb);
+    }
+    return b == null;
 }
 
 fn addStat(hash: *Sha256, stat: std.Io.File.Stat) void {
@@ -776,14 +821,20 @@ const CatalogWorker = struct {
             if (is_active and !candidate.summary.hasResumableContent()) continue;
             if (self.read.syncCancel()) return error.Cancelled;
             // Empty sessions stay listed; the picker alone hides rows without
-            // resumable content.
+            // resumable content. Snapshot `subagent/` before checking managed
+            // child markers so mutations inside an existing `subagent/` dir are
+            // detected even when `session_dir`'s own stat does not change.
+            const subagent_before: SubagentBefore = if (before == null)
+                observeSubagentBefore(session_dir.dir)
+            else
+                .unknown;
             const managed: ?bool = child_state.isDiscoveredManagedChildSessionInDir(
                 self.read.store,
                 self.alloc,
                 &session_dir,
                 candidate.summary.id,
                 candidate.subagent_child,
-                true,
+                subagent_before != .absent,
             ) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 // An unverifiable marker or first event stays listed, as
@@ -795,10 +846,14 @@ const CatalogWorker = struct {
             // not from a fence's older snapshot, a projection that could not
             // be replayed, or a child check that could not answer. When `before`
             // was already taken (cache miss on an existing row), require both
-            // fingerprints to match; otherwise require the directory stat and
-            // observed event-log stat to match `after` so concurrent atomic
-            // replacements or log appends are never stamped under stale facts.
+            // fingerprints to match; otherwise require the directory stat,
+            // observed event-log stat, and subagent directory/marker stats to
+            // match `after` so concurrent atomic replacements, log appends, or
+            // child-marker additions are never stamped under stale facts.
             const authoritative = cacheable(candidate.projection_state, fenced, managed);
+            if (comptime builtin.is_test) {
+                if (test_after_candidate_read) |hook| hook(session_dir.dir);
+            }
             const verified: ?Fingerprint = blk: {
                 if (!authoritative) break :blk null;
                 const after_probe = fingerprintInDir(session_dir.dir) catch DirFingerprint{ .stamp = null };
@@ -811,6 +866,20 @@ const CatalogWorker = struct {
                 if (candidate.observed_event_log_stat) |observed_events| {
                     const after_events = after_probe.events_stat orelse break :blk null;
                     if (!sameStat(observed_events, after_events)) break :blk null;
+                } else if (after_probe.events_stat != null) {
+                    break :blk null;
+                }
+                switch (subagent_before) {
+                    .absent => {
+                        if (after_probe.may_have_subagent_dir or after_probe.subagent_stat != null) break :blk null;
+                    },
+                    .present => |pre| {
+                        const after_subagent = after_probe.subagent_stat orelse break :blk null;
+                        if (!sameStat(pre.dir, after_subagent)) break :blk null;
+                        if (!sameOptionalStat(pre.owner, after_probe.subagent_owner_stat)) break :blk null;
+                        if (!sameOptionalStat(pre.control, after_probe.subagent_control_stat)) break :blk null;
+                    },
+                    .unknown => break :blk null,
                 }
                 break :blk after;
             };
@@ -1459,4 +1528,109 @@ test "a listing whose caller already stopped reads nothing" {
     var cancel = std.atomic.Value(bool).init(true);
     try std.testing.expectError(error.Cancelled, listActionableCatalog(store, alloc, null, &cancel));
     try std.testing.expectError(error.FileNotFound, sessions.statFile(std.testing.io, file_name, .{}));
+}
+
+test "catalog listing does not cache stale conversation summary across concurrent event log append" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "11111111111111111111111111111111";
+    const private = std.Io.File.Permissions.fromMode(0o600);
+    try tmp.dir.createDirPath(io, ".fx/sessions/" ++ id);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".fx/sessions/" ++ id ++ "/session.json",
+        .flags = .{ .permissions = private },
+        .data = "{\"schema_version\":4,\"id\":\"" ++ id ++ "\",\"created_at_ms\":1,\"updated_at_ms\":5000," ++
+            "\"origin_workspace_root\":\"/tmp\",\"workspace_root\":\"/tmp\",\"conversation_language\":\"en\"," ++
+            "\"provider\":\"gateway\",\"model\":\"test/model\",\"effort\":\"auto\",\"fast_mode\":false," ++
+            "\"title\":null,\"subagent_child\":false}",
+    });
+    const initial_events =
+        "{\"schema_version\":1,\"seq\":1,\"timestamp_ms\":1,\"event\":{\"user\":{\"text\":\"one\"}}}\n" ++
+        "{\"schema_version\":1,\"seq\":2,\"timestamp_ms\":1,\"event\":{\"assistant\":{\"text\":\"reply\"}}}\n" ++
+        "{\"schema_version\":1,\"seq\":3,\"timestamp_ms\":1,\"event\":{\"turn_completed\":{}}}\n";
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".fx/sessions/" ++ id ++ "/events.jsonl",
+        .flags = .{ .permissions = private },
+        .data = initial_events,
+    });
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/tmp");
+    defer store.deinit(alloc);
+
+    const Hook = struct {
+        var fired: bool = false;
+        fn appendTurn(session_dir: std.Io.Dir) void {
+            if (fired) return;
+            fired = true;
+            var file = session_dir.openFile(io_mod.getIo(), "events.jsonl", .{ .mode = .read_write }) catch unreachable;
+            defer file.close(io_mod.getIo());
+            const stat = file.stat(io_mod.getIo()) catch unreachable;
+            const appended =
+                "{\"schema_version\":1,\"seq\":4,\"timestamp_ms\":2,\"event\":{\"user\":{\"text\":\"two\"}}}\n" ++
+                "{\"schema_version\":1,\"seq\":5,\"timestamp_ms\":2,\"event\":{\"assistant\":{\"text\":\"reply2\"}}}\n" ++
+                "{\"schema_version\":1,\"seq\":6,\"timestamp_ms\":2,\"event\":{\"turn_completed\":{}}}\n";
+            file.writePositionalAll(io_mod.getIo(), appended, stat.size) catch unreachable;
+        }
+    };
+    Hook.fired = false;
+    test_after_candidate_read = Hook.appendTurn;
+    defer test_after_candidate_read = null;
+
+    var first = try listActionableCatalog(store, alloc, null, null);
+    defer first.deinit(alloc);
+    try std.testing.expect(Hook.fired);
+
+    test_after_candidate_read = null;
+    var second = try listActionableCatalog(store, alloc, null, null);
+    defer second.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), second.summaries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), second.summaries.items[0].history_len);
+}
+
+test "catalog listing does not cache visible session when subagent owner marker is added inside existing subagent dir" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "22222222222222222222222222222222";
+    try tmp.dir.createDirPath(io, ".fx/sessions/" ++ id ++ "/subagent");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".fx/sessions/" ++ id ++ "/session.json",
+        .data = "{\"schema_version\":2,\"id\":\"" ++ id ++ "\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":\"/tmp\",\"conversation_language\":\"en\",\"history_len\":1,\"history\":[{\"user\":\"u\",\"assistant\":\"a\"}]}",
+    });
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/tmp");
+    defer store.deinit(alloc);
+
+    const Hook = struct {
+        var fired: bool = false;
+        fn addOwnerMarker(session_dir: std.Io.Dir) void {
+            if (fired) return;
+            fired = true;
+            var file = session_dir.createFile(io_mod.getIo(), "subagent/owner.json", .{
+                .truncate = true,
+                .permissions = std.Io.File.Permissions.fromMode(0o600),
+            }) catch unreachable;
+            defer file.close(io_mod.getIo());
+            file.writeStreamingAll(io_mod.getIo(), "{}\n") catch unreachable;
+        }
+    };
+    Hook.fired = false;
+    test_after_candidate_read = Hook.addOwnerMarker;
+    defer test_after_candidate_read = null;
+
+    var first = try listActionableCatalog(store, alloc, null, null);
+    defer first.deinit(alloc);
+    try std.testing.expect(Hook.fired);
+
+    test_after_candidate_read = null;
+    var second = try listActionableCatalog(store, alloc, null, null);
+    defer second.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), second.summaries.items.len);
 }

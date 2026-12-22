@@ -374,24 +374,9 @@ pub const Store = struct {
         };
     }
 
-    /// Listing's read of one session: a schema-v3 session whose projection is
-    /// stale, missing, or unreadable is summarized from its committed log. The
-    /// caller owns the candidate. No directory handle escapes this read.
-    pub fn readOnlyCandidate(
-        self: Store,
-        alloc: Allocator,
-        session_id: []const u8,
-        cancelled: ?*const std.atomic.Value(bool),
-    ) !ReadOnlyCandidate {
-        if (cancelled) |stop| {
-            if (stop.load(.acquire)) return error.Cancelled;
-        }
-        var dir = try self.openSessionDir(session_id);
-        defer dir.close();
-        return readOnlyCandidateInDir(alloc, &dir, session_id, cancelled);
-    }
-
-    /// `readOnlyCandidate` reusing an already-opened, verified session dir.
+    /// Listing's read of one session reusing an already-opened, verified
+    /// session dir: a schema-v3 session whose projection is stale, missing, or
+    /// unreadable is summarized from its committed log. Caller owns the candidate.
     pub fn readOnlyCandidateInDir(
         alloc: Allocator,
         dir: *io_mod.VerifiedDir,
@@ -417,19 +402,8 @@ pub const Store = struct {
     }
 
     /// Summarizes a legacy session behind an interrupted upgrade fence from
-    /// its stable snapshot, for listing only. The caller owns the candidate.
-    pub fn readOnlyFencedLegacyCandidate(
-        self: Store,
-        alloc: Allocator,
-        session_id: []const u8,
-        cancelled: ?*const std.atomic.Value(bool),
-    ) !ReadOnlyCandidate {
-        var dir = try self.openSessionDir(session_id);
-        defer dir.close();
-        return discovery.classifyFencedLegacyCandidate(alloc, &dir, session_id, cancelled);
-    }
-
-    /// `readOnlyFencedLegacyCandidate` reusing an already-opened session dir.
+    /// its stable snapshot, reusing an already-opened session dir. Caller owns
+    /// the candidate.
     pub fn readOnlyFencedLegacyCandidateInDir(
         alloc: Allocator,
         dir: *io_mod.VerifiedDir,

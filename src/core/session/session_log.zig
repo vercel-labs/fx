@@ -673,30 +673,55 @@ fn isConversationMetadata(alloc: Allocator, bytes: []const u8) !bool {
         else => return false,
     };
     if (first != .object_begin) return false;
+    var schema_version_is_4 = false;
     while (true) {
         const key = scanner.nextAlloc(alloc, .alloc_if_needed) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
         };
         const key_slice = switch (key) {
-            .object_end => return false,
+            .object_end => break,
             .string => |s| s,
             .allocated_string => |s| s,
             else => return false,
         };
         defer if (key == .allocated_string) alloc.free(key.allocated_string);
         if (std.mem.eql(u8, key_slice, "schema_version")) {
-            const val = scanner.next() catch |err| switch (err) {
+            const next_type = scanner.peekNextTokenType() catch return false;
+            if (next_type == .number) {
+                const val = scanner.nextAlloc(alloc, .alloc_if_needed) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return false,
+                };
+                defer switch (val) {
+                    .allocated_number => |s| alloc.free(s),
+                    else => {},
+                };
+                const num_slice = switch (val) {
+                    .number => |s| s,
+                    .allocated_number => |s| s,
+                    else => return false,
+                };
+                schema_version_is_4 = std.mem.eql(u8, num_slice, "4");
+            } else {
+                schema_version_is_4 = false;
+                scanner.skipValue() catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => return false,
+                };
+            }
+        } else {
+            scanner.skipValue() catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return false,
             };
-            return val == .number and std.mem.eql(u8, val.number, "4");
         }
-        scanner.skipValue() catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return false,
-        };
     }
+    const end = scanner.next() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    };
+    return end == .end_of_document and schema_version_is_4;
 }
 
 /// One replay frame regardless of origin. Snapshot frames carry their verified
@@ -2644,11 +2669,6 @@ fn verifyPrivateDir(dir: std.Io.Dir, mode: OpenMode) !void {
     }
 }
 
-fn verifyManagedFile(file: std.Io.File, mode: OpenMode) !void {
-    const stat = try file.stat(io_mod.getIo());
-    try verifyManagedFileStat(stat, mode);
-}
-
 fn verifyManagedFileStat(stat: std.Io.File.Stat, mode: OpenMode) !void {
     if (stat.kind != .file or stat.nlink != 1) return error.SessionPathUnsafe;
     if (mode == .writable and stat.permissions.toMode() & 0o777 != 0o600) {
@@ -2869,4 +2889,15 @@ test "takeExecution frees provider replay on allocation failure" {
             try std.testing.expectEqual(@as(usize, 1), execution.files.len);
         }
     }.run, .{standalone_response});
+}
+
+test "isConversationMetadata scans the full JSON document and uses last schema_version" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try isConversationMetadata(alloc, "{\"schema_version\":4}"));
+    try std.testing.expect(try isConversationMetadata(alloc, "{\"schema_version\":3,\"schema_version\":4}"));
+    try std.testing.expect(try isConversationMetadata(alloc, "{\"schema_version\":{\"nested\":3},\"schema_version\":4}"));
+    try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"schema_version\":3}"));
+    try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"schema_version\":{\"nested\":4}}"));
+    try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4,\"broken\":"));
+    try std.testing.expect(!try isConversationMetadata(alloc, "{\"schema_version\":4} junk"));
 }

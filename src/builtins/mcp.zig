@@ -426,33 +426,11 @@ pub fn inspectLocalConfig(
 
     // Check `.mcp.json` before reading profile `settings.json` for project MCP
     // choices: when the workspace has no `.mcp.json`, those choices are unused.
-    const workspace_bytes = workspace_config.readFile(alloc, workspace_root) catch |err| switch (err) {
+    var workspace_read_err: ?anyerror = null;
+    const workspace_bytes: ?[]u8 = workspace_config.readFile(alloc, workspace_root) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ConfigNotRegularFile, error.ConfigTooLarge, error.UnreadableConfig => {
-            var bad = workspace_config.invalidFileResult(alloc, switch (err) {
-                error.ConfigNotRegularFile => .not_regular_file,
-                error.ConfigTooLarge => .too_large,
-                error.UnreadableConfig => .unreadable,
-                else => unreachable,
-            }) catch return error.OutOfMemory;
-            defer bad.deinit(alloc);
-            var configs = project_config.mergeNative(alloc, &profile, &bad.configs) catch return error.OutOfMemory;
-            defer freeConfigs(alloc, &configs);
-            var held_back: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
-            defer held_back.deinit(alloc);
-            try held_back.appendSlice(alloc, profile_notes.items);
-            try held_back.appendSlice(alloc, bad.diagnostics.items);
-            try composeForInspection(alloc, &configs, &held_back);
-            return localInspectionFromConfigs(
-                alloc,
-                configs.items,
-                held_back.items,
-                profile_diagnostic,
-                inspection_error,
-            );
-        },
         else => blk: {
-            inspection_error = inspection_error orelse @errorName(err);
+            workspace_read_err = err;
             break :blk null;
         },
     };
@@ -460,7 +438,7 @@ pub fn inspectLocalConfig(
 
     var workspace: project_config.WorkspaceParseResult = .{};
     defer workspace.deinit(alloc);
-    if (workspace_bytes) |bytes| {
+    if (workspace_bytes != null or workspace_read_err != null) {
         var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
@@ -476,16 +454,30 @@ pub fn inspectLocalConfig(
             );
         };
         defer choice_load.deinit(alloc);
-        workspace = workspace_config.loadBytes(
-            alloc,
-            bytes,
-            .workspace,
-            choice_load.choices,
-        ) catch |err| workspace: {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            inspection_error = inspection_error orelse @errorName(err);
-            break :workspace project_config.WorkspaceParseResult{};
-        };
+        if (workspace_bytes) |bytes| {
+            workspace = workspace_config.loadBytes(
+                alloc,
+                bytes,
+                .workspace,
+                choice_load.choices,
+            ) catch |err| workspace: {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                inspection_error = inspection_error orelse @errorName(err);
+                break :workspace project_config.WorkspaceParseResult{};
+            };
+        } else switch (workspace_read_err.?) {
+            error.ConfigNotRegularFile, error.ConfigTooLarge, error.UnreadableConfig => |err| {
+                workspace = workspace_config.invalidFileResult(alloc, switch (err) {
+                    error.ConfigNotRegularFile => .not_regular_file,
+                    error.ConfigTooLarge => .too_large,
+                    error.UnreadableConfig => .unreadable,
+                    else => unreachable,
+                }) catch return error.OutOfMemory;
+            },
+            else => |err| {
+                inspection_error = inspection_error orelse @errorName(err);
+            },
+        }
     }
     var configs = project_config.mergeNative(
         alloc,
@@ -1868,4 +1860,26 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
         if (case.profile) try tmp.dir.deleteFile(io, "home/.fx/mcp.json");
         if (case.settings) try tmp.dir.deleteFile(io, "home/.fx/settings.json");
     };
+}
+
+test "inspectLocalConfig suppresses .mcp.json file diagnostics when profile settings.json fails to load" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace/.mcp.json");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = "{not json" });
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    var inspection = try inspectLocalConfig(alloc, workspace);
+    defer inspection.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), inspection.snapshot.configuration_issues.len);
 }

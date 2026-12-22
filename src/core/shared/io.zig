@@ -1561,6 +1561,17 @@ fn getenvFromLibc(key: []const u8) ?[]const u8 {
 pub var test_after_reader_init: if (builtin.is_test) ?*const fn (*std.Io.File.Reader) void else void =
     if (builtin.is_test) null else {};
 
+var test_max_positional_read_bytes: if (builtin.is_test) ?usize else void =
+    if (builtin.is_test) null else {};
+
+fn readPositionalStep(file: *std.Io.File, zio: std.Io, dest: []u8, offset: u64) !usize {
+    const slice = if (comptime builtin.is_test) blk: {
+        if (test_max_positional_read_bytes) |cap| break :blk dest[0..@min(dest.len, cap)];
+        break :blk dest;
+    } else dest;
+    return file.readPositional(zio, &.{slice}, offset);
+}
+
 /// Bytes that `readFileToEnd` asks for in one step, which is also the size of
 /// its file reader's buffer.
 const read_chunk_bytes: usize = 8192;
@@ -1623,9 +1634,10 @@ pub fn readFileToEndWithReaderErr(
 }
 
 /// Reads all of a verified regular `file` whose post-open `known_size` is
-/// already known, avoiding the extra `stat` and trailing 0-byte read that
-/// `readFileToEnd` pays for streams. A file of `max_bytes` or more bytes is
-/// `error.StreamTooLong`. Caller owns the returned bytes.
+/// already known, avoiding the extra `stat` that `readFileToEnd` pays for
+/// streams while still looping on short positional reads until EOF (`n == 0`).
+/// A file of `max_bytes` or more bytes is `error.StreamTooLong`. Caller owns
+/// the returned bytes.
 pub fn readOpenedRegularFileToEnd(
     alloc: std.mem.Allocator,
     file: *std.Io.File,
@@ -1637,30 +1649,30 @@ pub fn readOpenedRegularFileToEnd(
         if (test_after_reader_init != null) return readFileToEnd(alloc, file, max_bytes);
     }
     const zio = getIo();
-    // Request one extra byte past `known_size` so a regular file that did not
-    // grow proves EOF in a single positional read.
     if (known_size < read_chunk_bytes) {
         var stack_buf: [read_chunk_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &stack_buf);
-        const initial_want: usize = @min(max_bytes, @as(usize, @intCast(known_size)) + 1);
-        const first = try file.readPositional(zio, &.{stack_buf[0..initial_want]}, 0);
-        if (first < initial_want) {
-            return alloc.dupe(u8, stack_buf[0..first]);
+        const cap: usize = @min(max_bytes, stack_buf.len);
+        var filled: usize = 0;
+        while (filled < cap) {
+            const n = try readPositionalStep(file, zio, stack_buf[filled..cap], filled);
+            if (n == 0) return alloc.dupe(u8, stack_buf[0..filled]);
+            filled += n;
         }
-        if (first >= max_bytes) return error.StreamTooLong;
-        // File grew between stat and read: copy what we read and continue.
+        if (filled >= max_bytes) return error.StreamTooLong;
+        // File grew past `stack_buf.len`: copy what we read and continue.
         var content: std.ArrayList(u8) = .empty;
         defer content.deinit(alloc);
-        try content.appendSlice(alloc, stack_buf[0..first]);
+        try content.appendSlice(alloc, stack_buf[0..filled]);
         while (true) {
             const remaining = max_bytes - content.items.len;
             if (remaining == 0) return error.StreamTooLong;
             const grow_by = @min(remaining, read_chunk_bytes);
             try content.ensureUnusedCapacity(alloc, grow_by);
             const dest = content.unusedCapacitySlice()[0..grow_by];
-            const n = try file.readPositional(zio, &.{dest}, content.items.len);
+            const n = try readPositionalStep(file, zio, dest, content.items.len);
+            if (n == 0) break;
             content.items.len += n;
-            if (n < grow_by) break;
         }
         return content.toOwnedSlice(alloc);
     }
@@ -1675,9 +1687,9 @@ pub fn readOpenedRegularFileToEnd(
         const grow_by = @min(remaining, @max(read_chunk_bytes, initial_cap -| content.items.len));
         try content.ensureUnusedCapacity(alloc, grow_by);
         const dest = content.unusedCapacitySlice()[0..grow_by];
-        const n = try file.readPositional(zio, &.{dest}, content.items.len);
+        const n = try readPositionalStep(file, zio, dest, content.items.len);
+        if (n == 0) break;
         content.items.len += n;
-        if (n < grow_by) break;
     }
     return content.toOwnedSlice(alloc);
 }
@@ -2837,6 +2849,10 @@ pub fn dirRealpathAlloc(alloc: std.mem.Allocator, dir: std.Io.Dir, sub_path: []c
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.FileNotFound,
         };
+        if (std.mem.endsWith(u8, dir_path, " (deleted)")) {
+            alloc.free(dir_path);
+            return error.FileNotFound;
+        }
         if (sub_path.len == 0 or std.mem.eql(u8, sub_path, ".")) return dir_path;
         defer alloc.free(dir_path);
         const joined = try std.Io.Dir.path.join(alloc, &.{ dir_path, sub_path });
@@ -3959,4 +3975,59 @@ test "an async call on a process Io runs on a worker while fx's own tasks hold e
     };
     var probe = io.async(Probe.run, .{});
     try std.testing.expect(probe.await(io) != std.Thread.getCurrentId());
+}
+
+test "readOpenedRegularFileToEnd loops across short positional reads until EOF" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Small file (< read_chunk_bytes) with short positional reads.
+    const small_body = "0123456789abcdef";
+    try writeTempFile(tmp.dir, "small.bin", small_body);
+    {
+        var file = try tmp.dir.openFile(getIo(), "small.bin", .{});
+        defer file.close(getIo());
+        test_max_positional_read_bytes = 3;
+        defer test_max_positional_read_bytes = null;
+        const got = try readOpenedRegularFileToEnd(alloc, &file, small_body.len, small_body.len + 1);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(small_body, got);
+        try std.testing.expectError(
+            error.StreamTooLong,
+            readOpenedRegularFileToEnd(alloc, &file, small_body.len - 2, small_body.len),
+        );
+    }
+
+    // Large file (>= read_chunk_bytes) with short positional reads.
+    const large_body = try alloc.alloc(u8, read_chunk_bytes + 513);
+    defer alloc.free(large_body);
+    for (large_body, 0..) |*b, idx| b.* = @intCast((idx * 31) % 251);
+    try writeTempFile(tmp.dir, "large.bin", large_body);
+    {
+        var file = try tmp.dir.openFile(getIo(), "large.bin", .{});
+        defer file.close(getIo());
+        test_max_positional_read_bytes = 1024;
+        defer test_max_positional_read_bytes = null;
+        const got = try readOpenedRegularFileToEnd(alloc, &file, large_body.len, large_body.len + 1);
+        defer alloc.free(got);
+        try std.testing.expectEqualSlices(u8, large_body, got);
+        try std.testing.expectError(
+            error.StreamTooLong,
+            readOpenedRegularFileToEnd(alloc, &file, large_body.len - 10, large_body.len),
+        );
+    }
+}
+
+test "dirRealpathAlloc on Linux rejects an unlinked open directory" {
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(getIo(), "unlinked");
+    var sub = try tmp.dir.openDir(getIo(), "unlinked", .{ .iterate = true, .follow_symlinks = false });
+    defer sub.close(getIo());
+    try tmp.dir.deleteDir(getIo(), "unlinked");
+    try std.testing.expectError(error.FileNotFound, dirRealpathAlloc(alloc, sub, "."));
+    try std.testing.expectError(error.FileNotFound, dirRealpathAlloc(alloc, sub, ""));
 }

@@ -766,7 +766,7 @@ pub fn sourceExists(
     secret_store: host.SecretStore,
     source: Source,
 ) !bool {
-    if (try checkSourceStorage(source) == .missing) return false;
+    try requireSourceStorage(source);
     return switch (source) {
         .vercel_oidc_token => nonEmptyEnvValue("VERCEL_OIDC_TOKEN") != null,
         .ai_gateway_api_key => nonEmptyEnvValue("AI_GATEWAY_API_KEY") != null,
@@ -968,20 +968,13 @@ test "a gateway endpoint is a saved Gateway credential when nothing else is save
     try std.testing.expect(!savedCredentialMayExist(store, .google, .google_subscription));
 }
 
-/// Shared admission for reading a saved OAuth credential. Returns the
-/// presence so callers can skip opening the file again when it is missing.
-fn checkSourceStorage(source: Source) error{CredentialStorageUnavailable}!host.SecretStorePresence {
-    if (!sourceRefreshable(source)) return .present;
-    const presence = sourcePresence(host.unavailable_secret_store, source);
-    if (presence == .unavailable) {
+/// Shared admission for reading a saved OAuth credential.
+fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
+    if (!sourceRefreshable(source)) return;
+    if (sourcePresence(host.unavailable_secret_store, source) == .unavailable) {
         debug_trace.logf("auth", "credential storage unavailable source={t}", .{source});
         return error.CredentialStorageUnavailable;
     }
-    return presence;
-}
-
-fn requireSourceStorage(source: Source) error{CredentialStorageUnavailable}!void {
-    _ = try checkSourceStorage(source);
 }
 
 pub fn requireSignInStorage(source: Source) error{CredentialStorageUnavailable}!void {
@@ -1157,7 +1150,7 @@ pub fn loadFxLoginCredential(
 }
 
 fn loadStoredFxLoginCredential(alloc: std.mem.Allocator) !?Credential {
-    if (try checkSourceStorage(.fx_login) == .missing) return null;
+    try requireSourceStorage(.fx_login);
     var session = switch (try oauth_session.loadChecked(alloc)) {
         .use, .learn => |found| found,
         .none, .verify => return null,
@@ -4062,4 +4055,44 @@ test "an issuer outage during an account check spends no refresh token and pause
     var credential = (try loadFxLoginCredential(alloc, issuer.provider())).?;
     defer credential.deinit(alloc);
     try std.testing.expectEqualStrings("team_a", credential.gatewayTeam().?);
+}
+
+test "loadStoredSource and sourceExists resolve a bound team-slug login after another fx signs in by team id" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "credentials/cold.json", .{
+        .version = 2,
+        .issuer = "https://vercel.com",
+        .client_id = "client",
+        .access_token = "old-slug-token",
+        .refresh_token = "old-slug-refresh",
+        .expires_at_ms = io_mod.milliTimestamp() + hour_ms,
+        .scope = "openid offline_access",
+        .token_type = "Bearer",
+    });
+    defer fixture.deinit();
+    try fixture.writeProfileFile("logins/example-team.json", "{\"version\":2,\"team_slug\":\"example-team\",\"credential\":\"cold\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"example-team\",\"keys\":[\"example-team\"]}\n");
+
+    // First read binds this process to the slug-only key `example-team`.
+    {
+        var initial = (try loadStoredSource(alloc, .fx_login)) orelse return error.TestExpectedCredential;
+        defer initial.deinit(alloc);
+        try std.testing.expectEqualStrings("old-slug-token", initial.token);
+    }
+
+    // Retire the slug-only entry and file a new login for the same team under its team id.
+    try fixture.tmp.dir.deleteFile(io_mod.getIo(), ".fx/logins/example-team.json");
+    const new_cred = try alloc.print(
+        "{{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"new-id-token\",\"refresh_token\":\"new-id-refresh\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}}\n",
+        .{io_mod.milliTimestamp() + hour_ms},
+    );
+    defer alloc.free(new_cred);
+    try fixture.writeProfileFile("credentials/cnew.json", new_cred);
+    try fixture.writeProfileFile("logins/team_fixture.json", "{\"version\":2,\"team_id\":\"team_fixture\",\"team_slug\":\"example-team\",\"credential\":\"cnew\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team_fixture\",\"keys\":[\"team_fixture\"]}\n");
+
+    try std.testing.expect(try sourceExists(alloc, host.unavailable_secret_store, .fx_login));
+    var resolved = (try loadStoredSource(alloc, .fx_login)) orelse return error.TestExpectedCredential;
+    defer resolved.deinit(alloc);
+    try std.testing.expectEqualStrings("new-id-token", resolved.token);
 }

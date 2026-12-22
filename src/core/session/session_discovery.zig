@@ -220,6 +220,7 @@ fn classifyConversationCandidate(
         .storage = .conversation,
         .projection_state = .current,
         .subagent_child = metadata.subagent_child,
+        .observed_event_log_stat = event_stat,
     };
 }
 
@@ -398,6 +399,9 @@ fn replayCommittedLog(
     if (cancelled) |stop| {
         if (stop.load(.acquire)) return error.Cancelled;
     }
+    const event_stat = session_dir.dir.statFile(io_mod.getIo(), "events.jsonl", .{
+        .follow_symlinks = false,
+    }) catch null;
     var replay = migration.loadSchemaV3ReadOnly(alloc, session_dir, candidate.summary.id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -425,6 +429,11 @@ fn replayCommittedLog(
     summary.history_len = state.history.len;
     candidate.projection_state = .replayed;
     candidate.subagent_child = state.subagent_child;
+    if (event_stat) |stat| {
+        if (stat.kind == .file and stat.nlink == 1) {
+            candidate.observed_event_log_stat = stat;
+        }
+    }
     return true;
 }
 
