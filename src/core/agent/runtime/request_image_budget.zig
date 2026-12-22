@@ -169,7 +169,7 @@ pub fn withhold(arena: Allocator, messages: []const ChatMessage, withheld: usize
 
 fn writeAttachmentNotice(writer: *std.Io.Writer, image: types.ImageAttachment) std.Io.Writer.Error!void {
     try fmt_rt.print(writer, "[Image #{d} not sent to keep the request under the provider's size limit.", .{image.id});
-    if (image_attachments.savedImagePath(image)) |path| try fmt_rt.print(writer, " The original is saved at {s}; read_file it to see it again.", .{path});
+    if (image.savedPath()) |path| try fmt_rt.print(writer, " The original is saved at {s}; read_file it to see it again.", .{path});
     try writer.writeAll("]\n");
 }
 

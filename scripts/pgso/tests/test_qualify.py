@@ -1746,6 +1746,27 @@ class PgsoQualificationTests(unittest.TestCase):
         self.assertTrue(cancelled.is_set())
         merge.assert_not_called()
 
+    def test_cancelled_sample_stops_measurement_loop_immediately(self) -> None:
+        from scripts.pgso.qualify import MINIMUM_SAMPLES, measure_alternating
+
+        calls = 0
+
+        def sample_runner(label: str, _binary: pathlib.Path, _argv: tuple[str, ...], index: int) -> float:
+            nonlocal calls
+            calls += 1
+            raise runner.PipelineCancelled(f"cancelled at {label}[{index}]")
+
+        with self.assertRaisesRegex(runner.PipelineCancelled, "cancelled at control\\[0\\]"):
+            measure_alternating(
+                name="cancel-check",
+                control_binary=self.root / "control",
+                candidate_binary=self.root / "candidate",
+                argv=("--version",),
+                samples=MINIMUM_SAMPLES,
+                sample_runner=sample_runner,
+            )
+        self.assertEqual(1, calls)
+
 
 if __name__ == "__main__":
     unittest.main()
