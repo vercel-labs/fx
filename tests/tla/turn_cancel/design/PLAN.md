@@ -35,7 +35,7 @@ The worker owns cancel requests by turn id, in one locked step, and a kept cance
 | `src/acp/sessions.zig:1573`, `src/acp/server.zig:323` | `sink.watchCancel(&cancel_intent)` | `sink.beginTurn(id)`; `session/cancel` calls `sink.requestMark(id)` |
 | `src/core/subagent/agent_adapter.zig:707`, `:719` | `watchChildCancel`, `child.watchCancel(flag)` | `beginTurn(id)` and `requestMark(id)` |
 | `tests/tla/subagent/TurnStop.tla:429` | the invariant `MatchingTurnContinues` requires a later turn to continue another's log turn (`turn-stop.cfg`, `turn-stop-simulate.cfg`, `turn-stop-mutation-supersede-earlier-host.cfg`) | drop the invariant, the continuation it checks, and that mutation config; `TurnCancel.tla` owns log turns |
-| `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh` | no `turn_cancel` job | run `tests/tla/turn_cancel/check.sh` with the subagent and session-write models |
+| `.github/workflows/pr.yml`, `scripts/ci_checks/tla.json` | no `turn_cancel` job | run `tests/tla/turn_cancel/check.sh` with the subagent and session-write models |
 
 ## Edge cases
 
@@ -71,7 +71,7 @@ Also add: `worker_runtime.zig` "an approval wait's cancel names the shown turn" 
 3. Worker and deps: `requestMark` in each locked step; drop the bool, the synced slot, and the untargeted calls.
 4. Hosts: app, `fx ask`, ACP through the sink, plain subagent run.
 5. Screen: notices by `{turn, session}` and `turnFinal`.
-6. `TurnStop.tla` without `MatchingTurnContinues`; run `tests/tla/turn_cancel/check.sh` in the job that runs `tests/tla/subagent/check.sh` (`ci.yml:1503`).
+6. `TurnStop.tla` without `MatchingTurnContinues`; run `tests/tla/turn_cancel/check.sh` in the job that runs `tests/tla/subagent/check.sh` (`tla-subagent-models` in `.github/workflows/pr.yml`).
 7. Run every test in the table, `tests/tla/turn_cancel/check.sh`, `tests/tla/recovery/check.sh`, `tests/tla/subagent/check.sh`, the E2E files in `TECHNICAL.md`, and drive `./zig-out/bin/fx`: Esc, "Cancelled", `kill -9`, `fx -c`.
 
 ## Open questions

@@ -1262,7 +1262,7 @@ test "a child given a changed copy of fx's environment gets none of the fx mcp c
     var outer = try OuterAccess.set();
     defer outer.restore();
     io_mod.setEnvironMap(&outer.view);
-    // As `fx mod add` gives git and `fx doctor` gives gh: fx's environment and a name of the caller's own.
+    // As `fx doctor` gives gh: fx's environment and a name of the caller's own.
     var given = try io_mod.cloneEnvironMap(std.testing.allocator);
     defer given.deinit();
     try given.put("PROCESS_DOOR_TEST_GIVEN", "given");

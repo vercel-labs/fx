@@ -732,6 +732,9 @@ pub const Runtime = struct {
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
                 .tail_last_line = .open,
                 .keeps_held_screen = true,
+                // fx ask is append-only with no interactive composer or Ctrl+O
+                // during streaming; never paint the tail ahead of earlier rows.
+                .inline_burst_defer_bytes = std.math.maxInt(usize),
             },
             .no_color = no_color,
             .activity_row = .hidden,
@@ -868,6 +871,15 @@ pub const Runtime = struct {
         try self.checkPendingError();
         if (text.len > 0) self.activity_row = .hidden;
         _ = self.shell.streamAssistantChunk(self.alloc, &self.metrics, text) catch |err| return self.failWith(err);
+        self.render() catch |err| return self.failWith(err);
+    }
+
+    pub fn pushRestartNotice(self: *Runtime, text: []const u8) !void {
+        self.lock();
+        defer self.unlock();
+        try self.checkPendingError();
+        if (text.len > 0) self.activity_row = .hidden;
+        _ = self.shell.appendAssistantRestartNotice(self.alloc, text) catch |err| return self.failWith(err);
         self.render() catch |err| return self.failWith(err);
     }
 
@@ -1249,11 +1261,31 @@ pub const Runtime = struct {
     fn waitForTerminal(self: *Runtime) !void {
         try self.sendWhatWaited();
         var traced = false;
-        while (self.shell.owedOutputHandle()) |output| {
+        while (true) {
             if (giveback.stop_waiting.load(.acquire)) {
-                debug_trace.logf("ask", "wait for the terminal ended by a cancel owed={d}", .{self.shell.terminal_owed.totalOwed()});
+                if (self.shell.owedOutputHandle() != null) {
+                    debug_trace.logf("ask", "wait for the terminal ended by a cancel owed={d}", .{self.shell.terminal_owed.totalOwed()});
+                }
                 return;
             }
+            const output = self.shell.owedOutputHandle() orelse {
+                const catchup_pending = switch (self.shell.transcript_commit_state) {
+                    .stable => |anchor| anchor.history_catchup_pending,
+                    .recovering => |receipt| receipt.history_catchup_pending,
+                    .invalid => false,
+                };
+                if (catchup_pending and self.live_place == .known and self.shell.render_requests.hasPending()) {
+                    const before_history = self.shell.transcriptCommitDiagnostic().history_visual_offset;
+                    try self.render();
+                    if (self.shell.owedOutputHandle() == null and
+                        self.shell.transcriptCommitDiagnostic().history_visual_offset == before_history)
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                return;
+            };
             if (!traced) {
                 debug_trace.logf("ask", "waiting for the terminal owed={d}", .{self.shell.terminal_owed.totalOwed()});
                 traced = true;
@@ -3143,6 +3175,42 @@ test "fx ask under no_color appends a reply taller than the screen with no style
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, "bold-row-01") != null);
     try expectNoStyleOpens(bytes);
+}
+
+test "long reply burst: fx ask emits every row of a 10000-line one-chunk reply once and in order" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-10k-onechunk.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5", .effort = "high" }, true, output, askTestLayout(24, 80), .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+
+    const line_count: usize = 10_000;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    try reply.ensureTotalCapacity(alloc, line_count * 72);
+    for (1..line_count + 1) |i| {
+        try reply.print(alloc, "L{d:0>5} the quick brown fox jumps over the lazy dog for padding.\n", .{i});
+    }
+    try runtime.pushText(reply.items);
+    try runtime.finish();
+
+    try std.testing.expect(!runtime.shell.render_requests.hasPending());
+    const bytes = try io_mod.readFileToEnd(alloc, &output, 4 << 20);
+    defer alloc.free(bytes);
+
+    // Every marker L00001..L10000 must appear once and in strictly increasing order.
+    var pos: usize = 0;
+    for (1..line_count + 1) |i| {
+        var want_buf: [16]u8 = undefined;
+        const want = try std.mem.print(&want_buf, "L{d:0>5} ", .{i});
+        const found = std.mem.findPos(u8, bytes, pos, want) orelse {
+            std.debug.print("missing marker {s} after byte {d}\n", .{ want, pos });
+            return error.TestUnexpectedResult;
+        };
+        pos = found + want.len;
+    }
 }
 
 test "ask presentation neutralizes thinking row styling under no_color" {

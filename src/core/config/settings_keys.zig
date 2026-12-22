@@ -245,7 +245,7 @@ const experimental_child_descriptions = [_][]const u8{
     "Run shell commands in a Vercel Sandbox as rules in ~/.fx/sandbox/config.json say",
     "Record the repository's state at each turn's start and end in the session, for evals",
 };
-const experimental_secret_children = [_][]const u8{ "mods", "inline_tool_images", "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering" };
+const experimental_secret_children = [_][]const u8{ "inline_tool_images", "child_cooperation", "remove_env_secrets", "provider_usage", "live_steering" };
 const retired_description = "No longer used; fx ignores it";
 
 pub fn isExperimentalOnlyKey(name: []const u8) bool {
@@ -311,7 +311,7 @@ const all_keys = [_]Key{
     .{ .name = "startup_scrollback", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "statusLine", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions, .renamed_to = "status_line" }, .description = "Older name of status_line" },
     .{ .name = "status_line", .where = .profile, .kind = .switches, .extra = &.{ .children = &status_line_children, .child_descriptions = &status_line_child_descriptions }, .description = "What the footer shows" },
-    .{ .name = "theme", .where = .profile, .kind = .string, .description = "off for the terminal's own colors, fx for fx's own (the default), light, dark, a theme fx ships (see /theme), or the name of a theme file in ~/.fx/themes" ++ (if (experiment_build.included) " or an enabled mod" else "") },
+    .{ .name = "theme", .where = .profile, .kind = .string, .description = "off for the terminal's own colors, fx for fx's own (the default), light, dark, a theme fx ships (see /theme), or the name of a theme file in ~/.fx/themes" },
     .{ .name = "tool_placement", .where = .profile, .kind = .string_map, .map = true, .extra = &.{ .values = &.{ "always", "on_demand", "direct", "toolbox" } }, .description = "When the agent gets each built-in tool: \"always\" puts the tool in every request, and \"on_demand\" lets the agent find it when it needs it (default: on_demand for install_skill" ++ (if (experiment_build.included) " and monitor" else "") ++ "; always for the rest)" },
     .{ .name = "trusted", .where = .retired, .kind = .any, .description = retired_description },
     .{ .name = "ultrafast_mode", .where = .profile, .kind = .boolean, .description = "Request the higher-priced Ultrafast tier for an eligible AI Gateway model" },
@@ -795,26 +795,26 @@ test "dotted paths name listed keys, fixed children, and paths into maps" {
 }
 
 test "secret experiments are known settings that no list of children names" {
-    try std.testing.expect(unknownPart("experimental.mods") == null);
+    try std.testing.expect(unknownPart("experimental.inline_tool_images") == null);
     // `google` is retired: not a setting, but quiet in a file.
     try std.testing.expect(unknownPart("experimental.google") != null);
     const experimental = find("experimental").?;
-    try std.testing.expect(experimental.hasChild("mods") and !experimental.hasChild("google"));
+    try std.testing.expect(experimental.hasChild("inline_tool_images") and !experimental.hasChild("google"));
     for (experimental.children()) |child| {
         try std.testing.expect(!experimental.hasSecretChild(child));
     }
 
     const alloc = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
-        \\{"experimental":{"mods":true,"google":true,"mdos":true}}
+        \\{"experimental":{"inline_tool_images":true,"google":true,"inline_tool_imags":true}}
     , .{});
     defer parsed.deinit();
     const unknown = try findUnknown(alloc, parsed.value, .profile);
     defer alloc.free(unknown);
     try std.testing.expectEqual(@as(usize, 1), unknown.len);
-    try std.testing.expectEqualStrings("mdos", unknown[0].name);
+    try std.testing.expectEqualStrings("inline_tool_imags", unknown[0].name);
     for (unknown[0].known) |name| {
-        try std.testing.expect(!std.mem.eql(u8, name, "mods") and !std.mem.eql(u8, name, "google"));
+        try std.testing.expect(!std.mem.eql(u8, name, "inline_tool_images") and !std.mem.eql(u8, name, "google"));
     }
 }
 
@@ -934,7 +934,7 @@ test "stable keys omit experimental and experimental-only secondary settings and
             try std.testing.expect(!std.mem.eql(u8, name, hidden));
         }
     }
-    for ([_][]const u8{ "experimental.hooks", "experimental.mods", "experimental.sandbox_execution", "experimental.remove_env_secrets" }) |dotted| {
+    for ([_][]const u8{ "experimental.hooks", "experimental.inline_tool_images", "experimental.sandbox_execution", "experimental.remove_env_secrets" }) |dotted| {
         const part = unknownPartFor(dotted, false).?;
         try std.testing.expectEqualStrings("experimental", part.name);
         try std.testing.expect(part.parent == null);
@@ -947,7 +947,7 @@ test "stable keys omit experimental and experimental-only secondary settings and
 test "stable findUnknown stays quiet about dev-only profile keys but reports them in project files" {
     const alloc = std.testing.allocator;
     var profile = try std.json.parseFromSlice(std.json.Value, alloc,
-        \\{"experimental":{"mods":true},"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web","fast_mdoe":true}
+        \\{"experimental":{"inline_tool_images":true},"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web","fast_mdoe":true}
     , .{});
     defer profile.deinit();
     const profile_unknown = try findUnknownFor(alloc, profile.value, .profile, false);
@@ -956,7 +956,7 @@ test "stable findUnknown stays quiet about dev-only profile keys but reports the
     try std.testing.expectEqualStrings("fast_mdoe", profile_unknown[0].name);
 
     var project = try std.json.parseFromSlice(std.json.Value, alloc,
-        \\{"experimental":{"mods":true},"env_allow":["GH_TOKEN"]}
+        \\{"experimental":{"inline_tool_images":true},"env_allow":["GH_TOKEN"]}
     , .{});
     defer project.deinit();
     const project_unknown = try findUnknownFor(alloc, project.value, .project, false);

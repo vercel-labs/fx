@@ -6935,10 +6935,7 @@ describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
   );
 });
 
-describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
-  const TOO_SMALL = /\[resize\] invalid_dimensions err=TerminalTooSmall/;
-  const SKIPPED_FRAME = /pending_prompt_frame_skipped turn_id=\d+ reason=size_refused/;
-
+describe.skipIf(SKIP)("tui: a prompt sent at a short or narrow pane", () => {
   // The scrollback's rows, trimmed and joined with spaces, so text that a
   // narrow pane wraps reads whole.
   function joinedRows(scrollback: string): string {
@@ -6949,7 +6946,7 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
       .join(" ");
   }
 
-  /** fx at 40x8 with a fake Gateway, shrunk to 25x4, which fx refuses. */
+  /** fx at 40x8 with a fake Gateway, shrunk to 25x4. */
   async function launchThenShrink(label: string, respond: () => Response | Promise<Response>) {
     const root = pastCapRoot(label);
     const gateway = startFakeGateway([respond]);
@@ -6975,7 +6972,7 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
     await active.waitForComposer(TIMEOUT);
     const at = traceLength(root.tracePath);
     await active.resizeWindow(25, 4, 0);
-    await waitForTraceAfter(active, root.tracePath, at, TOO_SMALL, "the refused size");
+    await waitForTraceAfter(active, root.tracePath, at, /\[resize\] settled_reset_committed/, "the reset at 25x4");
     return { root, gateway, active };
   }
 
@@ -6990,8 +6987,6 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
       });
       const sent = traceLength(root.tracePath);
       await active.sendText("small pane prompt");
-      // No frame can commit at this size, so the prompt does not wait for one.
-      await waitForTraceAfter(active, root.tracePath, sent, SKIPPED_FRAME, "the skipped frame");
       expect(await waitForCondition(() => requested, 2_000)).toBe(true);
       await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
 
@@ -7008,7 +7003,7 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
   );
 
   test(
-    "Ctrl+C while the pane is too small stops its turn",
+    "Ctrl+C while the pane is short stops its turn",
     async () => {
       const held = heldFakeGatewayFinalText();
       let requested = false;
@@ -7027,6 +7022,137 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
       held.dispose();
     },
     TIMEOUT * 3,
+  );
+
+  test(
+    "launching at 1 to 4 rows shows the composer, sends a prompt, supports menus and Ctrl+O, and resize to 80x24 restores the full view",
+    async () => {
+      for (const rows of [1, 2, 3, 4] as const) {
+        const root = pastCapRoot(`short-rows-${rows}`);
+        let requested = false;
+        const reply = `short-row-${rows}-reply`;
+        const gateway = startFakeGateway([
+          () => {
+            requested = true;
+            return fakeGatewayFinalText(reply);
+          },
+        ]);
+        gateways.push(gateway);
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          env: {
+            ...root.env,
+            AI_GATEWAY_API_KEY: "fake-short-row-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+            FX_TRACE_SCOPES: "input,resize,worker",
+          },
+          stderrPath: root.stderrPath,
+          width: 80,
+          height: rows,
+        });
+        const active = session;
+        await active.waitForComposer(TIMEOUT);
+        expect(active.isAlive()).toBe(true);
+
+        // Open, filter, and close a menu at 1 to 4 rows without crashing or losing the composer.
+        await active.sendText("/help");
+        await active.waitForPane((pane) => /^┃ *$/m.test(pane), TIMEOUT);
+        await active.sendLiteralText("m");
+        await active.waitForPane((pane) => pane.includes("┃ m"), TIMEOUT);
+        const beforeCloseMenu = traceLength(root.tracePath);
+        await active.sendKeys("Escape");
+        await waitForTraceAfter(active, root.tracePath, beforeCloseMenu, /menu closed and its query cleared/, "help menu close");
+        await active.waitForPane((pane) => /^┃ *$/m.test(pane), TIMEOUT);
+
+        const prompt = `short row prompt ${rows}`;
+        const sent = traceLength(root.tracePath);
+        await active.sendText(prompt);
+        expect(await waitForCondition(() => requested, 5_000)).toBe(true);
+        await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
+
+        // Open and close Ctrl+O at 1 to 4 rows.
+        await active.sendKeys("C-o");
+        await active.waitForText("esc close", TIMEOUT);
+        await active.sendKeys("Escape");
+        await active.waitForComposer(TIMEOUT);
+
+        const grow = traceLength(root.tracePath);
+        await active.resizeWindow(80, 24, 0);
+        await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at 80x24");
+        const joined = joinedRows(await waitForLiveScrollbackText(active, reply, TIMEOUT));
+        expect(countOccurrences(joined, prompt)).toBe(1);
+        expect(countOccurrences(joined, reply)).toBe(1);
+        expect(findFooterBlocks(await active.capturePaneGrid())).toHaveLength(1);
+        expect(gateway.requestCount()).toBe(1);
+        expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+        expect(root.crashReport()).toBe(false);
+        await active.kill();
+        session = null;
+      }
+    },
+    TIMEOUT * 5,
+  );
+
+  test(
+    "at 1 or 2 columns Enter sends the prompt and resize restores the prompt and reply",
+    async () => {
+      for (const cols of [1, 2] as const) {
+        const root = pastCapRoot(`narrow-cols-${cols}`);
+        let requested = false;
+        const reply = `narrow-col-${cols}-reply`;
+        const gateway = startFakeGateway([
+          () => {
+            requested = true;
+            return fakeGatewayFinalText(reply);
+          },
+        ]);
+        gateways.push(gateway);
+        session = await createResizeSession({
+          cmd: shellQuote(FX_BIN),
+          env: {
+            ...root.env,
+            AI_GATEWAY_API_KEY: "fake-narrow-col-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+            NO_COLOR: "1",
+            FX_TRACE_SCOPES: "input,resize,worker",
+          },
+          stderrPath: root.stderrPath,
+          width: cols,
+          height: 24,
+        });
+        const active = session;
+        await active.waitForComposer(TIMEOUT);
+        const prompt = `narrow prompt ${cols}`;
+        const sent = traceLength(root.tracePath);
+        await active.sendText(prompt);
+        expect(await waitForCondition(() => requested, 5_000)).toBe(true);
+        await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
+        expect(active.isAlive()).toBe(true);
+
+        const grow = traceLength(root.tracePath);
+        await active.resizeWindow(80, 24, 0);
+        await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at 80x24");
+        const joined = joinedRows(await waitForLiveScrollbackText(active, reply, TIMEOUT));
+        expect(countOccurrences(joined, prompt)).toBe(1);
+        expect(countOccurrences(joined, reply)).toBe(1);
+        expect(findFooterBlocks(await active.capturePaneGrid())).toHaveLength(1);
+        expect(gateway.requestCount()).toBe(1);
+        expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+        expect(root.crashReport()).toBe(false);
+        await active.kill();
+        session = null;
+      }
+    },
+    TIMEOUT * 4,
   );
 });
 

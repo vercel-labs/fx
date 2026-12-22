@@ -9585,6 +9585,136 @@ test "child live authority revalidates after permission before effect" {
     try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
 }
 
+test "child live authority keeps the person's note with an allow across a revalidation" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall(
+        "approval-note",
+        "read_file",
+        "{\"path\":\"notes.md\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    // The person allows with a note; the check again after the parent's authority changes allows with none.
+    hooks.permission_decisions = &.{ .once, .once };
+    hooks.permission_feedback = &.{ "NOTE-MARKER-42 read only the top section", "" };
+
+    const Provider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"read_file"};
+        var ask_rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast("*"),
+            .action = .ask,
+        }};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{ .rules = &ask_rules },
+                    .grants = &.{},
+                    .permission_mode = .auto,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var provider = Provider{};
+    hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expect(provider.calls >= 2);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{"NOTE-MARKER-42 read only the top section"});
+}
+
+test "child live authority refusal after revalidation does not pass the person's note on" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall(
+        "approval-note-refused",
+        "read_file",
+        "{\"path\":\"notes.md\"}",
+    )};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.permission_decisions = &.{ .once, .policy_denied };
+    hooks.permission_feedback = &.{ "NOTE-MARKER-77 read only the top section", "" };
+
+    const Provider = struct {
+        calls: usize = 0,
+        const tools = [_][]const u8{"read_file"};
+        var ask_rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast("*"),
+            .action = .ask,
+        }};
+
+        fn resolve(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            _: ToolCall,
+            _: []const u8,
+            _: []const u8,
+            _: tool_dispatch.PermissionTargetKind,
+        ) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{
+                .authority = .{
+                    .generation = if (self.calls == 1) 1 else 2,
+                    .root_id = "root",
+                    .tools = &tools,
+                    .integrations = &.{},
+                    .rules = .{ .rules = &ask_rules },
+                    .grants = &.{},
+                    .permission_mode = .auto,
+                },
+                .decision = .ask,
+            };
+        }
+    };
+    var provider = Provider{};
+    hooks.live_tool_authority = .{ .context = &provider, .resolve_fn = Provider.resolve };
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.permission_mode = .ask;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.executed_names.items.len);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "NOTE-MARKER-77") == null);
+}
+
 test "child live authority allow to ask requires current approval before effect" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall(
@@ -13456,5 +13586,286 @@ test "committed file handoff stays off the turn arena across repeated edit_file 
             .{ executor.turn_arena_live_bytes, executor.turn_arena_peak_bytes, file_bytes, edit_count },
         );
         return error.TurnArenaRetainedCommittedFileHandoff;
+    }
+}
+
+test "steering yield defers remaining sequential and parallel batch calls without skipping blocked ones" {
+    const alloc = std.testing.allocator;
+    // 1. Batch: [terminal (yields), read_file_1, read_file_2 (trailing parallel group), write_file].
+    {
+        const calls = [_]ToolCall{
+            toolCall("s1", "terminal", "{\"action\":\"exec\",\"command\":\"sleep 30\"}"),
+            toolCall("r1", "read_file", "{\"path\":\"a.txt\"}"),
+            toolCall("r2", "read_file", "{\"path\":\"b.txt\"}"),
+            toolCall("w1", "write_file", "{\"path\":\"c.txt\",\"content\":\"x\"}"),
+        };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.exec_plans = &.{
+            .{ .result = .{ .model_output = "{\"state\":\"running\",\"steering_notice\":\"read\"}", .yielded_for_steering = true } },
+            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls, .streamed_tool_starts = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.index);
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        try std.testing.expectEqualStrings("s1", hooks.executed_call_ids.items[0]);
+        const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
+        try std.testing.expectEqual(@as(usize, 4), results.len);
+        try std.testing.expectEqualStrings("{\"state\":\"running\",\"steering_notice\":\"read\"}", results[0].output);
+        for (results[1..]) |res| {
+            try std.testing.expectEqualStrings(types.deferred_tool_result_output, res.output);
+            try std.testing.expect(res.status == .failure);
+        }
+    }
+
+    // 2. Non-yielding call lets the rest of the batch run as before.
+    {
+        const calls = [_]ToolCall{
+            toolCall("s1", "terminal", "{\"action\":\"exec\",\"command\":\"echo hi\"}"),
+            toolCall("w1", "write_file", "{\"path\":\"c.txt\",\"content\":\"x\"}"),
+        };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.exec_plans = &.{
+            .{ .result = .{ .model_output = "ok" } },
+            .{ .result = .{ .model_output = "wrote" } },
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 2), hooks.executed_call_ids.items.len);
+    }
+
+    // 3. Malformed blocked call after yield keeps its own error, while the trailing ready call is deferred.
+    {
+        var bad = toolCall("bad", "read_file", "{not-json");
+        bad.argument_integrity = .malformed_json;
+        const calls = [_]ToolCall{
+            toolCall("s1", "terminal", "{\"action\":\"exec\",\"command\":\"sleep 30\"}"),
+            bad,
+            toolCall("w1", "write_file", "{\"path\":\"c.txt\",\"content\":\"x\"}"),
+        };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.exec_plans = &.{
+            .{ .result = .{ .model_output = "yielded", .yielded_for_steering = true } },
+            .{ .result = .{ .model_output = "SHOULD_NOT_RUN" } },
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
+        try std.testing.expectEqual(@as(usize, 3), results.len);
+        try std.testing.expect(!std.mem.eql(u8, types.deferred_tool_result_output, results[1].output));
+        try std.testing.expectEqualStrings(types.deferred_tool_result_output, results[2].output);
+    }
+
+    // 4. Yielding on the last call in a batch is a clean no-op with no extra results.
+    {
+        const calls = [_]ToolCall{
+            toolCall("s1", "terminal", "{\"action\":\"exec\",\"command\":\"sleep 30\"}"),
+        };
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.exec_plans = &.{
+            .{ .result = .{ .model_output = "yielded", .yielded_for_steering = true } },
+        };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 1), hooks.executed_call_ids.items.len);
+        const results = hooks.history_turns.items[0].assistant.execution.tool_steps[0].tool_results;
+        try std.testing.expectEqual(@as(usize, 1), results.len);
+        try std.testing.expectEqualStrings("yielded", results[0].output);
+    }
+}
+
+test "parallel hook execution forwards credential, root user evidence complete, and authorized image catalog" {
+    const alloc = std.testing.allocator;
+    const Observed = struct {
+        is_host_managed: bool = false,
+        secret: ?[]u8 = null,
+        source: ?types.CredentialSource = null,
+        account_id: ?[]u8 = null,
+        tenant: ?[]u8 = null,
+        root_user_evidence_complete: bool = false,
+        catalog_len: usize = 0,
+        catalog_id: usize = 0,
+        catalog_path: ?[]u8 = null,
+
+        fn deinit(self: *@This(), allocator: std.mem.Allocator) void {
+            if (self.secret) |value| allocator.free(value);
+            if (self.account_id) |value| allocator.free(value);
+            if (self.tenant) |value| allocator.free(value);
+            if (self.catalog_path) |value| allocator.free(value);
+        }
+    };
+    const Capture = struct {
+        alloc: std.mem.Allocator,
+        mutex: std.Io.Mutex = .init,
+        count: usize = 0,
+        items: [2]Observed = .{ .{}, .{} },
+
+        fn deinit(self: *@This()) void {
+            for (self.items[0..self.count]) |*item| item.deinit(self.alloc);
+        }
+
+        fn run(raw: *anyopaque, request: runtime_tool_contracts.ToolExecutionRequest) !runtime_tool_contracts.ToolExecutionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+
+            const idx = self.count;
+            std.debug.assert(idx < self.items.len);
+            var obs: Observed = .{
+                .is_host_managed = request.credential == .host_managed,
+                .source = request.credential.credentialSource(),
+                .root_user_evidence_complete = request.root_user_evidence_complete,
+                .catalog_len = request.authorized_image_catalog.len,
+            };
+            errdefer obs.deinit(self.alloc);
+            if (request.credential.secret()) |value| obs.secret = try self.alloc.dupe(u8, value);
+            if (request.credential.accountId()) |value| obs.account_id = try self.alloc.dupe(u8, value);
+            if (request.credential.tenant()) |value| obs.tenant = try self.alloc.dupe(u8, value);
+            if (request.authorized_image_catalog.len > 0) {
+                obs.catalog_id = request.authorized_image_catalog[0].id;
+                obs.catalog_path = try self.alloc.dupe(u8, request.authorized_image_catalog[0].path);
+            }
+            self.items[idx] = obs;
+            self.count += 1;
+            return .{ .model_output = "ok" };
+        }
+    };
+
+    var path_buf = "screenshot.png".*;
+    var media_buf = "image/png".*;
+    var catalog = [_]types.ImageAttachment{.{
+        .id = 7,
+        .path = &path_buf,
+        .media_type = &media_buf,
+    }};
+    var api_key = "turn-secret".*;
+    var account_id = "acct-123".*;
+    var team = "team-abc".*;
+    const calls = [_]ToolCall{
+        toolCall("p1", "read_file", "{\"path\":\"a.txt\"}"),
+        toolCall("p2", "read_file", "{\"path\":\"b.txt\"}"),
+    };
+
+    {
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        job.api_key = &api_key;
+        job.credential_source = .fx_login;
+        job.account_id = &account_id;
+        job.gateway_team = &team;
+        job.authorized_image_catalog = &catalog;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+        for (capture.items) |obs| {
+            try std.testing.expect(!obs.is_host_managed);
+            try std.testing.expectEqualStrings("turn-secret", obs.secret orelse "");
+            try std.testing.expectEqual(@as(?types.CredentialSource, .fx_login), obs.source);
+            try std.testing.expectEqualStrings("acct-123", obs.account_id orelse "");
+            try std.testing.expectEqualStrings("team-abc", obs.tenant orelse "");
+            try std.testing.expect(obs.root_user_evidence_complete);
+            try std.testing.expectEqual(@as(usize, 1), obs.catalog_len);
+            try std.testing.expectEqual(@as(usize, 7), obs.catalog_id);
+            try std.testing.expectEqualStrings("screenshot.png", obs.catalog_path orelse "");
+        }
+    }
+
+    {
+        var empty_key: [0]u8 = .{};
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done" },
+        });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .auto;
+        job.api_key = &empty_key;
+        job.credential_source = .host_managed;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expectEqual(@as(usize, 2), capture.count);
+        for (capture.items) |obs| {
+            try std.testing.expect(obs.is_host_managed);
+            try std.testing.expect(obs.secret == null);
+            try std.testing.expectEqual(@as(?types.CredentialSource, .host_managed), obs.source);
+            try std.testing.expect(obs.root_user_evidence_complete);
+            try std.testing.expectEqual(@as(usize, 0), obs.catalog_len);
+        }
+    }
+
+    {
+        var capture: Capture = .{ .alloc = alloc };
+        defer capture.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.tool_execution_override = .{ .context = &capture, .execute_fn = Capture.run };
+        const deps = hooks.deps();
+        var exec_ctx: runtime_parallel_execution.ParallelHookExecContext = .{
+            .hooks = &deps,
+            .turn_id = 1,
+            .root_user_intent_context = "",
+            .current_turn_messages = &.{},
+            .session_grants = &.{},
+            .permission_mode = .auto,
+            .advertised_dynamic_tool_names = &.{},
+            .agent_settings = .{},
+        };
+        _ = try runtime_parallel_execution.parallelHookExecute(&exec_ctx, alloc, calls[0], 0);
+        try std.testing.expectEqual(@as(usize, 1), capture.count);
+        try std.testing.expect(!capture.items[0].is_host_managed);
+        try std.testing.expect(capture.items[0].secret == null);
+        try std.testing.expect(capture.items[0].source == null);
+        try std.testing.expect(!capture.items[0].root_user_evidence_complete);
+        try std.testing.expectEqual(@as(usize, 0), capture.items[0].catalog_len);
     }
 }

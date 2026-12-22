@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "groups": {
+    "e2e": {
+      "jobs": ["e2e"],
+      "why": "End-to-end test shards; chosen when the plan selects at least one E2E unit."
+    }
+  }
+}

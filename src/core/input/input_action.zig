@@ -113,6 +113,10 @@ pub const RawTerminalInput = struct {
     composer_shortcut: ?ShortcutAction = null,
     approval_action: ?approval_decision.Action = null,
     question_action: ?question_prompt.Action = null,
+    /// True when this byte was replayed from an unclosed/malformed control
+    /// string (`OSC`/`DCS`/`APC`/`PM`/`SOS`) give-back rather than a direct
+    /// user keystroke. Decision prompts and pickers must ignore it (R4.1).
+    from_control_string_replay: bool = false,
 };
 
 /// A decoded terminal action plus the state captured when its leading Escape
@@ -138,6 +142,16 @@ pub const TerminalDecodeContext = struct {
     paste_active: bool,
     cancel_pending: bool,
     question_freeform_selected: bool = false,
+    /// When true (decision or auth surface focused), an unclosed control-string
+    /// introducer (`ESC ]`, `ESC P`, `ESC _`, `ESC ^`, `ESC X`) transitions to
+    /// orphan-control-string discard instead of flushing as an Alt key and
+    /// exposing stalled protocol tails as raw input (R4.1).
+    orphan_control_string: bool = false,
+    /// When true (decision or auth surface focused), a partial bracketed-paste
+    /// start marker (`ESC [`, `ESC [ 2`, `ESC [ 20`, `ESC [ 200`, or a `LateMarker`
+    /// after `ESC`) never quiet-expires into raw typing; it ends only on a
+    /// non-matching byte, Esc, or Ctrl+C (R4.1).
+    paste_marker_no_idle_timeout: bool = false,
 };
 
 /// One terminal byte produces at most one event. When a decoded action must be

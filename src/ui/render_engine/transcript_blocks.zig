@@ -327,6 +327,9 @@ fn blockKindForEntry(entry: TranscriptEntry) TranscriptBlockKind {
 pub fn isEntryVisibleInCompactPresentation(entry: TranscriptEntry) bool {
     return switch (entry) {
         .semantic_notice => |notice| !notice.inline_hidden and notice.visibility == .compact_and_full,
+        // Normal (compact) view never draws tool output or diff bodies (UI-4.3, UI-4.5, R1.8);
+        // both belong exclusively to Ctrl+O (`full_transcript_screen.zig`).
+        .raw_bytes => |raw| !raw.inline_hidden and raw.class != .command_output and raw.class != .diff_block,
         inline else => |payload| !payload.inline_hidden,
     };
 }
@@ -472,6 +475,9 @@ pub const TranscriptEntry = union(enum) {
         /// nudge. It draws as any other text; the main screen draws the
         /// turn's later calls below it (`breaksPresentationGroup`).
         operational: bool = false,
+        /// Closed to further streaming appends (for example, a restart notice
+        /// entry or a prior attempt sealed before a new attempt starts).
+        sealed: bool = false,
         segments: AssistantTurnSegments,
     };
 
@@ -3684,9 +3690,6 @@ fn renderEntryToBlockForPresentationInterruptible(
         } else if (e.class == .tool_status and toolStatusNeedsPreview(e.bytes, cols)) blk: {
             const preview = try formatToolStatusPreview(alloc, e.bytes, cols);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, preview);
-        } else if (e.class == .diff_block and presentation == .compact) blk: {
-            const compact = try reflowDiffBlockInterruptible(alloc, e.bytes, cols, checkpoint);
-            break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
         } else if (try markUnfitCharactersInterruptible(alloc, e.bytes, cols, checkpoint)) |marked|
             try normalizeOwnedRenderedBlock(alloc, kind, marked)
         else
@@ -3772,16 +3775,37 @@ fn renderAssistantTurnBlock(
         checkpoint,
         last_line,
     );
-    const trimmed = trimAssistantBlockHead(wrapped.bytes);
-    const trimmed_head_bytes = wrapped.bytes.len - trimmed.len;
+    return finalizeAssistantTurnBlock(alloc, wrapped.bytes, wrapped.finalized_prefix_bytes);
+}
+
+fn renderAssistantTurnBlockCached(
+    alloc: Allocator,
+    cache: *assistant_wrap.AssistantWrapCache,
+    entry_id: u32,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    store_result: bool,
+) !RenderedBlock {
+    const wrapped = try cache.wrapInterruptible(alloc, entry_id, text, cols, checkpoint, store_result);
+    return finalizeAssistantTurnBlock(alloc, wrapped.bytes, wrapped.finalized_prefix_bytes);
+}
+
+fn finalizeAssistantTurnBlock(
+    alloc: Allocator,
+    wrapped_bytes: []u8,
+    finalized_prefix_bytes: usize,
+) !RenderedBlock {
+    const trimmed = trimAssistantBlockHead(wrapped_bytes);
+    const trimmed_head_bytes = wrapped_bytes.len - trimmed.len;
     var block = try normalizeOwnedRenderedBlockWithAllocation(
         alloc,
         .assistant_turn,
         trimmed,
-        wrapped.bytes,
+        wrapped_bytes,
     );
     block.assistant_finalized_prefix_bytes =
-        wrapped.finalized_prefix_bytes -| trimmed_head_bytes;
+        @min(finalized_prefix_bytes -| trimmed_head_bytes, block.bytes.len);
     return block;
 }
 
@@ -3810,9 +3834,33 @@ fn normalizeOwnedRenderedBlockWithAllocation(
     return block;
 }
 
-pub fn renderEntriesForFullPresentationInterruptible(
+fn renderEntriesForFullPresentationInterruptible(
     alloc: Allocator,
     entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    sink: *const FullPresentationSink,
+    out: *std.Io.Writer.Allocating,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    return renderEntriesWithTailForFullPresentationInterruptible(
+        alloc,
+        entries,
+        &.{},
+        .closed,
+        cols,
+        styles,
+        sink,
+        out,
+        checkpoint,
+    );
+}
+
+pub fn renderEntriesWithTailForFullPresentationInterruptible(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    tail: []const TranscriptEntry,
+    tail_last_line: assistant_wrap.LastLine,
     cols: u16,
     styles: Styles,
     sink: *const FullPresentationSink,
@@ -3859,6 +3907,32 @@ pub fn renderEntriesForFullPresentationInterruptible(
         try out.writer.writeAll(block.bytes);
         const detail = try sink.append_detail(sink.context, entry_id, out);
         sequence.observe(block.kind, detail.ends_with_newline, if (detail.attached) 0 else block.stored_tail_newlines);
+    }
+
+    for (tail, 0..) |entry, index| {
+        try build_checkpoint.tick(checkpoint);
+        const open_text = index + 1 == tail.len and entry == .assistant_turn;
+        const block = if (open_text)
+            try renderAssistantTurnBlock(alloc, entry.assistant_turn.segments.text.items, cols, checkpoint, tail_last_line)
+        else
+            try renderEntryToBlockForPresentationInterruptible(
+                alloc,
+                entry,
+                cols,
+                styles,
+                .full,
+                checkpoint,
+            );
+        defer block.deinit(alloc);
+        if (!renderedBlockHasContent(block)) continue;
+
+        const separator_newlines = if (block.kind == .assistant_turn and sequence.previous_kind == .assistant_turn)
+            sequence.continuedTextNewlineCountBefore()
+        else
+            sequence.separatorNewlineCountBefore(block.kind);
+        try out.writer.splatByteAll('\n', separator_newlines);
+        try out.writer.writeAll(block.bytes);
+        sequence.observe(block.kind, false, block.stored_tail_newlines);
     }
 
     try out.writer.splatByteAll('\n', sequence.finalNewlineCount());
@@ -3969,6 +4043,96 @@ test "full presentation composition keeps normal block gaps around detail" {
     try std.testing.expect(std.mem.find(u8, out.written(), "  FULL_DETAIL\n\n  After") != null);
 }
 
+test "full presentation tail continues assistant text without extra blank rows and preserves paragraph breaks" {
+    const alloc = std.testing.allocator;
+    const Context = struct {
+        fn skip(_: *anyopaque, _: TranscriptEntry, _: usize) bool {
+            return false;
+        }
+        fn before(_: *anyopaque, _: u32, _: *std.Io.Writer.Allocating) !void {}
+        fn override_kind(_: *anyopaque, _: TranscriptEntry) ?TranscriptBlockKind {
+            return null;
+        }
+        fn append_override(_: *anyopaque, _: TranscriptEntry, _: *std.Io.Writer.Allocating) !bool {
+            unreachable;
+        }
+        fn append_detail(_: *anyopaque, _: u32, _: *std.Io.Writer.Allocating) !FullDetailAppend {
+            return .{};
+        }
+        fn attaches_below(_: *anyopaque, _: TranscriptEntry, _: TranscriptBlockKind) bool {
+            return false;
+        }
+    };
+    var context: u8 = 0;
+    const sink = FullPresentationSink{
+        .context = &context,
+        .skip_entry = Context.skip,
+        .override_kind = Context.override_kind,
+        .append_override = Context.append_override,
+        .before_entry = Context.before,
+        .append_detail = Context.append_detail,
+        .attaches_below = Context.attaches_below,
+    };
+
+    // Single-newline continuation + staged multi-entry tail.
+    {
+        var entries: std.ArrayList(TranscriptEntry) = .empty;
+        defer deinitTestEntries(&entries, alloc);
+        try entries.append(alloc, .{ .assistant_turn = .{ .id = 1, .segments = .{} } });
+        try entries.items[0].assistant_turn.segments.text.appendSlice(alloc, "Line 1\n");
+
+        var tail: std.ArrayList(TranscriptEntry) = .empty;
+        defer deinitTestEntries(&tail, alloc);
+        try tail.append(alloc, .{ .assistant_turn = .{ .id = std.math.maxInt(u32), .segments = .{} } });
+        try tail.items[0].assistant_turn.segments.text.appendSlice(alloc, "Line 2\n");
+        try tail.append(alloc, .{ .assistant_turn = .{ .id = std.math.maxInt(u32), .segments = .{} } });
+        try tail.items[1].assistant_turn.segments.text.appendSlice(alloc, "Partial 3");
+
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try renderEntriesWithTailForFullPresentationInterruptible(
+            alloc,
+            entries.items,
+            tail.items,
+            .closed,
+            80,
+            .{},
+            &sink,
+            &out,
+            null,
+        );
+        try std.testing.expectEqualStrings("  Line 1\n  Line 2\n  Partial 3", out.written());
+    }
+
+    // Paragraph break (\n\n) between committed text and live tail stays one blank row.
+    {
+        var entries: std.ArrayList(TranscriptEntry) = .empty;
+        defer deinitTestEntries(&entries, alloc);
+        try entries.append(alloc, .{ .assistant_turn = .{ .id = 1, .segments = .{} } });
+        try entries.items[0].assistant_turn.segments.text.appendSlice(alloc, "Para 1\n\n");
+
+        var tail: std.ArrayList(TranscriptEntry) = .empty;
+        defer deinitTestEntries(&tail, alloc);
+        try tail.append(alloc, .{ .assistant_turn = .{ .id = std.math.maxInt(u32), .segments = .{} } });
+        try tail.items[0].assistant_turn.segments.text.appendSlice(alloc, "Para 2 partial");
+
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try renderEntriesWithTailForFullPresentationInterruptible(
+            alloc,
+            entries.items,
+            tail.items,
+            .closed,
+            80,
+            .{},
+            &sink,
+            &out,
+            null,
+        );
+        try std.testing.expectEqualStrings("  Para 1\n\n  Para 2 partial", out.written());
+    }
+}
+
 fn renderedBlockHasContent(block: RenderedBlock) bool {
     return block.bytes.len > 0;
 }
@@ -4032,6 +4196,8 @@ fn renderedHardLineCount(bytes: []const u8) usize {
 
 const RenderedEntries = struct {
     bytes: []u8,
+    trailing_boundary_blank_rows: u16 = 0,
+    kept_line_count: usize = 0,
     target_entry_start_line: ?usize,
     target_entry_start_byte: ?usize,
     tail_start_byte: ?usize = null,
@@ -4094,17 +4260,42 @@ pub const TailBlockPreviewState = struct {
         for (self.slots.items, 0..) |*slot, i| {
             const next_kind = previewKindOf(tail[i]);
             if (slot.kind != next_kind) {
+                if (slot.paused or slot.preview_entry != null) {
+                    logPreviewReset(i, "kind_changed", slot.preview_entry);
+                }
                 slot.reset(slot_alloc, next_kind);
                 continue;
             }
             if (slot.paused) {
                 if (slot.preview_entry) |saved| {
                     if (!sameBlockContinuation(saved, tail[i])) {
+                        logPreviewReset(i, "continuation_mismatch", saved);
                         slot.reset(slot_alloc, next_kind);
                     }
                 }
             }
         }
+    }
+
+    fn logPreviewReset(index: usize, reason: []const u8, saved: ?TranscriptEntry) void {
+        if (!debug_trace.isScopeEnabled("transcript")) return;
+        var cur_len: usize = 0;
+        var open = false;
+        if (saved) |entry| switch (entry) {
+            .assistant_code_block => |cb| {
+                cur_len = cb.block.code.len;
+                open = !cb.block.last_line_has_lf;
+            },
+            .assistant_table => |tbl| {
+                cur_len = tbl.table.rows.len;
+            },
+            else => {},
+        };
+        debug_trace.logf(
+            "transcript",
+            "tail block preview reset index={d} reason={s} cur_len={d} open={}",
+            .{ index, reason, cur_len, open },
+        );
     }
 
     /// Whether `cand` continues the same streaming table as `cur`.
@@ -4121,12 +4312,13 @@ pub const TailBlockPreviewState = struct {
     }
 
     /// Whether `cand` continues the same streaming code block as `cur`.
-    /// A provisional code block flushes an open partial line with a trailing
-    /// `\n` (`src/core/agent/assistant_presentation.zig` `appendCodeLine`), so
-    /// the next chunk on that line extends `cur.code` before its final `\n`.
+    /// `appendCodeLine` ends an open partial line with a synthetic `\n`
+    /// (`last_line_has_lf == false`), so only that trailing `\n` is trimmed
+    /// before checking the prefix. Closed lines keep their trailing `\n`, and
+    /// an empty block (`code.len == 0`) stays matchable until its first line arrives.
     pub fn isCodeBlockContinuation(cur: assistant_presentation.CodeBlockPayload, cand: assistant_presentation.CodeBlockPayload) bool {
         if (!std.mem.eql(u8, cur.language, cand.language)) return false;
-        const cur_prefix = if (cur.code.len > 0 and cur.code[cur.code.len - 1] == '\n')
+        const cur_prefix = if (!cur.last_line_has_lf and cur.code.len > 0 and cur.code[cur.code.len - 1] == '\n')
             cur.code[0 .. cur.code.len - 1]
         else
             cur.code;
@@ -4232,14 +4424,18 @@ fn borrowedPreviewPrefix(saved: TranscriptEntry, count: usize) TranscriptEntry {
                 .column_count = e.table.column_count,
             },
         } },
-        .assistant_code_block => |e| .{ .assistant_code_block = .{
-            .id = e.id,
-            .created_at_ms = e.created_at_ms,
-            .block = .{
-                .language = e.block.language,
-                .code = e.block.code[0..codePrefixEndForLines(e.block.code, count)],
-            },
-        } },
+        .assistant_code_block => |e| blk: {
+            const prefix_end = codePrefixEndForLines(e.block.code, count);
+            break :blk .{ .assistant_code_block = .{
+                .id = e.id,
+                .created_at_ms = e.created_at_ms,
+                .block = .{
+                    .language = e.block.language,
+                    .code = e.block.code[0..prefix_end],
+                    .last_line_has_lf = prefix_end < e.block.code.len or e.block.last_line_has_lf,
+                },
+            } };
+        },
         else => unreachable,
     };
 }
@@ -4424,12 +4620,17 @@ const RenderEntriesOptions = struct {
     tail_block_previews: ?*TailBlockPreviewState = null,
     /// When true, reads existing paused previews without mutating live state.
     read_only_tail_previews: bool = false,
+    /// Optional incremental wrap cache for a growing committed `.assistant_turn`.
+    assistant_wrap_cache: ?*assistant_wrap.AssistantWrapCache = null,
     /// Continue after this prefix instead of rendering from the first entry.
     resume_from: ?*const PreparationResume = null,
     /// Save the renderer's state before the entry at this index (or after the
     /// last entry) into `captured`.
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
+    /// When true, trims trailing boundary blank rows in place before
+    /// `toOwnedSlice` and reports the kept hard-line count in O(1).
+    trim_trailing_boundary: bool = false,
 
     fn resetSummaryIndices(self: RenderEntriesOptions) void {
         std.debug.assert(self.summary_entry_ids.len == self.summary_transcript_indices.len);
@@ -4532,10 +4733,14 @@ const RenderEntriesBuilder = struct {
         options: RenderEntriesOptions,
     ) !void {
         std.debug.assert(prefix.has_provenance == (options.line_provenance != null));
-        try self.out.appendSlice(alloc, prefix.bytes);
+        try self.out.ensureTotalCapacity(alloc, prefix.bytes.len +| 4096);
+        self.out.appendSliceAssumeCapacity(prefix.bytes);
         self.sequence = prefix.sequence;
         self.line_index = prefix.line_index;
-        if (options.line_provenance) |lines| try lines.appendSlice(alloc, prefix.line_provenance);
+        if (options.line_provenance) |lines| {
+            try lines.ensureTotalCapacity(alloc, prefix.line_provenance.len +| 128);
+            lines.appendSliceAssumeCapacity(prefix.line_provenance);
+        }
         if (self.record_marks) try self.marks.appendSlice(alloc, prefix.marks);
         if (options.target_entry_id) |entry_id| {
             if (prefix.mark(entry_id)) |found| self.target_entry_start_line = found.start_line;
@@ -4612,22 +4817,18 @@ const RenderEntriesBuilder = struct {
         );
     }
 
-    fn appendBlockProvenance(
+    fn appendBlockProvenanceCount(
         alloc: Allocator,
         provenance: ?*std.ArrayList(LineProvenance),
         entry: TranscriptEntry,
-        block: RenderedBlock,
+        block_lines: usize,
     ) !void {
         const lines = provenance orelse return;
         const source = LineProvenance{ .entry = .{
             .entry_id = entry.id(),
             .entry_class = entryClassForEntry(entry),
         } };
-        var block_line: usize = 0;
-        const block_lines = renderedHardLineCount(block.bytes);
-        while (block_line < block_lines) : (block_line += 1) {
-            try lines.append(alloc, source);
-        }
+        try lines.appendNTimes(alloc, source, block_lines);
     }
 
     fn appendBlock(
@@ -4695,25 +4896,48 @@ const RenderEntriesBuilder = struct {
         }
 
         try self.out.appendSlice(alloc, block.bytes);
+        const block_newlines = std.mem.countScalar(u8, block.bytes, '\n');
+        const block_lines = if (block.bytes.len == 0)
+            0
+        else
+            block_newlines + @intFromBool(block.bytes[block.bytes.len - 1] != '\n');
         if (block_provenance.len > 0) {
             if (options.line_provenance) |lines| {
-                std.debug.assert(block_provenance.len >= renderedHardLineCount(block.bytes));
-                try lines.appendSlice(alloc, block_provenance[0..renderedHardLineCount(block.bytes)]);
+                std.debug.assert(block_provenance.len >= block_lines);
+                try lines.appendSlice(alloc, block_provenance[0..block_lines]);
             }
-        } else try appendBlockProvenance(alloc, options.line_provenance, entry, block);
-        for (block.bytes) |byte| {
-            try build_checkpoint.tick(checkpoint);
-            if (byte == '\n') self.line_index += 1;
-        }
+        } else try appendBlockProvenanceCount(alloc, options.line_provenance, entry, block_lines);
+        try build_checkpoint.consume(checkpoint, block.bytes.len);
+        self.line_index += block_newlines;
         self.sequence.observe(block.kind, false, block.stored_tail_newlines);
     }
 
-    fn finish(self: *RenderEntriesBuilder, alloc: Allocator) !RenderedEntries {
-        try self.out.appendNTimes(alloc, '\n', self.sequence.finalNewlineCount());
+    fn finish(self: *RenderEntriesBuilder, alloc: Allocator, trim_trailing_boundary: bool) !RenderedEntries {
+        const final_newlines = self.sequence.finalNewlineCount();
+        try self.out.appendNTimes(alloc, '\n', final_newlines);
+        self.line_index += final_newlines;
         self.marks.deinit(alloc);
         self.marks = .empty;
+        var trailing_boundary_blank_rows: u16 = 0;
+        var kept_line_count: usize = 0;
+        if (trim_trailing_boundary) {
+            const boundary = splitTrailingBoundaryRows(self.out.items);
+            trailing_boundary_blank_rows = boundary.blank_rows;
+            const stripped_newlines = std.mem.count(u8, self.out.items[boundary.content_len..], "\n");
+            const kept_newlines = self.line_index - stripped_newlines;
+            self.out.items.len = boundary.content_len;
+            kept_line_count = if (boundary.content_len == 0)
+                0
+            else
+                kept_newlines + @intFromBool(self.out.items[boundary.content_len - 1] != '\n');
+            if (@import("builtin").is_test) {
+                std.debug.assert(kept_line_count == renderedHardLineCount(self.out.items));
+            }
+        }
         return .{
             .bytes = try self.out.toOwnedSlice(alloc),
+            .trailing_boundary_blank_rows = trailing_boundary_blank_rows,
+            .kept_line_count = kept_line_count,
             .target_entry_start_line = self.target_entry_start_line,
             .target_entry_start_byte = self.target_entry_start_byte,
             .tail_start_byte = self.tail_start_byte,
@@ -4776,14 +5000,25 @@ fn renderEntriesInterruptible(
             try builder.appendBlock(alloc, entry, block, options, override.line_provenance, checkpoint);
             continue;
         }
-        const block = try renderEntryToBlockForPresentationInterruptible(
-            alloc,
-            entry,
-            cols,
-            styles,
-            .compact,
-            checkpoint,
-        );
+        const block = if (entry == .assistant_turn and options.assistant_wrap_cache != null)
+            try renderAssistantTurnBlockCached(
+                alloc,
+                options.assistant_wrap_cache.?,
+                entry.assistant_turn.id,
+                entry.assistant_turn.segments.text.items,
+                cols,
+                checkpoint,
+                options.capture_at == null or entry_index >= options.capture_at.?,
+            )
+        else
+            try renderEntryToBlockForPresentationInterruptible(
+                alloc,
+                entry,
+                cols,
+                styles,
+                .compact,
+                checkpoint,
+            );
         defer block.deinit(alloc);
         if (!renderedBlockHasContent(block)) continue;
 
@@ -4792,7 +5027,7 @@ fn renderEntriesInterruptible(
     if (options.capture_at == entries.len) try builder.capture(alloc, options, entries.len);
     try appendTailEntries(&builder, alloc, options.tail, cols, styles, options, checkpoint);
 
-    return builder.finish(alloc);
+    return builder.finish(alloc, options.trim_trailing_boundary);
 }
 
 /// Draws the provisional tail with the same per-entry renderer as committed
@@ -5132,6 +5367,7 @@ pub const TranscriptPreparationOptions = struct {
     tail_preview_max_rows: ?u16 = null,
     tail_block_previews: ?*TailBlockPreviewState = null,
     read_only_tail_previews: bool = false,
+    assistant_wrap_cache: ?*assistant_wrap.AssistantWrapCache = null,
     resume_from: ?*const PreparationResume = null,
     capture_at: ?usize = null,
     captured: ?*?PreparationResume = null,
@@ -5190,43 +5426,28 @@ pub fn renderEntriesForPreparationInterruptible(
             .tail_preview_max_rows = options.tail_preview_max_rows,
             .tail_block_previews = options.tail_block_previews,
             .read_only_tail_previews = options.read_only_tail_previews,
+            .assistant_wrap_cache = options.assistant_wrap_cache,
             .resume_from = options.resume_from,
             .capture_at = options.capture_at,
             .captured = options.captured,
+            .trim_trailing_boundary = true,
         },
         checkpoint,
     );
     errdefer alloc.free(rendered.bytes);
 
-    const boundary = splitTrailingBoundaryRows(rendered.bytes);
-    const kept_line_count = renderedHardLineCount(rendered.bytes[0..boundary.content_len]);
     if (options.capture_provenance) {
-        std.debug.assert(kept_line_count <= line_provenance.items.len);
-        line_provenance.items.len = kept_line_count;
+        std.debug.assert(rendered.kept_line_count <= line_provenance.items.len);
+        line_provenance.items.len = rendered.kept_line_count;
     }
     const owned_provenance = if (options.capture_provenance)
         try line_provenance.toOwnedSlice(alloc)
     else
         &.{};
     errdefer if (owned_provenance.len > 0) alloc.free(owned_provenance);
-    if (boundary.content_len == rendered.bytes.len) {
-        return .{
-            .bytes = rendered.bytes,
-            .trailing_boundary_blank_rows = boundary.blank_rows,
-            .target_entry_start_line = rendered.target_entry_start_line,
-            .target_entry_start_byte = rendered.target_entry_start_byte,
-            .tail_start_byte = rendered.tail_start_byte,
-            .tail_emitted_kind = rendered.tail_emitted_kind,
-            .folded_summary_indices = summary_indices,
-            .line_provenance = owned_provenance,
-        };
-    }
-
-    const trimmed = try alloc.dupe(u8, rendered.bytes[0..boundary.content_len]);
-    alloc.free(rendered.bytes);
     return .{
-        .bytes = trimmed,
-        .trailing_boundary_blank_rows = boundary.blank_rows,
+        .bytes = rendered.bytes,
+        .trailing_boundary_blank_rows = rendered.trailing_boundary_blank_rows,
         .target_entry_start_line = rendered.target_entry_start_line,
         .target_entry_start_byte = rendered.target_entry_start_byte,
         .tail_start_byte = rendered.tail_start_byte,
@@ -5292,10 +5513,18 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
         errdefer std.debug.print("{s}\n", .{case.name});
         var probe = Probe{};
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.pending);
-        if (renderEntryToBlockForPresentationInterruptible(alloc, case.entry, case.cols, .{}, .compact, &checkpoint)) |block| {
-            block.deinit(alloc);
-            return error.TestExpectedError;
-        } else |err| try std.testing.expectEqual(error.InputPending, err);
+        if (case.entry == .raw_bytes and case.entry.raw_bytes.class == .diff_block) {
+            if (reflowDiffBlockInterruptible(alloc, case.entry.raw_bytes.bytes, case.cols, &checkpoint)) |bytes| {
+                alloc.free(bytes);
+                return error.TestExpectedError;
+            } else |err| try std.testing.expectEqual(error.InputPending, err);
+        } else {
+            const pres: TranscriptPresentation = if (case.entry == .raw_bytes and case.entry.raw_bytes.class == .command_output) .full else .compact;
+            if (renderEntryToBlockForPresentationInterruptible(alloc, case.entry, case.cols, .{}, pres, &checkpoint)) |block| {
+                block.deinit(alloc);
+                return error.TestExpectedError;
+            } else |err| try std.testing.expectEqual(error.InputPending, err);
+        }
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
 }
@@ -5480,6 +5709,25 @@ fn normalizeRenderedBlockTail(alloc: Allocator, kind: TranscriptBlockKind, bytes
     var content_end = logical_end;
     while (content_end > 0 and bytes[content_end - 1] == '\n') : (content_end -= 1) {
         tail_newlines += 1;
+    }
+    if (kind == .assistant_turn) {
+        // Drop trailing whitespace-only lines (spaces/tabs/CR after a preceding
+        // `\n`, or a standalone whitespace-only block such as `"   \n"` after a
+        // closed code block or table) so an assistant block ending in blank
+        // whitespace rows still separates from the next block by one blank row.
+        while (content_end > 0) {
+            var scan = content_end;
+            while (scan > 0 and (bytes[scan - 1] == ' ' or bytes[scan - 1] == '\t' or bytes[scan - 1] == '\r')) : (scan -= 1) {}
+            if (scan == 0) {
+                content_end = 0;
+                break;
+            }
+            if (bytes[scan - 1] != '\n') break;
+            content_end = scan;
+            while (content_end > 0 and bytes[content_end - 1] == '\n') : (content_end -= 1) {
+                tail_newlines += 1;
+            }
+        }
     }
 
     if (ansi_suffix) |suffix| {
@@ -9450,7 +9698,12 @@ test "compact diff blocks reflow styled rows inside their gutters" {
     defer deinitTestEntries(&entries, alloc);
     try appendRawTestEntry(&entries, alloc, 17, source, .diff_block);
 
-    const narrow = try renderEntriesToBytes(alloc, entries.items, 48, .{});
+    // Compact mode hides diff blocks completely (UI-4.5); Ctrl+O reflows them via reflowDiffBlockInterruptible.
+    const compact = try renderEntriesToBytes(alloc, entries.items, 48, .{});
+    defer alloc.free(compact);
+    try std.testing.expectEqualStrings("", compact);
+
+    const narrow = try reflowDiffBlockInterruptible(alloc, source, 48, null);
     defer alloc.free(narrow);
     // The bar takes the gutter's color, and the text its own after the indent.
     try std.testing.expect(std.mem.find(u8, narrow, "\x1b[0m\n\x1b[38;5;245m  │     \x1b[0m\x1b[38;5;245m") != null);
@@ -9980,7 +10233,7 @@ test "renderEntriesToBytes normalizes leading assistant newline after tool statu
     try std.testing.expectEqualStrings("inspected\n\n  assistant paragraph", out);
 }
 
-test "renderEntriesToBytes keeps adjacent command output chunks contiguous" {
+test "renderEntriesToBytes hides command output in compact view and keeps adjacent raw chunks contiguous" {
     const alloc = std.testing.allocator;
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
@@ -9992,10 +10245,20 @@ test "renderEntriesToBytes keeps adjacent command output chunks contiguous" {
     const out = try renderEntriesToBytes(alloc, entries.items, 80, .{});
     defer alloc.free(out);
 
-    try std.testing.expectEqualStrings("one\ntwo\n\n  assistant after command", out);
+    try std.testing.expectEqualStrings("  assistant after command", out);
+
+    var raw_entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&raw_entries, alloc);
+    try appendRawTestEntry(&raw_entries, alloc, 1, "one\n", .unknown_raw);
+    try appendRawTestEntry(&raw_entries, alloc, 2, "two\n", .unknown_raw);
+    try appendAssistantTestEntry(&raw_entries, alloc, 3, "assistant after raw");
+
+    const raw_out = try renderEntriesToBytes(alloc, raw_entries.items, 80, .{});
+    defer alloc.free(raw_out);
+    try std.testing.expectEqualStrings("one\n\ntwo\n\n  assistant after raw", raw_out);
 }
 
-test "renderEntriesToFlowBytes preserves internal command output and assistant gaps" {
+test "renderEntriesToFlowBytes hides command output in compact view and preserves raw-to-assistant gaps" {
     const alloc = std.testing.allocator;
     var entries: std.ArrayList(TranscriptEntry) = .empty;
     defer deinitTestEntries(&entries, alloc);
@@ -10007,8 +10270,19 @@ test "renderEntriesToFlowBytes preserves internal command output and assistant g
     const flow = try renderEntriesToFlowBytes(alloc, entries.items, 80, .{});
     defer alloc.free(flow.bytes);
 
-    try std.testing.expectEqualStrings("one\ntwo\n\n  assistant after command", flow.bytes);
+    try std.testing.expectEqualStrings("  assistant after command", flow.bytes);
     try std.testing.expectEqual(@as(u16, 0), flow.trailing_boundary_blank_rows);
+
+    var raw_entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&raw_entries, alloc);
+    try appendRawTestEntry(&raw_entries, alloc, 1, "one\n", .unknown_raw);
+    try appendRawTestEntry(&raw_entries, alloc, 2, "two\n", .unknown_raw);
+    try appendAssistantTestEntry(&raw_entries, alloc, 3, "assistant after raw");
+
+    const raw_flow = try renderEntriesToFlowBytes(alloc, raw_entries.items, 80, .{});
+    defer alloc.free(raw_flow.bytes);
+    try std.testing.expectEqualStrings("one\n\ntwo\n\n  assistant after raw", raw_flow.bytes);
+    try std.testing.expectEqual(@as(u16, 0), raw_flow.trailing_boundary_blank_rows);
 }
 
 test "preparation provenance preserves entry identity and block separators" {
@@ -12952,6 +13226,7 @@ test "tail block preview continuation survives partial open code line" {
         .block = .{
             .language = @constCast("python"),
             .code = @constCast("L001 code line\nL002 co\n"),
+            .last_line_has_lf = false,
         },
     } };
     const slot = try state.ensureSlot(alloc, 0, .assistant_code_block);
@@ -12983,4 +13258,262 @@ test "tail block preview continuation survives partial open code line" {
     const after_unrelated = state.slotAt(0) orelse return error.TestUnexpectedResult;
     try std.testing.expect(!after_unrelated.paused);
     try std.testing.expect(after_unrelated.preview_entry == null);
+}
+
+test "tail block preview continuation rejects blank-only wildcard previews" {
+    const payload = struct {
+        fn make(code: []const u8) assistant_presentation.CodeBlockPayload {
+            return makeLang("python", code);
+        }
+        fn makeOpen(code: []const u8) assistant_presentation.CodeBlockPayload {
+            return .{ .language = @constCast("python"), .code = @constCast(code), .last_line_has_lf = false };
+        }
+        fn makeLang(lang: []const u8, code: []const u8) assistant_presentation.CodeBlockPayload {
+            return .{ .language = @constCast(lang), .code = @constCast(code) };
+        }
+    };
+
+    // An empty code block arrives right after an opening fence line and must
+    // still match same-language continuations (including staged tail lines on
+    // cancel), without matching a different language.
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make(""), payload.make("")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make(""), payload.make("OTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make(""), payload.makeLang("rust", "fn main() {}\n")));
+
+    // Closed lines keep their trailing newline and reject unrelated blocks.
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.make("")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.make("OTHER = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.make("\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.make("\nOTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n"), payload.makeLang("rust", "\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("a\n"), payload.make("alpha\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("a\n"), payload.make("beta\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("a\n"), payload.make("a\nb\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n\n"), payload.make("\nOTHER = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("\n\n"), payload.make("\n\nOTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.make(" \n"), payload.make(" x\n")));
+
+    // Open partial lines trim their synthetic trailing newline before matching.
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n"), payload.make("foo = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n"), payload.make("\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n"), payload.makeLang("rust", "fn main() {}\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("a\n"), payload.make("alpha\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("a\n"), payload.make("beta\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.make("x"), payload.make("xy")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n\n"), payload.make("\nOTHER = 1\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen("\n\n"), payload.make("OTHER = 1\n")));
+    try std.testing.expect(TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen(" \n"), payload.make(" x\n")));
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(payload.makeOpen(" \n"), payload.make("OTHER = 1\n")));
+}
+
+test "borrowedPreviewPrefix marks trimmed open code block prefix as closed" {
+    const saved = TranscriptEntry{ .assistant_code_block = .{
+        .id = 1,
+        .created_at_ms = 0,
+        .block = .{
+            .language = @constCast("python"),
+            .code = @constCast("\nline2\n"),
+            .last_line_has_lf = false,
+        },
+    } };
+    const trimmed = borrowedPreviewPrefix(saved, 1).assistant_code_block.block;
+    try std.testing.expectEqualStrings("python", trimmed.language);
+    try std.testing.expectEqualStrings("\n", trimmed.code);
+    try std.testing.expect(trimmed.last_line_has_lf);
+    try std.testing.expect(!TailBlockPreviewState.isCodeBlockContinuation(trimmed, .{
+        .language = @constCast("python"),
+        .code = @constCast("OTHER = 1\n"),
+    }));
+
+    const full = borrowedPreviewPrefix(saved, 2).assistant_code_block.block;
+    try std.testing.expectEqualStrings("\nline2\n", full.code);
+    try std.testing.expect(!full.last_line_has_lf);
+}
+
+test "tail block preview keeps paused indented code fence across leading-indent split" {
+    const alloc = std.testing.allocator;
+    var processor = assistant_presentation.MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    const unexpected_code = struct {
+        fn deliver(_: *anyopaque, _: assistant_presentation.CodeBlockPayload, _: *std.ArrayList(u8)) anyerror!void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    var ctx: u8 = 0;
+    const completion = assistant_presentation.CodeBlockCompletion{
+        .ctx = &ctx,
+        .deliver = unexpected_code.deliver,
+    };
+    const completions = assistant_presentation.MarkdownCompletions{ .code = &completion };
+
+    try processor.pushWithCompletions(alloc, "  ```python\n", &out, completions);
+    try processor.pushWithCompletions(alloc, "  ", &out, completions);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+
+    var tail_after_indent: std.ArrayList(assistant_presentation.Event) = .empty;
+    defer assistant_presentation.deinitEvents(alloc, &tail_after_indent);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail_after_indent, .live);
+    try std.testing.expectEqual(@as(usize, 1), tail_after_indent.items.len);
+    const indent_block = switch (tail_after_indent.items[0]) {
+        .code_block => |cb| cb,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("", indent_block.code);
+    try std.testing.expect(indent_block.last_line_has_lf);
+
+    var state = TailBlockPreviewState{};
+    defer state.deinit(alloc);
+    const slot = try state.ensureSlot(alloc, 0, .assistant_code_block);
+    try state.replacePreview(alloc, slot, .{ .assistant_code_block = .{
+        .id = std.math.maxInt(u32),
+        .created_at_ms = 0,
+        .block = indent_block,
+    } });
+    slot.paused = true;
+
+    try processor.pushWithCompletions(alloc, "foo = 1\n  bar = 2\n", &out, completions);
+    var tail_after_body: std.ArrayList(assistant_presentation.Event) = .empty;
+    defer assistant_presentation.deinitEvents(alloc, &tail_after_body);
+    _ = try processor.renderProvisionalWithPolicy(alloc, &tail_after_body, .live);
+    try std.testing.expectEqual(@as(usize, 1), tail_after_body.items.len);
+    const body_block = switch (tail_after_body.items[0]) {
+        .code_block => |cb| cb,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("foo = 1\nbar = 2\n", body_block.code);
+    try std.testing.expect(body_block.last_line_has_lf);
+
+    const continued = [_]TranscriptEntry{.{ .assistant_code_block = .{
+        .id = std.math.maxInt(u32),
+        .created_at_ms = 0,
+        .block = body_block,
+    } }};
+    state.syncWithTail(alloc, &continued);
+    const kept = state.slotAt(0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(kept.paused);
+    try std.testing.expect(kept.preview_entry != null);
+}
+
+test "restart notice: 3+ trailing newlines and whitespace-only trailing lines leave one blank row before notice" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        name: []const u8,
+        partial: []const u8,
+    }{
+        .{ .name = "3 trailing newlines", .partial = "P040 line text\n\n\n" },
+        .{ .name = "4 trailing newlines", .partial = "P040 line text\n\n\n\n" },
+        .{ .name = "whitespace-only line with newline", .partial = "P040 line text\n   \n" },
+        .{ .name = "trailing space without newline", .partial = "P040 line text\n " },
+        .{ .name = "multiple whitespace-only lines", .partial = "P040 line text\n  \n\t \n" },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("failed N2 block spacing case: {s}\n", .{case.name});
+        var seg0: AssistantTurnSegments = .{};
+        defer seg0.deinit(alloc);
+        try seg0.text.appendSlice(alloc, case.partial);
+
+        var seg_notice: AssistantTurnSegments = .{};
+        defer seg_notice.deinit(alloc);
+        try seg_notice.text.appendSlice(alloc, "↻ Restarted the answer");
+
+        var seg1: AssistantTurnSegments = .{};
+        defer seg1.deinit(alloc);
+        try seg1.text.appendSlice(alloc, "Replacement.");
+
+        const entries = [_]TranscriptEntry{
+            .{ .assistant_turn = .{ .id = 1, .segments = seg0 } },
+            .{ .assistant_turn = .{ .id = 2, .segments = seg_notice } },
+            .{ .assistant_turn = .{ .id = 3, .segments = seg1 } },
+        };
+        const rendered = try renderEntriesToBytes(alloc, &entries, 80, .{});
+        defer alloc.free(rendered);
+
+        try std.testing.expectEqualStrings(
+            "  P040 line text\n\n  ↻ Restarted the answer\n\n  Replacement.",
+            rendered,
+        );
+    }
+}
+
+test "restart notice: whitespace-only tail after closed code block or table leaves one blank row" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "   \n", "   ", "\n  \n" }) |ws_tail| {
+        // Closed fenced code block followed by a whitespace-only assistant_turn.
+        {
+            var ws_seg: AssistantTurnSegments = .{};
+            defer ws_seg.deinit(alloc);
+            try ws_seg.text.appendSlice(alloc, ws_tail);
+
+            var notice_seg: AssistantTurnSegments = .{};
+            defer notice_seg.deinit(alloc);
+            try notice_seg.text.appendSlice(alloc, "↻ Restarted the answer");
+
+            var reply_seg: AssistantTurnSegments = .{};
+            defer reply_seg.deinit(alloc);
+            try reply_seg.text.appendSlice(alloc, "Replacement.");
+
+            const entries = [_]TranscriptEntry{
+                .{ .assistant_code_block = .{ .id = 1, .block = .{
+                    .language = @constCast("python"),
+                    .code = @constCast("print('closed block')\n"),
+                } } },
+                .{ .assistant_turn = .{ .id = 2, .segments = ws_seg } },
+                .{ .assistant_turn = .{ .id = 3, .sealed = true, .segments = notice_seg } },
+                .{ .assistant_turn = .{ .id = 4, .segments = reply_seg } },
+            };
+            const rendered = try renderEntriesToBytes(alloc, &entries, 80, .{});
+            defer alloc.free(rendered);
+            try std.testing.expect(std.mem.find(u8, rendered, "\n\n\n  ↻ Restarted the answer") == null);
+            try std.testing.expect(std.mem.find(u8, rendered, "\n\n  ↻ Restarted the answer\n\n  Replacement.") != null);
+            // Border line immediately precedes the single blank row and notice (no phantom blank rows).
+            const notice_idx = std.mem.find(u8, rendered, "  ↻ Restarted the answer").?;
+            const before_notice = rendered[0..notice_idx];
+            try std.testing.expect(std.mem.endsWith(u8, before_notice, "\n\n"));
+            try std.testing.expect(!std.mem.endsWith(u8, before_notice, "\n\n\n"));
+            const prev_line_end = before_notice.len - 2;
+            const prev_line_start = if (std.mem.findScalarLast(u8, before_notice[0..prev_line_end], '\n')) |nl| nl + 1 else 0;
+            try std.testing.expect(std.mem.find(u8, before_notice[prev_line_start..prev_line_end], "─") != null);
+        }
+
+        // Closed markdown table followed by a whitespace-only assistant_turn.
+        {
+            var ws_seg: AssistantTurnSegments = .{};
+            defer ws_seg.deinit(alloc);
+            try ws_seg.text.appendSlice(alloc, ws_tail);
+
+            var notice_seg: AssistantTurnSegments = .{};
+            defer notice_seg.deinit(alloc);
+            try notice_seg.text.appendSlice(alloc, "↻ Restarted the answer");
+
+            var reply_seg: AssistantTurnSegments = .{};
+            defer reply_seg.deinit(alloc);
+            try reply_seg.text.appendSlice(alloc, "Replacement.");
+
+            var row0 = [_][]u8{ @constCast("ColA"), @constCast("ColB") };
+            var row1 = [_][]u8{ @constCast("v1"), @constCast("v2") };
+            var rows = [_]assistant_presentation.TableRow{
+                .{ .cells = &row0 },
+                .{ .cells = &row1 },
+            };
+            var aligns = [_]assistant_presentation.TableColumnAlign{ .left, .left };
+            const entries = [_]TranscriptEntry{
+                .{ .assistant_table = .{ .id = 1, .table = .{
+                    .alignments = &aligns,
+                    .rows = &rows,
+                    .column_count = 2,
+                } } },
+                .{ .assistant_turn = .{ .id = 2, .segments = ws_seg } },
+                .{ .assistant_turn = .{ .id = 3, .sealed = true, .segments = notice_seg } },
+                .{ .assistant_turn = .{ .id = 4, .segments = reply_seg } },
+            };
+            const rendered = try renderEntriesToBytes(alloc, &entries, 80, .{});
+            defer alloc.free(rendered);
+            try std.testing.expect(std.mem.find(u8, rendered, "\n\n\n  ↻ Restarted the answer") == null);
+            try std.testing.expect(std.mem.find(u8, rendered, "\n\n  ↻ Restarted the answer\n\n  Replacement.") != null);
+        }
+    }
 }

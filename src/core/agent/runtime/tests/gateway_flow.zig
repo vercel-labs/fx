@@ -9951,6 +9951,78 @@ test "processQueuedPrompt enables Gateway automatic caching across model familie
     }
 }
 
+test "processQueuedPrompt places subagent_context unmarked after BP2" {
+    const alloc = std.testing.allocator;
+    const subagent_ctx = "<subagent_role>\nworker\n</subagent_role>\n\n<subagent_instructions>\nbe brief\n</subagent_instructions>";
+    const cases = [_]struct { model: []const u8, markers: ?[]const u8, single_system: bool }{
+        .{ .model = "anthropic/claude-sonnet-4.6", .markers = "anthropic", .single_system = false },
+        .{ .model = "openai/gpt-5.6-luna", .markers = "openai", .single_system = false },
+        .{ .model = "alibaba/qwen3.8-max", .markers = null, .single_system = true },
+    };
+    for (cases) |case| {
+        const completions = [_]FakeCompletion{.{ .content = "Done" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.static_context_text = "static project context";
+        hooks.runtime_context_text = "runtime context tail";
+        var fixture = PromptFixture{};
+        var config = fixture.config();
+        config.subagent_context = subagent_ctx;
+        var job = fixture.job();
+        job.model = @constCast(case.model);
+        try runFakePrompt(&gateway, &hooks, config, job);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[0], .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        if (case.single_system) {
+            var system_count: usize = 0;
+            var system_content: []const u8 = "";
+            for (prompt) |entry| {
+                try std.testing.expect(entry.object.get("providerOptions") == null);
+                if (std.mem.eql(u8, entry.object.get("role").?.string, "system")) {
+                    system_count += 1;
+                    system_content = entry.object.get("content").?.string;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), system_count);
+            var cursor: usize = 0;
+            for ([_][]const u8{ "system", "static project context", subagent_ctx, "runtime context tail" }) |needle| {
+                const found = std.mem.findPos(u8, system_content, cursor, needle) orelse return error.TestUnexpectedResult;
+                cursor = found + needle.len;
+            }
+        } else {
+            var marked_indices: std.ArrayList(usize) = .empty;
+            defer marked_indices.deinit(alloc);
+            var subagent_index: ?usize = null;
+            var runtime_index: ?usize = null;
+            for (prompt, 0..) |entry, idx| {
+                if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+                const content = entry.object.get("content").?.string;
+                if (entry.object.get("providerOptions")) |entry_options| {
+                    try std.testing.expect(entry_options.object.get(case.markers.?) != null);
+                    try marked_indices.append(alloc, idx);
+                }
+                if (std.mem.eql(u8, content, subagent_ctx)) {
+                    try std.testing.expect(entry.object.get("providerOptions") == null);
+                    subagent_index = idx;
+                } else if (std.mem.find(u8, content, "runtime context tail") != null) {
+                    runtime_index = idx;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), marked_indices.items.len);
+            try std.testing.expectEqualStrings("system", prompt[marked_indices.items[0]].object.get("content").?.string);
+            try std.testing.expect(std.mem.find(u8, prompt[marked_indices.items[1]].object.get("content").?.string, "static project context") != null);
+            const bp2 = marked_indices.items[1];
+            try std.testing.expectEqual(bp2 + 1, subagent_index.?);
+            try std.testing.expect(subagent_index.? < runtime_index.?);
+        }
+    }
+}
+
 test "processQueuedPrompt places transient overlay before history and current prompt" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "No" }};

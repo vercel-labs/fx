@@ -2921,28 +2921,24 @@ describe("MCP login", () => {
         profile.mcp.other = { type: "http", url: upstream.url, startup_timeout_ms: 5_000 };
         writeFileSync(profilePath, JSON.stringify(profile));
       }
-      let hold: { arrived: Promise<void>; release: () => void } | null = null;
-      try {
-        const report = await traceOfSignIn(root, async (session) => {
-          await session.waitForText("fixture needs login · /mcp", 15_000);
-          await session.sendText("/mcp remove fixture");
-          await session.waitForText("Removed fixture from ~/.fx/mcp.json.", 10_000);
-          await session.waitForComposer(10_000);
-          // A remove ends the record of a drop, so another fx writes it after the remove.
-          writeDropRecord(root);
-          hold = auth!.holdNextServerRequest('"jsonrpc"');
-          await session.sendText(`/mcp add --no-login fixture ${auth!.url}`);
-          await session.waitForText("Added fixture to ~/.fx/mcp.json.", 10_000);
-          // The server got its first request, and hasn't answered it.
-          await hold.arrived;
-          await session.waitForComposer(10_000);
-        });
-        expect(signInEvents(report).filter((event) => event.server === "fixture")[0]?.reason).toBe("no_login");
-        expect(problemOf(report)?.reason).toBe("refresh_refused");
-        expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
-      } finally {
-        (hold as { release: () => void } | null)?.release();
-      }
+      const report = await traceOfSignIn(root, async (session) => {
+        await session.waitForText("fixture needs login · /mcp", 15_000);
+        await session.sendText("/mcp remove fixture");
+        await session.waitForText("Removed fixture from ~/.fx/mcp.json.", 10_000);
+        await session.waitForComposer(10_000);
+        // A remove ends the record of a drop, so another fx writes it after the remove.
+        writeDropRecord(root);
+        const before = auth!.requests.length;
+        await session.sendText(`/mcp add --no-login fixture ${auth!.url}`);
+        await session.waitForText("Added fixture to ~/.fx/mcp.json.", 10_000);
+        await session.waitForText("fixture needs login · renewal refused · /mcp", 15_000);
+        await session.waitForComposer(10_000);
+        // The drop record marks the server as needing login, so prefetch does not ask it.
+        expect(auth!.requests.length).toBe(before);
+      });
+      expect(signInEvents(report).filter((event) => event.server === "fixture")[0]?.reason).toBe("no_login");
+      expect(problemOf(report)?.reason).toBe("refresh_refused");
+      expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
     }, 90_000);
   }
 
@@ -4487,11 +4483,11 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(1);
     await tui.waitForComposer(5_000);
     await tui.sendText("/mcp list");
-    await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
-    await tui.sendText("/mcp show fixture");
-    const pane = await tui.waitForText(/status +ready/, 15_000);
+    const listPane = await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
     // The shell took that login and never signed in itself.
-    expect(pane).toContain("Signed in to fixture.");
+    expect(listPane).toContain("Signed in to fixture.");
+    await tui.sendText("/mcp show fixture");
+    await tui.waitForText(/status +ready/, 15_000);
     expect(auth.tokenExchanges).toBe(1);
   }, 60_000);
 

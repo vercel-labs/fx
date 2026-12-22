@@ -223,6 +223,8 @@ const outside_turn_settings = [_]OutsideSetting{
     .{ .field = "notification_max", .reason = "a terminal preference" },
     .{ .field = "experimental_hooks", .reason = "a host service: the user hooks runtime" },
     .{ .field = "theme_monitor_enabled", .reason = "a terminal preference" },
+    .{ .field = "theme_background_probe_asked", .reason = "a terminal launch probe flag" },
+    .{ .field = "theme_background_probe_write_uncertain", .reason = "a terminal launch probe flag" },
     .{ .field = "theme", .reason = "a terminal preference" },
     .{ .field = "personal_shortcuts", .reason = "a terminal preference" },
     .{ .field = "theme_source", .reason = "a terminal preference" },
@@ -1273,6 +1275,14 @@ pub const WorkerRuntime = struct {
     /// request; the request's recovery reads and clears it
     /// (`RequestRecovery.model_pick_flag`).
     recovery_model_picked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set while the worker's active request recovery waits for a sign-in
+    /// (`pushEvent` `.route_recovery_status`), and cleared when the wait ends
+    /// or `requestRecoveryContinue` / `requestRecoverySignInClosed` /
+    /// `requestRecoveryEnd` / `markBeganWork` answers it. Checked by
+    /// `agentWaitsForSignIn` and `drainEvents` so a sign-in that finishes
+    /// before a hidden instance's `.need_user` event drains still continues
+    /// that instance and never opens a second sign-in.
+    recovery_sign_in_waiting: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set when the person answers a request that waits for them, and
     /// cleared when the main loop shows the worker's next recovery status, so
     /// a provider switch never reads an old wait on the status row while the
@@ -1957,6 +1967,7 @@ pub const WorkerRuntime = struct {
         // Do not queue a second answer while a root missing-model pick is being consumed.
         if (self.missingModelPickPendingLocked()) return;
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
     }
@@ -1982,6 +1993,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_sign_in_closed.store(true, .seq_cst);
     }
 
@@ -1990,6 +2002,7 @@ pub const WorkerRuntime = struct {
     /// was built for the old provider and never resends there. A request
     /// that is not waiting ignores it.
     pub fn requestRecoveryEnd(self: *WorkerRuntime) void {
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_end_requested.store(true, .seq_cst);
     }
 
@@ -2000,7 +2013,16 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.began_work = true;
+        self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
+    }
+
+    pub fn setRecoverySignInWaiting(self: *WorkerRuntime, waiting: bool) void {
+        self.recovery_sign_in_waiting.store(waiting, .seq_cst);
+    }
+
+    pub fn recoverySignInWaiting(self: *const WorkerRuntime) bool {
+        return self.recovery_sign_in_waiting.load(.seq_cst);
     }
 
     /// Whether the person answered a request that waited for them, and the
@@ -6016,6 +6038,29 @@ test "an answer to a waiting request stays unread until the next recovery status
     // A picker's retry marks the turn as going on, as Enter does.
     runtime.markBeganWork();
     try std.testing.expect(runtime.recoveryAnswerUnread());
+}
+
+test "recoverySignInWaiting tracks a sign-in wait and clears on any recovery answer" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    try std.testing.expect(runtime.recoverySignInWaiting());
+    runtime.requestRecoveryContinue();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.requestRecoverySignInClosed();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.requestRecoveryEnd();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
+
+    runtime.setRecoverySignInWaiting(true);
+    runtime.markBeganWork();
+    try std.testing.expect(!runtime.recoverySignInWaiting());
 }
 
 test "a copied tool start keeps whether its arguments read" {

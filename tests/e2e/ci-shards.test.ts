@@ -365,9 +365,9 @@ describe("macOS platform E2E list", () => {
   // On macOS CI the steps before the tests took 51 to 105 s and the native SDK
   // addon step 232 to 303 s. The pull request run plans the platform list;
   // the scheduled full run plans every root file.
-  for (const { workflowFile, onlyList } of [
-    { workflowFile: "macos.yml", onlyList: ["--only", "macos-platform-tests.json"] },
-    { workflowFile: "macos-e2e.yml", onlyList: [] as string[] },
+  for (const { workflowFile, jobName, onlyList } of [
+    { workflowFile: "pr.yml", jobName: "macos-e2e", onlyList: ["--only", "macos-platform-tests.json"] },
+    { workflowFile: "nightly.yml", jobName: "macos-e2e", onlyList: [] as string[] },
   ]) {
     test(`every macOS shard in ${workflowFile} fits its time limit with one retry of its biggest file`, () => {
       const setupSeconds = 150;
@@ -376,16 +376,14 @@ describe("macOS platform E2E list", () => {
       const workflow = Bun.YAML.parse(
         readFileSync(join(import.meta.dir, "..", "..", ".github", "workflows", workflowFile), "utf8"),
       ) as {
-        jobs: {
-          e2e: {
-            "runs-on": string;
-            "timeout-minutes": number;
-            steps: Array<{ name?: string; run?: string }>;
-            strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
-          };
-        };
+        jobs: Record<string, {
+          "runs-on": string;
+          "timeout-minutes": number;
+          steps: Array<{ name?: string; run?: string }>;
+          strategy: { matrix: { shard: Array<{ index: number; label: string; native_sdk?: boolean }> } };
+        }>;
       };
-      const job = workflow.jobs.e2e;
+      const job = workflow.jobs[jobName]!;
       expect(job["runs-on"]).toBe("macos-15");
       const shards = job.strategy.matrix.shard;
       expect(shards.map((shard) => shard.index)).toEqual(shards.map((_, index) => index));
@@ -702,7 +700,7 @@ describe("parts of a split E2E file", () => {
   // its FX_E2E_PART is FAIL_ALWAYS, or is FAIL_ONCE on its first run.
   function runFiles(
     args: string[],
-    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string; LINK_TO?: string; LINK_DIR?: string },
+    env: { FX_E2E_PART?: string; FAIL_ONCE?: string; FAIL_ALWAYS?: string; TMUX?: string; TMUX_PANE?: string; LINK_TO?: string; LINK_DIR?: string; FX_E2E_NO_RETRY?: string },
   ) {
     const root = mkdtempSync(join(tmpdir(), "fx-ci-run-files-"));
     try {
@@ -731,6 +729,7 @@ describe("parts of a split E2E file", () => {
           `}`,
           `appendFileSync(${JSON.stringify(seenPath)}, JSON.stringify(part) + "\\n");`,
           `appendFileSync(${JSON.stringify(tmuxSeenPath)}, JSON.stringify(process.env.TMUX ?? null) + "\\n");`,
+          `if (process.env.FX_E2E_NO_RETRY !== undefined) throw new Error("the retry choice reached the test");`,
           `test("probe", () => {`,
           `  if (part !== null && part === process.env.FAIL_ALWAYS) throw new Error("fails every run");`,
           `  if (part !== null && part === process.env.FAIL_ONCE && !existsSync(${JSON.stringify(failedOnce)})) {`,
@@ -752,6 +751,7 @@ describe("parts of a split E2E file", () => {
         TMUX_PANE: env.TMUX_PANE,
         LINK_TO: env.LINK_TO,
         LINK_DIR: env.LINK_DIR,
+        FX_E2E_NO_RETRY: env.FX_E2E_NO_RETRY,
       };
       for (const key of Object.keys(childEnv)) if (childEnv[key] === undefined) delete childEnv[key];
       const result = Bun.spawnSync({
@@ -795,6 +795,14 @@ describe("parts of a split E2E file", () => {
     const broken = runFiles(["probe.test.ts#1/2", "probe.test.ts#2/2", "probe.test.ts"], { FAIL_ALWAYS: "2/2" });
     expect(broken.exitCode).toBe(1);
     expect(broken.seen).toEqual(["1/2", "2/2", "2/2", null]);
+  }, 60_000);
+
+  test("ci-run-files.sh with FX_E2E_NO_RETRY=1 fails a unit that fails once, with no retry", () => {
+    const run = runFiles(["probe.test.ts#1/2", "probe.test.ts#2/2"], { FAIL_ONCE: "1/2", FX_E2E_NO_RETRY: "1" });
+    expect(run.exitCode).toBe(1);
+    expect(run.seen).toEqual(["1/2", "2/2"]);
+    expect(run.stdout).toContain("E2E unit failed, and FX_E2E_NO_RETRY=1 allows no retry: probe.test.ts#1/2\n");
+    expect(run.stdout).not.toContain("Retrying");
   }, 60_000);
 
   // Run from a developer's tmux pane, ci-run-files.sh inherits TMUX, which

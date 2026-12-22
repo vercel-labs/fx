@@ -73,6 +73,7 @@ const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
 const subagent_domain = @import("../core/subagent/domain.zig");
 const subagent_execution = @import("../core/subagent/execution.zig");
 const subagent_model_contract = @import("../core/subagent/model_contract.zig");
+const subagent_tool_host = @import("../core/subagent/tool_host.zig");
 const gateway_model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -5877,7 +5878,7 @@ const AcpUnansweredApprovalCheck = struct {
     root_user_intent_context: []const u8,
     advertised_dynamic_tool_names: []const []const u8,
 
-    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!?[]const u8 {
+    fn check(raw: *anyopaque, arena: Allocator, agent: []const u8, call: ToolCall) anyerror!subagent_tool_host.ApprovalVerdict {
         const self: *AcpUnansweredApprovalCheck = @ptrCast(@alignCast(raw));
         var copy = std.heap.ArenaAllocator.init(self.ctx.alloc);
         defer copy.deinit();
@@ -12157,15 +12158,15 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                         .root_user_intent_context = "run the action",
                         .advertised_dynamic_tool_names = dynamic_names,
                     };
-                    const denied = try AcpUnansweredApprovalCheck.check(&check_ctx, arena, "worker", case.call);
-                    try std.testing.expect(denied == null);
+                    const verdict = try AcpUnansweredApprovalCheck.check(&check_ctx, arena, "worker", case.call);
+                    try std.testing.expect(verdict == .allow);
                 },
                 .approve => {
                     var tool_ctx = try ctx.toolContext(arena);
                     tool_ctx.advertised_dynamic_tool_names = dynamic_names;
                     tool_ctx.root_user_intent_context = "run the action";
-                    const denied = try tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, "worker", case.call);
-                    try std.testing.expect(denied == null);
+                    const verdict = try tool_runtime.checkSubagentApprovalCall(tool_ctx, arena, "worker", case.call);
+                    try std.testing.expect(verdict == .allow);
                 },
                 .direct, .toolbox_nested => {
                     const turn_call: ToolCall = if (mode == .direct)

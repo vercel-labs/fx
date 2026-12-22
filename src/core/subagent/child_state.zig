@@ -2474,7 +2474,10 @@ test "a work without the admission fields writes its spawn line as before" {
 
 /// What the profile of folded child `entry` set when it started, from its
 /// newest spawn line, in `alloc`. Null when the line has none, which is a
-/// child from before it was saved or one whose profile did not fit. A block fx
+/// child from before it was saved or one whose profile did not fit. A block
+/// from the retired `mod` source returns `error.InvalidState` so the child is
+/// left out instead of dropping its saved restrictions and reloading a
+/// same-named profile from another source (R4.2, R4.3). Any other block fx
 /// would not have written, or one with no profile named beside it, is not
 /// believed: the child has none, reads its profile by name again, and a trace
 /// line says so. `scratch` holds only the parse.
@@ -2482,6 +2485,10 @@ fn savedStartedWith(alloc: Allocator, scratch: Allocator, entry: session_adapter
     const spawn = entry.spawn_data orelse return null;
     switch (try started_with_mod.read(scratch, spawn)) {
         .none => return null,
+        .retired => {
+            debug_trace.logf("subagent", "saved profile retired child={s} profile={s} reason=retired_source", .{ entry.id, profile orelse "" });
+            return error.InvalidState;
+        },
         .invalid => {
             debug_trace.logf("subagent", "saved profile ignored child={s} profile={s} reason=unreadable", .{ entry.id, profile orelse "" });
             return null;
@@ -4495,6 +4502,40 @@ test "a spawn line saves what the profile set only when there is something to sa
         .seq = 1,
     };
     try std.testing.expectError(error.InvalidState, childFromFolded(alloc, repeated));
+
+    // A block from the retired `mod` source fails closed so a resumed child
+    // never drops its saved restrictions and reloads a same-named workspace
+    // profile; sibling children stay in the registry and it goes to `unread`.
+    const retired_mod: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0003"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, "{\"agent\":\"r\",\"fingerprint\":\"" ++ fingerprint ++ "\",\"profile\":\"r\",\"started_with\":{\"v\":1,\"from\":\"mod\",\"mod\":\"alpha\",\"tools\":[\"read_file\"]}}"),
+        .finish_data = null,
+        .seq = 1,
+    };
+    const sibling: session_adapter.Child = .{
+        .id = try arena.dupe(u8, "1786460757753-0004"),
+        .work_id = try arena.dupe(u8, "work"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = try arena.dupe(u8, saved),
+        .finish_data = null,
+        .seq = 2,
+    };
+    try std.testing.expectError(error.InvalidState, childFromFolded(alloc, retired_mod));
+    var unread: std.ArrayList(Unread) = .empty;
+    defer {
+        for (unread.items) |child| child.deinit(alloc);
+        unread.deinit(alloc);
+    }
+    var reg = try registryFromChildren(alloc, "parent", &.{ retired_mod, sibling }, &unread);
+    defer reg.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), reg.children.len);
+    try std.testing.expectEqualStrings(sibling.id, reg.children[0].id);
+    try std.testing.expectEqual(@as(usize, 1), unread.items.len);
+    try std.testing.expectEqualStrings(retired_mod.id, unread.items[0].id);
 
     // A block over its budget is left out of the line, not cut.
     var long: [40][]const u8 = undefined;
