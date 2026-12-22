@@ -63,6 +63,7 @@ from scripts.pgso.model import (
     read_text,
     write_text,
 )
+from scripts.pgso.runner import PipelineCancelled
 from scripts.zig_imports import display, show_error
 
 MAX_SMALL_CALLEE_INSNS = 150
@@ -905,7 +906,7 @@ def main(argv: list[str] | None = None) -> int:
             write_text(args.output, renamed_text, "renamed profile text")
         else:
             raise RuntimeError(f"unsupported command: {args.command}")
-    except Exception as error:
+    except (Exception, PipelineCancelled) as error:
         show_error("ir_cold_pre_minsize", error)
         return 1
     print(json.dumps(result, sort_keys=True))

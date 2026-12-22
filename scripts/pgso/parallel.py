@@ -48,6 +48,8 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso.runner import (
+    PipelineCancelled,
+    await_future,
     cancellation_guard,
     emit_progress,
     entry_text,
@@ -55,6 +57,7 @@ from scripts.pgso.runner import (
     run_checked,
     show,
     show_result,
+    wait_futures,
 )
 from scripts.pgso.toolchain import Toolchain
 from scripts.zig_imports import display
@@ -1079,7 +1082,7 @@ def _run_parallel_shards(
                 while tasks and not failures and len(jobs) < pool_size:
                     row, index, count = tasks.pop()
                     jobs[pool.submit(run_job, row, index, count)] = (row, count)
-                done, _ = concurrent.futures.wait(jobs, return_when=concurrent.futures.FIRST_COMPLETED)
+                done, _ = wait_futures(jobs, return_when=concurrent.futures.FIRST_COMPLETED)
                 for future in done:
                     row, count = jobs.pop(future)
                     shard_id = str(row["id"])
@@ -1542,7 +1545,7 @@ def _qualify(arguments: argparse.Namespace, output_dir: pathlib.Path) -> pathlib
             if driver is not None:
                 stage = "native-tests"
                 _set_stage(output_dir, stage)
-                driver_path, driver_seconds = driver.result()
+                driver_path, driver_seconds = await_future(driver)
         timings["driver_seconds"] = driver_seconds
 
         stage = "training"
@@ -1884,7 +1887,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary_path = run_parallel_qualification(arguments)
             show_result(f"{summary_path}\n")
             return 0
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         show(sys.stderr, f"Parallel PGSO failed: {entry_text(error_with_notes(error))}\n")
         return 1
 
