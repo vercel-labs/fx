@@ -20663,3 +20663,185 @@ test "reply finish: long reply append skips scrolled-off shadow feeds and keeps 
     }
     try expectGridContains(&h, "Line 1199");
 }
+
+fn driveMeasuredResizeStep(
+    h: *Harness,
+    input: *InputRuntime,
+    approval: *approval_prompt.ApprovalPrompt,
+    cols: u16,
+    rows: u16,
+    footer_rows: u16,
+    history_row_delta: i32,
+) !void {
+    const new_layout = layoutFor(cols, rows, footer_rows);
+    try h.vt.resize(cols, rows);
+    h.shell.pending_resize_observation = .{
+        .layout = new_layout,
+        .apply_after_ms = 0,
+        .expected_row = null,
+        .result = .{ .measured = history_row_delta },
+        .phase = .live,
+    };
+    h.shell.resize_history_row_delta = history_row_delta;
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, new_layout, false);
+    h.frame_redraw = true;
+    try renderTestFooter(h, input, approval, &h.frame_redraw);
+    try h.flush();
+    const light_commit = shell_runtime.pendingResizeFrameCommit(&h.shell, true);
+    shell_runtime.acknowledgeResizeFrameCommit(&h.shell, light_commit);
+
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, new_layout, true);
+    if (h.shell.render_requests.pendingReasonCount() > 0 or h.shell.terminal_reset_pending) {
+        h.frame_redraw = true;
+        try renderTestFooter(h, input, approval, &h.frame_redraw);
+        try h.flush();
+    }
+    const settle_commit = shell_runtime.pendingResizeFrameCommit(&h.shell, true);
+    shell_runtime.acknowledgeResizeFrameCommit(&h.shell, settle_commit);
+}
+
+test "settled height-only shrink and grow with measured cursor probe keep scrollback without ESC[3J replay" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    for (0..60) |i| {
+        try body.print(alloc, "HEIGHT_ROW_{d:0>3}: short stable transcript content.\n", .{i});
+    }
+    try h.shell.writeTranscript(alloc, &h.metrics, body.items, true);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    while (h.shell.transcriptHistoryCatchupPending()) {
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+    }
+
+    // Shrink height only (80x24 -> 80x20, delta=0 as in tmux when cursor fits).
+    const before_shrink = try h.file.length(io_mod.getIo());
+    try driveMeasuredResizeStep(&h, &input, &approval, 80, 20, 4, 0);
+    const shrink_bytes = try readEmittedSince(&h, before_shrink);
+    defer alloc.free(shrink_bytes);
+    try std.testing.expect(std.mem.find(u8, shrink_bytes, "\x1b[3J") == null);
+    try std.testing.expect(shell_runtime.resizeLifecycleIdle(&h.shell));
+    try expectGridContains(&h, "HEIGHT_ROW_059");
+
+    // Grow height only back (80x20 -> 80x24, delta=-4 as in tmux pulling 4 rows).
+    const before_grow = try h.file.length(io_mod.getIo());
+    try driveMeasuredResizeStep(&h, &input, &approval, 80, 24, 4, -4);
+    const grow_bytes = try readEmittedSince(&h, before_grow);
+    defer alloc.free(grow_bytes);
+    try std.testing.expect(std.mem.find(u8, grow_bytes, "\x1b[3J") == null);
+    try std.testing.expect(shell_runtime.resizeLifecycleIdle(&h.shell));
+    try expectGridContains(&h, "HEIGHT_ROW_059");
+}
+
+test "settled small width resize with no rewrapped scrollback skips ESC[3J replay, while wrapping width resize resets" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 24, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    for (0..60) |i| {
+        try body.print(alloc, "WIDTH_ROW_{d:0>3}: width fifty-five chars line content ok.\n", .{i});
+    }
+    try h.shell.writeTranscript(alloc, &h.metrics, body.items, true);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    while (h.shell.transcriptHistoryCatchupPending()) {
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+    }
+
+    // 2-col shrink (80 -> 78) with 1 status-bar wrap push (delta=+1): every
+    // scrollback line is < 78 cols so no scrollback row rewraps -> no ESC[3J].
+    const before_2col = try h.file.length(io_mod.getIo());
+    try driveMeasuredResizeStep(&h, &input, &approval, 78, 24, 4, 1);
+    try driveMeasuredResizeStep(&h, &input, &approval, 80, 24, 4, 0);
+    const bytes_2col = try readEmittedSince(&h, before_2col);
+    defer alloc.free(bytes_2col);
+    try std.testing.expect(std.mem.find(u8, bytes_2col, "\x1b[3J") == null);
+    try std.testing.expect(shell_runtime.resizeLifecycleIdle(&h.shell));
+
+    // Narrow shrink (80 -> 40): 55-col scrollback lines DO rewrap -> ESC[3J] reset IS required.
+    const before_narrow = try h.file.length(io_mod.getIo());
+    try driveMeasuredResizeStep(&h, &input, &approval, 40, 24, 4, 0);
+    const bytes_narrow = try readEmittedSince(&h, before_narrow);
+    defer alloc.free(bytes_narrow);
+    try std.testing.expect(std.mem.find(u8, bytes_narrow, "\x1b[3J") != null);
+    try std.testing.expect(shell_runtime.resizeLifecycleIdle(&h.shell));
+}
+
+test "mid-stream wide resize live frame does not duplicate heading already in scrollback" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 20, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    const initial =
+        "# [M01] Streaming Markdown Architecture Overview\n\n" ++
+        "This reply exercises headings, lists, links, and scrollback while streaming.\n\n" ++
+        "## [M02] Core Components & Links\n\n" ++
+        "- [M03] Line three wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M04] Line four wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M05] Line five wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M06] Line six wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M07] Line seven wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M08] Line eight wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M09] Line nine wraps past sixty columns at narrow width so scrollback grows.\n" ++
+        "- [M10] Line ten wraps past sixty columns at narrow width so scrollback grows.\n";
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, initial);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    while (h.shell.transcriptHistoryCatchupPending()) {
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+    }
+
+    // Confirm [M01] scrolled off the 60x20 screen into scrollback (>= 6 rows),
+    // while at 80x24 the whole reply unwraps into <= 20 body rows (natural offset 0).
+    try std.testing.expect(h.shell.transcriptCommitDiagnostic().history_visual_offset >= 6);
+    try expectGridNotContains(&h, "[M01]");
+
+    // Widen 60x20 -> 80x24 mid-stream (pulling 4 rows back: delta=-4, so >=2 rows
+    // including [M01] remain in scrollback!). Live frame must not repaint [M01] on screen.
+    _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "- [M11] Live chunk arriving during widen.");
+    const wide = layoutFor(80, 24, 4);
+    try h.vt.resize(80, 24);
+    h.shell.pending_resize_observation = .{
+        .layout = wide,
+        .apply_after_ms = 0,
+        .expected_row = null,
+        .result = .{ .measured = -4 },
+        .phase = .live,
+    };
+    h.shell.resize_history_row_delta = -4;
+    try shell_runtime.applyResizeWithLayout(&h.shell, &h.metrics, wide, false);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    try expectGridNotContains(&h, "[M01]");
+}
