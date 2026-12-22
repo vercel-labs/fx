@@ -257,6 +257,10 @@
 #   refuse-first  main's stop refuses the request before it cancels
 #                 the subagent's turn, as fx did before, so the
 #                 subagent can save the call as refused              StopSavesCancelled
+#   reload-cancel-first
+#                 ACP reload cancels the prompt and denies pending
+#                 approvals before interruptApprovalWaits stops the
+#                 waiting children                                   ReloadStopsWaiting
 #
 # No trace driver runs fx along it yet. The inline tests "a stop cancels the
 # child's turn before it refuses the request the child waits on" and "a close
@@ -392,6 +396,7 @@ ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
 ParentApproval parent-approval-mutation-acp-no-ask temporal
 ParentApproval parent-approval-mutation-refuse-first StopSavesCancelled
+ParentApproval parent-approval-mutation-reload-cancel-first ReloadStopsWaiting
 QuestionRoute question-route -
 QuestionRoute question-route-deep -
 QuestionRoute question-route-today NoChildAsksUser
