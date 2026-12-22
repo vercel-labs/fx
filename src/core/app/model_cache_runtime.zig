@@ -1669,7 +1669,6 @@ pub const Runtime = struct {
             self.fetch = null;
             fetch.next = ended;
             ended = fetch;
-            self.completion_pending = true;
         };
         var link = &self.retired_fetches;
         while (link.*) |fetch| {
@@ -3732,8 +3731,6 @@ test "model menu snapshot construction cleans every allocation failure" {
 test "model cache completion hydrates an open menu and reports once" {
     var fixture = try test_gateway_client.TestModelCatalogFixture.initPrivate();
     defer fixture.deinit();
-    try fixture.start();
-    try std.testing.expect(fixture.waitForAcceptStart(5000));
 
     const models_url = try std.testing.allocator.print(
         "http://127.0.0.1:{d}/v1/models",
@@ -3748,6 +3745,11 @@ test "model cache completion hydrates an open menu and reports once" {
     runtime.startWarmup(test_builtin_gateway.model_catalog_provider, authenticatedCatalogAccess("test-key", "team_123"), .activity);
     try runtime.openMenu();
     try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
+
+    // Start accepting only after the menu is open in `.loading`, so the
+    // loopback fetch cannot finish before `openMenu()` runs on a loaded host.
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
 
     var changed = false;
     var remaining_ms: u64 = 5000;
@@ -3768,6 +3770,63 @@ test "model cache completion hydrates an open menu and reports once" {
     try std.testing.expect(!runtime.menu.active);
     try std.testing.expectEqual(ModelCacheState.idle, runtime.state);
     if (fixture.failure()) |err| return err;
+}
+
+test "reaping a finished fetch after pollLoadTransition already consumed completion reports once" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+
+    const Gate = struct {
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        published: bool = false,
+        allow_done: bool = false,
+
+        fn run(rt: *Runtime, fetch: *Fetch, gate: *@This()) void {
+            const zio = io_mod.getIo();
+            defer fetch.done.store(true, .release);
+            const catalog = testCatalogIds(rt.alloc, &.{"openai/model-a"}) catch unreachable;
+            _ = rt.completeFetch(fetch.generation, .{ .loaded = .{
+                .catalog = catalog,
+                .provenance = .{ .access = model_catalog.AccessMetadata.init(.{ .public_only = .no_credential }) },
+            } });
+            gate.mutex.lockUncancelable(zio);
+            gate.published = true;
+            gate.cond.broadcast(zio);
+            while (!gate.allow_done) gate.cond.waitUncancelable(zio, &gate.mutex);
+            gate.mutex.unlock(zio);
+        }
+    };
+
+    var gate: Gate = .{};
+    const fetch = try alloc.create(Fetch);
+    fetch.* = .{ .generation = 1, .first_load = true };
+    runtime.state = .loading;
+    runtime.fetch_in_flight = true;
+    runtime.fetch_generation = 1;
+    runtime.fetch = fetch;
+    try runtime.openMenu();
+    try std.testing.expectEqual(ModelMenuLoadState.loading, runtime.menu.load_state);
+
+    fetch.future = try io.concurrent(Gate.run, .{ &runtime, fetch, &gate });
+    gate.mutex.lockUncancelable(io);
+    while (!gate.published) gate.cond.waitUncancelable(io, &gate.mutex);
+    gate.mutex.unlock(io);
+
+    // First poll consumes the completion while the fetch task has not yet stored `fetch.done = true`.
+    try std.testing.expect(try runtime.pollLoadTransition(""));
+    try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
+
+    // Once the fetch task finishes and sets `fetch.done = true`, reaping it must not re-report completion.
+    gate.mutex.lockUncancelable(io);
+    gate.allow_done = true;
+    gate.cond.broadcast(io);
+    gate.mutex.unlock(io);
+    while (!fetch.done.load(.acquire)) std.Thread.yield() catch {};
+    try std.testing.expect(!(try runtime.pollLoadTransition("")));
+    try std.testing.expect(runtime.fetch == null);
 }
 
 test "provider changes discard public catalog fallback without changing ordinary reset" {
