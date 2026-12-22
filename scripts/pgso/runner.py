@@ -39,6 +39,9 @@ SINK_WAIT_SECONDS = 30.0
 # handler only records it and wakes nothing that the wait watches.
 SINK_SIGNAL_RECHECK_SECONDS = 0.05
 MAX_CAPTURED_OUTPUT_CHARS = 1024 * 1024
+# Capture limit for commands whose full output legitimately exceeds 1 MiB, such
+# as whole-program symbol tables, linker gc logs, and stale profile probes.
+LARGE_OUTPUT_CHARS = 256 * 1024 * 1024
 INHERITED_ENVIRONMENT_KEYS = (
     "LANG",
     "LC_ALL",

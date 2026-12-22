@@ -61,7 +61,14 @@ from scripts.pgso.model import (
     write_text_replacing,
 )
 from scripts.pgso import outliner_suffix
-from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_build_steps, run_checked
+from scripts.pgso.runner import (
+    LARGE_OUTPUT_CHARS,
+    PipelineCancelled,
+    emit_progress,
+    hermetic_environment,
+    run_build_steps,
+    run_checked,
+)
 from scripts.pgso.toolchain import (
     DEFAULT_TARGET,
     IR_COLD_PRE_MINSIZE_SCRIPT,
@@ -2892,7 +2899,13 @@ def apply_profile(
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "profile-use.json",
+        max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if getattr(profile_use, "stderr_truncated", False):
+        raise PgsoError(
+            f"profile use stderr exceeded the {LARGE_OUTPUT_CHARS} character capture limit "
+            f"({profile_use.stderr_total_chars} characters)"
+        )
     (stderr_check or check_profile_use_stderr)(profile_use.stderr)
     _require_nonempty_file(
         paths.profile_use_base_bitcode,
