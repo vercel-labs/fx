@@ -3328,9 +3328,31 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn handleSemanticCtrlD(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            if (exitModelPickerShortcutIfActive(app, agent, "ctrl_d")) return;
+            const search_empty = app.input_runtime.edit_state.input.items.len == 0;
+            if (exitModelPickerShortcutIfActive(app, agent, "ctrl_d")) {
+                // Closing `/model` from an empty search with an empty composer
+                // draft exits on the same Ctrl+D press, matching Ctrl+D in the
+                // composer with an empty draft (UI-7.1). A restored non-empty
+                // draft or active stream stays open.
+                if (search_empty and
+                    app.input_runtime.edit_state.input.items.len == 0 and
+                    !agent.stream.active)
+                {
+                    app_agents_runtime.Runtime(App).decideExit(app, agent);
+                }
+                return;
+            }
             if (composer_menus.top(app, agent)) |surface| {
-                if (ctrlDSurface(app, agent, surface)) return;
+                if (ctrlDSurface(app, agent, surface)) {
+                    if (surface == .model and
+                        search_empty and
+                        app.input_runtime.edit_state.input.items.len == 0 and
+                        !agent.stream.active)
+                    {
+                        app_agents_runtime.Runtime(App).decideExit(app, agent);
+                    }
+                    return;
+                }
             }
             if (app.input_runtime.edit_state.input.items.len > 0) {
                 try routeComposerShortcutAction(app, agent, .delete_forward, max_input_len);
@@ -30861,5 +30883,52 @@ test "DEC mode 5522 paste events disable on decision and auth surfaces, nest wit
         monitor.clearDecisionFence();
         monitor.query_state = .idle;
         try std.testing.expect(!Runtime(RoutingFakeApp).strictControlStringWindowActiveWithTmux(&app, app.agent(), "/tmp/tmux,1,0"));
+    }
+}
+
+test "Ctrl+D from an open /model menu exits in one press when draft is empty and preserves a non-empty draft" {
+    const alloc = std.testing.allocator;
+    const Rt = Runtime(RoutingFakeApp);
+    const Menus = composer_menu.Menus(RoutingFakeApp);
+
+    // 1. /model opened over an empty draft: single Ctrl+D closes /model and exits.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.setDraftAsideForQueryMenu();
+        try openRoutingComposerMenu(&app, .model);
+        try std.testing.expect(Menus.isOpen(&app, app.agent(), .model));
+
+        try feedRoutingBytes(&app, "\x04");
+        try std.testing.expect(!Menus.isOpen(&app, app.agent(), .model));
+        try std.testing.expect(app.should_exit);
+    }
+
+    // 2. /model opened over a non-empty draft: single Ctrl+D closes /model and restores draft without exiting.
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try feedRoutingBytes(&app, "keep me");
+        app.input_runtime.setDraftAsideForQueryMenu();
+        try openRoutingComposerMenu(&app, .model);
+        try std.testing.expect(Menus.isOpen(&app, app.agent(), .model));
+
+        try feedRoutingBytes(&app, "\x04");
+        try std.testing.expect(!Menus.isOpen(&app, app.agent(), .model));
+        try std.testing.expect(!app.should_exit);
+        try std.testing.expectEqualStrings("keep me", app.input_runtime.edit_state.input.items);
+    }
+
+    // 3. /model opened while streaming: Ctrl+D closes /model and does not exit (streaming Ctrl+D unchanged).
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+        app.input_runtime.setDraftAsideForQueryMenu();
+        try openRoutingComposerMenu(&app, .model);
+        try feedRoutingBytes(&app, "\x04");
+        try std.testing.expect(!Menus.isOpen(&app, app.agent(), .model));
+        try std.testing.expect(!app.should_exit);
+        _ = Rt;
     }
 }

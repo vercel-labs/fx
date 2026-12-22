@@ -78,6 +78,114 @@ var cut_restore: []const u8 = abnormal_exit_restore;
 /// Set once the exit gave the terminal back, so neither a cut nor a close
 /// signal during the exit restores it a second time.
 var terminal_given_back: std.atomic.Value(bool) = .init(false);
+/// Encoded primary-screen erase target for an async-signal-safe abnormal exit
+/// (`SIGTERM`, `SIGHUP`, exit cut):
+/// - `0`: no erase (alt screen, no frame yet, or unanchored resize)
+/// - `0x0000_0000 | row`: absolute primary row (`ESC[{row};1H ESC[J`)
+/// - `0x8000_0000 | up`: provisional relative cursor up (`ESC[{up}A\r ESC[J`, or `\r ESC[J` when `up == 0`)
+/// - `0x4000_0000 | down`: provisional relative cursor down (`ESC[{down}B\r ESC[J`)
+var abnormal_cleanup_target: std.atomic.Value(u32) = .init(0);
+const abnormal_cleanup_rel_up_bit: u32 = 0x8000_0000;
+const abnormal_cleanup_rel_down_bit: u32 = 0x4000_0000;
+
+/// Records the current primary-screen shutdown cleanup target for signal-driven
+/// exits (`SIGTERM`/`SIGHUP`), or clears it to 0 when an alternate screen or
+/// unanchored resize is active (UI-7.1, R1.8).
+pub fn notePrimaryCleanupRow(shell: *const TranscriptRuntime, alternate_screen_active: bool) void {
+    if (alternate_screen_active or
+        (!shell.has_committed_frame and !shell.footer_viewport.has_frame))
+    {
+        abnormal_cleanup_target.store(0, .release);
+        return;
+    }
+    if (comptime builtin.target.os.tag != .wasi) {
+        if (shell.provisional_launch) |state| {
+            if (state.band_rows > 0 and primaryScreenGeometryValid(shell)) {
+                const target_rel: u16 = shutdownCleanupRow(shell) -| 1;
+                const encoded: u32 = if (state.cursor_rel_row >= target_rel)
+                    abnormal_cleanup_rel_up_bit | @as(u32, state.cursor_rel_row - target_rel)
+                else
+                    abnormal_cleanup_rel_down_bit | @as(u32, target_rel - state.cursor_rel_row);
+                abnormal_cleanup_target.store(encoded, .release);
+                return;
+            }
+            abnormal_cleanup_target.store(0, .release);
+            return;
+        }
+    }
+    if (!primaryScreenCleanupAnchorValid(shell)) {
+        abnormal_cleanup_target.store(0, .release);
+        return;
+    }
+    abnormal_cleanup_target.store(@as(u32, shutdownCleanupRow(shell)), .release);
+}
+
+fn appendAsciiDecimal(buf: []u8, len: *usize, value: u16) void {
+    var digits: [5]u8 = undefined;
+    var dlen: usize = 0;
+    var n: u16 = value;
+    while (n > 0) : (n /= 10) {
+        digits[dlen] = @intCast('0' + (n % 10));
+        dlen += 1;
+    }
+    while (dlen > 0) {
+        dlen -= 1;
+        buf[len.*] = digits[dlen];
+        len.* += 1;
+    }
+}
+
+/// Async-signal-safe erase from `abnormal_cleanup_target` to end of screen
+/// using only stack bytes and `write(2)`.
+fn writeAbnormalCleanupErase() void {
+    const encoded = abnormal_cleanup_target.load(.acquire);
+    if (encoded == 0) return;
+    var buf: [24]u8 = undefined;
+    var len: usize = 0;
+    if ((encoded & abnormal_cleanup_rel_up_bit) != 0) {
+        const up: u16 = @intCast(encoded & 0xffff);
+        if (up > 0) {
+            buf[len] = 0x1b;
+            len += 1;
+            buf[len] = '[';
+            len += 1;
+            appendAsciiDecimal(&buf, &len, up);
+            buf[len] = 'A';
+            len += 1;
+        }
+        for ("\r\x1b[J") |b| {
+            buf[len] = b;
+            len += 1;
+        }
+    } else if ((encoded & abnormal_cleanup_rel_down_bit) != 0) {
+        const down: u16 = @intCast(encoded & 0xffff);
+        if (down > 0) {
+            buf[len] = 0x1b;
+            len += 1;
+            buf[len] = '[';
+            len += 1;
+            appendAsciiDecimal(&buf, &len, down);
+            buf[len] = 'B';
+            len += 1;
+        }
+        for ("\r\x1b[J") |b| {
+            buf[len] = b;
+            len += 1;
+        }
+    } else {
+        const row: u16 = @intCast(encoded & 0xffff);
+        buf[len] = 0x1b;
+        len += 1;
+        buf[len] = '[';
+        len += 1;
+        appendAsciiDecimal(&buf, &len, row);
+        for (";1H\x1b[J") |b| {
+            buf[len] = b;
+            len += 1;
+        }
+    }
+    writeExitScreen(buf[0..len]);
+}
 
 /// What an exit leaves of fx's program status records in the terminal.
 pub const ExitRecords = enum {
@@ -159,6 +267,7 @@ fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.S
     // exit finds it: the restore again would move the shell's cursor.
     if (!terminal_given_back.load(.acquire)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
+        writeAbnormalCleanupErase();
         // Signal context cannot recover from a failed async-signal-safe write.
         _ = std.c.write(
             std.posix.STDOUT_FILENO,
@@ -635,6 +744,7 @@ pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.
 fn exitCutFinish(cause: closer.ExitCut) u8 {
     if (!terminal_given_back.load(.acquire)) {
         restoreFoundTty(std.posix.STDIN_FILENO);
+        writeAbnormalCleanupErase();
         // Nothing is left to tell when this write fails.
         writeExitScreen(cut_restore);
         // The signal's own handler then leaves the terminal as it is.
@@ -666,6 +776,7 @@ fn exitCutFinish(cause: closer.ExitCut) u8 {
 /// close handler: a Ctrl+C from here ends fx at once by the signal
 /// (`closer.handler`, `tests/tla/tui_close/TuiClose.tla` KeyExit).
 pub fn uninstallAbnormalExitHandlers() void {
+    abnormal_cleanup_target.store(0, .release);
     if (!shell_runtime.supports_resize_signal) return;
     if (!close_handlers_installed) return;
     // fx ends next. A close signal that came first ends it instead, after its
@@ -1981,6 +2092,7 @@ fn enterAlternateScreen(
     metrics: *Metrics,
     owner: shell_runtime.AlternateScreenOwner,
 ) !void {
+    abnormal_cleanup_target.store(0, .release);
     if (terminal.alternate_screen_owner == owner) return;
     if (terminal.alternate_screen_owner != .none) return error.AlternateScreenAlreadyOwned;
     const kitty_keyboard = io_mod.getenv("TMUX") == null;
@@ -2184,10 +2296,29 @@ pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
 }
 
 fn shutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
-    const row = if (shell.footer_viewport.has_frame)
+    var row = if (shell.footer_viewport.has_frame)
         shell.footer_viewport.geometry.top
     else
         shell.cursor_row;
+
+    if (shell.footer_viewport.has_frame) {
+        // Erase any transient activity spinner (`• Generating`, `• Running`,
+        // `• Thinking`, `• Working`), transient tool-activity row, and
+        // mid-line streaming fragment above the footer so exit shows only
+        // completed conversation plus the final resume state (UI-7.1, R1.8).
+        if (shell.footer_viewport.geometry.activity_row) |act_row| {
+            if (act_row > 0) row = @min(row, act_row);
+        }
+        if (shell.committed_frame_layout.activity_row) |act_row| {
+            if (act_row > 0) row = @min(row, act_row);
+        }
+        if (shell.committed_frame_layout.tool_activity_row) |tool_row| {
+            if (tool_row > 0) row = @min(row, tool_row);
+        }
+        if (shell.incompleteStreamingLineStartRow()) |partial_row| {
+            row = @min(row, partial_row);
+        }
+    }
 
     const floor = @max(@as(u16, 1), shell.owned_top_row);
     const clamped = @max(floor, row);
@@ -2212,6 +2343,57 @@ test "minimal layout is safe for shutdown fallback" {
     try std.testing.expectEqual(@as(u16, 1), layout.rows);
     try std.testing.expectEqual(@as(u16, 1), layout.cols);
     try std.testing.expectEqual(@as(u16, 1), layout.input_row);
+}
+
+test "shutdownCleanupRow erases stale activity rows and incomplete streaming lines while keeping completed transcript" {
+    const alloc = std.testing.allocator;
+    var shell = TranscriptRuntime{
+        .layout = .{
+            .rows = 26,
+            .cols = 80,
+            .content_bottom = 20,
+            .divider_top_row = 22,
+            .input_row = 23,
+            .divider_bottom_row = 24,
+            .hint_row = 25,
+        },
+        .owned_top_row = 1,
+        .has_committed_frame = true,
+    };
+    defer shell.deinit(alloc);
+    shell.footer_viewport.has_frame = true;
+    shell.footer_viewport.geometry.top = 22;
+
+    // 1. Idle frame with no activity row: erases from footer top (row 22).
+    try std.testing.expectEqual(@as(u16, 22), shutdownCleanupRow(&shell));
+
+    // 2. Active spinner row above footer: erases from activity_row (row 20).
+    shell.footer_viewport.geometry.activity_row = 20;
+    try std.testing.expectEqual(@as(u16, 20), shutdownCleanupRow(&shell));
+
+    // 3. Transient tool-activity row above activity_row: erases from tool row (row 18).
+    shell.committed_frame_layout.tool_activity_row = 18;
+    try std.testing.expectEqual(@as(u16, 18), shutdownCleanupRow(&shell));
+    shell.committed_frame_layout.tool_activity_row = null;
+
+    // 4. Open streaming assistant entry with an incomplete trailing line: erases that half line (row 17) too.
+    var metrics = Metrics{};
+    _ = try shell.streamAssistantChunk(alloc, &metrics, "complete line 1\nhalf written line");
+    shell.notebook.transcript_release = shell.notebook.transcript_release.with_assistant_tail_writable(true);
+    shell.last_visible_transcript_last_row = 17;
+    try std.testing.expectEqual(@as(u16, 17), shutdownCleanupRow(&shell));
+
+    // 5. Same assistant entry once completed (not streaming): keeps row 17 and erases only from activity_row / footer top.
+    shell.notebook.transcript_release = shell.notebook.transcript_release.with_assistant_tail_writable(false);
+    shell.footer_viewport.geometry.activity_row = null;
+    try std.testing.expectEqual(@as(u16, 22), shutdownCleanupRow(&shell));
+
+    // 6. notePrimaryCleanupRow updates atomic abnormal_cleanup_target on primary and clears it on alt screen.
+    shell.footer_viewport.geometry.activity_row = 20;
+    notePrimaryCleanupRow(&shell, false);
+    try std.testing.expectEqual(@as(u32, 20), abnormal_cleanup_target.load(.acquire));
+    notePrimaryCleanupRow(&shell, true);
+    try std.testing.expectEqual(@as(u32, 0), abnormal_cleanup_target.load(.acquire));
 }
 
 test "lifecycle terminal writer updates bytes metrics and shadow" {

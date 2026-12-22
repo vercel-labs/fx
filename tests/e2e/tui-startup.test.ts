@@ -2591,3 +2591,116 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
     TIMEOUT,
   );
 });
+
+describe.skipIf(SKIP_TMUX)("tui: exit cleanup and /model Ctrl+D", () => {
+  test(
+    "/exit while a reply streams leaves no stale Generating row or half-written line",
+    async () => {
+      const home = createIsolatedTestHome();
+      const encoder = new TextEncoder();
+      let closeStream: (() => void) | null = null;
+      const gateway = startDynamicFakeGateway(() => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const sendChunk = (delta: string) => {
+              const payload = JSON.stringify({
+                type: "text-delta",
+                id: "answer_1",
+                delta,
+              });
+              controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+            };
+            sendChunk("streamed complete line 01\nstreamed complete line 02\n");
+            sendChunk("half written fragment 99");
+            closeStream = () => {
+              try { controller.close(); } catch {}
+            };
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+        });
+      });
+
+      try {
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)}; printf 'FX_EXITED\\n'; sleep 30`,
+          width: 90,
+          height: 26,
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("stream please");
+        await session.waitForText("half written fragment 99", 10_000);
+        await session.sendText("/exit");
+        const finalPane = await session.waitForText("FX_EXITED", 10_000);
+        expect(finalPane).toContain("streamed complete line 02");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).not.toContain("Generating");
+        expect(finalPane).not.toContain("half written fragment 99");
+      } finally {
+        closeStream?.();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+D from an open /model menu with an empty draft exits in one press",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ok"));
+      try {
+        session = await TmuxSession.create({
+          width: 90,
+          height: 26,
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("/model");
+        await session.waitForText(FAKE_GATEWAY_MODEL, 10_000);
+        await session.sendKeys("C-d");
+        expect(await session.waitForSessionEnd(8_000)).toBe(true);
+        expect(session.recordedExitStatus()).toBe(0);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+});
