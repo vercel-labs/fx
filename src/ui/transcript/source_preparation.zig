@@ -2609,11 +2609,22 @@ fn buildLineIndex(
             if (scan_from < bytes.len) try starts.append(alloc, scan_from);
         }
     }
-    if (starts.items.len == 0) try starts.append(alloc, 0);
+    if (starts.items.len == 0) {
+        if (bytes.len >= 512) {
+            try starts.ensureTotalCapacity(alloc, bytes.len / 48 + 16);
+        }
+        try starts.append(alloc, 0);
+    }
     var index = scan_from;
-    while (index < bytes.len) : (index += 1) {
-        try build_checkpoint.tick(checkpoint);
-        if (bytes[index] == '\n' and index + 1 < bytes.len) try starts.append(alloc, index + 1);
+    while (index < bytes.len) {
+        if (std.mem.findScalarPos(u8, bytes, index, '\n')) |nl| {
+            try build_checkpoint.consume(checkpoint, nl - index + 1);
+            if (nl + 1 < bytes.len) try starts.append(alloc, nl + 1);
+            index = nl + 1;
+        } else {
+            try build_checkpoint.consume(checkpoint, bytes.len - index);
+            break;
+        }
     }
     try visual_rows.ensureTotalCapacity(alloc, starts.items.len);
     if (cached) |lines| {
