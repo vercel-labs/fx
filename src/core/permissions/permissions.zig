@@ -420,7 +420,7 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     // not name the file a target resolves to through a symlink, so the write
     // would pass. Any other failure, such as no parent that exists, compares
     // the folder as written.
-    const resolved_folder = pathing.resolveAbsoluteCreateTargetPath(arena, folder) catch |err| switch (err) {
+    const resolved_folder = control_file_targets.resolveStored(arena, folder) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => folder,
     };
@@ -428,7 +428,7 @@ fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
     if (name_fold.eql(target, resolved)) return true;
     // A trust file fx cannot resolve, such as behind a folder it may not search, could be any file:
     // `control_file_targets.classify` makes every target `unchecked` then, so the change needs the person.
-    const resolved_file = pathing.resolveAbsoluteCreateTargetPath(arena, trust_path) catch |err| switch (err) {
+    const resolved_file = control_file_targets.resolveStored(arena, trust_path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -465,7 +465,7 @@ fn controlRootPlace(alloc: std.mem.Allocator, target: []const u8) !ControlRootPl
     const root = control_root_buf[0..control_root_len];
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const resolved = pathing.resolveAbsoluteCreateTargetPath(arena_state.allocator(), root) catch |err| resolved: {
+    const resolved = control_file_targets.resolveStored(arena_state.allocator(), root) catch |err| resolved: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         // No folder can be there, so the controller reads nothing there either; the root as written still counts.
         if (pathing.nothingCanBeThere(err)) break :resolved root;
@@ -474,6 +474,21 @@ fn controlRootPlace(alloc: std.mem.Allocator, target: []const u8) !ControlRootPl
     const trimmed = std.mem.trimEnd(u8, resolved, "/");
     if (name_fold.eql(target, trimmed) or name_fold.isInside(trimmed, target)) return .inside;
     return .outside;
+}
+
+/// The kind of control file that needs more from the person, of two spellings of one target.
+fn stricterControlFile(a: file_mutation_contract.ControlFile, b: file_mutation_contract.ControlFile) file_mutation_contract.ControlFile {
+    const rank = struct {
+        fn of(kind: file_mutation_contract.ControlFile) u2 {
+            return switch (kind) {
+                .none => 0,
+                .settings => 1,
+                .unchecked => 2,
+                .person_only => 3,
+            };
+        }
+    }.of;
+    return if (rank(b) > rank(a)) b else a;
 }
 
 pub fn prepareFileMutationTargets(
@@ -505,20 +520,32 @@ pub fn prepareFileMutationTargets(
         return .{ .target_resolution_failure = .invalid_path };
     }
 
+    // The target's folder as the file system stores it, when the agent wrote another spelling of it, so a firmlink
+    // or another Unicode form of a folder name cannot hide a control file. fx's own paths resolve the same way.
+    var stored_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer stored_arena_state.deinit();
+    const stored = try control_file_targets.storedSpelling(stored_arena_state.allocator(), bounded.canonical_target_path);
+
     // Every file tool admits its target here, before any permission mode, so full access is checked too.
-    if (try namesHooksTrustFile(alloc, bounded.canonical_target_path)) {
+    if (try namesHooksTrustFile(alloc, bounded.canonical_target_path) or
+        (if (stored) |path| try namesHooksTrustFile(alloc, path) else false))
+    {
         return .{ .target_resolution_failure = .hooks_trust_file };
     }
-    switch (try controlRootPlace(alloc, bounded.canonical_target_path)) {
-        .outside => {},
-        .inside => return .{ .target_resolution_failure = .control_dir },
-        .unchecked => return .{ .target_resolution_failure = .control_dir_unchecked },
+    const root_place = try controlRootPlace(alloc, bounded.canonical_target_path);
+    const stored_root_place: ControlRootPlace = if (stored) |path| try controlRootPlace(alloc, path) else .outside;
+    if (root_place == .inside or stored_root_place == .inside) return .{ .target_resolution_failure = .control_dir };
+    if (root_place == .unchecked or stored_root_place == .unchecked) {
+        return .{ .target_resolution_failure = .control_dir_unchecked };
     }
     // Checked here for the same reason: a control file asks the person in every mode (`tool_admission.zig`). The path
     // as the agent wrote it counts too, before its symlinks resolve, since it resolved once already above.
     var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const written = pathing.fileTargetWrittenPath(workspace_root, input.path(), &written_path_scratch) catch null;
-    const control_file = try control_file_targets.classify(alloc, workspace_root, written, bounded.canonical_target_path);
+    const control_file = stricterControlFile(
+        try control_file_targets.classify(alloc, workspace_root, written, bounded.canonical_target_path),
+        if (stored) |path| try control_file_targets.classify(alloc, workspace_root, null, path) else .none,
+    );
     const component_count = bounded.relative_components.len;
     const traversal_count = component_count - 1;
     const worst_case_item_count = @max(component_count, 2);
@@ -609,8 +636,16 @@ pub fn evaluatePreparedFileMutationTargetsInScope(
         .write => "write_file",
         .edit => "edit_file",
     };
+    var stored_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer stored_arena_state.deinit();
+    var stored_scratch: [file_mutation_contract.max_file_target_components + 1]?[]const u8 = undefined;
+    const stored_paths = stored_scratch[0..drafts.len];
+    for (drafts, stored_paths) |draft, *stored| {
+        stored.* = try control_file_targets.storedSpelling(stored_arena_state.allocator(), resolved.canonical_target_path[0..draft.path_end]);
+    }
     const prompt_required = switch (decideFileTargetPolicy(
         resolved.canonical_target_path,
+        stored_paths,
         workspace_root,
         tool_name,
         rules,
@@ -869,8 +904,13 @@ fn assembleFileTargetDrafts(
     return item_count;
 }
 
+/// `stored_paths` holds, for each of `drafts`, its path with its folder as the file system stores it, when the agent
+/// wrote another spelling (`control_file_targets.storedSpelling`): a deny or ask rule that names it decides that
+/// target too, the stricter one wins, and an allow rule that names only that spelling never approves it, as
+/// `evaluatePathRuleset` keeps allow exact.
 fn decideFileTargetPolicy(
     canonical_target_path: []const u8,
+    stored_paths: []const ?[]const u8,
     workspace_root: []const u8,
     tool_name: []const u8,
     rules: types.PermissionRuleSet,
@@ -882,6 +922,10 @@ fn decideFileTargetPolicy(
     for (drafts, 0..) |*draft, index| {
         const target_path = canonical_target_path[0..draft.path_end];
         draft.rule = fileTargetRuleDecision(rules, workspace_root, tool_name, target_path);
+        if (stored_paths[index]) |stored| {
+            const stored_rule = fileTargetRuleDecision(rules, workspace_root, tool_name, stored);
+            if (stored_rule == .ask or stored_rule == .deny) draft.rule = stricterRuleDecision(draft.rule, stored_rule) orelse draft.rule;
+        }
         draft.session_grant_allowed =
             sessionGrantAllowed(session_grants, tool_name, target_path) or
             sessionGrantAllowed(local_grants, tool_name, target_path);
@@ -1464,6 +1508,247 @@ test "fx's control files are marked as file-mutation targets, missing or not, an
             return err;
         };
     }
+}
+
+/// Whether `a` and `b` name one folder, so a test can skip on a file system that keeps them apart.
+fn testSameFolder(a: []const u8, b: []const u8) bool {
+    const first = pathing.pathIdentity(a) catch return false;
+    const second = pathing.pathIdentity(b) catch return false;
+    return std.meta.eql(first, second);
+}
+
+test "a control file named through another spelling of its folder is still a control file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx/monitors");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "ctl");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{}" });
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    // On macOS the data volume's folders also open by their firmlinked path.
+    const alias = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", top });
+    defer alloc.free(alias);
+    if (!testSameFolder(top, alias)) return error.SkipZigTest;
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home" });
+    defer alloc.free(home);
+    const workspace = try std.Io.Dir.path.join(alloc, &.{ top, "workspace" });
+    defer alloc.free(workspace);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    const control_root = try std.Io.Dir.path.join(alloc, &.{ top, "ctl" });
+    defer alloc.free(control_root);
+    try protectControlRoot(control_root);
+    defer control_root_len = 0;
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const Refused = file_mutation_contract.FileTargetResolutionFailure;
+    for ([_]struct { rest: []const u8, refused: Refused }{
+        .{ .rest = "/home/.fx/hooks-trust.json", .refused = .hooks_trust_file },
+        .{ .rest = "/ctl/notes.txt", .refused = .control_dir },
+    }) |case| {
+        const path = try std.mem.print(&path_buf, "{s}{s}", .{ alias, case.rest });
+        switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
+            .target_resolution_failure => |failure| std.testing.expectEqual(case.refused, failure) catch |err| {
+                std.debug.print("path {s}\n", .{path});
+                return err;
+            },
+            .prepared => |value| {
+                var prepared = value;
+                prepared.deinit(alloc);
+                std.debug.print("prepared {s}\n", .{path});
+                return error.TestExpectedRefusal;
+            },
+        }
+    }
+    for ([_]struct { rest: []const u8, control: file_mutation_contract.ControlFile }{
+        .{ .rest = "/home/.fx/mcp.json", .control = .person_only },
+        .{ .rest = "/home/.fx/monitors/new.json", .control = .person_only },
+        .{ .rest = "/home/.fx/settings.json", .control = .settings },
+        .{ .rest = "/home/.fx/notes.txt", .control = .none },
+    }) |case| {
+        const path = try std.mem.print(&path_buf, "{s}{s}", .{ alias, case.rest });
+        var prepared = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(path))) {
+            .target_resolution_failure => return error.TestUnexpectedResult,
+            .prepared => |value| value,
+        };
+        defer prepared.deinit(alloc);
+        std.testing.expectEqual(case.control, prepared.control_file) catch |err| {
+            std.debug.print("path {s}\n", .{path});
+            return err;
+        };
+    }
+    // The person's own skills and global rules still go to the reviewer in auto mode.
+    const skill = try std.mem.print(&path_buf, "{s}/home/.fx/skills/new/SKILL.md", .{alias});
+    try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, skill));
+}
+
+test "a symlinked guidance file's destination named in another Unicode form still guides the agent" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    // The dotfiles folder is made with its accent as one letter (NFC), and the link names it with a separate one.
+    try tmp.dir.createDirPath(io, "dotfiles/Caf\u{E9}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dotfiles/Caf\u{E9}/AGENTS.md", .data = "rules\n" });
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const nfc = try std.Io.Dir.path.join(alloc, &.{ top, "dotfiles/Caf\u{E9}" });
+    defer alloc.free(nfc);
+    const nfd = try std.Io.Dir.path.join(alloc, &.{ top, "dotfiles/Cafe\u{301}" });
+    defer alloc.free(nfd);
+    if (!testSameFolder(nfc, nfd)) return error.SkipZigTest;
+    const destination = try std.Io.Dir.path.join(alloc, &.{ nfd, "AGENTS.md" });
+    defer alloc.free(destination);
+    try tmp.dir.symLink(io, destination, "home/.fx/AGENTS.md", .{});
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // An edit of the file the link leads to, named as the link names it, changes the person's global rules.
+    try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, destination));
+    const nfc_destination = try std.Io.Dir.path.join(alloc, &.{ nfc, "AGENTS.md" });
+    defer alloc.free(nfc_destination);
+    try std.testing.expect(try control_file_targets.guidesAgent(alloc, null, nfc_destination));
+    const beside = try std.Io.Dir.path.join(alloc, &.{ nfd, "notes.md" });
+    defer alloc.free(beside);
+    try std.testing.expect(!try control_file_targets.guidesAgent(alloc, null, beside));
+}
+
+test "a FIFO where a control file goes does not hold up a file tool's check" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace/.fx");
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home" });
+    defer alloc.free(home);
+    const workspace = try std.Io.Dir.path.join(alloc, &.{ top, "workspace" });
+    defer alloc.free(workspace);
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // Nothing ever opens these to write, so opening one to read would wait for good.
+    for ([_][]const u8{ "workspace/.fx/hooks.json", "home/.fx/mcp.json" }) |rest| {
+        const fifo = try std.mem.printSentinel(&path_buf, "{s}/{s}", .{ top, rest }, 0);
+        if (fifo_c.mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
+    }
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // The check finishes, and the project's hooks file is still a control file. On a system with no firmlinks, such
+    // as Linux, fx opens no folder here, so this guards the check's other opens.
+    for ([_]struct { target: []const u8, control: file_mutation_contract.ControlFile }{
+        .{ .target = "notes.md", .control = .none },
+        .{ .target = ".fx/hooks.json", .control = .person_only },
+    }) |case| {
+        var prepared = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(case.target))) {
+            .target_resolution_failure => |failure| {
+                std.debug.print("target {s} refused: {s}\n", .{ case.target, @tagName(failure) });
+                return error.TestUnexpectedResult;
+            },
+            .prepared => |value| value,
+        };
+        defer prepared.deinit(alloc);
+        try std.testing.expectEqual(case.control, prepared.control_file);
+    }
+}
+
+test "a deny path rule holds for a target named through another spelling of the workspace, and an allow does not widen" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/secrets");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const alias = try std.mem.concat(alloc, u8, &.{ "/System/Volumes/Data", workspace });
+    defer alloc.free(alias);
+    if (!testSameFolder(workspace, alias)) return error.SkipZigTest;
+    const target = try std.mem.concat(alloc, u8, &.{ alias, "/secrets/key.txt" });
+    defer alloc.free(target);
+
+    var deny = [_]types.PermissionRule{.{ .permission = @constCast("edit"), .pattern = @constCast("secrets/**"), .action = .deny }};
+    switch (try evaluateFileMutationTargets(arena, workspace, testWriteMutationInput(target), .yolo, .{ .rules = &deny }, &.{}, &.{})) {
+        .policy_denied => {},
+        else => return error.TestExpectedPolicyDenied,
+    }
+    // A deny for a folder the write creates holds too.
+    var folder_deny = [_]types.PermissionRule{.{ .permission = @constCast("edit"), .pattern = @constCast("secrets/*"), .action = .deny }};
+    const nested = try std.mem.concat(alloc, u8, &.{ alias, "/secrets/new/key.txt" });
+    defer alloc.free(nested);
+    switch (try evaluateFileMutationTargets(arena, workspace, testWriteMutationInput(nested), .yolo, .{ .rules = &folder_deny }, &.{}, &.{})) {
+        .policy_denied => {},
+        else => return error.TestExpectedPolicyDenied,
+    }
+    // An allow rule names only the path as written; the other spelling still asks.
+    var allow = [_]types.PermissionRule{.{ .permission = @constCast("edit"), .pattern = @constCast("secrets/**"), .action = .allow }};
+    switch (try evaluateFileMutationTargets(arena, workspace, testWriteMutationInput(target), .ask, .{ .rules = &allow }, &.{}, &.{})) {
+        .evaluated => |evaluated| try std.testing.expect(evaluated.prompt_required),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "a control file under a folder named in another Unicode form is still a control file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The home folder is made with its accent as one letter (NFC) and named with a separate accent (NFD).
+    try tmp.dir.createDirPath(io, "Jos\u{E9}/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "Jos\u{E9}" });
+    defer alloc.free(home);
+    const other_form = try std.Io.Dir.path.join(alloc, &.{ top, "Jose\u{301}" });
+    defer alloc.free(other_form);
+    if (!testSameFolder(home, other_form)) return error.SkipZigTest;
+    const workspace = try std.Io.Dir.path.join(alloc, &.{ top, "workspace" });
+    defer alloc.free(workspace);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const trust = try std.mem.print(&path_buf, "{s}/.fx/hooks-trust.json", .{other_form});
+    switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(trust))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file, failure),
+        .prepared => |value| {
+            var prepared = value;
+            prepared.deinit(alloc);
+            return error.TestExpectedRefusal;
+        },
+    }
+    const mcp = try std.mem.print(&path_buf, "{s}/.fx/mcp.json", .{other_form});
+    var prepared = switch (try prepareFileMutationTargets(alloc, workspace, testWriteMutationInput(mcp))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqual(file_mutation_contract.ControlFile.person_only, prepared.control_file);
 }
 
 test "no file tool writes inside the control dir, and a file beside it is written" {
@@ -2695,6 +2980,8 @@ fn displayPathTarget(alloc: std.mem.Allocator, workspace_root: []const u8, targe
 }
 
 /// Rules match this text, so out of memory is returned, as in `displayPathTarget`.
+/// The shown folder is written as `commandTarget` writes it, so a folder whose
+/// name holds `::` stays apart from the command.
 fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, target_path: []const u8) ![]u8 {
     const parts = commandTargetParts(target_path) orelse return alloc.dupe(u8, target_path);
     const cwd = try commandTargetCwd(alloc, parts.written_cwd);
@@ -2709,7 +2996,7 @@ fn displayCommandTarget(alloc: std.mem.Allocator, workspace_root: []const u8, ta
         alloc.dupe(u8, cwd));
     defer alloc.free(display_cwd);
 
-    return alloc.print("{s}::{s}", .{ display_cwd, command });
+    return commandTarget(alloc, display_cwd, command);
 }
 
 fn ownedRuleSet(alloc: std.mem.Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
@@ -3178,6 +3465,22 @@ test "command cwd and grep accept explicit external paths" {
     try std.testing.expectEqualStrings(shared, search_target);
     const external_search_target = try permissionTargetForCallInScope(arena_state.allocator(), removed_scope, search_call, .path_optional_existing);
     try std.testing.expectEqualStrings(shared, external_search_target);
+}
+
+test "displayTargetForPolicy keeps a command apart from a folder whose name holds the target separator" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "/tmp/workspace/x::npm test", "/tmp/other::npm test", "/tmp/workspace/50%3A" }) |cwd| {
+        const target = try commandTarget(alloc, cwd, "touch build.log");
+        defer alloc.free(target);
+        const shown = try displayTargetForPolicy(alloc, "/tmp/workspace", target, .command_cwd);
+        defer alloc.free(shown);
+        const parts = commandTargetParts(shown) orelse return error.TestExpectedCommandTarget;
+        try std.testing.expectEqualStrings("touch build.log", parts.identity);
+        const shown_cwd = try commandTargetCwd(alloc, parts.written_cwd);
+        defer alloc.free(shown_cwd);
+        const expected_cwd = if (std.mem.startsWith(u8, cwd, "/tmp/workspace/")) cwd["/tmp/workspace/".len..] else cwd;
+        try std.testing.expectEqualStrings(expected_cwd, shown_cwd);
+    }
 }
 
 test "displayTargetForPolicy renders workspace-relative paths and command cwd" {

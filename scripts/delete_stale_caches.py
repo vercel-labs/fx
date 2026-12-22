@@ -1,10 +1,10 @@
 """Deletes main's Actions cache entries under one key prefix that no job has
 read for more than a limit, MAX_AGE unless --max-age-hours says otherwise.
 
-binary-size.yml saves each main commit's binaries under a key that ends in the
-commit, and a pull request restores only its base commit's entry, almost
-always within an hour. zig-cache-prune.yml deletes the Zig cache entries of
-build files that main no longer has, which only pull requests on an older base
+pr.yml (`binary-size`) and nightly.yml (`binary-size-macos-build`) save each
+main commit's binaries under a key that ends in the commit, and a pull request
+restores only its base commit's entry, almost always within an hour.
+maintenance.yml (`prune`) deletes the Zig cache entries of build files that main no longer has, which only pull requests on an older base
 read. Old entries are seldom read again but fill the repository's cache quota,
 and eviction then removes the entries read longest ago, which can be main's
 current Zig caches.

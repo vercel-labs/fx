@@ -9,7 +9,7 @@
 #   scripts/sdk-model-check.sh --list-shards   prints "<shard><tab><command>" lines
 #
 # Each entry is "<part>|<shard>|<command>". The four parts hold about the same
-# time of driver runs for ci.yml; the ten shards hold 4 to 5 minutes each for
+# time of driver runs for nightly.yml; the ten shards hold 4 to 5 minutes each for
 # pr.yml, measured on CI. Needs TLA2TOOLS_JAR, Java, Bun, and the SDK build in
 # zig-out.
 set -euo pipefail

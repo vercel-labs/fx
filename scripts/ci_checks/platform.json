@@ -147,7 +147,7 @@
       "measure": {
         "e2e": "tests/e2e/macos-platform-tests.json"
       },
-      "why": "macOS arm64 unit tests, build, platform E2E shards, and Keychain store lock driver (replaces macos.yml and macos-label.yml)."
+      "why": "macOS arm64 unit tests, build, platform E2E shards, and Keychain store lock driver."
     },
     "macos-sdk-native": {
       "covers": [
@@ -171,14 +171,11 @@
         ]
       },
       "seconds": 60,
-      "why": "macOS arm64 native libfx Node-API addon build and load test (replaces the sdk_native branch of macos.yml)."
+      "why": "macOS arm64 native libfx Node-API addon build and load test."
     },
     "tsan": {
       "covers": [
         "src/tsan_mremap.zig"
-      ],
-      "own": [
-        ".github/workflows/tsan.yml"
       ],
       "labels": [
         "ci:tsan"
@@ -186,7 +183,7 @@
       "jobs": [
         "tsan"
       ],
-      "why": "ThreadSanitizer unit tests when the TSan runtime or workflow changes, or when requested with ci:tsan (replaces the PR part of tsan.yml)."
+      "why": "ThreadSanitizer unit tests when the TSan runtime or workflow changes, or when requested with ci:tsan."
     },
     "fuzz-debug-search": {
       "own": [
@@ -204,7 +201,7 @@
       "jobs": [
         "fuzz-debug-search"
       ],
-      "why": "Short Debug fuzz search verifying LLVM coverage instrumentation when fuzz setup changes (replaces fuzz-debug-search.yml)."
+      "why": "Short Debug fuzz search verifying LLVM coverage instrumentation when fuzz setup changes."
     },
     "fuzz": {
       "covers": [
@@ -417,7 +414,7 @@
         "fuzz-plan",
         "fuzz-search"
       ],
-      "why": "PR fuzz search: runs 1 round for each changed decoder target selected by fuzz:<target>, or all targets when fuzzing setup changes (replaces the PR part of fuzz.yml)."
+      "why": "PR fuzz search: runs 1 round for each changed decoder target selected by fuzz:<target>, or all targets when fuzzing setup changes."
     },
     "pgso-stale": {
       "covers": [
@@ -439,7 +436,7 @@
       "jobs": [
         "pgso-stale-linux-arm64"
       ],
-      "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change (replaces the PR part of pgso-stale-linux-arm64.yml)."
+      "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change."
     },
     "fuzz:acp_command_output_utf8": {
       "covers": [
