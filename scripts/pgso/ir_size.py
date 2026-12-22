@@ -3608,6 +3608,63 @@ def _is_valid_handler_fn(llvm: Llvm, fn, allowed_params: tuple[int, ...]) -> boo
     return llvm.CountParams(fn) in allowed_params
 
 
+def _gep_const_byte_offset(llvm: Llvm, td, gep) -> int | None:
+    """Constant byte displacement of a single GEP instruction or ConstantExpr,
+    or None when any index is dynamic or a stepped type is unsupported."""
+    ty = llvm.GEPSourceType(gep)
+    n_ops = llvm.NumOperands(gep)
+    if n_ops < 2:
+        return 0
+    off = 0
+    for idx_i in range(1, n_ops):
+        idx_v = llvm.GetOperand(gep, idx_i)
+        if not llvm.IsAConstantInt(idx_v):
+            return None
+        idx = int(llvm.ConstSExt(idx_v))
+        if idx_i == 1:
+            off += idx * int(llvm.ABISize(td, ty))
+        else:
+            tk = llvm.TypeKind(ty)
+            if tk == STRUCT:
+                if idx < 0 or idx >= llvm.CountStructElems(ty):
+                    return None
+                off += int(llvm.OffsetOfElement(td, ty, idx))
+                ty = llvm.StructElemType(ty, idx)
+            elif tk == ARRAY:
+                elem = llvm.ElementType(ty)
+                off += idx * int(llvm.ABISize(td, elem))
+                ty = elem
+            else:
+                return None
+    return off
+
+
+def _resolve_ptr_base_and_offset(llvm: Llvm, td, val) -> tuple[object, int | None]:
+    """Strips GEPs and pointer casts while accumulating constant byte offsets.
+    Returns `(base, None)` when any GEP step along the chain uses a dynamic index."""
+    seen: set[int] = set()
+    offset: int | None = 0
+    while val and val not in seen:
+        seen.add(val)
+        if llvm.IsAGEPInst(val):
+            step = _gep_const_byte_offset(llvm, td, val)
+            offset = None if (offset is None or step is None) else offset + step
+            val = llvm.GetOperand(val, 0)
+        elif llvm.IsAConstantExpr(val) and llvm.NumOperands(val) >= 1:
+            op = llvm.ConstOpcode(val)
+            if op == GET_ELEMENT_PTR:
+                step = _gep_const_byte_offset(llvm, td, val)
+                offset = None if (offset is None or step is None) else offset + step
+            elif op not in CASTS:
+                offset = None
+            val = llvm.GetOperand(val, 0)
+        elif llvm.IsAInstruction(val) and llvm.InstOpcode(val) in (41, 60):
+            val = llvm.GetOperand(val, 0)
+        else:
+            break
+    return val, offset
+
+
 def _strip_ptr_casts(llvm: Llvm, val):
     seen: set[int] = set()
     while val and val not in seen:
@@ -3646,7 +3703,62 @@ def _collect_fn_ptrs_in_const(
             _collect_fn_ptrs_in_const(llvm, llvm.GetOperand(val, i), allowed_params, out, seen, depth + 1)
 
 
-def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, object]) -> tuple[dict[str, set[str]], set[str]]:
+def _collect_fn_ptrs_in_const_at_offset(
+    llvm: Llvm,
+    td,
+    val,
+    target_offset: int | None,
+    allowed_params: tuple[int, ...],
+    out: set[str],
+) -> None:
+    """Collects handler function pointers from `val` at `target_offset` bytes,
+    avoiding unrelated fields in merged/struct globals. Falls back to the full
+    initializer when `target_offset` is None (dynamic index)."""
+    if not val:
+        return
+    if target_offset is None:
+        _collect_fn_ptrs_in_const(llvm, val, allowed_params, out, set())
+        return
+    cur = val
+    off = target_offset
+    for _ in range(16):
+        if not cur or llvm.IsNull(cur) or llvm.IsUndef(cur):
+            return
+        ty = llvm.TypeOf(cur)
+        tk = llvm.TypeKind(ty)
+        if tk == STRUCT:
+            n = llvm.CountStructElems(ty)
+            found = False
+            for i in range(n):
+                elem_off = int(llvm.OffsetOfElement(td, ty, i))
+                elem_ty = llvm.StructElemType(ty, i)
+                elem_size = int(llvm.ABISize(td, elem_ty))
+                if elem_off <= off < elem_off + elem_size:
+                    cur = llvm.AggElem(cur, i)
+                    off -= elem_off
+                    found = True
+                    break
+            if not found:
+                return
+        elif tk == ARRAY:
+            elem_ty = llvm.ElementType(ty)
+            elem_size = int(llvm.ABISize(td, elem_ty))
+            if elem_size <= 0 or off < 0:
+                return
+            idx = off // elem_size
+            if idx >= llvm.ArrayLen(ty):
+                return
+            cur = llvm.AggElem(cur, idx)
+            off -= idx * elem_size
+        else:
+            if off == 0:
+                _collect_fn_ptrs_in_const(llvm, cur, allowed_params, out, set())
+            return
+
+
+def _detect_cold_rodata_auto_exclusions(
+    llvm: Llvm, mod, td, fn_map: dict[str, object]
+) -> tuple[dict[str, set[str]], set[str]]:
     """Automatically detects crash/panic roots, signal/atexit handlers passed to
     installers, post-fork pre-exec callers, and inflater functions directly from
     the IR, then BFS-expands across all direct callees."""
@@ -3708,34 +3820,72 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
         return stores
 
     def trace_global_atomic_writes(
-        ptr_val, allowed_params: tuple[int, ...], out: set[str], seen: set, depth: int
+        base_val,
+        target_offset: int | None,
+        allowed_params: tuple[int, ...],
+        out: set[str],
+        seen: set,
+        depth: int,
     ) -> None:
-        key = ("gaw", ptr_val, allowed_params)
-        if not ptr_val or key in seen or depth > 12:
-            return
-        seen.add(key)
-        for u in _users(llvm, ptr_val):
-            if llvm.IsAInstruction(u):
-                u_op = llvm.InstOpcode(u)
-                u_fn = llvm.BlockParent(llvm.InstParent(u))
-                if u_op == ATOMIC_RMW:
-                    if llvm.GetAtomicRMWBinOp(u) == ATOMIC_RMW_XCHG and llvm.GetOperand(u, 0) == ptr_val:
-                        trace_handler_ptrs(llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, depth + 1)
-                elif u_op == ATOMIC_CMP_XCHG:
-                    if llvm.GetOperand(u, 0) == ptr_val:
-                        trace_handler_ptrs(llvm.GetOperand(u, 2), u_fn, allowed_params, out, seen, depth + 1)
-                elif u_op in CASTS:
-                    trace_global_atomic_writes(u, allowed_params, out, seen, depth + 1)
-            elif llvm.IsAConstantExpr(u) and llvm.ConstOpcode(u) in CASTS:
-                trace_global_atomic_writes(u, allowed_params, out, seen, depth + 1)
+        def walk(cur_val, cur_offset: int | None, cur_depth: int) -> None:
+            key = ("gaw", cur_val, cur_offset, target_offset, allowed_params)
+            if not cur_val or key in seen or cur_depth > 12:
+                return
+            seen.add(key)
+            matches_offset = (
+                target_offset is None
+                or cur_offset is None
+                or cur_offset == target_offset
+            )
+            for u in _users(llvm, cur_val):
+                if llvm.IsAInstruction(u):
+                    u_op = llvm.InstOpcode(u)
+                    u_fn = llvm.BlockParent(llvm.InstParent(u))
+                    if u_op == ATOMIC_RMW:
+                        if (
+                            matches_offset
+                            and llvm.GetAtomicRMWBinOp(u) == ATOMIC_RMW_XCHG
+                            and llvm.GetOperand(u, 0) == cur_val
+                        ):
+                            trace_handler_ptrs(llvm.GetOperand(u, 1), u_fn, allowed_params, out, seen, cur_depth + 1)
+                    elif u_op == ATOMIC_CMP_XCHG:
+                        if matches_offset and llvm.GetOperand(u, 0) == cur_val:
+                            trace_handler_ptrs(llvm.GetOperand(u, 2), u_fn, allowed_params, out, seen, cur_depth + 1)
+                    elif u_op == GET_ELEMENT_PTR and llvm.GetOperand(u, 0) == cur_val:
+                        step = _gep_const_byte_offset(llvm, td, u)
+                        next_offset = None if (cur_offset is None or step is None) else cur_offset + step
+                        walk(u, next_offset, cur_depth + 1)
+                    elif u_op in CASTS:
+                        walk(u, cur_offset, cur_depth + 1)
+                    elif llvm.IsAPHINode(u):
+                        walk(u, cur_offset, cur_depth + 1)
+                    elif llvm.IsASelectInst(u) and cur_val in (llvm.GetOperand(u, 1), llvm.GetOperand(u, 2)):
+                        walk(u, cur_offset, cur_depth + 1)
+                elif llvm.IsAConstantExpr(u):
+                    u_op = llvm.ConstOpcode(u)
+                    if u_op == GET_ELEMENT_PTR and llvm.GetOperand(u, 0) == cur_val:
+                        step = _gep_const_byte_offset(llvm, td, u)
+                        next_offset = None if (cur_offset is None or step is None) else cur_offset + step
+                        walk(u, next_offset, cur_depth + 1)
+                    elif u_op in CASTS:
+                        walk(u, cur_offset, cur_depth + 1)
+
+        walk(base_val, 0, depth)
 
     def trace_handler_ptrs(
-        val, fn_obj, allowed_params: tuple[int, ...], out: set[str], seen: set, depth: int = 0
+        val,
+        fn_obj,
+        allowed_params: tuple[int, ...],
+        out: set[str],
+        seen: set,
+        depth: int = 0,
+        pending_offset: int | None = 0,
     ) -> None:
-        if not val or (val, fn_obj, allowed_params) in seen or depth > 12:
+        if not val or (val, fn_obj, allowed_params, pending_offset) in seen or depth > 12:
             return
-        seen.add((val, fn_obj, allowed_params))
-        val = _strip_ptr_casts(llvm, val)
+        seen.add((val, fn_obj, allowed_params, pending_offset))
+        val, step_offset = _resolve_ptr_base_and_offset(llvm, td, val)
+        total_offset = None if (pending_offset is None or step_offset is None) else pending_offset + step_offset
         if llvm.IsAFunction(val):
             if _is_valid_handler_fn(llvm, val, allowed_params):
                 out.add(llvm.name(val))
@@ -3743,20 +3893,20 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
         if llvm.IsAGlobalVariable(val):
             init = llvm.GetInitializer(val)
             if init:
-                _collect_fn_ptrs_in_const(llvm, init, allowed_params, out, set())
+                _collect_fn_ptrs_in_const_at_offset(llvm, td, init, total_offset, allowed_params, out)
             if not llvm.IsGlobalConstant(val):
-                trace_global_atomic_writes(val, allowed_params, out, seen, depth + 1)
+                trace_global_atomic_writes(val, total_offset, allowed_params, out, seen, depth + 1)
             return
         if llvm.IsConstant(val):
             _collect_fn_ptrs_in_const(llvm, val, allowed_params, out, set())
             return
         if llvm.IsASelectInst(val):
-            trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1)
-            trace_handler_ptrs(llvm.GetOperand(val, 2), fn_obj, allowed_params, out, seen, depth + 1)
+            trace_handler_ptrs(llvm.GetOperand(val, 1), fn_obj, allowed_params, out, seen, depth + 1, total_offset)
+            trace_handler_ptrs(llvm.GetOperand(val, 2), fn_obj, allowed_params, out, seen, depth + 1, total_offset)
             return
         if llvm.IsAPHINode(val):
             for i in range(llvm.CountIncoming(val)):
-                trace_handler_ptrs(llvm.IncomingValue(val, i), fn_obj, allowed_params, out, seen, depth + 1)
+                trace_handler_ptrs(llvm.IncomingValue(val, i), fn_obj, allowed_params, out, seen, depth + 1, total_offset)
             return
         if llvm.IsAInstruction(val):
             if llvm.IsAAllocaInst(val):
@@ -3777,8 +3927,9 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
                 trace_handler_ptrs(llvm.GetOperand(val, 2), fn_obj, allowed_params, out, seen, depth + 1)
                 return
             if op in HANDLER_PASSTHROUGH_OPCODES or op in CASTS:
+                next_off = total_offset if op in CASTS else 0
                 for i in range(llvm.NumOperands(val)):
-                    trace_handler_ptrs(llvm.GetOperand(val, i), fn_obj, allowed_params, out, seen, depth + 1)
+                    trace_handler_ptrs(llvm.GetOperand(val, i), fn_obj, allowed_params, out, seen, depth + 1, next_off)
                 return
         if llvm.IsAArgument(val):
             n_params = llvm.CountParams(fn_obj)
@@ -3789,7 +3940,13 @@ def _detect_cold_rodata_auto_exclusions(llvm: Llvm, mod, fn_map: dict[str, objec
                             if p_idx < llvm.NumArgOperands(u):
                                 caller_fn = llvm.BlockParent(llvm.InstParent(u))
                                 trace_handler_ptrs(
-                                    llvm.GetOperand(u, p_idx), caller_fn, allowed_params, out, seen, depth + 1
+                                    llvm.GetOperand(u, p_idx),
+                                    caller_fn,
+                                    allowed_params,
+                                    out,
+                                    seen,
+                                    depth + 1,
+                                    total_offset,
                                 )
                     return
 
@@ -4619,7 +4776,7 @@ def compress_cold_rodata(
                 protected.add(fn_name)
         fn = llvm.NextFunction(fn)
 
-    auto_roots, auto_reachable = _detect_cold_rodata_auto_exclusions(llvm, mod, fn_map)
+    auto_roots, auto_reachable = _detect_cold_rodata_auto_exclusions(llvm, mod, td, fn_map)
     protected |= auto_reachable
     protected = _propagate_outlined_protected(llvm, fn_map, protected)
 

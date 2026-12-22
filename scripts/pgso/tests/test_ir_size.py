@@ -4905,6 +4905,187 @@ class CompressColdRodataTests(LlvmCase):
         self.assertNotIn("@s_add_cold =", cleaned)
         self.assertNotIn("@s_normal_cold =", cleaned)
 
+    def test_traces_gep_global_atomic_writes_by_offset_and_skips_unrelated_fields(self) -> None:
+        s_ce_xchg, _ = self._compressible_str("s_ce_xchg", "gep_ce_xchg_signal_handler_payload")
+        s_inst_xchg, _ = self._compressible_str("s_inst_xchg", "gep_inst_xchg_signal_handler_payload")
+        s_ce_cx, _ = self._compressible_str("s_ce_cx", "gep_ce_cmpxchg_signal_handler_payload")
+        s_dyn_gep, _ = self._compressible_str("s_dyn_gep", "gep_dynamic_index_signal_handler_payload")
+        s_init_nested, _ = self._compressible_str("s_init_nested", "gep_init_nested_signal_handler_payload")
+        s_unrelated_atomic, _ = self._compressible_str("s_unrelated_atomic", "unrelated_sibling_atomic_field_payload")
+        s_unrelated_init, _ = self._compressible_str("s_unrelated_init", "unrelated_sibling_init_field_payload")
+        s_normal_cold, _ = self._compressible_str("s_normal_cold", "normal_cold_after_gep_atomics_payload")
+        ir = (
+            self.INFLATE_RO_STUB
+            + s_ce_xchg
+            + s_inst_xchg
+            + s_ce_cx
+            + s_dyn_gep
+            + s_init_nested
+            + s_unrelated_atomic
+            + s_unrelated_init
+            + s_normal_cold
+            + "@merged_state = internal global { i64, ptr, ptr, ptr, ptr } zeroinitializer, align 8\n"
+            + "@dyn_table = internal global [2 x ptr] zeroinitializer, align 8\n"
+            + "@init_merged = internal global { i64, ptr, ptr } { i64 0, ptr @unrelated_init_cb, ptr @sig_init_nested }, align 8\n"
+            + "declare ptr @signal(i32, ptr)\n"
+            + "declare void @sink(ptr)\n"
+            + "define internal void @sig_ce_xchg(i32 %sig) minsize {\n  call void @sink(ptr @s_ce_xchg)\n  ret void\n}\n"
+            + "define internal void @sig_inst_xchg(i32 %sig) minsize {\n  call void @sink(ptr @s_inst_xchg)\n  ret void\n}\n"
+            + "define internal void @sig_ce_cmpxchg(i32 %sig) minsize {\n  call void @sink(ptr @s_ce_cx)\n  ret void\n}\n"
+            + "define internal void @sig_dyn_gep(i32 %sig) minsize {\n  call void @sink(ptr @s_dyn_gep)\n  ret void\n}\n"
+            + "define internal void @sig_init_nested(i32 %sig) minsize {\n  call void @sink(ptr @s_init_nested)\n  ret void\n}\n"
+            + "define internal void @unrelated_atomic_cb(i32 %sig) minsize {\n  call void @sink(ptr @s_unrelated_atomic)\n  ret void\n}\n"
+            + "define internal void @unrelated_init_cb(i32 %sig) minsize {\n  call void @sink(ptr @s_unrelated_init)\n  ret void\n}\n"
+            + "define internal void @normal_cold_fn() minsize {\n  call void @sink(ptr @s_normal_cold)\n  ret void\n}\n"
+            + "define internal void @publish_gep_handlers() minsize {\n"
+            + "  %d1 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 8), ptr @sig_ce_xchg seq_cst, align 8\n"
+            + "  %p2 = getelementptr inbounds { i64, ptr, ptr, ptr, ptr }, ptr @merged_state, i32 0, i32 2\n"
+            + "  %d2 = atomicrmw xchg ptr %p2, ptr @sig_inst_xchg seq_cst, align 8\n"
+            + "  %d3 = cmpxchg ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 24), ptr null, ptr @sig_ce_cmpxchg seq_cst seq_cst, align 8\n"
+            + "  %d4 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 32), ptr @unrelated_atomic_cb seq_cst, align 8\n"
+            + "  %d5 = atomicrmw xchg ptr getelementptr inbounds nuw (i8, ptr @dyn_table, i64 8), ptr @sig_dyn_gep seq_cst, align 8\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define internal void @install_gep_handlers(i64 %dyn_idx) minsize {\n"
+            + "  %h1 = load atomic ptr, ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 8) seq_cst, align 8\n"
+            + "  %r1 = call ptr @signal(i32 15, ptr %h1)\n"
+            + "  %p2 = getelementptr inbounds { i64, ptr, ptr, ptr, ptr }, ptr @merged_state, i32 0, i32 2\n"
+            + "  %h2 = load atomic ptr, ptr %p2 seq_cst, align 8\n"
+            + "  %r2 = call ptr @signal(i32 2, ptr %h2)\n"
+            + "  %h3 = load atomic ptr, ptr getelementptr inbounds nuw (i8, ptr @merged_state, i64 24) seq_cst, align 8\n"
+            + "  %r3 = call ptr @signal(i32 3, ptr %h3)\n"
+            + "  %pdyn = getelementptr inbounds ptr, ptr @dyn_table, i64 %dyn_idx\n"
+            + "  %h4 = load atomic ptr, ptr %pdyn seq_cst, align 8\n"
+            + "  %r4 = call ptr @signal(i32 10, ptr %h4)\n"
+            + "  %pinit1 = getelementptr inbounds i8, ptr @init_merged, i64 8\n"
+            + "  %pinit2 = getelementptr inbounds i8, ptr %pinit1, i64 8\n"
+            + "  %h5 = load ptr, ptr %pinit2, align 8\n"
+            + "  %r5 = call ptr @signal(i32 12, ptr %h5)\n"
+            + "  ret void\n"
+            + "}\n"
+            + "define i32 @main(i64 %idx) {\n"
+            + "  call void @publish_gep_handlers()\n"
+            + "  call void @install_gep_handlers(i64 %idx)\n"
+            + "  call void @unrelated_atomic_cb(i32 0)\n"
+            + "  call void @unrelated_init_cb(i32 0)\n"
+            + "  call void @normal_cold_fn()\n"
+            + "  ret i32 0\n"
+            + "}\n"
+        )
+        source = self.assemble("gep_atomic_handler_trace", ir)
+        result, output = self.run_pass("compress-cold-rodata", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(3, summary["items"], summary)
+        self.assertEqual(5, summary["excluded_auto_signal"], summary)
+        cleaned = self.cleaned_ir(output)
+        for kept in ("@s_ce_xchg =", "@s_inst_xchg =", "@s_ce_cx =", "@s_dyn_gep =", "@s_init_nested ="):
+            self.assertIn(kept, cleaned)
+        for compressed in ("@s_unrelated_atomic =", "@s_unrelated_init =", "@s_normal_cold ="):
+            self.assertNotIn(compressed, cleaned)
+        for handler_name in ("@sig_ce_xchg", "@sig_inst_xchg", "@sig_ce_cmpxchg", "@sig_dyn_gep", "@sig_init_nested"):
+            body = cleaned.split(f"define internal void {handler_name}(", 1)[1].split("\n}\n", 1)[0]
+            self.assertNotIn("pgso.ensure_cold_rodata", body, handler_name)
+
+    def test_zig_struct_atomic_signal_handler_not_guarded_and_sibling_stays_compressible(self) -> None:
+        zig = shutil.which("zig")
+        if not zig:
+            self.skipTest("zig is not installed")
+        zig_src = self.root / "struct_atomic_handler.zig"
+        zig_src.write_text(
+            'const std = @import("std");\n'
+            'const Handler = *const fn (c_int) callconv(.c) void;\n'
+            'extern fn signal(sig: c_int, handler: ?Handler) ?Handler;\n'
+            'extern fn sink(ptr: [*]const u8, len: usize) void;\n'
+            'export fn __pgso_inflate_once_ro(\n'
+            '    s: *anyopaque, d: *anyopaque, dl: usize, ml: usize,\n'
+            '    src: *const anyopaque, sl: usize, pf: *anyopaque, pc: usize,\n'
+            ') void {\n'
+            '    _ = .{ s, d, dl, ml, src, sl, pf, pc };\n'
+            '}\n'
+            'var state: struct {\n'
+            '    pad: u64 = 0,\n'
+            '    handler: std.atomic.Value(?Handler) = .init(null),\n'
+            '    sibling_cb: std.atomic.Value(?Handler) = .init(null),\n'
+            '} = .{};\n'
+            'const handler_msg = '
+            '"zig_struct_atomic_signal_handler_payload_zig_struct_atomic_signal_handler_payload_"'
+            ' ++ "zig_struct_atomic_signal_handler_payload_zig_struct_atomic_signal_handler_payload_"'
+            ' ++ "zig_struct_atomic_signal_handler_payload_zig_struct_atomic_signal_handler_payload_"'
+            ' ++ "zig_struct_atomic_signal_handler_payload_zig_struct_atomic_signal_handler_payload_";\n'
+            'const sibling_msg = '
+            '"zig_struct_atomic_sibling_non_handler_payload_zig_struct_atomic_sibling_non_handler_payload_"'
+            ' ++ "zig_struct_atomic_sibling_non_handler_payload_zig_struct_atomic_sibling_non_handler_payload_"'
+            ' ++ "zig_struct_atomic_sibling_non_handler_payload_zig_struct_atomic_sibling_non_handler_payload_"'
+            ' ++ "zig_struct_atomic_sibling_non_handler_payload_zig_struct_atomic_sibling_non_handler_payload_";\n'
+            'export fn myHandler(sig: c_int) callconv(.c) void {\n'
+            '    _ = sig;\n'
+            '    sink(handler_msg.ptr, handler_msg.len);\n'
+            '}\n'
+            'export fn siblingCb(sig: c_int) callconv(.c) void {\n'
+            '    _ = sig;\n'
+            '    sink(sibling_msg.ptr, sibling_msg.len);\n'
+            '}\n'
+            'export fn publish() void {\n'
+            '    _ = state.handler.swap(&myHandler, .seq_cst);\n'
+            '    _ = state.sibling_cb.swap(&siblingCb, .seq_cst);\n'
+            '}\n'
+            'export fn install() void {\n'
+            '    _ = signal(15, state.handler.load(.seq_cst));\n'
+            '}\n'
+            'export fn runSibling() void {\n'
+            '    if (state.sibling_cb.load(.seq_cst)) |cb| cb(0);\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        for target in ("x86_64-linux", "aarch64-linux"):
+            with self.subTest(target=target):
+                bc_raw = self.root / f"zig_struct_{target}.raw.bc"
+                bc_opt = self.root / f"zig_struct_{target}.opt.bc"
+                subprocess.run(
+                    [
+                        zig,
+                        "build-obj",
+                        "-OReleaseSmall",
+                        "-fllvm",
+                        "-target",
+                        target,
+                        "-fno-emit-bin",
+                        f"--verbose-llvm-bc={bc_raw}",
+                        str(zig_src),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                subprocess.run(
+                    [str(LLVM_BIN / "opt"), "-O2", str(bc_raw), "-o", str(bc_opt)],
+                    check=True,
+                )
+                opt_ir = subprocess.run(
+                    [str(LLVM_BIN / "llvm-dis"), str(bc_opt), "-o", "-"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout
+                self.assertIn("atomicrmw xchg", opt_ir)
+                self.assertIn("getelementptr", opt_ir)
+                # Ensure both functions carry minsize so compress-cold-rodata considers both.
+                result, output = self.run_pass("compress-cold-rodata", bc_opt)
+                self.assertEqual(0, result.returncode, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertGreaterEqual(summary["excluded_auto_signal"], 1, summary)
+                self.assertGreaterEqual(summary["items"], 1, summary)
+                cleaned = self.cleaned_ir(output)
+                self.assertIn("zig_struct_atomic_signal_handler_payload_", cleaned)
+                self.assertNotIn("zig_struct_atomic_sibling_non_handler_payload_", cleaned)
+                handler_match = re.search(r"define [^\n]*myHandler\([^\n]*\n(.*?)\n\}\n", cleaned, re.DOTALL)
+                self.assertIsNotNone(handler_match, cleaned)
+                self.assertNotIn("pgso.ensure_cold_rodata", handler_match.group(1))
+                sibling_match = re.search(r"define [^\n]*siblingCb\([^\n]*\n(.*?)\n\}\n", cleaned, re.DOTALL)
+                self.assertIsNotNone(sibling_match, cleaned)
+                self.assertIn("pgso.ensure_cold_rodata", sibling_match.group(1))
+
     def test_strips_invariant_load_and_constant_tbaa_so_machine_licm_cannot_hoist_above_ensure(self) -> None:
         s_inv, _ = self._compressible_str("s_loop_inv", "invariant_load_loop_payload")
         s_tbaa, _ = self._compressible_str("s_loop_tbaa", "const_tbaa_loop_payload")
