@@ -352,14 +352,14 @@ class PrLabelPlanAndHintTests(unittest.TestCase):
         assert body is not None
         self.assertIn("gh run rerun 111222 -R vercel-labs/fx", body)
 
-    def test_upsert_comment_dedupes_existing_marker_comment(self) -> None:
+    def test_upsert_comment_dedupes_only_bot_marker_comment(self) -> None:
         calls: list[tuple[list[str], str | None]] = []
 
         def fake_gh(args: list[str], stdin: str | None) -> tuple[int, str, str]:
             calls.append((args, stdin))
             if "issues/42/comments" in " ".join(args) and "-X" not in args:
-                line1 = json.dumps({"id": 10, "body": "unrelated comment"})
-                line2 = json.dumps({"id": 77, "body": f"{pr_label_plan.COMMENT_MARKER}\nold text"})
+                line1 = json.dumps({"id": 10, "body": f"{pr_label_plan.COMMENT_MARKER}\nuser decoy", "user": "someone-else"})
+                line2 = json.dumps({"id": 77, "body": f"{pr_label_plan.COMMENT_MARKER}\nold text", "user": "github-actions[bot]"})
                 return 0, f"{line1}\n{line2}\n", ""
             return 0, json.dumps({"id": 77}), ""
 
@@ -374,6 +374,59 @@ class PrLabelPlanAndHintTests(unittest.TestCase):
         self.assertEqual(2, len(calls))
         self.assertIn("PATCH", calls[1][0])
         self.assertIn("repos/vercel-labs/fx/issues/comments/77", calls[1][0])
+
+    def test_upsert_comment_list_failure_never_posts_duplicate(self) -> None:
+        from scripts import select_checks
+
+        calls_500: list[list[str]] = []
+
+        def fail_500(args: list[str], stdin: str | None) -> tuple[int, str, str]:
+            calls_500.append(args)
+            return 1, "", "gh: HTTP 500 Internal Server Error"
+
+        with self.assertRaisesRegex(select_checks.SelectError, "failed to list hint comments"):
+            pr_label_plan.upsert_comment(
+                repo="vercel-labs/fx",
+                pr_number=42,
+                body=f"{pr_label_plan.COMMENT_MARKER}\nhint",
+                is_fork=False,
+                gh=fail_500,
+            )
+        self.assertEqual(1, len(calls_500))
+
+        calls_403: list[list[str]] = []
+
+        def fail_403(args: list[str], stdin: str | None) -> tuple[int, str, str]:
+            calls_403.append(args)
+            return 1, "", "gh: Resource not accessible by integration (HTTP 403)"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = pathlib.Path(tmp) / "summary.md"
+            outcome, cid = pr_label_plan.upsert_comment(
+                repo="vercel-labs/fx",
+                pr_number=42,
+                body=f"{pr_label_plan.COMMENT_MARKER}\nhint 403",
+                is_fork=False,
+                gh=fail_403,
+                summary_path=summary,
+            )
+            self.assertEqual(("readonly-summary", None), (outcome, cid))
+            self.assertEqual(1, len(calls_403))
+            self.assertIn("hint 403", summary.read_text(encoding="utf-8"))
+
+        def fail_post_500(args: list[str], stdin: str | None) -> tuple[int, str, str]:
+            if "-X" in args:
+                return 1, "", "gh: HTTP 500"
+            return 0, "", ""
+
+        with self.assertRaisesRegex(select_checks.SelectError, "failed to create hint comment"):
+            pr_label_plan.upsert_comment(
+                repo="vercel-labs/fx",
+                pr_number=42,
+                body=f"{pr_label_plan.COMMENT_MARKER}\nhint",
+                is_fork=False,
+                gh=fail_post_500,
+            )
 
     def test_upsert_comment_degrades_quietly_on_fork_and_403(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

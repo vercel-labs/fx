@@ -1763,6 +1763,7 @@ class BaseRunnerTests(RepoTestCase):
                 "RUNNER_TEMP": runner_temp,
             }
             env.pop("GITHUB_STEP_SUMMARY", None)
+            env.pop("PR_NUMBER", None)
             script = workflow_step_script("Run the arch-v2 checks")
             done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=repo.root, env=env, capture_output=True, text=True)
         self.assertEqual(1, done.returncode, done.stdout + done.stderr)

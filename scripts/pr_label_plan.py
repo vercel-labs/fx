@@ -35,6 +35,7 @@ WORKFLOW_LABELS = (ARCH_LABEL, SIZE_OK_LABEL)
 SELECT_TIMEOUT_SECONDS = 120
 GH_TIMEOUT_SECONDS = 30
 COMMENT_MARKER = "<!-- fx-pr-retrigger-hint -->"
+BOT_LOGIN = "github-actions[bot]"
 
 
 def select_check_labels(groups_dir: pathlib.Path | None = None) -> tuple[str, ...]:
@@ -203,31 +204,40 @@ def upsert_comment(
         print("::notice::Fork pull request token is read-only; wrote PR re-run hint to the job summary instead of commenting.")
         return "fork-summary", None
 
-    code, stdout, stderr = gh(["api", "--paginate", f"repos/{repo}/issues/{pr_number}/comments", "--jq", ".[] | {id, body}"], None)
+    code, stdout, stderr = gh(
+        ["api", "--paginate", f"repos/{repo}/issues/{pr_number}/comments", "--jq", ".[] | {id, body, user: .user.login}"],
+        None,
+    )
+    if code != 0:
+        if _is_permission_error(stderr):
+            print("::notice::Token cannot read PR comments (HTTP 403); wrote PR re-run hint to the job summary instead.")
+            return "readonly-summary", None
+        raise select_checks.SelectError(f"failed to list hint comments: {stderr.strip() or f'exit {code}'}")
+
     existing_id: int | None = None
-    if code == 0 and stdout.strip():
+    if stdout.strip():
         for line in stdout.splitlines():
             line = line.strip()
             if not line:
                 continue
             item = json.loads(line)
-            if COMMENT_MARKER in str(item.get("body") or ""):
+            if item.get("user") == BOT_LOGIN and COMMENT_MARKER in str(item.get("body") or ""):
                 existing_id = int(item["id"])
                 break
 
     payload = json.dumps({"body": body})
     if existing_id is not None:
         code, stdout, stderr = gh(["api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing_id}", "--input", "-"], payload)
-        action_name = "updated"
+        outcome_name, error_verb = "updated", "update"
     else:
         code, stdout, stderr = gh(["api", "-X", "POST", f"repos/{repo}/issues/{pr_number}/comments", "--input", "-"], payload)
-        action_name = "created"
+        outcome_name, error_verb = "created", "create"
 
     if code != 0:
         if _is_permission_error(stderr):
             print("::notice::Token cannot write PR comments (HTTP 403); wrote PR re-run hint to the job summary instead.")
             return "readonly-summary", None
-        raise select_checks.SelectError(f"failed to {action_name} hint comment: {stderr.strip() or f'exit {code}'}")
+        raise select_checks.SelectError(f"failed to {error_verb} hint comment: {stderr.strip() or f'exit {code}'}")
 
     created_id = existing_id
     if stdout.strip():
@@ -235,7 +245,7 @@ def upsert_comment(
             created_id = int(json.loads(stdout)["id"])
         except (ValueError, KeyError, TypeError):
             pass
-    return action_name, created_id
+    return outcome_name, created_id
 
 
 def _run_gh(args: list[str], stdin: str | None) -> tuple[int, str, str]:
