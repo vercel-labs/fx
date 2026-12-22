@@ -694,15 +694,18 @@ function exitRecordingLaunch(exitPath: string, blockSighup: boolean): string {
   return `python3 -c 'import signal, subprocess, sys; ${block}status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))' ${shellQuote(exitPath)}`;
 }
 
-/// Resolves once `ready` holds. It checks at once and on each change to
-/// `watched`, not on a clock. After `timeoutMs` it fails with `label` and
-/// what `shown` holds (`shownFileState`), or with what `ready` throws.
+/// Resolves once `ready` holds. It checks at once, on each change to `watched`,
+/// and on a short polling fallback in case `fs.watch` misses a concurrent write
+/// or create. After `timeoutMs` it fails with `label` and what `shown` holds
+/// (`shownFileState`), or with what `ready` throws.
 function watchUntil(watched: string, ready: () => boolean, label: string, shown: string, timeoutMs: number): Promise<void> {
   return new Promise((resolve, reject) => {
     let watcher: FSWatcher | undefined;
+    let poll: ReturnType<typeof setInterval> | undefined;
     let deadline: ReturnType<typeof setTimeout> | undefined;
     const close = () => {
       openWaits.delete(close);
+      clearInterval(poll);
       clearTimeout(deadline);
       watcher?.close();
     };
@@ -728,6 +731,8 @@ function watchUntil(watched: string, ready: () => boolean, label: string, shown:
       fail(failure);
       return;
     }
+    // `fs.watch` can miss a write or create that races with watcher setup.
+    poll = setInterval(check, 25);
     deadline = setTimeout(
       () => fail(new Error(`waited ${timeoutMs} ms for ${label}; ${shown} holds:\n${shownFileState(shown)}`)),
       timeoutMs,
@@ -835,6 +840,21 @@ test("watchUntil fails with what ready throws and closes its watcher and deadlin
   }
 }, 5_000);
 
+test("watchUntil resolves through its polling fallback when no watch event arrives", async () => {
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), "fx-watch-poll-")));
+  try {
+    let done = false;
+    const wait = watchUntil(folder, () => done, "polled flag", folder, 2_000);
+    setTimeout(() => {
+      done = true;
+    }, 10);
+    await wait;
+    expect(openWaitCount()).toBe(0);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}, 5_000);
+
 // A hang-up while a turn runs ends fx at once, past its usual exit.
 for (const quit of ["ctrl_c", "hang_up", "hang_up_mid_turn"] as const) {
   test.skipIf(!HAS_TMUX || !Bun.which("python3"))(
@@ -853,6 +873,7 @@ for (const quit of ["ctrl_c", "hang_up", "hang_up_mid_turn"] as const) {
         await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
         // The late rest, and the exit within a stall of it, so the drop goes on.
         await active.sendHexBytes(textHex("LATE"));
+        const exited = fileAppears(exitPath);
         if (quit === "ctrl_c") {
           await active.sendHexBytes(["03"]);
           await active.sendHexBytes(["03"]);
@@ -860,7 +881,7 @@ for (const quit of ["ctrl_c", "hang_up", "hang_up_mid_turn"] as const) {
           active.killPane();
         }
         // fx has exited, so its trace is whole.
-        await fileAppears(exitPath);
+        await exited;
         const trace = readFileSync(join(root!, "trace.log"), "utf8");
         expect(trace).toContain("composer paste late input dropped bytes=4 reason=shutdown");
         expect(trace).not.toContain("LATE");
@@ -3273,6 +3294,9 @@ test(
     await startPtyKeySave();
 
     const traceFrom = keySaveTrace().length;
+    // Register the trace watch before sending the paste start so a fast trace
+    // write cannot race with watcher setup.
+    const pasteBegun = keySaveTraceHolds("paste begin owner=composer", traceFrom);
     writeToFx(`\x1b[200~${COPIED_KEY}`);
     // More of the paste keeps arriving while the save ends, so the paste
     // does not end as stalled (`paste_framing.paste_stall_ms`).
@@ -3280,7 +3304,7 @@ test(
     try {
       // The save may end only once fx read the paste's start: a paste that
       // starts after the save went to the composer, as the person's own.
-      await keySaveTraceHolds("paste begin owner=composer", traceFrom);
+      await pasteBegun;
       await endPtyKeySave();
     } finally {
       clearInterval(keepArriving);
