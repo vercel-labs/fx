@@ -1017,11 +1017,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn pushEvent(app: *App, agent: *AppAgent, event: WorkerEvent) !void {
-            if (comptime @hasDecl(@TypeOf(agent.worker), "setRecoverySignInWaiting")) {
-                switch (event) {
-                    .route_recovery_status => |status| agent.worker.setRecoverySignInWaiting(status.kind == .need_user and status.need == .sign_in),
-                    .clear_route_recovery_status => agent.worker.setRecoverySignInWaiting(false),
-                    else => {},
+            if (comptime @hasField(@TypeOf(agent.*), "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "setRecoverySignInWaiting")) {
+                    switch (event) {
+                        .route_recovery_status => |status| agent.worker.setRecoverySignInWaiting(status.kind == .need_user and status.need == .sign_in),
+                        .clear_route_recovery_status => agent.worker.setRecoverySignInWaiting(false),
+                        else => {},
+                    }
                 }
             }
             if (comptime @hasDecl(App, "pushWorkerEvent")) {
@@ -2287,8 +2289,11 @@ pub fn Runtime(comptime App: type) type {
                         // Skip opening a sign-in if another instance's sign-in
                         // already continued this worker before its queued
                         // `.need_user` status drained.
-                        const worker_still_waiting = if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting"))
-                            agent.worker.recoverySignInWaiting()
+                        const worker_still_waiting = if (comptime @hasField(@TypeOf(agent.*), "worker"))
+                            if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting"))
+                                agent.worker.recoverySignInWaiting()
+                            else
+                                true
                         else
                             true;
                         if (!was_waiting_for_sign_in and app.shell.worker_status_state().waitsForSignIn() and worker_still_waiting) {
@@ -4377,6 +4382,25 @@ test "core.app_worker_runtime a queued sign-in wait already continued before dra
         try Runtime(FakeApp).tick(&app, app.agent(), NoopBridge.handlers(&app));
         try std.testing.expectEqual(@as(usize, 0), app.recovery_sign_in_starts);
     }
+}
+
+test "core.app_worker_runtime clear_route_recovery_status clears recovery_sign_in_waiting and non-sign-in need_user never sets it" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    // Non-sign-in `.need_user` statuses never mark a sign-in wait.
+    for ([_]@import("../recovery/recovery.zig").Status.Need{ .quota, .content_filter, .rejected, .too_long }) |need| {
+        const status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
+        try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &status });
+        try std.testing.expect(!app.agent().worker.recoverySignInWaiting());
+    }
+
+    // `.sign_in` sets the flag, and `.clear_route_recovery_status` clears it.
+    const sign_in_status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
+    try Runtime(FakeApp).pushEvent(&app, app.agent(), .{ .route_recovery_status = &sign_in_status });
+    try std.testing.expect(app.agent().worker.recoverySignInWaiting());
+    try Runtime(FakeApp).pushEvent(&app, app.agent(), .clear_route_recovery_status);
+    try std.testing.expect(!app.agent().worker.recoverySignInWaiting());
 }
 
 test "core.app_worker_runtime assistant chunk trace is metadata only" {

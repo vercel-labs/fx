@@ -2035,8 +2035,10 @@ pub fn Runtime(comptime App: type) type {
         /// signs in for the subagent that waits, never for what the screen
         /// waits for.
         pub fn agentWaitsForSignIn(app: *App, agent: *AppAgent) bool {
-            if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting")) {
-                if (agent.worker.recoverySignInWaiting()) return true;
+            if (comptime @hasField(@TypeOf(agent.*), "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "recoverySignInWaiting")) {
+                    if (agent.worker.recoverySignInWaiting()) return true;
+                }
             }
             if (agent == agents.screenAgentOf(app)) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;

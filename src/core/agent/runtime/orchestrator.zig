@@ -21427,3 +21427,61 @@ test "ReviewCredentialRefresher guards source and account, reuses newer active k
     try std.testing.expectEqualStrings("team-b", renewed.tenant.?);
     try std.testing.expectEqualStrings("team-b", job.gateway_team.?);
 }
+
+test "waitForUser checks sign_in_renewed immediately after publishing sign-in wait without sleeping" {
+    const support = @import("tests/support.zig");
+    const Probe = struct {
+        fake: *const support.FakeAgentRuntimeDeps,
+        check_saw_need_user: bool = false,
+        renewed_checks: usize = 0,
+        var resumed_calls: usize = 0;
+
+        fn checkRenewed(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.renewed_checks += 1;
+            for (self.fake.route_recovery_statuses.items) |status| {
+                if (status.kind == .need_user and status.need == .sign_in) {
+                    self.check_saw_need_user = true;
+                }
+            }
+            return true;
+        }
+
+        fn onResumed(_: *anyopaque) void {
+            resumed_calls += 1;
+        }
+    };
+    Probe.resumed_calls = 0;
+
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    deps.stored_sign_in_resumed = Probe.onResumed;
+    var probe: Probe = .{ .fake = &fake };
+    var cancel_flag: std.atomic.Value(bool) = .init(false);
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var rr = runtime_request_recovery.RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer rr.deinit();
+    rr.continue_flag = &continue_flag;
+    rr.sign_in_renewed = .{ .ctx = &probe, .check = Probe.checkRenewed };
+    _ = try rr.start(false, null);
+
+    const start_ms = rr.virtual_now_ms.load(.monotonic);
+    var model = "openai/gpt-5".*;
+    var job: QueuedPrompt = undefined;
+    job.model = &model;
+    job.credential_source = .fx_login;
+    const answer = try waitForUser(&rr, &deps, .sign_in, .{ .kind = .unauthorized, .http_status = .unauthorized }, job, null, false);
+
+    try std.testing.expectEqual(UserAnswer.resend, answer);
+    // Must check and resume before entering waitForAnswer's sign_in_check_ms sleep.
+    try std.testing.expectEqual(start_ms, rr.virtual_now_ms.load(.monotonic));
+    try std.testing.expect(probe.check_saw_need_user);
+    try std.testing.expectEqual(@as(usize, 1), probe.renewed_checks);
+    try std.testing.expectEqual(@as(usize, 1), Probe.resumed_calls);
+    var saw_retrying = false;
+    for (fake.route_recovery_statuses.items) |status| {
+        if (status.kind == .retrying) saw_retrying = true;
+    }
+    try std.testing.expect(saw_retrying);
+}
