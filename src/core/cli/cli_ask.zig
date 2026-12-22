@@ -1540,6 +1540,11 @@ const AskContext = struct {
     fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
         const self: *AskContext = @ptrCast(@alignCast(raw));
         if (self.mcp_call_ended.load(.acquire)) return error.AgentEnded;
+        const ctx = try self.captureMcpCallContext(arena, opening.cancel);
+        return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+    }
+
+    fn captureMcpCallContext(self: *AskContext, arena: Allocator, cancel: ?*std.atomic.Value(bool)) Allocator.Error!tool_runtime.Context {
         self.credential_mutex.lockUncancelable(io_mod.getIo());
         defer self.credential_mutex.unlock(io_mod.getIo());
         var ctx = cliAdmissionContext(self, &.{}, null);
@@ -1547,12 +1552,18 @@ const AskContext = struct {
         ctx.gateway_team = if (self.gateway_team) |team| try arena.dupe(u8, team) else null;
         ctx.account_id = if (self.account_id) |id| try arena.dupe(u8, id) else null;
         ctx.cancel_flag = null;
+        if (ctx.auto_classifier.provider != null) {
+            ctx.auto_classifier.provider_input.credential = ctx.api_key;
+            ctx.auto_classifier.provider_input.tenant = ctx.gateway_team;
+            ctx.auto_classifier.provider_input.account_id = ctx.account_id;
+            ctx.auto_classifier.provider_input.cancel_flag = null;
+        }
         if (ctx.permission_prompter != null) {
             const asker = try arena.create(BridgeAsker);
-            asker.* = .{ .ctx = self, .cancel = opening.cancel };
+            asker.* = .{ .ctx = self, .cancel = cancel };
             ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = BridgeAsker.request };
         }
-        return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+        return ctx;
     }
 
     fn modelVisibleProjectContext(self: *const AskContext) []const u8 {
@@ -7940,6 +7951,64 @@ test "an ask subagent keeps the sign-in a refresh replaces" {
         try std.testing.expectEqualStrings("first-token", live.api_key);
         try std.testing.expect(live.api_key.ptr != ctx.api_key.ptr);
     }
+}
+
+test "openMcpCall copies auto_classifier credentials under credential_mutex and clears cancel_flag" {
+    const Reviewer = struct {
+        fn review(_: ?*anyopaque, _: Allocator, _: permission_auto_classifier.ProviderInput, _: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            return .evidence_incomplete;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var cfg = testConfig();
+    cfg.provider_set.gateway.permission_reviewer = .{ .review_fn = Reviewer.review };
+    var ctx = AskContext.init(alloc, cfg, testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.credential_source = .fx_login;
+    ctx.gateway_team = "team_123";
+    ctx.account_id = "acct_1";
+
+    const tok1 = try alloc.dupe(u8, "token-1");
+    errdefer alloc.free(tok1);
+    const team1 = try alloc.dupe(u8, "team_123");
+    errdefer alloc.free(team1);
+    const acct1 = try alloc.dupe(u8, "acct_1");
+    var cred1: credentials.Credential = .{ .token = tok1, .source = .fx_login, .team_id = team1, .account_id = acct1 };
+    defer cred1.deinit(alloc);
+    const w1 = try adoptRefreshedAskCredential(&ctx, alloc, &cred1);
+    defer secret.zeroAndFree(alloc, w1);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const bridge = try ctx.captureMcpCallContext(arena_state.allocator(), null);
+    try std.testing.expect(bridge.auto_classifier.provider != null);
+    try std.testing.expectEqual(bridge.api_key.ptr, bridge.auto_classifier.provider_input.credential.ptr);
+    try std.testing.expectEqual(bridge.gateway_team.?.ptr, bridge.auto_classifier.provider_input.tenant.?.ptr);
+    try std.testing.expectEqual(bridge.account_id.?.ptr, bridge.auto_classifier.provider_input.account_id.?.ptr);
+    try std.testing.expect(bridge.auto_classifier.provider_input.credential.ptr != ctx.api_key.ptr);
+    try std.testing.expect(bridge.cancel_flag == null);
+    try std.testing.expect(bridge.auto_classifier.provider_input.cancel_flag == null);
+
+    // Replacing cred1 frees and wipes it; the bridge copy stays intact.
+    const tok2 = try alloc.dupe(u8, "token-2");
+    errdefer alloc.free(tok2);
+    const team2 = try alloc.dupe(u8, "team_123");
+    errdefer alloc.free(team2);
+    const acct2 = try alloc.dupe(u8, "acct_1");
+    var cred2: credentials.Credential = .{ .token = tok2, .source = .fx_login, .team_id = team2, .account_id = acct2 };
+    defer cred2.deinit(alloc);
+    const w2 = try adoptRefreshedAskCredential(&ctx, alloc, &cred2);
+    defer secret.zeroAndFree(alloc, w2);
+    try std.testing.expectEqualStrings("token-1", bridge.auto_classifier.provider_input.credential);
+    try std.testing.expectEqualStrings("team_123", bridge.auto_classifier.provider_input.tenant.?);
+    try std.testing.expectEqualStrings("acct_1", bridge.auto_classifier.provider_input.account_id.?);
+
+    ctx.mcp_call_ended.store(true, .release);
+    try std.testing.expectError(error.AgentEnded, AskContext.openMcpCall(@ptrCast(&ctx), arena_state.allocator(), .{ .agent_id = 1 }));
 }
 
 test "fx ask refuses a refreshed login on another team" {
