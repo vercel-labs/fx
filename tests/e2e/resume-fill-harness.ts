@@ -351,6 +351,7 @@ export function partialFrames(trace: string) {
   return {
     would_block: (trace.match(/wire_frame bytes=\d+ accepted_bytes=\d+ .*err=WouldBlock/g) ?? []).length,
     owed_frames: trace.split("[terminal] frame owed bytes=").length - 1,
+    refused_whole_frames: (trace.match(/wire_frame bytes=\d+ accepted_bytes=0 .*err=WouldBlock/g) ?? []).length,
     owed_bytes_sent: trace.split("[terminal] owed bytes sent ").length - 1,
     owed_drained: trace.split("[terminal] owed bytes drained").length - 1,
     recovering_commits: trace.split("transcript_transition_commit state=recovering").length - 1,
