@@ -321,6 +321,10 @@ pub const SkillMenuTarget = struct {
 const SkillRoot = struct {
     path: []const u8,
     source: SkillSource,
+    /// Authority governing symlinks on the root path itself.
+    root_read_authority: ?[]const u8,
+    /// Authority governing symlinked candidates / `SKILL.md` inside this root.
+    /// Null for managed roots (`.global_fx`), where candidate links stay `link_not_followed`.
     read_authority: ?[]const u8,
 };
 
@@ -554,7 +558,11 @@ fn appendConfiguredSkillRoots(
         );
     }
     if (root_policy.managed_root_source) |source| {
-        try appendDupeRoot(alloc, roots, source, skills_dir);
+        const root_authority = if (home) |home_root|
+            if (pathing.pathInside(home_root, skills_dir)) home_root else null
+        else
+            null;
+        try appendDupeRoot(alloc, roots, source, skills_dir, root_authority);
     }
     if (home) |home_root| {
         for (root_policy.global_roots) |spec| {
@@ -593,24 +601,24 @@ fn collectRootFingerprints(
         const root = roots.items[filled];
         const path = try alloc.dupe(u8, root.path);
         errdefer alloc.free(path);
-        const stat = std.Io.Dir.cwd().statFile(
-            io_mod.getIo(),
-            root.path,
-            .{ .follow_symlinks = false },
-        ) catch |err| {
+        var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            const missing = (err == error.FileNotFound or err == error.NotDir) and try rootPathIsMissing(alloc, root);
             fingerprints[filled] = .{
                 .path = path,
-                .state = if (err == error.FileNotFound) .missing else .unreadable,
+                .state = if (missing) .missing else .unreadable,
             };
             continue;
         };
-        const candidate_digest = if (stat.kind == .directory)
-            (try candidateDirectoryDigest(alloc, root)) orelse {
-                fingerprints[filled] = .{ .path = path, .state = .unreadable };
-                continue;
-            }
-        else
-            @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0));
+        defer dir.close(io_mod.getIo());
+        const stat = dir.stat(io_mod.getIo()) catch {
+            fingerprints[filled] = .{ .path = path, .state = .unreadable };
+            continue;
+        };
+        const candidate_digest = (try candidateDirectoryDigestFromDir(alloc, root, &dir)) orelse {
+            fingerprints[filled] = .{ .path = path, .state = .unreadable };
+            continue;
+        };
         fingerprints[filled] = .{
             .path = path,
             .state = .present,
@@ -622,16 +630,12 @@ fn collectRootFingerprints(
     return fingerprints;
 }
 
-fn candidateDirectoryDigest(
+fn candidateDirectoryDigestFromDir(
     alloc: Allocator,
     root: SkillRoot,
+    dir: *std.Io.Dir,
 ) Allocator.Error!?[std.crypto.hash.sha2.Sha256.digest_length]u8 {
-    var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        return null;
-    };
-    defer dir.close(io_mod.getIo());
-    var entries = collectSkillEntries(alloc, &dir) catch |err| {
+    var entries = collectSkillEntries(alloc, dir) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return null;
     };
@@ -707,11 +711,17 @@ fn appendWorkspaceRoots(
 }
 
 fn appendSpecRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), base: []const u8, spec: skill_contract.RootSpec) !void {
-    try appendOwnedRoot(alloc, roots, try std.Io.Dir.path.join(alloc, &.{ base, spec.path }), spec.source, base);
+    try appendOwnedRoot(alloc, roots, try std.Io.Dir.path.join(alloc, &.{ base, spec.path }), spec.source, base, base);
 }
 
-fn appendDupeRoot(alloc: Allocator, roots: *std.ArrayList(SkillRoot), source: SkillSource, path: []const u8) !void {
-    try appendOwnedRoot(alloc, roots, try alloc.dupe(u8, path), source, null);
+fn appendDupeRoot(
+    alloc: Allocator,
+    roots: *std.ArrayList(SkillRoot),
+    source: SkillSource,
+    path: []const u8,
+    root_read_authority: ?[]const u8,
+) !void {
+    try appendOwnedRoot(alloc, roots, try alloc.dupe(u8, path), source, root_read_authority, null);
 }
 
 fn appendOwnedRoot(
@@ -719,6 +729,7 @@ fn appendOwnedRoot(
     roots: *std.ArrayList(SkillRoot),
     path: []u8,
     source: SkillSource,
+    root_read_authority: ?[]const u8,
     read_authority: ?[]const u8,
 ) !void {
     if (containsRootPath(roots.items, path)) {
@@ -729,6 +740,7 @@ fn appendOwnedRoot(
     roots.append(alloc, .{
         .path = path,
         .source = source,
+        .root_read_authority = root_read_authority,
         .read_authority = read_authority,
     }) catch |err| {
         alloc.free(path);
@@ -887,8 +899,8 @@ fn appendSkillsFromDir(
     root: SkillRoot,
 ) Allocator.Error!void {
     var dir = openSkillRoot(alloc, root, .{ .iterate = true }) catch |err| {
-        if ((err == error.FileNotFound or err == error.NotDir) and rootPathIsMissing(root.path)) return;
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if ((err == error.FileNotFound or err == error.NotDir) and try rootPathIsMissing(alloc, root)) return;
         if (diagnostics) |items| try appendSkillDiagnostic(alloc, items, root.path, root.source, .root, .unreadable, unreadableReason(err));
         return;
     };
@@ -911,18 +923,38 @@ fn openSkillRoot(
     root: SkillRoot,
     options: std.Io.Dir.OpenOptions,
 ) !std.Io.Dir {
-    return if (root.read_authority) |authority|
-        openContainedDir(alloc, root.path, authority, options)
-    else
-        io_mod.openDirAbsoluteNoFollow(root.path, options);
+    if (root.root_read_authority) |authority| {
+        return openContainedDir(alloc, root.path, authority, options);
+    }
+    return io_mod.openDirAbsoluteNoFollow(root.path, options) catch |err| {
+        if (err == error.NotDir) {
+            const stat = std.Io.Dir.cwd().statFile(
+                io_mod.getIo(),
+                root.path,
+                .{ .follow_symlinks = false },
+            ) catch return err;
+            if (stat.kind == .sym_link) return classifyUnfollowedRootSymlink(alloc, root.path);
+        }
+        return err;
+    };
 }
 
-fn rootPathIsMissing(path: []const u8) bool {
+/// Classifies an unfollowed root symlink without opening its target so
+/// diagnostics report `broken symlink`, `symlink loop`, or
+/// `symlink outside authorized folder` instead of `not a directory`.
+fn classifyUnfollowedRootSymlink(alloc: Allocator, path: []const u8) anyerror {
+    const canonical = io_mod.realpathAlloc(alloc, path) catch |err| return err;
+    alloc.free(canonical);
+    return error.PathOutsideReadAuthority;
+}
+
+fn rootPathIsMissing(alloc: Allocator, root: SkillRoot) error{OutOfMemory}!bool {
+    const path = root.path;
     if (!std.Io.Dir.path.isAbsolute(path)) return false;
     var components = std.Io.Dir.path.componentIterator(path);
-    const root = components.root() orelse return false;
+    const fs_root = components.root() orelse return false;
     var component = components.next() orelse return false;
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch return false;
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), fs_root, .{}) catch return false;
     defer dir.close(io_mod.getIo());
 
     while (true) {
@@ -930,9 +962,19 @@ fn rootPathIsMissing(path: []const u8) bool {
         const stat = dir.statFile(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch |err| {
             return err == error.FileNotFound;
         };
-        if (stat.kind != .directory) return false;
         const next_component = components.next() orelse return false;
-        const next_dir = dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch return false;
+        const next_dir = switch (stat.kind) {
+            .directory => dir.openDir(io_mod.getIo(), component.name, .{ .follow_symlinks = false }) catch return false,
+            .sym_link => blk: {
+                const authority = root.root_read_authority orelse return false;
+                const prefix = component.path;
+                break :blk openContainedDir(alloc, prefix, authority, .{}) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    return false;
+                };
+            },
+            else => return false,
+        };
         dir.close(io_mod.getIo());
         dir = next_dir;
         component = next_component;
@@ -1110,6 +1152,11 @@ fn appendSkillCandidate(
     else
         null;
     errdefer if (read_authority) |authority| alloc.free(authority);
+    const root_read_authority = if (root.root_read_authority) |authority|
+        try alloc.dupe(u8, authority)
+    else
+        null;
+    errdefer if (root_read_authority) |authority| alloc.free(authority);
 
     try skills.append(alloc, .{
         .name = skill_name,
@@ -1117,6 +1164,7 @@ fn appendSkillCandidate(
         .path = path,
         .source = root.source,
         .read_authority = read_authority,
+        .root_read_authority = root_read_authority,
         .metadata_inode = file_stat.inode,
         .metadata_size = file_stat.size,
         .metadata_mtime = file_stat.mtime,
@@ -1180,10 +1228,16 @@ pub fn openValidatedSkillCandidate(alloc: Allocator, skill: Skill) error{OutOfMe
         };
     } else strict: {
         const parent_path = std.Io.Dir.path.dirname(skill.path) orelse return .{ .skipped = .unreadable };
-        var parent_dir = io_mod.openDirAbsoluteNoFollow(parent_path, .{}) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
-        };
+        var parent_dir = if (skill.root_read_authority) |root_authority|
+            openContainedDir(alloc, parent_path, root_authority, .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
+            }
+        else
+            io_mod.openDirAbsoluteNoFollow(parent_path, .{}) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                return if (err == error.FileNotFound) .missing else .{ .skipped = .unreadable };
+            };
         defer parent_dir.close(io_mod.getIo());
         break :strict parent_dir.openDir(io_mod.getIo(), candidate_name, .{ .follow_symlinks = false }) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -1900,8 +1954,14 @@ fn statKnownSkill(skill: Skill) !std.Io.File.Stat {
 fn loadKnownSkill(alloc: Allocator, previous: Skill) !?Skill {
     var candidate_dir = if (previous.read_authority) |authority|
         openContainedDir(alloc, previous.path, authority, .{}) catch return null
-    else
-        io_mod.openDirAbsoluteNoFollow(previous.path, .{}) catch return null;
+    else if (previous.root_read_authority) |root_authority| blk: {
+        const parent_path = std.Io.Dir.path.dirname(previous.path) orelse return null;
+        const candidate_name = std.Io.Dir.path.basename(previous.path);
+        if (candidate_name.len == 0) return null;
+        var parent_dir = openContainedDir(alloc, parent_path, root_authority, .{}) catch return null;
+        defer parent_dir.close(io_mod.getIo());
+        break :blk parent_dir.openDir(io_mod.getIo(), candidate_name, .{ .follow_symlinks = false }) catch return null;
+    } else io_mod.openDirAbsoluteNoFollow(previous.path, .{}) catch return null;
     defer candidate_dir.close(io_mod.getIo());
     var file = switch (try openPrimarySkillFile(
         alloc,
@@ -1932,12 +1992,18 @@ fn loadKnownSkill(alloc: Allocator, previous: Skill) !?Skill {
     else
         null;
     errdefer if (authority) |value| alloc.free(value);
+    const root_authority = if (previous.root_read_authority) |value|
+        try alloc.dupe(u8, value)
+    else
+        null;
+    errdefer if (root_authority) |value| alloc.free(value);
     return .{
         .name = name,
         .description = description,
         .path = path,
         .source = previous.source,
         .read_authority = authority,
+        .root_read_authority = root_authority,
         .metadata_inode = stat.inode,
         .metadata_size = stat.size,
         .metadata_mtime = stat.mtime,
@@ -1973,6 +2039,10 @@ fn compactCloneSkills(
             byte_count = std.math.add(usize, byte_count, authority.len) catch
                 return error.OutOfMemory;
         }
+        if (skill.root_read_authority) |authority| {
+            byte_count = std.math.add(usize, byte_count, authority.len) catch
+                return error.OutOfMemory;
+        }
     }
     const skills = try alloc.alloc(Skill, source.len);
     errdefer if (skills.len > 0) alloc.free(skills);
@@ -1988,12 +2058,17 @@ fn compactCloneSkills(
             copyCompactString(backing, &cursor, value)
         else
             null;
+        const root_authority = if (skill.root_read_authority) |value|
+            copyCompactString(backing, &cursor, value)
+        else
+            null;
         skills[index] = .{
             .name = name,
             .description = description,
             .path = path,
             .source = skill.source,
             .read_authority = authority,
+            .root_read_authority = root_authority,
             .metadata_inode = skill.metadata_inode,
             .metadata_size = skill.metadata_size,
             .metadata_mtime = skill.metadata_mtime,
@@ -2382,6 +2457,7 @@ fn catalogMatches(runtime: *const Runtime, catalog: LoadedCatalog) bool {
             !std.mem.eql(u8, active.path, refreshed.path) or
             active.source != refreshed.source or
             !optionalStringEqual(active.read_authority, refreshed.read_authority) or
+            !optionalStringEqual(active.root_read_authority, refreshed.root_read_authority) or
             !skillFingerprintEqual(active, refreshed))
         {
             return false;
@@ -4059,6 +4135,7 @@ pub fn freeSkill(alloc: Allocator, skill: Skill) void {
     alloc.free(skill.description);
     alloc.free(skill.path);
     if (skill.read_authority) |read_authority| alloc.free(read_authority);
+    if (skill.root_read_authority) |root_read_authority| alloc.free(root_read_authority);
 }
 
 pub fn freeSkills(alloc: Allocator, skills: []Skill) void {
@@ -8098,4 +8175,159 @@ test "skill catalog refresh skips broken roots (file, ENOTDIR ancestor, broken s
     try std.testing.expectEqual(Runtime.GenerationStatus.current, runtime.generationStatus(gen2));
     try std.testing.expectEqual(@as(usize, 0), runtime.items.len);
     try std.testing.expectEqual(@as(usize, 3), runtime.diagnostics.len);
+}
+
+test "symlinked skills root: follows authorized home managed root, refreshes changes, keeps candidate links rejected" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/dotfiles/skills/dot-one/SKILL.md",
+        "---\nname: dot-one\ndescription: from symlinked managed root\n---\n\nDOT_ONE_BODY\n",
+    );
+    try writeTempFile(
+        &tmp,
+        "home/other-skill/SKILL.md",
+        "---\nname: other-skill\ndescription: candidate symlink must stay rejected\n---\n\nOTHER_BODY\n",
+    );
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "home/workspace");
+    try createTempSymlinkOrSkip(&tmp, "../dotfiles/skills", "home/.fx/skills");
+    try createTempSymlinkOrSkip(&tmp, "../../other-skill", "home/dotfiles/skills/linked-cand");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    // Initial discovery loads dot-one, invokes it cleanly via openValidatedSkillCandidate,
+    // and still rejects the symlinked subfolder inside the managed root with link_not_followed.
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+    try std.testing.expectEqualStrings("dot-one", runtime.items[0].name);
+    try std.testing.expectEqual(SkillSource.global_fx, runtime.items[0].source);
+    try std.testing.expectEqual(@as(?[]const u8, null), runtime.items[0].read_authority);
+    try std.testing.expectEqual(@as(usize, 1), runtime.diagnostics.len);
+    try std.testing.expectEqual(SkillDiagnosticScope.candidate, runtime.diagnostics[0].scope);
+    try std.testing.expectEqual(SkillDiagnosticCause.link_not_followed, runtime.diagnostics[0].cause);
+
+    var opened = switch (try openValidatedSkillCandidate(alloc, runtime.items[0])) {
+        .current => |candidate| candidate,
+        else => return error.TestUnexpectedResult,
+    };
+    opened.deinit();
+
+    // Adding a second skill inside the symlink target must be picked up by collectRootFingerprints.
+    try writeTempFile(
+        &tmp,
+        "home/dotfiles/skills/dot-two/SKILL.md",
+        "---\nname: dot-two\ndescription: added later\n---\n\nDOT_TWO_BODY\n",
+    );
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
+}
+
+test "symlinked skills root: dangling, loop, file target, and unauthorized outside target report accurate reasons" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+
+    const Case = struct {
+        name: []const u8,
+        target: []const u8,
+        setup_file: bool = false,
+        setup_outside: bool = false,
+        expected_reason: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .name = "dangling", .target = "does-not-exist", .expected_reason = "broken symlink" },
+        .{ .name = "loop", .target = "skills", .expected_reason = "symlink loop" },
+        .{ .name = "regular-file", .target = "../plain-file", .setup_file = true, .expected_reason = "not a directory" },
+        .{ .name = "outside-home", .target = "../../outside-skills", .setup_outside = true, .expected_reason = "symlink outside authorized folder" },
+    };
+
+    for (cases) |case| {
+        errdefer std.debug.print("failed symlinked root case: {s}\n", .{case.name});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+
+        try tmp.dir.createDirPath(io, "home/.fx");
+        try tmp.dir.createDirPath(io, "home/workspace");
+        if (case.setup_file) try writeTempFile(&tmp, "home/plain-file", "hello\n");
+        if (case.setup_outside) {
+            try writeTempFile(
+                &tmp,
+                "outside-skills/escape/SKILL.md",
+                "---\nname: escape\ndescription: must not load\n---\nbody\n",
+            );
+        }
+        try createTempSymlinkOrSkip(&tmp, case.target, "home/.fx/skills");
+
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home);
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+        defer alloc.free(workspace);
+        const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+        defer alloc.free(managed);
+
+        var discovery = try loadVisibleSkills(alloc, workspace, home, managed, test_root_policy);
+        defer discovery.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), discovery.skills.len);
+        try std.testing.expectEqual(@as(usize, 1), discovery.diagnostics.len);
+        try std.testing.expectEqual(SkillDiagnosticScope.root, discovery.diagnostics[0].scope);
+        try std.testing.expectEqual(SkillDiagnosticCause.unreadable, discovery.diagnostics[0].cause);
+        try std.testing.expectEqualStrings(case.expected_reason, discovery.diagnostics[0].reason orelse "");
+    }
+}
+
+test "symlinked skills root: refresh detects new skill added inside symlinked workspace .agents/skills" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeTempFile(
+        &tmp,
+        "home/workspace/shared-skills/first/SKILL.md",
+        "---\nname: first\ndescription: initial\n---\nbody\n",
+    );
+    try tmp.dir.createDirPath(io, "home/workspace/.agents");
+    try tmp.dir.createDirPath(io, "home/.fx/skills");
+    try createTempSymlinkOrSkip(&tmp, "../shared-skills", "home/workspace/.agents/skills");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const managed = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "skills" });
+    defer alloc.free(managed);
+
+    var runtime = Runtime{ .dir = try alloc.dupe(u8, managed) };
+    defer runtime.deinit(alloc);
+
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(@as(usize, 1), runtime.items.len);
+
+    // Add a second skill inside the symlink target; fingerprint must detect it.
+    try writeTempFile(
+        &tmp,
+        "home/workspace/shared-skills/second/SKILL.md",
+        "---\nname: second\ndescription: added\n---\nbody\n",
+    );
+    _ = try runtime.requestRefresh(alloc, workspace, home, test_root_policy);
+    try std.testing.expectEqual(RefreshCompletion.adopted, try waitForRefreshForTest(&runtime, alloc, workspace, test_root_policy));
+    try std.testing.expectEqual(@as(usize, 2), runtime.items.len);
 }
