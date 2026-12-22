@@ -2582,12 +2582,16 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Whether a decision or auth surface (approval/permission card,
-        /// question prompt, wait card, auth/team picker, MCP host confirm/auth
-        /// screen, fork or picker confirmation, or compact menu) currently owns
-        /// input, so a split bracketed-paste start marker never quiet-expires
-        /// into raw typing (R4.1).
+        /// question prompt, wait card, auth/team picker, inline `/provider`
+        /// column picker, MCP host confirm/auth screen, fork or picker
+        /// confirmation, or compact menu) currently owns input, so a split
+        /// bracketed-paste start marker never quiet-expires into raw typing
+        /// (R4.1). `/settings` is excluded because raw bytes only filter its
+        /// search box and Enter cannot mutate permission mode or settings.
         pub fn pasteMarkerNoIdleTimeoutActive(app: *App, agent: *AppAgent) bool {
-            return orphanControlStringSurfaceActive(app, agent) or decisionSurfaceActiveForReplayGuard(app, agent);
+            if (orphanControlStringSurfaceActive(app, agent) or decisionSurfaceActiveForReplayGuard(app, agent)) return true;
+            if (!agentsMenuActive(app) and provider_picker_runtime.Runtime(App).hasQuery(app)) return true;
+            return false;
         }
 
         fn routeActiveModalInput(
@@ -30297,6 +30301,29 @@ test "a split paste start marker paused past paste_stall_ms neither approves an 
             try std.testing.expectEqualStrings("hello\nworld", app.input_runtime.edit_state.input.items);
         }
     }
+}
+
+test "pasteMarkerNoIdleTimeoutActive covers inline /provider column picker and excludes /settings" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    // Plain composer: false.
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+    // Inline /provider column picker (.provider, .method, .team stages): true.
+    for ([_][]const u8{ "/provider ", "/provider vercel ", "/provider vercel oauth " }) |line| {
+        app.input_runtime.inputResetState().clearCurrent(alloc);
+        try app.input_runtime.edit_state.setText(alloc, line);
+        try std.testing.expect(provider_picker_runtime.Runtime(RoutingFakeApp).hasQuery(&app));
+        try std.testing.expect(Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+    }
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
+
+    // /settings menu: false (raw bytes only filter the search box and Enter does not mutate settings).
+    app.input_runtime.settings_menu.open();
+    try std.testing.expect(!Runtime(RoutingFakeApp).pasteMarkerNoIdleTimeoutActive(&app, app.agent()));
 }
 
 test "a legacy mouse report at column or row 251, whose byte wraps to Esc, leaves the draft as it was and keeps the next key" {

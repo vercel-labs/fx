@@ -6143,4 +6143,36 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     },
     90_000,
   );
+
+  test(
+    "typing '[' and literal '[200~hello' after Esc and unheld expiry on the composer shows them promptly",
+    async () => {
+      const ctx = await launchScenario([]);
+
+      // 1. Bare Esc followed by >6 s quiet expiry: lone '[' must appear promptly (<500 ms), not hidden for 1000 ms.
+      ctx.session.sendKeysImmediate(["Escape"]);
+      await Bun.sleep(6_200);
+      const sentAt = Date.now();
+      ctx.session.sendLiteralImmediate("[");
+      const bracketPane = await waitForPaneState(ctx.session, "lone '[' prompt visibility after Esc", (value) =>
+        value.includes("┃ ["),
+      );
+      const elapsedMs = Date.now() - sentAt;
+      expect(bracketPane).toContain("┃ [");
+      expect(elapsedMs).toBeLessThan(600);
+
+      // 2. Bare Esc followed by >6 s quiet expiry: literal '[200~hello' stays literal text, never enters bracketed paste.
+      await ctx.session.sendKeys("C-u");
+      ctx.session.sendKeysImmediate(["Escape"]);
+      await Bun.sleep(6_200);
+      await ctx.session.sendLiteralText("[200~hello");
+      const literalPane = await waitForPaneState(ctx.session, "literal [200~hello after Esc", (value) =>
+        value.includes("[200~hello"),
+      );
+      expect(literalPane).toContain("[200~hello");
+      expect(traceLinesWith(ctx.tracePath, "paste begin")).toEqual([]);
+      await assertProcessAliveAndClean(ctx);
+    },
+    60_000,
+  );
 });
