@@ -5838,3 +5838,20 @@ test "a subagent report that opened a turn is summarized after a compaction, not
     try std.testing.expect(std.mem.count(u8, text, output) == 0);
     try std.testing.expect(text.len < 4 * 2_048 + 4_096);
 }
+
+test "a compacted turn's image leaves a note naming its saved file" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // As the terminal sends one, with its placeholder, and saved as a blob.
+    var pasted = [_]core_types.ImageAttachment{.{ .id = 1, .path = @constCast("/Users/example/logo.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/ab") }};
+    // As `fx ask --image` sends one in a session that keeps no file of it.
+    var attached = [_]core_types.ImageAttachment{.{ .id = 2, .path = @constCast("/Users/example/chart.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("iVBORw0K") }};
+    var history: [6]HistoryTurn = undefined;
+    history[0] = .{ .assistant = .{ .user = .{ .text = @constCast("What does [Image #1] say?"), .images = &pasted }, .assistant = @constCast("It says FX.") } };
+    history[1] = .{ .assistant = .{ .user = .{ .text = @constCast("Describe the chart."), .images = &attached }, .assistant = @constCast("It rises.") } };
+    for (history[2..]) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    const text = try compactedTextForTest(arena, &history, "");
+    try std.testing.expect(std.mem.find(u8, text, "User 1:\n[There was an image here (Image #1), saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\"; read_file it to see it again.]\nWhat does [Image #1] say?\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "User 2:\n[There was an image here (Image #2), not saved.]\nDescribe the chart.\n") != null);
+}

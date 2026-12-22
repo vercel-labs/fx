@@ -8,9 +8,12 @@ import io
 import json
 import os
 import pathlib
+import select
+import signal
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -18,6 +21,7 @@ from unittest import mock
 from scripts import child_process
 from scripts.pgso import distributed, parallel, parallel_native
 from scripts.pgso.model import PgsoError
+from scripts.pgso.runner import PipelineCancelled, cancellation_guard
 
 FAKE_SHA = "a" * 40
 OTHER_SHA = "b" * 40
@@ -1745,6 +1749,458 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertEqual(1, fail.returncode)
             self.assertNotIn("Traceback", fail.stderr)
             self.assertIn("Parallel PGSO failed:", fail.stderr)
+
+    def test_cancelled_checkpoint_verification_on_retry_preserves_cached_stage_dirs(self) -> None:
+        from scripts.pgso.runner import PipelineCancelled
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-cancel-") as tmp:
+            root = pathlib.Path(tmp)
+            output_dir = root / "out"
+            logs_dir = output_dir / "logs"
+            logs_dir.mkdir(parents=True)
+            checkpoints = parallel.CheckpointStore(output_dir / "checkpoints.json")
+
+            seed_dir = output_dir / "seed"
+            (seed_dir / "keep.txt").parent.mkdir(parents=True, exist_ok=True)
+            (seed_dir / "keep.txt").write_text("seed-ok", encoding="utf-8")
+            checkpoints.save(
+                "seed",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "release_build": False,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_seed_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_seed(
+                    output_dir=output_dir,
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    llvm_bin=root / "llvm",
+                    hyperfine=root / "hyperfine",
+                    bun=root / "bun",
+                    zig="zig",
+                    base_env={},
+                    release_env={},
+                    release_build=False,
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((seed_dir / "keep.txt").is_file())
+
+            phase_dir = output_dir / "training"
+            shard_dir = phase_dir / "train-1"
+            shard_dir.mkdir(parents=True)
+            (shard_dir / "keep.txt").write_text("shard-ok", encoding="utf-8")
+            checkpoints.save(
+                "training-train-1",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "instrumented_sha256": "1" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_shard_manifest", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_parallel_shards(
+                    phase="training",
+                    plan=[{"id": "train-1", "scenarios": "direct-help"}],
+                    phase_dir=phase_dir,
+                    output_dir=output_dir,
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    configured_workers=1,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    artifact_key="instrumented_sha256",
+                    expected_artifact_sha256="1" * 64,
+                    retry=True,
+                    peak_tracker=parallel.PeakTracker(),
+                    worker_runner=mock.Mock(),
+                    command_for_row=mock.Mock(),
+                )
+            rm.assert_not_called()
+            self.assertTrue((shard_dir / "keep.txt").is_file())
+
+            candidate_dir = output_dir / "candidate"
+            candidate_dir.mkdir(parents=True)
+            (candidate_dir / "keep.txt").write_text("cand-ok", encoding="utf-8")
+            checkpoints.save(
+                "candidate",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "release_build": False,
+                    "instrumented_sha256": "1" * 64,
+                    "training_inputs_sha256": "2" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_training_inputs_digest", return_value="2" * 64),
+                mock.patch.object(parallel, "_verify_candidate_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_candidate(
+                    output_dir=output_dir,
+                    seed_dir=seed_dir,
+                    training_dir=phase_dir,
+                    training_plan=[],
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    inst_sha="1" * 64,
+                    llvm_bin=root / "llvm",
+                    zig="zig",
+                    base_env={},
+                    release_env={},
+                    release_build=False,
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((candidate_dir / "keep.txt").is_file())
+
+            measure_dir = output_dir / "measure" / "measure-1"
+            measure_dir.mkdir(parents=True)
+            (measure_dir / "keep.txt").write_text("measure-ok", encoding="utf-8")
+            checkpoints.save(
+                "measure-measure-1",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "candidate_sha256": "3" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_measure_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_measure(
+                    output_dir=output_dir,
+                    candidate_dir=candidate_dir,
+                    measure_plan=[{"id": "measure-1", "startup": "help", "heavy": ""}],
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    cand_sha="3" * 64,
+                    hyperfine=root / "hyperfine",
+                    base_env={},
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((measure_dir / "keep.txt").is_file())
+
+    def test_cli_entrypoints_report_pipeline_cancelled_without_traceback(self) -> None:
+        from scripts.pgso import __main__ as pgso_main, addon
+        from scripts.pgso.runner import PipelineCancelled
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(parallel, "parse_args", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, parallel.main([]))
+        self.assertIn("Parallel PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(pgso_main, "parse_args", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, pgso_main.main([]))
+        self.assertIn("PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(distributed, "run_plan", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, distributed.main(["plan", "--phase", "training", "--target", "x86_64-linux"]))
+        self.assertIn("Distributed PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(addon, "_run_command", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, addon.main(["build", "--llvm-bin", "/tmp/llvm", "--output-dir", "/tmp/out"]))
+        self.assertIn("pipeline cancelled by SIGTERM", err.getvalue())
+
+        from scripts import compare_signed_macos
+        from scripts.pgso import corpus as pgso_corpus, ir_cold_pre_minsize, ir_merge_similar
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(pgso_corpus, "load_corpus", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, pgso_corpus.main(["--manifest", "scripts/pgso/corpus.json", "--list"]))
+        self.assertIn("PGSO corpus failed: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(ir_merge_similar, "merge_similar_cold", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(
+                1,
+                ir_merge_similar.main(["--libllvm", "/tmp/libLLVM.so", "/tmp/in.bc", "/tmp/out.bc"]),
+            )
+        self.assertIn("ir_merge_similar: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(ir_cold_pre_minsize, "_cmd_inspect", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(
+                1,
+                ir_cold_pre_minsize.main(["--libllvm", "/tmp/libLLVM.so", "inspect", "/tmp/in.bc"]),
+            )
+        self.assertIn("ir_cold_pre_minsize: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(compare_signed_macos, "main", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, compare_signed_macos._run_cli())
+        self.assertIn("compare_signed_macos: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_linux_native_cancellation_cancels_queued_unit_shards(self) -> None:
+        from scripts.pgso.runner import PipelineCancelled
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-cancel-") as tmp:
+            root = pathlib.Path(tmp)
+            ctx = parallel_native.NativeContext(
+                repo_root=root,
+                output_dir=root / "native-tests",
+                target="x86_64-linux",
+                source_sha=FAKE_SHA,
+                toolchain=_fake_toolchain("x86_64-linux"),
+                zig="zig",
+                llvm_bin=root / "llvm",
+            )
+            shard1_started = threading.Event()
+            release_shard1 = threading.Event()
+            started_units: list[str] = []
+            lock = threading.Lock()
+
+            def fake_worker(
+                *,
+                worker_name: str,
+                commands: list[tuple[str, ...] | parallel_native.UnitTestCommand],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                if worker_name == "native-driver":
+                    shard1_started.wait(timeout=5.0)
+                    raise PipelineCancelled("pipeline cancelled by SIGTERM")
+                with lock:
+                    started_units.append(worker_name)
+                if worker_name == "unit-tests-1of5":
+                    shard1_started.set()
+                    release_shard1.wait(timeout=0.3)
+                _write_unit_summary(commands[-1], 10)
+                return 0
+
+            with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"):
+                parallel_native.run_native_tests(
+                    ctx,
+                    workers=2,
+                    only="all",
+                    worker_runner=fake_worker,
+                    python_exe=sys.executable,
+                    logs_dir=root / "logs",
+                )
+            release_shard1.set()
+            self.assertEqual(["unit-tests-1of5"], started_units)
+
+    def test_run_native_tests_sigterm_to_worker_thread_cancels_promptly_without_starting_queued_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ctx = parallel_native.NativeContext(
+                repo_root=root,
+                output_dir=root / "native-tests",
+                target="x86_64-linux",
+                source_sha=FAKE_SHA,
+                toolchain=_fake_toolchain("x86_64-linux"),
+                zig="zig",
+                llvm_bin=root / "llvm",
+            )
+            fifo_driver = root / "driver.pid"
+            fifo_shard1 = root / "shard1.pid"
+            os.mkfifo(fifo_driver)
+            os.mkfifo(fifo_shard1)
+            fd_driver = os.open(fifo_driver, os.O_RDWR | os.O_NONBLOCK)
+            fd_shard1 = os.open(fifo_shard1, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, fd_driver)
+            self.addCleanup(os.close, fd_shard1)
+
+            started_units: list[str] = []
+            worker_tids: list[int] = []
+            lock = threading.Lock()
+            tids_ready = threading.Event()
+            signalled_at: list[float] = []
+
+            def real_child_worker(
+                *,
+                worker_name: str,
+                commands: list[tuple[str, ...] | parallel_native.UnitTestCommand],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                tid = threading.get_ident()
+                with lock:
+                    worker_tids.append(tid)
+                    if worker_name != "native-driver":
+                        started_units.append(worker_name)
+                    if len(worker_tids) >= 2:
+                        tids_ready.set()
+                fifo = fifo_driver if worker_name == "native-driver" else fifo_shard1
+                if worker_name in ("native-driver", "unit-tests-1of5"):
+                    return parallel._run_to_log(
+                        ("sh", "-c", 'echo $$ > "$1"; exec sleep 6', "sh", str(fifo)),
+                        cwd=root,
+                        env=os.environ.copy(),
+                        log_path=log_path,
+                        timeout_s=30,
+                    )
+                _write_unit_summary(commands[-1], 10)
+                return 0
+
+            def trigger_worker_sigterm() -> None:
+                self.assertTrue(tids_ready.wait(timeout=10.0))
+                for fd in (fd_driver, fd_shard1):
+                    ready, _, _ = select.select([fd], [], [], 10.0)
+                    if ready:
+                        os.read(fd, 64)
+                with lock:
+                    target_tid = worker_tids[0]
+                signalled_at.append(time.monotonic())
+                signal.pthread_kill(target_tid, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_worker_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    parallel_native.run_native_tests(
+                        ctx,
+                        workers=2,
+                        only="all",
+                        worker_runner=real_child_worker,
+                        python_exe=sys.executable,
+                        logs_dir=root / "logs",
+                    )
+            finished_at = time.monotonic()
+            killer.join(timeout=5)
+            self.assertEqual(len(signalled_at), 1)
+            self.assertLess(finished_at - signalled_at[0], 2.0)
+            self.assertEqual(["unit-tests-1of5"], started_units)
+
+    def test_run_parallel_shards_sigterm_to_worker_thread_cancels_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fifos = [root / f"shard-{index}.pid" for index in range(2)]
+            fds = []
+            for fifo in fifos:
+                os.mkfifo(fifo)
+                fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+                fds.append(fd)
+                self.addCleanup(os.close, fd)
+
+            started: list[str] = []
+            worker_tids: list[int] = []
+            lock = threading.Lock()
+            two_started = threading.Event()
+            signalled_at: list[float] = []
+
+            def worker_runner(
+                *,
+                worker_name: str,
+                commands: Sequence[tuple[str, ...]],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                with lock:
+                    slot = len(started)
+                    started.append(worker_name)
+                    worker_tids.append(threading.get_ident())
+                    if len(started) >= 2:
+                        two_started.set()
+                if slot < 2:
+                    return parallel._run_to_log(
+                        ("sh", "-c", 'echo $$ > "$1"; exec sleep 6', "sh", str(fifos[slot])),
+                        cwd=root,
+                        env=os.environ.copy(),
+                        log_path=log_path,
+                        timeout_s=30,
+                    )
+                return 0
+
+            def trigger_worker_sigterm() -> None:
+                self.assertTrue(two_started.wait(timeout=10.0))
+                for fd in fds:
+                    ready, _, _ = select.select([fd], [], [], 10.0)
+                    if ready:
+                        os.read(fd, 64)
+                with lock:
+                    target_tid = worker_tids[0]
+                signalled_at.append(time.monotonic())
+                signal.pthread_kill(target_tid, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_worker_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            plan = [{"id": f"train-{index}", "scenarios": "direct-help"} for index in range(1, 5)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    parallel._run_parallel_shards(
+                        phase="training",
+                        plan=plan,
+                        phase_dir=root / "training",
+                        output_dir=root,
+                        logs_dir=root / "logs",
+                        checkpoints=parallel.CheckpointStore(root / "checkpoints"),
+                        configured_workers=2,
+                        source_sha=FAKE_SHA,
+                        target="x86_64-linux",
+                        artifact_key="instrumented_sha256",
+                        expected_artifact_sha256="1" * 64,
+                        retry=False,
+                        peak_tracker=parallel.PeakTracker(),
+                        worker_runner=worker_runner,
+                        command_for_row=lambda row, _out: (str(row["id"]),),
+                    )
+            finished_at = time.monotonic()
+            killer.join(timeout=5)
+            self.assertEqual(len(signalled_at), 1)
+            self.assertLess(finished_at - signalled_at[0], 2.0)
+            self.assertEqual(len(started), 2)
 
 
 if __name__ == "__main__":

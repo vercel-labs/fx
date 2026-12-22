@@ -1,37 +1,28 @@
 ---------------------- MODULE ReleaseHandoff ----------------------
 (*
-The external handoff in scripts/release_handoff.py, for two runs. Mode "dry-run"
-is release-dry-run.yml: `import-one --mode dry-run --run-attempt 1`, no signing,
-no publication, and the dry-run signer list. Mode "release" is the opt-in
-external mode of release.yml on a push to main, `import-one --mode release
---run-attempt 1`, with its own signer list. Only an opted-in release run uses
-it. A run that did not opt in is outside this model.
+The external dry-run handoff in scripts/release_handoff.py for release-dry-run.yml:
+`import-one --mode dry-run --run-attempt 1`, no signing, no publication, and the
+dry-run signer list. Production releases build only on GitHub-hosted runners and
+`--mode release` is refused.
 
-Transport, both runs: GitHub creates a temporary, unpublished staging draft when
-the run starts: fx-staging-dry-run-{run}-1 for a dry run, fx-staging-release-{run}-1
-for a release run. The local coordinator uploads each signed bundle to that draft.
-GitHub runs `import-one` for each upload, verifies both external targets and all
-four builds, and on success discards that run's matching draft. A failed or
-interrupted run keeps its draft. Only GitHub creates or deletes a draft. An
-offline coordinator cannot send a new bundle.
+Transport: GitHub creates a temporary, unpublished staging draft when the run
+starts: fx-staging-dry-run-{run}-1. The local coordinator uploads each signed
+bundle to that draft. GitHub runs `import-one` for each upload, verifies both
+external targets and all four builds, and on success discards that run's matching
+draft. A failed or interrupted run keeps its draft. Only GitHub creates or deletes
+a draft. An offline coordinator cannot send a new bundle.
 
-Receipts: every receipt has signing_eligible=false, in both modes. A receipt is
-never authority to sign. Signing and publishing need the gates and the order below.
+Receipts: every receipt has signing_eligible=false. A receipt is never authority
+to sign.
 
-Isolation: each run checks bundles against its own signer list only. A bundle
-signed by the other run's key is refused. Each bundle binds its mode in its signed
-handoff, and a bundle whose mode differs from the run's mode is refused. Both
-external targets must be accepted with receipts of this run's mode before anything
-else happens.
+Isolation: the run checks bundles against its dry-run signer list only. A bundle
+signed by another key is refused. Each bundle binds its mode in its signed
+handoff, and a bundle whose mode differs from dry-run is refused. Both external
+targets must be accepted with dry-run receipts before the check passes.
 
-Release run only: native builds must succeed, the check must pass, the
-`apple-signing` gate must be approved before signing, and the `release` gate must
-be approved before publishing. Signing needs the passed check, so it needs both
-verified release receipts. Publishing needs a signed run. Neither mode accepts
-an upload from the other mode or an attempt above 1.
-
-GitHub reruns are refused. A fresh dispatch has a new run ID and is a different run. A retry is a local retry only: it imports
-again the bundle the run already produced. A retry never re-runs GitHub.
+GitHub reruns are refused. A fresh dispatch has a new run ID and is a different
+run. A retry is a local retry only: it imports again the bundle the run already
+produced. A retry never re-runs GitHub.
 
 Flow: four builds finish, two on GitHub and two external. Each external target is
 imported on its own. An import is accepted or refused for that target alone. A
@@ -46,32 +37,26 @@ transfer that comes out partial is a transient failure and does not fix the cont
 Planted faults (constant Fault), each removes one guard:
   skip-upload         the check does not wait for the external imports.
   trust-upload        a bad bundle is accepted.
-  accept-release      a bundle whose mode is the other mode is accepted.
+  accept-release      a bundle whose mode is not dry-run is accepted.
   shared-retry        one target's retry discards the other target's accepted import.
   early-advance       the check needs only the two macOS builds.
   rerun               a retry re-runs GitHub and imports the later attempt's bundle.
   coordinator-delete  a refused upload from the coordinator deletes the draft.
   discard-failed      GitHub discards the draft of a failed or interrupted run.
-  shared-signers      a bundle signed by the other run's key is accepted.
+  shared-signers      a bundle signed by another signer's key is accepted.
   ignore-native       a failed native build does not stop the check.
-  sign-early          signing starts before the check passes.
-  skip-gates          signing and publishing ignore their approvals.
-  cleanup-early       release cleanup discards the draft before signing and verification.
-
-Release order: check passes (draft held), sign (a failed signing keeps the draft),
-Intel verification (a failure keeps it), publish approval, cleanup (discards the
-draft), then the version tag and publish.
 
 The driver also checks rules that this model leaves out, because they are
-refusals at the command line and have no state: `--run-attempt 2` is refused.
+refusals at the command line and have no state: `--mode release` and
+`--run-attempt 2` are refused.
 *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Mode, Fault, Conditions
 VARIABLES ready, natFailed, got, tries, online, bundle, draft, invalid,
-          released, crossed, approved, signedOK, verifiedOK, phase
+          released, crossed, phase
 vars == <<ready, natFailed, got, tries, online, bundle, draft, invalid,
-          released, crossed, approved, signedOK, verifiedOK, phase>>
+          released, crossed, phase>>
 
 External == {"mac-arm", "linux-x86"}
 Native == {"mac-intel", "linux-arm"}
@@ -105,21 +90,18 @@ Init ==
     /\ invalid = FALSE
     /\ released = FALSE
     /\ crossed = FALSE
-    /\ approved = {}
-    /\ signedOK = FALSE
-    /\ verifiedOK = FALSE
     /\ phase = "building"
 
 Finish(t) ==
     /\ phase = "building" /\ t \notin ready
     /\ ready' = ready \cup {t}
-    /\ UNCHANGED <<natFailed, got, tries, online, bundle, draft, invalid, released, crossed, approved, signedOK, verifiedOK, phase>>
+    /\ UNCHANGED <<natFailed, got, tries, online, bundle, draft, invalid, released, crossed, phase>>
 
 \* A native build fails. The check cannot pass after this.
 NativeFail(t) ==
     /\ phase = "building" /\ t \in Native /\ t \notin natFailed
     /\ natFailed' = natFailed \cup {t}
-    /\ UNCHANGED <<ready, got, tries, online, bundle, draft, invalid, released, crossed, approved, signedOK, verifiedOK, phase>>
+    /\ UNCHANGED <<ready, got, tries, online, bundle, draft, invalid, released, crossed, phase>>
 
 \* One local upload and GitHub's import of one external target. A refused import leaves the others alone.
 \* After the content is fixed, only that content can be imported again.
@@ -133,7 +115,7 @@ Deliver(t, kind) ==
     /\ invalid' = (invalid \/ (Accepts(kind) /\ kind /= Good))
     /\ released' = (released \/ (Accepts(kind) /\ kind = "wrong-mode"))
     /\ crossed' = (crossed \/ (Accepts(kind) /\ kind = "other-signers"))
-    /\ UNCHANGED <<ready, natFailed, tries, online, approved, signedOK, verifiedOK, phase>>
+    /\ UNCHANGED <<ready, natFailed, tries, online, phase>>
 
 \* A local retry of one refused target. It never re-runs GitHub; only the planted
 \* fault `rerun` lets the retry import a later attempt's bundle.
@@ -147,14 +129,14 @@ Retry(t) ==
                  THEN [bundle EXCEPT ![t] = Good]
                  ELSE bundle
     /\ tries' = [tries EXCEPT ![t] = 2]
-    /\ UNCHANGED <<ready, natFailed, online, draft, invalid, released, crossed, approved, signedOK, verifiedOK, phase>>
+    /\ UNCHANGED <<ready, natFailed, online, draft, invalid, released, crossed, phase>>
 
-\* Only the dry run discards its draft at this point.
+\* A passing dry-run check discards its staging draft.
 Check ==
     /\ phase = "building" /\ Ready /\ Uploaded /\ NativeOk
     /\ phase' = "checked"
-    /\ draft' = IF Mode = "dry-run" THEN "discarded" ELSE "open"
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed, approved, signedOK, verifiedOK>>
+    /\ draft' = "discarded"
+    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed>>
 
 \* GitHub ends a run whose target is refused after its retry, or whose native build failed.
 \* The draft is kept for inspection.
@@ -164,75 +146,17 @@ Fail ==
         \/ (natFailed /= {} /\ Fault /= "ignore-native"))
     /\ phase' = "failed"
     /\ draft' = IF Fault = "discard-failed" THEN "discarded" ELSE "retained"
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed, approved, signedOK, verifiedOK>>
+    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed>>
 
 \* An interrupted run keeps its draft.
 Stop(reason) ==
     /\ phase = "building" /\ phase' = reason
     /\ draft' = IF Fault = "discard-failed" THEN "discarded" ELSE "retained"
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed, approved, signedOK, verifiedOK>>
+    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed>>
 
 Connection ==
     /\ phase = "building" /\ online' = ~online
-    /\ UNCHANGED <<ready, natFailed, got, tries, bundle, draft, invalid, released, crossed, approved, signedOK, verifiedOK, phase>>
-
-\* Release run only. The `apple-signing` gate must be approved, and the check must have passed.
-Sign ==
-    /\ Mode = "release"
-    /\ (phase = "checked" \/ (Fault = "sign-early" /\ phase = "building"))
-    /\ (Fault = "skip-gates" \/ "sign" \in approved)
-    /\ phase' = "signed"
-    /\ signedOK' = TRUE
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, draft, invalid, released, crossed, approved, verifiedOK>>
-
-\* Signing fails (nonideal). The draft is kept, unless the planted fault discards it.
-SignFail ==
-    /\ Mode = "release" /\ phase = "checked" /\ Conditions = "nonideal"
-    /\ (Fault = "skip-gates" \/ "sign" \in approved)
-    /\ phase' = "failed"
-    /\ draft' = IF Fault = "discard-failed" THEN "discarded" ELSE "retained"
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed, approved, signedOK, verifiedOK>>
-
-\* Intel verification of the signed archive passes.
-Verify ==
-    /\ Mode = "release" /\ phase = "signed"
-    /\ phase' = "verified"
-    /\ verifiedOK' = TRUE
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, draft, invalid, released, crossed, approved, signedOK>>
-
-\* Intel verification fails (nonideal). The draft is kept.
-VerifyFail ==
-    /\ Mode = "release" /\ phase = "signed" /\ Conditions = "nonideal"
-    /\ phase' = "failed"
-    /\ draft' = IF Fault = "discard-failed" THEN "discarded" ELSE "retained"
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed, approved, signedOK, verifiedOK>>
-
-\* Production cleanup: after verification and the publish approval, before the version tag.
-\* The planted fault `cleanup-early` lets it run straight after the check.
-Cleanup ==
-    /\ Mode = "release"
-    /\ ((phase = "verified" /\ "publish" \in approved)
-         \/ (Fault = "cleanup-early" /\ phase = "checked"))
-    /\ phase' = "cleaned"
-    /\ draft' = "discarded"
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, invalid, released, crossed, approved, signedOK, verifiedOK>>
-
-\* Tag and publish. Only after cleanup and the publish approval.
-Publish ==
-    /\ Mode = "release" /\ phase = "cleaned"
-    /\ (Fault = "skip-gates" \/ "publish" \in approved)
-    /\ phase' = "published"
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, draft, invalid, released, crossed, approved, signedOK, verifiedOK>>
-
-ApproveSign ==
-    /\ Mode = "release" /\ phase \in {"building", "checked"} /\ "sign" \notin approved
-    /\ approved' = approved \cup {"sign"}
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, draft, invalid, released, crossed, signedOK, verifiedOK, phase>>
-
-ApprovePublish ==
-    /\ Mode = "release" /\ phase \in {"building", "checked", "signed", "verified"} /\ "publish" \notin approved
-    /\ approved' = approved \cup {"publish"}
-    /\ UNCHANGED <<ready, natFailed, got, tries, online, bundle, draft, invalid, released, crossed, signedOK, verifiedOK, phase>>
+    /\ UNCHANGED <<ready, natFailed, got, tries, bundle, draft, invalid, released, crossed, phase>>
 
 Body ==
     \/ (\E t \in Targets : Finish(t))
@@ -240,27 +164,19 @@ Body ==
     \/ (\E t \in External : Retry(t))
     \/ Check
     \/ Fail
-    \/ Sign
-    \/ ApproveSign
-    \/ ApprovePublish
     \/ (Conditions = "nonideal" /\ \E t \in External, kind \in Bad : Deliver(t, kind))
     \/ (Conditions = "nonideal" /\ \E reason \in Stops : Stop(reason))
     \/ (Conditions = "nonideal" /\ \E t \in Native : NativeFail(t))
     \/ (Conditions = "nonideal" /\ Connection)
 
-\* After the check, a release run signs, verifies, cleans up, publishes, and takes its approvals.
-Ship ==
-    \/ Sign \/ SignFail \/ Verify \/ VerifyFail \/ Cleanup \/ Publish
-    \/ ApproveSign \/ ApprovePublish
-
 Next ==
     IF phase = "building" THEN Body
-    ELSE IF Mode = "release" /\ phase \in {"checked", "signed", "verified", "cleaned"} THEN Ship
     ELSE UNCHANGED vars
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
+    /\ Mode = "dry-run"
     /\ ready \subseteq Targets
     /\ natFailed \subseteq Native
     /\ got \in [External -> Results]
@@ -271,13 +187,9 @@ TypeOK ==
     /\ invalid \in BOOLEAN
     /\ released \in BOOLEAN
     /\ crossed \in BOOLEAN
-    /\ approved \subseteq {"sign", "publish"}
-    /\ signedOK \in BOOLEAN
-    /\ verifiedOK \in BOOLEAN
-    /\ phase \in {"building", "checked", "signed", "verified", "cleaned", "published", "failed"} \cup Stops
+    /\ phase \in {"building", "checked", "failed"} \cup Stops
 
-\* Phases that come after a passed check.
-Passed == phase \in {"checked", "signed", "verified", "cleaned", "published"}
+Passed == phase = "checked"
 
 AllBuildsFirst == Passed => ready = Targets
 EachTargetAccepted == Passed => Receipts
@@ -286,20 +198,11 @@ ModeBound == ~released
 DryRunOnly == Mode = "dry-run" => ~released
 SignerIsolation == ~crossed
 NativeSuccess == Passed => natFailed = {}
-ProtectedGates ==
-    /\ (phase \in {"signed", "verified", "cleaned", "published"} => "sign" \in approved)
-    /\ (phase \in {"cleaned", "published"} => "publish" \in approved)
 
-\* The draft is discarded only by a passing dry-run check, or by release cleanup after verification.
-DiscardOnlyOnPass == draft = "discarded" => (phase = "checked" \/ phase \in {"cleaned", "published"})
+\* The draft is discarded only by a passing dry-run check.
+DiscardOnlyOnPass == draft = "discarded" => phase = "checked"
 \* A passing dry-run check always discards the draft.
-CheckedDiscards == (Mode = "dry-run" /\ phase = "checked") => draft = "discarded"
-\* A release run keeps its draft until cleanup.
-HeldForCleanup == (Mode = "release" /\ phase \in {"checked", "signed", "verified"}) => draft = "open"
-\* Release cleanup and publishing come only after signing, verification, and the publish approval.
-CleanupOrder ==
-    (Mode = "release" /\ phase \in {"cleaned", "published"})
-        => (signedOK /\ verifiedOK /\ "publish" \in approved)
+CheckedDiscards == phase = "checked" => draft = "discarded"
 \* A failed or interrupted run keeps its draft.
 RetainOnFailure == phase \in ({"failed"} \cup Stops) => draft = "retained"
 
@@ -316,6 +219,4 @@ NoIsolatedRefusal == ~(\E t, u \in External : got[t] = "refused" /\ got[u] = "ok
 NoRetriedAccept == ~(\E t \in External : tries[t] = 2 /\ got[t] = "ok")
 NotRetained == draft /= "retained"
 NoNativeFailure == natFailed = {}
-NotPublished == phase /= "published"
-NotCleaned == phase /= "cleaned"
 =============================================================================

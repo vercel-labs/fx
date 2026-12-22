@@ -2039,10 +2039,9 @@ class PgsoCorpusTests(unittest.TestCase):
             lambda binary, _scenario: PipelineCancelled("pipeline cancelled by SIGTERM") if binary == "candidate" else False,
         )
 
-        self.assertIsInstance(outcome, CorpusRunError)
+        self.assertIsInstance(outcome, PipelineCancelled)
         self.assertIn("pipeline cancelled by SIGTERM", str(outcome))
         self.assertEqual([("candidate", "stopped", 5)], runs)
-        self.assertIsNone(outcome.control_check)
 
     def test_a_cancel_of_the_control_run_is_cancelled_not_a_failure(self) -> None:
         outcome, runs = self.control_run(
@@ -2152,6 +2151,25 @@ class PgsoCorpusTests(unittest.TestCase):
 
         self.assertEqual(1, outcome.passed)
         self.assertEqual([("candidate", "fine", 5)], runs)
+
+    def test_cancelled_tmux_scenario_is_never_retried_into_a_pass(self) -> None:
+        scenario = dataclasses_replace_test_file(self.make_scenario("flaky-ui", requires_tmux=True), "flaky-ui.test.ts")
+        attempts = 0
+
+        def fails_on(binary: str, _scenario: str):
+            nonlocal attempts
+            if binary == "candidate":
+                attempts += 1
+                if attempts == 1:
+                    return PipelineCancelled("pipeline cancelled by SIGTERM")
+                return False
+            return False
+
+        outcome, runs = self.control_run((scenario,), fails_on)
+
+        self.assertIsInstance(outcome, PipelineCancelled)
+        self.assertEqual(1, attempts)
+        self.assertEqual([("candidate", "flaky-ui", 5)], runs)
 
 
 def dataclasses_replace_env(

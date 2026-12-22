@@ -2280,7 +2280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manifest = run_aggregate(arguments)
             show_result(f"{manifest}\n")
             return 0
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped line, not a traceback.
