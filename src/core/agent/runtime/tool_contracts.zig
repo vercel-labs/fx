@@ -118,6 +118,10 @@ pub const ToolExecutionResult = struct {
     deferred_tool_completion: ?DeferredToolCompletion = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
     result_commit: ?result_commit.Token = null,
+    /// Set when the tool returned early because new steering arrived (for
+    /// example a `shell` call returning running with `steering_notice`), so
+    /// the orchestrator defers remaining unexecuted calls in the same batch.
+    yielded_for_steering: bool = false,
 };
 
 test "tool result retains one memory payload across preparation" {

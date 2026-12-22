@@ -586,8 +586,15 @@ describe("modern MCP stdio compatibility", () => {
       await tui.waitForPane((pane) => sendRest !== undefined && pane.includes(`Preparing to use ${TOOL_ROW}`), 20_000);
       for (let sample = 0; sample < 6; sample += 1) {
         const pane = await tui.capturePane();
-        expect(pane).toContain("· preparing 1 call");
-        expect(pane.split("\n").filter((line) => /^[●├└] Preparing\b/.test(line))).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
+        const groupRows = pane.split("\n").map((line) => line.trimEnd()).filter((line) => /^[●├└] /.test(line));
+        // The pending call is shown on its visible row and is not double-counted
+        // as `· preparing 1 call` in the header (UI-4.1, UI-4.14).
+        expect(groupRows).toEqual([
+          "● Used MCP tools, loaded a tool",
+          "├ Loaded Fixture echo tool",
+          `└ Preparing to use ${TOOL_ROW} · 2 completed`,
+        ]);
+        expect(pane).not.toContain("· preparing ");
         expect(pane.split("\n").filter((line) => /^[●├└] Using\b/.test(line))).toEqual([]);
         expect(toolRows(pane)).toEqual([`└ Preparing to use ${TOOL_ROW} · 2 completed`]);
         expect(pane).not.toContain(`MCP ${TOOL_NAME}`);
@@ -2110,8 +2117,11 @@ describe("modern MCP stdio compatibility", () => {
             const color = `\x1b[38;2;${imageId >> 16};${(imageId >> 8) & 0xff};${imageId & 0xff}m`;
             const painted = out.slice(out.indexOf(transmits[0]![0]));
             const rowMarks = ["\u0305", "\u030D", "\u030E", "\u0310", "\u0312", "\u033D", "\u033E", "\u033F", "\u0346", "\u034A"];
+            // Each row is exactly thirty cells: no placeholder cell follows its thirtieth, whatever bytes do.
             for (const mark of rowMarks) {
-              expect(painted).toContain(`${color}${`\u{10EEEE}${mark}`.repeat(30)}\x1b[0m`);
+              const row = `\u{10EEEE}${mark}`.repeat(30);
+              expect(painted).toContain(`${color}${row}`);
+              expect(painted).not.toContain(`${row}\u{10EEEE}`);
             }
             expect(painted).not.toContain("\u{10EEEE}\u034B");
             // The terminal's answer never reaches the composer.
@@ -9155,8 +9165,8 @@ describe("MCP deny rules by permission mode", () => {
     const full = await runPaths({ bin: FX_BIN, mode: "full", rules: {}, down: true, readOnly: true, label: "down-full" });
     ok(auto);
     ok(full);
-    // A server that exits at start is not in the menu: the same words in both modes.
-    expect(seen(auto, "open_small", SMALL_TOOL).text).toContain("Nothing named fixture is in the toolbox menu.");
+    // A listed server that exits at start reports its startup failure: the same words in both modes.
+    expect(seen(auto, "open_small", SMALL_TOOL).text).toContain("MCP server 'fixture' is unavailable:");
     for (const path of ["search", "open_small", "open_tool"] as const) {
       expect([path, seen(full, path, SMALL_TOOL).text]).toEqual([path, seen(auto, path, SMALL_TOOL).text]);
     }

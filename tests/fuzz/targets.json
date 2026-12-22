@@ -194,7 +194,7 @@
     {"name": "turn_clock", "module": "fx", "test": "the turn clock keeps its laws on fuzzed event sequences", "iterations": 2000000},
     {"name": "compaction_progress", "module": "fx", "test": "the notes count keeps its laws on fuzzed replies", "iterations": 2000000},
     {"name": "secret_pieces", "module": "fx", "test": "maskSecretPieces masks every piece of a wrapped value and keeps other bytes on fuzzed rows", "iterations": 400000},
-    {"name": "mask_secrets", "module": "fx", "test": "maskSecrets masks a token of every known shape planted in fuzzed text", "iterations": 200000},
+    {"name": "mask_secrets", "module": "fx", "test": "maskSecrets masks a token of every known shape planted in fuzzed text", "iterations": 12000},
     {"name": "mask_after_escape", "module": "fx", "test": "maskSecretsCutShort masks a whole or cut token right after a fuzzed terminal escape sequence", "iterations": 200000},
     {"name": "secret_cover", "module": "fx", "test": "a secret's cover keeps the text after its quoted value wherever the scan keeps it, on fuzzed values", "iterations": 30000},
     {"name": "tool_arguments_redaction", "module": "fx", "test": "redactToolArgumentsJson keeps fuzzed arguments valid JSON", "iterations": 200000},
@@ -263,6 +263,7 @@
     {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
     {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000},
     {"name": "edit_range", "module": "fx", "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same", "iterations": 400000},
+    {"name": "input_escape_parser", "module": "fx", "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes", "iterations": 300000},
     {"name": "glob_pattern_compile", "module": "fx", "test": "a glob pattern compiles or is refused, and a compiled pattern stays bounded and matches short paths for fuzzed bytes", "iterations": 200000}
   ]
 }

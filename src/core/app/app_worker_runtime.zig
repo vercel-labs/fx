@@ -1081,6 +1081,34 @@ pub fn Runtime(comptime App: type) type {
             try pushEvent(app, agent, .{ .assistant_presentation = .{ .staged_assistant_tail = &staged } });
         }
 
+        pub fn pushTextAndAssistantTail(
+            app: *App,
+            agent: *AppAgent,
+            text: []const u8,
+            update: assistant_presentation.AssistantTailUpdate,
+        ) !void {
+            if (text.len == 0) return pushAssistantTail(app, agent, update);
+            const queued_ns = io_mod.nanoTimestamp();
+            var staged: assistant_presentation.StagedAssistantTail = .{
+                .mode = update.mode,
+                .queued_ns = queued_ns,
+                .committed_text = @constCast(text),
+                .prefix_delta = update.prefix_delta,
+                .events = update.events,
+            };
+            try pushEvent(app, agent, .{ .assistant_presentation = .{ .staged_assistant_tail = &staged } });
+            if (comptime @hasDecl(App, "pumpCooperativePresentation")) {
+                try app.pumpCooperativePresentation(agent);
+            }
+            debug_trace.eventf(
+                "worker",
+                "assistant_chunk_received",
+                .{},
+                "chunk_bytes={d}",
+                .{text.len},
+            );
+        }
+
         pub fn pushCommandOutput(
             app: *App,
             agent: *AppAgent,
@@ -2064,15 +2092,28 @@ pub fn Runtime(comptime App: type) type {
                                 }
                             },
                             .staged_assistant_tail => |staged| {
+                                const committed_text = staged.committed_text;
+                                if (committed_text.len > 0) {
+                                    try handlers.append_text(handlers.ctx, committed_text);
+                                    noteStreamedPiece(app, agent);
+                                    debug_trace.eventf(
+                                        "worker",
+                                        "assistant_chunk_applied",
+                                        .{},
+                                        "chunk_bytes={d}",
+                                        .{committed_text.len},
+                                    );
+                                }
                                 if (!isSubagent(app, agent)) {
                                     drain_owns_current = false;
+                                    if (committed_text.len > 0) batch.alloc.free(committed_text);
                                     const update: assistant_presentation.AssistantTailUpdate = .{
                                         .mode = staged.mode,
                                         .prefix_delta = staged.prefix_delta,
                                         .events = staged.events,
                                     };
                                     const queued_ns = staged.queued_ns;
-                                    std.heap.c_allocator.destroy(staged);
+                                    batch.alloc.destroy(staged);
                                     try handlers.append_assistant_tail(handlers.ctx, update, queued_ns);
                                 }
                             },
@@ -4203,6 +4244,53 @@ test "core.app_worker_runtime pushes worker events" {
 
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
     try std.testing.expectEqualStrings("hello", app.agent().worker.events.pending()[0].assistant_presentation.text);
+}
+
+test "core.app_worker_runtime pushTextAndAssistantTail queues and drains text and tail as one event" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    const tail_text = try std.testing.allocator.dupe(u8, "next line");
+    const tail_events = try std.testing.allocator.alloc(assistant_presentation.Event, 1);
+    tail_events[0] = .{ .text = tail_text };
+    const update: assistant_presentation.AssistantTailUpdate = .{ .events = tail_events };
+    defer update.deinit(std.testing.allocator);
+
+    try Runtime(FakeApp).pushTextAndAssistantTail(&app, app.agent(), "committed line\n", update);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
+    const queued = app.agent().worker.events.pending()[0].assistant_presentation;
+    try std.testing.expect(queued == .staged_assistant_tail);
+    try std.testing.expectEqualStrings("committed line\n", queued.staged_assistant_tail.committed_text);
+    try std.testing.expectEqual(@as(usize, 1), queued.staged_assistant_tail.events.len);
+
+    const Capture = struct {
+        text_calls: usize = 0,
+        tail_calls: usize = 0,
+        text_before_tail: bool = false,
+
+        fn onText(raw: *anyopaque, text: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqualStrings("committed line\n", text);
+            self.text_calls += 1;
+        }
+
+        fn onTail(raw: *anyopaque, tail_update: assistant_presentation.AssistantTailUpdate, _: i128) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            defer tail_update.deinit(std.heap.c_allocator);
+            self.text_before_tail = self.text_calls == 1;
+            self.tail_calls += 1;
+        }
+    };
+    var cap: Capture = .{};
+    var handlers = NoopBridge.handlers(&app);
+    handlers.ctx = &cap;
+    handlers.append_text = Capture.onText;
+    handlers.append_assistant_tail = Capture.onTail;
+
+    try Runtime(FakeApp).tick(&app, app.agent(), handlers);
+    try std.testing.expectEqual(@as(usize, 1), cap.text_calls);
+    try std.testing.expectEqual(@as(usize, 1), cap.tail_calls);
+    try std.testing.expect(cap.text_before_tail);
 }
 
 fn dropStaleCredential(_: *anyopaque, _: credentials.Credential) !CredentialEvent {
