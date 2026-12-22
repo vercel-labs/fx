@@ -66,6 +66,24 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     return .consumed;
                 },
                 .decision => |decision| {
+                    // Safety invariant (`RULES.md` R4.1): if an earlier byte or
+                    // navigation key on this decision surface was dropped by the
+                    // active CPR fence or orphan guard (for example, `'3'` in
+                    // `3\r` or a mangled arrow before `\r`), never let a bare
+                    // `Enter` confirm an affirmative default choice (`.once` or
+                    // `.always`) until a trusted arrow key or DA1 fence clear
+                    // resets the hint.
+                    if (comptime @hasField(App, "terminal_input_runtime")) {
+                        if (action == .submit and decision != .deny and
+                            app.terminal_input_runtime.orphanDiscardHintActive())
+                        {
+                            agent.approval_prompt.decision.choice_index = shown_choice;
+                            const request_id = if (agent.approval_prompt.request) |request| request.id else 0;
+                            traceBlockedAnswer(request_id, decision, "dropped_input_before_enter");
+                            requestActiveSurfaceFrame(app);
+                            return .consumed;
+                        }
+                    }
                     // A digit that picks and answers at once moves the choice
                     // first; a yes the gate drops leaves the choice the
                     // person saw.

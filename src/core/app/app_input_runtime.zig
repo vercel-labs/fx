@@ -1309,6 +1309,9 @@ pub fn Runtime(comptime App: type) type {
                                 }
                             }
                             if (decisionSurfaceActiveForReplayGuard(app, screen_agent)) {
+                                if (cprFenceActive(app, screen_agent)) {
+                                    app.terminal_input_runtime.cpr_fence_hint_active = true;
+                                }
                                 debug_trace.logf(
                                     "input",
                                     "dropped replayed control-string action surface=decision_prompt action={s}",
@@ -1372,15 +1375,20 @@ pub fn Runtime(comptime App: type) type {
             return cprFenceActiveWithTmux(app, agent, io_mod.getenv("TMUX"));
         }
 
-        fn cprFenceActiveWithTmux(app: *App, agent: *AppAgent, tmux: ?[]const u8) bool {
+        fn cprFenceActiveWithTmux(app: *App, agent: *AppAgent, _: ?[]const u8) bool {
+            // WASI (`fx-term.wasm`) never emits a DA1 fence (`pendingPasteEventsTransition`
+            // returns `.none`), so holding a DA1 CPR fence there would permanently
+            // block permission/question digits and Esc; WASI relies on per-byte
+            // `from_reply_hold` + `orphan_csi` (`RULES.md` R1.8, R4.1).
+            if (comptime builtin.target.os.tag == .wasi) return false;
             if (!orphanControlStringSurfaceActive(app, agent)) return false;
             const rt = &app.terminal_input_runtime;
             if (rt.terminal_theme_monitor.cprFencePending()) return true;
             if (rt.decision_cpr_fence_committed) return false;
-            const pending = rt.pendingPasteEventsTransition(tmux);
-            if (pending == .disable or pending == .fence_only) return true;
-            return rt.cursorProbePendingSinceFence() or
-                (rt.terminal_theme_monitor.enabled and rt.paste_events_enabled and tmux == null);
+            // A CPR drain fence only applies when a cursor probe actually ran
+            // since the last completed fence (otherwise no CPR reply can be in
+            // flight, e.g. silent direct PTYs or tmux without resize probes).
+            return rt.cursorProbePendingSinceFence();
         }
 
         /// True while a decision or auth surface is visible AND either:
@@ -2205,7 +2213,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (decisionSurfaceActiveForReplayGuard(app, agent)) {
-                    if (cprFenceActive(app, agent) and raw.byte >= '1' and raw.byte <= '9') {
+                    if (cprFenceActive(app, agent)) {
                         app.terminal_input_runtime.cpr_fence_hint_active = true;
                     }
                     debug_trace.logf("input", "dropped replayed control-string byte surface=decision_prompt", .{});

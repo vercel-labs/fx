@@ -9626,6 +9626,141 @@ test "protocol-bound decision CPR fence blocks dribbled split bytes and split do
     }
 }
 
+test "dropped digit before Enter never confirms default allow and non-probe direct PTYs never hold a CPR fence" {
+    const InputAppRuntime = App.InputAppRuntime;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    // 1. Active CPR fence + user types `3\r` (Deny + Enter) on command/file
+    //    approval or `2\r` on question: the dropped digit activates the hint
+    //    and blocks affirmative Enter so default choice 0 ("1. Yes" / Allow
+    //    Once or question option 1) is NEVER submitted.
+    const Surface = enum { command_approval, file_approval, question };
+    for ([_]Surface{ .command_approval, .file_approval, .question }) |surface| {
+        var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+        defer trace_log.deinit(alloc);
+
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        app.terminal_input_runtime.paste_events_enabled = true;
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+        try app.handleThemeMonitorByte('a');
+        try std.testing.expect(app.terminal_input_runtime.native_clear_probe.active());
+
+        switch (surface) {
+            .command_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                .label = "shell.run printf permission-ran",
+            })),
+            .file_approval => try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+                .label = "edit note.txt",
+                .origin = .{ .subagent = "worker" },
+                .file = .{
+                    .kind = .edit,
+                    .intent = .mutation,
+                    .preview = .{
+                        .path = "note.txt",
+                        .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }},
+                        .additions = 1,
+                        .deletions = 0,
+                        .truncated = false,
+                    },
+                    .scope = .workspace_files,
+                },
+            })),
+            .question => {
+                const options = [_]types.QuestionOption{
+                    .{ .label = "Opt1", .description = "" },
+                    .{ .label = "Opt2", .description = "" },
+                };
+                const entries = [_]types.QuestionBatchEntry{
+                    .{ .question = "Choose", .options = &options },
+                };
+                try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+            },
+        }
+        InputAppRuntime.syncDecisionPasteEvents(&app);
+        app.shell.render_requests.request(.modal);
+        try flushFrameForTest(&app);
+        try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.cprFencePending());
+
+        // Type `3\r` (or `2\r` on question) while DA1 fence is still pending.
+        const keys = if (surface == .question) "2\r" else "3\r";
+        for (keys) |byte| try app.handleThemeMonitorByte(byte);
+
+        const trace = try trace_log.read(alloc);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "approval response submitted"));
+        switch (surface) {
+            .command_approval, .file_approval => {
+                try std.testing.expect(app.main_agent.approval_prompt.isActive());
+                try std.testing.expect(std.mem.find(u8, trace, "reason=dropped_input_before_enter") != null);
+            },
+            .question => {
+                try std.testing.expect(app.main_agent.question_prompt.isActive());
+                try std.testing.expect(std.mem.find(u8, trace, "question_answer_blocked reason=dropped_input_before_enter") != null);
+            },
+        }
+    }
+
+    // 2. Non-probe direct PTY (no cursor probe ever ran, `probes_started == 0`,
+    //    `paste_events_enabled == true`, terminal never answers DA1): the mode
+    //    5522 fence commits, but `cprFencePending()` stays false so digits `3`
+    //    and `2` work immediately without needing a DA1 reply.
+    {
+        var trace_log = try ExitDropTrace.start(alloc, "input,permission");
+        defer trace_log.deinit(alloc);
+
+        var app = nativeClearProbeExitTestApp(alloc, written_file);
+        defer app.deinit();
+        app.terminal.stdin_fd = idle_stdin[0];
+        app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+        app.terminal_input_runtime.terminal_theme_monitor.start();
+        app.terminal_input_runtime.paste_events_enabled = true;
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        app.shell.has_committed_frame = true;
+        app.shell.footer_viewport.has_frame = true;
+        app.shell.footer_viewport.cursor = .{ .row = 14, .col = 3 };
+
+        try std.testing.expectEqual(@as(u64, 0), app.terminal_input_runtime.terminal_cursor_probe.probes_started);
+        try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{
+            .label = "shell.run echo ok",
+        }));
+        InputAppRuntime.syncDecisionPasteEvents(&app);
+        app.shell.render_requests.request(.modal);
+        try flushFrameForTest(&app);
+        try std.testing.expect(app.terminal_input_runtime.terminal_theme_monitor.decisionFencePending());
+        try std.testing.expect(!app.terminal_input_runtime.terminal_theme_monitor.cprFencePending());
+
+        try app.handleThemeMonitorByte('3');
+        const trace = try trace_log.read(alloc);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "decision=deny"));
+    }
+}
+
 test "active native turn cancels before resize-deferred session handoff" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });

@@ -40,6 +40,17 @@ pub fn QuestionRuntime(comptime App: type) type {
             action: question_prompt.Action,
             max_len: ?usize,
         ) !edit_contract.ByteResult {
+            // Never let a bare `Enter` submit a question option right after an
+            // earlier byte/digit was dropped by the CPR fence or orphan guard
+            // (for example, `2\r` where `'2'` was dropped would otherwise submit
+            // default option 1, `RULES.md` R4.1).
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (action == .submit and app.terminal_input_runtime.orphanDiscardHintActive()) {
+                    debug_trace.logf("input", "question_answer_blocked reason=dropped_input_before_enter", .{});
+                    try rerenderQuestionBlock(app);
+                    return .consumed;
+                }
+            }
             const event = if (max_len) |limit|
                 try agent.question_prompt.applyBounded(app.alloc, action, limit)
             else

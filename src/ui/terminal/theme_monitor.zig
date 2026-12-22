@@ -143,9 +143,12 @@ pub const Monitor = struct {
     /// is pending.
     decision_fence_target: ?u64 = null,
     /// Target `da1_sent` position for the active decision/auth surface's CPR
-    /// drain fence (cleared by the DA1 ledger alone once every earlier cursor
-    /// probe's FIFO reply has necessarily arrived, `RULES.md` R4.1).
+    /// drain fence (armed only when a cursor probe ran since the last cleared
+    /// fence, and cleared by the DA1 ledger alone, `RULES.md` R4.1).
     cpr_fence_target: ?u64 = null,
+    /// True once a CPR drain fence was armed for the active decision surface
+    /// (so an uncertain DA1 write fails closed only when a probe actually ran).
+    cpr_fence_armed: bool = false,
     /// True when the immediately preceding reply before the fence DA1 was a
     /// DECRPM for mode 5522 reporting reset (`Ps=2`) or unrecognized (`Ps=0`),
     /// tagging our fence reply against stale external DA1 replies (R4.1).
@@ -436,11 +439,24 @@ pub const Monitor = struct {
     pub fn beginDecisionFence(self: *Monitor) void {
         self.da1_sent += 1;
         self.decision_fence_target = self.da1_sent;
-        self.cpr_fence_target = self.da1_sent;
         self.decision_fence_decrpm_confirmed = false;
         debug_trace.logf(
             "theme",
             "decision_fence_started target={d} received={d} unknown={}",
+            .{ self.da1_sent, self.da1_received, self.da1_ledger_unknown },
+        );
+    }
+
+    /// Arms the CPR drain fence at the DA1 query just recorded by
+    /// `beginDecisionFence`. Callers invoke this only when at least one cursor
+    /// probe ran since the last completed fence so hosts with no probes never
+    /// hold a CPR fence (`RULES.md` R4.1).
+    pub fn armCprFenceAtCurrentDa1(self: *Monitor) void {
+        self.cpr_fence_target = self.da1_sent;
+        self.cpr_fence_armed = true;
+        debug_trace.logf(
+            "theme",
+            "cpr_fence_started target={d} received={d} unknown={}",
             .{ self.da1_sent, self.da1_received, self.da1_ledger_unknown },
         );
     }
@@ -451,6 +467,7 @@ pub const Monitor = struct {
     pub fn beginCprOnlyDecisionFence(self: *Monitor) void {
         self.da1_sent += 1;
         self.cpr_fence_target = self.da1_sent;
+        self.cpr_fence_armed = true;
         debug_trace.logf(
             "theme",
             "cpr_fence_started target={d} received={d} unknown={}",
@@ -464,6 +481,7 @@ pub const Monitor = struct {
     pub fn clearDecisionFence(self: *Monitor) void {
         self.decision_fence_target = null;
         self.cpr_fence_target = null;
+        self.cpr_fence_armed = false;
         self.decision_fence_decrpm_confirmed = false;
     }
 
@@ -471,11 +489,11 @@ pub const Monitor = struct {
         return self.decision_fence_target != null;
     }
 
-    /// True while a decision/auth surface's CPR drain fence has not yet been
-    /// satisfied by its matching DA1 reply (or the process DA1 ledger is
-    /// unknown after a cut/failed write, failing closed per R4.1).
+    /// True while a decision/auth surface's CPR drain fence was armed and has
+    /// not yet been satisfied by its matching DA1 reply (or the process DA1
+    /// ledger became unknown after a cut/failed write, failing closed per R4.1).
     pub fn cprFencePending(self: *const Monitor) bool {
-        return self.cpr_fence_target != null or self.da1_ledger_unknown;
+        return self.cpr_fence_target != null or (self.cpr_fence_armed and self.da1_ledger_unknown);
     }
 
     pub fn feed(self: *Monitor, byte: u8, now_ms: i64) FeedResult {
@@ -596,6 +614,7 @@ pub const Monitor = struct {
                 if (self.cpr_fence_target) |target| {
                     if (!self.da1_ledger_unknown and self.da1_received >= target) {
                         self.cpr_fence_target = null;
+                        self.cpr_fence_armed = false;
                         debug_trace.logf(
                             "theme",
                             "cpr_fence_cleared received={d} target={d}",

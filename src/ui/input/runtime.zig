@@ -744,6 +744,9 @@ pub const Runtime = struct {
                 self.paste_events_suppressed_for_decision = true;
                 self.decision_cpr_fence_committed = true;
                 self.terminal_theme_monitor.beginDecisionFence();
+                if (self.cursorProbePendingSinceFence()) {
+                    self.terminal_theme_monitor.armCprFenceAtCurrentDa1();
+                }
                 debug_trace.logf("clipboard", "decision_paste_events_suppressed active=true", .{});
             },
             .fence_only => {
