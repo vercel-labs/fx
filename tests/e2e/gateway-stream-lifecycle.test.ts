@@ -20104,7 +20104,7 @@ test("fx ask --json encodes control bytes once in grep_files and glob_files path
     expect(globOutput).not.toContain("\n");
     expect(globOutput).not.toContain("&amp;#x1b;");
     expect(globOutput).not.toContain("&amp;#x0a;");
-    expect(globOutput).toContain("Unable to resolve glob search root: bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
+    expect(globOutput).toContain("Unable to resolve glob pattern base: ../escape under bad&#x1b;&#x0a;dir (PathOutsideWorkspace)");
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
