@@ -3370,46 +3370,80 @@ pub fn loadStatusSnapshot(
     return loadStatusSnapshotForProvider(alloc, secret_store, null, preferred);
 }
 
+const StatusSnapshotOptions = struct {
+    /// Whether to probe unrelated provider auth files (`chatgpt-auth.json`,
+    /// `grok-auth.json`, `google-auth.json`, `gemini-api-key`) for
+    /// `connected_providers`. Status views omit `connected_providers` when the
+    /// active provider is `.gateway`.
+    probe_other_providers: bool = true,
+};
+
 pub fn loadStatusSnapshotForProvider(
     alloc: Allocator,
     secret_store: host.SecretStore,
     provider: ?model_provider.ProviderId,
     preferred: ?credentials.Source,
 ) !StatusSnapshot {
-    const chatgpt_connected = credentials.sourceExists(
-        alloc,
-        secret_store,
-        .chatgpt_subscription,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => false,
-    };
-    const grok_connected = credentials.sourceExists(
-        alloc,
-        secret_store,
-        .grok_subscription,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => false,
-    };
-    const google_plan_connected = credentials.sourceExists(
-        alloc,
-        secret_store,
-        .google_subscription,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => false,
-    };
-    const google_key_connected = credentials.sourceExists(
-        alloc,
-        secret_store,
-        .gemini_api_key,
-    ) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => false,
-    };
+    return loadStatusSnapshotForProviderWithOptions(alloc, secret_store, provider, preferred, .{});
+}
+
+pub fn loadStatusSnapshotForProviderWithOptions(
+    alloc: Allocator,
+    secret_store: host.SecretStore,
+    provider: ?model_provider.ProviderId,
+    preferred: ?credentials.Source,
+    options: StatusSnapshotOptions,
+) !StatusSnapshot {
+    const chatgpt_connected = if (options.probe_other_providers)
+        credentials.sourceExists(
+            alloc,
+            secret_store,
+            .chatgpt_subscription,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => false,
+        }
+    else
+        false;
+    const grok_connected = if (options.probe_other_providers)
+        credentials.sourceExists(
+            alloc,
+            secret_store,
+            .grok_subscription,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => false,
+        }
+    else
+        false;
+    const google_plan_connected = if (options.probe_other_providers)
+        credentials.sourceExists(
+            alloc,
+            secret_store,
+            .google_subscription,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => false,
+        }
+    else
+        false;
+    const google_key_connected = if (options.probe_other_providers)
+        credentials.sourceExists(
+            alloc,
+            secret_store,
+            .gemini_api_key,
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => false,
+        }
+    else
+        false;
     const google_connected = google_plan_connected or google_key_connected;
-    const google_saved_without_active = !google_plan_connected and google_oauth.savedWithoutActive(alloc);
+    const is_google = if (provider) |selected| selected == .google else false;
+    const google_saved_without_active = if (options.probe_other_providers or is_google)
+        !google_plan_connected and google_oauth.savedWithoutActive(alloc)
+    else
+        false;
     // Resolves in `.stored` mode: a diagnostic must not refresh, because refreshing
     // rewrites the session file and performs network I/O. It reports the expired state
     // instead of repairing it.

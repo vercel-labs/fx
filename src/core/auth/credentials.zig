@@ -4616,3 +4616,48 @@ test "v2 invalid_grant prevents silent fallback to stored_key on subsequent reso
     defer if (restored.credential) |*credential| credential.deinit(alloc);
     try std.testing.expectEqual(Source.stored_key, restored.credential.?.source);
 }
+
+test "loadStoredSource and sourceExists resolve a bound team-slug login after another fx signs in by team id" {
+    const alloc = std.testing.allocator;
+    var fixture = try SavedLoginFixture.install(alloc, "credentials/cold.json", .{
+        .version = 2,
+        .issuer = "https://vercel.com",
+        .client_id = "client",
+        .access_token = "old-slug-token",
+        .refresh_token = "old-slug-refresh",
+        .expires_at_ms = io_mod.milliTimestamp() + hour_ms,
+        .scope = "openid offline_access",
+        .token_type = "Bearer",
+    });
+    defer fixture.deinit();
+    try fixture.writeProfileFile("logins/example-team.json", "{\"version\":2,\"team_slug\":\"example-team\",\"credential\":\"cold\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"example-team\",\"keys\":[\"example-team\"]}\n");
+
+    var binding: oauth_session.RouteBinding = .{};
+    // First read binds this route to the slug-only key `example-team`.
+    {
+        var initial = (try loadStoredSourceWith(alloc, .fx_login, &binding)) orelse return error.TestExpectedCredential;
+        defer initial.deinit(alloc);
+        try std.testing.expectEqualStrings("old-slug-token", initial.token);
+    }
+
+    // Retire the slug-only entry and file a new login for the same team under its team id.
+    try fixture.tmp.dir.deleteFile(io_mod.getIo(), ".fx/logins/example-team.json");
+    const new_cred = try alloc.print(
+        "{{\"version\":2,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\",\"access_token\":\"new-id-token\",\"refresh_token\":\"new-id-refresh\",\"expires_at_ms\":{d},\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}}\n",
+        .{io_mod.milliTimestamp() + hour_ms},
+    );
+    defer alloc.free(new_cred);
+    try fixture.writeProfileFile("credentials/cnew.json", new_cred);
+    try fixture.writeProfileFile("logins/team_fixture.json", "{\"version\":2,\"team_id\":\"team_fixture\",\"team_slug\":\"example-team\",\"credential\":\"cnew\"}\n");
+    try fixture.writeProfileFile("logins.json", "{\"version\":2,\"last\":\"team_fixture\",\"keys\":[\"team_fixture\"]}\n");
+
+    try std.testing.expect(try sourceExists(alloc, host.unavailable_secret_store, .fx_login));
+    // Without a known matching account, a bound slug-only route refuses to move
+    // silently onto another entry (`NoSilentMove`), while an unbound read sees
+    // the newly filed login.
+    try std.testing.expect((try loadStoredSourceWith(alloc, .fx_login, &binding)) == null);
+    var resolved = (try loadStoredSourceWith(alloc, .fx_login, null)) orelse return error.TestExpectedCredential;
+    defer resolved.deinit(alloc);
+    try std.testing.expectEqualStrings("new-id-token", resolved.token);
+}

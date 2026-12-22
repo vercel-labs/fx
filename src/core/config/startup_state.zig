@@ -695,11 +695,12 @@ pub fn loadStartupStatusWithAuthMode(
             .google_connected = true,
         }
     else
-        try auth_runtime.loadStatusSnapshotForProvider(
+        try auth_runtime.loadStatusSnapshotForProviderWithOptions(
             alloc,
             secret_store,
             configured_selection.provider,
             config_runtime.credentialSourceForProvider(settings.*, configured_selection.provider),
+            .{ .probe_other_providers = configured_selection.provider != .gateway },
         );
     errdefer auth_status.deinit(alloc);
 

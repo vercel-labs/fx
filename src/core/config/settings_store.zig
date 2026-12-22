@@ -894,7 +894,7 @@ pub const Store = struct {
         const zio = io_mod.getIo();
         const open_mode: std.Io.Dir.OpenFileOptions.Mode =
             if (self.mode == .writable) .read_write else .read_only;
-        var file = io_mod.openExistingRegularFile(
+        var opened = io_mod.openExistingRegularFileWithStat(
             self.durable_home.?.dir,
             "settings.json",
             open_mode,
@@ -903,32 +903,31 @@ pub const Store = struct {
             error.SymLinkLoop, error.IsDir, error.NotDir => return error.DurablePathUnsafe,
             else => return err,
         };
-        defer file.close(zio);
+        defer opened.file.close(zio);
 
-        const stat = try file.stat(zio);
-        try io_mod.verifyOpenedRegularFile(stat, open_mode);
+        const stat = opened.stat;
         if (self.mode == .writable) {
-            file.setPermissions(zio, std.Io.File.Permissions.fromMode(0o600)) catch {
+            opened.file.setPermissions(zio, std.Io.File.Permissions.fromMode(0o600)) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
         }
-        const verified_stat = if (self.mode == .writable) try file.stat(zio) else stat;
+        const verified_stat = if (self.mode == .writable) try opened.file.stat(zio) else stat;
         var primary_mode = verified_stat.permissions.toMode() & 0o777;
         if (self.mode == .writable and primary_mode != 0o600) {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (self.mode == .read_only and self.tighten_loose_modes and io_mod.othersCanWrite(.fromMode(primary_mode))) {
-            file.setPermissions(zio, io_mod.withoutOthersWrite(.fromMode(primary_mode))) catch {
+            opened.file.setPermissions(zio, io_mod.withoutOthersWrite(.fromMode(primary_mode))) catch {
                 return error.PrivateStatePermissionsUnsupported;
             };
-            primary_mode = (try file.stat(zio)).permissions.toMode() & 0o777;
+            primary_mode = (try opened.file.stat(zio)).permissions.toMode() & 0o777;
             self.tightened.settings = true;
         }
         if (self.mode == .read_only and io_mod.othersCanWrite(.fromMode(primary_mode))) {
             return error.PrivateStatePermissionsUnsupported;
         }
         if (verified_stat.size > max_settings_bytes) return .oversized;
-        return .{ .bytes = try io_mod.readFileToEndPassingCancel(alloc, &file, max_settings_bytes + 1) };
+        return .{ .bytes = try io_mod.readOpenedRegularFileToEnd(alloc, &opened.file, verified_stat.size, max_settings_bytes + 1) };
     }
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {

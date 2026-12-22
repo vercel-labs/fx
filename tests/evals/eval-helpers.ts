@@ -837,6 +837,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // ran at the developer's server.
   "TMUX",
   "TMUX_PANE",
+  // SSH session variables from the host shell (such as a remote test runner).
+  // They switch fx into remote-terminal clipboard, browser-open, and inline-
+  // image modes; tests of SSH behavior set them explicitly.
+  "SSH_CONNECTION",
+  "SSH_CLIENT",
+  "SSH_TTY",
 ] as const;
 
 /// The names on `DEFAULT_UNSET_ENV_KEYS` that tmux sets for each pane it
