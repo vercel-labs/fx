@@ -12,6 +12,7 @@ import {
 import {
   assert,
   assertEqual,
+  recordTuiExit,
   runWorkload,
   tmuxFxCommand,
   workloadEnv,
@@ -144,5 +145,6 @@ await runWorkload("tui-render-resize", async (ctx) => {
   await session.sendText("/quit");
   const ended = await session.waitForSessionEnd(15_000);
   assert(ended, "TUI session did not exit after /quit");
+  recordTuiExit("tui-render-resize", session.recordedExitStatus());
   assertEqual(session.recordedExitStatus(), 0, "TUI exit status after /quit");
 });

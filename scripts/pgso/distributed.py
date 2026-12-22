@@ -24,6 +24,7 @@ from scripts.pgso.corpus import (
     run_behavior_corpus,
     run_corpus,
 )
+from scripts.pgso.differential import run_differential_corpus
 from scripts.pgso.model import (
     BuildIdentity,
     PgsoError,
@@ -1639,6 +1640,173 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
     return manifest_path
 
 
+def run_differential_shard(arguments: argparse.Namespace) -> pathlib.Path:
+    """Run all corpus training scenarios differentially on control vs candidate."""
+    output = _fresh_directory(arguments.output_dir)
+    log_dir = output / "driver-logs"
+    corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
+    candidate_paths, candidate_evidence, identity, candidate_hash = _load_candidate(
+        arguments.candidate_dir,
+        corpus,
+        log_dir,
+    )
+    control_hash = read_sha256(candidate_paths.control_binary, "control binary")
+    bun = _require_version(
+        arguments.bun,
+        REQUIRED_BUN_VERSION,
+        "Bun",
+        log_dir / "bun-version.json",
+    )
+    _require_version("tmux", "", "tmux", log_dir / "tmux-version.json")
+    manifest_path = output / "manifest.json"
+    scenarios = _optional_names(arguments.scenarios) if getattr(arguments, "scenarios", "") else None
+    try:
+        result = run_differential_corpus(
+            corpus,
+            candidate_paths.control_binary,
+            candidate_paths.candidate_binary,
+            output / "differential",
+            bun=bun,
+            scenario_names=scenarios,
+        )
+        payload: dict[str, object] = {
+            "schema_version": 1,
+            "status": "passed",
+            "phase": "differential",
+            "identity": dataclasses.asdict(identity),
+            "control_sha256": control_hash,
+            "artifact_sha256": candidate_hash,
+            "passed": result.passed,
+            "failed": result.failed,
+            "results": [
+                {
+                    "name": item.name,
+                    "status": item.status,
+                    "control_elapsed_seconds": item.control_elapsed_seconds,
+                    "candidate_elapsed_seconds": item.candidate_elapsed_seconds,
+                    "mismatches": len(item.mismatches),
+                    "error": item.error,
+                }
+                for item in result.results
+            ],
+        }
+    except PgsoError as error:
+        payload = {
+            "schema_version": 1,
+            "status": "failed",
+            "phase": "differential",
+            "identity": dataclasses.asdict(identity),
+            "control_sha256": control_hash,
+            "artifact_sha256": candidate_hash,
+            "error": error_with_notes(error),
+        }
+        _write_json(manifest_path, payload)
+        raise
+    _write_json(manifest_path, payload)
+    return manifest_path
+
+
+def aggregate_differential_manifest(
+    documents: Sequence[Mapping[str, object]],
+    *,
+    expected_names: Sequence[str],
+    expected_identity: BuildIdentity,
+    expected_control_sha256: str,
+    expected_artifact_sha256: str,
+) -> dict[str, object]:
+    if len(documents) != 1:
+        raise PgsoError(f"expected 1 differential manifest, found {len(documents)}")
+    doc = documents[0]
+    if doc.get("schema_version") != 1 or doc.get("phase") != "differential":
+        raise PgsoError("invalid differential manifest header")
+    if doc.get("status") != "passed" or doc.get("failed") != 0:
+        raise PgsoError(f"differential check did not pass: {doc.get('error') or doc.get('status')}")
+    verify_identity(expected_identity, identity_from_mapping(doc.get("identity")))
+    if doc.get("control_sha256") != expected_control_sha256:
+        raise PgsoError("differential manifest control SHA-256 mismatch")
+    if doc.get("artifact_sha256") != expected_artifact_sha256:
+        raise PgsoError("differential manifest candidate SHA-256 mismatch")
+    results = doc.get("results")
+    if not isinstance(results, list):
+        raise PgsoError("differential manifest results missing")
+    seen: list[str] = []
+    for item in results:
+        if not isinstance(item, Mapping):
+            raise PgsoError("invalid differential scenario entry")
+        name = item.get("name")
+        if not isinstance(name, str):
+            raise PgsoError("differential scenario entry missing name")
+        if item.get("status") != "passed" or item.get("mismatches") != 0:
+            raise PgsoError(f"differential scenario {name} did not pass cleanly")
+        seen.append(name)
+    if set(seen) != set(expected_names) or len(seen) != len(expected_names):
+        raise PgsoError(
+            f"differential scenarios {sorted(seen)} != expected {sorted(expected_names)}"
+        )
+    return {
+        "status": "passed",
+        "passed": len(seen),
+        "failed": 0,
+        "control_sha256": expected_control_sha256,
+        "candidate_sha256": expected_artifact_sha256,
+        "results": list(results),
+    }
+
+
+def aggregate_unit_test_shards(
+    documents: Sequence[Mapping[str, object]],
+    *,
+    expected_target: str,
+) -> dict[str, object]:
+    if not documents:
+        raise PgsoError("unit-tests directory contains no shard manifests")
+    total_passed = 0
+    total_skipped = 0
+    shard_count: int | None = None
+    seen_indices: set[int] = set()
+    shards: list[dict[str, object]] = []
+    for doc in documents:
+        if doc.get("schema_version") != 1 or doc.get("phase") != "unit_tests":
+            raise PgsoError("invalid unit-tests shard manifest header")
+        if doc.get("target") != expected_target:
+            raise PgsoError(f"unit-tests manifest target {doc.get('target')!r} != {expected_target!r}")
+        if doc.get("status") != "passed" or doc.get("failed") != 0 or doc.get("mismatches", 0) != 0:
+            raise PgsoError(f"unit-tests shard {doc.get('shard')!r} failed: {doc.get('error') or doc.get('status')}")
+        raw_shard = doc.get("shard")
+        if not isinstance(raw_shard, str) or "/" not in raw_shard:
+            raise PgsoError(f"unit-tests manifest missing shard spec: {raw_shard!r}")
+        parts = raw_shard.split("/")
+        idx, count = int(parts[0]), int(parts[1])
+        if shard_count is None:
+            shard_count = count
+        elif shard_count != count:
+            raise PgsoError(f"inconsistent unit-tests shard count: {count} vs {shard_count}")
+        if idx in seen_indices:
+            raise PgsoError(f"duplicate unit-tests shard {raw_shard}")
+        seen_indices.add(idx)
+        passed = doc.get("passed")
+        skipped = doc.get("skipped", 0)
+        if type(passed) is not int or passed <= 0 or type(skipped) is not int or skipped < 0:
+            raise PgsoError(f"invalid unit-tests counts in shard {raw_shard}")
+        total_passed += passed
+        total_skipped += skipped
+        shards.append({"shard": raw_shard, "passed": passed, "skipped": skipped, "status": "passed"})
+    assert shard_count is not None
+    expected_indices = set(range(1, shard_count + 1))
+    if seen_indices != expected_indices:
+        raise PgsoError(f"missing unit-tests shards: expected {sorted(expected_indices)}, got {sorted(seen_indices)}")
+    return {
+        "status": "passed",
+        "target": expected_target,
+        "shard_count": shard_count,
+        "passed": total_passed,
+        "skipped": total_skipped,
+        "failed": 0,
+        "mismatches": 0,
+        "shards": sorted(shards, key=lambda item: str(item["shard"])),
+    }
+
+
 def _write_step_summary(text: str) -> None:
     """Appends `text` to the GitHub Actions job summary, when there is one.
     The summary only explains; a summary that cannot be written is said on
@@ -1873,6 +2041,24 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         expected_artifact_sha256=candidate_hash,
         expected_profile_linkage=heavy_profile_linkage,
     )
+    differential_evidence = None
+    diff_dir = getattr(arguments, "differential_dir", None)
+    if diff_dir is not None:
+        control_hash = read_sha256(candidate_paths.control_binary, "control binary")
+        differential_evidence = aggregate_differential_manifest(
+            _load_documents(diff_dir),
+            expected_names=tuple(item.name for item in corpus.scenarios),
+            expected_identity=identity,
+            expected_control_sha256=control_hash,
+            expected_artifact_sha256=candidate_hash,
+        )
+    unit_tests_evidence = None
+    unit_dir = getattr(arguments, "unit_tests_dir", None)
+    if unit_dir is not None:
+        unit_tests_evidence = aggregate_unit_test_shards(
+            _load_documents(unit_dir),
+            expected_target=identity.target,
+        )
     training = candidate_evidence.get("training")
     if not isinstance(training, dict):
         raise PgsoError("candidate manifest is missing aggregated training evidence")
@@ -1881,6 +2067,25 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     copy_executable(candidate_paths.candidate_binary, destination, "candidate binary", "aggregated candidate binary")
     if read_sha256(destination, "aggregated candidate binary") != candidate_hash:
         raise PgsoError("aggregated candidate hash changed during copy")
+    evidence: dict[str, object] = {
+        "identity": dataclasses.asdict(identity),
+        "runtime": candidate_evidence.get("runtime"),
+        "artifacts": candidate_evidence.get("artifacts"),
+        "profile": profile,
+        "corpus": {
+            "manifest_path": str(corpus.manifest_path),
+            "manifest_sha256": corpus.manifest_sha256,
+            "intentional_exclusions": corpus.intentional_exclusions,
+            "training": training,
+            "candidate": behavior,
+        },
+        "startup": startup,
+        "heavy_workloads": heavy,
+    }
+    if differential_evidence is not None:
+        evidence["differential"] = differential_evidence
+    if unit_tests_evidence is not None:
+        evidence["unit_tests"] = unit_tests_evidence
     payload = {
         "schema_version": 1,
         "command": "distributed",
@@ -1888,21 +2093,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         "stage": "complete",
         "eligible": measurements_eligible(startup_documents) and measurements_eligible(heavy_documents),
         "error": None,
-        "evidence": {
-            "identity": dataclasses.asdict(identity),
-            "runtime": candidate_evidence.get("runtime"),
-            "artifacts": candidate_evidence.get("artifacts"),
-            "profile": profile,
-            "corpus": {
-                "manifest_path": str(corpus.manifest_path),
-                "manifest_sha256": corpus.manifest_sha256,
-                "intentional_exclusions": corpus.intentional_exclusions,
-                "training": training,
-                "candidate": behavior,
-            },
-            "startup": startup,
-            "heavy_workloads": heavy,
-        },
+        "evidence": evidence,
     }
     manifest_path = output / "manifest.json"
     _write_json(manifest_path, payload)
@@ -1983,12 +2174,21 @@ def _parser() -> argparse.ArgumentParser:
     measurement.add_argument("--samples", type=int, default=50)
     measurement.add_argument("--timeout-seconds", type=child_process.time_limit_option, default=1800)
 
+    differential = subparsers.add_parser("differential")
+    _add_common(differential)
+    differential.add_argument("--candidate-dir", required=True, type=pathlib.Path)
+    differential.add_argument("--output-dir", required=True, type=pathlib.Path)
+    differential.add_argument("--bun", default="bun")
+    differential.add_argument("--scenarios", default="")
+
     aggregate = subparsers.add_parser("aggregate")
     _add_common(aggregate)
     aggregate.add_argument("--candidate-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--behavior-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--startup-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--heavy-dir", required=True, type=pathlib.Path)
+    aggregate.add_argument("--differential-dir", type=pathlib.Path, default=None)
+    aggregate.add_argument("--unit-tests-dir", type=pathlib.Path, default=None)
     aggregate.add_argument("--output-dir", required=True, type=pathlib.Path)
     return parser
 
@@ -2016,6 +2216,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if arguments.samples < 50:
                     raise PgsoError("measurement requires at least 50 samples")
                 manifest = run_measurement_shard(arguments)
+            elif arguments.command == "differential":
+                manifest = run_differential_shard(arguments)
             else:
                 manifest = run_aggregate(arguments)
             show_result(f"{manifest}\n")

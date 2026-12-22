@@ -1,8 +1,126 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { FX_BIN, fxChildEnv, runTeardown } from "../../../../tests/evals/eval-helpers";
 import { bunSpawnFx } from "../../../../tests/e2e/fx-spawn";
 import { FAKE_GATEWAY_MODEL, shellQuote } from "../../../../tests/e2e/tmux-helpers";
+
+type DiffRootSnapshot = {
+  prefix: string;
+  root_path: string;
+  settings: string | null;
+  sessions: Array<{ id: string; files: Record<string, string> }>;
+  workspace_files: Record<string, { size: number; sha256: string; text?: string }>;
+};
+
+type DiffInvocation = {
+  args: readonly string[];
+  code: number;
+  stdout: string;
+  stderr: string;
+};
+
+class DiffRecorder {
+  readonly invocations: DiffInvocation[] = [];
+  readonly events: Array<Record<string, unknown>> = [];
+  readonly roots: DiffRootSnapshot[] = [];
+  error: string | null = null;
+
+  constructor(readonly name: string, readonly outPath: string) {}
+
+  snapshotRoot(prefix: string, root: WorkloadRoot): void {
+    const settingsPath = join(root.home, ".fx", "settings.json");
+    const settings = existsSync(settingsPath) ? readFileSync(settingsPath, "utf8") : null;
+
+    const sessions: Array<{ id: string; files: Record<string, string> }> = [];
+    const sessionsV2 = join(root.home, ".fx", "sessions", "v2");
+    if (existsSync(sessionsV2)) {
+      const dirs = readdirSync(sessionsV2)
+        .map((id) => {
+          const full = join(sessionsV2, id);
+          let mtimeMs = 0;
+          try {
+            const st = statSync(full);
+            if (!st.isDirectory()) return null;
+            mtimeMs = st.mtimeMs;
+          } catch {
+            return null;
+          }
+          return { id, full, mtimeMs };
+        })
+        .filter((x): x is { id: string; full: string; mtimeMs: number } => x !== null)
+        .sort((a, b) => a.mtimeMs - b.mtimeMs || a.id.localeCompare(b.id));
+      for (const entry of dirs) {
+        const files: Record<string, string> = {};
+        for (const fname of readdirSync(entry.full).sort()) {
+          if (!fname.endsWith(".jsonl") && !fname.endsWith(".json")) continue;
+          const fpath = join(entry.full, fname);
+          try {
+            if (statSync(fpath).isFile()) {
+              files[fname] = readFileSync(fpath, "utf8");
+            }
+          } catch {
+            // Skip unreadable transient lock/temp files.
+          }
+        }
+        sessions.push({ id: entry.id, files });
+      }
+    }
+
+    const workspaceFiles: Record<string, { size: number; sha256: string; text?: string }> = {};
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        if (entry.name === ".git" || entry.name === "node_modules") continue;
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          walk(full);
+        } else if (entry.isFile()) {
+          const buf = readFileSync(full);
+          const rel = relative(root.workspace, full);
+          const sha256 = createHash("sha256").update(buf).digest("hex");
+          const rec: { size: number; sha256: string; text?: string } = { size: buf.length, sha256 };
+          if (buf.length <= 4096) {
+            rec.text = buf.toString("utf8");
+          }
+          workspaceFiles[rel] = rec;
+        }
+      }
+    };
+    if (existsSync(root.workspace)) {
+      walk(root.workspace);
+    }
+
+    this.roots.push({
+      prefix,
+      root_path: root.root,
+      settings,
+      sessions,
+      workspace_files: workspaceFiles,
+    });
+  }
+
+  flush(): void {
+    const payload = {
+      schema_version: 1,
+      workload: this.name,
+      error: this.error,
+      invocations: this.invocations,
+      events: this.events,
+      roots: this.roots,
+    };
+    writeFileSync(this.outPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  }
+}
+
+let activeRecorder: DiffRecorder | null = null;
+
+export function recordWorkloadEvent(event: Record<string, unknown>): void {
+  activeRecorder?.events.push(event);
+}
+
+export function recordTuiExit(label: string, code: number | null): void {
+  recordWorkloadEvent({ kind: "tui_exit", label, code });
+}
 
 export type GatewayLike = {
   baseUrl: string;
@@ -39,9 +157,14 @@ export class WorkloadContext {
   createRoot(prefix: string, settings: Record<string, unknown> = {}): WorkloadRoot {
     // Keep roots under /tmp so Unix sockets (such as the MCP owner socket) stay under sun_path limits.
     const root = realpathSync(mkdtempSync(join("/tmp", `fx-pgso-${prefix}-`)));
-    this.defer(`rm(${prefix})`, () => rmSync(root, { recursive: true, force: true }));
     const home = join(root, "home");
     const workspace = join(root, "workspace");
+    const workloadRoot: WorkloadRoot = { root, home, workspace };
+    this.defer(`rm(${prefix})`, () => rmSync(root, { recursive: true, force: true }));
+    if (activeRecorder !== null) {
+      const recorder = activeRecorder;
+      this.defer(`snapshot(${prefix})`, () => recorder.snapshotRoot(prefix, workloadRoot));
+    }
     mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
     mkdirSync(workspace, { recursive: true, mode: 0o700 });
     writeFileSync(
@@ -49,7 +172,7 @@ export class WorkloadContext {
       JSON.stringify({ auto_upgrade: false, ...settings }) + "\n",
       { mode: 0o600 },
     );
-    return { root, home, workspace };
+    return workloadRoot;
   }
 
   trackGateway<T extends GatewayLike>(label: string, gateway: T): T {
@@ -142,7 +265,9 @@ export async function runFxWorkload(
         `fx ${args.join(" ")} timed out after ${timeoutMs}ms\nstdout:\n${stdout}\nstderr:\n${stderr}`,
       );
     }
-    return { code, stdout, stderr };
+    const outcome = { code, stdout, stderr };
+    activeRecorder?.invocations.push({ args: [...args], ...outcome });
+    return outcome;
   } finally {
     clearTimeout(timer);
   }
@@ -175,15 +300,28 @@ export async function runWorkload(
   fn: (ctx: WorkloadContext) => Promise<void>,
 ): Promise<void> {
   const started = Date.now();
+  const diffOut = process.env.FX_PGSO_DIFF_OUT;
+  const recorder = diffOut ? new DiffRecorder(name, diffOut) : null;
+  activeRecorder = recorder;
   const ctx = new WorkloadContext(resolveBinary());
   let failed = false;
   try {
     await fn(ctx);
   } catch (error) {
     failed = true;
+    if (recorder) {
+      recorder.error = error instanceof Error ? error.message : String(error);
+    }
     throw error;
   } finally {
-    await ctx.teardown(failed);
+    try {
+      await ctx.teardown(failed);
+    } finally {
+      if (recorder) {
+        recorder.flush();
+      }
+      activeRecorder = null;
+    }
   }
   const elapsedMs = Date.now() - started;
   console.log(`[pgso-workload] ${name}: ok (${elapsedMs}ms)`);

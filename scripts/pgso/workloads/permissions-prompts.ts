@@ -13,6 +13,7 @@ import {
   assert,
   assertEqual,
   assertIncludes,
+  recordTuiExit,
   runFxWorkload,
   runWorkload,
   tmuxFxCommand,
@@ -124,6 +125,7 @@ await runWorkload("permissions-prompts", async (ctx) => {
 
   await askSession.sendText("/quit");
   assert(await askSession.waitForSessionEnd(15_000), "ask TUI session did not exit");
+  recordTuiExit("permissions-ask", askSession.recordedExitStatus());
   assertEqual(askSession.recordedExitStatus(), 0, "ask TUI exit status");
 
   // Phase 3: Auto-mode classifier (`caution` holds outside-workspace edit, `clear` allows reviewed command).
@@ -183,5 +185,6 @@ await runWorkload("permissions-prompts", async (ctx) => {
 
   await autoSession.sendText("/quit");
   assert(await autoSession.waitForSessionEnd(15_000), "auto TUI session did not exit");
+  recordTuiExit("permissions-auto", autoSession.recordedExitStatus());
   assertEqual(autoSession.recordedExitStatus(), 0, "auto TUI exit status");
 });

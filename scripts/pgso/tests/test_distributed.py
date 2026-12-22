@@ -313,7 +313,7 @@ class WorkflowContractTests(unittest.TestCase):
                     f"name: {prefix}unit-tests-${{{{ github.sha }}}}-shard-${{{{ matrix.shard }}}}-attempt-${{{{ github.run_attempt }}}}",
                     unit_job,
                 )
-                self.assertIn("needs: [unit-tests, candidate, behavior, measure]", aggregate)
+                self.assertIn("needs: [unit-tests, candidate, behavior, differential, measure]", aggregate)
 
     def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
@@ -645,7 +645,7 @@ class WorkflowContractTests(unittest.TestCase):
                         measure,
                     )
                     self.assertIn(f"pattern: {prefix}{kind}-${{{{ github.sha }}}}-*\n", aggregate)
-                self.assertIn("candidate, behavior, measure]", aggregate)
+                self.assertIn("candidate, behavior, differential, measure]", aggregate)
 
 
 def item_weights(*pairs: tuple[str, float]) -> tuple[tuple[str, float], ...]:

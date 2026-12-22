@@ -57,7 +57,7 @@ class TransformedUnitTestsTests(unittest.TestCase):
     def test_the_unit_test_artifact_has_its_own_layout(self) -> None:
         self.assertEqual("fx-test", self.paths.control_binary.name)
         self.assertEqual("unit-tests.bc", self.paths.bitcode.name)
-        self.assertEqual(("aarch64-linux", "x86_64-linux"), unit_tests.TARGETS)
+        self.assertEqual(("aarch64-linux", "x86_64-linux", "aarch64-macos"), unit_tests.TARGETS)
 
     def test_every_function_is_marked_minsize_before_the_profile_use_passes(self) -> None:
         argv = unit_tests.optimize_argv(self.toolchain(), self.paths)
@@ -366,11 +366,41 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertTrue((self.paths.logs / "crashed-retry.json").is_file())
         self.assertIn(f"logs: {self.paths.logs / 'crashed.json'} and {self.paths.logs / 'crashed-retry.json'}", str(raised.exception))
 
-    def test_the_step_refuses_a_target_that_is_not_linux(self) -> None:
-        toolchain = types.SimpleNamespace(target="aarch64-macos", platform=macos)
-        with self.assertRaisesRegex(PgsoError, "only on Linux"):
+    def test_the_step_refuses_an_unsupported_target(self) -> None:
+        toolchain = types.SimpleNamespace(target="x86_64-macos", platform=macos)
+        with self.assertRaisesRegex(PgsoError, "do not support target"):
             unit_tests.transformed_unit_tests(toolchain, self.root, self.root / "output")
         self.assertFalse((self.root / "output").exists())
+
+    def test_differential_unit_tests_pass_on_parity_and_fail_on_divergence(self) -> None:
+        ctrl = self.write_executable(
+            "ctrl-pass",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...OK\\nAll 2 tests passed.\\n')",
+        )
+        cand_ok = self.write_executable(
+            "cand-pass",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...OK\\nAll 2 tests passed.\\n')",
+        )
+        res = unit_tests.run_differential_tests(ctrl, cand_ok, self.root, self.paths.logs, target="aarch64-linux", shard=(1, 3))
+        self.assertEqual(2, res["passed"])
+        self.assertEqual(0, res["mismatches"])
+
+        cand_fail = self.write_executable(
+            "cand-fail",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...FAIL (WrongValue)\\n1 passed; 0 skipped; 1 failed.\\n')\nsys.exit(1)",
+        )
+        with self.assertRaisesRegex(PgsoError, "diverged from ReleaseSafe control"):
+            unit_tests.run_differential_tests(ctrl, cand_fail, self.root, self.paths.logs, target="aarch64-linux", shard=(1, 3))
+        diff_doc = json.loads((self.paths.logs / "unit-tests-diff.json").read_text(encoding="utf-8"))
+        self.assertEqual("failed", diff_doc["status"])
+        self.assertTrue(any(m["test_name"] == "beta" and m["control"] == "OK" and m["candidate"] == "FAIL" for m in diff_doc["mismatches"]))
+
+        cand_skip = self.write_executable(
+            "cand-skip",
+            "import sys\nsys.stderr.write('1/2 alpha...OK\\n2/2 beta...SKIP\\n1 passed; 1 skipped; 0 failed.\\n')",
+        )
+        with self.assertRaisesRegex(PgsoError, "diverged from ReleaseSafe control"):
+            unit_tests.run_differential_tests(ctrl, cand_skip, self.root, self.paths.logs, target="aarch64-macos", shard=(2, 3))
 
     def test_the_outliner_runs_on_four_parts_and_never_on_the_whole_test_module(self) -> None:
         crt = self.root / "rcrt1.o"
@@ -743,7 +773,11 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
             mock.patch.object(unit_tests, "build_control", side_effect=fake_build_control),
             mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_emit_bitcode),
             mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}, "compact-error-names": {}}),
-            mock.patch.object(unit_tests, "run_tests", return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False}),
+            mock.patch.object(
+                unit_tests,
+                "run_differential_tests",
+                return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False, "differential_status": "passed", "mismatches": 0},
+            ),
         ):
             summary = unit_tests.transformed_unit_tests(
                 toolchain,
@@ -755,6 +789,11 @@ print(json.dumps({{"pass": "merge-similar-cold"}}))""",
         self.assertEqual("1/3", summary["shard"])
         summary_file = self.root / "sharded-out" / "unit-summary.json"
         self.assertEqual(summary, json.loads(summary_file.read_text()))
+        manifest_file = self.root / "sharded-out" / "manifest.json"
+        manifest = json.loads(manifest_file.read_text())
+        self.assertEqual("unit_tests", manifest["phase"])
+        self.assertEqual("passed", manifest["status"])
+        self.assertEqual("1/3", manifest["shard"])
         self.assertEqual(2, len(seen_build_argvs))
         for argv in seen_build_argvs:
             for item in expected_filters:
