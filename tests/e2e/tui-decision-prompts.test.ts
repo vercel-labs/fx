@@ -6143,4 +6143,214 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     },
     90_000,
   );
+
+  test(
+    "fragmented DECRPM and DA1 decision-fence replies split after CSI introducer do not approve or answer decision prompts",
+    async () => {
+      const FENCE_QUERY = "\x1b[?5522l\x1b[?5522$p\x1b[c";
+
+      // 1. Approval card: split DECRPM and DA1 replies after `ESC [` with a 200 ms pause.
+      {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, "approval-fence-trace.log");
+        const marker = join(root.workspace, "generic-preview-accepted.txt");
+        const gateway = startFakeGateway([
+          outerCommandCall(),
+          outerText("fragmented fence approval handled"),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, "pty-approval");
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 120,
+          rows: 36,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "theme,input,permission,clipboard",
+            ...fakeGatewayEnv(root, gateway),
+          }),
+        });
+        try {
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          // Answer startup's launch DA1 fence as a real terminal does.
+          pty.write("\x1b[?62;22c");
+          pty.write("Run the fragmented fence approval check.\r");
+          expect(
+            await pty.waitForOutput(
+              (out) => out.includes(APPROVAL_PROMPT) && out.includes(FENCE_QUERY),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+
+          // Split DECRPM (`\x1b[?5522;2$y`) after `\x1b[` with a 200 ms stall.
+          pty.write("\x1b[");
+          await Bun.sleep(200);
+          pty.write("?5522;2$y");
+
+          // Split DA1 (`\x1b[?62;22c`) after `\x1b[` with a 200 ms stall.
+          pty.write("\x1b[");
+          await Bun.sleep(200);
+          pty.write("?62;22c");
+
+          await waitForTraceLine(tracePath, "decision_fence_cleared", "the cleared approval decision fence");
+          expect(existsSync(marker)).toBe(false);
+          expect(approvalAnswersIn(tracePath)).toEqual([]);
+          expect(gateway.requests).toHaveLength(1);
+
+          // Split after `\x1b[?` and `\x1b[?62;` (after fence cleared too): must not leak digits.
+          pty.write("\x1b[?");
+          await Bun.sleep(200);
+          pty.write("5522;2$y");
+          pty.write("\x1b[?62;");
+          await Bun.sleep(200);
+          pty.write("22c");
+
+          expect(await pty.waitForQuietOutput(200, TIMEOUT)).toBe(true);
+          expect(existsSync(marker)).toBe(false);
+          expect(approvalAnswersIn(tracePath)).toEqual([]);
+          expect(gateway.requests).toHaveLength(1);
+
+          // Normal keys still work on the approval card: Down x2 + Enter selects No.
+          pty.write("\x1b[B\x1b[B\r");
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          expect(existsSync(marker)).toBe(false);
+          const answers = approvalAnswersIn(tracePath);
+          expect(answers).toHaveLength(1);
+          expect(answers[0]).toContain("decision=deny");
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+        }
+      }
+
+      // 2. Question prompt: split DECRPM and DA1 replies after `ESC [` with a 200 ms pause.
+      {
+        const root = createIsolatedRoot("ask");
+        const tracePath = join(root.root, "question-fence-trace.log");
+        const gateway = startFakeGateway([
+          outerToolCalls([
+            {
+              id: "fence_question_1",
+              name: "ask_user_question",
+              input: JSON.parse(VALID_QUESTION_ARGUMENTS),
+            },
+          ]),
+          outerText("fragmented fence question handled"),
+        ]);
+        gateways.push(gateway);
+        const ptyDir = join(root.root, "pty-question");
+        mkdirSync(ptyDir, { recursive: true });
+        const pty = await PtySession.launch({
+          bin: FX_BIN,
+          cwd: root.workspace,
+          dir: ptyDir,
+          cols: 120,
+          rows: 36,
+          env: definedStringEnv({
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            TERM: "xterm-ghostty",
+            TERM_PROGRAM: "ghostty",
+            TERM_PROGRAM_VERSION: "1.3.1",
+            FX_SOUND: "0",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "theme,input,permission,clipboard",
+            ...fakeGatewayEnv(root, gateway),
+          }),
+        });
+        try {
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          // Answer startup's launch DA1 fence as a real terminal does.
+          pty.write("\x1b[?62;22c");
+          pty.write("Ask the fragmented fence question.\r");
+          expect(
+            await pty.waitForOutput(
+              (out) => out.includes(QUESTION_PROMPT) && out.includes(FENCE_QUERY),
+              TIMEOUT,
+            ),
+          ).toBe(true);
+
+          // Split DECRPM (`\x1b[?5522;2$y`) after `\x1b[` with a 200 ms stall.
+          pty.write("\x1b[");
+          await Bun.sleep(200);
+          pty.write("?5522;2$y");
+
+          // Split DA1 (`\x1b[?62;22c`) after `\x1b[` with a 200 ms stall.
+          pty.write("\x1b[");
+          await Bun.sleep(200);
+          pty.write("?62;22c");
+
+          await waitForTraceLine(tracePath, "decision_fence_cleared", "the cleared question decision fence");
+          expect(gateway.requests).toHaveLength(1);
+
+          // Split after `\x1b[?` on the question prompt too: must not auto-answer.
+          pty.write("\x1b[?");
+          await Bun.sleep(200);
+          pty.write("5522;2$y");
+          pty.write("\x1b[?");
+          await Bun.sleep(200);
+          pty.write("62;22c");
+
+          expect(await pty.waitForQuietOutput(200, TIMEOUT)).toBe(true);
+          expect(gateway.requests).toHaveLength(1);
+
+          // Normal keys still work on the question prompt: Enter selects choice 1 ("Inspect repo state").
+          pty.write("\r");
+          expect(
+            await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
+          ).toBe(true);
+          expect(gateway.requests).toHaveLength(2);
+          expect(gateway.requests[1]!.body).toContain("Inspect repo state");
+
+          pty.write("/quit\r");
+          expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+          expect(pty.stderr()).toBe("");
+        } finally {
+          await pty.dispose();
+        }
+      }
+
+      // 3. Inside tmux (no mode 5522 fence): split after `\x1b[?` on approval card
+      //    must not quiet-expire and auto-approve with digit '2'.
+      if (!SKIP) {
+        const ctx = await openApprovalPrompt("tmux split csi approval", { FX_TRACE_SCOPES: "input,permission" });
+        const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+        await ctx.session.sendHexBytes(["1b", "5b", "3f"]);
+        await Bun.sleep(200);
+        await ctx.session.sendLiteralText("5522;2$y");
+        await ctx.session.sendHexBytes(["1b", "5b", "3f"]);
+        await Bun.sleep(200);
+        await ctx.session.sendLiteralText("62;22c");
+        await Bun.sleep(250);
+        const pane = await waitForPaneState(ctx.session, "approval still open after split CSI", (value) =>
+          value.includes(APPROVAL_PROMPT),
+        );
+        expect(pane).toContain(APPROVAL_PROMPT);
+        expect(existsSync(marker)).toBe(false);
+        expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+
+        await resolveApprovalWithDeny(ctx.session);
+        await ctx.session.waitForText("tmux split csi approval handled", TIMEOUT);
+        expect(existsSync(marker)).toBe(false);
+        await assertProcessAliveAndClean(ctx);
+      }
+    },
+    90_000,
+  );
 });
