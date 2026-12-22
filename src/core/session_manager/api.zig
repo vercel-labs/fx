@@ -20,7 +20,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
-const lock_wait = @import("lock_wait.zig");
 const fold = @import("fold.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
@@ -3384,32 +3383,35 @@ const api_tests = struct {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
-        const m = f.manager;
-        const held = try m.openNew(.{ .workspace = "/w", .host = .app });
+        const held = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
         _ = try held.append(&.{ .turn_started, piece, .turn_committed });
         const id = try gpa.dupe(u8, held.id());
         defer gpa.free(id);
         var released = false;
         defer if (!released) held.release();
 
+        const contender = try api.Manager.init(gpa, SlowSleeps.wrap(1), .{ .root = f.root, .lock_wait_ms = 50 });
+        defer contender.deinit();
+
         const Timed = struct {
-            fn busyAfterMs(manager: *api.Manager, session_id: []const u8, wait: ?u64) !i64 {
-                const started = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+            fn expectBusyAfter(manager: *api.Manager, session_id: []const u8, wait: ?u64) !void {
+                SlowSleeps.restart();
                 try testing.expectError(error.Busy, manager.openResume(.{ .target = .{ .id = session_id }, .workspace = "/w", .host = .app, .lock_wait_ms = wait }));
-                return std.Io.Timestamp.now(io, .awake).toMilliseconds() - started;
             }
         };
-        // The fixture's manager waits 50 ms; each open's own wait wins.
-        try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
-        try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
+        // The contender waits 50 ms by default; each open's own wait wins.
+        try Timed.expectBusyAfter(contender, id, 400);
+        try expectWaitEndsAtBudget(400, 10);
+        try Timed.expectBusyAfter(contender, id, 0);
+        try testing.expectEqual(@as(u64, 0), SlowSleeps.sleeps);
+        try testing.expectEqual(@as(i96, 0), SlowSleeps.elapsedMs());
         // No wait of its own still waits out the manager's.
-        const default_ms = try Timed.busyAfterMs(m, id, null);
-        try testing.expect(default_ms >= @as(i64, @intCast(m.env.options.lock_wait_ms)));
-        try testing.expect(default_ms < 400);
+        try Timed.expectBusyAfter(contender, id, null);
+        try expectWaitEndsAtBudget(50, 10);
 
         held.release();
         released = true;
-        const reopened = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app, .lock_wait_ms = 0 });
+        const reopened = try contender.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app, .lock_wait_ms = 0 });
         reopened.release();
     }
 
