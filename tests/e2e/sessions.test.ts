@@ -1525,15 +1525,19 @@ test("a tool turn keeps its result as a blob of the session", async () => {
     const lines = logLines(fixture.home, id);
     expect(shape(lines)).toContain("item:tool_call");
     expect(shape(lines)).toContain("item:tool_result");
-    // The body is a read-only blob named by its hash, not in the log, and
-    // the result item lists it (D44).
+    // The body is a read-only blob named by its hash; small preview-identical
+    // UTF-8 tool results match the log preview and stay out of `item.blobs` so
+    // an unsynced blob dropped by a power cut does not mark the session damaged.
     const result = (lines as any[]).find((line) => line.kind === "item" && line.type === "tool_result");
-    const handle = /result-[a-f0-9]{64}\.txt/.exec(JSON.stringify(itemData(result)))?.[0] ?? "";
+    const data = itemData(result);
+    const handle = /result-[a-f0-9]{64}\.txt/.exec(JSON.stringify(data))?.[0] ?? "";
     expect(handle).toMatch(/^result-[a-f0-9]{64}\.txt$/);
     const hash = /-([a-f0-9]{64})\./.exec(handle)![1]!;
     expect(blobNames(fixture, id)).toContain(hash);
-    expect(readFileSync(blobPath(fixture, id, handle), "utf8")).toContain("V2_TOOL_OUTPUT_7731");
-    expect((lines as any[]).some((line) => (line.blobs ?? []).includes(hash))).toBe(true);
+    const body = readFileSync(blobPath(fixture, id, handle), "utf8");
+    expect(body).toContain("V2_TOOL_OUTPUT_7731");
+    expect(data.preview).toBe(body);
+    expect((lines as any[]).some((line) => (line.blobs ?? []).includes(hash))).toBe(false);
 
     const resumed = await ask(fixture, gateway, ["--resume", "last", "What did the tool print?"]);
     expect(resumed.code).toBe(0);

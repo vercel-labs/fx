@@ -2366,17 +2366,26 @@ fn externalizeExecutionResults(
                 );
             }
             if (result.output_handle == null) {
-                result.output_handle = try result_store.storeLargeResultManaged(
+                const cap = capability orelse return error.SessionChildCapabilityUnavailable;
+                if (result.preview == null) {
+                    result.preview = try result_store.previewText(
+                        alloc,
+                        result.output,
+                        result_store.summary_preview_bytes,
+                    );
+                }
+                result.output_handle = try result_store.storeToolResultManaged(
                     alloc,
-                    capability orelse return error.SessionChildCapabilityUnavailable,
+                    cap,
                     result.tool_call_id,
                     result.tool_name,
                     result.output,
+                    result.preview,
+                    result.truncated or legacy_completeness_unknown,
                 );
                 if (legacy_completeness_unknown) result.truncated = true;
                 result.stored_output_bytes = result.output.len;
-            }
-            if (result.preview == null) {
+            } else if (result.preview == null) {
                 result.preview = try result_store.previewText(
                     alloc,
                     result.output,
@@ -2824,4 +2833,44 @@ test "takeExecution frees provider replay on allocation failure" {
             try std.testing.expectEqual(@as(usize, 1), execution.files.len);
         }
     }.run, .{standalone_response});
+}
+
+test "externalizeExecutionResults computes preview first and keeps truncated or oversized synced" {
+    const alloc = std.testing.allocator;
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+
+    var over: [result_store.summary_preview_bytes + 1]u8 = @splat('z');
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("c1"), .tool_name = @constCast("shell"), .status = .success, .output = @constCast("ok"), .output_bytes = 2, .stored_output_bytes = 0 },
+        .{ .tool_call_id = @constCast("c2"), .tool_name = @constCast("shell"), .status = .success, .output = &over, .output_bytes = over.len, .stored_output_bytes = 0 },
+        .{ .tool_call_id = @constCast("c3"), .tool_name = @constCast("shell"), .status = .success, .output = @constCast("cut"), .output_bytes = 3, .stored_output_bytes = 0, .truncated = true },
+    };
+    defer for (&results) |r| {
+        if (r.output_handle) |h| alloc.free(h);
+        if (r.preview) |p| alloc.free(p);
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &.{}, .tool_results = &results }};
+    var turn: session.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("u") }, .assistant = @constCast("a"), .execution = .{ .tool_steps = &steps } } };
+    try externalizeConversationTurnResults(alloc, &turn, &capability);
+    try std.testing.expectEqual(@as(usize, 1), memory.unsynced_puts);
+    try std.testing.expectEqual(@as(usize, 3), memory.puts);
+    try std.testing.expectEqualStrings("ok", results[0].preview.?);
+
+    // `legacy_completeness_unknown` forces `.synced`.
+    var legacy = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("c4"), .tool_name = @constCast("shell"), .status = .success, .output = @constCast("old"), .output_bytes = 3, .stored_output_bytes = 0 },
+    };
+    defer {
+        if (legacy[0].output_handle) |h| alloc.free(h);
+        if (legacy[0].preview) |p| alloc.free(p);
+    }
+    var legacy_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &.{}, .tool_results = &legacy }};
+    var legacy_exec: types.ExecutionMemory = .{ .tool_steps = &legacy_steps };
+    try externalizeExecutionResults(alloc, &legacy_exec, &capability, true);
+    try std.testing.expect(legacy[0].truncated);
+    try std.testing.expectEqual(@as(usize, 1), memory.unsynced_puts);
+    try std.testing.expectEqual(@as(usize, 4), memory.puts);
 }

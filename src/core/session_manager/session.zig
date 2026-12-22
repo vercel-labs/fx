@@ -264,6 +264,12 @@ pub const Session = struct {
     batch: std.ArrayList(u8) = .empty,
     bounds: std.ArrayList(usize) = .empty,
     bodies: std.ArrayList(schema.Body) = .empty,
+    /// Small (`<= max_unsynced_blob_bytes`) blobs confirmed durable by this open
+    /// handle after `syncDir`, bounded to `max_synced_small_blobs`. Empty on
+    /// reopen or fork so `.synced` never skips `fsync` for a blob that may have
+    /// been written unsynced earlier. Under `mutex`.
+    synced_small_blobs: std.ArrayList([schema.blob_hash_len]u8) = .empty,
+    synced_small_blob_next: usize = 0,
     /// Log offset just past the newest snapshot, or 0.
     snapshot_base: u64 = 0,
 
@@ -791,7 +797,24 @@ pub const Session = struct {
     /// again costs one stat.
     pub fn putBlob(session: *Session, bytes: []const u8) AppendError![schema.blob_hash_len]u8 {
         if (bytes.len > max_blob_bytes) return error.TooLarge;
-        return session.storeBlob(.{ .bytes = bytes });
+        return session.storeBlob(.{ .bytes = bytes }, .synced);
+    }
+
+    /// Stores a small (`<= max_unsynced_blob_bytes`) blob without syncing its
+    /// file or folder entry, never replacing an existing blob of the same name.
+    /// Callers must keep a byte-identical copy in the log so missing blobs can
+    /// be rebuilt on demand. Forced to `.synced` while importing.
+    pub fn putBlobUnsynced(session: *Session, bytes: []const u8) AppendError![schema.blob_hash_len]u8 {
+        if (bytes.len > max_unsynced_blob_bytes) return error.TooLarge;
+        return session.storeBlob(.{ .bytes = bytes }, .unsynced);
+    }
+
+    /// Stores `bytes` durably and atomically replaces any existing blob of the
+    /// same name, skipping deduplication so truncated or corrupt blobs (even of
+    /// the same length) are healed.
+    pub fn repairBlob(session: *Session, bytes: []const u8) AppendError![schema.blob_hash_len]u8 {
+        if (bytes.len > max_blob_bytes) return error.TooLarge;
+        return session.storeBlob(.{ .bytes = bytes }, .repair);
     }
 
     /// As `putBlob`, for the first `len` bytes of `file`, an open file
@@ -799,8 +822,10 @@ pub const Session = struct {
     /// copied in chunks, so the body is never whole in memory (D44).
     pub fn putBlobFile(session: *Session, file: std.Io.File, len: u64) AppendError![schema.blob_hash_len]u8 {
         if (len > max_blob_bytes) return error.TooLarge;
-        return session.storeBlob(.{ .file = .{ .file = file, .len = len } });
+        return session.storeBlob(.{ .file = .{ .file = file, .len = len } }, .synced);
     }
+
+    const StoreMode = enum { synced, unsynced, repair };
 
     const BlobSource = union(enum) {
         bytes: []const u8,
@@ -809,10 +834,11 @@ pub const Session = struct {
 
     const blob_copy_chunk_bytes = 256 * 1024;
 
-    fn storeBlob(session: *Session, source: BlobSource) AppendError![schema.blob_hash_len]u8 {
+    fn storeBlob(session: *Session, source: BlobSource, requested_mode: StoreMode) AppendError![schema.blob_hash_len]u8 {
         const env = session.env;
         const s = env.s;
         const io = s.io;
+        var mode = requested_mode;
         // Hold the mutex only to check the phase and borrow the folder.
         const dir = blk: {
             session.mutex.lockUncancelable(io);
@@ -826,6 +852,7 @@ pub const Session = struct {
                 },
                 .failed, .closed => {},
             }
+            if (mode == .unsynced and session.import) mode = .synced;
             switch (session.phase) {
                 .live => |live| break :blk s.openDir(live.dir, "blobs") catch |io_err| return storage.ioFault(io_err),
                 // An import stages its blobs before its one publish (D59).
@@ -835,13 +862,17 @@ pub const Session = struct {
             }
         };
         defer s.closeDir(dir);
+        const len: u64 = switch (source) {
+            .bytes => |bytes| bytes.len,
+            .file => |from| from.len,
+        };
         // Bytes in hand name themselves before any write; a file is named
         // once copied.
         const known: ?[schema.blob_hash_len]u8 = switch (source) {
             .bytes => |bytes| schema.blobHash(bytes),
             .file => null,
         };
-        if (known) |hash| if (s.stat(dir, &hash)) |_| return hash else |_| {};
+        if (known) |hash| if (session.canDedupBlob(dir, hash, len, mode)) return hash;
         var suffix: [8]u8 = undefined;
         io.random(&suffix);
         const tmp_name = ".pending.".* ++ std.fmt.bytesToHex(suffix, .lower) ++ ".tmp".*;
@@ -850,7 +881,9 @@ pub const Session = struct {
         var renamed = false;
         defer if (!renamed) s.deleteFile(dir, name) catch {};
         var file_open = true;
-        defer if (file_open) s.closeFile(file);
+        defer if (file_open) {
+            if (mode == .unsynced) s.closeDerived(file) else s.closeFile(file);
+        };
         const hash = switch (source) {
             .bytes => |bytes| blk: {
                 s.writeAt(file, bytes, 0) catch |io_err| return storage.ioFault(io_err);
@@ -858,20 +891,78 @@ pub const Session = struct {
             },
             .file => |from| try copyBlobFrom(env, file, from.file, from.len),
         };
-        if (known == null) if (s.stat(dir, &hash)) |_| {
+        if (known == null and session.canDedupBlob(dir, hash, len, mode)) {
             // The temp copy is discarded unpublished; close without counting it
             // as an unsynced durable write, then the defer deletes it (R3.1).
             s.closeDerived(file);
             file_open = false;
             return hash;
-        } else |_| {};
+        }
+        if (mode == .unsynced) {
+            s.closeDerived(file);
+            file_open = false;
+            // Hard-link without following symlinks so a delayed unsynced write
+            // never overwrites a concurrent `.synced` blob; `defer` unlinks `name`.
+            s.link(dir, name, dir, &hash) catch |io_err| switch (io_err) {
+                error.AlreadyExists => {},
+                error.NoSpace, error.ReadOnly, error.TooBig, error.Canceled => return storage.ioFault(io_err),
+                // Hard links can be refused or unsupported (e.g. exFAT/FUSE/WASI,
+                // matching `linkBlobs`); remove the pending file and fall back to
+                // durable `rename`.
+                else => {
+                    // Best-effort cleanup of the unpublished temp file before retry (R3.1).
+                    s.deleteFile(dir, name) catch {};
+                    renamed = true;
+                    return session.storeBlob(source, .synced);
+                },
+            };
+            return hash;
+        }
         s.sync(file) catch |io_err| return storage.ioFault(io_err);
         s.closeFile(file);
         file_open = false;
         s.rename(dir, name, dir, &hash) catch |io_err| return storage.ioFault(io_err);
         renamed = true;
         s.syncDir(dir) catch |io_err| return storage.ioFault(io_err);
+        if (len <= max_unsynced_blob_bytes) session.noteSyncedSmallBlob(hash);
         return hash;
+    }
+
+    fn canDedupBlob(session: *Session, dir: storage.Dir, hash: [schema.blob_hash_len]u8, len: u64, mode: StoreMode) bool {
+        if (mode == .repair) return false;
+        const st = session.env.s.stat(dir, &hash) catch return false;
+        if (st.kind != .file or st.size != len) return false;
+        return switch (mode) {
+            .synced => len > max_unsynced_blob_bytes or session.isSyncedSmallBlob(hash),
+            .unsynced => true,
+            .repair => unreachable,
+        };
+    }
+
+    fn isSyncedSmallBlob(session: *Session, hash: [schema.blob_hash_len]u8) bool {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        for (session.synced_small_blobs.items) |*known| {
+            if (std.mem.eql(u8, known, &hash)) return true;
+        }
+        return false;
+    }
+
+    fn noteSyncedSmallBlob(session: *Session, hash: [schema.blob_hash_len]u8) void {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        for (session.synced_small_blobs.items) |*known| {
+            if (std.mem.eql(u8, known, &hash)) return;
+        }
+        if (session.synced_small_blobs.items.len < max_synced_small_blobs) {
+            // Best-effort cache: on OOM a later `.synced` put simply re-syncs (R3.1).
+            session.synced_small_blobs.append(session.env.gpa, hash) catch {};
+            return;
+        }
+        session.synced_small_blobs.items[session.synced_small_blob_next] = hash;
+        session.synced_small_blob_next = (session.synced_small_blob_next + 1) % max_synced_small_blobs;
     }
 
     /// Every blob an item or a setting refers to must already exist in this
@@ -1321,12 +1412,17 @@ pub const Session = struct {
         session.batch.deinit(gpa);
         session.bounds.deinit(gpa);
         session.bodies.deinit(gpa);
+        session.synced_small_blobs.deinit(gpa);
         gpa.destroy(session);
     }
 };
 
 /// Blobs above this size are refused; the adapter keeps fx's own, smaller limits.
 pub const max_blob_bytes: usize = 512 << 20;
+/// Blobs up to this size may skip `fsync` when the log keeps a byte-identical
+/// UTF-8 preview that can rebuild them on demand.
+pub const max_unsynced_blob_bytes: usize = 4 * 1024;
+const max_synced_small_blobs: usize = 256;
 
 /// An I/O fault as one byte, so a sync on another thread can hand its cause
 /// to the next append through an atomic.
@@ -5986,6 +6082,133 @@ const session_tests = struct {
             try @import("storage_fault.zig").flipBit(io, blobs, &hash, 3, 0);
             try testing.expectError(error.Corrupt, session_mod.readBlob(&t.env, gpa, s.id(), &hash));
         }
+    }
+
+    test "StoreMode: unsynced size cap, s.link safety, 256-entry allowlist, reopen/fork, repair, and import" {
+        if (!hooks) return;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        var s_open = true;
+        defer if (s_open) closeAndDestroy(s) catch {};
+        _ = try s.append(&.{.turn_started});
+
+        // 0 B and 4096 B skip sync; 4097 B is rejected.
+        const exact: [max_unsynced_blob_bytes]u8 = @splat('a');
+        const over: [max_unsynced_blob_bytes + 1]u8 = @splat('b');
+        try testing.expectError(error.TooLarge, s.putBlobUnsynced(&over));
+        t.fault.fail_next_sync = true;
+        _ = try s.putBlobUnsynced("");
+        _ = try s.putBlobUnsynced(&exact);
+        try testing.expect(t.fault.fail_next_sync);
+        t.fault.fail_next_sync = false;
+        try testing.expectEqual(@as(usize, 0), t.fault.closed_unsynced);
+
+        // `.synced` after `.unsynced` still syncs (not in allowlist); second `.synced` dedups.
+        const small = "small-body";
+        const small_hash = try s.putBlobUnsynced(small);
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.Io, s.putBlob(small));
+        t.fault.closed_unsynced = 0;
+        try testing.expectEqualSlices(u8, &small_hash, &(try s.putBlob(small)));
+        t.fault.fail_next_sync = true;
+        try testing.expectEqualSlices(u8, &small_hash, &(try s.putBlob(small)));
+        try testing.expect(t.fault.fail_next_sync);
+        t.fault.fail_next_sync = false;
+
+        // Same cross-tier check at the `putBlobFile` stat site.
+        var spool_dir = testing.tmpDir(.{});
+        defer spool_dir.cleanup();
+        try spool_dir.dir.writeFile(io, .{ .sub_path = "spool", .data = "from-file" });
+        var spool = try spool_dir.dir.openFile(io, "spool", .{});
+        defer spool.close(io);
+        const file_hash = try s.putBlobUnsynced("from-file");
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.Io, s.putBlobFile(spool, "from-file".len));
+        t.fault.closed_unsynced = 0;
+        try testing.expectEqualSlices(u8, &file_hash, &(try s.putBlobFile(spool, "from-file".len)));
+        t.fault.fail_next_sync = true;
+        try testing.expectEqualSlices(u8, &file_hash, &(try s.putBlobFile(spool, "from-file".len)));
+        try testing.expect(t.fault.fail_next_sync);
+        t.fault.fail_next_sync = false;
+
+        // `s.link` never overwrites an existing entry; `repairBlob` replaces it and leaves no `.pending.` tmp.
+        const dir = try t.env.s.openDir(t.env.root, s.id());
+        defer t.env.s.closeDir(dir);
+        const blobs = try t.env.s.openDir(dir, "blobs");
+        defer t.env.s.closeDir(blobs);
+        const race_data = "concurrent-synced-target";
+        const race_hash = schema.blobHash(race_data);
+        try blobs.handle.writeFile(io, .{ .sub_path = &race_hash, .data = "x" });
+        const before_st = try t.env.s.stat(blobs, &race_hash);
+        try testing.expectEqualSlices(u8, &race_hash, &(try s.putBlobUnsynced(race_data)));
+        const after_st = try t.env.s.stat(blobs, &race_hash);
+        try testing.expectEqual(before_st.inode, after_st.inode);
+        try testing.expectEqual(@as(u64, 1), after_st.size);
+        var listing = t.env.s.list(blobs);
+        while (try listing.next()) |entry| {
+            try testing.expect(!std.mem.startsWith(u8, entry.name, ".pending."));
+        }
+        try testing.expectEqualSlices(u8, &race_hash, &(try s.repairBlob(race_data)));
+        const healed_st = try t.env.s.stat(blobs, &race_hash);
+        try testing.expect(healed_st.inode != before_st.inode);
+        try testing.expectEqual(@as(u64, race_data.len), healed_st.size);
+
+        // `repairBlob` heals same-length corruption even while the hash is in `synced_small_blobs`.
+        try @import("storage_fault.zig").flipBit(io, blobs, &small_hash, 1, 0);
+        try testing.expectError(error.Corrupt, session_mod.readBlob(&t.env, gpa, s.id(), &small_hash));
+        try testing.expectEqualSlices(u8, &small_hash, &(try s.repairBlob(small)));
+        const repaired = try session_mod.readBlob(&t.env, gpa, s.id(), &small_hash);
+        defer gpa.free(repaired);
+        try testing.expectEqualStrings(small, repaired);
+
+        // Allowlist caps at 256 entries and evicts the oldest.
+        var last_hash: [schema.blob_hash_len]u8 = undefined;
+        var label_buf: [16]u8 = undefined;
+        for (0..max_synced_small_blobs + 1) |i| {
+            const label = std.mem.print(&label_buf, "blob-{d}", .{i}) catch unreachable;
+            last_hash = try s.putBlob(label);
+        }
+        try testing.expectEqual(max_synced_small_blobs, s.synced_small_blobs.items.len);
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.Io, s.putBlob("blob-0"));
+        t.fault.closed_unsynced = 0;
+        const last_label = std.mem.print(&label_buf, "blob-{d}", .{max_synced_small_blobs}) catch unreachable;
+        t.fault.fail_next_sync = true;
+        try testing.expectEqualSlices(u8, &last_hash, &(try s.putBlob(last_label)));
+        try testing.expect(t.fault.fail_next_sync);
+        t.fault.fail_next_sync = false;
+
+        // Large blob (> 4096 B) dedups after reopen; small blob re-syncs after reopen and fork.
+        const over_hash = try s.putBlob(&over);
+        _ = try s.append(&.{.turn_committed});
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        s_open = false;
+        const r = try resumeRoot(&t, id);
+        defer closeAndDestroy(r) catch {};
+        t.fault.fail_next_sync = true;
+        try testing.expectEqualSlices(u8, &over_hash, &(try r.putBlob(&over)));
+        try testing.expect(t.fault.fail_next_sync);
+        try testing.expectError(error.Io, r.putBlob(&exact));
+        t.fault.closed_unsynced = 0;
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
+        defer closeAndDestroy(f) catch {};
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.Io, f.putBlob(&exact));
+        t.fault.closed_unsynced = 0;
+
+        // `session.import` forces `.synced` even for `putBlobUnsynced`.
+        const imp = try session_mod.openNew(&t.env, .{ .workspace = "/w", .host = .app, .import = true });
+        defer closeAndDestroy(imp) catch {};
+        _ = try imp.append(&.{ .turn_started, item, .turn_committed });
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.Io, imp.putBlobUnsynced("imported"));
+        t.fault.closed_unsynced = 0;
+        _ = try imp.putBlobUnsynced("imported");
+        try imp.publishImport();
     }
 
     /// A source session with three committed turns, a blob in turn 2, and an

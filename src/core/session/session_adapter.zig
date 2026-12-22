@@ -1978,9 +1978,18 @@ const BlobHost = struct {
     records_written: u64 = 0,
 
     const Hash = session_child_store.Blobs.Hash;
+    /// Bound on backward log span plus resolved `$blob` bytes read while
+    /// recovering a missing or corrupt small tool-result blob from its preview.
+    const max_preview_heal_scan_bytes: usize = 32 * 1024 * 1024;
+
+    comptime {
+        std.debug.assert(sm.max_unsynced_blob_bytes == result_store.summary_preview_bytes);
+        std.debug.assert(sm.max_unsynced_blob_bytes == session_event.max_conversation_preview_bytes);
+    }
 
     const vtable: session_child_store.Blobs.VTable = .{
         .put = put,
+        .put_unsynced = putUnsynced,
         .put_file = putFile,
         .put_record = putRecord,
         .record_names = recordNames,
@@ -2040,6 +2049,18 @@ const BlobHost = struct {
         const hash = handle.putBlob(bytes) catch |err| return host.storeFailed(err);
         try host.remember(hash);
         return hash;
+    }
+
+    fn putUnsynced(ctx: *anyopaque, bytes: []const u8) session_child_store.BlobError!Hash {
+        const host = from(ctx);
+        const io = io_mod.getIo();
+        host.life.lockUncancelable(io);
+        defer host.life.unlock(io);
+        const handle = host.session orelse return error.BlobStoreClosed;
+        // Omitted from `host.pending` (and thus `item.blobs`) because the log
+        // line's identical preview can rebuild it on demand; `verify` and `fork`
+        // must not fail if an unsynced blob was dropped by a power cut.
+        return handle.putBlobUnsynced(bytes) catch |err| return host.storeFailed(err);
     }
 
     fn putFile(ctx: *anyopaque, file: std.Io.File, len: u64) session_child_store.BlobError!Hash {
@@ -2188,14 +2209,128 @@ const BlobHost = struct {
         return host.moved.get(key) orelse error.BlobNotFound;
     }
 
-    fn get(ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize) session_child_store.BlobError![]u8 {
+    fn get(ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize, allow_heal: bool) session_child_store.BlobError![]u8 {
         const host = from(ctx);
-        const bytes = host.store.manager.getBlob(alloc, host.id, hash) catch |err| return blobReadFailed(err);
+        const bytes = host.store.manager.getBlob(alloc, host.id, hash) catch |err| switch (err) {
+            error.NotFound, error.Corrupt => {
+                const recovered = (try host.recoverSmallPreview(alloc, hash)) orelse return blobReadFailed(err);
+                if (recovered.len > max_bytes) {
+                    alloc.free(recovered);
+                    return error.BlobTooLarge;
+                }
+                if (allow_heal) host.tryRepairBlob(recovered);
+                return recovered;
+            },
+            else => return blobReadFailed(err),
+        };
         if (bytes.len > max_bytes) {
             alloc.free(bytes);
             return error.BlobTooLarge;
         }
         return bytes;
+    }
+
+    /// Scans the session log backward (without holding `host.life`, since
+    /// `readLog` acquires it) for a `tool_result` item (including `$blob`
+    /// items) whose `preview` is `<= max_unsynced_blob_bytes`, valid UTF-8, and
+    /// hashes to `hash`. Bounded by `max_preview_heal_scan_bytes`. Caller owns.
+    fn recoverSmallPreview(host: *BlobHost, alloc: Allocator, hash: []const u8) error{OutOfMemory}!?[]u8 {
+        const scratch = host.store.manager.gpa;
+        var from_cursor: sm.From = .end;
+        var top_offset: ?u64 = null;
+        var blob_scanned: u64 = 0;
+        const cap: u64 = max_preview_heal_scan_bytes;
+        while (true) {
+            var page = host.readLog(scratch, from_cursor, .backward, replay_page_lines) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+            defer page.deinit();
+            for (page.entries) |entry| {
+                const hi = top_offset orelse blk: {
+                    top_offset = entry.offset;
+                    break :blk entry.offset;
+                };
+                const log_span = hi -| entry.offset;
+                if (log_span > cap or blob_scanned > cap - log_span) return null;
+                const body = entry.body orelse continue;
+                if (body != .item) continue;
+                const piece = body.item;
+                if (!std.mem.eql(u8, piece.type, itemType(.tool_result).?)) continue;
+                var item_arena = std.heap.ArenaAllocator.init(scratch);
+                defer item_arena.deinit();
+                const ia = item_arena.allocator();
+                const remaining = cap - log_span - blob_scanned;
+                const payload = (try host.resolveToolResultPayload(ia, piece, hash, remaining, &blob_scanned)) orelse continue;
+                if (blob_scanned > cap - log_span) return null;
+                if (try extractMatchingPreview(ia, payload, hash)) |preview| return try alloc.dupe(u8, preview);
+            }
+            if (page.damaged) break;
+            from_cursor = .{ .at = page.next orelse break };
+        }
+        return null;
+    }
+
+    fn resolveToolResultPayload(
+        host: *BlobHost,
+        ia: Allocator,
+        piece: sm.Body.Piece,
+        target_hash: []const u8,
+        remaining: u64,
+        blob_scanned: *u64,
+    ) error{OutOfMemory}!?[]const u8 {
+        const ref_hash = blobRefOf(piece.data) orelse return piece.data;
+        const is_listed = for (piece.blobs) |ref| {
+            if (std.mem.eql(u8, ref, ref_hash)) break true;
+        } else false;
+        if (!is_listed or std.mem.eql(u8, ref_hash, target_hash)) return null;
+        const blob_path = host.store.manager.blobPath(ia, host.id, ref_hash) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const st = std.Io.Dir.cwd().statFile(io_mod.getIo(), blob_path, .{ .follow_symlinks = false }) catch return null;
+        if (st.kind != .file or st.size > remaining) return null;
+        const bytes = host.store.manager.getBlob(ia, host.id, ref_hash) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        blob_scanned.* +|= bytes.len;
+        return bytes;
+    }
+
+    fn extractMatchingPreview(ia: Allocator, payload: []const u8, hash: []const u8) error{OutOfMemory}!?[]const u8 {
+        if (std.mem.find(u8, payload, hash) == null) return null;
+        const Fields = struct {
+            artifact_ref: ?[]const u8 = null,
+            preview: ?[]const u8 = null,
+        };
+        const parsed = json_decode.text_only.parseFromSliceLeaky(Fields, ia, payload, .{
+            .ignore_unknown_fields = true,
+            .allocate = .alloc_if_needed,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const ref = parsed.artifact_ref orelse return null;
+        const ref_hash = artifact_digest.blobHash(ref) orelse return null;
+        if (!std.mem.eql(u8, ref_hash, hash)) return null;
+        const preview = parsed.preview orelse return null;
+        if (preview.len > sm.max_unsynced_blob_bytes or !std.unicode.utf8ValidateSlice(preview)) return null;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(preview, &digest, .{});
+        const actual = std.fmt.bytesToHex(digest, .lower);
+        if (!std.mem.eql(u8, &actual, hash)) return null;
+        return preview;
+    }
+
+    fn tryRepairBlob(host: *BlobHost, bytes: []const u8) void {
+        const io = io_mod.getIo();
+        host.life.lockUncancelable(io);
+        defer host.life.unlock(io);
+        const handle = host.session orelse return;
+        // Best-effort durable rebuild without `host.remember` (small blobs stay
+        // out of `item.blobs`); the caller still gets the verified preview (R3.1).
+        _ = handle.repairBlob(bytes) catch {};
     }
 
     fn path(ctx: *anyopaque, alloc: Allocator, hash: []const u8) session_child_store.BlobError![]u8 {
@@ -4805,7 +4940,7 @@ pub const Session = struct {
                 }
                 if (result.output_handle != null) continue;
                 const handle = self.stored_results.get(result.tool_call_id) orelse blk: {
-                    const stored = try result_store.storeLargeResultManaged(self.alloc, try self.capabilityLocked(), result.tool_call_id, result.tool_name, result.output);
+                    const stored = try result_store.storeToolResultManaged(self.alloc, try self.capabilityLocked(), result.tool_call_id, result.tool_name, result.output, result.preview, result.truncated);
                     errdefer self.alloc.free(stored);
                     const key = try self.alloc.dupe(u8, result.tool_call_id);
                     errdefer self.alloc.free(key);
@@ -24156,13 +24291,16 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("run it") };
+    // Exceed `summary_preview_bytes` so the blob stays synced and listed in `item.blobs`.
+    var large_body: [result_store.summary_preview_bytes + 1]u8 = @splat('b');
+    @memcpy(large_body[0..21], "a body kept as a blob");
     var results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("call-1"),
         .tool_name = @constCast("shell"),
         .status = .success,
-        .output = @constCast("a body kept as a blob"),
-        .output_bytes = 21,
-        .stored_output_bytes = 21,
+        .output = &large_body,
+        .output_bytes = large_body.len,
+        .stored_output_bytes = large_body.len,
     }};
     var steps: [1]types.ToolExecutionStep = undefined;
     var turn = toolTurn("run it", &results, &steps);
@@ -24172,7 +24310,7 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     defer testing.allocator.free(results[0].output_handle.?);
     defer testing.allocator.free(results[0].preview.?);
     const handle = results[0].output_handle.?;
-    const expected = try result_store.blobHandle(testing.allocator, "a body kept as a blob");
+    const expected = try result_store.blobHandle(testing.allocator, &large_body);
     defer testing.allocator.free(expected);
     try testing.expectEqualStrings(expected, handle);
     try s.commitTurn(turn, types.ConversationLanguage.default());
@@ -24184,7 +24322,7 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     const hash = artifact_digest.blobHash(handle).?;
     const body = try t.store.manager.getBlob(testing.allocator, id, hash);
     defer testing.allocator.free(body);
-    try testing.expectEqualStrings("a body kept as a blob", body);
+    try testing.expectEqualStrings(&large_body, body);
     // Listed on an item, so verify finds it and a fork links it.
     try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
     const fork = try t.store.manager.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .ask });
@@ -24193,7 +24331,7 @@ test "a v2 session keeps its bodies as blobs its items list, and never makes a s
     fork.release();
     const forked = try t.store.manager.getBlob(testing.allocator, fork_id, hash);
     defer testing.allocator.free(forked);
-    try testing.expectEqualStrings("a body kept as a blob", forked);
+    try testing.expectEqualStrings(&large_body, forked);
 
     // Resumed, the stores read it back by its handle.
     {
@@ -30009,4 +30147,159 @@ test "appendProgress piece digest resists wyhash secret-zeroing collisions" {
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+}
+
+test "small preview-identical tool blob is omitted from item.blobs, self-heals writable only, resolves $blob, and fails closed on symlinks" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const small = "small-tool-output-body";
+    const s = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(small),
+        .output_bytes = small.len,
+        .stored_output_bytes = small.len,
+    }};
+    var steps: [1]types.ToolExecutionStep = undefined;
+    var turn = toolTurn("run it", &results, &steps);
+    try s.appendProgress(.{ .text = @constCast("run it") }, turn.assistant.execution, .{});
+    try s.prepareTurn(&turn);
+    defer alloc.free(results[0].output_handle.?);
+    defer alloc.free(results[0].preview.?);
+    const handle = results[0].output_handle.?;
+    const hash = artifact_digest.blobHash(handle).?;
+    try s.commitTurn(turn, types.ConversationLanguage.default());
+    const id = try closeForId(s);
+    defer alloc.free(id);
+
+    // Omitted from `item.blobs`, so deleting it leaves `verify` and `fork` green.
+    {
+        var page = try t.store.manager.read(alloc, id, .start, .forward, 64);
+        defer page.deinit();
+        for (page.entries) |entry| {
+            const b = entry.body orelse continue;
+            if (b != .item) continue;
+            for (b.item.blobs) |ref| try testing.expect(!std.mem.eql(u8, ref, hash));
+        }
+    }
+    const blob_path = try t.store.manager.blobPath(alloc, id, hash);
+    defer alloc.free(blob_path);
+    try std.Io.Dir.deleteFileAbsolute(io, blob_path);
+    try testing.expectEqual(@as(u64, 0), (try t.store.manager.verify(id)).bad_blobs);
+    const fork = try t.store.manager.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .ask });
+    fork.release();
+
+    const r = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .ask);
+    defer r.close();
+    const cap = try r.childCapability();
+    var ro = try cap.cloneReadOnly(alloc);
+    defer ro.deinit();
+
+    // Missing blob: read-only returns preview without writing; writable heals `0o400` without listing.
+    const ro_missing = try ro.readBlob(alloc, .tool_results, handle, 4096);
+    defer alloc.free(ro_missing);
+    try testing.expectEqualStrings(small, ro_missing);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, blob_path, .{ .follow_symlinks = false }));
+
+    const rw_missing = try cap.readBlob(alloc, .tool_results, handle, 4096);
+    defer alloc.free(rw_missing);
+    try testing.expectEqualStrings(small, rw_missing);
+    const healed_st = try std.Io.Dir.cwd().statFile(io, blob_path, .{ .follow_symlinks = false });
+    try testing.expectEqual(@as(u64, small.len), healed_st.size);
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        try testing.expectEqual(@as(std.posix.mode_t, 0o400), healed_st.permissions.toMode() & 0o777);
+    }
+    r.host.mutex.lockUncancelable(io);
+    const pending_len = r.host.pending.items.len;
+    r.host.mutex.unlock(io);
+    try testing.expectEqual(@as(usize, 0), pending_len);
+
+    // 0-byte and same-length corrupt blobs: read-only leaves disk intact; writable replaces with `0o400`.
+    for ([_][]const u8{ "", "Xmall-tool-output-body" }) |corrupt| {
+        try std.Io.Dir.deleteFileAbsolute(io, blob_path);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = blob_path, .data = corrupt });
+        const ro_bad = try ro.readBlob(alloc, .tool_results, handle, 4096);
+        defer alloc.free(ro_bad);
+        try testing.expectEqualStrings(small, ro_bad);
+        const still_bad = try std.Io.Dir.cwd().readFileAlloc(io, blob_path, alloc, .limited(64));
+        defer alloc.free(still_bad);
+        try testing.expectEqualStrings(corrupt, still_bad);
+
+        const rw_bad = try cap.readBlob(alloc, .tool_results, handle, 4096);
+        defer alloc.free(rw_bad);
+        try testing.expectEqualStrings(small, rw_bad);
+        const fixed = try t.store.manager.getBlob(alloc, id, hash);
+        defer alloc.free(fixed);
+        try testing.expectEqualStrings(small, fixed);
+    }
+
+    // `$blob`-backed `tool_result` item recovers and heals a missing small blob.
+    {
+        const indirect = "from-indirect-blob";
+        const indirect_handle = try result_store.blobHandle(alloc, indirect);
+        defer alloc.free(indirect_handle);
+        const indirect_hash = artifact_digest.blobHash(indirect_handle).?;
+        const payload = try alloc.print("{{\"artifact_ref\":\"{s}\",\"preview\":\"{s}\"}}", .{ indirect_handle, indirect });
+        defer alloc.free(payload);
+        const item_blob = try r.handle.putBlob(payload);
+        const ref_data = try blobRefData(alloc, &item_blob);
+        defer alloc.free(ref_data);
+        const refs = [_][]const u8{&item_blob};
+        try r.beginTurn();
+        _ = try r.write(&.{.{ .item = .{ .type = "tool_result", .data = ref_data, .blobs = &refs } }});
+        const got_indirect = try cap.readBlob(alloc, .tool_results, indirect_handle, 4096);
+        defer alloc.free(got_indirect);
+        try testing.expectEqualStrings(indirect, got_indirect);
+        const persisted = try t.store.manager.getBlob(alloc, id, indirect_hash);
+        defer alloc.free(persisted);
+        try testing.expectEqualStrings(indirect, persisted);
+    }
+
+    // Recovery scratch lives on `store.manager.gpa`, not the caller's allocator:
+    // misses allocate 0 caller bytes and hits allocate only the returned preview.
+    {
+        const missing_handle = try result_store.blobHandle(alloc, "never-recorded-preview");
+        defer alloc.free(missing_handle);
+        try testing.expectError(error.BlobNotFound, ro.readBlob(testing.failing_allocator, .tool_results, missing_handle, 4096));
+
+        try std.Io.Dir.deleteFileAbsolute(io, blob_path);
+        var caller_buf: [64]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&caller_buf);
+        const fba_got = try cap.readBlob(fba.allocator(), .tool_results, handle, 4096);
+        try testing.expectEqualStrings(small, fba_got);
+        try testing.expectEqual(small.len, fba.end_index);
+    }
+
+    // Symlinked blob entry and symlinked `blobs/` directory fail closed without writing targets.
+    if (comptime builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        const root = try io_mod.dirRealpathAlloc(alloc, t.tmp.dir, ".");
+        defer alloc.free(root);
+        const outside_file = try std.Io.Dir.path.join(alloc, &.{ root, "outside.txt" });
+        defer alloc.free(outside_file);
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = outside_file, .data = "SENTINEL" });
+        try std.Io.Dir.deleteFileAbsolute(io, blob_path);
+        try std.Io.Dir.cwd().symLink(io, outside_file, blob_path, .{});
+        try testing.expectError(error.BlobStoreFailed, cap.readBlob(alloc, .tool_results, handle, 4096));
+        const sentinel = try std.Io.Dir.cwd().readFileAlloc(io, outside_file, alloc, .limited(64));
+        defer alloc.free(sentinel);
+        try testing.expectEqualStrings("SENTINEL", sentinel);
+
+        const outside_dir = try std.Io.Dir.path.join(alloc, &.{ root, "outside-dir" });
+        defer alloc.free(outside_dir);
+        try std.Io.Dir.cwd().createDirPath(io, outside_dir);
+        const blobs_dir = try std.Io.Dir.path.join(alloc, &.{ t.store.manager.root_path, id, "blobs" });
+        defer alloc.free(blobs_dir);
+        try std.Io.Dir.cwd().deleteTree(io, blobs_dir);
+        try std.Io.Dir.cwd().symLink(io, outside_dir, blobs_dir, .{ .is_directory = true });
+        try testing.expectError(error.BlobStoreFailed, cap.readBlob(alloc, .tool_results, handle, 4096));
+        const leaked = try std.Io.Dir.path.join(alloc, &.{ outside_dir, hash });
+        defer alloc.free(leaked);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, leaked, .{ .follow_symlinks = false }));
+    }
 }

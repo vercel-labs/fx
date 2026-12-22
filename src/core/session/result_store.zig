@@ -129,12 +129,15 @@ fn prepareExternallyBackedInlineResult(
             handle,
             durable_output,
         ),
-        .managed => |capability| try storeLargeResultAtHandleManaged(
-            alloc,
-            capability,
-            handle,
-            durable_output,
-        ),
+        .managed => |capability| if (canStoreUnsynced(capability, durable_output, preview, false))
+            try storeBlobAtHandle(capability, handle, durable_output, true)
+        else
+            try storeLargeResultAtHandleManaged(
+                alloc,
+                capability,
+                handle,
+                durable_output,
+            ),
     }
     return .{
         .model_output = model_output,
@@ -279,6 +282,28 @@ pub fn loadToolImages(alloc: Allocator, capability: *session_child_store.Session
     return try types.dupeToolImages(alloc, parsed_images);
 }
 
+/// Stores a tool result under `capability`, skipping `fsync` (and `item.blobs`
+/// listing) on v2 blob stores when `preview` is a byte-identical, complete,
+/// valid UTF-8 copy within `summary_preview_bytes`. Caller owns the handle.
+pub fn storeToolResultManaged(
+    alloc: Allocator,
+    capability: *session_child_store.SessionChildCapability,
+    tool_call_id: []const u8,
+    tool_name: []const u8,
+    text: []const u8,
+    preview: ?[]const u8,
+    truncated: bool,
+) ![]u8 {
+    const handle = try handleFor(alloc, capability, tool_call_id, tool_name, text);
+    errdefer alloc.free(handle);
+    if (preview) |p| if (canStoreUnsynced(capability, text, p, truncated)) {
+        try storeBlobAtHandle(capability, handle, text, true);
+        return handle;
+    };
+    try storeLargeResultAtHandleManaged(alloc, capability, handle, text);
+    return handle;
+}
+
 pub fn storeLargeResultManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -413,6 +438,30 @@ pub fn loadDiffContentManaged(
     return pack;
 }
 
+fn canStoreUnsynced(
+    capability: *const session_child_store.SessionChildCapability,
+    text: []const u8,
+    preview: []const u8,
+    truncated: bool,
+) bool {
+    return capability.holdsBlobs() and
+        !truncated and
+        text.len <= summary_preview_bytes and
+        std.unicode.utf8ValidateSlice(text) and
+        std.mem.eql(u8, preview, text);
+}
+
+fn storeBlobAtHandle(
+    capability: *session_child_store.SessionChildCapability,
+    handle: []const u8,
+    text: []const u8,
+    unsynced: bool,
+) !void {
+    const hash = if (unsynced) try capability.putBlobUnsynced(text) else try capability.putBlob(text);
+    // `handleFor` names the handle after this very blob.
+    std.debug.assert(std.mem.eql(u8, artifact_digest.blobHash(handle).?, &hash));
+}
+
 fn storeLargeResultAtHandleManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -420,10 +469,7 @@ fn storeLargeResultAtHandleManaged(
     text: []const u8,
 ) !void {
     if (capability.holdsBlobs()) {
-        const hash = try capability.putBlob(text);
-        // `handleFor` names the handle after this very blob.
-        std.debug.assert(std.mem.eql(u8, artifact_digest.blobHash(handle).?, &hash));
-        return;
+        return storeBlobAtHandle(capability, handle, text, false);
     }
     var entry = try capability.atomicReplace(
         alloc,
@@ -1883,4 +1929,51 @@ test "a head and tail cut preserves 2-, 3-, and 4-byte UTF-8 boundaries" {
             try std.testing.expect(std.mem.find(u8, prepared.model_output, "T\n</tool_result_preview>") != null);
         }
     }
+}
+
+test "small preview-identical UTF-8 tool results use unsynced blobs; others stay synced" {
+    const alloc = std.testing.allocator;
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+
+    const exact: [summary_preview_bytes]u8 = @splat('x');
+    const over: [summary_preview_bytes + 1]u8 = @splat('y');
+    const mid: [2048]u8 = @splat('m');
+    const freePrepared = struct {
+        fn run(a: Allocator, p: PreparedResult) void {
+            a.free(p.model_output);
+            if (p.memory.output_handle) |h| a.free(h);
+            if (p.memory.preview) |pr| a.free(pr);
+        }
+    }.run;
+
+    // 0 B and 4096 B valid UTF-8 with sufficient inline_cap -> unsynced.
+    freePrepared(alloc, try prepareManaged(alloc, &capability, "c0", "shell", 0, "", 4096));
+    freePrepared(alloc, try prepareManaged(alloc, &capability, "c1", "shell", exact.len, &exact, 4096));
+    try std.testing.expectEqual(@as(usize, 2), memory.unsynced_puts);
+    try std.testing.expectEqual(@as(usize, 2), memory.puts);
+
+    // 4097 B, 2048 B with inline_cap=1024 (truncated), and invalid UTF-8 -> synced.
+    freePrepared(alloc, try prepareManaged(alloc, &capability, "c2", "shell", over.len, &over, 8192));
+    freePrepared(alloc, try prepareManaged(alloc, &capability, "c3", "shell", mid.len, &mid, 1024));
+    freePrepared(alloc, try prepareManaged(alloc, &capability, "c4", "shell", 3, "ok\xff", 4096));
+    try std.testing.expectEqual(@as(usize, 2), memory.unsynced_puts);
+    try std.testing.expectEqual(@as(usize, 5), memory.puts);
+
+    // `storeToolResultManaged` requires matching preview and `!truncated`.
+    alloc.free(try storeToolResultManaged(alloc, &capability, "c5", "shell", "abc", "abc", false));
+    try std.testing.expectEqual(@as(usize, 3), memory.unsynced_puts);
+    alloc.free(try storeToolResultManaged(alloc, &capability, "c6", "shell", "abc", "abc", true));
+    alloc.free(try storeToolResultManaged(alloc, &capability, "c7", "shell", "abc", "ab", false));
+    alloc.free(try storeToolResultManaged(alloc, &capability, "c8", "shell", "abc", null, false));
+    try std.testing.expectEqual(@as(usize, 3), memory.unsynced_puts);
+    try std.testing.expectEqual(@as(usize, 9), memory.puts);
+
+    // `storeToolImages` stays synced.
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=";
+    alloc.free(try storeToolImages(alloc, &capability, "c9", "browser", &.{.{ .data = @constCast(png), .mime_type = @constCast("image/png") }}));
+    try std.testing.expectEqual(@as(usize, 3), memory.unsynced_puts);
+    try std.testing.expectEqual(@as(usize, 10), memory.puts);
 }

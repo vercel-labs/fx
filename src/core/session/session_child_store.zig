@@ -95,6 +95,9 @@ pub const Blobs = struct {
 
     pub const VTable = struct {
         put: *const fn (ctx: *anyopaque, bytes: []const u8) BlobError!Hash,
+        /// Stores a small body without syncing its file or folder entry, and
+        /// without adding it to the next item's `blobs` list.
+        put_unsynced: *const fn (ctx: *anyopaque, bytes: []const u8) BlobError!Hash,
         /// The first `len` bytes of an open file outside the session.
         put_file: *const fn (ctx: *anyopaque, file: std.Io.File, len: u64) BlobError!Hash,
         /// Keeps `bytes` as the compactor record `name`, replacing any record
@@ -107,9 +110,10 @@ pub const Blobs = struct {
         /// compactor record's (D50), or in a session moved off the side
         /// folder, the one its old name maps to (D47).
         resolve: *const fn (ctx: *anyopaque, kind: ManagedChildKind, name: []const u8) BlobError!Hash,
-        /// A blob's bytes, at most `max_bytes`, checked against its name.
-        /// Caller owns.
-        get: *const fn (ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize) BlobError![]u8,
+        /// A blob's bytes, at most `max_bytes`, checked against its name. When
+        /// `allow_heal` is true, a missing or damaged small blob whose log
+        /// preview matches its hash may be rewritten durably. Caller owns.
+        get: *const fn (ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize, allow_heal: bool) BlobError![]u8,
         /// The read-only file of a blob, for readers that page through a
         /// large body and tools that open files by path (D49). Caller owns.
         path: *const fn (ctx: *anyopaque, alloc: Allocator, hash: []const u8) BlobError![]u8,
@@ -596,9 +600,12 @@ pub const MemoryBlobsForTesting = struct {
     refs: usize = 0,
     closed: bool = false,
     puts: usize = 0,
+    unsynced_puts: usize = 0,
+    last_allow_heal: ?bool = null,
 
     const vtable: Blobs.VTable = .{
         .put = put,
+        .put_unsynced = putUnsynced,
         .put_file = putFile,
         .put_record = putRecord,
         .record_names = recordNames,
@@ -646,6 +653,14 @@ pub const MemoryBlobsForTesting = struct {
     }
 
     fn put(ctx: *anyopaque, bytes: []const u8) BlobError!Blobs.Hash {
+        return putInner(ctx, bytes, false);
+    }
+
+    fn putUnsynced(ctx: *anyopaque, bytes: []const u8) BlobError!Blobs.Hash {
+        return putInner(ctx, bytes, true);
+    }
+
+    fn putInner(ctx: *anyopaque, bytes: []const u8, unsynced: bool) BlobError!Blobs.Hash {
         const self = from(ctx);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
@@ -654,6 +669,7 @@ pub const MemoryBlobsForTesting = struct {
         defer self.mutex.unlock(io_mod.getIo());
         if (self.closed) return error.BlobStoreClosed;
         self.puts += 1;
+        if (unsynced) self.unsynced_puts += 1;
         if (self.bodies.contains(&hash)) return hash;
         const key = try self.alloc.dupe(u8, &hash);
         errdefer self.alloc.free(key);
@@ -714,10 +730,11 @@ pub const MemoryBlobsForTesting = struct {
         return self.records.get(name) orelse error.BlobNotFound;
     }
 
-    fn get(ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize) BlobError![]u8 {
+    fn get(ctx: *anyopaque, alloc: Allocator, hash: []const u8, max_bytes: usize, allow_heal: bool) BlobError![]u8 {
         const self = from(ctx);
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
+        self.last_allow_heal = allow_heal;
         const body = self.bodies.get(hash) orelse return error.BlobNotFound;
         if (body.len > max_bytes) return error.BlobTooLarge;
         return alloc.dupe(u8, body);
@@ -797,6 +814,13 @@ pub const SessionChildCapability = struct {
         return blobs.vtable.put(blobs.ctx, bytes);
     }
 
+    /// Stores a small body without syncing its file or folder entry, and
+    /// without listing it on the next item's `blobs` array; `holdsBlobs` only.
+    pub fn putBlobUnsynced(self: *SessionChildCapability, bytes: []const u8) BlobError!Blobs.Hash {
+        const blobs = try self.writableBlobs();
+        return blobs.vtable.put_unsynced(blobs.ctx, bytes);
+    }
+
     /// As `putBlob`, for the first `len` bytes of an open file.
     pub fn putBlobFile(self: *SessionChildCapability, file: std.Io.File, len: u64) BlobError!Blobs.Hash {
         const blobs = try self.writableBlobs();
@@ -823,7 +847,7 @@ pub const SessionChildCapability = struct {
     pub fn readBlob(self: *SessionChildCapability, alloc: Allocator, kind: ManagedChildKind, name: []const u8, max_bytes: usize) BlobError![]u8 {
         const blobs = self.impl.blobs orelse return error.BlobStoreFailed;
         const hash = try blobs.vtable.resolve(blobs.ctx, kind, name);
-        return blobs.vtable.get(blobs.ctx, alloc, &hash, max_bytes);
+        return blobs.vtable.get(blobs.ctx, alloc, &hash, max_bytes, self.impl.mode == .writable);
     }
 
     /// Opens the read-only file of the blob a handle of `kind` refers to,
@@ -2213,4 +2237,31 @@ test "rename confirms the recorded target before publication" {
         "target.log",
     ));
     try capability.delete(.command_artifacts, "target.log");
+}
+
+test "putBlobUnsynced requires writable mode and readBlob sets allow_heal from mode" {
+    const alloc = std.testing.allocator;
+    var memory = MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var writable = try SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer writable.deinit();
+    var read_only = try writable.cloneReadOnly(alloc);
+    defer read_only.deinit();
+
+    const hash = try writable.putBlobUnsynced("tiny");
+    try std.testing.expectEqual(@as(usize, 1), memory.unsynced_puts);
+    try std.testing.expectEqual(@as(usize, 1), memory.puts);
+    try std.testing.expectError(error.SessionChildReadOnly, read_only.putBlobUnsynced("nope"));
+
+    const name = try alloc.print("result-{s}.txt", .{hash[0..]});
+    defer alloc.free(name);
+    const from_ro = try read_only.readBlob(alloc, .tool_results, name, 64);
+    defer alloc.free(from_ro);
+    try std.testing.expectEqualStrings("tiny", from_ro);
+    try std.testing.expectEqual(@as(?bool, false), memory.last_allow_heal);
+
+    const from_rw = try writable.readBlob(alloc, .tool_results, name, 64);
+    defer alloc.free(from_rw);
+    try std.testing.expectEqualStrings("tiny", from_rw);
+    try std.testing.expectEqual(@as(?bool, true), memory.last_allow_heal);
 }

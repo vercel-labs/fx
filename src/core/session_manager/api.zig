@@ -59,6 +59,7 @@ pub const Filter = catalog_mod.Filter;
 const Rebuilt = catalog_mod.Rebuilt;
 const BlobHash = [schema.blob_hash_len]u8;
 pub const max_blob_bytes = session_mod.max_blob_bytes;
+pub const max_unsynced_blob_bytes = session_mod.max_unsynced_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
@@ -672,6 +673,18 @@ pub const Session = struct {
     /// Stores a large body and returns its hash, once it is durable (D6).
     pub fn putBlob(s: Session, bytes: []const u8) AppendError!BlobHash {
         return s.inner.putBlob(bytes);
+    }
+
+    /// Stores a small (`<= max_unsynced_blob_bytes`) body without syncing its
+    /// file or folder entry; never replaces an existing blob of the same name.
+    pub fn putBlobUnsynced(s: Session, bytes: []const u8) AppendError!BlobHash {
+        return s.inner.putBlobUnsynced(bytes);
+    }
+
+    /// Stores a body durably and atomically replaces any existing blob of the
+    /// same name, skipping deduplication so truncated or corrupt blobs heal.
+    pub fn repairBlob(s: Session, bytes: []const u8) AppendError!BlobHash {
+        return s.inner.repairBlob(bytes);
     }
 
     /// As `putBlob`, for the first `len` bytes of an open file outside the

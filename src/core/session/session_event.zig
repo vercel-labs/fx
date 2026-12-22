@@ -1082,12 +1082,7 @@ fn appendSteeringConversationEvents(
 }
 
 fn resultArtifactRef(result: types.PersistedToolResult) ?[]const u8 {
-    if (result.output_handle) |handle| return handle;
-    const replay = result.command_output_replay orelse return null;
-    return switch (replay) {
-        .available => |descriptor| descriptor.handle,
-        .unavailable => null,
-    };
+    return result.output_handle;
 }
 
 fn resultCommandReplayRef(result: types.PersistedToolResult) ?[]const u8 {
@@ -3787,4 +3782,20 @@ fn fuzzConversationFrame(_: void, smith: *std.testing.Smith) !void {
         buffer[0..len],
     ) catch return;
     decoded.deinit();
+}
+
+test "resultArtifactRef returns null for replay-only .bin results" {
+    const replay_only: types.PersistedToolResult = .{
+        .tool_call_id = @constCast("c1"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast("hi"),
+        .output_bytes = 2,
+        .stored_output_bytes = 2,
+        .command_output_replay = .{ .available = .{ .handle = "fx-command-replay-0-0.bin", .framed_bytes = 12 } },
+    };
+    try std.testing.expectEqual(@as(?[]const u8, null), resultArtifactRef(replay_only));
+    var with_handle = replay_only;
+    with_handle.output_handle = @constCast("result-abc.txt");
+    try std.testing.expectEqualStrings("result-abc.txt", resultArtifactRef(with_handle).?);
 }
