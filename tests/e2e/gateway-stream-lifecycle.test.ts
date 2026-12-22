@@ -15530,8 +15530,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   }, 60_000);
 
   // A model reply that stays open until `hold.release` ends it with no text
-  // and the finish reason `other`.
-  const heldEmptyOtherReply = (hold: { started: boolean; release?: () => void }) => {
+  // and `finishReason`.
+  const heldEmptyReply = (
+    hold: { started: boolean; release?: () => void },
+    finishReason: { unified: string; raw: string },
+  ) => {
     const encoder = new TextEncoder();
     let timer: ReturnType<typeof setInterval> | undefined;
     return new Response(new ReadableStream<Uint8Array>({
@@ -15542,7 +15545,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           clearInterval(timer);
           controller.enqueue(encoder.encode(`data: ${JSON.stringify({
             type: "finish",
-            finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" },
+            finishReason,
             usage: { inputTokens: { total: 3 }, outputTokens: { total: 8 } },
           })}\n\ndata: [DONE]\n\n`));
           controller.close();
@@ -15554,12 +15557,20 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }), { headers: { "content-type": "text/event-stream" } });
   };
 
-  test.skipIf(!tmuxAvailable())("an empty reply that stops for another reason gives way to a subagent's report, with no Done.", async () => {
-    const root = createFixtureRoot("other-empty-report");
+  // A model reply that stays open until `hold.release` ends it with no text
+  // and the finish reason `other`.
+  const heldEmptyOtherReply = (hold: { started: boolean; release?: () => void }) =>
+    heldEmptyReply(hold, { unified: "other", raw: "UNEXPECTED_TOOL_CALL" });
+
+  const expectEmptyReplyGivesWayToReport = async (
+    fixturePrefix: string,
+    finishReason: { unified: string; raw: string },
+  ) => {
+    const root = createFixtureRoot(fixturePrefix);
     const child = heldFakeGatewayFinalText();
     const parentHold: { started: boolean; release?: () => void } = { started: false };
     // Holds the parent's reply open until the child's report is queued, then ends it empty.
-    const heldEmptyOther = () => heldEmptyOtherReply(parentHold);
+    const heldEmpty = () => heldEmptyReply(parentHold, finishReason);
     const parentBodies: string[] = [];
     let childRequests = 0;
     const gateway = startDynamicFakeGateway(raw => {
@@ -15573,7 +15584,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       if (parentBodies.length === 1) {
         return fakeGatewayToolCall("empty-report-delegation", "subagent", { request: { action: "message", agent: "reporter", message: "EMPTY_REPORT_TASK" } });
       }
-      if (parentBodies.length === 2) return heldEmptyOther();
+      if (parentBodies.length === 2) return heldEmpty();
       return fakeGatewayFinalText("EMPTY_REPORT_ALL_DONE");
     }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     const tracePath = join(root.root, "trace.log");
@@ -15631,6 +15642,14 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
+  };
+
+  test.skipIf(!tmuxAvailable())("an empty reply that stops for another reason gives way to a subagent's report, with no Done.", async () => {
+    await expectEmptyReplyGivesWayToReport("other-empty-report", { unified: "other", raw: "UNEXPECTED_TOOL_CALL" });
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("an empty reply that stops normally gives way to a subagent's report, with no Done. in the history", async () => {
+    await expectEmptyReplyGivesWayToReport("stop-empty-report", { unified: "stop", raw: "stop" });
   }, 60_000);
 
   // The empty-reply hand-off tests. Main starts the subagent "reporter" by

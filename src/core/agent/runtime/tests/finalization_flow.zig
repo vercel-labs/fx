@@ -3235,6 +3235,145 @@ test "a second empty reply waits for nothing, because the nudge's check closed t
     try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
 }
 
+test "an empty stop reply continued by steering omits Done. and preserves replay" {
+    const alloc = std.testing.allocator;
+    const reasoning_state = "[{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"opaque\"}}}]";
+    const whitespace_text_and_reasoning = "[{\"type\":\"text\",\"offset\":0,\"length\":3},{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"opaque\"}}}]";
+    const report_frame = agent_frame.message_header ++ "{\"agent\":\"reporter\",\"message\":\"FOLLOW_UP\"}\n";
+    const Path = enum { settle_after_reply, pending_after_assistant };
+    const Blank = struct { content: ?[]const u8, replay_json: []const u8 = reasoning_state };
+    const blanks = [_]Blank{
+        .{ .content = null },
+        .{ .content = "" },
+        .{ .content = " " },
+        .{ .content = "\t\r\n", .replay_json = whitespace_text_and_reasoning },
+    };
+
+    for (std.enums.values(Path)) |path| for (blanks) |blank| for ([_]bool{ false, true }) |with_replay| {
+        errdefer std.debug.print("path={s} content={any} with_replay={}\n", .{ @tagName(path), blank.content, with_replay });
+        var turn: WorkerTurn = undefined;
+        try turn.init(alloc, .none);
+        defer turn.deinit(alloc);
+        var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "FOLLOW_UP" };
+        var first = FakeCompletion{
+            .content = blank.content,
+            .finish_reason = .stop,
+            .provider_state_json = if (with_replay) blank.replay_json else null,
+        };
+        switch (path) {
+            .settle_after_reply => {
+                first.streamed_tool_starts = &provider_search_calls;
+                first.steer_after_tool_starts = &steer;
+            },
+            .pending_after_assistant => {
+                // Step 0's top-of-step take is model take 1; posting mail there leaves cancel unset so the reply-end finalizing boundary takes it.
+                turn.deps.worker_steer = .{ .text = report_frame, .mail = true, .at = .{ .after_model_take = 1 } };
+            },
+        }
+        var gateway = FakeGateway.init(alloc, &.{ first, .{ .content = "After steer" } });
+        defer gateway.deinit();
+
+        try turn.run(alloc, &gateway);
+
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        switch (path) {
+            .settle_after_reply => {
+                try std.testing.expect(steer.admitted and steer.in_tools_phase and !steer.cut_short);
+                try std.testing.expectEqual(@as(usize, 3), turn.deps.model_takes);
+                try std.testing.expectEqual(@as(usize, 1), turn.deps.finalizing_takes);
+            },
+            .pending_after_assistant => {
+                try std.testing.expect(turn.deps.worker_steer.?.admitted and !turn.deps.worker_steer.?.cut_short);
+                try std.testing.expectEqual(@as(usize, 2), turn.deps.model_takes);
+                try std.testing.expectEqual(@as(usize, 2), turn.deps.finalizing_takes);
+            },
+        }
+        try expectBodyContains(&gateway, 1, "FOLLOW_UP");
+        try expectBodyNotContains(&gateway, 1, "Done.");
+        try std.testing.expect(!textContains(&turn.deps, "Done."));
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[1], .{});
+        defer parsed.deinit();
+        var assistant_count: usize = 0;
+        for (parsed.value.object.get("prompt").?.array.items) |message| {
+            if (!std.mem.eql(u8, message.object.get("role").?.string, "assistant")) continue;
+            assistant_count += 1;
+            const content = message.object.get("content").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), content.len);
+            try std.testing.expectEqualStrings("reasoning", content[0].object.get("type").?.string);
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(with_replay)), assistant_count);
+
+        const saved = turn.deps.history_turns.items[0].assistant;
+        try std.testing.expectEqual(@as(usize, 0), countInSavedAssistant(saved, "Done."));
+        try std.testing.expectEqual(@as(usize, 1), saved.execution.steering.len);
+        try std.testing.expect(saved.execution.steering[0].assistant_prefix == null);
+        if (with_replay) {
+            try expectBodyContains(&gateway, 1, "\"reasoningEncryptedContent\":\"opaque\"");
+            try std.testing.expectEqual(@as(usize, 1), saved.execution.tool_steps.len);
+            try std.testing.expectEqualStrings("", saved.execution.tool_steps[0].assistant.?);
+            try std.testing.expectEqualStrings(reasoning_state, saved.execution.tool_steps[0].provider_replay.?.parts_json);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), saved.execution.tool_steps.len);
+        }
+        try turn.expectOneCompletedTurn("After steer", 0);
+    };
+}
+
+test "a continued stop reply keeps literal Done. and sanitized text, and an uncontinued empty stop still saves Done." {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"FOLLOW_UP"};
+
+    // Literal "Done." written by the model is kept when continued.
+    {
+        var gateway = FakeGateway.init(alloc, &.{ .{ .content = "Done.", .finish_reason = .stop }, .{ .content = "After steer" } });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.steering_messages = &steering;
+        deps.steering_take_at = 2;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "Done.", "user_steering", "FOLLOW_UP" });
+        try std.testing.expectEqualStrings("Done.", deps.history_turns.items[0].assistant.execution.steering[0].assistant_prefix.?);
+    }
+
+    // Non-whitespace text that display sanitization strips to empty stays intact alongside its text-bearing replay.
+    {
+        const sanitized_empty = "I'm fx\n   ";
+        const replay_json = "[{\"type\":\"text\",\"offset\":0,\"length\":10},{\"type\":\"reasoning\",\"text\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEncryptedContent\":\"opaque\"}}}]";
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .content = sanitized_empty, .finish_reason = .stop, .provider_state_json = replay_json },
+            .{ .content = "After steer" },
+        });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.steering_messages = &steering;
+        deps.steering_take_at = 2;
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "I'm fx\\n   ", "opaque", "user_steering", "FOLLOW_UP" });
+        try expectBodyNotContains(&gateway, 1, "Done.");
+    }
+
+    // An uncontinued empty stop reply still displays and saves "Done.".
+    {
+        var gateway = FakeGateway.init(alloc, &.{.{ .content = null, .finish_reason = .stop }});
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expectEqualStrings("Done.", deps.history_assistant_text.?);
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+        try std.testing.expect(textContains(&deps, "Done."));
+    }
+}
+
 test "common Stop does not run for silent-tool auto-continuation" {
     const alloc = std.testing.allocator;
     const first_calls = [_]ToolCall{
