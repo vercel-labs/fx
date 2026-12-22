@@ -6172,7 +6172,40 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
       expect(literalPane).toContain("[200~hello");
       expect(traceLinesWith(ctx.tracePath, "paste begin")).toEqual([]);
       await assertProcessAliveAndClean(ctx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 3. Composer: LateMarker(2) from ESC[2 stays open past 6 s (7 s pause) without submitting.
+      const compCtx = await launchScenario([]);
+      await compCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await Bun.sleep(7_000);
+      await compCtx.session.sendHexBytes(concatHex(textHex("00~pasted\rsecond"), PASTE_END));
+      await waitForInputTrace(compCtx.tracePath, "paste end owner=composer bytes=13");
+      expect(compCtx.gateway.requests).toHaveLength(0);
+      await assertProcessAliveAndClean(compCtx);
+
+      if (session) {
+        await session.kill();
+        session = null;
+      }
+
+      // 4. Approval card: ESC[2 + Esc logs discard trace, and bare Esc closing the card
+      //    keeps catching a late split=1 [200~1\r paste at 7 s without submitting a prompt.
+      const appCtx = await openApprovalPrompt("split marker close", { FX_TRACE_SCOPES: "input,permission" });
+      await appCtx.session.sendHexBytes(["1b", "5b", "32"]);
+      await appCtx.session.sendHexBytes(["1b"]);
+      await waitForInputTrace(appCtx.tracePath, "discard pending paste start marker reason=escape");
+      await appCtx.session.waitForText("Cancelled", TIMEOUT);
+      const reqsAfterDeny = appCtx.gateway.requests.length;
+      await Bun.sleep(7_000);
+      await appCtx.session.sendHexBytes(concatHex(textHex("[200~1\r"), PASTE_END));
+      await waitForInputTrace(appCtx.tracePath, "paste end owner=composer bytes=2");
+      expect(appCtx.gateway.requests).toHaveLength(reqsAfterDeny);
+      await assertProcessAliveAndClean(appCtx);
     },
-    60_000,
+    120_000,
   );
 });
