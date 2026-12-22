@@ -64,18 +64,24 @@ from scripts.pgso.pipeline import (
     verify_candidate,
     zeroext_i16_evidence,
 )
-from scripts.pgso.profile_supplement import verify_supplement_functions
+from scripts.pgso.profile_supplement import ProfileSupplement, verify_supplement_functions
 from scripts.pgso.qualify import (
     BENCHMARK_PLANS,
     STARTUP_COMMANDS,
     TAIL_SAMPLES,
     BenchmarkPair,
+    BenchmarkPlan,
+    ProfileLinkedBenchmark,
+    build_benchmark_pair,
     build_profile_linked_benchmarks,
     heavy_workload_samples,
+    link_prebuilt_benchmarks,
     measure_heavy_workloads,
     measure_startup,
     measurement_payload,
     profile_linked_benchmark_evidence,
+    profile_linked_benchmark_fx_evidence,
+    relink_profile_linked_benchmark,
     relink_profile_linked_benchmarks,
     require_measurements_passed,
 )
@@ -1011,10 +1017,36 @@ def _load_seed(
     return paths, evidence, identity
 
 
+BENCHMARK_SELECTORS = tuple(plan.selector for plan in BENCHMARK_PLANS)
+
+
+def _benchmark_plan(selector: str) -> BenchmarkPlan:
+    for plan in BENCHMARK_PLANS:
+        if plan.selector == selector:
+            return plan
+    raise PgsoError(f"unknown benchmark selector: {selector}")
+
+
+def _validate_benchmark_identity(
+    raw_identity: object,
+    expected_identity: BuildIdentity,
+    label: str,
+) -> None:
+    actual = _mapping(raw_identity, f"{label} identity")
+    for field in ("source_sha", "target", "host_arch", "zig_version", "llvm_version"):
+        expected_value = getattr(expected_identity, field)
+        if actual.get(field) != expected_value:
+            raise PgsoError(
+                f"{label} {field} mismatch: expected {expected_value!r}, got {actual.get(field)!r}"
+            )
+
+
 def _load_candidate(
     candidate_dir: pathlib.Path,
     corpus: Corpus,
     log_dir: pathlib.Path,
+    *,
+    require_relinked_benchmarks: bool = True,
 ) -> tuple[PipelinePaths, Mapping[str, object], BuildIdentity, str]:
     paths = PipelinePaths.open(candidate_dir)
     manifest = _read_json(paths.root / "manifest.json", "candidate manifest")
@@ -1036,14 +1068,243 @@ def _load_candidate(
     _require_hash(paths.control_binary, control.get("sha256"), "control binary")
     profile = _mapping(evidence.get("profile"), "candidate profile evidence")
     _require_hash(paths.merged_profile, profile.get("sha256"), "production profile")
-    _load_prebuilt_benchmark_pairs(paths, evidence)
+    if require_relinked_benchmarks:
+        _load_prebuilt_benchmark_pairs(paths, evidence)
     return paths, evidence, identity, candidate_hash
+
+
+def _load_benchmark_seeds(
+    benchmarks_dir: pathlib.Path,
+    expected_identity: BuildIdentity,
+) -> dict[str, BenchmarkPair]:
+    manifest_paths = _artifact_document_paths(benchmarks_dir)
+    pairs: dict[str, BenchmarkPair] = {}
+    for manifest_path in manifest_paths:
+        document = _read_json(manifest_path, "benchmark seed manifest")
+        if document.get("status") != "passed" or document.get("stage") != "benchmark-seed-complete":
+            raise PgsoError(f"benchmark seed did not pass: {manifest_path}")
+        selector = document.get("selector")
+        if not isinstance(selector, str):
+            raise PgsoError(f"benchmark seed is missing selector: {manifest_path}")
+        plan = _benchmark_plan(selector)
+        if selector in pairs:
+            raise PgsoError(f"duplicate benchmark seed manifest: {selector}")
+        if document.get("profile_module") != plan.profile_module:
+            raise PgsoError(f"benchmark seed profile module mismatch: {selector}")
+        _validate_benchmark_identity(document.get("identity"), expected_identity, f"{selector} benchmark seed")
+        pair_paths = PipelinePaths.open(
+            manifest_path.parent / "heavy" / selector,
+            selector=selector,
+        )
+        control_binary = pair_paths.root / "external-control" / plan.profile_module
+        bitcode_sha256 = _require_hash(
+            pair_paths.bitcode,
+            document.get("bitcode_sha256"),
+            f"{selector} benchmark bitcode",
+        )
+        _require_hash(
+            control_binary,
+            document.get("control_sha256"),
+            f"{selector} benchmark control",
+        )
+        _require_hash(
+            pair_paths.merged_profile,
+            document.get("benchmark_profile_sha256"),
+            f"{selector} benchmark profile",
+        )
+        _require_hash(
+            pair_paths.profile_use_ir,
+            document.get("profile_use_ir_sha256"),
+            f"{selector} benchmark profile-use IR",
+        )
+        merged_raw_profiles = document.get("merged_raw_profiles")
+        if isinstance(merged_raw_profiles, bool) or not isinstance(merged_raw_profiles, int) or merged_raw_profiles < 1:
+            raise PgsoError(f"invalid benchmark raw profile count: {selector}")
+        pairs[selector] = BenchmarkPair(
+            selector=selector,
+            control_binary=control_binary,
+            candidate_binary=pair_paths.candidate_binary,
+            bitcode_sha256=bitcode_sha256,
+            merged_raw_profiles=merged_raw_profiles,
+            merged_profile=pair_paths.merged_profile,
+            profile_use_ir=pair_paths.profile_use_ir,
+        )
+    missing = [plan.selector for plan in BENCHMARK_PLANS if plan.selector not in pairs]
+    if missing:
+        raise PgsoError(f"missing benchmark seed manifest(s): {', '.join(missing)}")
+    return {plan.selector: pairs[plan.selector] for plan in BENCHMARK_PLANS}
+
+
+def _load_single_benchmark_seed(
+    benchmark_dir: pathlib.Path,
+    selector: str,
+    expected_identity: BuildIdentity,
+) -> tuple[BenchmarkPair, PipelinePaths]:
+    plan = _benchmark_plan(selector)
+    manifest_paths = _artifact_document_paths(benchmark_dir)
+    matched: tuple[pathlib.Path, Mapping[str, object]] | None = None
+    for manifest_path in manifest_paths:
+        document = _read_json(manifest_path, "benchmark seed manifest")
+        if document.get("selector") != selector:
+            continue
+        if matched is not None:
+            raise PgsoError(f"duplicate benchmark seed manifest: {selector}")
+        matched = (manifest_path, document)
+    if matched is None:
+        raise PgsoError(f"missing benchmark seed manifest: {selector}")
+    manifest_path, document = matched
+    if document.get("status") != "passed" or document.get("stage") != "benchmark-seed-complete":
+        raise PgsoError(f"benchmark seed did not pass: {selector}")
+    if document.get("profile_module") != plan.profile_module:
+        raise PgsoError(f"benchmark seed profile module mismatch: {selector}")
+    _validate_benchmark_identity(document.get("identity"), expected_identity, f"{selector} benchmark seed")
+    pair_paths = PipelinePaths.open(
+        manifest_path.parent / "heavy" / selector,
+        selector=selector,
+    )
+    control_binary = pair_paths.root / "external-control" / plan.profile_module
+    bitcode_sha256 = _require_hash(
+        pair_paths.bitcode,
+        document.get("bitcode_sha256"),
+        f"{selector} benchmark bitcode",
+    )
+    _require_hash(
+        control_binary,
+        document.get("control_sha256"),
+        f"{selector} benchmark control",
+    )
+    _require_hash(
+        pair_paths.merged_profile,
+        document.get("benchmark_profile_sha256"),
+        f"{selector} benchmark profile",
+    )
+    _require_hash(
+        pair_paths.profile_use_ir,
+        document.get("profile_use_ir_sha256"),
+        f"{selector} benchmark profile-use IR",
+    )
+    merged_raw_profiles = document.get("merged_raw_profiles")
+    if isinstance(merged_raw_profiles, bool) or not isinstance(merged_raw_profiles, int) or merged_raw_profiles < 1:
+        raise PgsoError(f"invalid benchmark raw profile count: {selector}")
+    pair = BenchmarkPair(
+        selector=selector,
+        control_binary=control_binary,
+        candidate_binary=pair_paths.candidate_binary,
+        bitcode_sha256=bitcode_sha256,
+        merged_raw_profiles=merged_raw_profiles,
+        merged_profile=pair_paths.merged_profile,
+        profile_use_ir=pair_paths.profile_use_ir,
+    )
+    return pair, pair_paths
+
+
+def _load_relinked_benchmark_documents(
+    relinks_dir: pathlib.Path,
+) -> dict[str, tuple[pathlib.Path, Mapping[str, object]]]:
+    manifest_paths = _artifact_document_paths(relinks_dir)
+    loaded: dict[str, tuple[pathlib.Path, Mapping[str, object]]] = {}
+    for manifest_path in manifest_paths:
+        document = _read_json(manifest_path, "benchmark relink manifest")
+        if document.get("status") != "passed" or document.get("stage") != "benchmark-relink-complete":
+            raise PgsoError(f"benchmark relink did not pass: {manifest_path}")
+        selector = document.get("selector")
+        if not isinstance(selector, str):
+            raise PgsoError(f"benchmark relink is missing selector: {manifest_path}")
+        _benchmark_plan(selector)
+        if selector in loaded:
+            raise PgsoError(f"duplicate benchmark relink manifest: {selector}")
+        loaded[selector] = (manifest_path, document)
+    missing = [plan.selector for plan in BENCHMARK_PLANS if plan.selector not in loaded]
+    if missing:
+        raise PgsoError(f"missing benchmark relink manifest(s): {', '.join(missing)}")
+    return loaded
+
+
+def _merge_relinked_benchmark_supplements(
+    cand_supplements: Mapping[str, object],
+    relinks_dir: pathlib.Path,
+    *,
+    expected_identity: BuildIdentity,
+    expected_candidate_sha256: str,
+    expected_production_profile_sha256: str,
+) -> tuple[dict[str, dict[str, object]], dict[str, Mapping[str, object]]]:
+    relinks = _load_relinked_benchmark_documents(relinks_dir)
+    merged: dict[str, dict[str, object]] = {}
+    cold_pre_heavy: dict[str, Mapping[str, object]] = {}
+    for plan in BENCHMARK_PLANS:
+        cand_entry = _mapping(
+            cand_supplements.get(plan.selector),
+            f"{plan.selector} candidate profile supplement",
+        )
+        _manifest_path, relink = relinks[plan.selector]
+        relink_identity = identity_from_mapping(relink.get("identity"))
+        if relink_identity != expected_identity:
+            raise PgsoError(f"{plan.selector} benchmark relink identity mismatch")
+        if relink.get("artifact_sha256") != expected_candidate_sha256:
+            raise PgsoError(f"{plan.selector} benchmark relink candidate artifact mismatch")
+        if relink.get("production_profile_sha256") != expected_production_profile_sha256:
+            raise PgsoError(f"{plan.selector} benchmark relink production profile mismatch")
+        if relink.get("profile_module") != plan.profile_module:
+            raise PgsoError(f"{plan.selector} benchmark relink profile module mismatch")
+        for key in (
+            "profile_module",
+            "bitcode_sha256",
+            "merged_raw_profiles",
+            "benchmark_profile_sha256",
+            "control_sha256",
+            "supplement_sha256",
+            "normalized_counter_total",
+        ):
+            if relink.get(key) != cand_entry.get(key):
+                raise PgsoError(f"{plan.selector} benchmark relink {key} mismatch")
+        function_modes = _mapping(cand_entry.get("functions"), f"{plan.selector} supplement functions")
+        benchmark_modes = _mapping(
+            relink.get("benchmark_functions"),
+            f"{plan.selector} benchmark function modes",
+        )
+        if not function_modes or any(
+            mode not in ("speed", "optimized_away") for mode in function_modes.values()
+        ):
+            raise PgsoError(f"benchmark profile functions are invalid: {plan.selector}")
+        if set(benchmark_modes) != set(function_modes) or any(
+            mode not in ("speed", "optimized_away") for mode in benchmark_modes.values()
+        ):
+            raise PgsoError(f"benchmark candidate functions are invalid: {plan.selector}")
+        entry = {
+            "profile_module": plan.profile_module,
+            "bitcode_sha256": cand_entry["bitcode_sha256"],
+            "merged_raw_profiles": cand_entry["merged_raw_profiles"],
+            "benchmark_profile_sha256": cand_entry["benchmark_profile_sha256"],
+            "candidate_profile_sha256": relink.get("candidate_profile_sha256"),
+            "mapped_profile_sha256": relink.get("mapped_profile_sha256"),
+            "mapped_compatible_functions": relink.get("mapped_compatible_functions"),
+            "mapped_counter_total": relink.get("mapped_counter_total"),
+            "control_sha256": cand_entry["control_sha256"],
+            "candidate_sha256": relink.get("candidate_sha256"),
+            "supplement_sha256": cand_entry["supplement_sha256"],
+            "normalized_counter_total": cand_entry["normalized_counter_total"],
+            "functions": dict(function_modes),
+            "benchmark_functions": dict(benchmark_modes),
+        }
+        for hash_key in ("candidate_profile_sha256", "mapped_profile_sha256", "candidate_sha256"):
+            val = entry[hash_key]
+            if not isinstance(val, str) or not val:
+                raise PgsoError(f"{plan.selector} benchmark relink is missing {hash_key}")
+        merged[plan.selector] = entry
+        cpm = relink.get("cold_pre_minsize")
+        if isinstance(cpm, Mapping):
+            cold_pre_heavy[plan.selector] = dict(cpm)
+    return merged, cold_pre_heavy
 
 
 def _load_prebuilt_benchmark_pairs(
     candidate_paths: PipelinePaths,
     candidate_evidence: Mapping[str, object],
-) -> dict[str, BenchmarkPair]:
+    *,
+    benchmarks_dir: pathlib.Path | None = None,
+    expected_identity: BuildIdentity | None = None,
+    expected_candidate_sha256: str | None = None,
+) -> tuple[dict[str, BenchmarkPair], Mapping[str, object]]:
     profile = _mapping(
         candidate_evidence.get("profile"),
         "candidate profile evidence",
@@ -1052,6 +1313,24 @@ def _load_prebuilt_benchmark_pairs(
         profile.get("supplements"),
         "candidate profile supplements",
     )
+    pair_roots: dict[str, pathlib.Path] = {}
+    if benchmarks_dir is not None:
+        if expected_identity is None or expected_candidate_sha256 is None:
+            raise PgsoError("relinked benchmark verification requires candidate identity and hash")
+        merged_supplements, _cpm = _merge_relinked_benchmark_supplements(
+            supplements,
+            benchmarks_dir,
+            expected_identity=expected_identity,
+            expected_candidate_sha256=expected_candidate_sha256,
+            expected_production_profile_sha256=str(profile.get("sha256")),
+        )
+        relinks = _load_relinked_benchmark_documents(benchmarks_dir)
+        for plan in BENCHMARK_PLANS:
+            pair_roots[plan.selector] = relinks[plan.selector][0].parent / "heavy" / plan.selector
+        supplements = merged_supplements
+    else:
+        for plan in BENCHMARK_PLANS:
+            pair_roots[plan.selector] = candidate_paths.root / "heavy" / plan.selector
     pairs: dict[str, BenchmarkPair] = {}
     for plan in BENCHMARK_PLANS:
         evidence = _mapping(
@@ -1085,7 +1364,7 @@ def _load_prebuilt_benchmark_pairs(
                 f"benchmark candidate functions are invalid: {plan.selector}"
             )
         pair_paths = PipelinePaths.open(
-            candidate_paths.root / "heavy" / plan.selector,
+            pair_roots[plan.selector],
             selector=plan.selector,
         )
         control_binary = (
@@ -1160,7 +1439,7 @@ def _load_prebuilt_benchmark_pairs(
             profile_use_ir=pair_paths.profile_use_ir,
             candidate_profile=candidate_profile,
         )
-    return pairs
+    return pairs, supplements
 
 
 def _artifact_document_paths(
@@ -1374,6 +1653,177 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     return manifest_path
 
 
+def run_benchmark_seed(arguments: argparse.Namespace) -> pathlib.Path:
+    """Build one heavy benchmark's control, bitcode, training profile, and initial IR."""
+    plan = _benchmark_plan(arguments.selector)
+    output = _fresh_directory(arguments.output_dir)
+    log_dir = output / "driver-logs"
+    make_folder(log_dir, "benchmark seed driver log folder")
+    target = arguments.target
+    toolchain = Toolchain.discover(arguments.zig, arguments.llvm_bin, target)
+    source_sha = _checkout_sha(log_dir)
+    pair = build_benchmark_pair(
+        toolchain,
+        REPO_ROOT,
+        output / "heavy" / plan.selector,
+        plan,
+    )
+    if pair.merged_profile is None or pair.profile_use_ir is None:
+        raise PgsoError(f"benchmark seed evidence is incomplete: {plan.selector}")
+    payload = {
+        "schema_version": 1,
+        "status": "passed",
+        "stage": "benchmark-seed-complete",
+        "selector": plan.selector,
+        "profile_module": plan.profile_module,
+        "identity": {
+            "source_sha": source_sha,
+            "target": toolchain.target,
+            "host_arch": toolchain.host_arch,
+            "zig_version": toolchain.zig_version,
+            "llvm_version": toolchain.llvm_version,
+        },
+        "bitcode_sha256": pair.bitcode_sha256,
+        "merged_raw_profiles": pair.merged_raw_profiles,
+        "control_sha256": read_sha256(pair.control_binary, "benchmark control binary"),
+        "benchmark_profile_sha256": read_sha256(pair.merged_profile, "benchmark profile"),
+        "profile_use_ir_sha256": read_sha256(pair.profile_use_ir, "benchmark profile-use IR"),
+    }
+    manifest_path = output / "manifest.json"
+    _write_json(manifest_path, payload)
+    return manifest_path
+
+
+def run_benchmark_relink(arguments: argparse.Namespace) -> pathlib.Path:
+    """Relink one heavy benchmark with the finalized production profile."""
+    plan = _benchmark_plan(arguments.selector)
+    output = _fresh_directory(arguments.output_dir)
+    log_dir = output / "driver-logs"
+    make_folder(log_dir, "benchmark relink driver log folder")
+    corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
+    candidate_paths, candidate_evidence, identity, candidate_hash = _load_candidate(
+        arguments.candidate_dir,
+        corpus,
+        log_dir,
+        require_relinked_benchmarks=False,
+    )
+    toolchain = Toolchain.discover(arguments.zig, arguments.llvm_bin, identity.target)
+    _validate_toolchain(identity, toolchain)
+    seed_pair, seed_pair_paths = _load_single_benchmark_seed(
+        arguments.benchmark_dir,
+        plan.selector,
+        identity,
+    )
+    profile = _mapping(candidate_evidence.get("profile"), "candidate profile evidence")
+    supplements = _mapping(profile.get("supplements"), "candidate profile supplements")
+    cand_entry = _mapping(
+        supplements.get(plan.selector),
+        f"{plan.selector} candidate profile supplement",
+    )
+    if cand_entry.get("bitcode_sha256") != seed_pair.bitcode_sha256:
+        raise PgsoError(f"{plan.selector} benchmark bitcode hash does not match candidate manifest")
+    seed_control_sha = read_sha256(seed_pair.control_binary, "benchmark control binary")
+    if cand_entry.get("control_sha256") != seed_control_sha:
+        raise PgsoError(f"{plan.selector} benchmark control hash does not match candidate manifest")
+    assert seed_pair.merged_profile is not None
+    seed_profile_sha = read_sha256(seed_pair.merged_profile, "benchmark profile")
+    if cand_entry.get("benchmark_profile_sha256") != seed_profile_sha:
+        raise PgsoError(f"{plan.selector} benchmark profile hash does not match candidate manifest")
+    supplement_path = candidate_paths.profiles / "supplements" / f"{plan.selector}.proftext"
+    supplement_sha = _require_hash(
+        supplement_path,
+        cand_entry.get("supplement_sha256"),
+        f"{plan.selector} profile supplement",
+    )
+    raw_names = cand_entry.get("supplement_function_names")
+    if not isinstance(raw_names, list) or not raw_names or not all(isinstance(n, str) for n in raw_names):
+        raise PgsoError(f"{plan.selector} candidate manifest is missing supplement_function_names")
+    raw_total = cand_entry.get("normalized_counter_total")
+    if isinstance(raw_total, bool) or not isinstance(raw_total, int) or raw_total <= 0:
+        raise PgsoError(f"{plan.selector} candidate manifest has invalid normalized_counter_total")
+
+    # Stage the verified seed bitcode, control binary, and benchmark profile into the output folder.
+    pair_paths = PipelinePaths.create(output / "heavy" / plan.selector, selector=plan.selector)
+    copy_file(seed_pair_paths.bitcode, pair_paths.bitcode, "benchmark seed bitcode", "benchmark relink bitcode")
+    control_dst = pair_paths.root / "external-control" / plan.profile_module
+    make_folder(control_dst.parent, "benchmark external-control folder")
+    copy_executable(seed_pair.control_binary, control_dst, "benchmark control binary", "relink control binary")
+    copy_file(seed_pair.merged_profile, pair_paths.merged_profile, "benchmark profile", "relink benchmark profile")
+
+    linked_in = ProfileLinkedBenchmark(
+        pair=BenchmarkPair(
+            selector=plan.selector,
+            control_binary=control_dst,
+            candidate_binary=pair_paths.candidate_binary,
+            bitcode_sha256=seed_pair.bitcode_sha256,
+            merged_raw_profiles=seed_pair.merged_raw_profiles,
+            merged_profile=pair_paths.merged_profile,
+            profile_use_ir=pair_paths.profile_use_ir,
+        ),
+        supplement_path=supplement_path,
+        supplement=ProfileSupplement(
+            text=read_text(supplement_path, "profile supplement"),
+            function_names=tuple(raw_names),
+            total_counter_value=raw_total,
+        ),
+    )
+    relinked = relink_profile_linked_benchmark(
+        toolchain,
+        candidate_paths,
+        plan,
+        linked_in,
+        pair_root=pair_paths.root,
+    )
+    relinked_pair = relinked.pair
+    if (
+        relinked_pair.candidate_profile is None
+        or relinked_pair.profile_use_ir is None
+        or relinked.mapped_profile_text is None
+        or relinked.mapped_profile is None
+    ):
+        raise PgsoError(f"benchmark relink evidence is incomplete: {plan.selector}")
+
+    benchmark_profile_names = tuple(
+        f"{plan.profile_module};{name.removeprefix('fx;')}"
+        for name in relinked.supplement.function_names
+    )
+    benchmark_modes = verify_supplement_functions(
+        read_text(relinked_pair.profile_use_ir, "benchmark profile-use IR", errors="replace"),
+        benchmark_profile_names,
+        production_module=plan.profile_module,
+    )
+    cold_pre_summary = summarize_cold_pre_minsize_evidence(
+        pair_paths.logs,
+    )
+    cold_pre_entry = cold_pre_summary.get("fx")
+    payload = {
+        "schema_version": 1,
+        "status": "passed",
+        "stage": "benchmark-relink-complete",
+        "selector": plan.selector,
+        "profile_module": plan.profile_module,
+        "identity": dataclasses.asdict(identity),
+        "artifact_sha256": candidate_hash,
+        "production_profile_sha256": str(profile.get("sha256")),
+        "bitcode_sha256": relinked_pair.bitcode_sha256,
+        "merged_raw_profiles": relinked_pair.merged_raw_profiles,
+        "benchmark_profile_sha256": read_sha256(pair_paths.merged_profile, "benchmark profile"),
+        "candidate_profile_sha256": read_sha256(relinked_pair.candidate_profile, "candidate profile"),
+        "mapped_profile_sha256": read_sha256(relinked.mapped_profile_text, "mapped profile text"),
+        "mapped_compatible_functions": len(relinked.mapped_profile.compatible_function_names),
+        "mapped_counter_total": relinked.mapped_profile.total_counter_value,
+        "control_sha256": read_sha256(control_dst, "benchmark control binary"),
+        "candidate_sha256": read_sha256(relinked_pair.candidate_binary, "benchmark candidate binary"),
+        "supplement_sha256": supplement_sha,
+        "normalized_counter_total": raw_total,
+        "benchmark_functions": benchmark_modes,
+        "cold_pre_minsize": cold_pre_entry,
+    }
+    manifest_path = output / "manifest.json"
+    _write_json(manifest_path, payload)
+    return manifest_path
+
+
 def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     output = _fresh_directory(arguments.output_dir)
     paths = PipelinePaths.create(output)
@@ -1430,11 +1880,20 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
 
     _copy_seed_control_link(seed_paths.logs, paths.logs)
 
-    linked_benchmarks = build_profile_linked_benchmarks(
-        toolchain,
-        REPO_ROOT,
-        paths,
-    )
+    benchmarks_dir = getattr(arguments, "benchmarks_dir", None)
+    if benchmarks_dir is not None:
+        prebuilt_pairs = _load_benchmark_seeds(benchmarks_dir, identity)
+        linked_benchmarks = link_prebuilt_benchmarks(
+            toolchain,
+            paths,
+            prebuilt_pairs,
+        )
+    else:
+        linked_benchmarks = build_profile_linked_benchmarks(
+            toolchain,
+            REPO_ROOT,
+            paths,
+        )
 
     # Zig 0.17 can number anonymous symbols differently on another runner, so
     # rebuilding the same commit is not byte-identical. Profile the seed's
@@ -1506,11 +1965,25 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         return verified, ir_text
 
     candidate, production_ir = run_with_cold_pre_minsize_fallback(paths, build_and_verify_fx)
-    linked_benchmarks = relink_profile_linked_benchmarks(
-        toolchain,
-        paths,
-        linked_benchmarks,
-    )
+    if benchmarks_dir is None:
+        linked_benchmarks = relink_profile_linked_benchmarks(
+            toolchain,
+            paths,
+            linked_benchmarks,
+        )
+        supplement_evidence = profile_linked_benchmark_evidence(
+            linked_benchmarks,
+            production_ir,
+        )
+        cold_pre_summary = summarize_cold_pre_minsize_evidence(
+            paths.logs, heavy_root=paths.root / "heavy"
+        )
+    else:
+        supplement_evidence = profile_linked_benchmark_fx_evidence(
+            linked_benchmarks,
+            production_ir,
+        )
+        cold_pre_summary = summarize_cold_pre_minsize_evidence(paths.logs)
     artifacts = {
         "control": {
             **hash_and_size(paths.control_binary, "candidate control binary"),
@@ -1525,17 +1998,11 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         "warnings": 0,
         "linker": _read_json(paths.logs / "candidate-layout.json", "candidate layout"),
         "zeroext_i16": zeroext_i16_evidence(paths),
-        "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
-            paths.logs, heavy_root=paths.root / "heavy"
-        ),
+        "cold_pre_minsize": cold_pre_summary,
     }
     smoke_profile = _mapping(
         instrumented.get("smoke_profile"),
         "seed smoke profile evidence",
-    )
-    supplement_evidence = profile_linked_benchmark_evidence(
-        linked_benchmarks,
-        production_ir,
     )
     profile = {
         **hash_and_size(paths.merged_profile, "merged profile"),
@@ -1571,6 +2038,7 @@ def run_behavior_shard(arguments: argparse.Namespace) -> pathlib.Path:
         arguments.candidate_dir,
         corpus,
         log_dir,
+        require_relinked_benchmarks=False,
     )
     bun = _require_version(
         arguments.bun,
@@ -1665,10 +2133,12 @@ def _measure_one(
     output = _fresh_directory(output_dir)
     log_dir = output / "driver-logs"
     corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
+    benchmarks_dir = getattr(arguments, "benchmarks_dir", None)
     candidate_paths, _evidence, identity, candidate_hash = _load_candidate(
         arguments.candidate_dir,
         corpus,
         log_dir,
+        require_relinked_benchmarks=(kind == "heavy" and benchmarks_dir is None),
     )
     hyperfine: pathlib.Path | None = None
     if kind in ("startup", "heavy"):
@@ -1678,6 +2148,7 @@ def _measure_one(
             "Hyperfine",
             log_dir / "hyperfine-version.json",
         )
+    merged_supplements: Mapping[str, object] | None = None
     if kind == "startup":
         results = measure_startup(
             repo_root=REPO_ROOT,
@@ -1691,9 +2162,12 @@ def _measure_one(
         )
         phase = "startup"
     else:
-        benchmark_pairs = _load_prebuilt_benchmark_pairs(
+        benchmark_pairs, merged_supplements = _load_prebuilt_benchmark_pairs(
             candidate_paths,
             _evidence,
+            benchmarks_dir=benchmarks_dir,
+            expected_identity=identity,
+            expected_candidate_sha256=candidate_hash,
         )
         results = measure_heavy_workloads(
             toolchain=None,
@@ -1722,9 +2196,13 @@ def _measure_one(
             _evidence.get("profile"),
             "candidate profile evidence",
         )
-        supplements = _mapping(
-            profile.get("supplements"),
-            "candidate profile supplements",
+        supplements = (
+            merged_supplements
+            if merged_supplements is not None
+            else _mapping(
+                profile.get("supplements"),
+                "candidate profile supplements",
+            )
         )
         plan = next(
             plan
@@ -1806,10 +2284,12 @@ def measurements_eligible(documents: Sequence[Mapping[str, object]]) -> bool:
 def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     output = _fresh_directory(arguments.output_dir)
     corpus = load_corpus(arguments.corpus, repo_root=REPO_ROOT)
+    benchmarks_dir = getattr(arguments, "benchmarks_dir", None)
     candidate_paths, candidate_evidence, identity, candidate_hash = _load_candidate(
         arguments.candidate_dir,
         corpus,
         output / "logs",
+        require_relinked_benchmarks=(benchmarks_dir is None),
     )
     behavior = aggregate_scenario_shards(
         _load_documents(arguments.behavior_dir),
@@ -1832,14 +2312,41 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         for plan in BENCHMARK_PLANS
         for workload in plan.workloads
     )
-    profile = _mapping(
-        candidate_evidence.get("profile"),
-        "candidate profile evidence",
+    profile = dict(
+        _mapping(
+            candidate_evidence.get("profile"),
+            "candidate profile evidence",
+        )
     )
-    supplements = _mapping(
+    cand_supplements = _mapping(
         profile.get("supplements"),
         "candidate profile supplements",
     )
+    cand_artifacts_raw = candidate_evidence.get("artifacts")
+    cand_artifacts = dict(cand_artifacts_raw) if isinstance(cand_artifacts_raw, Mapping) else cand_artifacts_raw
+    if benchmarks_dir is not None:
+        supplements, relink_cpm = _merge_relinked_benchmark_supplements(
+            cand_supplements,
+            benchmarks_dir,
+            expected_identity=identity,
+            expected_candidate_sha256=candidate_hash,
+            expected_production_profile_sha256=str(profile.get("sha256")),
+        )
+        profile["supplements"] = supplements
+        if isinstance(cand_artifacts, dict) and isinstance(cand_artifacts.get("cold_pre_minsize"), Mapping):
+            cpm = dict(cand_artifacts["cold_pre_minsize"])
+            heavy_cpm = dict(cpm.get("heavy")) if isinstance(cpm.get("heavy"), Mapping) else {}
+            heavy_cpm.update(relink_cpm)
+            fallbacks = list(cpm.get("fallbacks") or [])
+            for name, entry in sorted(relink_cpm.items()):
+                if entry.get("fallback") and name not in fallbacks:
+                    fallbacks.append(name)
+            cpm["heavy"] = heavy_cpm
+            cpm["fallbacks"] = fallbacks
+            cpm["any_fallback"] = bool(fallbacks)
+            cand_artifacts["cold_pre_minsize"] = cpm
+    else:
+        supplements = cand_supplements
     heavy_profile_linkage: dict[str, Mapping[str, object]] = {}
     for plan in BENCHMARK_PLANS:
         supplement = _mapping(
@@ -1891,7 +2398,7 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
         "evidence": {
             "identity": dataclasses.asdict(identity),
             "runtime": candidate_evidence.get("runtime"),
-            "artifacts": candidate_evidence.get("artifacts"),
+            "artifacts": cand_artifacts,
             "profile": profile,
             "corpus": {
                 "manifest_path": str(corpus.manifest_path),
@@ -1906,7 +2413,6 @@ def run_aggregate(arguments: argparse.Namespace) -> pathlib.Path:
     }
     manifest_path = output / "manifest.json"
     _write_json(manifest_path, payload)
-    cand_artifacts = candidate_evidence.get("artifacts")
     cold_pre = cand_artifacts.get("cold_pre_minsize") if isinstance(cand_artifacts, Mapping) else None
     if isinstance(cold_pre, Mapping):
         fallbacks = cold_pre.get("fallbacks") or []
@@ -1956,13 +2462,31 @@ def _parser() -> argparse.ArgumentParser:
     training.add_argument("--zig", default="zig")
     training.add_argument("--bun", default="bun")
 
+    bench_seed = subparsers.add_parser("benchmark-seed")
+    _add_common(bench_seed)
+    bench_seed.add_argument("--selector", choices=BENCHMARK_SELECTORS, required=True)
+    bench_seed.add_argument("--target", choices=tuple(SHARD_COUNTS), default="aarch64-macos")
+    bench_seed.add_argument("--output-dir", required=True, type=pathlib.Path)
+    bench_seed.add_argument("--llvm-bin", required=True)
+    bench_seed.add_argument("--zig", default="zig")
+
     candidate = subparsers.add_parser("candidate")
     _add_common(candidate)
     candidate.add_argument("--seed-dir", required=True, type=pathlib.Path)
     candidate.add_argument("--shards-dir", required=True, type=pathlib.Path)
+    candidate.add_argument("--benchmarks-dir", default=None, type=pathlib.Path)
     candidate.add_argument("--output-dir", required=True, type=pathlib.Path)
     candidate.add_argument("--llvm-bin", required=True)
     candidate.add_argument("--zig", default="zig")
+
+    bench_relink = subparsers.add_parser("benchmark-relink")
+    _add_common(bench_relink)
+    bench_relink.add_argument("--selector", choices=BENCHMARK_SELECTORS, required=True)
+    bench_relink.add_argument("--benchmark-dir", required=True, type=pathlib.Path)
+    bench_relink.add_argument("--candidate-dir", required=True, type=pathlib.Path)
+    bench_relink.add_argument("--output-dir", required=True, type=pathlib.Path)
+    bench_relink.add_argument("--llvm-bin", required=True)
+    bench_relink.add_argument("--zig", default="zig")
 
     behavior = subparsers.add_parser("behavior-shard")
     _add_common(behavior)
@@ -1976,6 +2500,7 @@ def _parser() -> argparse.ArgumentParser:
     measurement = subparsers.add_parser("measure")
     _add_common(measurement)
     measurement.add_argument("--candidate-dir", required=True, type=pathlib.Path)
+    measurement.add_argument("--benchmarks-dir", default=None, type=pathlib.Path)
     measurement.add_argument("--output-dir", required=True, type=pathlib.Path)
     measurement.add_argument("--startup", default="")
     measurement.add_argument("--heavy", default="")
@@ -1986,6 +2511,7 @@ def _parser() -> argparse.ArgumentParser:
     aggregate = subparsers.add_parser("aggregate")
     _add_common(aggregate)
     aggregate.add_argument("--candidate-dir", required=True, type=pathlib.Path)
+    aggregate.add_argument("--benchmarks-dir", default=None, type=pathlib.Path)
     aggregate.add_argument("--behavior-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--startup-dir", required=True, type=pathlib.Path)
     aggregate.add_argument("--heavy-dir", required=True, type=pathlib.Path)
@@ -2008,8 +2534,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             if arguments.command == "train-shard":
                 manifest = run_training_shard(arguments)
+            elif arguments.command == "benchmark-seed":
+                manifest = run_benchmark_seed(arguments)
             elif arguments.command == "candidate":
                 manifest = run_candidate(arguments)
+            elif arguments.command == "benchmark-relink":
+                manifest = run_benchmark_relink(arguments)
             elif arguments.command == "behavior-shard":
                 manifest = run_behavior_shard(arguments)
             elif arguments.command == "measure":
