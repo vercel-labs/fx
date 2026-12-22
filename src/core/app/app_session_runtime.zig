@@ -13378,7 +13378,7 @@ test "resume falls back to saved command output when replay contains an empty fr
         .tool_calls = calls[0..],
         .tool_results = results[0..],
     }};
-    const history = [_]types.HistoryTurn{.{ .assistant = .{
+    var history = [_]types.HistoryTurn{.{ .assistant = .{
         .user = .{ .text = @constCast("show fallback output") },
         .assistant = @constCast(""),
         .execution = .{ .tool_steps = steps[0..] },
@@ -13387,6 +13387,13 @@ test "resume falls back to saved command output when replay contains an empty fr
     const handle = try std.mem.concat(alloc, u8, &.{ "fx-command-replay-", &hash, ".bin" });
     defer alloc.free(handle);
     results[0].command_output_replay.?.available.handle = handle;
+    defer {
+        if (results[0].output_handle) |output_handle| alloc.free(output_handle);
+        if (results[0].preview) |preview| alloc.free(preview);
+    }
+    // `commitTurn` requires a prepared turn now that `resultArtifactRef` no
+    // longer falls back to the binary `.bin` replay handle.
+    try app.agent().session_persistence.v2.?.prepareTurn(&history[0]);
     app.requested_resume = .{ .id = try commitSessionFixture(&app, history[0]) };
     _ = try Runtime(TestApp).resumeRequestedSession(&app, (&app).agent());
 

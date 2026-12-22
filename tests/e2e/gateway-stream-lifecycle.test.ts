@@ -13135,6 +13135,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     inject: (blobs: string) => void;
     // Puts the folder back, so the next message to the same child works.
     restore: (blobs: string) => void;
+    // Emit > 4096 B on `child_effect` so its blob stays listed in `item.blobs`
+    // and the failed-turn commit's ref check opens `blobs/`.
+    needsListedBlob?: boolean;
   };
 
   // A user that file modes do not hold back, such as root or one that holds
@@ -13160,6 +13163,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   // user. The step still streams, and the cause is the failed commit.
   const fileInPlaceOfBlobs: BlobsFault = {
     cause: "SessionCommitFailed",
+    needsListedBlob: true,
     inject: (blobs) => {
       renameSync(blobs, `${blobs}.aside`);
       writeFileSync(blobs, "");
@@ -13237,7 +13241,10 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           fault.inject(childBlobs);
           return fakeGatewayToolCall("read_effect", "read_file", { path: marker });
         }
-        return fakeShellRun("child_effect", "printf 'EFFECT_ONCE\\n' >> effect.txt");
+        const effectCommand = fault.needsListedBlob
+          ? "printf 'EFFECT_ONCE\\n' >> effect.txt && printf '%05000d' 0"
+          : "printf 'EFFECT_ONCE\\n' >> effect.txt";
+        return fakeShellRun("child_effect", effectCommand);
       }
       return fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
     }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
